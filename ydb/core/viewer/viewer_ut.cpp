@@ -17,6 +17,7 @@
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include "viewer_tabletinfo.h"
 #include "viewer_vdiskinfo.h"
 #include "viewer_pdiskinfo.h"
@@ -4135,6 +4136,265 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
+    enum class EStorageStatsScenario : ui8 {
+        Complete = 0,
+        MissingBatch,
+        TimeoutBeforeBatch,
+        TimeoutAfterBatch,
+        BlockedPipe,
+    };
+
+    TActorId GetStorageStatsScheduler(TTestActorRuntime& runtime) {
+        const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(0), 0);
+        const IViewer* viewer = dynamic_cast<const IViewer*>(runtime.FindActor(viewerId));
+        UNIT_ASSERT(viewer);
+        runtime.WaitFor("viewer storage stats scheduler", [&] { return static_cast<bool>(viewer->StorageStatsScheduler); }, TDuration::Seconds(1));
+        return viewer->StorageStatsScheduler;
+    }
+
+    void CheckStorageStatsStream(EStorageStatsScenario scenario) {
+        TPortManager ports;
+        const TServerSettings settings = TServerSettings(ports.GetPort())
+            .SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TActorId client = runtime.AllocateEdgeActor();
+        server.SetupRootStoragePools(client);
+
+        const ui32 nodeId = runtime.GetNodeId();
+        const TActorId vdisks = runtime.AllocateEdgeActor();
+        const TActorId scan = runtime.AllocateEdgeActor();
+        for (ui32 slot : {1001u, 1002u}) {
+            runtime.RegisterService(MakeBlobStorageVDiskID(nodeId, 42, slot), vdisks);
+        }
+        using TSysView = NSysView::TEvSysView;
+        const auto& pool = settings.StoragePoolTypes.at("test");
+        const TTestActorRuntime::TEventObserverHolder pools = runtime.AddObserver<TSysView::TEvGetStoragePoolsResponse>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            record.ClearEntries();
+            auto* entry = record.AddEntries();
+            entry->MutableKey()->SetBoxId(pool.GetBoxId());
+            entry->MutableKey()->SetStoragePoolId(pool.GetStoragePoolId());
+            entry->MutableInfo()->SetName(pool.GetName());
+        });
+        const TTestActorRuntime::TEventObserverHolder groups = runtime.AddObserver<TSysView::TEvGetGroupsResponse>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            record.ClearEntries();
+            auto* group = record.AddEntries();
+            group->MutableKey()->SetGroupId(17);
+            group->MutableInfo()->SetBoxId(pool.GetBoxId());
+            group->MutableInfo()->SetStoragePoolId(pool.GetStoragePoolId());
+        });
+        const TTestActorRuntime::TEventObserverHolder slots = runtime.AddObserver<TSysView::TEvGetVSlotsResponse>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            record.ClearEntries();
+            for (ui32 slot : {1001u, 1002u}) {
+                auto* entry = record.AddEntries();
+                entry->MutableKey()->SetNodeId(nodeId);
+                entry->MutableKey()->SetPDiskId(42);
+                entry->MutableKey()->SetVSlotId(slot);
+                entry->MutableInfo()->SetGroupId(17);
+            }
+        });
+        const TTestActorRuntime::TEventObserverHolder board = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](auto& ev) {
+            if (ev->Get()->Path == MakeEndpointsBoardPath("/Root") && ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, new TEvStateStorage::TEvBoardInfo(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, ev->Get()->Path), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+
+        const bool timeOut = scenario == EStorageStatsScenario::TimeoutBeforeBatch || scenario == EStorageStatsScenario::TimeoutAfterBatch;
+        const bool blockedPipe = scenario == EStorageStatsScenario::BlockedPipe;
+        const TActorId scheduler = GetStorageStatsScheduler(runtime);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ViewerControls.StorageStatsMaxStreamsInFlight);
+        const TActorId otherClient = runtime.AllocateEdgeActor();
+        const TActorId otherVDisk = runtime.AllocateEdgeActor();
+        using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
+        const auto queueOtherGroup = [&] {
+            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+            queue->VDisks.push_back(otherVDisk);
+            runtime.Send(new IEventHandle(scheduler, otherClient, queue.release(), 0, 18), 0, true);
+        };
+        TActorId describeClient;
+        const TTestActorRuntime::TEventObserverHolder describe = runtime.AddObserver<TEvTxUserProxy::TEvNavigate>([&](auto& ev) {
+            const auto& path = ev->Get()->Record.GetDescribePath();
+            if (path.GetPath() == "/Root" && path.GetOptions().GetReturnPartitionStats()) {
+                describeClient = ev->Sender;
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvDescribeSchemeResult> heldDescribe(runtime, [&](const auto& ev) {
+            return blockedPipe && ev->GetRecipientRewrite() == describeClient;
+        });
+        THttpRequest http(HTTP_METHOD_GET);
+        http.CgiParameters.emplace("database", "/Root");
+        http.CgiParameters.emplace("direct", "true");
+        http.CgiParameters.emplace("path", "/Root");
+        if (timeOut) {
+            http.CgiParameters.emplace("timeout", "1000");
+        }
+        if (blockedPipe) {
+            http.CgiParameters.emplace("max_requests_in_flight", "1");
+        }
+        TMonPage page("viewer", "viewer");
+        TMonService2HttpRequest request(nullptr, &http, nullptr, &page, "/storage_stats", nullptr);
+        runtime.Send(new IEventHandle(MakeViewerID(0), client, new NMon::TEvHttpInfo(request)));
+        const TDuration timeout = TDuration::Seconds(5);
+        if (blockedPipe) {
+            runtime.WaitFor("scheme describe occupying the only HTTP slot", [&] { return !heldDescribe.empty(); }, timeout);
+            queueOtherGroup();
+            const TGrant::TPtr independent = runtime.GrabEdgeEventRethrow<TGrant>(otherClient, timeout);
+            UNIT_ASSERT(independent);
+            UNIT_ASSERT_VALUES_EQUAL(independent->Get()->VDisk, otherVDisk);
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
+            runtime.Send(new IEventHandle(scheduler, otherClient, new TEvViewer::TEvStorageStatsVDiskFinished, 0, independent->Cookie), 0, true);
+            heldDescribe.Stop().Unblock();
+        }
+        const TEvGetLogoBlobIndexStatRequest::TPtr streamed = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, timeout);
+        UNIT_ASSERT(streamed);
+        UNIT_ASSERT(streamed->Get()->Record.stream());
+
+        const auto sendBatch = [&](const TEvGetLogoBlobIndexStatRequest::TPtr& disk, ui64 sequence, bool hasMore, ui64 bytes) {
+            std::unique_ptr<TEvGetLogoBlobIndexStatResponse> response = std::make_unique<TEvGetLogoBlobIndexStatResponse>();
+            auto& record = response->Record;
+            record.set_status(NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
+            record.set_sequence_id(sequence);
+            record.set_has_more(hasMore);
+            auto* tablet = record.mutable_stat()->add_tablets();
+            tablet->set_tablet_id(MakeBSControllerID());
+            auto* channel = tablet->add_channels();
+            channel->set_data_size(bytes);
+            channel->set_count(1);
+            runtime.Send(new IEventHandle(disk->Sender, scan, response.release(), 0, disk->Cookie));
+        };
+        if (timeOut) {
+            if (scenario == EStorageStatsScenario::TimeoutAfterBatch) {
+                sendBatch(streamed, 1, true, 10);
+                const TEvGetLogoBlobIndexStatResponseAck::TPtr ack = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+                UNIT_ASSERT(ack);
+                UNIT_ASSERT(!ack->Get()->Record.cancel());
+            }
+            queueOtherGroup();
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(otherClient, TDuration::Zero()));
+            TAutoPtr<IEventHandle> handle;
+            const NMon::TEvHttpInfoRes* expired = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle, timeout);
+            UNIT_ASSERT(expired);
+            UNIT_ASSERT_C(expired->Answer.StartsWith("HTTP/1.1 504"), expired->Answer);
+            const TGrant::TPtr next = runtime.GrabEdgeEventRethrow<TGrant>(otherClient, timeout);
+            UNIT_ASSERT(next);
+            UNIT_ASSERT_VALUES_EQUAL(next->Get()->VDisk, otherVDisk);
+            if (scenario == EStorageStatsScenario::TimeoutAfterBatch) {
+                const TEvGetLogoBlobIndexStatResponseAck::TPtr cancel = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+                UNIT_ASSERT(cancel);
+                UNIT_ASSERT(cancel->Get()->Record.cancel());
+                UNIT_ASSERT_VALUES_EQUAL(cancel->Cookie, streamed->Cookie);
+            }
+            UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
+            return;
+        }
+        sendBatch(streamed, 1, true, 10);
+        const TEvGetLogoBlobIndexStatResponseAck::TPtr ack = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+        UNIT_ASSERT(ack);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Sender, streamed->Sender);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, streamed->Cookie);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.sequence_id(), 1);
+        UNIT_ASSERT(!ack->Get()->Record.cancel());
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
+        sendBatch(streamed, 1, true, 10); // Duplicate delivery must not inflate totals.
+        if (scenario == EStorageStatsScenario::MissingBatch) {
+            sendBatch(streamed, 3, true, 30);
+            const TEvGetLogoBlobIndexStatResponseAck::TPtr cancel = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatResponseAck>(scan, timeout);
+            UNIT_ASSERT(cancel);
+            UNIT_ASSERT_VALUES_EQUAL(cancel->Cookie, streamed->Cookie);
+            UNIT_ASSERT(cancel->Get()->Record.cancel());
+        } else {
+            sendBatch(streamed, 2, false, 30);
+        }
+        const TEvGetLogoBlobIndexStatRequest::TPtr legacy = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, timeout);
+        UNIT_ASSERT(legacy);
+        UNIT_ASSERT(legacy->Get()->Record.stream());
+        UNIT_ASSERT_UNEQUAL(legacy->Cookie, streamed->Cookie);
+        sendBatch(legacy, 0, false, 20);
+
+        TAutoPtr<IEventHandle> resultHandle;
+        const NMon::TEvHttpInfoRes* result = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(resultHandle, timeout);
+        UNIT_ASSERT(result);
+        const TString& answer = result->Answer;
+        const size_t bodyPos = answer.find("\r\n\r\n");
+        UNIT_ASSERT_C(bodyPos != TString::npos, answer);
+        NJson::TJsonValue json;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(answer.substr(bodyPos + 4), &json), answer);
+        if (scenario == EStorageStatsScenario::MissingBatch) {
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Problems"][0].GetString(), "data-incomplete", answer);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageSize"].GetUInteger(), 30, answer);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageCount"].GetUInteger(), 2, answer);
+        } else {
+            UNIT_ASSERT_C(!json.Has("Problems"), answer);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageSize"].GetUInteger(), 60, answer);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Paths"][0]["StorageCount"].GetUInteger(), 3, answer);
+        }
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamsVDiskBatches) {
+        CheckStorageStatsStream(EStorageStatsScenario::Complete);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamMissingBatch) {
+        CheckStorageStatsStream(EStorageStatsScenario::MissingBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamTimeoutBeforeFirstBatch) {
+        CheckStorageStatsStream(EStorageStatsScenario::TimeoutBeforeBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamTimeoutCancelsKnownProducer) {
+        CheckStorageStatsStream(EStorageStatsScenario::TimeoutAfterBatch);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamBlockedPipeLeavesPermitAvailable) {
+        CheckStorageStatsStream(EStorageStatsScenario::BlockedPipe);
+    }
+
+    Y_UNIT_TEST(StorageStatsStreamLimitSharedAcrossRequests) {
+        TPortManager ports;
+        TServer server(TServerSettings(ports.GetPort())
+            .SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig());
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TActorId scheduler = GetStorageStatsScheduler(runtime);
+        const TActorId first = runtime.AllocateEdgeActor();
+        const TActorId second = runtime.AllocateEdgeActor();
+        const TActorId third = runtime.AllocateEdgeActor();
+        THotSwap<TControl>& limit = runtime.GetAppData().Icb->ViewerControls.StorageStatsMaxStreamsInFlight;
+        TControlBoard::SetValue(2, limit);
+        const auto enqueue = [&](TActorId client, ui32 group) {
+            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+            queue->VDisks.push_back(MakeBlobStorageVDiskID(runtime.GetNodeId(), group, 1));
+            runtime.Send(new IEventHandle(scheduler, client, queue.release(), 0, group), 0, true);
+        };
+        using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
+        const auto expectGrant = [&](TActorId client, ui32 group) {
+            const TGrant::TPtr grant = runtime.GrabEdgeEventRethrow<TGrant>(client, TDuration::Seconds(1));
+            UNIT_ASSERT(grant);
+            UNIT_ASSERT_VALUES_EQUAL(grant->Cookie, group);
+        };
+        enqueue(first, 1);
+        expectGrant(first, 1);
+        enqueue(second, 1);
+        enqueue(second, 2);
+        expectGrant(second, 2);
+        enqueue(third, 3);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(third, TDuration::Zero()));
+
+        // A lower limit takes effect as current scans finish. Cancelling also drops queued work.
+        TControlBoard::SetValue(1, limit);
+        runtime.Send(new IEventHandle(scheduler, second, new TEvViewer::TEvCancelStorageStats), 0, true);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(third, TDuration::Zero()));
+        runtime.Send(new IEventHandle(scheduler, first, new TEvViewer::TEvStorageStatsVDiskFinished, 0, 1), 0, true);
+        expectGrant(third, 3);
+        runtime.Send(new IEventHandle(scheduler, third, new TEvViewer::TEvStorageStatsVDiskFinished, 0, 3), 0, true);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(second, TDuration::Zero()));
+    }
+
     Y_UNIT_TEST(StorageGroupsExcludeDDisks) {
         TPortManager tp;
         auto settings = TServerSettings(tp.GetPort(2134))
@@ -4709,6 +4969,27 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 ev.Reset();
             }
         });
+        bool pool1Bridged = true;
+        bool reportPoolMode = true;
+        bool inlinePeersRemoved = false;
+        bool proxyPeersRemoved = false;
+        THashSet<ui32> pool2Groups{8};
+        auto isPoolBridged = [&](ui64 poolId) { return poolId == 1 && pool1Bridged; };
+        auto poolsObserver = runtime.AddObserver<NSysView::TEvSysView::TEvGetStoragePoolsResponse>([&](auto& ev) {
+            if (dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
+                auto& record = ev->Get()->Record;
+                record.ClearEntries();
+                for (ui64 poolId : {1, 2}) {
+                    auto* pool = record.AddEntries();
+                    pool->MutableKey()->SetBoxId(1);
+                    pool->MutableKey()->SetStoragePoolId(poolId);
+                    pool->MutableInfo()->SetName(TStringBuilder() << "pool" << poolId);
+                    if (reportPoolMode) {
+                        pool->MutableInfo()->SetBridgeMode(isPoolBridged(poolId));
+                    }
+                }
+            }
+        });
         auto groupsObserver = runtime.AddObserver<NSysView::TEvSysView::TEvGetGroupsResponse>([&](auto& ev) {
             if (!dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
                 return;
@@ -4717,9 +4998,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
             record.ClearEntries();
             // Inline group 1 with parts 2/3; separate proxy 4 with parts 5/6/7; ordinary group 8.
             for (ui32 id = 1; id <= 8; ++id) {
+                if ((inlinePeersRemoved && (id == 2 || id == 3)) || (proxyPeersRemoved && (id == 5 || id == 7))) {
+                    continue;
+                }
                 auto* entry = record.AddEntries();
                 entry->MutableKey()->SetGroupId(id);
                 auto* info = entry->MutableInfo();
+                info->SetBoxId(1);
+                info->SetStoragePoolId(pool2Groups.contains(id) ? 2 : 1);
                 info->SetErasureSpeciesV2("none");
                 if (id <= 3) {
                     info->SetBridgePileId(id);
@@ -4734,6 +5020,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 } else if (id >= 5 && id <= 7) {
                     info->SetBridgePileId(id - 4);
                     info->SetProxyGroupId(4);
+                }
+                if (!isPoolBridged(info->GetStoragePoolId())) {
+                    info->SetBridgeSyncStatus(NKikimrBridge::NOT_REQUIRED);
                 }
             }
         });
@@ -4757,20 +5046,23 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(!row.Has("BridgeMode"));
             UNIT_ASSERT(!row.Has("BridgeGroups"));
         }
-        runtime.GetAppData().BridgeModeEnabled = true;
-        for (bool reverse : {false, true}) {
-            const auto sorted = get(reverse ? "?sort=-BridgeMode" : "?sort=BridgeMode");
-            UNIT_ASSERT(!sorted.Has("NeedSort"));
-            const auto& rows = sorted["StorageGroups"].GetArray();
-            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 8);
-            const size_t ordinaryIndex = reverse ? rows.size() - 1 : 0;
-            for (size_t i = 0; i < rows.size(); ++i) {
-                const bool bridged = i != ordinaryIndex;
-                UNIT_ASSERT(rows[i].Has("BridgeMode"));
-                UNIT_ASSERT_VALUES_EQUAL(rows[i]["BridgeMode"].GetBoolean(), bridged);
-                UNIT_ASSERT_VALUES_EQUAL(rows[i]["GroupId"].GetString() != "8", bridged);
+        auto checkModeOrder = [&](const THashSet<TString>& ordinaryIds, size_t numGroups) {
+            for (bool reverse : {false, true}) {
+                const auto sorted = get(reverse ? "?sort=-BridgeMode" : "?sort=BridgeMode");
+                UNIT_ASSERT(!sorted.Has("NeedSort"));
+                const auto& rows = sorted["StorageGroups"].GetArray();
+                UNIT_ASSERT_VALUES_EQUAL(rows.size(), numGroups);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const auto& row = rows[i];
+                    const bool bridged = !ordinaryIds.contains(row["GroupId"].GetString());
+                    UNIT_ASSERT(row.Has("BridgeMode"));
+                    UNIT_ASSERT_VALUES_EQUAL(row["BridgeMode"].GetBoolean(), bridged);
+                    UNIT_ASSERT_VALUES_EQUAL(bridged, reverse ? i < numGroups - ordinaryIds.size() : i >= ordinaryIds.size());
+                }
             }
-        }
+        };
+        runtime.GetAppData().BridgeModeEnabled = true;
+        checkModeOrder({"8"}, 8);
         for (ui32 id = 1; id <= 8; ++id) {
             const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,BridgeGroups,PileName");
             const auto& rows = json["StorageGroups"].GetArray();
@@ -4796,6 +5088,59 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             UNIT_ASSERT(peers == expected);
         }
+
+        const TStringBuf inlineGroup = "?group_id=1&fields_required=BridgeMode,BridgeGroups,PileName,BridgeSyncStatus";
+        pool1Bridged = false;
+        const auto dropping = get(inlineGroup);
+        const auto& inlineRow = dropping["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(inlineRow["BridgeMode"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(inlineRow["BridgeGroups"].GetArray().size(), 2);
+
+        proxyPeersRemoved = true;
+        checkModeOrder({"4", "6", "8"}, 6);
+        const auto proxy = get("?group_id=4&fields_required=BridgeMode,BridgeGroups");
+        const auto& proxyRow = proxy["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(proxyRow.Has("BridgeMode"));
+        UNIT_ASSERT(!proxyRow["BridgeMode"].GetBoolean());
+        const auto& links = proxyRow["BridgeGroups"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(links.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(links[0]["GroupId"].GetString(), "6");
+        UNIT_ASSERT_VALUES_EQUAL(links[0]["PileName"].GetString(), "pile1");
+
+        inlinePeersRemoved = true;
+        const auto settled = get(inlineGroup);
+        const auto& retained = settled["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(retained.Has("BridgeMode"));
+        UNIT_ASSERT(!retained["BridgeMode"].GetBoolean());
+        UNIT_ASSERT(retained["BridgeGroups"].GetArray().empty());
+        UNIT_ASSERT_VALUES_EQUAL(retained["PileName"].GetString(), "pile0");
+        UNIT_ASSERT_VALUES_EQUAL(retained["BridgeSyncStatus"].GetString(), "NOT_REQUIRED");
+        checkModeOrder({"1", "4", "6", "8"}, 4);
+
+        pool1Bridged = true;
+        checkModeOrder({"8"}, 4);
+
+        // A proxy and its retained part can belong to different pools after a group move.
+        pool2Groups.insert(4);
+        for (ui32 id : {4, 6}) {
+            const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,PoolName");
+            const auto& rows = json["StorageGroups"].GetArray();
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            const auto& row = rows.front();
+            UNIT_ASSERT_VALUES_EQUAL(row["GroupId"].GetString(), ToString(id));
+            UNIT_ASSERT_VALUES_EQUAL(row["PoolName"].GetString(), id == 4 ? "pool2" : "pool1");
+            UNIT_ASSERT(row.Has("BridgeMode"));
+            UNIT_ASSERT_C(!row["BridgeMode"].GetBoolean(), id);
+        }
+        checkModeOrder({"4", "6", "8"}, 4);
+
+        pool2Groups.erase(4);
+        pool2Groups.insert(6);
+        checkModeOrder({"8"}, 4);
+
+        pool1Bridged = false;
+        reportPoolMode = false;
+        checkModeOrder({"8"}, 4);
     }
 
     Y_UNIT_TEST(StorageGroupsBridgeSyncStatusGrouping) {

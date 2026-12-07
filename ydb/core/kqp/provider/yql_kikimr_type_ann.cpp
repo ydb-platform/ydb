@@ -1044,6 +1044,15 @@ namespace {
             {
                 return status;
             }
+            if (columnMeta.DefaultExpression->IsGenerated() && columnMeta.DefaultExpression->Stored) {
+                for (const auto& ref : columnMeta.DefaultExpression->Dependencies) {
+                    if (meta.Columns.at(ref).IsDefaultFromSequence()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                            << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+            }
         }
         return IGraphTransformer::TStatus::Ok;
     }

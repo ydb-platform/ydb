@@ -1097,18 +1097,27 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         viaIndex("8", "[[2;[8]];[3;[8]]]");
     }
 
-    Y_UNIT_TEST(DependsOnSerial) {
+    Y_UNIT_TEST(SerialDependencyAllowedOnlyForVirtual) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
-                id Serial,
-                name String,
-                g Int32 GENERATED ALWAYS AS (id * 10) STORED,
-                PRIMARY KEY (id)
+                k Int32 NOT NULL,
+                g Int32 NOT NULL GENERATED ALWAYS AS (d * 10) VIRTUAL,
+                d Serial,
+                PRIMARY KEY (k)
             );
         )");
 
-        fixture.Exec(R"(INSERT INTO TestTable (name) VALUES ("a"), ("b");)");
-        fixture.Check("SELECT id, g FROM TestTable ORDER BY id;", "[[1;[10]];[2;[20]]]");
+        fixture.Rejects(R"(
+            CREATE TABLE StoredTable (
+                k Int32 NOT NULL,
+                g Int32 NOT NULL GENERATED ALWAYS AS (d * 10) STORED,
+                d Serial,
+                PRIMARY KEY (k)
+            );
+        )", "STORED generated column 'g' cannot depend on Serial column 'd'");
+
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (1);");
+        fixture.Check("SELECT d, g FROM TestTable;", "[[1;10]]");
     }
 
     Y_UNIT_TEST(DescribeGeneratedTableWithSetVal) {
@@ -1118,7 +1127,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         auto create = querySession.ExecuteQuery(R"(
             CREATE TABLE TestTable (
                 id Serial,
-                stored Int32 GENERATED ALWAYS AS (id + 1) STORED,
+                stored Int32 GENERATED ALWAYS AS (1) STORED,
                 virtual Int32 GENERATED ALWAYS AS (id + 2) VIRTUAL,
                 PRIMARY KEY (id)
             );
@@ -1346,20 +1355,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Exec("UPSERT INTO TestTable (k, a) VALUES (3, 7);");
 
         fixture.Check("SELECT k, g1, g2 FROM TestTable ORDER BY k;", "[[1;12;30];[2;0;0];[3;7;0]]");
-    }
-
-    Y_UNIT_TEST(NotNullDependsOnSerial) {
-        TTestFixture fixture(R"(
-            CREATE TABLE TestTable (
-                id Serial,
-                name String,
-                g Int32 NOT NULL GENERATED ALWAYS AS (id * 10) STORED,
-                PRIMARY KEY (id)
-            );
-        )");
-
-        fixture.Exec(R"(INSERT INTO TestTable (name) VALUES ("a");)");
-        fixture.Check("SELECT id, g FROM TestTable ORDER BY id;", "[[1;10]]");
     }
 
     Y_UNIT_TEST(ShowCreateTable) {
@@ -4591,7 +4586,7 @@ CREATE TABLE TestTable (
         fixture.Check("SELECT k, dep, g FROM TestTable ORDER BY k;", "[[1;#;1];[2;[40];41];[3;#;1]]");
     }
 
-    Y_UNIT_TEST(CompileTimeDefaultsNonKeySerialDependency) {
+    Y_UNIT_TEST(CompileTimeDefaultsNonKeyVirtualSerialDependency) {
         auto appConfig = GeneratedColumnsAppConfig();
         appConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
 
@@ -4599,7 +4594,7 @@ CREATE TABLE TestTable (
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 dep Serial,
-                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) STORED,
+                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) VIRTUAL,
                 PRIMARY KEY (k)
             );
         )", "UPSERT INTO TestTable (k, dep) VALUES (1, 50);", appConfig);

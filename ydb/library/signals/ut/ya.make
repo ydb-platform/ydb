@@ -5,6 +5,7 @@ PEERDIR(
 )
 
 SRCS(
+    histogram_ut.cpp
     agent_ut.cpp
 )
 

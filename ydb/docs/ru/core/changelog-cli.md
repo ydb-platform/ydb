@@ -1,5 +1,115 @@
 # Список изменений {{ ydb-short-name }} CLI
 
+<<<<<<< HEAD
+=======
+## Версия 2.36.0 {#2-36-0}
+
+Дата выхода 26 ноября 2026. Для обновления до версии **2.36.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* Расширена функциональность [команд `{{ ydb-cli }} admin cluster bridge`](./reference/ydb-cli/commands/bridge/index.md).
+  * Новая команда [`rollback`](./reference/ydb-cli/commands/bridge/rollback.md) запускает откат преобразования обычного кластера в кластер в режиме bridge. Ход отката показывает `list piles`.
+  * В команду [`list`](./reference/ydb-cli/commands/bridge/list.md#views) добавлены представления `piles`, `databases` и `groups` для отслеживания синхронизации.
+  * Новая команда [`set-database-mode`](./reference/ydb-cli/commands/bridge/set-database-mode.md) переключает хранилище базы данных между режимом bridge и обычным режимом. В случае serverless-базы изменение применяется ко всей коммунальной базе.
+  * Новая команда [`provision-pile`](./reference/ydb-cli/commands/bridge/provision-pile.md) подготавливает хранилище для нового pile в работающем кластере.
+  * Новая команда [`destroy-pile`](./reference/ydb-cli/commands/bridge/destroy-pile.md) удаляет хранилище и данные отключённого pile.
+* **_(Требуется сервер v26.3.1.25+)_** [Команды `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) теперь пропускают объекты с атрибутом `__omit_backup = "true"`. [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) учитывает этот атрибут для таблиц и потоков изменений.
+* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. На исходном сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration), который по умолчанию выключен. Восстановление копии в формате Parquet [командой `import s3`](./reference/ydb-cli/export-import/import-s3.md) требует сервера назначения v26.4+ с включённым флагом `enable_import_in_parquet`. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
+
+### Улучшения
+
+* [Команда `{{ ydb-cli }} scheme rmdir --recursive`](./reference/ydb-cli/commands/dir.md#rmdir) теперь по умолчанию удаляет объекты параллельно. Опция `--in-flight` ограничивает число одновременных удалений.
+* [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) теперь быстрее выгружает колоночные таблицы. На совместимых серверах выгрузка также потребляет меньше памяти.
+* [Команда `{{ ydb-cli }} operation get`](./reference/ydb-cli/operation-get.md) теперь показывает доступные сведения о завершившихся с ошибкой операциях и по-прежнему возвращает ненулевой код завершения.
+* Команды администрирования кластера, допускающие [подключение без базы данных](./reference/ydb-cli/connect.md#connection), теперь отклоняют пути к базам данных внутри домена. Укажите в `--database` корневой домен, например `/Root`, или подключитесь без базы данных.
+
+### Исправления ошибок
+
+* При сохранении данных в файлы с опцией `--file-output-path` команды [импорта для нагрузочных тестов](./reference/ydb-cli/commands/workload/index.md) теперь пропускают завершающие операции в базе данных.
+* Исправлено падение при поиске по документации в [интерактивном AI-режиме](./reference/ydb-cli/interactive-cli-ai.md#usage).
+* **_(Требуется сервер v26.3.1.25+)_** Исходный сервер исключает потоки изменений асинхронной репликации при [экспорте в S3](./reference/ydb-cli/export-import/export-s3.md), а сервер назначения исключает их при [восстановлении из S3](./reference/ydb-cli/export-import/import-s3.md).
+
+## Версия 2.35.0 {#2-35-0}
+
+Дата выхода 30 октября 2026. Для обновления до версии **2.35.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* Добавлена поддержка рекурсивного удаления томов Solomon (KeyValue), пулов ресурсов и коллекций резервных копий с помощью [команды](./reference/ydb-cli/commands/dir.md#rmdir) `{{ ydb-cli }} scheme rmdir --recursive`.
+* Добавлена опция `--skip-storage-pool-conversion` в команду `{{ ydb-cli }} admin cluster bridge convert`, позволяющая преобразовать только статические группы хранения, оставив существующие пулы хранения и их группы в обычном режиме. Эти пулы не реплицируются в добавляемые pile до отдельного преобразования. Для использования опции в `bridge_config` необходимо задать `enable_non_uniform_storage: true`.
+* В вывод [команды](./reference/ydb-cli/commands/bridge/list.md) `{{ ydb-cli }} admin cluster bridge list` в форматах `pretty` и `json` добавлены сведения о незавершённых операциях с pile, включая ошибку последней неудачной попытки.
+* В вывод [команды](./reference/ydb-cli/commands/bridge/list.md) `{{ ydb-cli }} admin cluster bridge list` добавлена поддержка состояния pile `INACTIVE`.
+
+### Исправления ошибок
+
+* Исправлен пропуск директорий, имена которых начинаются с `~`, в [команде](./reference/ydb-cli/commands/dir.md#rmdir) `{{ ydb-cli }} scheme rmdir --recursive`.
+* Исправлен пропуск пользовательских директорий, имена которых начинаются с `~`, в [команде](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команде](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Временные директории, имена которых начинаются с `~backup_` или `export-`, по-прежнему исключаются.
+
+## Версия 2.34.0 {#2-34-0}
+
+Дата выхода 18 октября 2026. Для обновления до версии **2.34.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* Добавлена поддержка [аутентификации OpenID Connect (OIDC)](./security/authentication.md#external-idp) с готовыми токенами, учётными данными клиента или авторизацией устройства. Параметры можно задать в YAML-файле с помощью опции `--oidc-config`, опциями `--oidc-*`, через переменные окружения или профили соединения.
+* Добавлена поддержка отдельностоящих колоночных таблиц в [команду](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команду](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Если кластер не поддерживает копирование колоночных таблиц, для выгрузки требуется опция `--avoid-copy`; этот режим не гарантирует консистентный снимок данных. При восстановлении колоночных таблиц опция `--import-data` не поддерживается: вместо неё автоматически используется `--bulk-upsert`.
+* Добавлена команда `{{ ydb-cli }} admin cluster bridge convert` для преобразования обычного кластера в кластер в режиме bridge с одним pile. Преобразование необратимо. [Команда](./reference/ydb-cli/commands/bridge/list.md) `{{ ydb-cli }} admin cluster bridge list` теперь показывает, продолжается ли преобразование, в форматах вывода `pretty` и `json`.
+* Добавлена возможность повторять опцию `--pile` в [команде](./reference/ydb-cli/commands/bridge/failover.md) `{{ ydb-cli }} admin cluster bridge failover`, чтобы отключить несколько недоступных pile за одну операцию.
+* Добавлен формат вывода `--format svg` в [команду](./reference/ydb-cli/sql.md) `{{ ydb-cli }} sql` для сохранения планов запросов в SVG при использовании опций `--explain` или `--explain-analyze`.
+* Добавлена опция `--content-based-deduplication` в [команду](./reference/ydb-cli/topic-create.md) `{{ ydb-cli }} topic create` и [команду](./reference/ydb-cli/topic-alter.md) `{{ ydb-cli }} topic alter` для настройки дедупликации сообщений по содержимому.
+* Добавлена опция `--aws-sdk-log` в команды `{{ ydb-cli }} workload sqs run read|write` для включения отладочных логов AWS SDK.
+* Добавлена поддержка операции `setnotnull`, устанавливающей ограничение `NOT NULL`, в [подкомандах](./reference/ydb-cli/operation-list.md) `{{ ydb-cli }} operation`.
+
+### Улучшения
+
+* Ускорена локальная проверка селекторов YAML-конфигурации в [команде](./reference/ydb-cli/commands/configuration/cluster/replace.md) `{{ ydb-cli }} admin cluster config replace` и команде `{{ ydb-cli }} admin database config replace`.
+
+### Исправления ошибок
+
+* Исправлена ошибка [команды](./reference/ydb-cli/commands/dir.md#rmdir) `{{ ydb-cli }} scheme rmdir --recursive` при удалении директории, содержащей секреты схемы.
+* Исправлены отображение прогресса, скорости, оставшегося времени и итоговая статистика чтения в [команде](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file parquet`.
+* Исправлены ложные несовпадения с эталонными результатами для пустых опциональных значений `String` и `Utf8` в [командах](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run --check-canonical`.
+* Исправлена утечка памяти при завершении работы писателей в [командах](./reference/ydb-cli/workload-topic.md) `{{ ydb-cli }} workload topic run write|full`.
+* Исправлена ошибка восстановления значений NaN и бесконечности типов `Float` и `Double` из локальных резервных копий в [команде](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Сообщения об ошибках разбора теперь содержат файл, строку, столбец и проблемное значение.
+
+## Версия 2.33.0 {#2-33-0}
+
+Дата выхода 23 июня 2026. Для обновления до версии **2.33.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* AI-ассистент в [интерактивном режиме](./reference/ydb-cli/interactive-cli.md) `{{ ydb-cli }}` теперь умеет искать информацию в документации {{ ydb-short-name }}, что делает ответы более точными.
+
+## Версия 2.32.0 {#2-32-0}
+
+Дата выхода 22 июня 2026. Для обновления до версии **2.32.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* Добавлен AI-режим в [интерактивный режим](./reference/ydb-cli/interactive-cli.md) `{{ ydb-cli }}`. Для переключения нажмите `Ctrl+T`.
+* Добавлена команда [`{{ ydb-cli }} workload fulltext`](./reference/ydb-cli/workload-fulltext.md) для нагрузочного тестирования и оценки качества полнотекстовых индексов.
+* Добавлена команда `SET resource_pool` в [интерактивный режим](./reference/ydb-cli/interactive-cli.md) `{{ ydb-cli }}`.
+* Добавлена опция `--resource-pool` в [команду](./reference/ydb-cli/sql.md) `{{ ydb-cli }} sql`.
+* Добавлена опция `--no-consumer` в [команду](./reference/ydb-cli/topic-read.md) `{{ ydb-cli }} topic read` для чтения из топика без читателя.
+* Добавлены опции `--partition-write-speed-mps` и `--partition-write-burst-messages` в [команду](./reference/ydb-cli/topic-create.md) `{{ ydb-cli }} topic create` и [команду](./reference/ydb-cli/topic-alter.md) `{{ ydb-cli }} topic alter`.
+* Добавлена опция `--partition-max-inflight-bytes` в [команду](./reference/ydb-cli/workload-topic.md) `{{ ydb-cli }} workload topic`.
+* Добавлены опции `--codec kafka-batch`, `--batch-inner-codec`, `--batch-flush-interval`, `--batch-flush-size` и `--batch-flush-message-count` в [команды](./reference/ydb-cli/workload-topic.md) `{{ ydb-cli }} workload topic run write|full`.
+* Добавлена статистика процессорного времени (CPU time) в [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run`.
+
+### Улучшения
+
+* [Команда](./reference/ydb-cli/commands/scheme-describe.md) `{{ ydb-cli }} scheme describe` теперь выводит понятное человеку описание внешних источников данных (тип источника, расположение, способ аутентификации, база данных, свойства и время создания) вместо пустого вывода.
+
+## Версия 2.31.0 {#2-31-0}
+
+Дата выхода 20 апреля 2026. Для обновления до версии **2.31.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).
+
+### Функциональность
+
+* Добавлена опция `--stats` в [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run`, позволяющая включить сбор расширенной статистики выполнения (например, `--stats profile`).
+
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 ## Версия 2.30.0 {#2-30-0}
 
 Дата выхода 7 апреля 2026. Для обновления до версии **2.30.0** перейдите в раздел [Загрузки](downloads/ydb-cli.md).

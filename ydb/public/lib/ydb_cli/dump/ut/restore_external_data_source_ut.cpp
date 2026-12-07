@@ -81,7 +81,7 @@ public:
     }
 };
 
-void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus) {
+void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false) {
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
     const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
@@ -103,7 +103,8 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     path.MkDirs();
     TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(TStringBuilder()
         << "-- database: \"/Old\"\n"
-        << "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`\nWITH (\n"
+        << (malformedQuery ? "CREATE EXTERNAL TABLE" : "CREATE EXTERNAL DATA SOURCE")
+        << " IF NOT EXISTS `source`\nWITH (\n"
         << "  SOURCE_TYPE = 'Ydb',\n  LOCATION = 'localhost:2135',\n"
         << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
         << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
@@ -114,9 +115,12 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     const auto result = client.Restore(path.GetPath(), root,
         TRestoreSettings().RestoreACL(false).SavePartialResult(true));
     UNIT_ASSERT_VALUES_EQUAL_C(query.ForbiddenRequests.load(), 0, result.GetIssues().ToString());
-    UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), 1, result.GetIssues().ToString());
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), static_cast<EStatus>(createStatus), result.GetIssues().ToString());
-    if (createStatus != Ydb::StatusIds::SUCCESS) {
+    UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), malformedQuery ? 0 : 1, result.GetIssues().ToString());
+    const auto expectedStatus = malformedQuery ? EStatus::BAD_REQUEST : static_cast<EStatus>(createStatus);
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToString());
+    if (malformedQuery) {
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "was not found");
+    } else if (createStatus != Ydb::StatusIds::SUCCESS) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Secret is missing or inaccessible");
     }
 }
@@ -130,6 +134,10 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
                 CheckRestore(root, schemaSecret, Ydb::StatusIds::SUCCESS);
             }
         }
+    }
+
+    Y_UNIT_TEST(MalformedCreateQueryIsRejectedBeforeExecution) {
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, true);
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

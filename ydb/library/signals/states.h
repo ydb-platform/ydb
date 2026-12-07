@@ -6,10 +6,9 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/serialized_enum.h>
 
-#include <map>
+#include <deque>
 #include <memory>
 #include <mutex>
-#include <set>
 
 namespace NKikimr::NOlap::NCounters {
 
@@ -17,68 +16,64 @@ class TStateCounters: public NColumnShard::TCommonCountersOwner {
 private:
     using TBase = NColumnShard::TCommonCountersOwner;
 
+    std::once_flag VolumeRegistered;
+    NMonitoring::TDynamicCounters::TCounterPtr Volume;
+
 public:
-    const NMonitoring::TDynamicCounters::TCounterPtr Volume;
+    const NMonitoring::TDynamicCounters::TCounterPtr& GetVolume() {
+        std::call_once(VolumeRegistered, [this] {
+            Volume = GetValue("Count");
+        });
+        return Volume;
+    }
+
     const NMonitoring::TDynamicCounters::TCounterPtr Add;
     const NMonitoring::TDynamicCounters::TCounterPtr Remove;
     const NMonitoring::TDynamicCounters::TCounterPtr Duration;
 
     TStateCounters(TCommonCountersOwner& base, const TString& stateId)
         : TBase(base, "state_id", stateId)
-        , Volume(TBase::GetValue("Count"))
         , Add(TBase::GetDeriviative("Add"))
         , Remove(TBase::GetDeriviative("Remove"))
         , Duration(TBase::GetDeriviative("Duration/Us")) {
     }
 };
 
-// A state's signals are registered on its first transition, so a state never entered is not exported.
 template <class EState>
 class TStateSignalsOwner: public NColumnShard::TCommonCountersOwner {
 private:
     using TBase = NColumnShard::TCommonCountersOwner;
-    std::vector<TString> StateNames;
-    std::vector<std::once_flag> Registered;
-    std::vector<std::unique_ptr<TStateCounters>> States;
-
-    TStateCounters& GetState(const EState state) {
-        const ui32 index = (ui32)state;
-        YDB_LOG_VERIFY(index < StateNames.size(),
-            {"state", state},
-            {"size", StateNames.size()});
-        std::call_once(Registered[index], [&] {
-            States[index] = std::make_unique<TStateCounters>(*this, StateNames[index]);
-        });
-        return *States[index];
-    }
+    std::deque<TStateCounters> States;
 
 public:
     void ExchangeState(const std::optional<EState> from, const std::optional<EState> to, const std::optional<TDuration> d, const ui32 size = 1) {
         if (from) {
-            TStateCounters& state = GetState(*from);
-            state.Volume->Sub(size);
-            state.Remove->Add(size);
+            YDB_LOG_VERIFY((ui32)*from < States.size(),
+                {"from", from},
+                {"size", States.size()});
+            States[(ui32)*from].GetVolume()->Sub(size);
+            States[(ui32)*from].Remove->Add(size);
             if (d) {
-                state.Duration->Add(d->MicroSeconds());
+                States[(ui32)*from].Duration->Add(d->MicroSeconds());
             }
         }
         if (to) {
-            TStateCounters& state = GetState(*to);
-            state.Volume->Add(size);
-            state.Add->Add(size);
+            YDB_LOG_VERIFY((ui32)*to < States.size(),
+                {"to", to},
+                {"size", States.size()});
+            States[(ui32)*to].GetVolume()->Add(size);
+            States[(ui32)*to].Add->Add(size);
         }
     }
 
     TStateSignalsOwner(TCommonCountersOwner& base, const TString& stateName)
         : TBase(base, "states", stateName) {
         for (auto&& i : GetEnumAllValues<EState>()) {
-            while (StateNames.size() < (ui32)i) {
-                StateNames.emplace_back("UNDEFINED");
+            while (States.size() < (ui32)i) {
+                States.emplace_back(*this, "UNDEFINED");
             }
-            StateNames.emplace_back(::ToString(i));
+            States.emplace_back(*this, ::ToString(i));
         }
-        Registered = std::vector<std::once_flag>(StateNames.size());
-        States.resize(StateNames.size());
     }
 };
 

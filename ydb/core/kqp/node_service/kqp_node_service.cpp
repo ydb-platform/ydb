@@ -74,9 +74,7 @@ public:
         if (config.HasIteratorReadQuotaSettings()) {
             SetIteratorReadsQuotaSettings(config.GetIteratorReadQuotaSettings());
         }
-        if (config.HasWriteActorSettings()) {
-            SetWriteActorSettings(config.GetWriteActorSettings());
-        }
+        SetWriteActorSettings(config.GetWriteActorSettings());
     }
 
     void Bootstrap() {
@@ -315,9 +313,7 @@ private:
             SetIteratorReadsQuotaSettings(event.GetConfig().GetTableServiceConfig().GetIteratorReadQuotaSettings());
         }
 
-        if (event.GetConfig().GetTableServiceConfig().HasWriteActorSettings()) {
-            SetWriteActorSettings(event.GetConfig().GetTableServiceConfig().GetWriteActorSettings());
-        }
+        SetWriteActorSettings(event.GetConfig().GetTableServiceConfig().GetWriteActorSettings());
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
@@ -350,9 +346,21 @@ private:
     }
 
     void SetWriteActorSettings(const NKikimrConfig::TTableServiceConfig::TWriteActorSettings& settings) {
+        // A missing section supplies the protobuf defaults, including the retry delays.
         auto ptr = MakeIntrusive<NKikimr::NKqp::TWriteActorSettings>();
 
         ptr->InFlightMemoryLimitPerActorBytes = settings.GetInFlightMemoryLimitPerActorBytes();
+
+        ptr->EnableDataShardWritePayloadLimit = settings.GetEnableDataShardWritePayloadLimit();
+        const ui64 payloadLimit = settings.GetDataShardMaxWritePayloadBytes();
+        if (payloadLimit && payloadLimit < 64_MB) {
+            // An invalid update must not silently disable an active limit.
+            ptr->DataShardMaxWritePayloadBytes = GetWriteActorSettings().DataShardMaxWritePayloadBytes;
+            YDB_LOG_ERROR("DataShardMaxWritePayloadBytes must be zero or at least 64 MiB; keeping the current limit",
+                {"marker", "KQPNS"}, {"configuredBytes", payloadLimit}, {"currentBytes", ptr->DataShardMaxWritePayloadBytes});
+        } else {
+            ptr->DataShardMaxWritePayloadBytes = payloadLimit;
+        }
 
         ui64 configuredMaxOperationBytes = settings.GetColumnShardMaxOperationBytes();
         if (configuredMaxOperationBytes < 1_MB || configuredMaxOperationBytes > 1_GB) {

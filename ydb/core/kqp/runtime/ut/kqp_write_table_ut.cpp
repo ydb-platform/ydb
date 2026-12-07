@@ -9,8 +9,11 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+#include <initializer_list>
 #include <memory>
 #include <queue>
+#include <utility>
 
 namespace {
 
@@ -46,10 +49,14 @@ public:
         Controller->OnPartitioningChanged(std::make_shared<TPartitioning>(MakeSingleShardPartitions()));
     }
 
-    // Opens the token, writes a single row (a single message round on the shard),
-    // closes the token and flushes the batch to the shard.
     void WriteRound(const ui64 key, const ui64 value, const IShardedWriteController::TWriteToken token,
             bool flush = true) {
+        WriteRows({{key, value}}, token, flush);
+    }
+
+    // Keep the rows under one token so a flush can put them in the same CELLVEC.
+    void WriteRows(std::initializer_list<std::pair<ui64, ui64>> rows,
+            IShardedWriteController::TWriteToken token, bool flush = true) {
         TVector<NKikimrKqp::TKqpColumnMetadataProto> keyColumns;
         keyColumns.push_back(MakeColumn("key", 1, NScheme::NTypeIds::Uint64));
 
@@ -67,9 +74,11 @@ public:
             /* mvccSnapshot */ std::nullopt);
 
         auto batcher = CreateRowsBatcher(/* columnsCount */ 2, Alloc);
-        batcher->AddCell(TCell::Make(key));
-        batcher->AddCell(TCell::Make(value));
-        batcher->AddRow();
+        for (const auto& [key, value] : rows) {
+            batcher->AddCell(TCell::Make(key));
+            batcher->AddCell(TCell::Make(value));
+            batcher->AddRow();
+        }
         Controller->Write(token, batcher->Flush());
         if (!flush) {
             return;
@@ -148,6 +157,390 @@ IShardedWriteController::TMessageMetadata MetadataWithCookie(const ui64 cookie) 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpWriteTable) {
+    Y_UNIT_TEST_F(MultiRowCellVecFitsExactlyAtPayloadLimit, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        // Two matrices share the limit: (6 + 2 * 24) bytes for two rows and (6 + 24) for one.
+        settings.DataShardMaxWritePayloadBytes = 84;
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{TestShardId, std::nullopt}});
+        WriteRows({{1, 10}, {2, 20}}, 1);
+        WriteRound(3, 30, 2);
+        WriteRound(4, 40, 3);
+
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{TestShardId});
+        auto first = Capture(TestShardId);
+        UNIT_ASSERT_VALUES_EQUAL(first->Record.OperationsSize(), 2);
+        Check(*first, 0, {}, 1, {1, 2});
+        Check(*first, 1, {}, 2, {3});
+        const auto twoRowBytes = first->GetPayload(first->Record.GetOperations(0).GetPayloadIndex()).GetSize();
+        const auto oneRowBytes = first->GetPayload(first->Record.GetOperations(1).GetPayloadIndex()).GetSize();
+        UNIT_ASSERT_VALUES_EQUAL(twoRowBytes + oneRowBytes, settings.DataShardMaxWritePayloadBytes);
+
+        const auto firstCookie = Controller->AllocateMessageCookie(TestShardId);
+        Controller->OnMessageSent(TestShardId, firstCookie);
+        UNIT_ASSERT(Controller->GetPendingFlushShards().empty());
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(TestShardId, firstCookie).HasNextData);
+        auto last = Capture(TestShardId);
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.OperationsSize(), 1);
+        Check(*last, 0, {}, 3, {4});
+        const auto lastCookie = Controller->AllocateMessageCookie(TestShardId);
+        Controller->OnMessageSent(TestShardId, lastCookie);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(TestShardId, lastCookie).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(PayloadLimitDrainsOnlyTheSelectedFlush, TAncestorsControllerFixture) {
+        // Each two-Uint64 operation serializes to 6 + 2 * (4 + 8) bytes.
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 60;
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, 50}, {2, std::nullopt}});
+        for (ui64 key = 1; key <= 5; ++key) {
+            WriteRound(key, key, key);
+        }
+        WriteRound(51, 51, 51);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true).size(), 2);
+
+        auto send = [&](ui64 shard, std::initializer_list<ui64> keys, ui64 firstWsn) {
+            auto ev = Capture(shard);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Record.OperationsSize(), keys.size());
+            NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(*ev);
+            size_t bytes = 0;
+            size_t i = 0;
+            for (ui64 key : keys) {
+                Check(*ev, i, {}, firstWsn + i, {key});
+                bytes += reader.GetDataFromPayload(ev->Record.GetOperations(i++).GetPayloadIndex()).size();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(bytes, 30 * keys.size());
+            UNIT_ASSERT(bytes <= settings.DataShardMaxWritePayloadBytes);
+            const auto cookie = Controller->AllocateMessageCookie(shard);
+            Controller->OnMessageSent(shard, cookie);
+            return cookie;
+        };
+        const auto first = send(1, {1, 2}, 1);
+        const auto other = send(2, {51}, 1);
+        WriteRound(6, 6, 6);
+        const auto retry = send(1, {1, 2}, 1);
+        UNIT_ASSERT(IsSupersededWriteResult(first, Controller->GetMessageMetadata(1)));
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(2, other).IsShardEmpty);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, retry).HasNextData);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, send(1, {3, 4}, 3)).HasNextData);
+        const auto tail = Controller->OnMessageAcknowledged(1, send(1, {5}, 5));
+        UNIT_ASSERT(!tail.HasNextData);
+        UNIT_ASSERT(!tail.IsShardEmpty);
+        UNIT_ASSERT(!Controller->GetMessageMetadata(1));
+        Controller->AddCoveringMessages();
+        Controller->Close();
+        auto finalShards = Controller->StartFlush(/*limitPayload=*/false);
+        std::sort(finalShards.begin(), finalShards.end());
+        UNIT_ASSERT_VALUES_EQUAL(finalShards, (TVector<ui64>{1, 2}));
+        for (ui64 shard : finalShards) {
+            const auto final = Controller->PrepareMessageMetadata(shard);
+            UNIT_ASSERT(final.IsFinal);
+            NEvents::TDataEvents::TEvWrite write(NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+            Controller->SerializeMessageToPayload(shard, write, /*isFinalPrepareOrCommit=*/true);
+            // Both shards get a covering marker. Only shard 1 still has data to serialize.
+            UNIT_ASSERT_VALUES_EQUAL(final.OperationsCount, write.Record.OperationsSize() + 1);
+            UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), shard == 1 ? 1 : 0);
+            if (shard == 1) {
+                NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(write);
+                const TSerializedCellMatrix matrix(reader.GetDataFromPayload(write.Record.GetOperations(0).GetPayloadIndex()));
+                UNIT_ASSERT_VALUES_EQUAL(matrix.GetRowCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(matrix.GetCell(0, 0).AsValue<ui64>(), 6);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(CommitFlushFinishesSelectedPortionsBeforeUnrestrictedTail, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 30; // One two-Uint64 operation.
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        WriteRound(1, 1, 1);
+        WriteRound(2, 2, 2);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+        auto send = [&](ui32 count) {
+            UNIT_ASSERT_VALUES_EQUAL(Capture(1)->Record.OperationsSize(), count);
+            const auto cookie = Controller->AllocateMessageCookie(1);
+            Controller->OnMessageSent(1, cookie);
+            return cookie;
+        };
+        const auto first = send(1);
+        WriteRound(3, 3, 3);
+        WriteRound(4, 4, 4);
+        UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/false).empty());
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, first).HasNextData);
+        UNIT_ASSERT(!Controller->OnMessageAcknowledged(1, send(1)).HasNextData);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, send(2)).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(ResolveResumesSelectedPortionsOnly, TAncestorsControllerFixture) {
+        for (const bool replaceShard : {false, true}) {
+            TShardedWriteControllerSettings settings;
+            settings.DataShardMaxWritePayloadBytes = 60; // Two one-row matrices.
+            settings.EnableWriteSeqNum = true;
+            settings.WriterIndex = 7;
+            Controller = CreateShardedWriteController(settings, Alloc);
+            SetPartitions({{1, 50}, {2, std::nullopt}});
+            for (ui64 key : {1, 2, 3}) {
+                WriteRound(key, key, key);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+            UNIT_ASSERT_VALUES_EQUAL(Capture(1)->Record.OperationsSize(), 2);
+            Controller->OnMessageSent(1, Controller->AllocateMessageCookie(1));
+            Controller->DeferRetryUntilResolve(1);
+            // Both the queued row and the row still in the serializer arrived after the trigger.
+            WriteRound(4, 4, 4);
+            WriteRound(51, 51, 51, /*flush=*/false);
+            const ui64 dest = replaceShard ? 3 : 1;
+            SetPartitions({{dest, 50}, {2, std::nullopt}});
+            Reroute();
+            const TVector<ui64> ancestors = replaceShard ? TVector<ui64>{1} : TVector<ui64>{};
+            UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingFlushShards(), TVector<ui64>{dest});
+            auto retry = Capture(dest);
+            UNIT_ASSERT_VALUES_EQUAL(retry->Record.OperationsSize(), 2);
+            Check(*retry, 0, ancestors, 1, {1});
+            Check(*retry, 1, ancestors, 2, {2});
+            auto ack = [&] {
+                const auto cookie = Controller->AllocateMessageCookie(dest);
+                Controller->OnMessageSent(dest, cookie);
+                return Controller->OnMessageAcknowledged(dest, cookie);
+            };
+            UNIT_ASSERT(ack().HasNextData);
+            auto last = Capture(dest);
+            UNIT_ASSERT_VALUES_EQUAL(last->Record.OperationsSize(), 1);
+            Check(*last, 0, ancestors, 3, {3});
+            UNIT_ASSERT(!ack().HasNextData);
+            UNIT_ASSERT(Controller->GetPendingFlushShards().empty());
+            UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true).size(), 2);
+            Check(*Capture(dest), 0, ancestors, 4, {4});
+            Check(*Capture(2), 0, {}, 1, {51});
+        }
+    }
+
+    Y_UNIT_TEST_F(MergePreservesOutstandingWriteOnIndependentShard, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 60; // Both source shards' operations fit after the merge.
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, 25}, {2, 50}, {3, std::nullopt}});
+        WriteRound(10, 10, 1);
+        WriteRound(30, 30, 2);
+        WriteRound(60, 60, 3);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true).size(), 3);
+        auto send = [&](ui64 shard, const TVector<ui64>& ancestors, ui64 wsn, ui64 key) {
+            auto ev = Capture(shard);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Record.OperationsSize(), 1);
+            Check(*ev, 0, ancestors, wsn, {key});
+            const auto cookie = Controller->AllocateMessageCookie(shard);
+            Controller->OnMessageSent(shard, cookie);
+            return cookie;
+        };
+        send(1, {}, 1, 10);
+        send(2, {}, 1, 30);
+        const auto independentCookie = send(3, {}, 1, 60);
+        WriteRound(61, 61, 4);
+
+        // Shards 1 and 2 merge into a new tablet. Shard 3 keeps its range and its outstanding WRITE.
+        Controller->DeferRetryUntilResolve(1);
+        SetPartitions({{4, 50}, {3, std::nullopt}});
+        Reroute();
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingFlushShards(), TVector<ui64>{4});
+        auto merged = Capture(4);
+        UNIT_ASSERT_VALUES_EQUAL(merged->Record.OperationsSize(), 2);
+        THashSet<ui64> sources;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& op = merged->Record.GetOperations(i);
+            UNIT_ASSERT_VALUES_EQUAL(op.AncestorsSize(), 1);
+            const ui64 source = op.GetAncestors(0);
+            Check(*merged, i, {source}, 1, {source == 1 ? 10u : 30u});
+            sources.insert(source);
+        }
+        UNIT_ASSERT(sources.contains(1) && sources.contains(2));
+        const auto cookie = Controller->AllocateMessageCookie(4);
+        Controller->OnMessageSent(4, cookie);
+        UNIT_ASSERT(Controller->GetPendingFlushShards().empty());
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(4, cookie).IsShardEmpty);
+
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetMessageMetadata(3)->Cookie, independentCookie);
+        const auto ack = Controller->OnMessageAcknowledged(3, independentCookie);
+        UNIT_ASSERT(!ack.IsShardEmpty);
+        UNIT_ASSERT(!ack.HasNextData);
+        UNIT_ASSERT(Controller->GetPendingFlushShards().empty());
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{3});
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(3, send(3, {}, 2, 61)).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(OverlappingFlushesPackTheRemainingOperationsTogether, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 60; // Two one-row operations.
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        for (ui64 key : {1, 2, 3}) {
+            WriteRound(key, key, key);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+        UNIT_ASSERT_VALUES_EQUAL(Capture(1)->Record.OperationsSize(), 2);
+        const auto first = Controller->AllocateMessageCookie(1);
+        Controller->OnMessageSent(1, first);
+
+        WriteRound(4, 4, 4);
+        UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/true).empty());
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, first).HasNextData);
+        auto tail = Capture(1);
+        UNIT_ASSERT_VALUES_EQUAL(tail->Record.OperationsSize(), 2);
+        Check(*tail, 0, {}, 3, {3});
+        Check(*tail, 1, {}, 4, {4});
+        const auto cookie = Controller->AllocateMessageCookie(1);
+        Controller->OnMessageSent(1, cookie);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(1, cookie).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(SplitPacksSelectedOperationsByFragmentSize, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 60;
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        for (ui64 key : {10, 20, 30, 40}) {
+            WriteRound(key, key, key);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+        UNIT_ASSERT_VALUES_EQUAL(Capture(1)->Record.OperationsSize(), 2);
+        Controller->OnMessageSent(1, Controller->AllocateMessageCookie(1));
+        SetPartitions({{2, 15}, {3, std::nullopt}});
+        Reroute();
+        auto send = [&](ui64 shard, ui64 firstWsn, ui64 lastWsn) {
+            auto ev = Capture(shard);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Record.OperationsSize(), lastWsn - firstWsn + 1);
+            for (ui64 wsn = firstWsn; wsn <= lastWsn; ++wsn) {
+                TVector<ui64> keys;
+                const ui64 key = wsn * 10;
+                if ((key < 15 ? 2u : 3u) == shard) {
+                    keys.push_back(key);
+                }
+                Check(*ev, wsn - firstWsn, {1}, wsn, keys);
+            }
+            const auto cookie = Controller->AllocateMessageCookie(shard);
+            Controller->OnMessageSent(shard, cookie);
+            return Controller->OnMessageAcknowledged(shard, cookie);
+        };
+        // A row takes 30 bytes and an empty fragment 6. The left shard fits 30+6+6+6,
+        // while the right shard sends 6+30 followed by 30+30.
+        UNIT_ASSERT(send(2, 1, 4).IsShardEmpty);
+        UNIT_ASSERT(send(3, 1, 2).HasNextData);
+        UNIT_ASSERT(send(3, 3, 4).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(MergeKeepsUnselectedTailsForNextFlush, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 36; // 30 bytes for the row and 6 for its empty sibling.
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        WriteRound(10, 10, 1);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+        UNIT_ASSERT_VALUES_EQUAL(Capture(1)->Record.OperationsSize(), 1);
+        Controller->OnMessageSent(1, Controller->AllocateMessageCookie(1));
+        WriteRound(20, 20, 2);
+
+        SetPartitions({{2, 15}, {3, std::nullopt}});
+        Reroute();
+        for (ui64 child : {2, 3}) {
+            auto meta = Controller->PrepareMessageMetadata(child);
+            UNIT_ASSERT_VALUES_EQUAL(meta.OperationsCount, 1);
+            Controller->OnMessageSent(child, Controller->AllocateMessageCookie(child));
+        }
+        SetPartitions({{4, std::nullopt}});
+        Reroute();
+        auto merged = Capture(4);
+        UNIT_ASSERT_VALUES_EQUAL(merged->Record.OperationsSize(), 2);
+        THashSet<ui64> branches;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto child = merged->Record.GetOperations(i).GetAncestors(1);
+            UNIT_ASSERT(branches.insert(child).second);
+            Check(*merged, i, {1, child}, 1, child == 2 ? TVector<ui64>{10} : TVector<ui64>{});
+        }
+        UNIT_ASSERT(branches.contains(2) && branches.contains(3));
+        const auto cookie = Controller->AllocateMessageCookie(4);
+        Controller->OnMessageSent(4, cookie);
+        const auto ack = Controller->OnMessageAcknowledged(4, cookie);
+        UNIT_ASSERT(!ack.HasNextData);
+        UNIT_ASSERT(!ack.IsShardEmpty);
+        UNIT_ASSERT(Controller->GetPendingFlushShards().empty());
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{4});
+        auto tail = Capture(4);
+        UNIT_ASSERT_VALUES_EQUAL(tail->Record.OperationsSize(), 2);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto child = tail->Record.GetOperations(i).GetAncestors(1);
+            UNIT_ASSERT_VALUES_EQUAL(branches.erase(child), 1);
+            Check(*tail, i, {1, child}, 2, child == 3 ? TVector<ui64>{20} : TVector<ui64>{});
+        }
+        const auto tailCookie = Controller->AllocateMessageCookie(4);
+        Controller->OnMessageSent(4, tailCookie);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(4, tailCookie).IsShardEmpty);
+    }
+
+    Y_UNIT_TEST_F(MergeSplitsReplayOperationsAtPayloadLimit, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 30;
+        settings.EnableWriteSeqNum = true;
+        settings.WriterIndex = 7;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        WriteRound(10, 10, 1);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
+        Capture(1);
+        Controller->OnMessageSent(1, Controller->AllocateMessageCookie(1));
+
+        SetPartitions({{2, 15}, {3, std::nullopt}});
+        Reroute();
+        for (ui64 child : {2, 3}) {
+            Capture(child);
+            Controller->OnMessageSent(child, Controller->AllocateMessageCookie(child));
+        }
+        // Both replies were lost. The merged shard needs a 30-byte operation for
+        // the branch containing the row and a 6-byte operation for its empty sibling.
+        SetPartitions({{4, std::nullopt}});
+        Reroute();
+        THashSet<ui64> branches;
+        for (size_t message = 0; message < 2; ++message) {
+            auto ev = Capture(4);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Record.OperationsSize(), 1);
+            const auto& op = ev->Record.GetOperations(0);
+            const ui64 child = op.GetAncestors(1);
+            UNIT_ASSERT(branches.insert(child).second);
+            Check(*ev, 0, {1, child}, 1, child == 2 ? TVector<ui64>{10} : TVector<ui64>{});
+            NEvWrite::TPayloadReader<NEvents::TDataEvents::TEvWrite> reader(*ev);
+            UNIT_ASSERT_VALUES_EQUAL(reader.GetDataFromPayload(op.GetPayloadIndex()).size(), child == 2 ? 30 : 6);
+            const auto cookie = Controller->AllocateMessageCookie(4);
+            Controller->OnMessageSent(4, cookie);
+            // An overlapping flush cannot send the next operation before this reply.
+            UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/true).empty());
+            const auto ack = Controller->OnMessageAcknowledged(4, cookie);
+            UNIT_ASSERT_VALUES_EQUAL(ack.HasNextData, message == 0);
+        }
+        UNIT_ASSERT(branches.contains(2) && branches.contains(3));
+        UNIT_ASSERT(Controller->IsEmpty());
+    }
+
+    Y_UNIT_TEST_F(IndivisibleRowExceedsPayloadLimit, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 29;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{1, std::nullopt}});
+        WriteRound(1, 1, 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Controller->StartFlush(/*limitPayload=*/true), TDataShardRowTooLarge, "requires 30 bytes");
+    }
+
     Y_UNIT_TEST_F(ReroutePreservesOversizedRow, TAncestorsControllerFixture) {
         const TString value(9 * 1024 * 1024, 'x');
         for (const bool enableWriteSeqNum : {false, true}) {
@@ -411,24 +804,24 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         UNIT_ASSERT(deferred.WaitingForResolve);
         UNIT_ASSERT_VALUES_EQUAL(deferred.Cookie, originalCookie);
         UNIT_ASSERT_VALUES_EQUAL(deferred.SendAttempts, 1);
-        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+        UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/true).empty());
 
         WriteRound(20, 200, 1);
         WriteRound(60, 600, 2);
-        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{2});
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{2});
         Check(*Capture(2), 0, {}, 1, {60});
         const auto secondShardCookie = Controller->AllocateMessageCookie(2);
         Controller->OnMessageSent(2, secondShardCookie);
         UNIT_ASSERT(Controller->OnMessageAcknowledged(2, secondShardCookie).IsShardEmpty);
 
         UNIT_ASSERT(!Controller->OnMessageAcknowledged(1, originalCookie).IsShardEmpty);
-        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+        UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/true).empty());
         const auto waiting = Controller->PrepareMessageMetadata(1);
         UNIT_ASSERT(waiting.WaitingForResolve);
         UNIT_ASSERT_VALUES_EQUAL(waiting.OperationsCount, 0);
 
         SetPartitions({{1, 50}, {2, std::nullopt}});
-        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{1});
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{1});
         Check(*Capture(1), 0, {}, 2, {20});
     }
 
@@ -445,11 +838,11 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
             Controller->OnMessageSent(id, cookie);
             return cookie;
         };
-        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true).size(), 2);
         const auto first = send(TestShardId);
-        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{TestShardId + 1});
+        UNIT_ASSERT_VALUES_EQUAL(Controller->StartFlush(/*limitPayload=*/true), TVector<ui64>{TestShardId + 1});
         const auto second = send(TestShardId + 1);
-        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+        UNIT_ASSERT(Controller->StartFlush(/*limitPayload=*/true).empty());
         const auto beforeAck = Controller->GetMemory();
         auto ack = Controller->OnMessageAcknowledged(TestShardId + 1, second);
         UNIT_ASSERT(ack.IsShardEmpty);

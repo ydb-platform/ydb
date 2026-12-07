@@ -1,8 +1,10 @@
 #include "kqp_write_table.h"
 
+#include <algorithm>
 #include <unordered_set>
 #include <utility>
 
+#include <util/generic/cast.h>
 #include <util/generic/size_literals.h>
 #include <util/generic/yexception.h>
 #include <ydb/core/base/fulltext.h>
@@ -197,6 +199,11 @@ private:
 };
 
 
+// A CELLVEC matrix stores the cell vector body of each row under one matrix header.
+ui64 SerializedRowBodySize(TConstArrayRef<TCell> row) {
+    return TSerializedCellVec::SerializedSize(row) - sizeof(ui16);
+}
+
 class TRowBatch : public IDataBatch {
 public:
     TString SerializeToString() const override {
@@ -256,19 +263,15 @@ public:
         return OffloadedAlloc->Attached();
     }
 
-    TRowBatch(
-        TOwnedCellVecBatch&& rows,
-        TOffloadedPoolAllocatorPtr offloadedAlloc)
-            : OffloadedAlloc(std::move(offloadedAlloc))
-            , Rows(std::move(rows)) {
-        SerializedMemory = GetCellMatrixHeaderSize();
-        Memory = 0;
-        for (const auto& row : Rows) {
-            YDB_LOG_ENSURE(row.size() == Rows.front().size());
-            const auto size = EstimateSize(row);
-            SerializedMemory += GetCellHeaderSize() * row.size() + size;
-            Memory += size;
-        }
+    explicit TRowBatch(const TOffloadedPoolAllocatorPtr& alloc)
+        : TRowBatch(TOwnedCellVecBatch(alloc->CreateMemoryPool()), alloc, 0, GetCellMatrixHeaderSize()) {
+    }
+
+    TRowBatch(TOwnedCellVecBatch&& rows, TOffloadedPoolAllocatorPtr alloc, i64 memory, i64 serializedMemory)
+        : OffloadedAlloc(std::move(alloc))
+        , Rows(std::move(rows))
+        , SerializedMemory(serializedMemory)
+        , Memory(memory) {
     }
 
     const TOwnedCellVecBatch& GetRows() const {
@@ -634,49 +637,36 @@ private:
 
 class TRowsBatcher {
     class TBatch {
-    private:
-        i64 Memory;
-        i64 MemorySerialized;
-        TOffloadedPoolAllocatorPtr Alloc;
-        TOwnedCellVecBatch Rows;
-
-        TOwnedCellVecBatch Extract() {
-            Memory = 0;
-            MemorySerialized = 0;
-            return std::move(Rows);
-        }
-
     public:
-        TBatch(std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc)
-            : Memory(0)
-            , MemorySerialized(GetCellMatrixHeaderSize())
-            , Alloc(CreateOffloadedPoolAllocator(std::move(alloc)))
+        explicit TBatch(const std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc>& alloc)
+            : Alloc(CreateOffloadedPoolAllocator(alloc))
             , Rows(Alloc->CreateMemoryPool()) {
         }
 
+        // The operation batching target includes in-memory cells. PayloadBytes tracks the wire size.
+        i64 EstimateSizeWith(TConstArrayRef<TCell> row) const {
+            return GetCellMatrixHeaderSize() + Memory + EstimateSize(row)
+                + GetCellHeaderSize() * row.size() * (Rows.Size() + 1);
+        }
+
         i64 AddRow(TConstArrayRef<TCell> row) {
-            const i64 memory = EstimateSize(row);
-            const i64 memorySerialized = memory + GetCellHeaderSize() * row.size();
-
+            const ui64 rowBytes = SerializedRowBodySize(row);
+            const i64 memory = Rows.Append(row);
             Memory += memory;
-            MemorySerialized += memorySerialized;
-
-            Rows.Append(row);
-
+            PayloadBytes += rowBytes;
             return memory;
         }
 
-        i64 GetMemorySerialized() {
-            return MemorySerialized;
-        }
-
-        i64 GetMemory() {
-            return Memory;
-        }
-
         IDataBatchPtr Build() {
-            return MakeIntrusive<TRowBatch>(Extract(), std::move(Alloc));
+            return MakeIntrusive<TRowBatch>(std::move(Rows), std::move(Alloc),
+                Memory, SafeIntegerCast<i64>(PayloadBytes));
         }
+
+    private:
+        TOffloadedPoolAllocatorPtr Alloc;
+        TOwnedCellVecBatch Rows;
+        i64 Memory = 0;
+        ui64 PayloadBytes = GetCellMatrixHeaderSize();
     };
 
 public:
@@ -696,27 +686,23 @@ public:
     IDataBatchPtr Flush() {
         if (Batches.empty()) {
             // A lookup or projection can produce a valid batch with zero rows.
-            auto poolAlloc = CreateOffloadedPoolAllocator(Alloc);
-            return MakeIntrusive<TRowBatch>(TOwnedCellVecBatch(poolAlloc->CreateMemoryPool()), poolAlloc);
+            return MakeIntrusive<TRowBatch>(CreateOffloadedPoolAllocator(Alloc));
         }
-
         YDB_LOG_ENSURE(MaxBytesPerBatch || Batches.size() == 1);
-        Memory -= Batches.front()->GetMemory();
-        auto batch = Batches.front()->Build();
+        auto result = Batches.front()->Build();
+        Memory -= result->GetMemory();
         Batches.pop_front();
-        return batch;
+        return result;
     }
 
     i64 AddRow(TConstArrayRef<TCell> row) {
-        const i64 newMemory = EstimateSize(row);
-        const i64 newMemorySerialized = newMemory + GetCellHeaderSize() * ColumnCount;
-        if (Batches.empty() || (MaxBytesPerBatch && newMemorySerialized + Batches.back()->GetMemorySerialized() > *MaxBytesPerBatch)) {
+        YDB_LOG_ENSURE(row.size() == ColumnCount);
+        if (Batches.empty() || (MaxBytesPerBatch && Batches.back()->EstimateSizeWith(row) > *MaxBytesPerBatch)) {
             Batches.emplace_back(std::make_unique<TBatch>(Alloc));
         }
-
-        YDB_LOG_ENSURE(newMemory == Batches.back()->AddRow(std::move(row)));
-        Memory += newMemory;
-        return newMemory;
+        const i64 memory = Batches.back()->AddRow(row);
+        Memory += memory;
+        return memory;
     }
 
     i64 GetMemory() const {
@@ -1526,6 +1512,8 @@ struct TBatchWithMetadata {
     // (empty) batches have no snapshot.
     std::optional<NKikimrDataEvents::TMvccSnapshot> MvccSnapshot;
     ui64 WriteSeqNum = 0;
+    // Rerouted fragments belong to the active flush only if their source batch was selected.
+    bool SelectedForFlush = false;
     // Previous routing destinations, including ones the batch was never sent to.
     TVector<ui64> Ancestors;
     // Responsibility range of this fragment; reroute can only narrow it.
@@ -1572,18 +1560,46 @@ public:
             return Closed;
         }
 
-        void MakeNextBatches(std::optional<ui64> maxCount) {
-            YDB_LOG_ENSURE(BatchesInFlight == 0);
-            YDB_LOG_ENSURE(!IsEmpty());
-
-            // For columnshard batch can be slightly larger than the limit.
-            while ((!maxCount || BatchesInFlight < *maxCount)
-                    && BatchesInFlight < Batches.size()) {
-                ++BatchesInFlight;
+        void StartFlush(ui64 maxPayloadBytes) {
+            for (; BatchesToFlush < Batches.size(); ++BatchesToFlush) {
+                auto& batch = Batches[BatchesToFlush];
+                YDB_LOG_ENSURE(batch.Data && !batch.SelectedForFlush);
+                // The operation batching target is below the minimum flush limit. Only
+                // a single indivisible row can exceed that limit. Commit has no such limit.
+                const ui64 bytes = batch.GetSerializedMemory();
+                if (bytes > maxPayloadBytes) {
+                    ythrow TDataShardRowTooLarge() << "Serialized row requires " << bytes
+                        << " bytes, exceeding DataShardMaxWritePayloadBytes of " << maxPayloadBytes;
+                }
+                batch.SelectedForFlush = true;
             }
-            YDB_LOG_ENSURE(BatchesInFlight != 0);
-            YDB_LOG_ENSURE(BatchesInFlight == Batches.size()
-                || (maxCount && BatchesInFlight >= *maxCount));
+        }
+
+        size_t CountMessageBatches(ui64 bytesLeft) const {
+            size_t index = 0;
+            for (; index < BatchesToFlush; ++index) {
+                const ui64 bytes = Batches[index].GetSerializedMemory();
+                if (bytes > bytesLeft) {
+                    break;
+                }
+                bytesLeft -= bytes;
+            }
+            YDB_LOG_ENSURE(index > 0);
+            return index;
+        }
+
+        void MakeNextBatches(bool isOlap, ui64 maxPayloadBytes) {
+            YDB_LOG_ENSURE(!BatchesInFlight && !Batches.empty());
+            if (BatchesToFlush) {
+                YDB_LOG_ENSURE(maxPayloadBytes && !isOlap);
+                BatchesInFlight = CountMessageBatches(maxPayloadBytes);
+            } else {
+                BatchesInFlight = isOlap ? 1 : Batches.size();
+            }
+        }
+
+        bool HasBatchesToFlush() const {
+            return BatchesToFlush != 0;
         }
 
         TBatchWithMetadata& GetBatch(size_t index) {
@@ -1611,6 +1627,10 @@ public:
                 Batches.pop_front();
             }
 
+            if (BatchesToFlush) {
+                YDB_LOG_ENSURE(BatchesInFlight <= BatchesToFlush);
+                BatchesToFlush -= BatchesInFlight;
+            }
             AdvanceCookie();
             ResetSendAttempts();
             BatchesInFlight = 0;
@@ -1620,6 +1640,7 @@ public:
 
         void PushBatch(TBatchWithMetadata&& batch) {
             YDB_LOG_ENSURE(!IsClosed());
+            YDB_LOG_ENSURE(!batch.SelectedForFlush);
             if (Batches.empty() && !WaitingForResolve) {
                 PendingShards.insert(ShardId);
             }
@@ -1629,19 +1650,27 @@ public:
         }
 
         void PushReroutedBatches(std::vector<TBatchWithMetadata>&& batches) {
-            // All incoming batches are ancestor operations. Preserve each source's
-            // FIFO while placing them before the destination's current operations.
+            // Place incoming ancestors before current operations, preserving each source's FIFO.
             auto pos = std::find_if(Batches.begin(), Batches.end(), [](const auto& batch) {
                 return batch.Ancestors.empty();
             });
+            bool hasSelectedBatches = HasBatchesToFlush();
             for (const auto& batch : batches) {
                 Memory += batch.GetMemory();
                 ++PendingBatches;
+                hasSelectedBatches |= batch.SelectedForFlush;
             }
-            // TODO: check if we really need it? Maybe order is already guaranteed?
             Batches.insert(pos, std::make_move_iterator(batches.begin()), std::make_move_iterator(batches.end()));
-            // Any prepared message is superseded. The next send must include the
-            // complete transferred tail, and old replies must not acknowledge it.
+            if (hasSelectedBatches) {
+                // The buffered writer installs the transferred queues before sending to a new destination.
+                YDB_LOG_ENSURE(!BatchesInFlight);
+                // Each source contributes a selected prefix followed by an unselected tail.
+                // Resume the union of those prefixes before any newly buffered work.
+                auto tail = std::stable_partition(Batches.begin(), Batches.end(),
+                    [](const auto& batch) { return batch.SelectedForFlush; });
+                BatchesToFlush = tail - Batches.begin();
+            }
+            // A reply to a superseded request cannot acknowledge this new queue.
             BatchesInFlight = 0;
             ResetSendAttempts();
             AdvanceCookie();
@@ -1719,6 +1748,8 @@ public:
         bool WaitingForResolve = false;
         ui64 OverloadSeqNo = 1;
         size_t BatchesInFlight = 0;
+        // Includes in-flight batches. Appending more data cannot extend an existing flush.
+        size_t BatchesToFlush = 0;
     };
 
     TShardInfo& GetShard(const ui64 shard) {
@@ -1742,8 +1773,8 @@ public:
         return shardInfo->AllocateMessageCookie();
     }
 
-    TVector<ui64> GetPendingShardIds() const {
-        return {PendingShards.begin(), PendingShards.end()};
+    const std::unordered_set<ui64>& GetPendingShardIds() const {
+        return PendingShards;
     }
 
     void DeferRetryUntilResolve(ui64 shardId) {
@@ -1900,6 +1931,7 @@ public:
         const auto wasClosed = ShardsInfo.Reopen();
         THashMap<ui64, std::vector<TBatchWithMetadata>> reroutedBatches;
         for (const ui64 shardId : deletedShards) {
+            ShardsWithNotSelectedForFlushBatches.erase(shardId);
             auto batches = ShardsInfo.ExtractShard(shardId);
             for (auto& batch : batches) {
                 YDB_LOG_ENSURE(batch.Data);
@@ -1910,6 +1942,7 @@ public:
                 auto pushReroutedBatch = [&](const ui64 destShardId, IDataBatchPtr&& data,
                         std::optional<TOwnedTableRange> range) {
                     auto& destShardInfo = ShardsInfo.GetShard(destShardId);
+                    MarkShardWithNotSelectedForFlushBatches(destShardId);
                     TBatchWithMetadata fragment{
                         .Token = batch.Token,
                         .OperationType = batch.OperationType,
@@ -1919,6 +1952,7 @@ public:
                         .MvccSnapshot = batch.MvccSnapshot,
                         // A destination's current counter is independent of rerouted chains.
                         .WriteSeqNum = Settings.EnableWriteSeqNum ? batch.WriteSeqNum : destShardInfo.AllocateWriteSeqNum(),
+                        .SelectedForFlush = batch.SelectedForFlush,
                         .Ancestors = batch.Ancestors,
                         .FragmentRange = std::move(range),
                     };
@@ -1953,9 +1987,7 @@ public:
                             dataByShard.erase(it);
                         } else {
                             // Empty fragments advance this branch on every covering shard.
-                            auto poolAlloc = CreateOffloadedPoolAllocator(Alloc);
-                            data = MakeIntrusive<TRowBatch>(
-                                TOwnedCellVecBatch(poolAlloc->CreateMemoryPool()), poolAlloc);
+                            data = MakeIntrusive<TRowBatch>(CreateOffloadedPoolAllocator(Alloc));
                         }
                         pushReroutedBatch(intersection.ShardId, std::move(data), std::move(intersection.TableRange));
                     }
@@ -2102,8 +2134,29 @@ public:
         }
     }
 
-    TVector<ui64> GetPendingShardIds() const override {
-        return ShardsInfo.GetPendingShardIds();
+    TVector<ui64> StartFlush(bool limitPayload) override {
+        if (limitPayload && Settings.DataShardMaxWritePayloadBytes) {
+            for (auto it = ShardsWithNotSelectedForFlushBatches.begin(); it != ShardsWithNotSelectedForFlushBatches.end();) {
+                ShardsInfo.GetShards().at(*it).StartFlush(Settings.DataShardMaxWritePayloadBytes);
+                it = ShardsWithNotSelectedForFlushBatches.erase(it);
+            }
+        }
+        const auto& ready = ShardsInfo.GetPendingShardIds();
+        return {ready.begin(), ready.end()};
+    }
+
+    TVector<ui64> GetPendingFlushShards() const override {
+        const auto& ready = ShardsInfo.GetPendingShardIds();
+        if (!Settings.DataShardMaxWritePayloadBytes) {
+            return {ready.begin(), ready.end()};
+        }
+        TVector<ui64> ids;
+        for (const ui64 shardId : ready) {
+            if (ShardsInfo.GetShards().at(shardId).HasBatchesToFlush()) {
+                ids.push_back(shardId);
+            }
+        }
+        return ids;
     }
 
     std::vector<TPendingShardInfo> ExtractShardUpdates() override {
@@ -2128,8 +2181,8 @@ public:
     std::optional<TMessageMetadata> GetMessageMetadata(ui64 shardId) override {
         auto* const shardInfo = ShardsInfo.FindShard(shardId);
         YDB_LOG_ENSURE(shardInfo);
-        if (shardInfo->IsEmpty()) {
-            return {};
+        if (shardInfo->GetBatchesInFlight() == 0) {
+            return std::nullopt;
         }
         return MakeMetadata(*shardInfo);
     }
@@ -2167,6 +2220,8 @@ public:
                 } else {
                     payload = inFlightBatch.Data->SerializeToString();
                 }
+                YDB_LOG_ENSURE(!Settings.DataShardMaxWritePayloadBytes
+                    || payload.size() == static_cast<ui64>(inFlightBatch.GetSerializedMemory()));
                 result.TotalDataSize += inFlightBatch.Data->GetMemory();
                 const ui64 payloadIndex = NKikimr::NEvWrite::TPayloadWriter<NKikimr::NEvents::TDataEvents::TEvWrite>(evWrite)
                         .AddDataToPayload(std::move(payload));
@@ -2206,6 +2261,7 @@ public:
             .DataSize = result.DataSize,
             .IsShardEmpty = shardInfo->IsEmpty(),
             .AllShardQueuesEmpty = ShardsInfo.IsEmpty(),
+            .HasNextData = shardInfo->HasBatchesToFlush(),
         };
     }
 
@@ -2306,6 +2362,12 @@ private:
         SerializerMemory += serializer.GetMemory() - before;
     }
 
+    void MarkShardWithNotSelectedForFlushBatches(ui64 shardId) {
+        if (Settings.DataShardMaxWritePayloadBytes) {
+            ShardsWithNotSelectedForFlushBatches.insert(shardId);
+        }
+    }
+
     void FlushSerializer(TWriteToken token) {
         const auto& writeInfo = WriteInfos.at(token);
         const i64 before = writeInfo.Serializer->GetMemory();
@@ -2313,6 +2375,7 @@ private:
         YDB_LOG_ENSURE(writeInfo.Serializer->GetMemory() == 0);
         SerializerMemory -= before;
         for (auto& [shardId, batches] : byShard) {
+            MarkShardWithNotSelectedForFlushBatches(shardId);
             auto& shardInfo = ShardsInfo.GetShard(shardId);
             for (auto& batch : batches) {
                 if (batch && !batch->IsEmpty()) {
@@ -2350,12 +2413,7 @@ private:
     void BuildBatchesForShard(TShardsInfo::TShardInfo& shard) {
         if (shard.GetBatchesInFlight() == 0) {
             YDB_LOG_ENSURE(IsOlap != std::nullopt);
-            if (*IsOlap) {
-                shard.MakeNextBatches(1);
-            } else {
-                shard.MakeNextBatches(std::nullopt);
-                YDB_LOG_ENSURE(shard.GetBatchesInFlight() == shard.Size());
-            }
+            shard.MakeNextBatches(*IsOlap, Settings.DataShardMaxWritePayloadBytes);
         }
     }
 
@@ -2391,6 +2449,8 @@ private:
     i64 SerializerMemory = 0;
 
     TShardsInfo ShardsInfo;
+    // A queue can grow while its previous WRITE is in flight and absent from the ready-to-send set.
+    std::unordered_set<ui64> ShardsWithNotSelectedForFlushBatches;
     std::vector<IShardedWriteController::TPendingShardInfo> ShardUpdates;
 
     std::optional<bool> IsOlap;

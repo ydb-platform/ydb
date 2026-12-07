@@ -34,6 +34,44 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    Y_UNIT_TEST(DataShardWritePayloadLimitConfig) {
+        const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previous); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->MutableWriteActorSettings()->SetDataShardMaxWritePayloadBytes(64_MB);
+        TKikimrRunner kikimr(settings);
+        UNIT_ASSERT_VALUES_EQUAL(GetWriteActorSettings().DataShardMaxWritePayloadBytes, 64_MB);
+        UNIT_ASSERT(!GetWriteActorSettings().EnableDataShardWritePayloadLimit);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto& defaults = NKikimrConfig::TTableServiceConfig::TWriteActorSettings::default_instance();
+        const ui64 maxWriteAttempts = defaults.GetMaxWriteAttempts() + 1;
+        auto update = [&](std::optional<ui64> limit, bool enabled, ui64 expected) {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            auto* config = request->Record.MutableConfig()->MutableTableServiceConfig();
+            if (limit) {
+                auto* writeSettings = config->MutableWriteActorSettings();
+                writeSettings->SetEnableDataShardWritePayloadLimit(enabled);
+                writeSettings->SetDataShardMaxWritePayloadBytes(*limit);
+                writeSettings->SetMaxWriteAttempts(maxWriteAttempts);
+            }
+            runtime.Send(MakeKqpNodeServiceID(runtime.GetNodeId()), edge, request.Release());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(10)));
+            const auto current = GetWriteActorSettings();
+            UNIT_ASSERT_VALUES_EQUAL(current.EnableDataShardWritePayloadLimit, enabled);
+            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, expected);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, limit ? maxWriteAttempts : defaults.GetMaxWriteAttempts());
+            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay.MilliSeconds(), defaults.GetStartRetryDelayMs());
+        };
+        update(64_MB - 1, true, 64_MB);
+        update(0, true, 0);
+        update(1, true, 0);
+        update(64_MB + 1, true, 64_MB + 1);
+        update(64_MB + 1, false, 64_MB + 1);
+        update(64_MB, true, 64_MB);
+        update(std::nullopt, false, 0);
+    }
+
     enum class EAfterPendingWrite { Read, ImmediateCommit, DistributedCommit };
 
     void CheckPendingShardWrite(bool newRbo, EAfterPendingWrite next) {

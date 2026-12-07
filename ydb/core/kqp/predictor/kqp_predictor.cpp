@@ -75,6 +75,16 @@ void TStagePredictor::Scan(const NYql::TExprNode::TPtr& stageNode) {
             }
         } else if (node.Maybe<NYql::NNodes::TCoMapJoinCore>()) {
             HasMapJoinFlag = true;
+        } else if (node.Maybe<NYql::NNodes::TDqPhyScalarHashJoin>() || node.Maybe<NYql::NNodes::TDqScalarHashJoinCore>()) {
+            const auto settings = node.Maybe<NYql::NNodes::TDqPhyScalarHashJoin>()
+                ? node.Cast<NYql::NNodes::TDqPhyScalarHashJoin>().Settings()
+                : node.Cast<NYql::NNodes::TDqScalarHashJoinCore>().Settings();
+            for (const auto& setting : settings) {
+                if (setting.Name().Value() == "MapJoin") {
+                    HasMapJoinFlag = true;
+                    break;
+                }
+            }
         } else if (const auto maybeWatermarkGenerator = node.Maybe<NYql::NNodes::TDqPhyWatermarkGenerator>()) {
             HasWatermarkGeneratorFlag = true;
 

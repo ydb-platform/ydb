@@ -52,10 +52,9 @@ struct TPreCboFixture {
         // Requests go to the actor itself, not the service id: a service id takes an extra hop, and a
         // held response released later would overtake them.
         ServiceActor = Runtime.GetLocalServiceId(MakeKqpCompileServiceID(Runtime.GetNodeId(0)));
-        RboHook = [this](TRBOContext& ctx) {
-            const auto& input = ctx.KqpCtx.OptimizerInput;
-            ctx.CacheOutput.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
-            ctx.CacheOutput.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+        RboHook = [this](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
+            output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
         };
         Observer = Runtime.AddObserver<TEvKqp::TEvCompileResponse>([this](TEvKqp::TEvCompileResponse::TPtr& ev) {
             if (ev->Recipient != ServiceActor) {
@@ -185,6 +184,57 @@ struct TPreCboFixture {
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
+    Y_UNIT_TEST(ExecuteRestoresSerializedPreCboGraph) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
+        TKikimrRunner kikimr(settings);
+        auto execute = [&](const TString& sql, const NYdb::NQuery::TTxControl& tx) {
+            auto result = kikimr.RunCall([&] {
+                return kikimr.GetQueryClient().ExecuteQuery(sql, tx).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute("CREATE TABLE `/Root/items` (id Int64 NOT NULL, value Int64, PRIMARY KEY (id), "
+                "INDEX by_value GLOBAL ON (value));", NYdb::NQuery::TTxControl::NoTx());
+        execute("UPSERT INTO `/Root/items` (id, value) VALUES (1, 20), (2, 10);",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+
+        const TString sql = "SELECT id, value FROM `/Root/items` ORDER BY value LIMIT 2;";
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto service = runtime.GetLocalServiceId(MakeKqpCompileServiceID(runtime.GetNodeId()));
+        TVector<TString> captured;
+        TVector<TPreCboGraphPtr> restored;
+        const auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](TEvKqp::TEvCompileResponse::TPtr& ev) {
+            const auto& response = *ev->Get();
+            if (ev->Recipient == service && response.CompileResult->Query && response.CompileResult->Query->Text() == sql) {
+                if (response.PreCboSnapshot) {
+                    captured.push_back(*response.PreCboSnapshot);
+                }
+                if (response.CacheOutput.PreCboGraph) {
+                    restored.push_back(response.CacheOutput.PreCboGraph);
+                }
+            }
+        });
+        auto checkRows = [&] {
+            auto result = execute(sql, NYdb::NQuery::TTxControl::NoTx());
+            auto rows = result.GetResultSetParser(0);
+            for (i64 id : {2, 1}) {
+                UNIT_ASSERT(rows.TryNextRow());
+                UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetInt64(), id);
+            }
+            UNIT_ASSERT(!rows.TryNextRow());
+        };
+        checkRows();
+        UNIT_ASSERT_VALUES_EQUAL(captured.size(), 1);
+        UNIT_ASSERT(!captured.front().empty());
+        UNIT_ASSERT(restored.empty());
+        checkRows();
+        UNIT_ASSERT_VALUES_EQUAL(captured.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.front()->Serialized, captured.front());
+    }
+
     // The optimizer's answer decides the record: the same graph keeps it, a new one replaces it,
     // none stores the plan. V1 ignores pre-CBO graphs.
     Y_UNIT_TEST_TWIN(PublishRules, CompileCacheV2) {
@@ -282,8 +332,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const TString uid = f.Receive(false)->Uid;
 
         for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED}) {
-            f.RboHook = [graph = f.Output, status](TRBOContext& ctx) {
-                if (ctx.KqpCtx.OptimizerInput.PreCboGraph == graph) {
+            f.RboHook = [graph = f.Output, status](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+                if (input.PreCboGraph == graph) {
                     ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(status)) << "test interruption";
                 }
             };
@@ -291,8 +341,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
         }
 
-        f.RboHook = [](TRBOContext& ctx) {
-            if (ctx.KqpCtx.OptimizerInput.PreCboGraph) {
+        f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+            if (input.PreCboGraph) {
                 ythrow yexception() << "test compilation failure with a cached graph";
             }
         };
@@ -549,11 +599,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
         f.Send();
         const auto first = f.Receive(false);
-        f.RboHook = [old = f.Output, &f](TRBOContext& ctx) {
-            if (ctx.KqpCtx.OptimizerInput.PreCboGraph == old) {
+        f.RboHook = [old = f.Output, &f](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            if (input.PreCboGraph == old) {
                 ythrow yexception() << "test compilation failure using the old graph";
             }
-            ctx.CacheOutput.PreCboGraph = f.Output;
+            output.PreCboGraph = f.Output;
         };
         f.SendByUid(first->Uid);
         f.Hold();

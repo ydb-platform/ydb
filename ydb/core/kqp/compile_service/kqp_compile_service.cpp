@@ -953,6 +953,9 @@ private:
                             {"currentGeneration", ConfigGeneration});
                     } else {
                         auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                        if (compileRequest.Attempt.EnablePreCboCache && ev->Get()->PreCboSnapshot) {
+                            graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
+                        }
                         published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
                     }
                 }

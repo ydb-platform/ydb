@@ -91,8 +91,7 @@ namespace NTabletFlatExecutor {
 
             void Restore(NTable::TRowState& out) const {
                 out.Init(Slots.size());
-                out.Touch(Op);
-                if (Op == NTable::ERowOp::Erase || Op == NTable::ERowOp::Reset) {
+                if (!out.Touch(Op)) {
                     return;
                 }
                 for (ui32 i = 0; i < Slots.size(); i++) {

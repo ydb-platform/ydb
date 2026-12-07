@@ -681,7 +681,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             ui32 colId = colName2Id[colName];
-            const TTableInfo::TColumn& sourceColumn = source->Columns[colId];
+            const auto* originalColumn = source->Columns.FindPtr(colId);
+            const TTableInfo::TColumn& sourceColumn = originalColumn ? *originalColumn : alterData->Columns.at(colId);
 
             if (featureFlags.DisablePgCompatibility && sourceColumn.PType.GetTypeId() == NScheme::NTypeIds::Pg
                     && (col.HasDefaultFromSequence() || col.HasDefaultFromLiteral() || col.HasDefaultFromExpression())) {
@@ -778,8 +779,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
 
-            TTableInfo::TColumn& column = alterData->Columns[colId];
-            column = sourceColumn;
+            TTableInfo::TColumn& column = alterData->Columns.try_emplace(colId, sourceColumn).first->second;
 
             if (isChangeNotNullConstraint) {
                 column.NotNull = col.GetNotNull();

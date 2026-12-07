@@ -145,6 +145,7 @@ private:
         unsigned RequestNum{0};
         otel_collector_logs_v1::ExportLogsServiceRequest Request;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
+        TAdaptiveLock RetryAlarmLock;
         TLockedSharedPtr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
     };

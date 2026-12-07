@@ -138,7 +138,10 @@ void TBaseOtelLogSink::RetryRequest(TRequestSPtr request, bool alarmExpired) {
 void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
     auto retryAlarm = request->RetryAlarm.GetAtomic();
     if (retryAlarm != nullptr) {
-        retryAlarm->Cancel();
+        {
+            TGuard<TAdaptiveLock> lock(request->RetryAlarmLock);
+            retryAlarm->Cancel();
+        }
         request->RetryAlarm.ResetAtomic();
     }
 
@@ -154,9 +157,12 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
 
     retryAlarm = std::make_shared<grpc::Alarm>();
     request->RetryAlarm.SetAtomic(retryAlarm);
-    retryAlarm->Set(deadline, [self, request](bool expired) {
-        self->RetryRequest(request, expired);
-    });
+    {
+        TGuard<TAdaptiveLock> lock(request->RetryAlarmLock);
+        retryAlarm->Set(deadline, [self, request](bool expired) {
+            self->RetryRequest(request, expired);
+        });
+    }
 }
 
 void TBaseOtelLogSink::ScheduleFlush() {
@@ -206,6 +212,7 @@ bool TBaseOtelLogSink::CheckRetryCount(TRequestSPtr request) {
     if (request->RequestNum < Settings.MaxRetryCount) {
         return true;
     }
+    SkipedRecords += GetLogRecordsCount(request->Request);
     RemoveActiveRequest(request->Id);
     return false;
 }
@@ -356,7 +363,10 @@ void TBaseOtelLogSink::Stop() {
     for (const TRequestSPtr& request : active) {
         auto retryAlarm = request->RetryAlarm.GetAtomic();
         if (retryAlarm != nullptr) {
-            retryAlarm->Cancel();
+            {
+                TGuard<TAdaptiveLock> lock(request->RetryAlarmLock);
+                retryAlarm->Cancel();
+            }
             request->RetryAlarm.ResetAtomic();
         }
     }

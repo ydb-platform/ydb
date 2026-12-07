@@ -3593,16 +3593,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TInstant ReplyDeadline;
     };
 
-    // Sends a write with request cookie 123 to PBs {firstNodeId, 6, 1} and
-    // {secondNodeId, 7, 1} through a new coordinator on NodeId.
-    TPersistentBufferFanOut StartPersistentBufferFanOut(
+    // Sends a write with request cookie 123 to PBs {firstNodeId, 6, 1} and {secondNodeId, 7, 1}.
+    TPersistentBufferFanOut SendPersistentBufferFanOut(
         TTestContext& ctx,
+        TActorId coordinator,
         ui32 firstNodeId,
         ui32 secondNodeId,
         TDuration replyTimeout = TDuration::Seconds(1))
     {
         const TPersistentBufferFanOut fanOut{
-            .Coordinator = ctx.Runtime.Register(new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId),
+            .Coordinator = coordinator,
             .ReplyDeadline = ctx.Runtime.GetClock() + replyTimeout,
         };
         const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
@@ -3613,6 +3613,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
         SendToDDisk(ctx, fanOut.Coordinator, write.release(), 123);
         return fanOut;
+    }
+
+    TPersistentBufferFanOut StartPersistentBufferFanOut(
+        TTestContext& ctx,
+        ui32 firstNodeId,
+        ui32 secondNodeId,
+        TDuration replyTimeout = TDuration::Seconds(1))
+    {
+        const auto coordinator = ctx.Runtime.Register(new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        return SendPersistentBufferFanOut(ctx, coordinator, firstNodeId, secondNodeId, replyTimeout);
     }
 
     void ReplyToPersistentBufferFanOutPart(
@@ -3677,14 +3687,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TestPersistentBufferFanOutCompletesUndeliveredPart(2, NodeId + 1, NodeId + 1);
     }
 
-    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterUndeliveredWrites) {
-        constexpr ui32 remoteNode = NodeId + 1;
-        TTestContext ctx(false, "ddisk.", 2);
-        const auto fanOut = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
-        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
-        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
-
-        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+    void AssertCoordinatorUnsubscribesOnStop(
+        TTestContext& ctx,
+        const TPersistentBufferFanOut& fanOut,
+        TActorId proxy)
+    {
         ui32 unsubscribes = 0;
         ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvents::TEvUnsubscribe::EventType && ev->Sender == fanOut.Coordinator
@@ -3696,6 +3703,45 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertPersistentBufferFanOutFinished(ctx, fanOut);
         ctx.Runtime.FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(unsubscribes, 1);
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterUndeliveredWrites) {
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        AssertCoordinatorUnsubscribesOnStop(ctx, fanOut, proxy);
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterStaleDisconnect) {
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        const auto first = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, first) == expected);
+
+        // Hold the old session's disconnect until the same coordinator has used its replacement.
+        std::unique_ptr<IEventHandle> disconnect;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodeDisconnected && ev->Recipient == first.Coordinator) {
+                disconnect = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        ctx.Runtime.Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+        ctx.Runtime.FilterFunction = {};
+        UNIT_ASSERT(disconnect);
+
+        ctx.Runtime.ReconnectNodes(NodeId, remoteNode);
+        const auto second = SendPersistentBufferFanOut(ctx, first.Coordinator, remoteNode, remoteNode);
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, second) == expected);
+        ctx.Runtime.Send(std::move(disconnect), NodeId);
+        AssertCoordinatorUnsubscribesOnStop(ctx, second, proxy);
     }
 
     Y_UNIT_TEST(PersistentBufferFanOutCompletesPartForNodeWithoutInterconnectProxy) {

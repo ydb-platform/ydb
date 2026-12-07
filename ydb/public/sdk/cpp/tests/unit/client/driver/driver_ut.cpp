@@ -674,9 +674,8 @@ not-base64
         const auto tablePort = ports.GetPort();
         const std::string tableAddress = TStringBuilder() << "127.0.0.1:" << tablePort;
         auto tableServer = StartGrpcServer(tableAddress, table);
-        TManualEvent pollStarted, releasePoll, refreshStarted, releaseRefresh, backoffStarted, unexpectedRequest;
-        TManualEvent networkBlocked, releaseNetwork, recoveryStarted, releaseRecovery, refreshedAfterReadvertisement, reading;
-        TManualEvent hashlessRetryStarted, releaseHashlessRetry;
+        TAutoEvent refreshStarted;
+        TManualEvent pollStarted, releasePoll, releaseRefresh, backoffStarted, unexpectedRequest, refreshedAfterReadvertisement;
         std::atomic<TDeadline::TimePoint> emptyReplyAt;
         std::atomic_uint fullRequests = 0, polls = 0;
         TMockDiscoveryService discovery;
@@ -704,16 +703,9 @@ not-base64
                 return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
             }
             const auto fullRequest = ++fullRequests;
-            if (fullRequest == 2) {
+            if (fullRequest == 2 || fullRequest == 4 || fullRequest == 7) {
                 refreshStarted.Signal();
                 releaseRefresh.WaitI();
-            } else if (fullRequest == 4) {
-                recoveryStarted.Signal();
-                releaseRecovery.WaitI();
-                emptyReplyAt = TDeadline::Clock::now();
-            } else if (fullRequest == 7) {
-                hashlessRetryStarted.Signal();
-                releaseHashlessRetry.WaitI();
             }
             if (fullRequest == 2 || fullRequest == 7) {
                 snapshot.set_snapshot_hash(fullRequest == 2 ? "restored" : "reoffered");
@@ -723,6 +715,8 @@ not-base64
             } else if (fullRequest == 3) {
                 snapshot.clear_endpoints();
                 snapshot.set_snapshot_hash("empty");
+            } else if (fullRequest == 4) {
+                emptyReplyAt = TDeadline::Clock::now();
             } else if (fullRequest == 5) {
                 if (TDeadline::Clock::now() < emptyReplyAt.load() + DISCOVERY_RECHECK_PERIOD) {
                     unexpectedRequest.Signal();
@@ -740,47 +734,39 @@ not-base64
         auto server = StartGrpcServer(address, discovery);
         class TObservedExecutor : public IExecutor {
         public:
-            std::atomic<bool> WatchNextPost = false;
-            TManualEvent Posting;
+            NThreading::TPromise<std::thread::id> FirstQueued = NThreading::NewPromise<std::thread::id>();
+            TManualEvent PostingToFullQueue;
+            std::atomic_uint NextPost = 2;
             void DoStart() override { Pool_->Start(); }
             void Stop() override { Pool_->Stop(); }
             bool IsAsync() const override { return true; }
             void Post(TFunction&& task) override {
-                if (WatchNextPost.exchange(false)) {
-                    Posting.Signal();
+                const auto i = NextPost++;
+                if (i == 1) {
+                    PostingToFullQueue.Signal();
                 }
                 Pool_->Post(std::move(task));
+                if (i == 0) {
+                    FirstQueued.SetValue(std::this_thread::get_id());
+                }
             }
         private:
-            IExecutor::TPtr Pool_ = CreateThreadPoolExecutor(1, 3);
+            IExecutor::TPtr Pool_ = CreateThreadPoolExecutor(1, 1);
         };
         auto executor = std::make_shared<TObservedExecutor>();
         TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
-            .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(3)
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(2)
             .SetNetworkThreadsNum(1).SetExecutor(executor)
             .SetDiscoveryLongPolling(true, TDuration::Minutes(5)));
         TTableClient client(driver);
         const auto connections = CreateInternalInterface(driver);
         const auto state = connections->GetDriverState({}, {}, {}, {}, {});
-        auto drainResponses = [&] {
-            auto done = NThreading::NewPromise<void>();
-            connections->PostToResponseQueue([done]() mutable { done.SetValue(); });
-            done.GetFuture().GetValue(TDuration::Seconds(3));
-        };
         Y_DEFER {
             table.SendPart.Signal();
-            releaseNetwork.Signal();
             releasePoll.Signal();
             releaseRefresh.Signal();
-            releaseRecovery.Signal();
-            releaseHashlessRetry.Signal();
         };
         UNIT_ASSERT(pollStarted.WaitT(TDuration::Seconds(10)));
-        connections->ScheduleCallback(TDuration::Zero(), [&](bool) {
-            networkBlocked.Signal();
-            releaseNetwork.WaitI();
-        });
-        UNIT_ASSERT(networkBlocked.WaitT(TDuration::Seconds(3)));
         auto cancelRequest = [&](std::shared_ptr<void> owner = {}) {
             auto context = connections->CreateContext();
             auto result = NThreading::NewPromise<std::pair<EStatus, std::thread::id>>();
@@ -791,46 +777,26 @@ not-base64
             context->Cancel();
             return result.GetFuture();
         };
-        auto cancelled = cancelRequest();
-        auto start = NThreading::NewPromise<void>();
-        auto submitted = start.GetFuture().Apply([client](const auto&) mutable {
-            auto requests = std::array{client.CreateSession(), client.CreateSession()};
-            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Zero()).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
-            return std::pair{std::move(requests), std::this_thread::get_id()};
-        });
-        connections->PostToResponseQueue([start]() mutable { start.SetValue(); });
-        const auto& [requests, responseThread] = submitted.GetValue(TDuration::Seconds(3));
-        drainResponses();
-        for (const auto& request : requests) {
-            UNIT_ASSERT(!request.IsReady());
-        }
-        releaseNetwork.Signal();
-        for (const auto& request : requests) {
-            UNIT_ASSERT_VALUES_EQUAL(request.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
-        }
-        const auto [status, thread] = cancelled.GetValue(TDuration::Seconds(3));
-        UNIT_ASSERT_VALUES_EQUAL(status, EStatus::CLIENT_CANCELLED);
-        UNIT_ASSERT(thread == responseThread);
-
         TTableClient direct(driver, TClientSettings().DiscoveryEndpoint(tableAddress).DiscoveryMode(EDiscoveryMode::Off));
         auto stream = direct.StreamExecuteScanQuery("SELECT 1").GetValue(TDuration::Seconds(3));
         UNIT_ASSERT(stream.IsSuccess());
+        auto submitted = NThreading::NewPromise<std::pair<TAsyncCreateSessionResult, std::thread::id>>();
         auto read = NThreading::NewPromise<bool>();
-        connections->PostToResponseQueue([stream, read, &reading]() mutable {
+        connections->PostToResponseQueue([stream, read, submitted, client, executor]() mutable {
             auto part = stream.ReadNext();
-            reading.Signal();
+            executor->NextPost = 0;
+            submitted.SetValue(std::pair{client.CreateSession(), std::this_thread::get_id()});
             read.SetValue(part.Wait(TDuration::Seconds(5)) && part.GetValue().IsSuccess());
         });
-        UNIT_ASSERT(reading.WaitT(TDuration::Seconds(3)));
-        for (int i = 0; i < 3; ++i) {
-            executor->Post([] {});
-        }
-        executor->WatchNextPost = true;
-        auto rejected = client.CreateSession();
-        UNIT_ASSERT(executor->Posting.WaitT(TDuration::Seconds(3)));
+        const auto& [nested, responseThread] = submitted.GetFuture().GetValue(TDuration::Seconds(3));
+        UNIT_ASSERT(executor->FirstQueued.GetFuture().GetValue(TDuration::Seconds(3)) != responseThread);
+        auto cancelled = cancelRequest();
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Zero()).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
+        UNIT_ASSERT(executor->PostingToFullQueue.WaitT(TDuration::Seconds(3)));
         table.SendPart.Signal();
         UNIT_ASSERT_C(read.GetFuture().GetValue(TDuration::Seconds(6)), "A full response queue blocked the gRPC stream read");
-        UNIT_ASSERT_VALUES_EQUAL(rejected.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(nested.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        UNIT_ASSERT(cancelled.GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
 
         connections->SetDiscoveryMutator([&](auto*, TStatus status, const auto&) {
             if (status.GetStatus() == EStatus::TRANSPORT_UNAVAILABLE && polls.load() == 3) {
@@ -846,17 +812,28 @@ not-base64
         UNIT_ASSERT(session.GetValue(TDuration::Seconds(3)).IsSuccess());
         UNIT_ASSERT(backoffStarted.WaitT(TDuration::Seconds(10)));
         // Wait for the worker to finish applying the second failure to the endpoint pool.
-        drainResponses();
+        TManualEvent applied;
+        connections->PostToResponseQueue([applied]() mutable { applied.Signal(); });
+        UNIT_ASSERT(applied.WaitT(TDuration::Seconds(3)));
         UNIT_ASSERT(!unexpectedRequest.WaitT(TDuration::Seconds(2)));
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 3u);
-        auto shortRequest = client.CreateSession(TCreateSessionSettings().ClientTimeout(TDuration::MilliSeconds(100)));
-        UNIT_ASSERT(recoveryStarted.WaitT(TDuration::Seconds(3)));
-        auto waiting = client.CreateSession();
-        UNIT_ASSERT(cancelRequest().GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
-        UNIT_ASSERT_VALUES_EQUAL(shortRequest.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::CLIENT_DEADLINE_EXCEEDED);
-        UNIT_ASSERT(!waiting.IsReady());
-        releaseRecovery.Signal();
-        UNIT_ASSERT_VALUES_EQUAL(waiting.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        auto checkWaiters = [&](TDuration timeout, EStatus expected) {
+            releaseRefresh.Reset();
+            auto timed = client.CreateSession(TCreateSessionSettings().ClientTimeout(timeout));
+            auto waiting = client.CreateSession();
+            UNIT_ASSERT(refreshStarted.WaitT(TDuration::Seconds(3)));
+            UNIT_ASSERT_VALUES_EQUAL(timed.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::CLIENT_DEADLINE_EXCEEDED);
+            auto released = NThreading::NewPromise<bool>();
+            auto owner = std::shared_ptr<void>(nullptr, [released](void*) mutable {
+                released.SetValue(TGRpcConnectionsImpl::IsCurrentThreadInSdkCallback());
+            });
+            UNIT_ASSERT(cancelRequest(std::move(owner)).GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
+            UNIT_ASSERT(released.GetFuture().GetValue(TDuration::Seconds(3)));
+            UNIT_ASSERT(!waiting.IsReady());
+            releaseRefresh.Signal();
+            UNIT_ASSERT_VALUES_EQUAL(waiting.GetValue(TDuration::Seconds(3)).GetStatus(), expected);
+        };
+        checkWaiters(TDuration::MilliSeconds(100), EStatus::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
         if (fullRequests.load() == 4) {
@@ -864,19 +841,7 @@ not-base64
             UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
         }
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 5u);
-        auto shortAfterWithdrawal = client.CreateSession(TCreateSessionSettings().ClientTimeout(TDuration::Seconds(1)));
-        UNIT_ASSERT(hashlessRetryStarted.WaitT(TDuration::Seconds(3)));
-        auto waitingAfterWithdrawal = client.CreateSession();
-        auto released = NThreading::NewPromise<bool>();
-        auto owner = std::shared_ptr<void>(nullptr, [released](void*) mutable {
-            released.SetValue(TGRpcConnectionsImpl::IsCurrentThreadInSdkCallback());
-        });
-        UNIT_ASSERT(cancelRequest(std::move(owner)).GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
-        UNIT_ASSERT(released.GetFuture().GetValue(TDuration::Seconds(3)));
-        UNIT_ASSERT_VALUES_EQUAL(shortAfterWithdrawal.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::CLIENT_DEADLINE_EXCEEDED);
-        UNIT_ASSERT(!waitingAfterWithdrawal.IsReady());
-        releaseHashlessRetry.Signal();
-        UNIT_ASSERT(waitingAfterWithdrawal.GetValue(TDuration::Seconds(3)).IsSuccess());
+        checkWaiters(TDuration::Seconds(1), EStatus::SUCCESS);
         // The new offer resumes polling and its first failure triggers a full refresh.
         UNIT_ASSERT(refreshedAfterReadvertisement.WaitT(TDuration::Seconds(3)));
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 8u);

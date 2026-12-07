@@ -207,16 +207,16 @@ protected:
     TScheduledObject() { }
 
     void Start(TDuration timeout, IQueueClientContextProvider* provider) {
-        StartAt(gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN)), provider);
-    }
-
-    void StartAt(gpr_timespec deadline, IQueueClientContextProvider* provider) {
         CallbackGuardFactory = provider->GetCallbackGuardFactory();
         auto context = provider->CreateContext();
         if (!context) {
             Complete(false);
             return;
         }
+
+        auto deadline = gpr_time_add(
+            gpr_now(GPR_CLOCK_MONOTONIC),
+            gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN));
 
         {
             std::lock_guard guard(Mutex);
@@ -262,8 +262,9 @@ public:
         : Callback(std::move(callback))
     { }
 
-    using TBase::Start;
-    using TBase::StartAt;
+    void Start(TDuration timeout, IQueueClientContextProvider* provider) {
+        TBase::Start(timeout, provider);
+    }
 
     void OnComplete(bool ok) {
         auto callback = std::move(Callback);
@@ -704,26 +705,14 @@ void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update
     }
 
     DiscoveryDispatcher_->Start();
-    auto alarmContext = context;
-    std::optional<NThreading::TSubscriptionId> subscription;
-    if (update.Future.Initialized()) {
-        // Wake only this request's alarm when the shared refresh completes.
-        alarmContext = context->CreateContext();
-        subscription = DiscoverySubscriptions_->Subscribe(update.Future,
-            [alarmContext](const auto&) { alarmContext->Cancel(); });
-    }
-    auto deliver = [this, subscriptions = DiscoverySubscriptions_, context = context, callback = std::move(callback),
-                    future = update.Future, deadline, subscription](bool ok) mutable {
-        if (subscription) {
-            subscriptions->Unsubscribe(*subscription);
-        }
-        PostDiscoveryResponse([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, ok]() mutable {
-            const bool ready = future.Initialized() && future.HasValue();
-            const bool cancelled = context->IsCancelled() || (!ok && !ready);
+    auto deliver = [this, context = context, callback = std::move(callback), future = update.Future, deadline](bool expired) mutable {
+        PostDiscoveryResponse([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, expired]() mutable {
+            const bool ready = future.HasValue();
+            const bool cancelled = context->IsCancelled() || (future.Initialized() && !expired && !ready);
             context.reset();
             if (cancelled) {
                 callback({{}, TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")});
-            } else if (deadline <= TDeadline::Now() || (future.Initialized() && ok)) {
+            } else if (expired || deadline <= TDeadline::Now()) {
                 callback({{}, TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED, "Request deadline exceeded while waiting for discovery")});
             } else if (ready) {
                 callback(future.GetValue());
@@ -732,8 +721,20 @@ void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update
             }
         });
     };
-    const auto at = update.Future.Initialized() ? deadline : TDeadline::Now();
-    MakeIntrusive<TScheduledCallback>(std::move(deliver))->StartAt(grpc::TimePoint<TDeadline>(at).raw_time(), alarmContext.get());
+    if (!update.Future.Initialized()) {
+        deliver(false);
+        return;
+    }
+
+    auto alarmContext = context->CreateContext();
+    auto subscription = DiscoverySubscriptions_->Subscribe(update.Future, [alarmContext](const auto&) { alarmContext->Cancel(); });
+    auto onAlarm = [subscriptions = DiscoverySubscriptions_, subscription, deliver = std::move(deliver)](bool expired) mutable {
+        if (subscription) {
+            subscriptions->Unsubscribe(*subscription);
+        }
+        deliver(expired);
+    };
+    MakeIntrusive<TDelayedAction>(std::move(onAlarm), this, std::move(alarmContext), deadline)->Start();
 }
 
 void TGRpcConnectionsImpl::PostDiscoveryResponse(std::function<void()> response) {

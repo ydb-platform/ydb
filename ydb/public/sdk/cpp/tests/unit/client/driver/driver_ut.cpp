@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <google/protobuf/text_format.h>
@@ -676,7 +677,6 @@ not-base64
         auto tableServer = StartGrpcServer(tableAddress, table);
         TAutoEvent refreshStarted;
         TManualEvent pollStarted, releasePoll, releaseRefresh, backoffStarted, unexpectedRequest, refreshedAfterReadvertisement;
-        std::atomic<TDeadline::TimePoint> emptyReplyAt;
         std::atomic_uint fullRequests = 0, polls = 0;
         TMockDiscoveryService discovery;
         auto& snapshot = discovery.MockResults["/Root"];
@@ -703,11 +703,11 @@ not-base64
                 return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
             }
             const auto fullRequest = ++fullRequests;
-            if (fullRequest == 2 || fullRequest == 4 || fullRequest == 7) {
+            if (fullRequest == 2 || fullRequest == 4 || fullRequest == 6) {
                 refreshStarted.Signal();
                 releaseRefresh.WaitI();
             }
-            if (fullRequest == 2 || fullRequest == 7) {
+            if (fullRequest == 2 || fullRequest == 6) {
                 snapshot.set_snapshot_hash(fullRequest == 2 ? "restored" : "reoffered");
                 auto* endpoint = snapshot.add_endpoints();
                 endpoint->set_address("127.0.0.1");
@@ -716,16 +716,11 @@ not-base64
                 snapshot.clear_endpoints();
                 snapshot.set_snapshot_hash("empty");
             } else if (fullRequest == 4) {
-                emptyReplyAt = TDeadline::Clock::now();
-            } else if (fullRequest == 5) {
-                if (TDeadline::Clock::now() < emptyReplyAt.load() + DISCOVERY_RECHECK_PERIOD) {
-                    unexpectedRequest.Signal();
-                }
                 snapshot.clear_snapshot_hash();
-            } else if (fullRequest == 8) {
+            } else if (fullRequest == 7) {
                 snapshot.clear_snapshot_hash();
                 refreshedAfterReadvertisement.Signal();
-            } else if (fullRequest > 8) {
+            } else if (fullRequest > 7) {
                 unexpectedRequest.Signal();
             }
             return grpc::Status::OK;
@@ -734,8 +729,8 @@ not-base64
         auto server = StartGrpcServer(address, discovery);
         class TObservedExecutor : public IExecutor {
         public:
-            NThreading::TPromise<std::thread::id> FirstQueued = NThreading::NewPromise<std::thread::id>();
-            TManualEvent PostingToFullQueue;
+            TAutoEvent FirstQueued, PostingToFullQueue;
+            std::thread::id FirstPoster;
             std::atomic_uint NextPost = 2;
             void DoStart() override { Pool_->Start(); }
             void Stop() override { Pool_->Stop(); }
@@ -747,7 +742,8 @@ not-base64
                 }
                 Pool_->Post(std::move(task));
                 if (i == 0) {
-                    FirstQueued.SetValue(std::this_thread::get_id());
+                    FirstPoster = std::this_thread::get_id();
+                    FirstQueued.Signal();
                 }
             }
         private:
@@ -778,23 +774,33 @@ not-base64
             return result.GetFuture();
         };
         TTableClient direct(driver, TClientSettings().DiscoveryEndpoint(tableAddress).DiscoveryMode(EDiscoveryMode::Off));
-        auto stream = direct.StreamExecuteScanQuery("SELECT 1").GetValue(TDuration::Seconds(3));
-        UNIT_ASSERT(stream.IsSuccess());
+        auto checkStreamProgress = [&](auto fillQueue, auto overflowQueue) {
+            table.SendPart.Reset();
+            auto stream = direct.StreamExecuteScanQuery("SELECT 1").GetValue(TDuration::Seconds(3));
+            UNIT_ASSERT(stream.IsSuccess());
+            auto read = NThreading::NewPromise<bool>();
+            connections->PostToResponseQueue([stream, read, executor, fillQueue = std::move(fillQueue)]() mutable {
+                auto part = stream.ReadNext();
+                executor->NextPost = 0;
+                fillQueue();
+                read.SetValue(part.Wait(TDuration::Seconds(5)) && part.GetValue().IsSuccess());
+            });
+            UNIT_ASSERT(executor->FirstQueued.WaitT(TDuration::Seconds(3)));
+            overflowQueue();
+            UNIT_ASSERT(executor->PostingToFullQueue.WaitT(TDuration::Seconds(3)));
+            table.SendPart.Signal();
+            UNIT_ASSERT_C(read.GetFuture().GetValue(TDuration::Seconds(6)), "A full response queue blocked the gRPC stream read");
+        };
         auto submitted = NThreading::NewPromise<std::pair<TAsyncCreateSessionResult, std::thread::id>>();
-        auto read = NThreading::NewPromise<bool>();
-        connections->PostToResponseQueue([stream, read, submitted, client, executor]() mutable {
-            auto part = stream.ReadNext();
-            executor->NextPost = 0;
+        NThreading::TFuture<std::pair<EStatus, std::thread::id>> cancelled;
+        checkStreamProgress([submitted, client]() mutable {
             submitted.SetValue(std::pair{client.CreateSession(), std::this_thread::get_id()});
-            read.SetValue(part.Wait(TDuration::Seconds(5)) && part.GetValue().IsSuccess());
+        }, [&] {
+            UNIT_ASSERT(executor->FirstPoster != submitted.GetFuture().GetValue(TDuration::Seconds(3)).second);
+            cancelled = cancelRequest();
+            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Zero()).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
         });
-        const auto& [nested, responseThread] = submitted.GetFuture().GetValue(TDuration::Seconds(3));
-        UNIT_ASSERT(executor->FirstQueued.GetFuture().GetValue(TDuration::Seconds(3)) != responseThread);
-        auto cancelled = cancelRequest();
-        UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Zero()).GetStatus(), EStatus::CLIENT_LIMITS_REACHED);
-        UNIT_ASSERT(executor->PostingToFullQueue.WaitT(TDuration::Seconds(3)));
-        table.SendPart.Signal();
-        UNIT_ASSERT_C(read.GetFuture().GetValue(TDuration::Seconds(6)), "A full response queue blocked the gRPC stream read");
+        const auto& [nested, responseThread] = submitted.GetFuture().GetValue();
         UNIT_ASSERT_VALUES_EQUAL(nested.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
         UNIT_ASSERT(cancelled.GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
 
@@ -830,23 +836,83 @@ not-base64
             UNIT_ASSERT(cancelRequest(std::move(owner)).GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
             UNIT_ASSERT(released.GetFuture().GetValue(TDuration::Seconds(3)));
             UNIT_ASSERT(!waiting.IsReady());
-            releaseRefresh.Signal();
+            checkStreamProgress([executor] { executor->Post([] {}); }, [&] { releaseRefresh.Signal(); });
             UNIT_ASSERT_VALUES_EQUAL(waiting.GetValue(TDuration::Seconds(3)).GetStatus(), expected);
         };
         checkWaiters(TDuration::MilliSeconds(100), EStatus::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 4u);
-        UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
-        if (fullRequests.load() == 4) {
-            UNIT_ASSERT(connections->ScheduleFuture(DISCOVERY_RECHECK_PERIOD).GetValue(TDuration::Seconds(10)));
-            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 5u);
         checkWaiters(TDuration::Seconds(1), EStatus::SUCCESS);
         // The new offer resumes polling and its first failure triggers a full refresh.
         UNIT_ASSERT(refreshedAfterReadvertisement.WaitT(TDuration::Seconds(3)));
-        UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 8u);
+        UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 7u);
         UNIT_ASSERT_VALUES_EQUAL(polls.load(), 4u);
         UNIT_ASSERT(!unexpectedRequest.WaitT(TDuration::Zero()));
+    }
+
+    Y_UNIT_TEST(DiscoveryPollBackoffBoundary) {
+        using EUpdate = TEndpointPool::EUpdate;
+        TDriver driver(TDriverConfig().SetEndpoint("localhost:1").SetDiscoveryMode(EDiscoveryMode::Off));
+        auto connections = CreateInternalInterface(driver);
+        for (bool withdrawHash : {false, true}) {
+            auto now = TDeadline::Clock::now();
+            auto next = TDeadline::TimePoint::max();
+            auto rpc = NThreading::NewPromise<TListEndpointsResult>();
+            TEndpointPool pool([&] {
+                rpc = NThreading::NewPromise<TListEndpointsResult>();
+                return rpc.GetFuture();
+            }, connections.get(), [&] { return now; });
+            Y_DEFER { rpc.TrySetValue(TListEndpointsResult{}); };
+            pool.SetLongPollCallback([&](auto at) { next = at; });
+            auto reply = [&](const char* hash, EStatus status = EStatus::SUCCESS) {
+                TListEndpointsResult result;
+                result.Result.set_snapshot_hash(hash);
+                result.DiscoveryStatus.Status = status;
+                rpc.SetValue(std::move(result));
+            };
+            auto renew = [&] {
+                const auto at = std::exchange(next, TDeadline::TimePoint::max());
+                UNIT_ASSERT(at != TDeadline::TimePoint::max());
+                now = std::max(now, at);
+                UNIT_ASSERT(pool.UpdateAsync(EUpdate::RenewLongPoll, {}, at).Started);
+            };
+            pool.UpdateAsync();
+            reply("a");
+            renew();
+            reply("", EStatus::ABORTED);
+            renew();
+            reply("a");
+            renew();
+            reply("", EStatus::ABORTED);
+
+            const auto backoffEnd = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+            UNIT_ASSERT(pool.UpdateAsync(EUpdate::UserRequest).Started);
+            now = backoffEnd - 2 * DISCOVERY_RECHECK_PERIOD;
+            reply("a");
+            now += DISCOVERY_RECHECK_PERIOD - TDeadline::Duration(1);
+            UNIT_ASSERT(!pool.UpdateAsync(EUpdate::UserRequest).Started);
+            now += TDeadline::Duration(1);
+            UNIT_ASSERT(pool.UpdateAsync(EUpdate::UserRequest).Started);
+            reply(withdrawHash ? "" : "a");
+            if (withdrawHash) {
+                UNIT_ASSERT(pool.UpdateAsync(EUpdate::UserRequest).WatchRequestContext);
+                now = backoffEnd;
+                auto joined = pool.UpdateAsync(EUpdate::UserRequest);
+                UNIT_ASSERT(!joined.Started && joined.WatchRequestContext);
+                reply("");
+                UNIT_ASSERT(pool.UpdateAsync(EUpdate::RecoveryRequest).WatchRequestContext);
+                UNIT_ASSERT(pool.UpdateAsync(EUpdate::UserRequest).WatchRequestContext);
+                reply("");
+                UNIT_ASSERT(!pool.UpdateAsync(EUpdate::UserRequest).WatchRequestContext);
+                UNIT_ASSERT(pool.GetInFlightDiscovery().second);
+                reply("b");
+                UNIT_ASSERT(!pool.UpdateAsync(EUpdate::RenewLongPoll, {}, backoffEnd).Started);
+            } else {
+                UNIT_ASSERT(next == backoffEnd);
+            }
+            renew();
+            UNIT_ASSERT_VALUES_EQUAL(pool.GetInFlightDiscovery().first, withdrawHash ? "b" : "a");
+            reply("");
+        }
     }
 
     Y_UNIT_TEST(UsingIpAddresses) {

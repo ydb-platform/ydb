@@ -555,7 +555,7 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
+    const auto [hash, dispatch] = dbState->EndpointPool.GetInFlightDiscovery();
     request.set_snapshot_hash(hash.data(), hash.size());
     IQueueClientContextPtr poll;
     if (!hash.empty()) {
@@ -577,6 +577,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
 
     TRpcRequestSettings rpcSettings;
     rpcSettings.DiscoveryLongPoll = !hash.empty();
+    rpcSettings.DispatchDiscoveryResponse = dispatch;
     rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -741,6 +742,18 @@ void TGRpcConnectionsImpl::PostDiscoveryResponse(std::function<void()> response)
     // Posting to the configured executor can block. Each task holds a QueuedRequests_ slot until delivery starts.
     DiscoveryDispatcher_->Post([this, scope = DriverScope_, response = std::move(response)]() mutable {
         scope->RunGuarded([&] { PostToResponseQueue(std::move(response)); }, [&] { response(); });
+    });
+}
+
+void TGRpcConnectionsImpl::EnqueueResponse(TQueueResponse* action, bool dispatch) {
+    if (!dispatch) {
+        EnqueueResponse(action);
+        return;
+    }
+    // At most one internal discovery RPC per endpoint pool can await delivery.
+    DiscoveryDispatcher_->Start();
+    DiscoveryDispatcher_->Post([this, scope = DriverScope_, action] {
+        scope->RunGuarded([&] { EnqueueResponse(action); }, [&] { action->Cancel(); });
     });
 }
 

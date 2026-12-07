@@ -20,6 +20,7 @@ struct TRpcRequestSettings {
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
     bool DiscoveryLongPoll = false;
+    bool DispatchDiscoveryResponse = false;
     NYdb::TDeadline Deadline = NYdb::TDeadline::Max();
     std::string TraceParent;
 

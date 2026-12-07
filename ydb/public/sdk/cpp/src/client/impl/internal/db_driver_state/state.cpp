@@ -113,7 +113,7 @@ void TDbDriverState::SignalDiscoveryCompleted() {
     DiscoveryCompletedPromise.TrySetValue();
 }
 
-TEndpointPool::TUpdate TDbDriverState::RefreshDiscovery(TEndpointPool::EUpdate reason) {
+TEndpointPool::TUpdate TDbDriverState::RefreshDiscovery(TEndpointPool::EUpdate reason, TDeadline::TimePoint scheduledAt) {
     return EndpointPool.UpdateAsync(reason, [state = shared_from_this()](const TEndpointUpdateResult& result) {
         if (result.Unchanged) {
             return;
@@ -125,7 +125,7 @@ TEndpointPool::TUpdate TDbDriverState::RefreshDiscovery(TEndpointPool::EUpdate r
             std::unique_lock guard(state->LastDiscoveryStatusRWLock);
             state->LastDiscoveryStatus = result.DiscoveryStatus;
         }
-    });
+    }, scheduledAt);
 }
 
 static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool longPolling) {
@@ -134,9 +134,9 @@ static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool lo
         state->EndpointPool.SetLongPollCallback([weak](TDeadline::TimePoint nextPollAt) {
             if (auto state = weak.lock()) {
                 const auto now = TDeadline::Clock::now();
-                state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
+                state->Client->AddPeriodicTask([weak, nextPollAt](NYdb::NIssue::TIssues&&, EStatus status) {
                     if (auto state = weak.lock(); state && status == EStatus::SUCCESS) {
-                        state->RefreshDiscovery(TEndpointPool::EUpdate::RenewLongPoll);
+                        state->RefreshDiscovery(TEndpointPool::EUpdate::RenewLongPoll, nextPollAt);
                     }
                     return false;
                 }, std::max(nextPollAt, now) - now);

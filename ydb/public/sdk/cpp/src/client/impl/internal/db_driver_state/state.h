@@ -39,7 +39,8 @@ public:
     );
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
-    TEndpointPool::TUpdate RefreshDiscovery(TEndpointPool::EUpdate reason = TEndpointPool::EUpdate::FullRefresh);
+    TEndpointPool::TUpdate RefreshDiscovery(TEndpointPool::EUpdate reason = TEndpointPool::EUpdate::FullRefresh,
+        TDeadline::TimePoint scheduledAt = TDeadline::TimePoint::max());
 
     void SignalDiscoveryCompleted();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);

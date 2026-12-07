@@ -1,0 +1,94 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKikimr.NColumnShard;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TMeasurement {
+    uint64 Sum = 1;
+    uint64 Count = 2;
+}
+
+message TColumn {
+    uint32 Id = 1;
+    string Name = 2;
+}
+
+message TColumnsDetails {
+    repeated TColumn Columns = 1;
+}
+
+message TReserveMemoryDetails {
+    message TStage {
+        uint32 Stage = 1;
+        repeated string MemoryTypes = 2;
+    }
+
+    repeated TStage Stages = 1;
+    optional uint64 RequestedBytes = 2;
+}
+
+message TPredicateFilterDetails {
+    repeated TColumn Columns = 1;
+    repeated string Predicates = 2;
+}
+
+message TPrepareResultDetails {
+    repeated bool StartResultBuildingInplace = 1;
+}
+
+message TBuildResultDetails {
+    message TPageBounds {
+        uint64 MinStartIndex = 1;
+        uint64 MaxStartIndex = 2;
+        uint64 MinRecordsCount = 3;
+        uint64 MaxRecordsCount = 4;
+    }
+
+    TPageBounds PageBounds = 1;
+}
+
+message TStep {
+    string Name = 1;
+    uint64 Calls = 2;
+    uint64 ActiveTimeUs = 3;
+    uint64 WaitTimeUs = 4;
+    TMeasurement InputRows = 5;
+    TMeasurement OutputRows = 6;
+    TMeasurement InputBytes = 7;
+    TMeasurement OutputBytes = 8;
+    TMeasurement ReadBytes = 9;
+    oneof Details {
+        TReserveMemoryDetails ReserveMemory = 10;
+        TColumnsDetails FetchColumns = 11;
+        TColumnsDetails Assemble = 12;
+        TPredicateFilterDetails PKFilter = 13;
+        TColumnsDetails ShardingFilter = 14;
+        TColumnsDetails DeletionFilter = 15;
+        TPrepareResultDetails PrepareResult = 16;
+        TBuildResultDetails BuildResult = 17;
+    }
+}
+
+enum EMetastepKind {
+    UNSPECIFIED = 0;
+    PREPARE_SOURCE = 1;
+    SHARDING_FILTER = 2;
+    FETCH_FILTER_INPUTS = 3;
+    DELETION_FILTER = 4;
+    PK_FILTER = 5;
+    CONFLICT_CHECK = 6;
+    DUPLICATE_FILTER = 7;
+    PROGRAM = 8;
+    FETCH_COLUMNS = 9;
+    BUILD_RESULT = 10;
+}
+
+message TMetastep {
+    EMetastepKind Kind = 1;
+    repeated TStep Steps = 2;
+}
+
+message TScanStats {
+    repeated TMetastep Metasteps = 1;
+}

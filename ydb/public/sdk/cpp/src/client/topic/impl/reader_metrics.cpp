@@ -115,37 +115,45 @@ void TReaderDecompressionMetrics::ExportSeries(NMetrics::IMetricRegistry& regist
     std::vector<TSample>& samples, std::vector<double>& values) noexcept
 {
     auto& instrument = Series[series].Instrument;
+    size_t sent = 0; // samples before samples[sent] are recorded
+    size_t sentCount = 0; // values of samples[sent] that are recorded
     try {
         if (!instrument) {
             instrument = MakeHistogram(registry, series);
         }
         if (instrument) {
+            const auto record = [&](size_t sample, size_t count) {
+                instrument->RecordMany(values);
+                values.clear();
+                sent = sample;
+                sentCount = count;
+            };
             values.reserve(MaxRecordManyValues);
-            for (auto& sample : samples) {
-                while (sample.Count) {
-                    const auto chunk = std::min(sample.Count, MaxRecordManyValues - values.size());
-                    values.insert(values.end(), chunk, sample.Elapsed);
-                    sample.Count -= chunk;
+            for (size_t i = 0; i < samples.size(); ++i) {
+                for (size_t taken = 0; taken < samples[i].Count;) {
+                    const auto chunk = std::min(samples[i].Count - taken, MaxRecordManyValues - values.size());
+                    values.insert(values.end(), chunk, samples[i].Elapsed);
+                    taken += chunk;
                     if (values.size() == MaxRecordManyValues) {
-                        instrument->RecordMany(values);
-                        values.clear();
+                        record(i, taken);
                     }
                 }
             }
             if (!values.empty()) {
-                instrument->RecordMany(values);
-                values.clear();
+                record(samples.size(), 0);
             }
             return;
         }
     } catch (...) {
-        // A failed chunk may be partly recorded, so it is dropped; the samples after it stay pending.
+        // The failed chunk and the samples after it stay pending. A registry that partly
+        // accepted the chunk sees those values again on retry (at-least-once).
     }
     values.clear();
+    samples[sent].Count -= sentCount;
     try {
         std::lock_guard guard(Lock);
-        for (const auto& sample : samples) {
-            Append(Series[series], sample);
+        for (size_t i = sent; i < samples.size(); ++i) {
+            Append(Series[series], samples[i]);
         }
     } catch (...) {
         // A telemetry allocation failure drops the samples.

@@ -301,6 +301,17 @@ std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
     }
 }
 
+// Every histogram throws on its first record before recording anything.
+void FailFirstRecord(TRecordingMetricRegistry& registry) {
+    registry.OnHistogram = [](std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram> {
+        return std::make_shared<TCallbackHistogram>(std::move(histogram), [failed = false]() mutable {
+            if (!std::exchange(failed, true)) {
+                throw std::runtime_error("update failed");
+            }
+        });
+    };
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(ReaderMetrics) {
@@ -722,15 +733,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 16u);
     }
 
-    Y_UNIT_TEST(RecordManyFailureKeepsUnsentSamples) {
+    Y_UNIT_TEST(RecordManyFailureKeepsAllSamples) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnHistogram = [](std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram> {
-            return std::make_shared<TCallbackHistogram>(std::move(histogram), [failed = false]() mutable {
-                if (!std::exchange(failed, true)) {
-                    throw std::runtime_error("update failed");
-                }
-            });
-        };
+        FailFirstRecord(*registry);
         TReaderMetrics metrics(registry, {});
         RunTask(*metrics.GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 2'048);
 
@@ -739,8 +744,26 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(processing);
         UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 0u);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1'024u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 2'048u);
         UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
+    }
+
+    Y_UNIT_TEST(RecordManyFailureKeepsSingleSample) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        FailFirstRecord(*registry);
+        TReaderMetrics metrics(registry, {});
+        RunTask(*metrics.GetTopic(UnitTopic), ECodec::GZIP, 1);
+
+        metrics.Export();
+        const auto labels = UnitHistogramLabels("gzip");
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compression && processing);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 0u);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1u);
     }
 
     Y_UNIT_TEST(BlockedRegistrationDoesNotGrowPendingSamples) {

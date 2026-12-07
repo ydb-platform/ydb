@@ -416,19 +416,20 @@ class TestMirror3DCDiscovery(object):
 
 
 def test_trigger_rediscovery_is_local_to_node_and_database(request):
+    admin = "root@builtin"
     cluster = KiKiMR(KikimrConfigGenerator(
         nodes=1, erasure=types.Erasure.NONE,
         extra_feature_flags=["enable_discovery_long_polling"],
-        extra_grpc_services=["database_management"], default_clusteradmin="root@builtin",
+        extra_grpc_services=["database_management"], default_clusteradmin=admin,
     ))
     request.addfinalizer(cluster.stop)
     cluster.start()
     shared = "/Root/shared"
-    cluster.create_hostel_database(shared, {"hdd": 1})
+    cluster.create_hostel_database(shared, {"hdd": 1}, token=admin)
     slot, = cluster.register_and_start_slots(shared, count=1)
-    cluster.wait_tenant_up(shared)
-    target = cluster.create_serverless_database("/Root/first", shared)
-    other = cluster.create_serverless_database("/Root/second", shared)
+    cluster.wait_tenant_up(shared, token=admin)
+    target = cluster.create_serverless_database("/Root/first", shared, token=admin)
+    other = cluster.create_serverless_database("/Root/second", shared, token=admin)
 
     def snapshot(stub, database):
         result = discovery.ListEndpointsResult()
@@ -443,7 +444,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
         return stub.ListEndpoints.future(query, timeout=30)
 
-    def trigger(channel, database, user="root@builtin"):
+    def trigger(channel, database, user=admin):
         return DatabaseManagementServiceStub(channel).TriggerRediscovery(
             TriggerRediscoveryRequest(), timeout=10,
             metadata=(("x-ydb-database", database), ("x-ydb-auth-ticket", user)),

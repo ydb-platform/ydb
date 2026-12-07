@@ -124,12 +124,12 @@ void TAllocateMemoryStep::TFetchingStepAllocation::DoOnAllocationImpossible(cons
     source.GetContext()->GetCommonContext()->AbortWithError("cannot allocate memory for step " + Step.GetName() + ": '" + errorMessage + "'");
 }
 
-NColumnShard::TStepDetails TAllocateMemoryStep::BuildStatisticsDetails(const TSpecialReadContext*) const {
-    NColumnShard::TReserveMemoryStepDetails::TStage stage{ static_cast<ui32>(StageIndex), {} };
+void TAllocateMemoryStep::BuildStatisticsDetails(NColumnShard::TStep& step, const TSpecialReadContext*) const {
+    auto* stage = step.MutableReserveMemory()->AddStages();
+    stage->SetStage(static_cast<ui32>(StageIndex));
     for (const auto& pack : Packs) {
-        stage.MemoryTypes.push_back(::ToString(pack.GetMemType()));
+        stage->AddMemoryTypes(::ToString(pack.GetMemType()));
     }
-    return NColumnShard::TReserveMemoryStepDetails{ .Stages = { std::move(stage) } };
 }
 
 void TAllocateMemoryStep::ReportTracing(
@@ -156,10 +156,7 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);
     if (const auto& handle = GetStepStatsHandle()) {
-        source.GetContext()->GetCommonContext()->GetCounters().UpdateStepDetails<NColumnShard::TReserveMemoryStepDetails>(
-            *handle, [size](auto& details) {
-                details.RequestedBytes = details.RequestedBytes.value_or(0) + size;
-            });
+        source.GetContext()->GetCommonContext()->GetCounters().AddStepRequestedBytes(*handle, size);
     }
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("smalloc"));
     return TExecutionResult::Pending(std::make_shared<TFetchingStepAllocation::TStartJob>(size, step, StageIndex, true));

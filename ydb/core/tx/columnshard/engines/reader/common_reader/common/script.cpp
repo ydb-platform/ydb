@@ -24,10 +24,12 @@ TFetchingScript::TFetchingScript(const TString& branchName, std::vector<std::sha
     , Steps(std::move(steps))
 {
     if (counters) {
-        std::vector<NColumnShard::TStepDescription> descriptions;
+        std::vector<NColumnShard::TStep> descriptions;
         descriptions.reserve(Steps.size());
         for (const auto& step : Steps) {
-            descriptions.push_back({ step->GetName(), step->BuildStatisticsDetails(context) });
+            auto& description = descriptions.emplace_back();
+            description.SetName(step->GetName());
+            step->BuildStatisticsDetails(description, context);
         }
         const auto handles = counters->RegisterSteps(descriptions);
         for (size_t i = 0; i < Steps.size(); ++i) {
@@ -37,14 +39,16 @@ TFetchingScript::TFetchingScript(const TString& branchName, std::vector<std::sha
     }
 }
 
-std::vector<NColumnShard::TStepColumn> ResolveStatisticsColumns(const std::set<ui32>& ids, const TSpecialReadContext* context) {
+void FillStatisticsColumns(
+    google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& columns, const std::set<ui32>& ids, const TSpecialReadContext* context) {
     const auto resolver = context ? context->GetCommonContext()->GetResolver() : nullptr;
-    std::vector<NColumnShard::TStepColumn> columns;
-    columns.reserve(ids.size());
     for (const auto id : ids) {
-        columns.push_back({ id, resolver ? resolver->GetColumnName(id, false) : TString() });
+        auto* column = columns.Add();
+        column->SetId(id);
+        if (resolver) {
+            column->SetName(resolver->GetColumnName(id, false));
+        }
     }
-    return columns;
 }
 
 TString TFetchingScript::ProfileDebugString() const {

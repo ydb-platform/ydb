@@ -2,7 +2,9 @@
 
 #include <ydb/core/formats/arrow/reader/position.h>
 #include <ydb/core/tx/columnshard/blob_cache.h>
+#include <ydb/core/tx/columnshard/engines/reader/simple_reader/constructor/read_metadata.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/probes.h>
+#include <ydb/core/tx/columnshard/engines/reader/trivial_reader/constructor/read_metadata.h>
 #include <ydb/core/tx/columnshard/resource_subscriber/actor.h>
 
 #include <ydb/library/formats/arrow/arrow_helpers.h>
@@ -12,6 +14,25 @@
 namespace NKikimr::NOlap::NReader {
 
 constexpr TStringBuf NoScanIteratorDiagnostics = "NO";
+
+namespace {
+
+std::optional<EReaderClass> GetStepStatsReader(const TReadMetadataBase& metadata) {
+    if (HasAppData() && AppDataVerified().FeatureFlags.GetEnableColumnShardStats()) {
+        if (const auto* simple = dynamic_cast<const NSimple::TReadMetadata*>(&metadata);
+            simple && simple->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
+            return EReaderClass::Simple;
+        }
+        if (const auto* trivial = dynamic_cast<const NTrivial::TReadMetadata*>(&metadata);
+            trivial && trivial->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
+            return EReaderClass::Trivial;
+        }
+        // Plain reader doesn't support step stats
+    }
+    return std::nullopt;
+}
+
+}   // namespace
 
 NKqp::TScanStatistics TColumnShardScan::GetScanStats() {
     TVector<NKqp::TPerStepScanStatistics> timesPerStep = [&] {
@@ -80,13 +101,12 @@ TColumnShardScan::TColumnShardScan(const TActorId& columnShardActorId, const TAc
     , DataFormat(dataFormat)
     , TabletId(tabletId)
     , CPULimits(cpuLimits)
-    , ReadMetadataRange(readMetadataRange)
+    , ReadMetadataRange(TValidator::CheckNotNull(readMetadataRange))
     , Timeout(timeout ? timeout : COMPUTE_HARD_TIMEOUT)
-    , ScanCountersPool(scanCountersPool, TValidator::CheckNotNull(ReadMetadataRange)->GetProgram().GetGraphOptional())
+    , ScanCountersPool(scanCountersPool, ReadMetadataRange->GetProgram().GetGraphOptional(), GetStepStatsReader(*ReadMetadataRange))
     , Stats(NTracing::TTraceClient::GetLocalClient("SHARD", ::ToString(TabletId) /*, "SCAN_TXID:" + ::ToString(TxId)*/))
     , ComputeShardingPolicy(computeShardingPolicy)
 {
-    YDB_LOG_VERIFY(ReadMetadataRange);
     KeyYqlSchema = ReadMetadataRange->GetKeyYqlSchema();
 }
 
@@ -549,7 +569,7 @@ bool TColumnShardScan::SendResult(bool pageFault, bool lastBatch, ui64 sourceId)
             {"stats", Stats->ToJson()},
             {"iterator", (ScanIterator ? ScanIterator->DebugString(false) : "NO")});
         Result->StatsOnFinished = std::make_shared<TScanStatsOwner>(ScanIterator->GetStats());
-        // TODO: Attach the ColumnShard step counters to the final scan data event.
+        Result->CsScanStats = ScanCountersPool.GetStepStats();
     } else {
         YDB_LOG_VERIFY(ChunksLimiter.Take(Bytes));
         Result->RequestedBytesLimitReached = !ChunksLimiter.HasMore();

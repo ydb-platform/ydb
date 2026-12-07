@@ -285,7 +285,7 @@ std::shared_ptr<TReadContext> MakeTestReadContext(const TSnapshot& requestSnapsh
     auto readMetadata = std::make_shared<NTrivial::TReadMetadata>(versionedIndex, readDesc);
     readMetadata->SetPKRangesFilter(readDesc.PKRangesFilter);
 
-    NColumnShard::TConcreteScanCounters scanCounters(NColumnShard::TScanCounters(), nullptr);
+    NColumnShard::TConcreteScanCounters scanCounters(NColumnShard::TScanCounters(), nullptr, std::nullopt);
 
     return std::make_shared<TReadContext>(TTestStoragesManager::GetInstance(), dataAccessorsManager, columnDataManager, scanCounters,
         readMetadata, scanActorId, scanActorId, TComputeShardingPolicy(), 0, NConveyorComposite::TCPULimitsConfig(), nullptr);

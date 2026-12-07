@@ -21,6 +21,7 @@ std::unique_ptr<TDataSourceLease> ISourcesConstructor::TryExtractNext(
 }
 
 TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, const TReadDescription& read, const EReaderClass readerClass) {
+    StatsMode = read.StatsMode;
     SetPKRangesFilter(read.PKRangesFilter);
     InitShardingInfo(read.GetTableMetadataAccessor());
     TxId = read.TxId;
@@ -67,7 +68,6 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
         }
     }
 
-    StatsMode = read.StatsMode;
     GroupedMemoryLimiterOperator = read.GroupedMemoryLimiterOperator;
 
     if (read.readConflictingPortions) {

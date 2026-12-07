@@ -35,7 +35,6 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<NGroupedMemoryManager::TStageFeatures>, FetchingStageMemory);
 
     TReadMetadata::TConstPtr ReadMetadata;
-    const bool CsScanStatisticsEnabled;
 
     virtual std::shared_ptr<TFetchingScript> DoGetColumnsFetchingPlan(const IDataSource& source, const bool isFinalSyncPoint) = 0;
 
@@ -43,14 +42,6 @@ protected:
     std::shared_ptr<TColumnsSet> EmptyColumns = std::make_shared<TColumnsSet>();
 
 public:
-    virtual bool SupportsCsScanStatistics() const {
-        return false;
-    }
-
-    bool ShouldCollectCsScanStatistics(NColumnShard::EMetastepKind kind) const {
-        return CsScanStatisticsEnabled && kind != NColumnShard::UNSPECIFIED && SupportsCsScanStatistics();
-    }
-
     std::shared_ptr<TFetchingScript> GetColumnsFetchingPlan(const IDataSource& source, const bool isFinalSyncPoint) {
         return DoGetColumnsFetchingPlan(source, isFinalSyncPoint);
     }

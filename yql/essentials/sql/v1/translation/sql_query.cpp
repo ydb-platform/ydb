@@ -173,6 +173,8 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "bootstrap_storage",
         "bootstrap_prefix",
         "availability_period",
+        "format",
+        "compression",
     };
 
     static const TSet<TString> StateSettings = {

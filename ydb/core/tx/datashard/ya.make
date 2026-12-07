@@ -557,6 +557,7 @@ RECURSE_FOR_TESTS(
     ut_borrowed_compaction
     ut_cdc_compression
     ut_change_collector
+    ut_cdc_binary
     ut_change_exchange
     ut_compaction
     ut_database_freeze

@@ -100,6 +100,29 @@ private:
     std::function<void()> OnAdd;
 };
 
+// Runs a test action on every record, then forwards the values to the registry's histogram.
+class TCallbackHistogram : public NMetrics::IHistogram {
+public:
+    TCallbackHistogram(std::shared_ptr<NMetrics::IHistogram> histogram, std::function<void()> onRecord)
+        : Histogram(std::move(histogram))
+        , OnRecord(std::move(onRecord))
+    {}
+
+    void Record(double value) override {
+        OnRecord();
+        Histogram->Record(value);
+    }
+
+    void RecordMany(const std::vector<double>& values) override {
+        OnRecord();
+        Histogram->RecordMany(values);
+    }
+
+private:
+    std::shared_ptr<NMetrics::IHistogram> Histogram;
+    std::function<void()> OnRecord;
+};
+
 // Gives registry callbacks running on SDK threads the reader that the test thread creates.
 class TReaderSlot {
 public:
@@ -147,6 +170,21 @@ private:
 std::int64_t ExportedValue(const TFakeMetricRegistry& registry, const std::string& name) {
     const auto counter = registry.GetCounter(name, UnitTopicLabels);
     return counter ? counter->Get() : 0;
+}
+
+NMetrics::TLabels UnitHistogramLabels(const std::string& codec) {
+    return {{"topic", UnitTopic}, {"codec", codec}, {"outcome", "ok"}};
+}
+
+// One decompression task frame: a successful codec call that prepares `messages` records.
+void RunTask(TReaderMetrics::TTopic& topic, ECodec codec, size_t messages) {
+    using TTimings = TReaderDecompressionMetrics;
+    std::optional<TTimings::TTask> task(std::in_place, topic.Durations, TTimings::TClock::now());
+    {
+        auto timer = TTimings::TTask::TimeCodec(task, static_cast<int>(codec));
+    }
+    task->Prepared(static_cast<int>(codec), messages);
+    task->Ready();
 }
 
 TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName,
@@ -606,54 +644,110 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(ExpandedMessagesHaveOneCodecSampleAndOneProcessingSamplePerRecord) {
+    Y_UNIT_TEST(KafkaBatchIsExportedInBoundedRecordManyCalls) {
         auto registry = std::make_shared<TFakeMetricRegistry>();
         TReaderMetrics metrics(registry, {});
-        auto topic = metrics.GetTopic(UnitTopic);
-        using TTimings = TReaderDecompressionMetrics;
-        constexpr int codec = static_cast<int>(ECodec::KAFKA_BATCH);
-        std::optional<TTimings::TTask> task(std::in_place, topic->Durations, TTimings::TClock::now());
-        {
-            auto timer = TTimings::TTask::TimeCodec(task, codec);
-        }
-        task->Prepared(codec, 3);
-        task->Ready();
+        RunTask(*metrics.GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 10'000);
         metrics.Export();
 
-        const NMetrics::TLabels labels{{"topic", UnitTopic}, {"codec", "kafka_batch"}, {"outcome", "ok"}};
+        const auto labels = UnitHistogramLabels("kafka_batch");
         const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
         const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
         UNIT_ASSERT(compression && processing);
         UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 10'000u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->RecordCalls(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 10u);
     }
 
-    Y_UNIT_TEST(HistogramRegistrationRetriesAndCanReenterExport) {
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
+    Y_UNIT_TEST(PendingSamplesAreCappedPerSeries) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
         TReaderMetrics metrics(registry, {});
         auto topic = metrics.GetTopic(UnitTopic);
-        using ECodecKind = TReaderDecompressionMetrics::ECodecKind;
-        using EOutcome = TReaderDecompressionMetrics::EOutcome;
-        registry->BeforeHistogram = [&] {
+        RunTask(*topic, ECodec::KAFKA_BATCH, 10'000);
+        RunTask(*topic, ECodec::KAFKA_BATCH, 10'000);
+        metrics.Export();
+
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, UnitHistogramLabels("kafka_batch"));
+        UNIT_ASSERT(processing);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 16'384u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 16u);
+    }
+
+    Y_UNIT_TEST(RecordManyFailureKeepsUnsentSamples) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [](std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram> {
+            return std::make_shared<TCallbackHistogram>(std::move(histogram), [failed = false]() mutable {
+                if (!std::exchange(failed, true)) {
+                    throw std::runtime_error("update failed");
+                }
+            });
+        };
+        TReaderMetrics metrics(registry, {});
+        RunTask(*metrics.GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 2'048);
+
+        metrics.Export();
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, UnitHistogramLabels("kafka_batch"));
+        UNIT_ASSERT(processing);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 0u);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1'024u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
+    }
+
+    Y_UNIT_TEST(BlockedRegistrationDoesNotGrowPendingSamples) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto gate = NThreading::NewPromise();
+        std::atomic<bool> gateOpened = true;
+        registry->BeforeHistogram = [entered, gate, &gateOpened]() mutable {
+            entered.TrySetValue();
+            if (!gate.GetFuture().Wait(TDuration::Seconds(10))) {
+                gateOpened = false;
+            }
+        };
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        RunTask(*topic, ECodec::GZIP, 1);
+
+        std::thread exporter([&metrics] { metrics.Export(); });
+        const bool blocked = entered.GetFuture().Wait(TDuration::Seconds(10));
+        for (int i = 0; i < 3; ++i) {
+            RunTask(*topic, ECodec::GZIP, 10'000);
+        }
+        gate.SetValue();
+        exporter.join();
+        metrics.Export();
+
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT(gateOpened);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, UnitHistogramLabels("gzip"));
+        UNIT_ASSERT(processing);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 16'385u);
+    }
+
+    Y_UNIT_TEST(RegistrationFailureKeepsSamples) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->BeforeHistogram = [&registry] {
             if (registry->HistogramRegistrations.load() == 1) {
                 throw std::runtime_error("registration failed");
             }
-            topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.5);
-            metrics.Export();
         };
-        topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.25);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        const auto labels = UnitHistogramLabels("gzip");
+        RunTask(*topic, ECodec::GZIP, 1);
         metrics.Export();
-        topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.125);
+        UNIT_ASSERT(!registry->GetHistogram(CompressionDurationMetric, labels));
+
+        RunTask(*topic, ECodec::GZIP, 1);
         metrics.Export();
-        const auto histogram = registry->GetHistogram(CompressionDurationMetric,
-            {{"topic", UnitTopic}, {"codec", "gzip"}, {"outcome", "ok"}});
-        UNIT_ASSERT(histogram);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
-        const auto samples = histogram->GetValues();
-        UNIT_ASSERT_VALUES_EQUAL(samples.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(samples[0], 0.125);
-        UNIT_ASSERT_VALUES_EQUAL(samples[1], 0.5);
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compression && processing);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 3u);
     }
 
     Y_UNIT_TEST(DuplicateNameOnSharedRegistryIsRejectedAcrossDrivers) {
@@ -841,7 +935,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RegistryIsNotCalledOnCallerOrGrpcThreads) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        setup.Write("message");
+        setup.Write("message", 0, std::nullopt, std::nullopt, ECodec::GZIP);
 
         TThreadLog log;
         auto registry = std::make_shared<TRecordingMetricRegistry>();
@@ -851,13 +945,20 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             log.Record();
             return std::make_shared<TCallbackCounter>(std::move(counter), [&log] { log.Record(); });
         };
+        registry->BeforeHistogram = [&log] { log.Record(); };
+        registry->OnHistogram = [&log](std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram> {
+            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&log] { log.Record(); });
+        };
 
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
-        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 1));
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.DecompressionExecutor(CreateSyncExecutor());
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+        const auto topicPath = ReadAndCommit(*reader, 1);
         reader->Close(TDuration::Seconds(10));
 
-        WaitCounters(*registry, labels, 1);
+        WaitCounters(*registry, MakeTopicLabels(setup, topicPath), 1);
+        UNIT_ASSERT(registry->WaitHistogramCount(ProcessingDurationMetric, GzipLabels(setup, topicPath), 1));
         reader.reset();
         driver.Stop(true);
 

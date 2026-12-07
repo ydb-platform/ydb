@@ -12,13 +12,11 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -77,39 +75,39 @@ public:
 
 private:
     friend class TReaderMetrics;
+
+    // Export thread only. Registers lazily and keeps the samples when the registry fails.
     void Export(NMetrics::IMetricRegistry& registry) noexcept;
     void Release() noexcept;
 
-    enum class EHistogram : std::uint8_t { Compression, Processing };
+    static constexpr size_t OutcomeCount = static_cast<size_t>(EOutcome::Count);
+    static constexpr size_t SeriesPerHistogram = static_cast<size_t>(ECodecKind::Count) * OutcomeCount;
+    static constexpr size_t SeriesCount = 2 * SeriesPerHistogram; // compression series, then processing series
+    static constexpr size_t MaxPendingSamples = 16'384;
+    static constexpr size_t MaxRecordManyValues = 1'024;
+
     struct TSample {
         double Elapsed;
         size_t Count;
     };
     struct TSeries {
-        std::shared_ptr<NMetrics::IHistogram> Instrument;
-        std::vector<TSample> Pending;
-        bool Registering = true;
+        std::vector<TSample> Pending; // under Lock
+        size_t PendingCount = 0; // under Lock; sum of Pending counts, at most MaxPendingSamples
+        std::shared_ptr<NMetrics::IHistogram> Instrument; // export pass only
     };
-    struct TObservation {
-        EHistogram Histogram;
-        ECodecKind Codec;
-        EOutcome Outcome;
-        TSample Sample;
-    };
-    void Queue(TObservation observation) noexcept;
-    std::vector<TObservation> Observations_;
 
-    using TKey = std::tuple<EHistogram, ECodecKind, EOutcome>;
+    static constexpr size_t SeriesIndex(ECodecKind codec, EOutcome outcome) {
+        return static_cast<size_t>(codec) * OutcomeCount + static_cast<size_t>(outcome);
+    }
+    void Queue(size_t series, TSample sample) noexcept;
+    void Append(TSeries& series, TSample sample);
+    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(NMetrics::IMetricRegistry& registry, size_t series) const;
+    void ExportSeries(NMetrics::IMetricRegistry& registry, size_t series,
+        std::vector<TSample>& samples, std::vector<double>& values) noexcept;
 
-    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(
-        NMetrics::IMetricRegistry& registry, EHistogram type, ECodecKind codec, EOutcome outcome) noexcept;
-    void Record(NMetrics::IMetricRegistry& registry,
-        EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
-    static void RecordSample(NMetrics::IHistogram& instrument, TSample sample) noexcept;
-
-    const NMetrics::TLabels TopicLabels_;
-    std::mutex Lock_;
-    std::map<TKey, TSeries> Series_;
+    const NMetrics::TLabels TopicLabels;
+    std::mutex Lock; // never held across a registry call
+    std::array<TSeries, SeriesCount> Series;
 };
 
 // Topic reader metrics of the SDK metrics contract.

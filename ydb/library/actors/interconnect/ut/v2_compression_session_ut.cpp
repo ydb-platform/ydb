@@ -331,7 +331,8 @@ namespace {
 
     struct TIoRecord {
         ui64 Cycles = 0;
-        ui64 Session = 0;
+        TThread::TId Tid = 0;
+        ui64 Session = 0; // 0 for ring-level records ("ring-submit")
         TString Operation;
         bool Xdc = false;
         i64 Size = 0;
@@ -411,7 +412,7 @@ namespace {
         struct TIoReader {
             std::vector<TIoRecord> Records;
 
-            void Push(TThread::TId, const NLWTrace::TLogItem& item) {
+            void Push(TThread::TId tid, const NLWTrace::TLogItem& item) {
                 if (TStringBuf(item.Probe->Event.Name) != "IO") {
                     return;
                 }
@@ -420,6 +421,7 @@ namespace {
                 item.Probe->Event.Signature.SerializeParams(item.Params, values);
                 Records.push_back(TIoRecord{
                     .Cycles = item.TimestampCycles,
+                    .Tid = tid,
                     .Session = FromString<ui64>(values[0]),
                     .Operation = values[1],
                     .Xdc = values[2] == "1" || values[2] == "true",
@@ -497,6 +499,9 @@ namespace {
             settings.V2.CompressionLevel = c.Level;
             settings.V2.CompressExternalDataChannel = c.CompressXdc;
             settings.V2.CompressionCrossDataCenterOnly = c.CrossDataCenterOnly;
+            // The engine pings every Min(DeadPeer / 4, PingPeriod); lift the PingPeriod cap so that a long DeadPeer
+            // really makes pings rare. With the default DeadPeer the cap is above DeadPeer / 4 and nothing changes.
+            settings.PingPeriod = Max(settings.PingPeriod, opts.DeadPeer / 4);
             if (opts.TcpSocketBufferSize) {
                 settings.TCPSocketBufferSize = opts.TcpSocketBufferSize;
             }
@@ -1027,7 +1032,20 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             }
         }
         UNIT_ASSERT(firstSubmit && firstCompress);
-        UNIT_ASSERT_C(*firstSubmit < *firstCompress, "compression started before the first write was submitted");
+        UNIT_ASSERT_C(*firstSubmit < *firstCompress, "compression started before the first write was prepared");
+        // "write-submit" fires when the SQE is prepared; the write reaches the kernel with the next io_uring_submit
+        // of the session's worker thread ("ring-submit"), which has to happen before the first compression step.
+        {
+            const TIoRecord& submit = *list[*firstSubmit];
+            const size_t from = static_cast<size_t>(list[*firstSubmit] - records.data());
+            const size_t to = static_cast<size_t>(list[*firstCompress] - records.data());
+            bool ringSubmitted = false;
+            for (size_t i = from + 1; i < to && !ringSubmitted; ++i) {
+                const TIoRecord& r = records[i];
+                ringSubmitted = r.Operation == "ring-submit" && r.Tid == submit.Tid && r.Size > 0;
+            }
+            UNIT_ASSERT_C(ringSubmitted, "compression started before the first write was submitted to the ring");
+        }
         UNIT_ASSERT_C(stagedRawBeforeFirstSubmit, "the first write was not staged raw");
         UNIT_ASSERT_C(list[*firstSubmit]->Size <= minWriteBufferSize, TStringBuilder()
             << "first write of the burst# " << list[*firstSubmit]->Size << " bytes");
@@ -1239,22 +1257,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             .Expected = EMode::Main}, "HandshakeEqualLabelsWithoutCrossDcPolicy");
     }
 
-    Y_UNIT_TEST(HandshakeCrossDcPeerLabelMissing) {
-        SKIP_WITHOUT_URING();
-        RunHandshakeCase({.Node1 = CrossDcNode(), .Node2 = CrossDcNode(),
-            .Locations = MakeLocations(MakeLocation({}, "dc-a"), TNodeLocation()),
-            .Initiator = 1, .Expected = EMode::None}, "HandshakeCrossDcPeerLabelMissing");
-    }
-
-    Y_UNIT_TEST(HandshakeCrossDcLocalLabelMissing) {
-        SKIP_WITHOUT_URING();
-        RunHandshakeCase({.Node1 = CrossDcNode(), .Node2 = CrossDcNode(),
-            .Locations = MakeLocations(MakeLocation({}, "dc-a"), TNodeLocation()),
-            .Initiator = 2, .Expected = EMode::None}, "HandshakeCrossDcLocalLabelMissing");
-    }
-
     // Each endpoint applies its own policy: the restrictive side alone keeps the session plain, whichever end of
-    // the handshake it is on.
+    // the handshake it is on. The peer has the policy off and would compress, so a plain session proves that the
+    // side under test made the decision.
     Y_UNIT_TEST(HandshakeCrossDcOnlyOnInitiatorEqualLabels) {
         SKIP_WITHOUT_URING();
         RunHandshakeCase({.Node1 = CrossDcNode(true), .Node2 = CrossDcNode(false),
@@ -1267,6 +1272,30 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         RunHandshakeCase({.Node1 = CrossDcNode(false), .Node2 = CrossDcNode(true),
             .Locations = MakeLocations(MakeLocation({}, "dc-a"), MakeLocation({}, "dc-a")),
             .Initiator = 1, .Expected = EMode::None}, "HandshakeCrossDcOnlyOnAcceptorEqualLabels");
+    }
+
+    // A missing label (local or peer) under the policy means "not known to be remote": the outgoing side does not
+    // offer compression.
+    Y_UNIT_TEST(HandshakeCrossDcOnlyOnInitiatorPeerLabelMissing) {
+        SKIP_WITHOUT_URING();
+        RunHandshakeCase({.Node1 = CrossDcNode(true), .Node2 = CrossDcNode(false),
+            .Locations = MakeLocations(MakeLocation({}, "dc-a"), TNodeLocation()),
+            .Initiator = 1, .Expected = EMode::None}, "HandshakeCrossDcOnlyOnInitiatorPeerLabelMissing");
+    }
+
+    Y_UNIT_TEST(HandshakeCrossDcOnlyOnInitiatorLocalLabelMissing) {
+        SKIP_WITHOUT_URING();
+        RunHandshakeCase({.Node1 = CrossDcNode(true), .Node2 = CrossDcNode(false),
+            .Locations = MakeLocations(TNodeLocation(), MakeLocation({}, "dc-a")),
+            .Initiator = 1, .Expected = EMode::None}, "HandshakeCrossDcOnlyOnInitiatorLocalLabelMissing");
+    }
+
+    // ... and the incoming side does not select it.
+    Y_UNIT_TEST(HandshakeCrossDcOnlyOnAcceptorPeerLabelMissing) {
+        SKIP_WITHOUT_URING();
+        RunHandshakeCase({.Node1 = CrossDcNode(false), .Node2 = CrossDcNode(true),
+            .Locations = MakeLocations(TNodeLocation(), MakeLocation({}, "dc-a")),
+            .Initiator = 1, .Expected = EMode::None}, "HandshakeCrossDcOnlyOnAcceptorPeerLabelMissing");
     }
 
     Y_UNIT_TEST(HandshakeCrossDcOnlyOnAcceptorLocalLabelMissing) {

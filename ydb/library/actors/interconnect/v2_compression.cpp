@@ -383,7 +383,7 @@ namespace NActors {
             TSpanCursor gather = xdc;
             gather.CopyTo(scratch, length);
 
-            const size_t capacity = maxWire - TV2Compression::XdcDescriptorSize;
+            const size_t capacity = maxWire - TV2Compression::XdcDescriptorSize + TV2Compression::CodecSlack;
             TRcBuf frame = TRcBuf::Uninitialized(capacity);
             const size_t encoded = codec.Compress(scratch, length, frame.UnsafeGetDataMut(), capacity, Settings.Level);
             if (encoded && TV2Compression::Accept(length, encoded + TV2Compression::XdcDescriptorSize,
@@ -621,10 +621,10 @@ namespace NActors {
             }
             Y_DEBUG_ABORT_UNLESS(p == scratch + framed);
 
-            TRcBuf wrapper = TRcBuf::Uninitialized(maxWire);
+            TRcBuf wrapper = TRcBuf::Uninitialized(maxWire + TV2Compression::CodecSlack);
             char *w = wrapper.UnsafeGetDataMut();
             const size_t encoded = codec.Compress(scratch, framed, w + sizeof(TChunkHeader),
-                maxWire - sizeof(TChunkHeader), Settings.Level);
+                maxWire - sizeof(TChunkHeader) + TV2Compression::CodecSlack, Settings.Level);
             if (encoded && TV2Compression::Accept(framed, sizeof(TChunkHeader) + encoded,
                     Settings.MinSavingsPerMille)) {
                 Y_DEBUG_ABORT_UNLESS(encoded <= Max<ui16>());

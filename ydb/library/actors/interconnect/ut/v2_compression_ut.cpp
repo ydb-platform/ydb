@@ -605,8 +605,9 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         const size_t wire = sizeof(TChunkHeader) + frame;
         UNIT_ASSERT_LT(wire + 32, logical.size());
 
-        // Largest threshold that the frame still meets with some room (the codec gets that much capacity), and
-        // the smallest one it misses.
+        // A threshold that the frame meets with room to spare, and the smallest one it misses. In the latter case
+        // the frame is only a few bytes over the limit, so it usually fits the codec's CodecSlack extra capacity and
+        // is rejected on its real size.
         const ui32 accepted = static_cast<ui32>((logical.size() - wire - 32) * 1000 / logical.size());
         const ui32 missed = static_cast<ui32>((logical.size() - wire) * 1000 / logical.size() + 1);
 
@@ -634,6 +635,60 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
             CheckEvent(*receiver.Events.front(), EData::Repetitive, 2000, 0);
             CheckReceiverCounters(receiver, *sender);
         }
+    }
+
+    // A frame whose wire size is exactly MaxAcceptableWireBytes is accepted: the codec gets CodecSlack bytes of
+    // capacity beyond the limit, so ZSTD's bit-stream slack does not turn a frame that just meets the threshold into
+    // a miss.
+    Y_UNIT_TEST(SavingsThresholdExactlyAtFrameSize) {
+        auto makeSender = [](size_t dataLen, ui32 perMille) {
+            auto sender = std::make_unique<TSender>(ModeMain, false,
+                TV2CompressionSenderSettings{.Level = 1, .MinSavingsPerMille = perMille});
+            sender->Push(MakeEvent(1, 0, EData::Repetitive, dataLen, 0));
+            sender->Produce();
+            return sender;
+        };
+
+        // A single event is one batch without descriptors, so its frame can be computed here. Look for an event
+        // size whose saving S = logical - wire is exactly the required saving of some per-mille threshold, i.e.
+        // MaxAcceptableWireBytes(logical, perMille) == wire; any logical size up to 1000 bytes has one.
+        bool found = false;
+        size_t dataLen = 0;
+        ui32 perMille = 0;
+        TString logical;
+        size_t wire = 0;
+        for (size_t len = 400; len <= 4000 && !found; len += 37) {
+            logical = ConcatSpans(makeSender(len, 0)->MainLogical);
+            wire = sizeof(TChunkHeader) + CompressFrame(logical).size();
+            if (wire >= logical.size()) {
+                continue;
+            }
+            perMille = static_cast<ui32>((logical.size() - wire) * 1000 / logical.size());
+            if (TV2Compression::MaxAcceptableWireBytes(logical.size(), perMille) == wire) {
+                found = true;
+                dataLen = len;
+            }
+        }
+        UNIT_ASSERT_C(found, "no event size gives a threshold with the limit at the frame size");
+        UNIT_ASSERT_LT(perMille, 1000u);
+        // perMille is the strictest threshold the frame meets.
+        UNIT_ASSERT_LT(TV2Compression::MaxAcceptableWireBytes(logical.size(), perMille + 1), wire);
+
+        auto sender = makeSender(dataLen, perMille);
+        UNIT_ASSERT(ConcatSpans(sender->MainLogical) == logical);
+        UNIT_ASSERT(sender->Output.CompressStep(sender->MainLogical, sender->XdcLogical, sender->Codec));
+        UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchesCompressed, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchesMissed, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchWireBytes, wire);
+        UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchLogicalBytes, logical.size());
+        sender->Drain();
+        UNIT_ASSERT_VALUES_EQUAL(sender->MainWire.size(), wire);
+
+        TReceiver receiver(ModeMain);
+        receiver.Receive(sender->MainWire, {}, Max<size_t>(), Max<size_t>());
+        UNIT_ASSERT_VALUES_EQUAL(receiver.Events.size(), 1u);
+        CheckEvent(*receiver.Events.front(), EData::Repetitive, dataLen, 0);
+        CheckReceiverCounters(receiver, *sender);
     }
 
     Y_UNIT_TEST(StageRawCap) {

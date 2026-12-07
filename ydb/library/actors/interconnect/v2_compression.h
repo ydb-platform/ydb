@@ -50,6 +50,11 @@ namespace NActors {
         // Size of the kCompressedXdcBlock chunk on the main stream (TChunkHeader + TCompressedXdcBlock).
         static constexpr size_t XdcDescriptorSize = 4 + sizeof(TCompressedXdcBlock);
 
+        // Extra output capacity given to the codec beyond the largest acceptable frame. ZSTD reserves bit-stream
+        // slack while encoding, so a frame that would just meet the threshold may fail to fit into exactly that
+        // capacity; acceptance is decided on the real frame size instead.
+        static constexpr size_t CodecSlack = 32;
+
         // Largest wire size that still meets the savings threshold for `logicalBytes` of input, or 0 when no wire
         // size qualifies. A wire size W is accepted iff W < logicalBytes and
         // (logicalBytes - W) * 1000 >= minSavingsPerMille * logicalBytes. Ties (W == logicalBytes) go raw.

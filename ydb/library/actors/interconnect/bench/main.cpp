@@ -46,6 +46,7 @@
 #include <chrono>
 #include <cstring>
 #include <inttypes.h>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -443,7 +444,8 @@ namespace {
         return TRcBuf(std::move(data));
     }
 
-    // Round-trip samples tagged with their completion time, so each phase takes only its own window.
+    // Round-trip samples tagged with their completion time, so each phase takes only its own window. Used by the
+    // probe only: one actor at a low rate, so the lock is uncontended.
     class TLatencyLog {
     public:
         void Add(TClock::time_point sent, TClock::time_point completed) {
@@ -467,6 +469,29 @@ namespace {
         std::mutex Mutex;
         TVector<std::pair<TClock::time_point, ui64>> Samples;
     };
+
+    // Round-trip samples of one bulk actor: no lock on the reply path. The actor appends only while Measuring is
+    // set (a little wider than the bulk window, the exact window is applied on merge) and sets Stopped as its last
+    // action, after which the main thread may read Samples.
+    struct TBulkLatency {
+        TVector<std::pair<TClock::time_point, ui64>> Samples; // (completed at, round trip ns)
+        std::atomic<bool> Stopped = false;
+    };
+
+    TVector<ui64> CollectBulkLatency(const TVector<std::unique_ptr<TBulkLatency>>& logs, TClock::time_point begin,
+            TClock::time_point end) {
+        TVector<ui64> result;
+        for (const auto& log : logs) {
+            Y_ABORT_UNLESS(log->Stopped.load(std::memory_order_acquire));
+            for (const auto& [completed, rttNs] : log->Samples) {
+                if (begin <= completed && completed < end) {
+                    result.push_back(rttNs);
+                }
+            }
+        }
+        Sort(result);
+        return result;
+    }
 
     struct TBulkCounters {
         std::atomic<ui64> Bytes = 0; // payload bytes of answered requests
@@ -498,7 +523,7 @@ namespace {
     class TBulkActor : public TActorBootstrapped<TBulkActor> {
     public:
         TBulkActor(const TActorId& sink, const TConfig& cfg, ui16 channel, TRcBuf pool, TBulkCounters *counters,
-                TLatencyLog *latency)
+                TBulkLatency *latency, const std::atomic<bool> *measuring)
             : Sink(sink)
             , PayloadMin(cfg.PayloadMin)
             , PayloadMax(cfg.PayloadMax)
@@ -508,6 +533,7 @@ namespace {
             , Pool(std::move(pool))
             , Counters(counters)
             , Latency(latency)
+            , Measuring(measuring)
         {}
 
         void Bootstrap() {
@@ -519,8 +545,13 @@ namespace {
         STRICT_STFUNC(StateFunc,
             hFunc(TEvTestResponse, Handle)
             hFunc(TEvents::TEvUndelivered, Handle)
-            cFunc(TEvents::TSystem::PoisonPill, PassAway)
+            cFunc(TEvents::TSystem::PoisonPill, HandlePoison)
         )
+
+        void HandlePoison() {
+            Latency->Stopped.store(true, std::memory_order_release); // no more samples from this actor
+            PassAway();
+        }
 
         void Generate() {
             while (InFly.size() < InFlyMax) {
@@ -546,7 +577,10 @@ namespace {
             if (it == InFly.end()) {
                 return;
             }
-            Latency->Add(it->second.first, TClock::now());
+            if (Measuring->load(std::memory_order_relaxed)) {
+                const TClock::time_point now = TClock::now();
+                Latency->Samples.emplace_back(now, NanoSecondsBetween(it->second.first, now));
+            }
             Counters->Bytes.fetch_add(it->second.second, std::memory_order_relaxed);
             Counters->Messages.fetch_add(1, std::memory_order_relaxed);
             InFly.erase(it);
@@ -568,7 +602,8 @@ namespace {
         const ui16 Channel;
         const TRcBuf Pool;
         TBulkCounters *const Counters;
-        TLatencyLog *const Latency;
+        TBulkLatency *const Latency;
+        const std::atomic<bool> *const Measuring;
         THashMap<ui64, std::pair<TClock::time_point, ui32>> InFly; // seq -> (sent at, payload size)
         ui64 NextSeq = 0;
     };
@@ -1071,7 +1106,8 @@ namespace {
 
         // Declared before the cluster: the actors keep reporting until the actor systems are torn down.
         TLatencyLog probeLatency;
-        TLatencyLog bulkLatency;
+        TVector<std::unique_ptr<TBulkLatency>> bulkLatency; // one per bulk actor
+        std::atomic<bool> bulkMeasuring = false;
         TBulkCounters bulkCounters;
         std::atomic<ui64> probeReplies = 0;
 
@@ -1131,8 +1167,9 @@ namespace {
         for (ui32 i = 0; i < cfg.NumLoadActors; ++i) {
             const TActorId sink = cluster.RegisterActor(new TSinkActor, ServerNode);
             loadActors.push_back(sink);
+            bulkLatency.push_back(std::make_unique<TBulkLatency>());
             loadActors.push_back(cluster.RegisterActor(new TBulkActor(sink, cfg, 1 + i % cfg.NumChannels, pool,
-                &bulkCounters, &bulkLatency), ClientNode));
+                &bulkCounters, bulkLatency.back().get(), &bulkMeasuring), ClientNode));
         }
         Sleep(cfg.Warmup);
 
@@ -1146,11 +1183,13 @@ namespace {
         const ui64 droppedBegin = bulkCounters.Dropped.load();
         const TRusage rusageBegin = TRusage::Get();
         const TInstant begin = TInstant::Now();
+        bulkMeasuring.store(true, std::memory_order_relaxed);
         const TClock::time_point bulkBegin = TClock::now();
 
         Sleep(cfg.Duration - cfg.Warmup);
 
         const TClock::time_point bulkEnd = TClock::now();
+        bulkMeasuring.store(false, std::memory_order_relaxed);
         const TDuration window = TInstant::Now() - begin;
         const TRusage rusageEnd = TRusage::Get();
         const ui64 bytes = bulkCounters.Bytes.load() - bytesBegin;
@@ -1166,10 +1205,21 @@ namespace {
             cluster.GetNode(actorId.NodeId())->Send(actorId, new TEvents::TEvPoisonPill);
         }
         cluster.GetNode(ClientNode)->Send(probe, new TEvents::TEvPoisonPill);
+        // The bulk actors own their samples until they have stopped.
+        for (const auto& log : bulkLatency) {
+            for (TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
+                    !log->Stopped.load(std::memory_order_acquire); ) {
+                if (TInstant::Now() >= deadline) {
+                    Cerr << "timed out waiting for the bulk actors to stop" << Endl;
+                    return 1;
+                }
+                Sleep(TDuration::MilliSeconds(1));
+            }
+        }
 
         ReportConfig(cfg, v2Negotiated, compression);
         ReportLatency(cfg, probeLatency.Collect(idleBegin, idleEnd), idleUring,
-            probeLatency.Collect(bulkBegin, bulkEnd), bulkLatency.Collect(bulkBegin, bulkEnd));
+            probeLatency.Collect(bulkBegin, bulkEnd), CollectBulkLatency(bulkLatency, bulkBegin, bulkEnd));
         ReportTraffic(bytes, messages, dropped, window);
         ReportCpu(cfg, rusageEnd.Utime - rusageBegin.Utime, rusageEnd.Stime - rusageBegin.Stime, window, bytes,
             messages);

@@ -1425,6 +1425,8 @@ namespace NActors {
                 ++*SubmitCount;
                 SubmitExecTime->Collect((LastActivitySwitchTimestamp - enterTimestamp) * Freq);
                 SubmissionsProcessedAtOnce->Collect(slot.ItemsToSubmit, 1u);
+                // ring-level record: every SQE prepared so far (including write-submit ones) is now in the kernel
+                LWPROBE(IO, 0, "ring-submit", false, slot.ItemsToSubmit, 0);
                 slot.ItemsToSubmit = 0;
             }
 

@@ -50,7 +50,7 @@
 | `ydb.topic.reader.credit_balance_bytes` | Gauge | `By` | Нет | Остаток объёма данных, который сервер может передать Reader без нового запроса от SDK. |
 | `ydb.topic.reader.session.errors` | Counter | `{error}` | Нет | Количество ошибок потоковой сессии чтения — с последующим переподключением или с окончательной остановкой Reader. |
 | `ydb.topic.reader.commit.queued` | Counter | `{message}` | Да | Количество сообщений в запросах commit, принятых SDK. |
-| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Да | Количество сообщений, commit которых подтвердил сервер. |
+| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Да | Количество сообщений, commit которых подтвердил сервер. В Java SDK счётчик растёт на величину продвижения подтверждённого offset, поэтому повторный commit уже подтверждённого диапазона его не увеличивает. |
 | `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Да | Максимальный по партициям разрыв между запрошенным и подтверждённым сервером offset commit. |
 | `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Да | Текущее количество сессий партиций, открытых у Reader. |
 
@@ -68,7 +68,7 @@ Writer пишет в один топик, поэтому все его метр�
 | `ydb.topic.writer.session.errors` | Counter | `{error}` | Количество ошибок потоковой сессии записи — с последующим переподключением или с окончательной остановкой Writer. |
 | `ydb.topic.writer.buffer.used.bytes` | Gauge | `By` | Занятый объём буфера Writer. |
 | `ydb.topic.writer.buffer.limit.bytes` | Gauge | `By` | Настроенный лимит буфера Writer. |
-| `ydb.topic.writer.buffer.wait.duration` | Histogram | `s` | Время ожидания свободного места в буфере до приёма сообщения. |
+| `ydb.topic.writer.buffer.wait.duration` | Histogram | `s` | Время ожидания свободного места в буфере до приёма сообщения. Замер записывается только для принятых сообщений. В Java SDK асинхронная запись (`AsyncWriter.send`) не ждёт, а при нехватке места сразу бросает `QueueOverflowException`, поэтому метрика для неё не публикуется. |
 | `ydb.topic.writer.message.processing.duration` | Histogram | `s` | Время подготовки сообщения от приёма до готовности к отправке, включая очереди и сжатие. |
 | `ydb.topic.writer.compression.duration` | Histogram | `s` | Длительность сжатия без ожидания в очереди. |
 | `ydb.topic.writer.message.ack.duration` | Histogram | `s` | Время от первой отправки сообщения до подтверждения сервером. Повторные попытки и переподключения отсчёт не сбрасывают. |

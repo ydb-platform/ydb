@@ -8,7 +8,12 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/topic_impl.h>
 
 #include <util/generic/buffer.h>
+#include <util/generic/scope.h>
 
+#include <condition_variable>
+#include <exception>
+#include <set>
+#include <thread>
 #include <variant>
 
 namespace NYdb::inline Dev::NTopic {
@@ -23,18 +28,72 @@ public:
     : TParent(settings)
     {}
 
-    void PushEvent(TEventInfo eventInfo) {
-        if (Closed || ApplyHandler(eventInfo)) {
+    template<class F>
+    void RunHandler(F&& invoke) {
+        std::unique_lock lock(Mutex);
+        if (HandlersStopped) {
             return;
         }
-
-        TWaiter waiter;
-        {
+        auto active = ActiveHandlers.insert(std::this_thread::get_id());
+        lock.unlock();
+        Y_SCOPE_EXIT(this, active) {
             std::lock_guard guard(Mutex);
-            Events.emplace(std::move(eventInfo));
-            waiter = PopWaiterImpl();
+            ActiveHandlers.erase(active);
+            if (HandlersStopped && ActiveHandlers.empty()) {
+                HandlersDrained.notify_one();
+            }
+        };
+        invoke();
+    }
+
+    void StopHandlers() {
+        std::unique_lock lock(Mutex);
+        HandlersStopped = true;
+        // A peer may need this handler to return. All admitted handlers retain
+        // their implementation pin independently of the public session.
+        if (!ActiveHandlers.contains(std::this_thread::get_id())) {
+            HandlersDrained.wait(lock, [this] { return ActiveHandlers.empty(); });
         }
-        waiter.Signal(); // Does nothing if waiter is empty.
+    }
+
+    struct TNotification {
+        TWaiter Waiter;
+        IExecutor::TFunction Handler;
+    };
+
+    TNotification PrepareEvent(TEventInfo eventInfo) {
+        if (Closed) {
+            return {};
+        }
+        auto handler = MakeHandler(eventInfo);
+        std::lock_guard guard(Mutex);
+        if (Closed) {
+            return {};
+        }
+        if (handler) {
+            ++PostingHandlers;
+            return {{}, std::move(handler)};
+        }
+        Events.emplace(std::move(eventInfo));
+        return {PopWaiterImpl(), {}};
+    }
+
+    void Notify(TNotification notification) {
+        if (!notification.Handler) {
+            notification.Waiter.Signal();
+            return;
+        }
+        try {
+            Settings.EventHandlers_.HandlersExecutor_->Post(std::move(notification.Handler));
+        } catch (...) {
+            FinishHandlerPost();
+            throw;
+        }
+        FinishHandlerPost();
+    }
+
+    void PushEvent(TEventInfo eventInfo) {
+        Notify(PrepareEvent(std::move(eventInfo)));
     }
 
     std::optional<TEvent> GetEvent(bool block = false) {
@@ -91,44 +150,75 @@ public:
 
     void NotifyClosed(const TSessionClosedEvent& event) {
         TEventInfo info(event);
-        ApplyHandler(info);
+        auto handler = MakeHandler(info);
+        if (!handler) {
+            return;
+        }
+        {
+            std::lock_guard guard(Mutex);
+            if (PostingHandlers) {
+                PendingCloseHandler = std::move(handler);
+                return;
+            }
+        }
+        Settings.EventHandlers_.HandlersExecutor_->Post(std::move(handler));
     }
 
-    void Close(const TSessionClosedEvent& event) {
-        auto waiter = PrepareClose(event);
-        NotifyClosed(event);
-        waiter.Signal();
+    void Signal() override {
+        if (Closed) {
+            CondVar.notify_all();
+        } else {
+            TParent::Signal();
+        }
     }
 
 private:
     struct THandlersVisitor : public TParent::TBaseHandlersVisitor {
         using TParent::TBaseHandlersVisitor::TBaseHandlersVisitor;
 
-#define DECLARE_HANDLER(type, handler, answer)                      \
-        bool operator()(type&) {                                    \
-            if (this->PushHandler<type>(                            \
-                std::move(TParent::TBaseHandlersVisitor::Event),    \
-                this->Settings.EventHandlers_.handler,              \
-                this->Settings.EventHandlers_.CommonHandler_)) {    \
-                return answer;                                      \
-            }                                                       \
-            return false;                                           \
-        }                                                           \
-        /**/
-        DECLARE_HANDLER(TWriteSessionEvent::TAcksEvent, AcksHandler_, true);
-        DECLARE_HANDLER(TWriteSessionEvent::TReadyToAcceptEvent, ReadyToAcceptHandler_, true);
-        DECLARE_HANDLER(TSessionClosedEvent, SessionClosedHandler_, false); // Not applied
-
-#undef DECLARE_HANDLER
-        bool Visit() {
-            return std::visit(*this, Event);
+        void Post(const IExecutor::TPtr&, IExecutor::TFunction&& f) override {
+            Handler = std::move(f);
         }
+
+#define DECLARE_HANDLER(type, handler)                                              \
+        void operator()(type&) {                                                    \
+            PushHandler<type>(std::move(Event), Settings.EventHandlers_.handler,    \
+                              Settings.EventHandlers_.CommonHandler_);              \
+        }
+        DECLARE_HANDLER(TWriteSessionEvent::TAcksEvent, AcksHandler_);
+        DECLARE_HANDLER(TWriteSessionEvent::TReadyToAcceptEvent, ReadyToAcceptHandler_);
+        DECLARE_HANDLER(TSessionClosedEvent, SessionClosedHandler_);
+#undef DECLARE_HANDLER
+
+        IExecutor::TFunction Handler;
     };
 
-    bool ApplyHandler(TEventInfo& eventInfo) {
+    IExecutor::TFunction MakeHandler(TEventInfo& eventInfo) {
         THandlersVisitor visitor(Settings, eventInfo.Event);
-        return visitor.Visit();
+        std::visit(visitor, eventInfo.Event);
+        return std::move(visitor.Handler);
     }
+
+    // Close must submit its handler after every previously admitted Post, without
+    // waiting for an inline handler that may itself be calling Close.
+    void FinishHandlerPost() {
+        IExecutor::TFunction close;
+        {
+            std::lock_guard guard(Mutex);
+            if (--PostingHandlers == 0) {
+                close.swap(PendingCloseHandler);
+            }
+        }
+        if (close) {
+            Settings.EventHandlers_.HandlersExecutor_->Post(std::move(close));
+        }
+    }
+
+    std::multiset<std::thread::id> ActiveHandlers;
+    std::condition_variable HandlersDrained;
+    bool HandlersStopped = false;
+    size_t PostingHandlers = 0;
+    IExecutor::TFunction PendingCloseHandler;
 
     TEventInfo GetEventImpl() { // Assumes that we're under lock and that the event queue has events.
         Y_ASSERT(HasEventsImpl());
@@ -282,7 +372,6 @@ private:
         std::vector<std::pair<std::string, std::string>> MessageMeta;
         TWriteContext WriteContext;
         NThreading::TPromise<bool> FlushPromise;
-        std::shared_ptr<TGRpcConnectionsImpl> FlushPromiseConnections;
 
         TOriginalMessage(const uint64_t id, const TInstant createdAt, const size_t size,
                          TWriteContext&& writeContext = std::monostate{})
@@ -305,26 +394,11 @@ private:
         TOriginalMessage(TOriginalMessage&&) noexcept = default;
         TOriginalMessage& operator=(TOriginalMessage&&) noexcept = default;
 
-        ~TOriginalMessage() {
-            CompleteFlush(true);
-        }
-
-        void InitFlushPromise(const std::shared_ptr<TGRpcConnectionsImpl>& connections) {
-            FlushPromise = NThreading::NewPromise<bool>();
-            FlushPromiseConnections = connections;
-        }
-
-        void CompleteFlush(bool value) noexcept {
+        IExecutor::TFunction TakeFlushCompletion(bool value) {
             if (!FlushPromise.Initialized()) {
-                return;
+                return {};
             }
-
-            NThreading::TPromise<bool> promise;
-            FlushPromise.Swap(promise);
-            auto connections = std::move(FlushPromiseConnections);
-            connections->PostToResponseQueue([promise = std::move(promise), value]() mutable {
-                promise.TrySetValue(value);
-            });
+            return [promise = std::move(FlushPromise), value]() mutable { promise.TrySetValue(value); };
         }
     };
 
@@ -335,15 +409,44 @@ private:
         }
     };
 
+    using TActions = std::vector<IExecutor::TFunction>;
+
+    template <class F>
+    void WithActions(F&& prepare) {
+        TActions actions;
+        std::exception_ptr error;
+        try {
+            std::lock_guard guard(Lock);
+            prepare(actions);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        // Earlier mutations may already have committed a write or detached a
+        // promise. Run their completions even if a later operation threw.
+        for (auto& action : actions) {
+            auto run = std::move(action); // drop its captures before the next notification
+            try {
+                run();
+            } catch (...) {
+                if (!error) {
+                    error = std::current_exception();
+                }
+            }
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+
+    struct TCloseNotification;
     struct THandleResult {
         bool DoRestart = false;
         TDuration StartDelay = TDuration::Zero();
         bool DoStop = false;
-        bool DoSetSeqNo = false;
+        std::shared_ptr<TCloseNotification> Close;
     };
     struct TProcessSrvMessageResult {
         THandleResult HandleResult;
-        std::optional<uint64_t> InitSeqNo;
         std::vector<TWriteSessionEvent::TEvent> Events;
         std::optional<TPlainStatus> Error;
     };
@@ -373,7 +476,6 @@ private:
     };
 
     struct TPendingWrites;
-    struct TCloseNotification;
 
     THandleResult OnErrorImpl(NYdb::TPlainStatus&& status);
 
@@ -434,13 +536,13 @@ private:
         ui64 writeCount,
         ui64 ackCount) const;
 
-    void UpdateTokenIfNeededImpl();
-    void UpdateTokenImpl(const NThreading::TFuture<std::string>& future);
+    void UpdateTokenIfNeededImpl(TActions& actions);
+    void UpdateTokenImpl(TActions& actions, const NThreading::TFuture<std::string>& future);
 
     void WriteInternal(TContinuationToken&& continuationToken, TWriteMessage&& message);
 
-    void FlushWriteIfRequiredImpl();
-    size_t WriteBatchImpl();
+    void FlushWriteIfRequiredImpl(TActions& actions);
+    size_t WriteBatchImpl(TActions& actions);
     void Start(const TDuration& delay);
     void InitWriter();
 
@@ -450,49 +552,47 @@ private:
     void ResetForRetryImpl();
     THandleResult RestartImpl(const TPlainStatus& status);
     void Connect(const TDuration& delay);
-    void InitImpl();
-    void ReadFromProcessor(); // Assumes that we're under lock.
-    void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
-    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
+    void InitImpl(TActions& actions);
+    void ReadFromProcessor(size_t generation);
+    void WriteToProcessorImpl(TActions& actions, TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
+    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();
-    TProcessSrvMessageResult ProcessServerMessageImpl();
+    TProcessSrvMessageResult ProcessServerMessageImpl(TActions& actions);
     TMemoryUsageChange OnMemoryUsageChangedImpl(i64 diff);
     TBuffer CompressBufferImpl(std::vector<std::string_view>& data, ECodec codec, i32 level);
-    void CompressImpl(TBlock&& block);
-    void OnCompressed(TBlock&& block, bool isSyncCompression=false);
-    TMemoryUsageChange OnCompressedImpl(TBlock&& block);
+    void CompressImpl(TActions& actions, TBlock&& block);
+    void OnCompressed(TBlock&& block);
+    TMemoryUsageChange OnCompressedImpl(TActions& actions, TBlock&& block);
 
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();
-    bool CleanupOnAcknowledgedImpl(uint64_t id);
+    bool CleanupOnAcknowledgedImpl(TActions& actions, uint64_t id);
     bool IsReadyToSendNextImpl() const;
     uint64_t GetNextIdImpl(const std::optional<uint64_t>& seqNo);
     uint64_t GetSeqNoImpl(uint64_t id);
     uint64_t GetIdImpl(uint64_t seqNo);
     void ScheduleSendImpl();
     void PostSendTask();
-    void SendImpl();
+    void SendImpl(TActions& actions);
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
-    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
-    void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
-    void CloseImpl(EStatus statusCode, const std::string& message);
-    void CloseImpl(TPlainStatus&& status);
+    void CloseOnDriverStopImpl(TActions& actions);
+    std::shared_ptr<TCloseNotification> PrepareCloseImpl(TSessionClosedEvent event);
+    void CloseImpl(TActions& actions, EStatus statusCode, NYdb::NIssue::TIssues&& issues);
 
     void OnErrorResolved() {
         RetryState = nullptr;
         KeepRetryStateUntilAck = false;
     }
-    void CheckHandleResultImpl(THandleResult& result);
     void ProcessHandleResult(THandleResult& result);
-    void HandleWakeUpImpl();
+    void HandleWakeUpImpl(TActions& actions);
     void UpdateTimedCountersImpl();
 
-    void ConnectToPreferredPartitionLocation(const TDuration& delay);
-    std::optional<TCloseNotification> OnDescribePartition(
+    void ConnectToPreferredPartitionLocation(TActions& actions, const TDuration& delay);
+    void OnDescribePartition(
         const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
         const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
 
@@ -501,9 +601,9 @@ private:
     bool TxIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest) const;
     bool DeferredPublishIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRequest& writeRequest) const;
 
-    void TrySubscribeOnTransactionCommit(TTransactionBase* tx);
+    void OnTxWriteImpl(TTransactionBase& tx, const TTransactionId& txId, ui64 seqNo);
     TTransactionInfoPtr GetOrCreateTxInfo(const TTransactionId& txId);
-    void TrySignalAllAcksReceived(ui64 seqNo);
+    void TrySignalAllAcksReceived(TActions& actions, ui64 seqNo);
     void DeleteTx(const TTransactionId& txId);
 
 private:
@@ -562,7 +662,6 @@ private:
     std::optional<bool> AutoSeqNoMode;
 
     NThreading::TPromise<uint64_t> InitSeqNoPromise;
-    bool InitSeqNoSetDone = false;
     TInstant SessionStartedTs;
     TInstant LastCountersUpdateTs = TInstant::Zero();
     TInstant LastCountersLogTs;

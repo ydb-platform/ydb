@@ -8,7 +8,7 @@
 
 * Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
 
-* Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
+* Fixed deadlocks when synchronous Topic write handlers and future subscribers re-enter the writer or release its last owner, including after a terminal `StreamWrite` error.
 
 ## v3.28.0
 

@@ -1470,6 +1470,7 @@ public:
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
         TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
+        TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
 
         void FillVDiskOverrides(auto *pb) const {
             if (VDiskHeapAllocatorNumLeadingDisks) {
@@ -1603,6 +1604,7 @@ public:
                     Table::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
+                    Table::MinHugeBlobSizeInBytes,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1636,6 +1638,7 @@ public:
                     &TStoragePoolInfo::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
+                    &TStoragePoolInfo::MinHugeBlobSizeInBytes,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);

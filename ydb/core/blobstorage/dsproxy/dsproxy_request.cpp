@@ -274,6 +274,9 @@ namespace NKikimr {
                 !BatchedPutIds.contains(ev->Get()->Id) &&
                 // A restarted cancellable put needs its own watcher when it sends requests to BSQueue.
                 !(ev->Get()->RestartCounter && ev->Get()->ExternalRelevanceWatcher)) {
+            if (AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             NKikimrBlobStorage::EPutHandleClass handleClass = ev->Get()->HandleClass;
             TEvBlobStorage::TEvPut::ETactic tactic = ev->Get()->Tactic;
             const bool reduceInterpileTraffic = ev->Get()->ReduceInterpileTraffic;

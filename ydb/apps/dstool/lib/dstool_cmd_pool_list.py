@@ -106,6 +106,7 @@ def do(args):
         'ItemConfigGeneration',
         'VDiskHeapAllocatorNumLeadingDisks',
         'VDiskFreshLogoBlobBTreeNumLeadingDisks',
+        'MinHugeBlobSizeInBytes',
         'TargetInvariant',
     ]
     visible_columns = [
@@ -210,6 +211,7 @@ def do(args):
         for field in ('VDiskHeapAllocatorNumLeadingDisks', 'VDiskFreshLogoBlobBTreeNumLeadingDisks'):
             row[field] = str(getattr(settings, field)) if settings.HasField(field) else 'inherit'
         row['TargetInvariant'] = kikimr_bs3.TGroupState.ETargetInvariant.Name(settings.TargetInvariant)
+        row['MinHugeBlobSizeInBytes'] = str(settings.MinHugeBlobSizeInBytes) if settings.MinHugeBlobSizeInBytes else 'inherit'
 
         pool = box_pool_map[sp.BoxId, sp.StoragePoolId]
 

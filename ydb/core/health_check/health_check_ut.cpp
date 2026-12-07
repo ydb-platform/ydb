@@ -1768,6 +1768,51 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         }
     }
 
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateFails) {
+        bool failedSharedLookup = false;
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult) {
+                auto* response = reinterpret_cast<TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
+                auto& entry = (*response)->Get()->Request->ResultSet.front();
+                if (entry.TableId.PathId == SHARED_DOMAIN_KEY) {
+                    entry.Status = TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+                    failedSharedLookup = true;
+                } else {
+                    ChangeNavigateKeyResultServerless(response, NKikimrSubDomains::EServerlessComputeResourcesModeShared, runtime);
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto request = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        request->Database = "/Root/serverless";
+        request->Request.set_return_verbose_status(true);
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(failedSharedLookup);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).name(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        const auto issue = std::find_if(result.issue_log().begin(), result.issue_log().end(), [](const auto& issue) {
+            return issue.message() == "SchemeCache could not navigate the shared database: PathErrorUnknown";
+        });
+        UNIT_ASSERT(issue != result.issue_log().end());
+        UNIT_ASSERT_VALUES_EQUAL(issue->status(), Ydb::Monitoring::StatusFlag::RED);
+    }
+
     void ChangeDescribeSchemeResultServerless(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr* ev) {
         auto record = (*ev)->Get()->MutableRecord();
         if (record->path() == "/Root/serverless" || record->path() == "/Root/shared") {

@@ -44,6 +44,7 @@ message MessageBasic {
     int32 check_value_range_2 = 23 [(value) = "(1; 10]"];
     int32 check_value_range_3 = 24 [(value) = "[1; 10)"];
     int32 check_value_range_4 = 25 [(value) = "(1; 10)"];
+    int32 check_value_or = 26 [(value) = "== -1 || [1; 22]"];
 }
 
 message MessageOptional {

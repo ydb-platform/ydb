@@ -345,7 +345,7 @@ private:
         THandleResult HandleResult;
         std::optional<uint64_t> InitSeqNo;
         std::vector<TWriteSessionEvent::TEvent> Events;
-        bool Ok = true;
+        std::optional<TPlainStatus> Error;
     };
 
     struct TPartitionLocation {
@@ -453,7 +453,7 @@ private:
     void InitImpl();
     void ReadFromProcessor(); // Assumes that we're under lock.
     void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
+    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();
@@ -477,6 +477,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);

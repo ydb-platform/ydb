@@ -72,7 +72,7 @@ ydb/core/kqp/tools/combiner_perf/bin/combiner_perf \
   --block-size 1024
 ```
 
-The process writes diagnostics to stderr, one JSON result object to stdout, and the same object to the next file under `~/.combiner_perf/json/`. A successful verified run reports `Verification passed for 1000 groups` on stderr. The important JSON fields are `resultTime` in thread CPU milliseconds, `maxRssDelta` in bytes, the effective input parameters, and the effective `randomSeed`.
+The process writes diagnostics to stderr, one JSON result object to stdout, and the same object to the next file under `~/.combiner_perf/json/`. A successful verified run reports `Verification passed for 1000 groups` on stderr. The important JSON fields are `resultTime` in thread CPU milliseconds, `resultCycles` and `resultInsns` as integral hardware counts, `maxRssDelta` in bytes, the effective input parameters, and the effective `randomSeed`.
 
 ## Inputs and aggregation forms
 
@@ -112,7 +112,10 @@ Then choose exactly one aggregation form:
 The parent process prepares the data, optional transform, graph, and reusable block stream. The timer then covers graph consumption through the last output block. The result consumer counts output rows without scalarizing every result value.
 
 - `resultTime` is current-thread CPU time, not elapsed wall time.
-- Multiple attempts report the minimum nonzero time. `maxRssDelta` reports the maximum delta across attempts.
+- On Linux, `resultCycles` and `resultInsns` count current-thread user-mode CPU cycles and instructions around the measured graph run. Input preparation, graph construction, result printing, and the separate verification pass are excluded. The counter interval also contains the two thread-clock reads that bound `resultTime`.
+- Multiple attempts report the lowest thread time and both counters from that same attempt. `maxRssDelta` reports the maximum delta across attempts.
+- Unavailable counters are reported as zero with a warning on stderr; thread-time measurement still runs. Non-Linux builds and modes other than `dq-block` report zero hardware counts.
+- Cycles and instructions form one perf event group. If the PMU multiplexes it, counts are scaled by enabled/running time and a warning identifies them as estimates. A group that never runs produces zero counts and a warning.
 - `--run-count N` repeats the same prepared input N times during each attempt. It does not reload the Parquet file, reshuffle the generator, or rerun the input transform.
 - The prepared input is already resident when the RSS delta is sampled. `maxRssDelta` is the increase in the process-lifetime `ru_maxrss` high-water mark. Allocations below the earlier high-water mark contribute zero, so this is neither total memory nor memory attributable only to aggregation.
 - With more than one attempt, or whenever verification is enabled, each measurement runs in a forked child and starts from the same parent graph and input through copy-on-write.
@@ -378,7 +381,7 @@ scp \
 
 Whole-process profiles and `perf stat` include untimed preparation. A child-only profile requires a separate PID-aware recording and analysis procedure; do not assume the driver output excludes preparation.
 
-For hardware counters, keep in mind that the counters cover the whole process even though `resultTime` covers only graph consumption:
+External `perf stat` counters cover the whole process, while the JSON `resultCycles` and `resultInsns` fields cover the graph run:
 
 ```bash
 ssh PERFORMANCE_HOST \
@@ -395,6 +398,8 @@ ssh PERFORMANCE_HOST \
     --no-verify \
     --num-attempts 1'
 ```
+
+Internal and external perf events share the available PMU counters. They can coexist, but competing events can cause multiplexing, and external measurements include the internal measurement machinery. The program warns when a process named `perf` appears in its parent chain, including when measurement runs in a forked child. This is a best-effort check: an attached or system-wide profiler may not be an ancestor. Independently, enabled/running times detect multiplexing of the internal group and trigger a warning when scaling its counts.
 
 ## Measurement checklist
 

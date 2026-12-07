@@ -487,13 +487,15 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                     item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
                 }
             }
-            // Let the server resolve absolute paths that could not be made root-relative.
-            std::erase_if(settings.Item_, [&](const auto& item) {
-                return !TStringBuf(item.Src).StartsWith('/')
-                    && IsItemExcluded(item, ExclusionPatterns);
-            });
+            // Only the server knows how aliases resolve relative to the export root.
             for (const auto& pattern : ExclusionPatterns) {
                 settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+            }
+            if (ExclusionPatterns.size() > 1) {
+                // Older servers join the patterns as (?:a)|(?:b), changing backreferences
+                // and control verbs. This never matches; its start-only option makes those
+                // servers fall back to matching the original expressions independently.
+                settings.AppendExcludeRegexp("(*NO_START_OPT)(?!)");
             }
         }
         if (settings.Item_.empty()) {

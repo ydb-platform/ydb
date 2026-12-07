@@ -10,6 +10,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/ro_controller.h>
+#include <ydb/core/tx/columnshard/maintenance/move_data/blob_filter.h>
 #include <ydb/core/tx/columnshard/maintenance/move_data/portion_queue.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
@@ -114,13 +115,11 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         const auto outsideTarget = MakeDsBlobId(OtherGroup, TabletId, Gen, Step, Channel);
         const auto thirdParty = MakeDsBlobId(ThirdGroup, TabletId, Gen, Step, Channel);
 
-        using TActualizer = NOlap::NActualizer::TMoveDataActualizer;
-        UNIT_ASSERT_C(TActualizer::HasBlobInGroups({ inTarget }, targets), "a blob in a target group must select the portion");
-        UNIT_ASSERT_C(!TActualizer::HasBlobInGroups({ outsideTarget }, targets), "a blob outside the target groups must not select it");
-        UNIT_ASSERT_C(
-            TActualizer::HasBlobInGroups({ outsideTarget, inTarget }, targets), "one blob in a target group is enough, even alongside others");
-        UNIT_ASSERT_C(
-            !TActualizer::HasBlobInGroups({ outsideTarget, thirdParty }, targets), "no blob in a target group means the portion stays put");
+        using NColumnShard::HasBlobInGroups;
+        UNIT_ASSERT_C(HasBlobInGroups({ inTarget }, targets), "a blob in a target group must select the portion");
+        UNIT_ASSERT_C(!HasBlobInGroups({ outsideTarget }, targets), "a blob outside the target groups must not select it");
+        UNIT_ASSERT_C(HasBlobInGroups({ outsideTarget, inTarget }, targets), "one blob in a target group is enough, even alongside others");
+        UNIT_ASSERT_C(!HasBlobInGroups({ outsideTarget, thirdParty }, targets), "no blob in a target group means the portion stays put");
     }
 
     Y_UNIT_TEST(RewriteRetriesOnlyRemainingPortionsAfterLockRelease) {

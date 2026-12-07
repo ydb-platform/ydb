@@ -157,11 +157,15 @@ public:
         StartGCAction(action);
     }
 
+    bool IsGCInProgress() const {
+        return CurrentGCAction && CurrentGCAction->IsInProgress();
+    }
+
     [[nodiscard]] std::shared_ptr<IBlobsGCAction> CreateGC() {
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS,
             {"storageId", GetStorageId()},
             {"tabletId", GetSelfTabletId()});
-        if (CurrentGCAction && CurrentGCAction->IsInProgress()) {
+        if (IsGCInProgress()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS, "",
                 {"event", "gc_in_progress"});
             return nullptr;

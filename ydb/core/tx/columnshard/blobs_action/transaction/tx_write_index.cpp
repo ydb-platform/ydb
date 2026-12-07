@@ -91,6 +91,7 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
 
     Self->EnqueueBackgroundActivities(false);
     changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, Ev->Get()->GetPutStatus() == NKikimrProto::OK);
+    changes->OnWriteIndexComplete(ctx);
     NYDBTest::TControllers::GetColumnShardController()->OnWriteIndexComplete(*changes, *Self);
 }
 

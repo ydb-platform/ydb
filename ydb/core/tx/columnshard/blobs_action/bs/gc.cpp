@@ -3,6 +3,7 @@
 
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
+#include <ydb/core/tx/columnshard/maintenance/move_data/coordinator.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -23,9 +24,7 @@ void TGCTask::DoOnExecuteTxAfterCleaning(NColumnShard::TColumnShard& /*self*/, T
 
 bool TGCTask::DoOnCompleteTxAfterCleaning(NColumnShard::TColumnShard& self, const std::shared_ptr<IBlobsGCAction>& /*taskAction*/) {
     Manager->OnGCFinishedOnComplete(CollectGenStepInFlight);
-    if (!BlobsToRemove.IsEmpty()) {
-        self.OnGcDeletesCommitted();
-    }
+    NColumnShard::TMoveDataCoordinator::Get(self).OnGCTaskFinished(TActivationContext::AsActorContext());
     if (FirstGC && CollectGenStepInFlight) {
         self.OnFirstGC(CollectGenStepInFlight->Generation(), TActivationContext::AsActorContext());
     }

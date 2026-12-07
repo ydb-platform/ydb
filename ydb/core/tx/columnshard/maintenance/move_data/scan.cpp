@@ -1,7 +1,7 @@
+#include "blob_filter.h"
 #include "scan.h"
 
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
-#include <ydb/core/tx/columnshard/engines/storage/actualizer/move/move.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -89,7 +89,7 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
             const auto* accessor = ev->Get()->Accessors.FindPtr(key);
             if (!accessor) {
                 result->Missing.push_back(portion);
-            } else if (NOlap::NActualizer::TMoveDataActualizer::HasBlobInGroups((*accessor)->GetBlobIds(), Groups)) {
+            } else if (HasBlobInGroups((*accessor)->GetBlobIds(), Groups)) {
                 result->Matches.push_back(portion);
             } else {
                 ++result->Rejected;

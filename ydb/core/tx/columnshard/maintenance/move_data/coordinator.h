@@ -3,12 +3,16 @@
 #include "events.h"
 #include "portion_queue.h"
 
-#include <ydb/core/tx/columnshard/maintenance/cut_history/intervals/intervals.h>
+#include <ydb/core/tx/columnshard/common/blob.h>
 
 #include <util/generic/hash_set.h>
 
 #include <deque>
 #include <optional>
+
+namespace NKikimr::NOlap {
+class TColumnEngineChanges;
+}
 
 namespace NKikimr::NColumnShard {
 
@@ -22,20 +26,24 @@ private:
         THashSet<ui32> Groups;
     };
 
-    struct TRequestState {
-        TRequestState(TRequest&& request, const TTabletStorageInfo& info);
+    enum class EPhase {
+        ProcessingPortions,
+        WaitingForWriteIndexComplete,
+        ReadyToCheckDeletes,
+        WaitingForGC,
+        BlobsCollected,
+    };
 
+    struct TRequestState {
         TRequest Request;
-        NFindEmptyHistoryIntervals::THistoryIntervals TargetIntervals;
+        EPhase Phase = EPhase::ProcessingPortions;
+        THashSet<NOlap::TUnifiedBlobId> PendingBlobDeletes;
         TPortionQueue Portions;
         TActorId ScanActor;
         size_t Pending = 0;
         bool VacuumCompleted = false;
-        bool DeleteCheckInFlight = false;
-        bool WaitingForGC = false;
     };
 
-    class TTxCheckDeletes;
     TColumnShard* Self;
     std::deque<TRequest> Requests;
     std::optional<TRequestState> State;
@@ -55,6 +63,10 @@ private:
     ECompletionBlocker GetCompletionBlocker() const;
     void ReportProgress(ECompletionBlocker blocker);
     void FinishMigration(const TActorContext& ctx);
+    bool HasPendingPortions() const;
+    void OnPortionErased(ui64 portionId, NOlap::TColumnEngineChanges& cleanup);
+    void OnCleanupWriteIndexComplete(const TActorContext& ctx);
+    void StartWaitingForGC();
     void StartPortionRewrites();
     void RunMigrationStep(const TActorContext& ctx);
 
@@ -64,6 +76,8 @@ public:
     {
     }
 
+    static TMoveDataCoordinator& Get(TColumnShard& shard);
+
     bool IsActive() const {
         return State.has_value();
     }
@@ -71,7 +85,7 @@ public:
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);
     void Stop(const TActorContext& ctx);
-    void OnGcDeletesCommitted(const TActorContext& ctx);
+    void OnGCTaskFinished(const TActorContext& ctx);
     void OnVacuumCompleted(const TActorContext& ctx);
     void RequestStep(const TActorContext& ctx);
     void OnPoke(const TActorContext& ctx);

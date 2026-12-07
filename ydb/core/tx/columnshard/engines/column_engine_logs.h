@@ -281,15 +281,15 @@ public:
         GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
     }
 
-    void SetPortionErasedCallback(std::function<void(ui64)> callback) {
-        PortionErasedCallback = std::move(callback);
+    void SetOnPortionErased(std::function<void(ui64, TColumnEngineChanges&)> callback) {
+        OnPortionErased = std::move(callback);
     }
 
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
     void AppendPortion(const std::shared_ptr<TPortionInfo>& portionInfo);
 
 private:
-    std::function<void(ui64)> PortionErasedCallback;
+    std::function<void(ui64, TColumnEngineChanges&)> OnPortionErased;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
@@ -300,7 +300,7 @@ private:
     bool Loaded = false;
 
 private:
-    bool ErasePortion(const TPortionInfo& portionInfo);
+    bool ErasePortion(const TPortionInfo& portionInfo, TColumnEngineChanges& changes);
 
     template <class TPortionPtr>
     void RegisterPortion(const TPortionPtr& portion) {

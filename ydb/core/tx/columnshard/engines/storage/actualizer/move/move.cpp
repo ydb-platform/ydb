@@ -7,8 +7,6 @@
 #include <ydb/core/tx/columnshard/engines/scheme/versions/versioned_index.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
-#include <util/generic/algorithm.h>
-
 namespace NKikimr::NOlap::NActualizer {
 
 namespace {
@@ -39,12 +37,6 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TMoveDataActualizer::Build
         }
     }
     return changes;
-}
-
-bool TMoveDataActualizer::HasBlobInGroups(const std::vector<TUnifiedBlobId>& blobIds, const THashSet<ui32>& groups) {
-    return AnyOf(blobIds, [&groups](const TUnifiedBlobId& blobId) {
-        return groups.contains(blobId.GetDsGroup());
-    });
 }
 
 }   // namespace NKikimr::NOlap::NActualizer

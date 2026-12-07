@@ -1,22 +1,68 @@
-# Functions for data types
+# Functions for working with data types
+
+In addition to regular functions that work with specific values (like FIND, COALESCE), YQL supports functions for working with [types](../types/index.md).
+These functions let you find out the type of an arbitrary expression, analyze a container type, and create a new container type based on an existing one.
+
+## Examples
+
+```yql
+$item = 1;
+$foo = [1u, 2u];
+$itemType = TypeOf($item);
+$listType = ListType($itemType);
+SELECT CAST($foo AS $listType); -- [1, 2], type List<Int32>
+```
 
 ## FormatType {#formattype}
 
-Serializing a type {% if feature_codegen %} or a handle type{% endif %} to a human-readable string. This helps at debugging and will also be used in the next examples of this section. [Documentation for the format](../types/type_string.md).
+### Signature
+
+```yql
+FormatType(Type)->String
+FormatType(TypeHandle)->String
+```
+
+Serializing a type {% if feature_codegen %} or a type handle{% endif %} to a human-readable string. This is useful for debugging and will also be used in the following examples of this section. [Documentation for the format](../types/type_string.md).
+
+## FormatTypeDiff and FormatTypeDiffPretty {#formattypediff}
+
+### Signature
+
+```yql
+FormatTypeDiff(Type, Type)->String
+FormatTypeDiff(TypeHandle, TypeHandle)->String
+
+FormatTypeDiffPretty(Type, Type)->String
+FormatTypeDiffPretty(TypeHandle, TypeHandle)->String
+```
+
+Getting a string representation of the difference between two types or two type handles. The pretty version makes the resulting string more readable by adding line breaks and spaces.
 
 ## ParseType {#parsetype}
 
-Building a type from a string with description. [Documentation for its format](../types/type_string.md).
+### Signature
+
+```yql
+ParseType(String)->Type
+```
+
+Building a type from a string with its description. [Documentation for its format](../types/type_string.md).
 
 ### Examples
 
 ```yql
-SELECT FormatType(ParseType("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseType("List<Int32>"));  -- List<Int32>
 ```
 
 ## TypeOf {#typeof}
 
-Getting the type of value passed to the argument.
+### Signature
+
+```yql
+TypeOf(<any expression>)->Type
+```
+
+Getting the type of the value passed to the argument.
 
 ### Examples
 
@@ -30,22 +76,36 @@ SELECT FormatType(TypeOf(AsTuple(1, 1u))); -- Tuple<Int32,Uint32>
 
 ## InstanceOf {#instanceof}
 
-Returns an instance of the specified type that can only be used to get the type of the result of an expression that uses this type.
+### Signature
 
-If this instance remains in the computation graph by the end of optimization, the operation fails.
+```yql
+InstanceOf(Type)->object of type Type
+```
+
+Returns an instance of an object of the specified type. The resulting object does not have any particular value.
+InstanceOf can only be used if the result of the expression in which InstanceOf is used depends on the type of InstanceOf but not on its value.
+Otherwise, the operation will fail with an error.
 
 ### Examples
 
 ```yql
+SELECT InstanceOf(ParseType("Int32")) + 1.0; -- error (Can't execute InstanceOf): the result depends on the (undefined) value of InstanceOf
 SELECT FormatType(TypeOf(
     InstanceOf(ParseType("Int32")) +
     InstanceOf(ParseType("Double"))
-)); -- Double, because "Int32 + Double" returns Double
+)); -- returns Double, because adding Int32 and Double returns Double (InstanceOf is used in a context where only its type matters, not its value)
 ```
 
 ## DataType {#datatype}
 
-Returns a type for [primitive data types](../types/primitive.md) based on type name.
+### Signature
+
+```yql
+DataType(String, [String, ...])->Type
+```
+
+Returns a type for [primitive data types](../types/primitive.md) based on its name.
+For some types (for example, Decimal), the type parameters must be passed as additional arguments.
 
 ### Examples
 
@@ -56,17 +116,30 @@ SELECT FormatType(DataType("Decimal","5","1")); -- Decimal(5,1)
 
 ## OptionalType {#optionaltype}
 
-Adds the option to assign `NULL` to the passed type.
+### Signature
+
+```yql
+OptionalType(Type)->optional Type
+```
+
+Adds the ability to contain `NULL` to the passed type.
 
 ### Examples
 
 ```yql
 SELECT FormatType(OptionalType(DataType("Bool"))); -- Bool?
+SELECT FormatType(OptionalType(ParseType("List<String?>"))); -- List<String?>?
 ```
 
 ## AsOptionalType {#asoptionaltype}
 
-Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Idempotently adds the ability to contain `NULL` to the passed type. If the type is already optional, PostgreSQL type or `NULL`, it returns the type unchanged. Unlike [OptionalType](#optionaltype), it does not add an additional level of nesting for already optional types.
+### Signature
+
+```yql
+AsOptionalType(Type)->optional Type
+```
+
+Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md). Idempotently adds the ability to contain `NULL` to the passed type. If the type is already optional, a PostgreSQL type, or `NULL`, it returns it unchanged. Unlike [OptionalType](#optionaltype), it does not add an additional level of nesting for already optional types.
 
 ### Examples
 
@@ -76,6 +149,13 @@ SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Bool?
 ```
 
 ## ListType and StreamType {#listtype}
+
+### Signature
+
+```yql
+ListType(Type)->list type with elements of type Type
+StreamType(Type)->stream type with elements of type Type
+```
 
 Builds a list type or stream type based on the passed element type.
 
@@ -87,7 +167,13 @@ SELECT FormatType(ListType(DataType("Bool"))); -- List<Bool>
 
 ## DictType {#dicttype}
 
-Builds a dictionary type based on the passed key types (first argument) and value types (second argument).
+### Signature
+
+```yql
+DictType(Type, Type)->dictionary type
+```
+
+Builds a dictionary type based on the passed key type (first argument) and value type (second argument).
 
 ### Examples
 
@@ -100,7 +186,13 @@ SELECT FormatType(DictType(
 
 ## TupleType {#tupletype}
 
-Builds the tuple type from the passed element types.
+### Signature
+
+```yql
+TupleType(Type, ...)->tuple type
+```
+
+Builds a tuple type from the passed element types.
 
 ### Examples
 
@@ -114,7 +206,13 @@ SELECT FormatType(TupleType(
 
 ## StructType {#structtype}
 
-Builds the structure type based on the passed element types. The standard syntax of named arguments is used to specify the element names.
+### Signature
+
+```yql
+StructType(Type AS ElementName1, Type AS ElementName2, ...)->structure type
+```
+
+Builds a structure type based on the passed element types. The standard syntax of named arguments is used to specify the element names.
 
 ### Examples
 
@@ -127,7 +225,14 @@ SELECT FormatType(StructType(
 
 ## VariantType {#varianttype}
 
-Returns the type of a variant based on the underlying type (structure or tuple).
+### Signature
+
+```yql
+VariantType(StructType)->variant type over a structure
+VariantType(TupleType)->variant type over a tuple
+```
+
+Returns the variant type based on the underlying type (structure or tuple).
 
 ### Examples
 
@@ -139,6 +244,12 @@ SELECT FormatType(VariantType(
 
 ## ResourceType {#resourcetype}
 
+### Signature
+
+```yql
+ResourceType(String)->resource type
+```
+
 Returns the type of the [resource](../types/special.md) based on the passed string label.
 
 ### Examples
@@ -149,11 +260,17 @@ SELECT FormatType(ResourceType("Foo")); -- Resource<'Foo'>
 
 ## CallableType {#callabletype}
 
-Constructs the type of the called value using the following arguments:
+### Signature
+
+```yql
+CallableType(Uint32, Type, [Type, ...])->callable value type
+```
+
+Constructs the type of the callable value using the following arguments:
 
 1. Number of optional arguments (if all arguments are required — 0).
 2. Result type.
-3. All the next arguments of CallableType are treated as types of arguments of the callable value, but with a shift for two required arguments (for example, the third argument of the CallableType describes the type of the first argument in the callable value).
+3. All the subsequent arguments of CallableType are treated as types of arguments of the callable value, with a shift of two required arguments (for example, the third argument of CallableType describes the type of the first argument of the callable value).
 
 ### Examples
 
@@ -168,6 +285,17 @@ SELECT FormatType(CallableType(
 
 ## GenericType, UnitType, VoidType, NullType, EmptyListType, EmptyDictType {#generictype}
 
+### Signature
+
+```yql
+GenericType()->type
+UnitType()->type
+VoidType()->type
+NullType()->type
+EmptyListType()->type
+EmptyDictType()->type
+```
+
 Return the same-name [special data types](../types/special.md). They have no arguments because they are not parameterized.
 
 ### Examples
@@ -178,15 +306,15 @@ SELECT FormatType(VoidType()); -- Void
 
 ## LinearType, DynamicLinearType {#lineartype}
 
-To use linear values, check the [language version selected by the server](../types/linear.md). Use at least the version required by the function you call.
+To work with linear values, check the [language version selected by the server](../types/linear.md). Use at least the version required by the function you call.
 
 ### Signature
 
 ```yql
-LinearType(Type) -> linear type parameterized by the given type
+LinearType(Type)->linear type parameterized by the given type
 ```
 
-Functions available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+Functions available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 Returns the [linear](../types/linear.md) type.
 
 ### Examples
@@ -196,13 +324,22 @@ SELECT FormatType(LinearType(ResourceType("Foo"))); -- Linear<Resource<'Foo'>>
 SELECT FormatType(DynamicLinearType(ResourceType("Foo"))); -- DynamicLinear<Resource<'Foo'>>
 ```
 
+
 ## OptionalItemType, ListItemType and StreamItemType {#optionalitemtype}
 
-{% if feature_codegen %} If a type is passed to these functions, then they perform {% else %}Perform{% endif %} the action reverse to [OptionalType](#optionaltype), [ListType](#listtype), and [StreamType](#listtype): return the item type based on its container type.
+### Signature
+
+```yql
+OptionalItemType(OptionalType)->element type of an optional type
+ListItemType(ListType)->element type of a list type
+StreamItemType(StreamType)->element type of a stream type
+```
+
+{% if feature_codegen %} If a type is passed to these functions, then they perform {% else %}Perform{% endif %} the action reverse to [OptionalType](#optionaltype), [ListType](#listtype), and [StreamType](#listtype): return the element type based on the type of the corresponding container.
 
 {% if feature_codegen %}
 
-If a type handle is passed to these functions, then they perform the action reverse to [OptionalTypeHandle](#optionaltypehandle), [ListTypeHandle](#list-stream-typehandle), and [StreamTypeHandle](#list-stream-typehandle): they return the handle of the element type based on the type handle of its container.
+If a type handle is passed to these functions, then they perform the action reverse to [OptionalTypeHandle](#optionaltypehandle), [ListTypeHandle](#list-stream-typehandle), and [StreamTypeHandle](#list-stream-typehandle): they return the handle of the element type based on the type handle of the corresponding container.
 
 {% endif %}
 
@@ -229,16 +366,16 @@ SELECT FormatType(ListItemType(
 ### Signature
 
 ```yql
-LinearItemType(LinearType)->linear type parameter
-LinearItemType(DynamicLinearType)->linear type parameter
+LinearItemType(LinearType)->parameter type of a linear type
+LinearItemType(DynamicLinearType)->parameter type of a linear type
 ```
 
-These functions are available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
-If these functions are passed a type, they perform the inverse of [LinearType](#lineartype) or [DynamicLinearType](#lineartype) — they return the type of the linear type parameter.
+These functions are available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
+If a type is passed to these functions, they perform the inverse of [LinearType](#lineartype) or [DynamicLinearType](#lineartype) — they return the parameter type of the linear type.
 
 {% if feature_codegen %}
 
-If these functions are passed a type handle, they perform the inverse of [LinearTypeHandle](#lineartypehandle) or [DynamicLinearTypeHandle](#lineartypehandle)—they return the handle of the parameter type based on the linear type handle.
+If a type handle is passed to these functions, they perform the inverse of [LinearTypeHandle](#lineartypehandle) or [DynamicLinearTypeHandle](#lineartypehandle) — they return the handle of the parameter type based on the linear type handle.
 
 {% endif %}
 
@@ -246,7 +383,7 @@ If these functions are passed a type handle, they perform the inverse of [Linear
 
 ```yql
 SELECT FormatType(LinearItemType(
-    ParseType("Linear<Int32>")
+  ParseType("Linear<Int32>")
 )); -- Int32
 ```
 
@@ -254,7 +391,7 @@ SELECT FormatType(LinearItemType(
 
 ```yql
 SELECT FormatType(LinearItemType(
-    ParseTypeHandle("Linear<Int32>")
+  ParseTypeHandle("Linear<Int32>")
 )); -- Int32
 ```
 
@@ -262,7 +399,14 @@ SELECT FormatType(LinearItemType(
 
 ## DictKeyType and DictPayloadType {#dictkeytype}
 
-Returns the type of the key or value based on the dictionary type.
+### Signature
+
+```yql
+DictKeyType(DictType)->dictionary key type
+DictPayloadType(DictType)->dictionary value type
+```
+
+Return the key type or value type based on the dictionary type.
 
 ### Examples
 
@@ -273,6 +417,12 @@ SELECT FormatType(DictKeyType(
 ```
 
 ## TupleElementType {#tupleelementtype}
+
+### Signature
+
+```yql
+TupleElementType(TupleType, String)->tuple element type
+```
 
 Returns the tuple's element type based on the tuple type and the element index (index starts from zero).
 
@@ -286,6 +436,12 @@ SELECT FormatType(TupleElementType(
 
 ## StructMemberType {#structmembertype}
 
+### Signature
+
+```yql
+StructMemberType(StructType, String)->structure element type
+```
+
 Returns the type of the structure element based on the structure type and element name.
 
 ### Examples
@@ -298,7 +454,14 @@ SELECT FormatType(StructMemberType(
 
 ## CallableResultType and CallableArgumentType {#callableresulttype}
 
-`CallableResultType` returns the result type based on the type of the called value. `CallableArgumentType` returns the argument type based on the called value type and its index (index starts from zero).
+### Signature
+
+```yql
+CallableResultType(CallableType)->result type of a callable value
+CallableArgumentType(CallableType, Uint32)->argument type of a callable value
+```
+
+`CallableResultType` returns the result type based on the callable value type, and `CallableArgumentType` returns the argument type based on the callable value type and its index (index starts from zero).
 
 ### Examples
 
@@ -315,7 +478,13 @@ FormatType(CallableArgumentType(
 
 ## VariantUnderlyingType {#variantunderlyingtype}
 
-{% if feature_codegen %}If a type is passed to this function, then it {% else %}Performs{% endif %} an action reverse to [VariantType](#varianttype): it returns the underlying type based on the variant type.
+### Signature
+
+```yql
+VariantUnderlyingType(VariantType)->underlying type of a variant
+```
+
+{% if feature_codegen %}If a type is passed to this function, then it performs{% else %}Performs{% endif %} the action reverse to [VariantType](#varianttype): it returns the underlying type based on the variant type.
 
 {% if feature_codegen %}
 
@@ -349,13 +518,19 @@ FormatType(VariantUnderlyingType(
 
 {% if feature_codegen %}
 
-## Functions for data types during calculations
+## Functions for working with data types during computation
 
-To work with data types during calculations, use handle types: these are [resources](../types/special.md) that contain an opaque type definition. After constructing the type handle, you can revert to the regular type using the [EvaluateType](#evaluatetype) function. For debug purposes, you can convert a handle type to a string using the [FormatType](#formattype) function.
+To work with data types during computation, the type handle mechanism is used: a [resource](../types/special.md) containing an opaque type description. After constructing a type handle, you can revert to the regular type using the [EvaluateType](#evaluatetype) function. For debugging, you can convert a type handle to a string using the [FormatType](#formattype) function.
 
 ### TypeHandle
 
 Getting a type handle from the type passed to the argument.
+
+#### Signature
+
+```yql
+TypeHandle(Type)->type handle
+```
 
 #### Examples
 
@@ -365,7 +540,13 @@ SELECT FormatType(TypeHandle(TypeOf("foo")));  -- String
 
 ### EvaluateType
 
-Getting the type from the type handle passed to the argument. The function is evaluated before the start of the main calculation, as well as [EvaluateExpr](basic.md#evaluate_expr_atom).
+#### Signature
+
+```yql
+EvaluateType(TypeHandle)->type
+```
+
+Getting the type from the type handle passed to the argument. The function is evaluated before the start of the main computation, as well as [EvaluateExpr](basic.md#evaluate_expr_atom).
 
 #### Examples
 
@@ -375,15 +556,27 @@ SELECT FormatType(EvaluateType(TypeHandle(TypeOf("foo"))));  -- String
 
 ### ParseTypeHandle
 
-Building a type handle from a string with description. [Documentation for its format](../types/type_string.md).
+#### Signature
+
+```yql
+ParseTypeHandle(String)->type handle
+```
+
+Building a type handle from a string with its description. [Documentation for its format](../types/type_string.md).
 
 #### Examples
 
 ```yql
-SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<Int32>
 ```
 
 ### TypeKind
+
+#### Signature
+
+```yql
+TypeKind(TypeHandle)->String
+```
 
 Getting the top-level type name from the type handle passed to the argument.
 
@@ -396,7 +589,13 @@ SELECT TypeKind(ParseTypeHandle("List<Int32>"));  -- List
 
 ### DataTypeComponents
 
-Getting the name and parameters for a [primitive data type](../types/primitive.md) from the primitive type handle passed to the argument. Reverse function: [DataTypeHandle](#datatypehandle).
+#### Signature
+
+```yql
+DataTypeComponents(DataTypeHandle)->List<String>
+```
+
+Getting the name and parameters of a [primitive data type](../types/primitive.md) from the primitive type handle passed to the argument. Inverse function: [DataTypeHandle](#datatypehandle).
 
 #### Examples
 
@@ -407,7 +606,13 @@ SELECT DataTypeComponents(ParseTypeHandle("Decimal(4,1)"));  -- ["Decimal", "4",
 
 ### DataTypeHandle
 
-Constructing a handle for a [primitive data type](../types/primitive.md) from its name and parameters passed to the argument as a list. Reverse function: [DataTypeComponents](#datatypecomponents).
+#### Signature
+
+```yql
+DataTypeHandle(List<String>)->primitive data type handle
+```
+
+Constructing a handle for a [primitive data type](../types/primitive.md) from its name and parameters passed as a list to the argument. Inverse function: [DataTypeComponents](#datatypecomponents).
 
 #### Examples
 
@@ -423,7 +628,13 @@ SELECT FormatType(DataTypeHandle(
 
 ### OptionalTypeHandle
 
-Adds the option to assign `NULL` to the passed type handle.
+#### Signature
+
+```yql
+OptionalTypeHandle(TypeHandle)->optional type handle
+```
+
+Adds the ability to contain `NULL` to the passed type handle.
 
 #### Examples
 
@@ -435,6 +646,12 @@ SELECT FormatType(OptionalTypeHandle(
 
 ### PgTypeName
 
+#### Signature
+
+```yql
+PgTypeName(PgTypeHandle)->String
+```
+
 Getting the name of the PostgreSQL type from the type handle passed to the argument. Inverse function: [PgTypeHandle](#pgtypehandle).
 
 #### Examples
@@ -445,7 +662,13 @@ SELECT PgTypeName(ParseTypeHandle("pgint4")); -- int4
 
 ### PgTypeHandle
 
-Builds a type handle based on the passed name of the PostgreSQL type. Inverse function: [PgTypeName](#pgtypename).
+#### Signature
+
+```yql
+PgTypeHandle(String)->type handle
+```
+
+Building a type handle from the name of the PostgreSQL type passed to the argument. Inverse function: [PgTypeName](#pgtypename).
 
 #### Examples
 
@@ -454,6 +677,13 @@ SELECT FormatType(PgTypeHandle("int4")); -- pgint4
 ```
 
 ### ListTypeHandle and StreamTypeHandle {#list-stream-typehandle}
+
+#### Signature
+
+```yql
+ListTypeHandle(TypeHandle)->list type handle
+StreamTypeHandle(TypeHandle)->stream type handle
+```
 
 Builds a list type handle or stream type handle based on the passed element type handle.
 
@@ -465,11 +695,18 @@ SELECT FormatType(ListTypeHandle(
 )); -- List<Bool>
 ```
 
-<a id="emptylisttypehandle-and-emptydicttypehandle"></a>
+<a id="emptylisttypehandle-i-emptydicttypehandle"></a>
 
 ### EmptyListTypeHandle and EmptyDictTypeHandle {#empty-list-dict-type-handle}
 
-Constructs a handle for an empty list or dictionary.
+#### Signature
+
+```yql
+EmptyListTypeHandle()->empty list type handle
+EmptyDictTypeHandle()->empty dictionary type handle
+```
+
+Constructs a handle for an empty list or dictionary type.
 
 #### Examples
 
@@ -478,6 +715,12 @@ SELECT FormatType(EmptyListTypeHandle()); -- EmptyList
 ```
 
 ### TupleTypeComponents
+
+#### Signature
+
+```yql
+TupleTypeComponents(TupleTypeHandle)->List<TypeHandle>
+```
 
 Getting a list of element type handles from the tuple type handle passed to the argument. Inverse function: [TupleTypeHandle](#tupletypehandle).
 
@@ -496,6 +739,12 @@ SELECT ListMap(
 
 ### TupleTypeHandle
 
+#### Signature
+
+```yql
+TupleTypeHandle(List<TypeHandle>)->tuple type handle
+```
+
 Building a tuple type handle from handles of element types passed as a list to the argument. Inverse function: [TupleTypeComponents](#tupletypecomponents).
 
 #### Examples
@@ -512,6 +761,12 @@ SELECT FormatType(
 ```
 
 ### StructTypeComponents
+
+#### Signature
+
+```yql
+StructTypeComponents(StructTypeHandle)->List<Struct<Name:String, Type:TypeHandle>>
+```
 
 Getting a list of element type handles and their names from the structure type handle passed to the argument. Inverse function: [StructTypeHandle](#structtypehandle).
 
@@ -533,6 +788,12 @@ SELECT ListMap(
 
 ### StructTypeHandle
 
+#### Signature
+
+```yql
+StructTypeHandle(List<Struct<Name:String, Type:TypeHandle>>)->structure type handle
+```
+
 Building a structure type handle from handles of element types and names passed as a list to the argument. Inverse function: [StructTypeComponents](#structtypecomponents).
 
 #### Examples
@@ -550,7 +811,13 @@ SELECT FormatType(
 
 ### DictTypeComponents
 
-Getting a key-type handle and a value-type handle from the dictionary-type handle passed to the argument. Inverse function: [DictTypeHandle](#dicttypehandle).
+#### Signature
+
+```yql
+DictTypeComponents(DictTypeHandle)->Struct<Key:TypeHandle, Payload:TypeHandle>
+```
+
+Getting a key type handle and a value type handle from the dictionary type handle passed to the argument. Inverse function: [DictTypeHandle](#dicttypehandle).
 
 #### Examples
 
@@ -564,7 +831,13 @@ SELECT
 
 ### DictTypeHandle
 
-Building a dictionary-type handle from a key-type handle and a value-type handle passed to arguments. Inverse function: [DictTypeComponents](#dicttypecomponents).
+#### Signature
+
+```yql
+DictTypeHandle(TypeHandle, TypeHandle)->dictionary type handle
+```
+
+Building a dictionary type handle from a key type handle and a value type handle passed to the arguments. Inverse function: [DictTypeComponents](#dicttypecomponents).
 
 #### Examples
 
@@ -579,6 +852,12 @@ SELECT FormatType(
 
 ### ResourceTypeTag
 
+#### Signature
+
+```yql
+ResourceTypeTag(ResourceTypeHandle)->String
+```
+
 Getting the tag from the resource type handle passed to the argument. Inverse function: [ResourceTypeHandle](#resourcetypehandle).
 
 #### Examples
@@ -589,7 +868,13 @@ SELECT ResourceTypeTag(ParseTypeHandle("Resource<foo>")); -- foo
 
 ### ResourceTypeHandle
 
-Building a resource-type handle from the tag value passed to the argument. Inverse function: [ResourceTypeTag](#resourcetypetag).
+#### Signature
+
+```yql
+ResourceTypeHandle(String)->resource type handle
+```
+
+Building a resource type handle from the tag value passed to the argument. Inverse function: [ResourceTypeTag](#resourcetypetag).
 
 #### Examples
 
@@ -599,7 +884,13 @@ SELECT FormatType(ResourceTypeHandle("foo")); -- Resource<'foo'>
 
 ### TaggedTypeComponents
 
-Getting the tag and the basic type from the decorated type handle passed to the argument. Inverse function: [TaggedTypeHandle](#taggedtypehandle).
+#### Signature
+
+```yql
+TaggedTypeComponents(TaggedTypeHandle)->Struct<Base:TypeHandle, Tag:String>
+```
+
+Getting the tag and the base type from the decorated type handle passed to the argument. Inverse function: [TaggedTypeHandle](#taggedtypehandle).
 
 #### Examples
 
@@ -611,7 +902,13 @@ SELECT FormatType($t.Base), $t.Tag; -- Int32, foo
 
 ### TaggedTypeHandle
 
-Constructing a decorated type handle based on the base type handle and the tag name passed in arguments. Inverse function: [TaggedTypeComponents](#taggedtypecomponents).
+#### Signature
+
+```yql
+TaggedTypeHandle(TypeHandle, String)->decorated type handle
+```
+
+Constructing a decorated type handle based on the base type handle and the tag name passed in the arguments. Inverse function: [TaggedTypeComponents](#taggedtypecomponents).
 
 #### Examples
 
@@ -623,7 +920,14 @@ SELECT FormatType(TaggedTypeHandle(
 
 ### VariantTypeHandle
 
-Building a variant-type handle from the handle of the underlying type passed to the argument. Inverse function: [VariantUnderlyingType](#variantunderlyingtype).
+#### Signature
+
+```yql
+VariantTypeHandle(StructTypeHandle)->variant type handle over a structure
+VariantTypeHandle(TupleTypeHandle)->variant type handle over a tuple
+```
+
+Building a variant type handle from the handle of the underlying type passed to the argument. Inverse function: [VariantUnderlyingType](#variantunderlyingtype).
 
 #### Examples
 
@@ -633,11 +937,18 @@ SELECT FormatType(VariantTypeHandle(
 )); -- Variant<Int32, String>
 ```
 
-<a id="voidtypehandle-and-nulltypehandle"></a>
+<a id="voidtypehandle-i-nulltypehandle"></a>
 
 ### VoidTypeHandle and NullTypeHandle {#void-null-type-handle}
 
-Constructing a handle for Void and Null types, respectively.
+#### Signature
+
+```yql
+VoidTypeHandle()->Void type handle
+NullTypeHandle()->Null type handle
+```
+
+Constructing a handle for the Void and Null types, respectively.
 
 #### Examples
 
@@ -648,7 +959,22 @@ SELECT FormatType(NullTypeHandle()); -- Null
 
 ### CallableTypeComponents
 
-Getting the handle description for the type of callable value passed to the argument. Inverse function: [CallableTypeHandle](#callabletypehandle).
+#### Signature
+
+```yql
+CallableTypeComponents(CallableTypeHandle)->
+Struct<
+    Arguments:List<Struct<
+        Flags:List<String>,
+        Name:String,
+        Type:TypeHandle>>,
+    OptionalArgumentsCount:Uint32,
+    Payload:String,
+    Result:TypeHandle
+>
+```
+
+Getting the description of the callable value type handle passed to the argument. Inverse function: [CallableTypeHandle](#callabletypehandle).
 
 #### Examples
 
@@ -682,20 +1008,32 @@ SELECT $formatCallable(
 
 ### CallableArgument
 
-Packing  the description of the argument of the callable value into the structure to be passed to the [CallableTypeHandle](#callabletypehandle) function with the following arguments:
+#### Signature
+
+```yql
+CallableArgument(TypeHandle, [String, [List<String>]])->Struct<Flags:List<String>,Name:String,Type:TypeHandle>
+```
+
+Packing the description of the callable value argument into a structure to be passed to the [CallableTypeHandle](#callabletypehandle) function using the following arguments:
 
 1. Argument type handle.
 2. Optional argument name. The default value is an empty string.
-3. A list of strings with optional argument flags. The default value is an empty list. Supported flags are "AutoMap".
+3. Optional argument flags as a list of strings. The default value is an empty list. Supported flags are "AutoMap".
 
 ### CallableTypeHandle
 
-Constructing the type handle of the called value using the following arguments:
+#### Signature
+
+```yql
+CallableTypeHandle(TypeHandle, List<Struct<Flags:List<String>,Name:String,Type:TypeHandle>>, [Uint32, [String]])->callable value type handle
+```
+
+Constructing the callable value type handle using the following arguments:
 
 1. Handle of the return value type.
-2. List of descriptions of arguments received using the [CallableArgument](#callableargument) function.
+2. List of argument descriptions obtained using the [CallableArgument](#callableargument) function.
 3. Optional number of optional arguments in the callable value. The default value is 0.
-4. An optional label for the called value type. The default value is an empty string.
+4. An optional label for the callable value type. The default value is an empty string.
 
 Inverse function: [CallableTypeComponents](#callabletypecomponents).
 
@@ -716,6 +1054,12 @@ SELECT FormatType(
 
 ### LambdaArgumentsCount
 
+#### Signature
+
+```yql
+LambdaArgumentsCount(LambdaFunction)->Uint32
+```
+
 Getting the number of arguments in a lambda function.
 
 #### Examples
@@ -725,16 +1069,33 @@ SELECT LambdaArgumentsCount(($x, $y)->($x+$y))
 ; -- 2
 ```
 
+### LambdaOptionalArgumentsCount
+
+#### Signature
+
+```yql
+LambdaOptionalArgumentsCount(LambdaFunction)->Uint32
+```
+
+Getting the number of optional arguments in a lambda function.
+
+#### Examples
+
+```yql
+SELECT LambdaOptionalArgumentsCount(($x, $y, $z?)->(if($x,$y,$z)))
+; -- 1
+```
+
 ### LinearTypeHandle and DynamicLinearTypeHandle {#lineartypehandle}
 
 #### Signature
 
 ```yql
-LinearTypeHandle(TypeHandle)->handle of a static linear type
-DynamicLinearTypeHandle(TypeHandle)->handle of a dynamic linear type
+LinearTypeHandle(TypeHandle)->static linear type handle
+DynamicLinearTypeHandle(TypeHandle)->dynamic linear type handle
 ```
 
-Functions available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+Functions available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 These functions construct a handle of a static or dynamic linear type based on the passed handle of the parameter type.
 
 #### Examples

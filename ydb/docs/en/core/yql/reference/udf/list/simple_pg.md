@@ -152,7 +152,7 @@ Arguments:
 
 Rounds a value down to the nearest integer.
 Original [documentation](https://www.postgresql.org/docs/16/functions-math.html).
-Analog - [Math::Floor](math.md).
+Equivalent to [Math::Floor](math.md).
 
 ### Examples
 
@@ -203,9 +203,11 @@ Arguments:
 * Floating-point value;
 * Optional number of decimal places (default - 0).
 
-Rounds a value to the specified number of decimal places. Ties are rounded away from zero.
+If a call with a single argument fails with the error `Function round has no implementation`, pass the number of decimal places explicitly. To round to an integer, use `0` as the second argument.
+
+Rounds a value to the specified number of decimal places. When a value is equidistant from two nearest values, the one farther from zero is chosen.
 Original [documentation](https://www.postgresql.org/docs/16/functions-math.html).
-See also [Math::Round](math.md), which uses different rounding semantics: for example, `SimplePg::round(-2.5)` returns `-3`, whereas `Math::Round(-2.5)` returns `-2`.
+See also [Math::Round](math.md), which uses different rounding semantics: for example, `SimplePg::round(-2.5, 0)` returns `-3`, whereas `Math::Round(-2.5)` returns `-2`.
 
 ### Examples
 

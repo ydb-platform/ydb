@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional, Tuple, TYPE_CHECKING, cast
 
 from ydb import issues
 from ydb.observability.tracing import SpanName, create_ydb_span
-from ydb.pool import ConnectionsCache as _ConnectionsCache, IConnectionPool
+from ydb.pool import ConnectionsCache as _ConnectionsCache, IConnectionPool, _discovered_endpoint_maps
 
 from .connection import Connection, EndpointKey
 
@@ -28,6 +28,7 @@ class ConnectionsCache(_ConnectionsCache):
         self._event: asyncio.Event = asyncio.Event()
         self._fast_fail_event: asyncio.Event = asyncio.Event()
         self._fast_fail_error: Optional[Exception] = None
+        self._retirement_tasks: dict[asyncio.Task[None], Connection] = {}
 
     async def get(  # async version with different Connection type
         self,
@@ -76,18 +77,38 @@ class ConnectionsCache(_ConnectionsCache):
     def remove(self, connection: Connection) -> None:  # type: ignore[override]  # async Connection type
         if cast(Any, self.connections_by_node_id.get(connection.node_id)) is connection:
             self.connections_by_node_id.pop(connection.node_id, None)
-        self.preferred.pop(connection.endpoint, None)
-        self.connections.pop(connection.endpoint, None)
-        self.outdated.pop(connection.endpoint, None)
+        for connections in (self.preferred, self.connections, self.outdated):
+            if cast(Any, connections.get(connection.endpoint)) is connection:
+                connections.pop(connection.endpoint, None)
         if len(self.connections) == 0:
             self._event.clear()
             if not self._fast_fail_error:
                 self._fast_fail_event.clear()
 
     async def cleanup(self) -> None:  # type: ignore[override]  # async override of sync method
+        retiring = self._retirement_tasks.copy()
+        for task in retiring:
+            task.cancel()
+        if retiring:
+            await asyncio.gather(*retiring, return_exceptions=True)
+            await asyncio.gather(*(connection.destroy() for connection in retiring.values()))
         actual_connections = list(self.connections.values())
         for connection in actual_connections:
             await connection.close()
+
+    def retire(self, connection: Connection, grace: float) -> None:  # type: ignore[override]  # async Connection type
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        if not connection.begin_retirement():
+            return
+        task = loop.create_task(connection.finish_retirement(deadline))
+        self._retirement_tasks[task] = connection
+        task.add_done_callback(self._retirement_done)
+
+    def _retirement_done(self, task: asyncio.Task[None]) -> None:
+        connection = self._retirement_tasks.pop(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.logger.error("Failed to close retired channel for endpoint %s", connection.endpoint, exc_info=error)
 
     async def cleanup_outdated(self) -> "ConnectionsCache":  # type: ignore[override]  # async override of sync method
         outdated_connections = list(self.outdated.values())
@@ -102,7 +123,6 @@ class Discovery:
         self._cache = store
         self._driver_config = driver_config
         self._resolver = resolver.DiscoveryEndpointsResolver(self._driver_config)
-        self._base_discovery_interval = 60
         self._ready_timeout = 4
         self._discovery_request_timeout = 2
         self._should_stop = False
@@ -117,13 +137,11 @@ class Discovery:
         return self._resolver.debug_details()
 
     def notify_disconnected(self) -> None:
+        self._resolver.interrupt()
         self._wake_up_event.set()
 
     def _emergency_retry_interval(self) -> float:
         return (1 + random.random()) * self._base_emergency_retry_interval
-
-    def _discovery_interval(self) -> float:
-        return (1 + random.random()) * self._base_discovery_interval
 
     async def execute_discovery(self) -> bool:
         resolve_details = await self._resolver.resolve()
@@ -131,14 +149,10 @@ class Discovery:
         if resolve_details is None:
             return False
 
-        endpoint_locations = {
-            endpoint: resolved_endpoint.location
-            for resolved_endpoint in resolve_details.endpoints
-            for endpoint, endpoint_options in resolved_endpoint.endpoints_with_options()
-        }
+        endpoint_locations, node_ids = _discovered_endpoint_maps(resolve_details.endpoints)
         for cached_endpoint in self._cache.values():
-            if cached_endpoint.endpoint not in endpoint_locations:
-                self._cache.make_outdated(cached_endpoint)
+            if cached_endpoint.node_id not in node_ids.get(cached_endpoint.endpoint, ()):
+                self._cache.retire(cast(Connection, cached_endpoint), self._driver_config.grpc_channel_shutdown_timeout)
 
         local_dc = resolve_details.self_location
         priorities = resolve_details.bridge_priorities(True) if self._driver_config.prefer_primary_pile else None
@@ -221,33 +235,35 @@ class Discovery:
         return self._cache.size > 0
 
     def stop(self) -> None:
+        self._resolver.interrupt()
         self._should_stop = True
         self._wake_up_event.set()
 
     async def run(self) -> None:
-        while True:
-            try:
-                successful = await self.execute_discovery()
-            except Exception:
-                successful = False
-            if successful:
-                self._cache.complete_discovery(None)
-            else:
-                self._cache.complete_discovery(issues.ConnectionFailure(str(self.discovery_debug_details())))
-
-            interval = self._discovery_interval() if successful else self._emergency_retry_interval()
-
-            try:
-                await asyncio.wait_for(self._wake_up_event.wait(), timeout=interval)
-                if self._should_stop:
-                    break
+        try:
+            while not self._should_stop:
+                try:
+                    successful = await self.execute_discovery()
+                except resolver.DiscoveryUnchanged:
+                    successful = self._cache.size > 0
+                except Exception:
+                    successful = False
+                if successful:
+                    self._cache.complete_discovery(None)
                 else:
-                    self._wake_up_event.clear()
-                    continue
-            except asyncio.TimeoutError:
-                continue
+                    self._resolver.interrupt()
+                    self._cache.complete_discovery(issues.ConnectionFailure(str(self.discovery_debug_details())))
 
-        await self._cache.cleanup()
+                if self._resolver.snapshot_hash:
+                    continue
+                interval = self._resolver.discovery_interval() if successful else self._emergency_retry_interval()
+                try:
+                    await asyncio.wait_for(self._wake_up_event.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    pass
+                self._wake_up_event.clear()
+        finally:
+            await self._cache.cleanup()
         self.logger.info("Successfully terminated discovery process")
 
 

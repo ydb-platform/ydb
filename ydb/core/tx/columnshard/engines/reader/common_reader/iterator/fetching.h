@@ -82,8 +82,9 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TProgramStep(const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program)
-        : TBase("PROGRAM_EXECUTION")
+    TProgramStep(const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
+        NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("PROGRAM_EXECUTION", kind)
         , Program(program)
     {
         for (auto&& i : Program->GetNodes()) {

@@ -325,12 +325,13 @@ public:
     }
 
     void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        clusters.clear();
         if (!IsExpectedFormat(embedding)) {
             return;
         }
-        clusters.clear();
         for (ui32 i = 0; const auto& cluster : Clusters) {
             auto cl = std::make_pair(i, (double)TMetric::Distance(cluster, embedding));
+            // Posting keys depend on this tie rule. Keep the higher cluster number on equal distances.
             auto it = std::lower_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
             });
@@ -361,7 +362,8 @@ public:
         std::optional<ui32> closest = {};
         for (size_t i = 0; const auto& cluster : Clusters) {
             auto distance = TMetric::Distance(cluster, embedding);
-            if (distance < min) {
+            // Train with the same tie rule used to assign postings.
+            if (distance <= min) {
                 min = distance;
                 closest = i;
             }

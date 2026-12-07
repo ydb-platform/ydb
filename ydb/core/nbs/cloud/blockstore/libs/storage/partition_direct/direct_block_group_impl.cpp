@@ -906,6 +906,39 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
         std::move(writeToManyPBuffersCB));
 }
 
+void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
+    THostIndex hostIndex,
+    bool isCoordinator,
+    TDuration executionTime,
+    const NProto::TError& error)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (isCoordinator) {
+        // Closes the coordinator's request and records its result.
+        OnResponse(
+            hostIndex,
+            executionTime,
+            EOperation::WriteToManyPBuffers,
+            true /* needDecreaseInflightCounters */,
+            error);
+        return;
+    }
+
+    // The disk never got the request, so it says nothing about its health.
+    if (IsNotForwardedError(error)) {
+        return;
+    }
+
+    // The disk got the forwarded write, so its result is its health.
+    OnResponse(
+        hostIndex,
+        executionTime,
+        EOperation::WriteToPBuffer,
+        false /* needDecreaseInflightCounters */,
+        error);
+}
+
 void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
     const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult& response,
     THostIndex coordinatorHostIndex,
@@ -939,14 +972,19 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         const bool isCoordinator = coordinatorHostIndex == *hostIndex;
         coordinatorFound = coordinatorFound || isCoordinator;
 
-        OnResponse(
+        // A request the coordinator did not receive never reached the others.
+        if (!isCoordinator && IsUndeliveryError(error)) {
+            error = MakeNotForwardedError();
+        }
+
+        // Health counts only what the disk itself did.
+        UpdateIndirectWriteHostHealth(
             *hostIndex,
-            executionTime,
-            isCoordinator ? EOperation::WriteToManyPBuffers
-                          : EOperation::WriteToPBuffer,
             isCoordinator,
+            executionTime,
             error);
 
+        // The write needs an answer for every disk, not forwarded ones too.
         dbgResponse.Responses.push_back(
             {.HostIndex = *hostIndex, .Error = std::move(error)});
     }

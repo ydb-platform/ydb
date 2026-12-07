@@ -142,6 +142,11 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
 
+        // The disk never got the request, so a direct write may still land.
+        if (IsNotForwardedError(pbufferResponse.Error)) {
+            continue;
+        }
+
         if (!HasError(pbufferResponse.Error)) {
             LOG_DEBUG(
                 *ActorSystem,

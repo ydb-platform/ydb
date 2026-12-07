@@ -207,6 +207,17 @@ bool IsDeviceBrokenError(const NProto::TError& e)
            e.GetMessage() == DeviceBrokenErrorMessage;
 }
 
+bool IsUndeliveryError(const NProto::TError& e)
+{
+    return e.GetCode() == E_FAIL && e.GetMessage() == UndeliveryErrorMessage;
+}
+
+bool IsNotForwardedError(const NProto::TError& e)
+{
+    return e.GetCode() == E_REJECTED &&
+           e.GetMessage() == NotForwardedErrorMessage;
+}
+
 bool IsNeverRetriableError(const NProto::TError& e)
 {
     constexpr EWellKnownResultCodes NeverRetriableErrors[] = {
@@ -322,6 +333,16 @@ NProto::TError MakeTabletIsDeadError(ui32 code, const TSourceLocation& location)
 NProto::TError MakeCanNotAcquireDataError()
 {
     return MakeError(E_REJECTED, TString(CantAcquireDataErrorMessage));
+}
+
+NProto::TError MakeUndeliveryError()
+{
+    return MakeError(E_FAIL, TString(UndeliveryErrorMessage));
+}
+
+NProto::TError MakeNotForwardedError()
+{
+    return MakeError(E_REJECTED, TString(NotForwardedErrorMessage));
 }
 
 }   // namespace NYdb::NBS

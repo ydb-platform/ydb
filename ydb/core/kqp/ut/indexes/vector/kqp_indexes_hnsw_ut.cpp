@@ -949,6 +949,29 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(found.GetResultSet(1)), "[[1u]]");
     }
 
+    Y_UNIT_TEST(HnswInlineBit8Upsert) {
+        TKikimrRunner kikimr{TKikimrSettings().SetEnableHnswIndex(true)};
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/BitHnsw` (
+                id Uint64 NOT NULL,
+                emb String,
+                PRIMARY KEY(id),
+                INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=bit,
+                          vector_dimension=8, levels=1, clusters=4)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto inserted = ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/BitHnsw` (id, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringBit(
+                    [0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f]), "BitVector"));
+        )");
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST(HnswLegacyInlineIndexRoutesWithoutCentroid) {
         NKikimrConfig::TFeatureFlags flags;
         flags.SetEnableAccessToIndexImplTables(true);

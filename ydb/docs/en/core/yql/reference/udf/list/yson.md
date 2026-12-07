@@ -181,7 +181,7 @@ Yson::ConvertToStringDict(Resource<'Yson2.Node'>?) -> Dict<String,String>
 
 With `AutoConvert` disabled, conversions generally require a matching node type. Exceptions include integer nodes converted to `Double` and the strings `"true"` and `"false"` converted to `Bool`.
 
-Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to cast a Yson node to a specific primitive type, list or dictionary, and `Yson::ConvertTo` in other cases.
+Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to check the exact type of a Yson node and extract its value. They do not convert between types or use `AutoConvert`: for example, `TryAsInt64` returns `NULL` for a `Double` node containing `5.5`, whereas `AsInt64` fails the query. If you need type conversion, use the corresponding `ConvertTo*` function with the required [options](#ysonoptions). Use `Yson::ConvertTo` to convert nested containers.
 
 {% endnote %}
 
@@ -235,7 +235,7 @@ The above functions are short notations for a typical use case: `Yson::YPath`: g
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is needed.
+Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `Lookup*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -258,7 +258,7 @@ Lets you get a part of the resource based on the source resource and the part's 
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is required.
+Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by path and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `YPath*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -340,7 +340,7 @@ Yson::Iterate(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Variant<
 'Value':Resource<'Yson2.Node'>>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Get a list of all events during a Yson tree traversal.
 Leaf nodes (`Entity`, `Bool`, `Int64`, `Uint64`, `Double`, `String`) are passed as `Value` events.
 
@@ -452,7 +452,8 @@ $yson = @@{
 }@@y;
 
 SELECT ListFlatMap(Yson::Iterate($yson), ($x)->(
-IF(Yson::IsDict($x.PreValue) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
+-- In this example, name values must be strings.
+    IF(Yson::IsDict($x.PreValue) and not DictHasItems(Yson::Attributes($x.PreValue)) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
 ```
 
 ## Yson::As... and Yson::TryAs... {#ysonas}
@@ -475,7 +476,7 @@ Yson::TryAsList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Resource<'Yson2.N
 Yson::TryAsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String, Resource<'Yson2.Node'>>?
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Casts a Yson node to the specified type.
 The `TryAs*` functions return `NULL` if the Yson node type is invalid, while the `As*` functions will result in a query error.
 To process a node with the `Entity` ('#') type, use the [`IsEntity`](#ysonis) function.
@@ -483,7 +484,7 @@ To process a node with the `Entity` ('#') type, use the [`IsEntity`](#ysonis) fu
 
 ## In-place modifications to Yson nodes {#yson-modify}
 
-Starting since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module), it is now possible to work with a mutable Yson tree based on [linear](../../types/linear.md) types. To create a new tree, use the [`MutCreate`](#mutcreate) function, and to import an existing immutable tree, use [`MutCreate` with `MutUpsert`](#mutate).
+Starting since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module), it is now possible to work with a mutable Yson tree based on [linear](../../types/linear.md) types. To create a new tree, use the [`MutCreate`](#mutcreate) function, and to import an existing immutable tree, use [`MutCreate` with `MutUpsert`](#mutate).
 The actual tree construction or transformation should be performed within the [`Block`](../../builtins/basic.md#block) function, and the mutable Yson tree should ultimately be converted to an immutable one using the [`MutFreeze`](#mutfreeze) function.
 Each instance of a mutable Yson tree has a single current node, which can be moved, creating new nodes as needed.
 
@@ -495,10 +496,10 @@ With the default server backport policy, mutable Yson values require a selected 
 Yson::MutCreate() -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Creates a new empty tree with a single node in the `Invalid` state - with an undefined type (the value of this node can be changed, for example, using the [`MutUpsert`](#mutupsert) function). This sets the current node to the root of the tree.
 
-Because this function creates an instance of a linear type, it must be used with dependent nodes specified using the [`Udf`](../../builtins/basic.md#udf) function.
+To tie creation of the mutable tree to a particular evaluation, specify a dependency through [`Udf`](../../builtins/basic.md#udf), for example `$arg AS Depends` inside `Block`. This is especially important when repeated evaluations need independent tree instances.
 
 ### Examples
 
@@ -519,7 +520,7 @@ SELECT Block(($arg)->{
 
 ## Importing an immutable tree {#mutate}
 
-`Yson::Mutate` is not available in this release. To initialize a mutable tree from an immutable one, create it with [`MutCreate`](#mutcreate) and replace the root with [`MutUpsert`](#mutupsert). Pass the dependent node to `MutCreate` using [`Udf`](../../builtins/basic.md#udf).
+`Yson::Mutate` is not available in this release. To initialize a mutable tree from an immutable one, create it with [`MutCreate`](#mutcreate) and replace the root with [`MutUpsert`](#mutupsert). To tie creation of the mutable tree to a particular evaluation, pass a dependent node to `MutCreate` using [`Udf`](../../builtins/basic.md#udf).
 
 With the default server backport policy, this recipe requires the [selected language version](../../types/linear.md) to be 2025.04 or later. If compatible function backports are disabled, use 2025.05 or later.
 
@@ -539,7 +540,7 @@ return Yson::MutFreeze($m); -- 1
 Yson::MutFreeze(Linear<Resource<Yson2.MutNode>>) -> Resource<Yson2.Node>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Converts a mutable Yson tree to an immutable one, removing all nodes from dictionaries and lists in the `Deleted` state. The root node in the tree being frozen must not be in the `Invalid` or `Deleted` state, and no child nodes must be in the `Invalid` state, otherwise the transformation will fail.
 
 ### Examples
@@ -574,7 +575,7 @@ SELECT Block(($arg)->{
 Yson::MutUpsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Replaces the current node in the Yson tree being modified with the specified Yson subtree.
 
 ### Examples
@@ -594,7 +595,7 @@ SELECT Block(($arg)->{
 Yson::MutInsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Replaces the current node in the mutable Yson tree with the specified Yson subtree if the current node is in the `Invalid` or `Deleted` state.
 
 ### Examples
@@ -614,7 +615,7 @@ SELECT Block(($arg)->{
 Yson::MutUpdate(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Replaces the current node in the Yson tree being modified with the specified Yson subtree, unless the current node is in the `Invalid` or `Deleted` state.
 
 ### Examples
@@ -635,7 +636,7 @@ SELECT Block(($arg)->{
 Yson::MutRemove(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Sets the current node to the `Deleted` state.
 
 ### Examples
@@ -656,7 +657,7 @@ SELECT Block(($arg)->{
 Yson::MutRewind(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Moves the current node to the root of the tree.
 
 ### Examples
@@ -678,7 +679,7 @@ SELECT Block(($arg)->{
 Yson::MutUp(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Moves the current node one level closer to the root of the tree. If the current node is already at the root of the tree, an error is generated.
 
 ### Examples
@@ -702,14 +703,16 @@ Yson::MutDownOrCreate(Linear<Resource<Yson2.MutNode>>,location:String) -> Linear
 Yson::MutTryDown(Linear<Resource<Yson2.MutNode>>,location:String) -> Tuple<Linear<Resource<Yson2.MutNode>>, Bool>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Moves the current node to a dictionary or list element, possibly creating a new node in the `Invalid` state.
 
 The current implementation uses the original location string when looking up a dictionary key. Do not rely on escape-sequence decoding.
-If the location string begins with `<`, `=`, or `>`, it must be followed by a list index as a decimal number (starting at 0), `first` (the 0th element of the list), or `last` (the last element of the list). Otherwise, location is interpreted as a dictionary key.
+If the location string begins with `<`, `=`, or `>`, it must be followed by a list index as a decimal number (starting at 0), `first` (the 0th element of the list), or `last` (the last element of the list). Otherwise, location is interpreted as a dictionary key. In this version, location cannot start with `/`, even if that dictionary key exists. `MutDown` and `MutDownOrCreate` raise an error, while `MutTryDown` returns `false`.
 For an empty list, `first` and `last` describe the position beyond the end of the list.
 
-The `MutDown` function is not allowed to create new keys in dictionaries. It can only use the `=` modifier for lists. It generates an error if moving the current node is not possible. The `MutTryDown` function returns `false` in the second element of the tuple, for example, if the key or index is missing or the current node is in the `Invalid` or `Deleted` state.
+In this release, descent into a dictionary or list with attributes is not supported, even if the specified child exists. For example, descending to `b` in `<a=1>{b=2}` with `MutDown` or `MutDownOrCreate` raises an error, while `MutTryDown` returns `false`. This restriction applies to descent; a value with attributes can be passed to `MutUpsert` and returned by `MutFreeze` without descending.
+
+The `MutDown` function is not allowed to create new keys in dictionaries. It can only use the `=` modifier for lists. It generates an error if moving the current node is not possible. The `MutTryDown` function returns `false` in the second element of the tuple, for example, if the key or index is missing or the current node is in the `Invalid` or `Deleted` state. A `true` result confirms a successful move, not the presence of a value: removing a child, returning to its parent, and calling `MutTryDown` with the same key or index can return `true` while `MutExists` returns `false`. Use `MutExists` to check the selected node state.
 If the current node has the `Invalid` or `Deleted` state, the `MutDownOrCreate` function first creates it as an empty list or dictionary, depending on the location type.
 For `MutDownOrCreate`, use a location that matches the current node type: a key for a dictionary, or an index with a modifier for a list. `MutDown` raises an error when the node type does not match the location type.
 
@@ -817,7 +820,7 @@ SELECT Block(($arg)->{
 Yson::MutExists(Linear<Resource<Yson2.MutNode>>) -> Tuple<Linear<Resource<Yson2.MutNode>>,Bool>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Checks that the current node is not in the `Invalid` or `Deleted` state.
 The tree being modified remains unchanged, as does the current node's position within it.
 
@@ -846,7 +849,7 @@ SELECT Block(($arg)->{
 Yson::MutView(Linear<Resource<Yson2.MutNode>>) -> Tuple<Linear<Resource<Yson2.MutNode>>, Optional<Resource<Yson2.Node>>>
 ```
 
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
+Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-the-yson-module-yson-module).
 Returns an immutable Yson tree starting with the current node, unless it is in the `Invalid` or `Deleted` state; otherwise, returns `NULL`.
 As with the `MutFreeze` function, there must be no child nodes of the current node in the `Invalid` state, and `Deleted` nodes will be skipped when constructing the resulting Yson tree. The tree being modified remains unchanged, as does the position of the current node within it.
 

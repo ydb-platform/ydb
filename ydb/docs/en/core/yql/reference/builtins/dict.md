@@ -321,7 +321,7 @@ When working with a `Set`, the `Void()` function should be passed as the value.
 ```yql
 SELECT DictInsert({'foo':1}, 'bar', 2); -- {'foo':1,'bar':2}
 SELECT DictInsert({'foo':1}, 'foo', 2); -- {'foo':1}
-SELECT DictInsert({'foo'}, 'bar', Void()); -- {'foo','bar'}
+SELECT ListSort(DictKeys(DictInsert({'foo'}, 'bar', Void()))); -- ['bar','foo']
 ```
 
 ## DictUpsert {#dictupsert}
@@ -476,8 +476,8 @@ SELECT Block(
     ($arg)->{
         $dict = ToMutDict({'foo'}, $arg);
         $dict = MutDictInsert($dict,'bar', Void());
-        return FromMutDict($dict);
-    }); -- {'foo','bar'}
+        return ListSort(DictKeys(FromMutDict($dict)));
+    }); -- ['bar','foo']
 ```
 
 ## MutDictUpsert {#mutdictupsert}

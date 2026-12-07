@@ -50,7 +50,7 @@ SELECT String::Strip("YQL ");       -- "YQL"
 
 * `String::AsciiContainsIgnoreCase(string:String?, substring:String) -> Bool`
 * `String::AsciiEqualsIgnoreCase(left:String?, right:String) -> Bool`
-  Проверяют наличие подстроки или полное равенство строк без учета регистра символов - добавлены в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
+  Проверяют наличие подстроки или полное равенство строк без учета регистра символов - добавлены в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
 
 * `String::Find(string:String{Flags:AutoMap}, String, [Uint64?]) -> Int64` - Устаревшая: используйте встроенную функцию [Find](../../builtins/basic.md#find)
 * `String::ReverseFind(string:String{Flags:AutoMap}, String, [Uint64?]) -> Int64` - Устаревшая: используйте встроенную функцию [RFind](../../builtins/basic.md#rfind)
@@ -59,7 +59,7 @@ SELECT String::Strip("YQL ");       -- "YQL"
 * `String::StartsWith(string:String?, prefix:String) -> Bool` - Устаревшая: используйте встроенную функцию [StartsWith](../../builtins/basic.md#starts_ends_with)
 * `String::HasSuffix(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
 * `String::EndsWith(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
-* `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module). Используйте [Unicode::Reverse](unicode.md).
+* `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module). Используйте [Unicode::Reverse](unicode.md).
 
 `Unicode::Reverse` принимает `Utf8` и возвращает `Utf8`, сохраняя optional-обёртку аргумента. Для колонки `value` типа `String` или `String?` используйте `CAST(Unicode::Reverse(CAST(value AS Utf8)) AS String)`, чтобы получить результат типа `String?`. Невалидный UTF-8 и `NULL` дают `NULL`.
 
@@ -67,10 +67,10 @@ SELECT String::Strip("YQL ");       -- "YQL"
 
 * `String::AsciiStartsWithIgnoreCase(string:String?, prefix:String) -> Bool`
 * `String::AsciiEndsWithIgnoreCase(string:String?, suffix:String) -> Bool`
-* `String::HasPrefixIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
-* `String::StartsWithIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
-* `String::HasSuffixIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
-* `String::EndsWithIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
+* `String::HasPrefixIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::StartsWithIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::HasSuffixIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::EndsWithIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
 
   Проверяют наличие префикса или суффикса в строке без учёта региста символов.
 
@@ -121,10 +121,10 @@ SELECT String::SplitToList("1,2,3,4,5,6,7", ",", 3 as Limit); -- ["1", "2", "3",
 
   Удаляют все/первое/последнее вхождения(е) символа в наборе `symbols` из `input`. Второй аргумент интерпретируется как неупорядоченный набор символов для удаления.
 
-* `String::ReverseBytes(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
+* `String::ReverseBytes(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
   Разворачивает строку, рассматривая ее как байтовую последовательность.
 
-* `String::ReverseBits(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
+* `String::ReverseBits(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
   Разворачивает строку, рассматривая ее как битовую последовательность.
 
 

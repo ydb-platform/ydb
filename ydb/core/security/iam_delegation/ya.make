@@ -1,5 +1,7 @@
 LIBRARY()
 
+ADDINCL(contrib/libs/grpc)
+
 SRCS(
     iam_actor_base.cpp
     iam_delegation_service.cpp

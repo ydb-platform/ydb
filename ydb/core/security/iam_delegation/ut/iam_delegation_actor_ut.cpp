@@ -984,6 +984,19 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         failedGet->Status.Details = absent.SerializeAsString();
         f.Runtime.Send(new IEventHandle(poll->Sender, poll->Recipient, failedGet.Release(), 0, poll->Cookie));
         f.Result(Ydb::StatusIds::NOT_FOUND, 43);
+
+        const auto deadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
+        f.Revoke();
+        revoke = f.Take(f.Revokes);
+        auto absentAtDeadline = MakeHolder<TControl::TEvRevokeDelegationResponse>();
+        absentAtDeadline->Status.GRpcStatusCode = absent.code();
+        absentAtDeadline->Status.Details = absent.SerializeAsString();
+        f.Runtime.Send(new IEventHandle(revoke->Sender, revoke->Recipient, absentAtDeadline.Release(), 0, revoke->Cookie), 0, true);
+        f.Runtime.CaptureScheduledEvents();
+        f.Runtime.AdvanceWithoutPublishing(deadline - f.Now());
+        const auto expired = f.Result(Ydb::StatusIds::TIMEOUT, 43);
+        UNIT_ASSERT(expired.Result.Outcome == EDelegationOperationOutcome::Succeeded);
+        UNIT_ASSERT(expired.Result.OperationId.empty());
     }
 
     Y_UNIT_TEST(CompletedOperationWithoutAResultDoesNotAcknowledgeTheMutation) {
@@ -1455,8 +1468,21 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
     }
 
     Y_UNIT_TEST(QueuedRepliesAtUnpublishedCallerDeadlineTimeOut) {
-        enum class EReply { Setup, PendingSetup, Poll };
-        for (const auto reply : {EReply::Setup, EReply::PendingSetup, EReply::Poll}) {
+        enum class EReply { Setup, PendingSetup, Poll, Undelivered };
+        using EOutcome = EDelegationOperationOutcome;
+        const struct {
+            EReply Reply;
+            grpc::StatusCode Code;
+            EOutcome Outcome;
+        } cases[] = {
+            {EReply::Setup, grpc::StatusCode::OK, EOutcome::Accepted},
+            {EReply::PendingSetup, grpc::StatusCode::OK, EOutcome::Accepted},
+            {EReply::Poll, grpc::StatusCode::OK, EOutcome::Accepted},
+            {EReply::Setup, grpc::StatusCode::PERMISSION_DENIED, EOutcome::Failed},
+            {EReply::Undelivered, grpc::StatusCode::UNKNOWN, EOutcome::Failed},
+            {EReply::Setup, grpc::StatusCode::UNAVAILABLE, EOutcome::Unknown},
+        };
+        for (const auto& [reply, code, outcome] : cases) {
             TFixture f;
             TMonotonic deadline;
             if (reply == EReply::Poll) {
@@ -1468,7 +1494,13 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
                 deadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
                 f.Setup();
                 auto request = f.Take(f.Setups);
-                QueueReply<TControl::TEvSetupDelegationResponse>(f, *request, reply != EReply::PendingSetup);
+                if (reply == EReply::Undelivered) {
+                    f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient,
+                        new TEvents::TEvUndelivered(request->GetTypeRewrite(), TEvents::TEvUndelivered::ReasonActorUnknown),
+                        0, request->Cookie), 0, true);
+                } else {
+                    QueueReply<TControl::TEvSetupDelegationResponse>(f, *request, reply != EReply::PendingSetup, code);
+                }
             }
             auto timers = f.Runtime.CaptureScheduledEvents();
             UNIT_ASSERT(!timers.empty());
@@ -1476,10 +1508,10 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             f.Runtime.AdvanceCurrentTime(deadline - f.Now() - TDuration::MicroSeconds(1));
             f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
             const auto result = f.Result(Ydb::StatusIds::TIMEOUT);
-            UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Accepted);
-            UNIT_ASSERT_VALUES_EQUAL(result.Result.OperationId, "operation");
+            UNIT_ASSERT(result.Result.Outcome == outcome);
+            UNIT_ASSERT_VALUES_EQUAL(result.Result.OperationId, outcome == EOutcome::Accepted ? "operation" : "");
             UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(),
-                reply == EReply::Poll ? "polling deadline" : "mutation outcome is unknown");
+                reply == EReply::Poll ? "polling deadline" : "response deadline");
         }
     }
 

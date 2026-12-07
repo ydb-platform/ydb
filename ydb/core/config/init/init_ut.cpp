@@ -300,11 +300,38 @@ config:
             UNIT_ASSERT(dispatcher.DebugInfo);
             const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
             UNIT_ASSERT_C(info && !info->Updates.empty(), "Startup YAML must record the IAM protobuf field number");
+            UNIT_ASSERT(info->Updates.front().Kind == TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile);
             const bool inherited = AnyOf(info->Updates, [](const auto& update) {
                 return update.Kind == TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig;
             });
             UNIT_ASSERT_VALUES_EQUAL(inherited, !yamlProvidesServiceId);
         }
+    }
+
+    Y_UNIT_TEST(TracesIamConfigIntroducedByAStaticNodeSelector) {
+        auto yaml = CreateConfigFile(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  channel_profile_config: {}
+selector_config:
+  - description: "IAM for static nodes"
+    selector: {node_kind: static}
+    config:
+      iam_config: {service_id: selector-service}
+)");
+        TNodeBrokerClientMock nodeBroker;
+        TDynConfigClientMock console;
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator({"server", "--node", "1", "--yaml-config", yaml.Name()},
+            *GetEnvMock(), nodeBroker, console, dispatcher);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "selector-service");
+        UNIT_ASSERT(dispatcher.DebugInfo);
+        const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
+        UNIT_ASSERT(info);
+        UNIT_ASSERT_VALUES_EQUAL(info->Updates.size(), 1);
+        UNIT_ASSERT(info->Updates.front().Kind == TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile);
     }
 }
 

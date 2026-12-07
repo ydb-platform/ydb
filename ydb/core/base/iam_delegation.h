@@ -24,8 +24,9 @@ struct TDelegationSpec {
     }
 };
 
-// Accepted means IAM returned an operation ID and its final outcome could
-// not be observed. Unknown means the mutation may have reached IAM.
+// Accepted means the transport delivered an IAM operation ID and the final
+// outcome could not be observed before the deadline. A lost or timed-out
+// submission without a receipt stays Unknown.
 enum class EDelegationOperationOutcome { Unknown, Accepted, Succeeded, Failed };
 
 struct TDelegationResult {

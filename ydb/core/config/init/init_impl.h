@@ -119,6 +119,7 @@ struct TYamlConfigs {
     std::optional<TString> Storage;
     TString MainSource;
     std::optional<TString> StorageSource;
+    TConfigItemInfo::EUpdateKind UpdateKind = TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile;
     bool LoadedFromStore = false;
     bool AllowUnknownFields = false;
 };
@@ -1270,6 +1271,7 @@ public:
                 InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
                 yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
+                yamlConfigs.UpdateKind = TConfigItemInfo::EUpdateKind::ReplaceConfigWithSeedNodes;
                 yamlConfigs.AllowUnknownFields = true;
                 if (yamlConfigs.Storage) {
                     yamlConfigs.StorageSource = "storage YAML config fetched from seed nodes";
@@ -1301,7 +1303,7 @@ public:
         PreFillLabels(CommonAppOptions);
 
         if (CommonAppOptions.IsStaticNode()) {
-            InitStaticNode();
+            InitStaticNode(yamlConfigs.UpdateKind);
         } else {
             InitDynamicNode();
         }
@@ -1577,7 +1579,7 @@ public:
         std::optional<TString> StartupStorageYaml;
     };
 
-    void InitStaticNode() {
+    void InitStaticNode(TConfigItemInfo::EUpdateKind yamlSource) {
         CommonAppOptions.ValidateStaticNodeConfig();
         Labels["node_kind"] = "static";
         Labels["dynamic"] = "false";
@@ -1590,6 +1592,9 @@ public:
 
         NKikimrConfig::TAppConfig appConfig;
         NYamlConfig::ResolveAndParseYamlConfig(AppConfig.GetStartupConfigYaml(), {}, Labels, appConfig);
+        if (appConfig.HasIamConfig() && !AppConfig.HasIamConfig()) {
+            ConfigUpdateTracer.AddUpdate(NKikimrConfig::TAppConfig::kIamConfigFieldNumber, yamlSource);
+        }
         ApplyConfigForNode(appConfig);
     }
 

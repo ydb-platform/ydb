@@ -14,7 +14,7 @@ NActors::async<void> WaitSystemToken(TIamCallCredentials& credentials) {
 
 } // namespace
 
-void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage) {
+void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage, EDelegationOperationOutcome outcome) {
     if (now < deadline) {
         return;
     }
@@ -22,7 +22,8 @@ void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage sta
         case EIamCallStage::BeforeDispatch:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM request deadline exceeded before dispatch";
         case EIamCallStage::MutationDispatched:
-            throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM response deadline exceeded; mutation outcome is unknown";
+            throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM response deadline exceeded"
+                << (outcome == EDelegationOperationOutcome::Unknown ? "; mutation outcome is unknown" : "");
         case EIamCallStage::Polling:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM operation polling deadline exceeded";
     }

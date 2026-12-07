@@ -59,7 +59,8 @@ NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonot
 enum class EIamCallStage { BeforeDispatch, MutationDispatched, Polling };
 
 // Reject work at or beyond its absolute deadline.
-void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage);
+void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage,
+    EDelegationOperationOutcome outcome = EDelegationOperationOutcome::Unknown);
 
 TMonotonic GetIamGrpcDeadline(TMonotonic deadline, TMonotonic actorBefore, TMonotonic grpcNow, TMonotonic actorAfter);
 

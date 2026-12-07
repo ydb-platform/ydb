@@ -202,24 +202,33 @@ private:
                 }
             }
         });
-        auto* reply = response && (*response)->GetTypeRewrite() == TResponse::EventType
-            ? (*response)->template Get<TResponse>() : nullptr;
-        // A receipt that won the reply wait still identifies the accepted mutation
-        // when the caller's clock has expired. Keep it without starting another Get.
-        if (operationId.empty() && reply && reply->Status.Ok() && !reply->Response.id().empty()) {
-            result.OperationId = reply->Response.id();
-            result.Outcome = EDelegationOperationOutcome::Accepted;
+        auto* handle = response ? response->Get() : nullptr;
+        auto* reply = handle && handle->GetTypeRewrite() == TResponse::EventType ? handle->template Get<TResponse>() : nullptr;
+        auto* undelivered = handle && handle->GetTypeRewrite() == TEvents::TEvUndelivered::EventType
+            ? handle->template Get<TEvents::TEvUndelivered>() : nullptr;
+        // The deadline governs the caller's status. Preserve what the reply that
+        // won the wait proves about submission, even when processed at expiry.
+        if (operationId.empty()) {
+            if (undelivered && undelivered->SourceType == TRequest::EventType && !undelivered->Unsure
+                    && undelivered->Reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
+                result.Outcome = EDelegationOperationOutcome::Failed;
+            } else if (reply) {
+                if (reply->Status.Ok() && !reply->Response.id().empty()) {
+                    result.OperationId = reply->Response.id();
+                    result.Outcome = EDelegationOperationOutcome::Accepted;
+                } else if (call == ECall::Revoke && IsDelegationReferenceNotFound(reply->Status)) {
+                    result.Outcome = EDelegationOperationOutcome::Succeeded;
+                } else if (IsDefiniteMutationRefusal(reply->Status)) {
+                    result.Outcome = EDelegationOperationOutcome::Failed;
+                }
+            }
         }
-        CheckIamCallDeadline(Now(), deadline, stage);
-        if (!response) {
+        CheckIamCallDeadline(Now(), deadline, stage, result.Outcome);
+        if (!handle) {
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
         }
-        IEventHandle& handle = **response;
-        if (handle.GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
-            const auto* undelivered = handle.Get<TEvents::TEvUndelivered>();
-            if (operationId.empty() && undelivered->SourceType == TRequest::EventType
-                    && !undelivered->Unsure && undelivered->Reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
-                result.Outcome = EDelegationOperationOutcome::Failed;
+        if (undelivered) {
+            if (result.Outcome == EDelegationOperationOutcome::Failed) {
                 throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; request was not delivered";
             }
             throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; outcome is unknown";
@@ -238,11 +247,8 @@ private:
             if (status.InternalError) {
                 throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client transport failed; outcome is unknown";
             }
-            if (operationId.empty() && call == ECall::Revoke && IsDelegationReferenceNotFound(status)) {
+            if (result.Outcome == EDelegationOperationOutcome::Succeeded) {
                 co_return std::nullopt;
-            }
-            if (operationId.empty() && IsDefiniteMutationRefusal(status)) {
-                result.Outcome = EDelegationOperationOutcome::Failed;
             }
             const bool retryWithNewToken = !operationId.empty() && health == EIamServiceHealth::CredentialsRejected
                 && !Credentials.Token.empty() && Credentials.Token != token;

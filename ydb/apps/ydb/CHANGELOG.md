@@ -1,5 +1,6 @@
 * `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
+* Fixed initial token secret path rewriting when restoring external data sources to another database. Restoring external data sources no longer requires permission to modify secret ACLs.
 
 ## 2.36.0 ##
 

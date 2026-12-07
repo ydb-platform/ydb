@@ -28,6 +28,7 @@
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#include <util/generic/size_literals.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
@@ -1371,7 +1372,11 @@ private:
         }
 
         if constexpr (requires { request.MutableScanSettings(); }) {
-            request.MutableScanSettings()->CopyFrom(buildInfo.ScanSettings);
+            auto& settings = *request.MutableScanSettings();
+            settings.CopyFrom(buildInfo.ScanSettings);
+            if (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                settings.SetMaxBatchBytes(Min<ui64>(settings.GetMaxBatchBytes(), 2_MB));
+            }
         }
 
         request.SetSeqNoGeneration(Self->Generation());

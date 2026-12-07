@@ -364,7 +364,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             cancelled.DebugString());
     }
 
-    Y_UNIT_TEST(VectorPrimaryKeyEmbeddingClusteredBuild) {
+    Y_UNIT_TEST_TWIN(VectorPrimaryKeyEmbeddingClusteredBuild, SmallBatch) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -379,13 +379,15 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         TVector<TString> vectors;
         TVector<TCell> cells;
         vectors.reserve(64);
+        const TString largePayload(2_MB + 1, 'a');
         for (ui32 key = 0; key < 64; ++key) {
             const float vector[] = {float(key + 1), float(64 - key)};
             vectors.emplace_back(reinterpret_cast<const char*>(vector), sizeof(vector));
             vectors.back().push_back(char(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT));
             cells.push_back(TCell::Make(key));
             cells.emplace_back(vectors.back().data(), vectors.back().size());
-            cells.emplace_back("payload", 7);
+            const TStringBuf payload = key == 0 ? TStringBuf(largePayload) : TStringBuf("payload");
+            cells.emplace_back(payload.data(), payload.size());
         }
         WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/KeyVectors", 0,
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
@@ -402,14 +404,27 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         settings->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
         settings->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
         settings->set_vector_dimension(2);
-        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/KeyVectors", index);
+        bool sawLocalScan = false;
+        auto scanObserver = runtime.AddObserver<TEvDataShard::TEvLocalKMeansRequest>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetScanSettings().GetMaxBatchBytes(), SmallBatch ? 1_MB : 2_MB);
+            sawLocalScan = true;
+        });
+        auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/KeyVectors", index);
+        auto* scanSettings = request->Record.MutableSettings()->MutableScanSettings();
+        scanSettings->Clear();
+        if (SmallBatch) {
+            scanSettings->SetMaxBatchBytes(1_MB);
+        }
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
         env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(sawLocalScan);
         const auto status = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
         UNIT_ASSERT_VALUES_EQUAL_C(status.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             status.DebugString());
         const TString path = "/MyRoot/KeyVectors/idx/indexImplPostingTable";
         const auto posting = DescribePath(runtime, path, true, true, true);
         const auto& keys = posting.GetPathDescription().GetTable().GetKeyColumnNames();
+        TVector<bool> seen(vectors.size());
         ui32 rows = 0;
         for (ui64 tablet : GetTableShards(runtime, TTestTxConfig::SchemeShard, path)) {
             const auto result = ReadTable(runtime, tablet, "indexImplPostingTable",
@@ -418,8 +433,11 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             for (size_t i = 0; i < list.Size(); ++i) {
                 const ui32 key = list[i]["key"];
                 UNIT_ASSERT(key < vectors.size());
+                UNIT_ASSERT_C(!seen[key], "Duplicate posting row for key " << key);
+                seen[key] = true;
                 UNIT_ASSERT_VALUES_EQUAL(TString(list[i]["embedding"]), vectors[key]);
-                UNIT_ASSERT_VALUES_EQUAL(TString(list[i]["payload"]), "payload");
+                const TStringBuf expectedPayload = key == 0 ? TStringBuf(largePayload) : TStringBuf("payload");
+                UNIT_ASSERT_C(TString(list[i]["payload"]) == expectedPayload, "Unexpected payload for key " << key);
                 ++rows;
             }
         }
@@ -576,6 +594,11 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         TBlockEvents<TEvDataShard::TEvLocalKMeansResponse> localKBlocker(runtime, [&](const auto&) {
             return true;
         });
+        bool sawDeltaScan = false;
+        auto scanObserver = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansRequest>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetScanSettings().GetMaxBatchBytes(), 8_MB);
+            sawDeltaScan = true;
+        });
 
         ui64 buildIndexTx = ++txId;
         Ydb::Table::TableIndex index;
@@ -601,6 +624,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         localKBlocker.Stop().Unblock();
 
         env.TestWaitNotification(runtime, buildIndexTx, tenantSchemeShard);
+        UNIT_ASSERT(sawDeltaScan);
 
         auto buildIndexOperation = TestGetBuildIndex(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB", buildIndexTx);
         UNIT_ASSERT_VALUES_EQUAL_C(buildIndexOperation.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,

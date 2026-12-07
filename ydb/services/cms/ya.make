@@ -9,7 +9,6 @@ PEERDIR(
     ydb/core/grpc_services/base
     ydb/library/grpc/server
     ydb/public/api/grpc
-    ydb/public/api/grpc/draft
 )
 
 END()

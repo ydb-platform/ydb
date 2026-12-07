@@ -44,14 +44,5 @@ void TGRpcCmsService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
 #undef SETUP_CMS_METHOD
 }
 
-void TGRpcDatabaseManagementService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
-    using namespace Ydb::DatabaseManagement;
-    auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
-    SETUP_RUNTIME_EVENT_METHOD(TriggerRediscovery, TriggerRediscoveryRequest, TriggerRediscoveryResponse,
-        DoTriggerRediscovery, RLSWITCH(Rps), UNSPECIFIED, YDB_API_DEFAULT_COUNTER_BLOCK(database_management, TriggerRediscovery),
-        TAuditMode::Modifying(TAuditMode::TLogClassConfig::DatabaseAdmin), EEmptyDatabaseMode::EmptyDatabaseForbidden,
-        TRIGGER_REDISCOVERY, TGrpcRequestOperationCall, GRpcRequestProxyId_, CQ_, nullptr, nullptr);
-}
-
 } // namespace NGRpcService
 } // namespace NKikimr

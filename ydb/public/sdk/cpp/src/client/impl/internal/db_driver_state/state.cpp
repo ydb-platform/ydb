@@ -44,7 +44,7 @@ TDbDriverState::TDbDriverState(
         // so this call is safe
         auto self = shared_from_this();
         return client->GetEndpoints(self);
-    }, client)
+    }, client, !database.empty() && discoveryMode != EDiscoveryMode::Off)
     , StatCollector(
         database,
         client->GetMetricRegistry(),

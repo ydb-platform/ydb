@@ -396,6 +396,25 @@ void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) cons
     });
 }
 
+TPlainStatus TGRpcConnectionsImpl::NoEndpointStatus(TDbDriverState& dbState) {
+    TStringBuilder message;
+    message << (dbState.DiscoveryMode == EDiscoveryMode::Off ? "No endpoint" : "Endpoint list is empty")
+            << " for database " << dbState.Database << ", cluster endpoint " << dbState.DiscoveryEndpoint;
+    if (dbState.DiscoveryMode != EDiscoveryMode::Sync) {
+        return {EStatus::UNAVAILABLE, message};
+    }
+    TPlainStatus status;
+    {
+        std::shared_lock guard(dbState.LastDiscoveryStatusRWLock);
+        status = dbState.LastDiscoveryStatus;
+    }
+    if (status.Ok()) {
+        return {EStatus::UNAVAILABLE, message << " while last discovery returned success status. Unable to continue processing."};
+    }
+    status.Issues.AddIssues({NYdb::NIssue::TIssue(message << ".")});
+    return status;
+}
+
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
 void TGRpcConnectionsImpl::EvictChannel(const TDbDriverState& dbState, const std::string& address) {
     if (dbState.DiscoveryMode == EDiscoveryMode::Off || dbState.Database.empty()) {

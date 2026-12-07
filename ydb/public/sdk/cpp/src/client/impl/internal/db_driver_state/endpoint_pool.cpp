@@ -7,9 +7,10 @@ namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client, bool usesDiscoveredAddresses)
     : Provider_(std::move(provider))
     , Client_(client)
+    , Elector_(usesDiscoveredAddresses)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}

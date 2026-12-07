@@ -27,10 +27,10 @@ std::uint64_t GetNodeIdFromSession(const std::string& sessionId) {
 
 TKqpSessionCommon::TKqpSessionCommon(
     const std::string& sessionId, const std::string& endpoint,
-    bool isOwnedBySessionPool)
+    bool isOwnedBySessionPool, std::shared_ptr<const NYdbGrpc::TChannelLifetime> attachChannel)
     : Lock_()
     , SessionId_(sessionId)
-    , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId))
+    , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId), std::move(attachChannel))
     , IsOwnedBySessionPool_(isOwnedBySessionPool)
     , State_(S_STANDALONE)
     , TimeToTouch_(TInstant::Now())
@@ -115,7 +115,8 @@ bool TKqpSessionCommon::IsOwnedBySessionPool() const {
 }
 
 bool TKqpSessionCommon::DropIfOwnerMissing(const TEndpointElectorSafe* endpoints) {
-    if (!endpoints || endpoints->IsSessionOwnerPresent(EndpointKey_, PoolOwnerNodeId_)) {
+    const bool attachCancelled = EndpointKey_.Channel && EndpointKey_.Channel->Calls.stop_requested();
+    if (!attachCancelled && (!endpoints || endpoints->IsSessionOwnerPresent(EndpointKey_, PoolOwnerNodeId_))) {
         return false;
     }
     MarkBroken();

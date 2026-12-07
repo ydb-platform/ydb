@@ -148,9 +148,7 @@ public:
     // Returns true if session returned to pool successfully
     bool ReturnSession(TKqpSessionCommon* impl, bool active);
 
-    // Returns trun if has waiter and scheduled to create new session
-    // too feed it
-    bool CheckAndFeedWaiterNewSession(bool active);
+    void OnSessionDeleted(const TKqpSessionCommon& session);
 
     void ClearOldWaiters();
 

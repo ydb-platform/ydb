@@ -33,7 +33,7 @@ public:
 class TKqpSessionCommon : public TEndpointObj {
 public:
     TKqpSessionCommon(const std::string& sessionId, const std::string& endpoint,
-        bool isOwnedBySessionPool);
+        bool isOwnedBySessionPool, std::shared_ptr<const NYdbGrpc::TChannelLifetime> attachChannel = {});
 
     enum EState {
         S_STANDALONE,

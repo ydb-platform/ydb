@@ -388,7 +388,8 @@ public:
         return promise.GetFuture();
     }
 
-    TAsyncStatus DeleteSession(const std::string& sessionId, const NYdb::NQuery::TDeleteSessionSettings& settings) {
+    TAsyncStatus DeleteSession(const std::string& sessionId, const TDeleteSessionSettings& settings,
+        TRpcRequestSettings::TEndpointPolicy endpointPolicy = TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointOptionally) {
         auto request = MakeRequest<Ydb::Query::DeleteSessionRequest>();
         request.set_session_id(TStringType{sessionId});
 
@@ -418,8 +419,7 @@ public:
                 }
             };
 
-        auto rpcSettings = TRpcRequestSettings::Make(settings);
-        rpcSettings.PreferredEndpoint = TEndpointKey(GetNodeIdFromSession(sessionId));
+        auto rpcSettings = TRpcRequestSettings::Make(settings, TEndpointKey(GetNodeIdFromSession(sessionId)), endpointPolicy);
 
         Connections_->Run<Ydb::Query::V1::QueryService, Ydb::Query::DeleteSessionRequest, Ydb::Query::DeleteSessionResponse>(
             std::move(request),
@@ -431,20 +431,18 @@ public:
         return promise.GetFuture();
     }
 
+    void DeleteUnattachedSession(const std::string& sessionId) noexcept {
+        try {
+            DeleteSession(sessionId, TDeleteSessionSettings().ClientTimeout(TDuration::Seconds(2)),
+                TRpcRequestSettings::TEndpointPolicy::UseAvailableEndpoint)
+                .Subscribe([client = shared_from_this()](const TAsyncStatus&) {});
+        } catch (...) {
+            // A metadata provider can throw before the best-effort request is submitted.
+        }
+    }
+
     void DeleteSession(TKqpSessionCommon* sessionImpl) override {
-        if (sessionImpl->IsOwnedBySessionPool()) {
-            if (SessionPool_.CheckAndFeedWaiterNewSession(sessionImpl->NeedUpdateActiveCounter())) {
-                // We requested new session for waiter which already incremented
-                // active session counter and old session will be deleted
-                // - skip update active counter in this case
-                sessionImpl->SetNeedUpdateActiveCounter(false);
-            }
-        }
-
-        if (sessionImpl->NeedUpdateActiveCounter()) {
-            SessionPool_.DecrementActiveCounter();
-        }
-
+        SessionPool_.OnSessionDeleted(*sessionImpl);
         delete sessionImpl;
     }
 
@@ -485,32 +483,41 @@ public:
         const auto sessionId = resp->session_id();
         request.set_session_id(sessionId);
 
-        auto args = std::make_shared<TSession::TImpl::TAttachSessionArgs>(promise, sessionId, endpoint, client, client);
-        args->OwnerNodeId = resp->node_id();
-
         // Do not pass client timeout here. Session must be alive
         TRpcRequestSettings rpcSettings;
         rpcSettings.PreferredEndpoint = TEndpointKey(endpoint, GetNodeIdFromSession(sessionId));
         if (!SessionPool_.IsOwnerPresent(rpcSettings.PreferredEndpoint, resp->node_id())) {
             SessionPool_.DecrementActiveCounter();
             promise.SetValue(TCreateSessionResult(TStatus(SessionPool_.MissingOwnerStatus), TSession{}));
+            DeleteUnattachedSession(sessionId);
             return;
         }
 
+        auto args = std::make_shared<TSession::TImpl::TAttachSessionArgs>(promise, sessionId, endpoint, client, client);
+        args->OwnerNodeId = resp->node_id();
         Connections_->StartReadStream<
             Ydb::Query::V1::QueryService,
             Ydb::Query::AttachSessionRequest,
             Ydb::Query::SessionState>
         (
             std::move(request),
-            [args, client, createStartTime] (TPlainStatus status, TSession::TImpl::TStreamProcessorPtr processor) mutable {
+            [args, client, createStartTime] (TPlainStatus status, TSession::TImpl::TStreamProcessorPtr processor,
+                                           const TEndpointKey& attachEndpoint = {}) mutable {
             if (processor) {
+                if (attachEndpoint.Channel && attachEndpoint.Channel->Calls.stop_possible()) {
+                    args->AttachChannel = attachEndpoint.Channel;
+                }
                 const double elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - createStartTime).count();
                 client->SessionPool_.RecordConnectionCreateTime(elapsedSec);
                 TSession::TImpl::MakeImplAsync(processor, args);
             } else {
+                const bool removed = (attachEndpoint.Channel && attachEndpoint.Channel->Retired.load()) ||
+                    !client->SessionPool_.IsOwnerPresent({args->Endpoint, GetNodeIdFromSession(args->SessionId)}, args->OwnerNodeId);
                 TStatus st(std::move(status));
                 args->Promise.SetValue(TCreateSessionResult(std::move(st), TSession(args->Client)));
+                if (removed) {
+                    client->DeleteUnattachedSession(args->SessionId);
+                }
             }
         },
         &Ydb::Query::V1::QueryService::Stub::AsyncAttachSession,

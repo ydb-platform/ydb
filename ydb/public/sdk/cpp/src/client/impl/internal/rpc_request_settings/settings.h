@@ -15,7 +15,8 @@ struct TRpcRequestSettings {
     enum class TEndpointPolicy {
         UsePreferredEndpointOptionally, // Try to use the preferred endpoint
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
-        UseDiscoveryEndpoint            // Use single discovery endpoint
+        UseDiscoveryEndpoint,           // Use single discovery endpoint
+        UseAvailableEndpoint            // Use a current endpoint without waiting for discovery
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;

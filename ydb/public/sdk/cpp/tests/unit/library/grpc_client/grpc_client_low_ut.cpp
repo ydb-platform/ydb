@@ -245,8 +245,10 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
             result = std::move(status);
             UNIT_ASSERT(!stream);
         }, &TTestStub::Open);
-        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
-        UNIT_ASSERT_STRING_CONTAINS(result.Msg, "closed");
+        UNIT_ASSERT(result.IsUnavailableBeforeSend());
+        UNIT_ASSERT_STRING_CONTAINS(result.Msg, "before the request was sent");
+        result = grpc::Status(grpc::StatusCode::UNAVAILABLE, result.Msg);
+        UNIT_ASSERT(!result.IsUnavailableBeforeSend());
     }
 
     Y_UNIT_TEST(RetirementDuringContextCreationRejectsTheCall) {
@@ -268,7 +270,30 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
             UNIT_ASSERT(!stream);
         }, &TTestStub::Open, {}, &provider);
         UNIT_ASSERT(provider.Lifetime->Retired.load());
-        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+        UNIT_ASSERT(result.IsUnavailableBeforeSend());
+    }
+
+    Y_UNIT_TEST(CallerCancellationWinsOverEndpointRetirement) {
+        TGRpcClientLow client(1);
+        auto lifetime = std::make_shared<TChannelLifetime>(false);
+        TStubsHolder holder(nullptr);
+        auto connection = client.CreateEndpointServiceConnection<TService>(holder, lifetime);
+        lifetime->Retired = true;
+
+        auto checkCancelled = [&](IQueueClientContextProvider* provider) {
+            TGrpcStatus result;
+            connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&& status, auto stream) {
+                result = std::move(status);
+                UNIT_ASSERT(!stream);
+            }, &TTestStub::Open, {}, provider);
+            UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+        };
+        auto parent = client.CreateContext();
+        parent->Cancel();
+        checkCancelled(parent.get());
+        parent.reset();
+        client.Stop();
+        checkCancelled(&client);
     }
 
     Y_UNIT_TEST(RetiredCacheEntryCannotBeReacquired) {

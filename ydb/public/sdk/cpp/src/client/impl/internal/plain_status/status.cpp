@@ -17,7 +17,10 @@ TPlainStatus::TPlainStatus(
     , Metadata(std::move(metadata))
 {
     std::string msg;
-    if (grpcStatus.InternalError) {
+    if (grpcStatus.IsUnavailableBeforeSend()) {
+        Status = EStatus::UNAVAILABLE;
+        msg = grpcStatus.Msg;
+    } else if (grpcStatus.InternalError) {
         Status = EStatus::CLIENT_INTERNAL_ERROR;
         if (!grpcStatus.Msg.empty()) {
             msg = TStringBuilder() << "Internal client error: " << grpcStatus.Msg;

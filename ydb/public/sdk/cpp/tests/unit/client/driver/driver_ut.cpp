@@ -142,9 +142,11 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
     public:
         TManualEvent UnaryStarted, OtherUnaryStarted, StreamStarted, CreateStarted, Release;
         std::atomic<bool> BlockCreation = false;
+        std::atomic<unsigned> CreateCalls = 0;
 
         grpc::Status CreateSession(grpc::ServerContext* context, const Ydb::Table::CreateSessionRequest* request,
                                    Ydb::Table::CreateSessionResponse* response) override {
+            ++CreateCalls;
             if (BlockCreation.load()) {
                 CreateStarted.Signal();
                 Release.WaitI();
@@ -215,6 +217,9 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
                     endpoint->set_address("127.0.0.1");
                     endpoint->set_port(DataPort);
                     endpoint->set_node_id(ListedNode.load());
+                    if (UseIpAddress.load()) {
+                        endpoint->add_ip_v4("127.0.0.1");
+                    }
                 }
                 return grpc::Status::OK;
             };
@@ -247,6 +252,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         TEndpointRemovalTableService Table;
         NTests::TMockQueryService Query;
         std::atomic<uint32_t> ListedNode;
+        std::atomic_bool UseIpAddress = false;
 
     private:
         TPortManager Ports;
@@ -692,7 +698,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(fresh.Channel && fresh.Channel != old.Channel);
         UNIT_ASSERT(old.Channel->Retired.load());
         UNIT_ASSERT(!old.Channel->Calls.stop_requested());
-        UNIT_ASSERT_VALUES_EQUAL(describe(), static_cast<int>(grpc::StatusCode::CANCELLED));
+        UNIT_ASSERT_VALUES_EQUAL(describe(), static_cast<int>(grpc::StatusCode::UNAVAILABLE));
 
         fixture.Table.UnaryStarted.Reset();
         auto freshSession = client.CreateSession().GetValueSync().GetSession();
@@ -701,6 +707,59 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT_VALUES_EQUAL(oldCall.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::CLIENT_CANCELLED);
         fixture.Table.Release.Signal();
         UNIT_ASSERT(freshCall.GetValue(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(ChannelRetiredWhilePreparingAnRpc) {
+        struct TMetadataProvider : NTrace::ITraceProvider {
+            std::shared_ptr<NTrace::ITracer> GetTracer(const std::string&) override {
+                if (Pause.exchange(false)) {
+                    Selected.Signal();
+                    Resume.WaitI();
+                }
+                return {};
+            }
+            std::atomic_bool Pause = false;
+            TManualEvent Selected, Resume;
+        };
+        using TService = Ydb::Table::V1::TableService;
+        using TPolicy = TRpcRequestSettings::TEndpointPolicy;
+        for (auto policy : {TPolicy::UsePreferredEndpointOptionally, TPolicy::UseAvailableEndpoint, TPolicy::UsePreferredEndpointStrictly}) {
+            TEndpointRemovalFixture fixture;
+            auto provider = std::make_shared<TMetadataProvider>();
+            TDriver driver(fixture.Config().SetTraceProvider(provider).SetGrpcChannelCloseTimeout(TDuration::Zero()));
+            auto connections = CreateInternalInterface(driver);
+            auto db = connections->GetDriverState({}, {}, {}, {}, {});
+            db->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
+            auto old = db->EndpointPool.GetEndpoint({});
+            TRpcRequestSettings settings;
+            settings.EndpointPolicy = policy;
+            settings.PreferredEndpoint = {old.Endpoint, 0};
+            settings.Deadline = TDeadline::AfterDuration(TDuration::Seconds(10));
+            auto reply = NThreading::NewPromise<TPlainStatus>();
+            auto submit = std::async(std::launch::async, [&] {
+                provider->Pause = true;
+                connections->Run<TService, Ydb::Table::CreateSessionRequest, Ydb::Table::CreateSessionResponse>(
+                    Ydb::Table::CreateSessionRequest{},
+                    [reply](auto*, TPlainStatus status) mutable { reply.SetValue(std::move(status)); },
+                    &TService::Stub::AsyncCreateSession, db, settings);
+            });
+            Y_DEFER { provider->Resume.Signal(); };
+            UNIT_ASSERT(provider->Selected.WaitT(TDuration::Seconds(10)));
+            fixture.UseIpAddress = true;
+            fixture.SetListed(driver, true);
+            UNIT_ASSERT(old.Channel->Retired.load());
+            provider->Resume.Signal();
+            submit.get();
+            const auto& status = reply.GetFuture().GetValue(TDuration::Seconds(10));
+            if (policy != TPolicy::UsePreferredEndpointStrictly) {
+                UNIT_ASSERT_VALUES_EQUAL(status.Status, EStatus::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(status.Endpoint, db->EndpointPool.GetEndpoint({}).Endpoint);
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Table.CreateCalls.load(), 1);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(status.Status, EStatus::UNAVAILABLE);
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Table.CreateCalls.load(), 0);
+            }
+        }
     }
 
     Y_UNIT_TEST(LargeAndUnlimitedChannelCloseLetAnInFlightCallFinish) {
@@ -740,23 +799,57 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(query.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
     }
 
-    Y_UNIT_TEST(DirectSessionsCanStartBeforeFirstSuccessfulDiscovery) {
+    Y_UNIT_TEST(DirectSessionsCanUseTheConfiguredAddress) {
         TPortManager ports;
-        const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        const auto port = ports.GetPort();
+        const std::string address = TStringBuilder() << "127.0.0.1:" << port;
         TMockDiscoveryService discovery;
-        discovery.MockResults[""] = {};
-        discovery.OnListEndpoints = [](const auto&, const auto&) {
-            return grpc::Status(grpc::StatusCode::NOT_FOUND, "unknown database");
+        auto* endpoint = discovery.MockResults[""].add_endpoints();
+        endpoint->set_address("node.example");
+        endpoint->set_port(port);
+        std::atomic_bool available = false;
+        discovery.OnListEndpoints = [&](const auto&, const auto&) {
+            return available.load() ? grpc::Status::OK : grpc::Status(grpc::StatusCode::NOT_FOUND, "unknown database");
         };
         TMockTableService tableService;
-        tableService.SessionId = "ydb://session/3?node_id=1";
         NTests::TMockQueryService queryService;
         auto server = StartGrpcServer(address, discovery, tableService, queryService);
-        TDriver driver(TDriverConfig().SetEndpoint(address).SetDiscoveryMode(EDiscoveryMode::Sync));
-        TTableClient table(driver);
-        NQuery::TQueryClient query(driver);
-        UNIT_ASSERT(table.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
-        UNIT_ASSERT(query.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
+        for (bool published : {false, true}) {
+            available = published;
+            TDriver driver(TDriverConfig().SetEndpoint(address).SetDiscoveryMode(EDiscoveryMode::Sync));
+            TTableClient table(driver);
+            NQuery::TQueryClient query(driver);
+            UNIT_ASSERT(table.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
+            UNIT_ASSERT(query.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
+        }
+    }
+
+    Y_UNIT_TEST(QueryPoolTracksTheAttachChannelWhenTheNodeChangesAddress) {
+        for (auto timeout : {TDuration::Zero(), TDuration::Max()}) {
+            TEndpointRemovalFixture fixture;
+            TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(timeout));
+            NQuery::TQueryClient query(driver);
+            std::string firstId;
+            {
+                auto held = query.GetSession().ExtractValueSync();
+                UNIT_ASSERT(held.IsSuccess());
+                firstId = held.GetSession().GetId();
+                fixture.UseIpAddress = true;
+                fixture.SetListed(driver, true);
+                if (!timeout) {
+                    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+                    while (!fixture.Query.ClosedSessions.load() && TInstant::Now() < deadline) {
+                        Sleep(TDuration::MilliSeconds(10));
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(fixture.Query.ClosedSessions.load(), 1);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), timeout ? 1 : 0);
+            auto next = query.GetSession().ExtractValueSync();
+            UNIT_ASSERT(next.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(next.GetSession().GetId() == firstId, timeout == TDuration::Max());
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Query.CreateSessionRequests.load(), timeout ? 1 : 2);
+        }
     }
 
     Y_UNIT_TEST(EndpointRemovedDuringSessionCreation) {

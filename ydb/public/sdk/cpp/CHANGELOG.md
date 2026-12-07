@@ -1,4 +1,6 @@
-* `TDriverConfig::SetGrpcChannelCloseTimeout()` sets how long RPCs and streams can finish after discovery removes their channel. Table and Query session pools reject sessions from unlisted owners.
+* `TDriverConfig::SetGrpcChannelCloseTimeout()` sets how long RPCs and streams may run after discovery removes their channel. The default `TDuration::Max()` lets them finish. Zero cancels immediately.
+
+* Table and Query session pools discard sessions whose owners are absent from discovery. If a load balancer advertises only one node ID, sessions created by other unlisted nodes return `BAD_SESSION`.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

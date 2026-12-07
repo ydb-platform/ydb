@@ -33,7 +33,7 @@ struct TEndpointUpdateResult {
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client, bool usesDiscoveredAddresses);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(

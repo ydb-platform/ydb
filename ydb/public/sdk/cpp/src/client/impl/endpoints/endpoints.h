@@ -95,7 +95,9 @@ public:
 class TEndpointObj;
 class TEndpointElectorSafe {
 public:
-    TEndpointElectorSafe() = default;
+    explicit TEndpointElectorSafe(bool usesDiscoveredAddresses = true)
+        : UsesDiscoveredAddresses_(usesDiscoveredAddresses)
+    {}
 
     void SetNewState(std::vector<TEndpointRecord>&& records, bool trackCalls = false,
         const std::function<void(TEndpointChannels)>& onRemoved = {});
@@ -148,6 +150,7 @@ private:
     std::unordered_map<std::string, TEndpointRecord> KnownEndpoints_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;
     std::atomic_uint64_t MembershipRevision_{0};
+    const bool UsesDiscoveredAddresses_;
     bool HasNodeIds_ = false;
     std::int32_t BestK_ = -1;
     size_t PessimizedEndpointCount_ = 0;

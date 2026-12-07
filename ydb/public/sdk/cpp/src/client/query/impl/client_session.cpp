@@ -103,8 +103,9 @@ void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISes
     });
 }
 
-TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint, std::weak_ptr<ISessionClient> client)
-    : TKqpSessionCommon(sessionId, endpoint, true)
+TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint,
+    std::weak_ptr<ISessionClient> client, std::shared_ptr<const NYdbGrpc::TChannelLifetime> attachChannel)
+    : TKqpSessionCommon(sessionId, endpoint, true, std::move(attachChannel))
     , StreamProcessor_(ptr)
     , SessionClient_(client)
     , SessionHolder(std::make_shared<TSafeTSessionImplHolder>(this))
@@ -153,7 +154,7 @@ void TSession::TImpl::MakeImplAsync(TStreamProcessorPtr ptr, std::shared_ptr<TAt
 }
 
 void TSession::TImpl::NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus st) {
-    auto session = std::make_unique<TImpl>(ptr, args->SessionId, args->Endpoint, args->SessionClient);
+    auto session = std::make_unique<TImpl>(ptr, args->SessionId, args->Endpoint, args->SessionClient, std::move(args->AttachChannel));
     session->PoolOwnerNodeId_ = args->OwnerNodeId;
     args->Promise.SetValue(
         TCreateSessionResult(

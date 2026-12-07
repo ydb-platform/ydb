@@ -220,37 +220,23 @@ void TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx)
     }
 }
 
-bool TSessionPool::CheckAndFeedWaiterNewSession(bool active) {
-    std::unique_ptr<IGetSessionCtx> getSessionCtx;
-    {
-        std::lock_guard guard(Mtx_);
-        if (Closed_)
-            return false;
-
-        if (auto maybeCtx = WaitersQueue_.TryGet()) {
-            getSessionCtx = std::move(maybeCtx);
-        } else {
-            return false;
-        }
+void TSessionPool::OnSessionDeleted(const TKqpSessionCommon& session) {
+    if (session.NeedUpdateActiveCounter()) {
+        DecrementActiveCounter();
+        return;
     }
-
-    if (!active) {
-        // Session was IDLE. It means session has been closed during
-        // keep-alive activity inside session pool. In this case
-        // we must not touch ActiveSession counter.
-        // Moreover it is unsafe to recreate the session because session
-        // may be closed during balancing or draining routine.
-        // But we must feed waiters if we have some otherwise deadlock
-        // is possible.
-        // The above mentioned conditions is quite rare so
-        // we can just return an error. In this case uplevel code should
-        // start retry.
-        getSessionCtx->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
-        return true;
+    if (!session.IsOwnedBySessionPool()) {
+        return;
     }
-
-    getSessionCtx->ReplyNewSession();
-    return true;
+    // An idle session lost during maintenance has no active slot to transfer.
+    std::unique_lock guard(Mtx_);
+    auto waiter = Closed_ ? nullptr : WaitersQueue_.TryGet();
+    if (!waiter) {
+        return;
+    }
+    SessionWaiterCounter_.Apply(WaitersQueue_.Size());
+    guard.unlock();
+    waiter->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
 }
 
 void TSessionPool::ClearOldWaiters() {
@@ -270,7 +256,7 @@ void TSessionPool::ClearOldWaiters() {
     }
 }
 
-const TStatus TSessionPool::MissingOwnerStatus(TPlainStatus(EStatus::BAD_SESSION, "Session owner is absent from discovery"));
+const TStatus TSessionPool::MissingOwnerStatus(TPlainStatus(EStatus::BAD_SESSION, "Session owner is unlisted or its attach channel was closed"));
 
 bool TSessionPool::ReturnSession(TKqpSessionCommon* impl, bool active) {
     // Do not call ReplySessionToUser under the session pool lock
@@ -320,12 +306,12 @@ void TSessionPool::DecrementActiveCounter() {
     auto waiter = Closed_ ? nullptr : WaitersQueue_.TryGet();
     if (!waiter) {
         --ActiveSessions_;
+        UpdateStats();
+        return;
     }
-    UpdateStats();
+    SessionWaiterCounter_.Apply(WaitersQueue_.Size());
     guard.unlock();
-    if (waiter) {
-        waiter->ReplyNewSession();
-    }
+    waiter->ReplyNewSession();
 }
 
 void TSessionPool::IncrementActiveCounterUnsafe() {
@@ -376,7 +362,7 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
             std::vector<std::unique_ptr<TKqpSessionCommon>> sessionsToTouch;
             sessionsToTouch.reserve(sessionCountToProcess);
             std::vector<std::unique_ptr<TKqpSessionCommon>> sessionsToDelete;
-            sessionsToDelete.reserve(sessionCountToProcess);
+            sessionsToDelete.reserve(2 * sessionCountToProcess);
             std::vector<std::unique_ptr<IGetSessionCtx>> waitersToReplyError;
             waitersToReplyError.reserve(sessionCountToProcess);
             const auto now = TDeadline::Now();
@@ -391,14 +377,13 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                         // Keep unfinished checks ahead of sessions that need checking again.
                         PendingOwnerChecks_.Append(CheckedOwners_);
                     }
-                    // Bound membership lookups under the pool lock even when every owner is healthy.
+                    // Bound owner checks and evictions independently of due keepalives and idle timeouts.
                     auto checksLeft = 4 * PERIODIC_ACTION_BATCH_SIZE;
-                    while (!PendingOwnerChecks_.Empty() && sessionCountToProcess && checksLeft) {
+                    while (!PendingOwnerChecks_.Empty() && checksLeft && sessionsToDelete.size() < PERIODIC_ACTION_BATCH_SIZE) {
                         --checksLeft;
                         auto* entry = PendingOwnerChecks_.Front();
                         if (entry->Position->second->DropIfOwnerMissing(Endpoints_)) {
                             sessionsToDelete.push_back(TakeSession(entry->Position));
-                            --sessionCountToProcess;
                         } else {
                             CheckedOwners_.PushBack(entry);
                         }

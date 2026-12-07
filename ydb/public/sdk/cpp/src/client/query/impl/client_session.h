@@ -31,12 +31,14 @@ public:
         std::shared_ptr<TQueryClient::TImpl> Client;
         std::weak_ptr<ISessionClient> SessionClient;
         std::uint64_t OwnerNodeId = 0;
+        std::shared_ptr<const NYdbGrpc::TChannelLifetime> AttachChannel;
     };
 
     using TResponse = Ydb::Query::SessionState;
     using TStreamProcessorPtr = NYdbGrpc::IStreamRequestReadProcessor<TResponse>::TPtr;
 
-    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint, std::weak_ptr<ISessionClient> client);
+    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint, std::weak_ptr<ISessionClient> client,
+        std::shared_ptr<const NYdbGrpc::TChannelLifetime> attachChannel = {});
     ~TImpl();
 
     static void MakeImplAsync(TStreamProcessorPtr processor, std::shared_ptr<TAttachSessionArgs> args);

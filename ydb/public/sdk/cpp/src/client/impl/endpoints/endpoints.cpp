@@ -77,13 +77,18 @@ void TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, b
     std::unordered_set<std::string> index;
     std::unordered_set<std::uint64_t> nodes;
     std::vector<TEndpointRecord> uniqRec;
+    std::vector<TEndpointRecord> sharedAddressOwners;
 
     for (auto&& record : records) {
         if (index.insert(record.Endpoint).second) {
             nodes.insert(record.NodeId);
             uniqRec.emplace_back(std::move(record));
+        } else if (!nodes.contains(record.NodeId)) {
+            sharedAddressOwners.emplace_back(std::move(record));
         }
     }
+    // Keep a single route per address and every distinct owner advertised for that route.
+    std::erase_if(sharedAddressOwners, [&](const auto& record) { return !nodes.insert(record.NodeId).second; });
 
     Sort(uniqRec.begin(), uniqRec.end());
 
@@ -104,16 +109,17 @@ void TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, b
                 Y_ABORT_UNLESS(it != KnownEndpoints_.end());
                 KnownEndpoints_.erase(it);
             }
-            if (!nodes.contains(record.NodeId)) {
-                changed = true;
-                auto nodeIdIt = KnownEndpointsByNodeId_.find(record.NodeId);
-                if (nodeIdIt != KnownEndpointsByNodeId_.end()) {
-                    for (const auto& registry : nodeIdIt->second.TaggedObjs) {
-                        notifyRemoved.emplace_back(registry.second);
-                    }
-                    KnownEndpointsByNodeId_.erase(nodeIdIt);
-                }
+        }
+        for (auto it = KnownEndpointsByNodeId_.begin(); it != KnownEndpointsByNodeId_.end();) {
+            if (nodes.contains(it->first)) {
+                ++it;
+                continue;
             }
+            changed = true;
+            for (const auto& registry : it->second.TaggedObjs) {
+                notifyRemoved.emplace_back(registry.second);
+            }
+            it = KnownEndpointsByNodeId_.erase(it);
         }
         // Find endpoints which were added
         Records_ = std::move(uniqRec);
@@ -122,6 +128,11 @@ void TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, b
             record.Channel = previous.Channel ? previous.Channel : std::make_shared<NYdbGrpc::TChannelLifetime>(trackCalls);
             previous = record;
             KnownEndpointsByNodeId_[record.NodeId].Record = record;
+        }
+        for (const auto& owner : sharedAddressOwners) {
+            auto& route = KnownEndpointsByNodeId_[owner.NodeId].Record;
+            route = KnownEndpoints_.at(owner.Endpoint);
+            route.NodeId = owner.NodeId;
         }
         HasNodeIds_ = nodes.size() > nodes.count(0);
         if (changed || !removed.empty()) {
@@ -158,10 +169,12 @@ bool TEndpointElectorSafe::IsSessionOwnerPresent(const TEndpointKey& owner, std:
     std::shared_lock guard(Mutex_);
     const auto nodeId = reportedNodeId ? reportedNodeId : owner.NodeId;
     if (nodeId && HasNodeIds_) {
+        // A shared proxy address cannot establish the identity of an unlisted owner.
         return KnownEndpointsByNodeId_.contains(nodeId);
     }
-    // A direct connection can create a session before discovery publishes its first snapshot.
-    return KnownEndpoints_.contains(owner.Endpoint) || !MembershipRevision_.load(std::memory_order_relaxed);
+    // A direct connection can use a different name for the same advertised address.
+    const bool listed = UsesDiscoveredAddresses_ ? KnownEndpoints_.contains(owner.Endpoint) : !Records_.empty();
+    return listed || !MembershipRevision_.load(std::memory_order_relaxed);
 }
 
 TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {

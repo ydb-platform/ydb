@@ -211,6 +211,14 @@ struct TGrpcStatus {
         return { std::move(msg), -1, true };
     }
 
+    static TGrpcStatus EndpointRetired() {
+        return {"Endpoint was removed before the request was sent", grpc::StatusCode::UNAVAILABLE, true};
+    }
+
+    bool IsUnavailableBeforeSend() const {
+        return InternalError && GRpcStatusCode == grpc::StatusCode::UNAVAILABLE;
+    }
+
     bool Ok() const {
         return !InternalError && GRpcStatusCode == grpc::StatusCode::OK;
     }
@@ -249,12 +257,27 @@ protected:
 
     void GetInitialMetadata(std::unordered_multimap<std::string, std::string>* metadata);
 
+    struct TCallStart {
+        IQueueClientContextPtr Context;
+        bool EndpointRetired = false;
+
+        TGrpcStatus Error() const {
+            if (EndpointRetired) {
+                return TGrpcStatus::EndpointRetired();
+            }
+            return {grpc::StatusCode::CANCELLED, "Client is closed"};
+        }
+    };
+
     template<class TCancel>
-    IQueueClientContextPtr BeginCall(IQueueClientContextProvider* provider, const TChannelLifetime* lifetime, TCancel cancel) {
+    TCallStart BeginCall(IQueueClientContextProvider* provider, const TChannelLifetime* lifetime, TCancel cancel) {
         CallbackGuardFactory_ = provider->GetCallbackGuardFactory();
         auto context = provider->CreateContext();
-        if (!context || (lifetime && lifetime->Retired.load(std::memory_order_acquire))) {
+        if (!context) {
             return {};
+        }
+        if (lifetime && lifetime->Retired.load(std::memory_order_acquire)) {
+            return {.Context = {}, .EndpointRetired = !context->IsCancelled()};
         }
         if (lifetime && lifetime->Calls.stop_possible()) {
             auto stop = [weak = std::weak_ptr(context)] {
@@ -267,7 +290,7 @@ protected:
         } else {
             context->SubscribeStop(std::move(cancel));
         }
-        return context;
+        return {std::move(context)};
     }
 
     template<class F>
@@ -363,15 +386,15 @@ private:
     }
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider, const TChannelLifetime* lifetime) {
-        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Context.TryCancel(); });
-        if (!context) {
-            Reply(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client or endpoint is closed"));
+        auto start = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Context.TryCancel(); });
+        if (!start.Context) {
+            Reply(start.Error());
             return;
         }
         {
             std::unique_lock<std::mutex> guard(Mutex_);
-            LocalContext = context;
-            Reader_ = (stub.*asyncRequest)(&Context, request, context->CompletionQueue());
+            LocalContext = std::move(start.Context);
+            Reader_ = (stub.*asyncRequest)(&Context, request, LocalContext->CompletionQueue());
             Reader_->Finish(&Reply_, &Status, FinishedEvent());
         }
     }
@@ -698,20 +721,19 @@ public:
 
 private:
     void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider, const TChannelLifetime* lifetime) {
-        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Cancel(); });
-        if (!context) {
+        auto start = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Cancel(); });
+        if (!start.Context) {
             auto callback = std::move(Callback);
-            TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client or endpoint is closed");
             RunGuarded([&] {
-                callback(std::move(status), nullptr);
+                callback(start.Error(), nullptr);
             });
             return;
         }
 
         {
             std::unique_lock<std::mutex> guard(Mutex);
-            LocalContext = context;
-            Stream = (stub.*asyncRequest)(&Context, request, context->CompletionQueue(), OnStartDoneTag.Prepare());
+            LocalContext = std::move(start.Context);
+            Stream = (stub.*asyncRequest)(&Context, request, LocalContext->CompletionQueue(), OnStartDoneTag.Prepare());
         }
     }
 
@@ -1040,20 +1062,19 @@ private:
     friend struct TStreamRequestReadWriteProcessorTestAccess;
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider, const TChannelLifetime* lifetime) {
-        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Cancel(); });
-        if (!context) {
+        auto start = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Cancel(); });
+        if (!start.Context) {
             auto callback = std::move(ConnectedCallback);
-            TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client or endpoint is closed");
             RunGuarded([&] {
-                callback(std::move(status), nullptr);
+                callback(start.Error(), nullptr);
             });
             return;
         }
 
         {
             std::unique_lock<std::mutex> guard(Mutex);
-            LocalContext = context;
-            Stream = (stub.*asyncRequest)(&Context, context->CompletionQueue(), OnConnectedTag.Prepare());
+            LocalContext = std::move(start.Context);
+            Stream = (stub.*asyncRequest)(&Context, LocalContext->CompletionQueue(), OnConnectedTag.Prepare());
         }
     }
 

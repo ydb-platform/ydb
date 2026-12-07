@@ -168,6 +168,36 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT(elector.IsSessionOwnerPresent({"second", 17}));
     }
 
+    Y_UNIT_TEST(SharedAddressKeepsEveryAdvertisedOwner) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"proxy", 0, "primary", 17}, {"proxy", 0, "secondary", 42}});
+        auto channel = elector.GetEndpoint(TEndpointKey(17), true).Channel;
+        UNIT_ASSERT(channel);
+        auto second = elector.GetEndpoint(TEndpointKey(42), true);
+        UNIT_ASSERT(second.Channel == channel);
+        UNIT_ASSERT_VALUES_EQUAL(second.SslTargetNameOverride, "primary");
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetChannels().size(), 1);
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"proxy", 0}, 42));
+        TTestObj linked;
+        UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(42), &linked, nullptr));
+        const auto revision = elector.GetMembershipRevision();
+        elector.SetNewState({{"proxy", 0, "", 17}});
+        UNIT_ASSERT(elector.GetMembershipRevision() != revision);
+        UNIT_ASSERT(linked.HostRemoved());
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"proxy", 0}, 42));
+        UNIT_ASSERT(elector.GetEndpoint(TEndpointKey(17), true).Channel == channel);
+    }
+
+    Y_UNIT_TEST(DirectSessionOwnersUseReportedNodeIds) {
+        TEndpointElectorSafe direct(false);
+        direct.SetNewState({{"advertised", 0, "", 42}});
+        UNIT_ASSERT(direct.IsSessionOwnerPresent({"bootstrap", 0}));
+        UNIT_ASSERT(direct.IsSessionOwnerPresent({"bootstrap", 42}));
+        UNIT_ASSERT(!direct.IsSessionOwnerPresent({"bootstrap", 17}));
+        direct.SetNewState({});
+        UNIT_ASSERT(!direct.IsSessionOwnerPresent({"bootstrap", 0}));
+    }
+
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
         TEndpointChannels removed;

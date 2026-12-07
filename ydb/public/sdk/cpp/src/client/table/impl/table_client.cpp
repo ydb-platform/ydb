@@ -1159,19 +1159,7 @@ bool TTableClient::TImpl::ReturnSession(TKqpSessionCommon* sessionImpl) {
 }
 
 void TTableClient::TImpl::DeleteSession(TKqpSessionCommon* sessionImpl) {
-    // Closing not owned by session pool session should not fire getting new session
-    if (sessionImpl->IsOwnedBySessionPool()) {
-        if (SessionPool_.CheckAndFeedWaiterNewSession(sessionImpl->NeedUpdateActiveCounter())) {
-            // We requested new session for waiter which already incremented
-            // active session counter and old session will be deleted
-            // - skip update active counter in this case
-            sessionImpl->SetNeedUpdateActiveCounter(false);
-        }
-    }
-
-    if (sessionImpl->NeedUpdateActiveCounter()) {
-        SessionPool_.DecrementActiveCounter();
-    }
+    SessionPool_.OnSessionDeleted(*sessionImpl);
 
     if (!sessionImpl->GetId().empty()) {
         CloseInternal(sessionImpl);

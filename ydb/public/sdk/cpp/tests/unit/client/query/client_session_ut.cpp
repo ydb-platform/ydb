@@ -1,5 +1,6 @@
 #include "mock_query_service.h"
 
+#include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
@@ -15,6 +16,7 @@
 #include <ydb/public/sdk/cpp/src/client/query/impl/session_state_handler.h>
 
 #define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
 #include <ydb/public/sdk/cpp/src/client/impl/session/session_pool.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
@@ -373,7 +375,7 @@ void CacheIdleSession(NSessionPool::TSessionPool& pool, const char* endpoint, ui
 
 Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
     constexpr size_t batch = NSessionPool::PERIODIC_ACTION_BATCH_SIZE;
-    constexpr size_t healthy = batch + 2;
+    constexpr size_t healthy = 2 * batch;
     constexpr size_t retired = batch + 2;
     TEndpointElectorSafe endpoints;
     auto client = std::make_shared<TRemovedSessionClient>();
@@ -386,19 +388,28 @@ Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
     for (size_t i = 0; i < retired; ++i) {
         CacheIdleSession(pool, "retired", 42, TDuration::Hours(1));
     }
-    auto tick = pool.CreatePeriodicTask(client, {}, [](TKqpSessionCommon*, size_t) { return false; });
+    size_t keepAlives = 0;
+    auto tick = pool.CreatePeriodicTask(client, [&](TKqpSessionCommon* impl) {
+        std::unique_ptr<TKqpSessionCommon> session(impl);
+        session->ScheduleTimeToTouchFast(TDuration::Hours(1), false);
+        UNIT_ASSERT(pool.ReturnSession(session.get(), false));
+        session.release();
+        ++keepAlives;
+    }, [](TKqpSessionCommon*, size_t) { return false; });
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(keepAlives, batch);
     endpoints.SetNewState({{"live", 0, "", 17}});
     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), healthy + retired);
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), healthy + retired - batch);
+    UNIT_ASSERT_VALUES_EQUAL(keepAlives, healthy);
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), healthy);
     UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 0);
 
     endpoints.SetNewState({});
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), healthy - batch);
     // A partial drain takes the next session the membership sweep would visit.
     pool.Drain([](auto&&) { return false; }, false);
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
@@ -480,6 +491,117 @@ Y_UNIT_TEST(RejectedOwnerTransfersTheLastSlotToALateWaiter) {
 }
 
 Y_UNIT_TEST_SUITE(QuerySessionShutdown) {
+enum class EUnattachedSession { MissingOwner, CleanupMetadataFailure, RetiredAttach };
+
+void TestUnattachedSession(EUnattachedSession scenario) {
+    class TDiscovery : public Ydb::Discovery::V1::DiscoveryService::Service {
+    public:
+        int ProxyPort = 0;
+        unsigned Owner = 42;
+        std::atomic_bool AdvertiseIp = false;
+
+        grpc::Status ListEndpoints(grpc::ServerContext*, const Ydb::Discovery::ListEndpointsRequest*,
+                                   Ydb::Discovery::ListEndpointsResponse* response) override {
+            Ydb::Discovery::ListEndpointsResult result;
+            auto* endpoint = result.add_endpoints();
+            endpoint->set_address("127.0.0.1");
+            endpoint->set_port(ProxyPort);
+            endpoint->set_node_id(Owner);
+            if (AdvertiseIp.load()) {
+                endpoint->add_ip_v4("127.0.0.1");
+            }
+            auto* operation = response->mutable_operation();
+            operation->set_ready(true);
+            operation->set_status(Ydb::StatusIds::SUCCESS);
+            operation->mutable_result()->PackFrom(result);
+            return grpc::Status::OK;
+        }
+    } discovery;
+    class TProxy : public TMockQueryService {
+    public:
+        TManualEvent DeleteStarted, Release;
+        std::string DeletedId;
+        std::chrono::system_clock::time_point Deadline;
+
+        grpc::Status DeleteSession(grpc::ServerContext* context, const Ydb::Query::DeleteSessionRequest* request,
+                                   Ydb::Query::DeleteSessionResponse* response) override {
+            DeletedId = request->session_id();
+            Deadline = context->deadline();
+            DeleteStarted.Signal();
+            Release.WaitI();
+            response->set_status(Ydb::StatusIds::UNAVAILABLE);
+            return grpc::Status::OK;
+        }
+    } proxy;
+    NTesting::InitPortManagerFromEnv();
+    const auto proxyPort = NTesting::GetFreePort();
+    const auto discoveryPort = NTesting::GetFreePort();
+    discovery.ProxyPort = proxyPort;
+    if (scenario == EUnattachedSession::RetiredAttach) {
+        discovery.Owner = 1;
+    }
+    auto proxyServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << proxyPort, proxy);
+    const std::string address = TStringBuilder() << "127.0.0.1:" << discoveryPort;
+    auto discoveryServer = StartGrpcServer(address, discovery);
+    UNIT_ASSERT(proxyServer && discoveryServer);
+    struct TMetadataProvider : NTrace::ITraceProvider {
+        std::function<void()> OnGetTracer;
+        std::shared_ptr<NTrace::ITracer> GetTracer(const std::string&) override {
+            OnGetTracer();
+            return {};
+        }
+    };
+    auto metadata = std::make_shared<TMetadataProvider>();
+    std::atomic_bool pause = scenario != EUnattachedSession::MissingOwner;
+    TManualEvent entered, resume;
+    metadata->OnGetTracer = [&] {
+        if (proxy.CreateSessionRequests.load() && pause.exchange(false)) {
+            entered.Signal();
+            resume.WaitI();
+            if (scenario == EUnattachedSession::RetiredAttach) {
+                throw TAuthenticationError("attach metadata failed");
+            }
+            throw std::runtime_error("cleanup metadata failed");
+        }
+    };
+    TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root").SetDiscoveryLongPolling(false)
+        .SetClientThreadsNum(2).SetTraceProvider(metadata));
+    Y_DEFER { resume.Signal(); proxy.Release.Signal(); driver.Stop(true); };
+    {
+        TQueryClient client(driver);
+        const auto rejected = client.GetSession().Apply([](TAsyncCreateSessionResult result) {
+            return std::pair(result.ExtractValue().GetStatus(), std::chrono::system_clock::now());
+        });
+        if (scenario != EUnattachedSession::MissingOwner) {
+            UNIT_ASSERT(entered.WaitT(TDuration::Seconds(10)));
+        }
+        if (scenario == EUnattachedSession::RetiredAttach) {
+            discovery.AdvertiseIp = true;
+            auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+            auto [update, started] = state->EndpointPool.UpdateAsync();
+            UNIT_ASSERT(update.GetValue(TDuration::Seconds(10)).DiscoveryStatus.Ok());
+            if (!started) {
+                UNIT_ASSERT(state->EndpointPool.UpdateAsync().first.GetValue(TDuration::Seconds(10)).DiscoveryStatus.Ok());
+            }
+            UNIT_ASSERT(state->EndpointPool.GetEndpoint({}).Endpoint.starts_with("ipv4:"));
+            resume.Signal();
+        }
+        const auto [status, repliedAt] = rejected.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(status == (scenario == EUnattachedSession::RetiredAttach ? EStatus::CLIENT_UNAUTHENTICATED : EStatus::BAD_SESSION));
+        UNIT_ASSERT_VALUES_EQUAL(client.GetActiveSessionCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(client.GetCurrentPoolSize(), 0);
+        if (scenario != EUnattachedSession::CleanupMetadataFailure) {
+            UNIT_ASSERT(proxy.DeleteStarted.WaitT(TDuration::Seconds(10)));
+            UNIT_ASSERT_VALUES_EQUAL(proxy.DeletedId, "fake-query-session-id-1");
+            UNIT_ASSERT(repliedAt < proxy.Deadline);
+            UNIT_ASSERT(proxy.Deadline <= std::chrono::system_clock::now() + std::chrono::seconds(3));
+        }
+    }
+}
+
+Y_UNIT_TEST(RejectedSessionIsDeletedWithoutWaitingForTheProxy) { TestUnattachedSession(EUnattachedSession::MissingOwner); }
+Y_UNIT_TEST(RejectedSessionReturnsWhileCleanupMetadataIsBlocked) { TestUnattachedSession(EUnattachedSession::CleanupMetadataFailure); }
+Y_UNIT_TEST(AttachFailureDeletesSessionWhenItsAddressWasRemoved) { TestUnattachedSession(EUnattachedSession::RetiredAttach); }
 Y_UNIT_TEST(ActiveSession) { TestSessionShutdown(EShutdownOrder::Active); }
 Y_UNIT_TEST(IdleSession) { TestSessionShutdown(EShutdownOrder::Idle); }
 Y_UNIT_TEST(QueuedWaiter) { TestSessionShutdown(EShutdownOrder::Waiter); }

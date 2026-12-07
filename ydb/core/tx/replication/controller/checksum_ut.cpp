@@ -411,7 +411,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
         UNIT_ASSERT(requests.back().GetKeyRangeFeedsOnly());
-        UNIT_ASSERT_VALUES_EQUAL(requests.back().GetResult().SerializeAsString(), requests.front().GetResult().SerializeAsString());
+        auto expected = requests.front().GetResult();
+        expected.MutableMeta()->ClearStreamPathIds();
+        env.GetPathId("/Root/source/feed").ToProto(expected.MutableMeta()->AddStreamPathIds());
+        UNIT_ASSERT_VALUES_EQUAL(requests.back().GetResult().SerializeAsString(), expected.SerializeAsString());
         NYdb::TResultSetParser row(published.GetResultSet(0));
         UNIT_ASSERT(row.TryNextRow());
         const TString hash(row.ColumnParser("hash").GetString());
@@ -449,6 +452,92 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 return true;
             }, TDuration::Seconds(30));
         }
+    }
+
+    Y_UNIT_TEST(RetryOnlyFailedShardDuringResultFanout) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        auto [client, session] = CreateChecksumSource(env, 3);
+        CreateKeyRangeChecksumFeed(env, session);
+
+        TActorId proxy;
+        ui64 retryShard = 0;
+        size_t attempts = 0;
+        THashSet<ui64> healthyCookies;
+        TBlockEvents<TEvDataShard::TEvPublishChecksumResultResponse> healthyReplies(runtime, [&](const auto& ev) {
+            return ev->Recipient == proxy && healthyCookies.contains(ev->Cookie);
+        });
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [&](const auto& ev) {
+            return ev->Recipient == proxy && ev->Get()->Tag == 1;
+        });
+        auto sends = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto* request = dynamic_cast<const TEvDataShard::TEvPublishChecksumResult*>(ev->Get()->Ev.Get());
+            if (!request || !request->Record.GetKeyRangeFeedsOnly()) {
+                return;
+            }
+            const auto shard = ev->Get()->TabletId;
+            if (!retryShard) {
+                retryShard = shard;
+                proxy = ev->Sender;
+                runtime.EnableScheduleForActor(proxy);
+            }
+            if (shard != retryShard) {
+                healthyCookies.insert(ev->Cookie);
+                return;
+            }
+            if (++attempts <= 2) {
+                auto reply = MakeHolder<TEvDataShard::TEvPublishChecksumResultResponse>();
+                reply->Record.SetStatus(attempts == 1 ? Ydb::StatusIds::OVERLOADED : Ydb::StatusIds::UNAVAILABLE);
+                runtime.Send(new IEventHandle(proxy, ev->Recipient, reply.Release(), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+
+        auto query = session.ExecuteDataQuery(
+            "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))", NYdb::NTable::TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("healthy acknowledgement and overload retry", [&] {
+            return !healthyReplies.empty() && !retries.empty();
+        }, TDuration::Seconds(30));
+        retries.Unblock(1);
+        runtime.WaitFor("unavailable shard retry", [&] {
+            return attempts == 2 && !retries.empty();
+        }, TDuration::Seconds(30));
+        healthyReplies.Stop().Unblock();
+        retries.Stop().Unblock();
+
+        const auto published = runtime.WaitFuture(query);
+        UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(attempts, 3);
+        UNIT_ASSERT_VALUES_EQUAL(healthyCookies.size(), 1);
+    }
+
+    Y_UNIT_TEST_TWIN(DropSelectedFeedDuringResultFanout, DropKeyRange) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        auto [client, session] = CreateChecksumSource(env, 2);
+        CreateKeyRangeChecksumFeed(env, session);
+        CreateSourceFeed(env, session, "audit");
+        auto ddl = CreateTableSession(env, client);
+
+        TBlockEvents<TEvDataShard::TEvPublishChecksumResult> fanout(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetKeyRangeFeedsOnly();
+        });
+        auto query = session.ExecuteDataQuery(
+            "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed', 'audit'))", NYdb::NTable::TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("second shard's result request after the first enqueue", [&] {
+            return !fanout.empty();
+        }, TDuration::Seconds(30));
+
+        const auto dropped = runtime.WaitFuture(
+            ddl.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds(DropKeyRange ? "feed" : "audit")));
+        UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+        fanout.Stop().Unblock();
+
+        const auto published = runtime.WaitFuture(query);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            published.GetStatus(), DropKeyRange ? NYdb::EStatus::UNAVAILABLE : NYdb::EStatus::SUCCESS, published.GetIssues().ToString());
     }
 
     void RepartitionSource(TTestEnv & env, NKikimrSchemeOp::TSplitMergeTablePartitions partitions) {

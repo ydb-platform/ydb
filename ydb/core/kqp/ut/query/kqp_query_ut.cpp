@@ -540,6 +540,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             }
             if (hit) {
                 UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit == EHit::Exact, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().generic_plan_reused(), *hit == EHit::GenericPlan, query);
                 UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, *hit == EHit::GenericPlan ? 1 : 0, query);
             }
         };
@@ -790,6 +791,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT(!TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache());
+            UNIT_ASSERT_VALUES_EQUAL(TProtoAccessor::GetProto(*result.GetStats()).compilation().generic_plan_reused(), expectedHits > 0);
             UNIT_ASSERT_VALUES_EQUAL(hits->Val() - before, expectedHits);
         };
         select("_pool_1", 0);

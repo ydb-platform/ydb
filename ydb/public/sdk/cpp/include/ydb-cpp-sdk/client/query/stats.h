@@ -102,6 +102,8 @@ public:
 
     //! Returns whether the compiled query was taken from cache.
     bool IsFromCache() const;
+    //! Returns whether this compilation reused a generic plan shared across FDW pool tables.
+    bool IsGenericPlanReused() const;
     //! Returns the compilation wall-clock duration in microseconds.
     uint64_t GetDurationUs() const;
     //! Returns the compilation wall-clock duration.
@@ -113,6 +115,7 @@ public:
 
 private:
     bool FromCache_ = false;
+    bool GenericPlanReused_ = false;
     uint64_t DurationUs_ = 0;
     uint64_t CpuTimeUs_ = 0;
 };

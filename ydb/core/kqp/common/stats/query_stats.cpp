@@ -64,6 +64,7 @@ void FillQueryStats(Ydb::TableStats::QueryStats& queryStats, const NKqpProto::TK
         auto& compilation = kqpStats.GetCompilation();
         auto& toCompilation = *queryStats.mutable_compilation();
         toCompilation.set_from_cache(compilation.GetFromCache());
+        toCompilation.set_generic_plan_reused(compilation.GetGenericPlanReused());
         toCompilation.set_duration_us(compilation.GetDurationUs());
         toCompilation.set_cpu_time_us(compilation.GetCpuTimeUs());
 

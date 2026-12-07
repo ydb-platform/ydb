@@ -550,6 +550,7 @@ private:
         auto& stats = responseEv->Stats;
         stats.FromCache = false;
         if (FdwPlan && FdwPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
+            stats.GenericPlanReused = true;
             Counters->ReportFdwTempTablePlanHit(DbCounters);
             CompileActorSpan.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
         }

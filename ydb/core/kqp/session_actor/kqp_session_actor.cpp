@@ -3339,6 +3339,7 @@ public:
         if (QueryState->CompileResult) {
             stats->Compilation.emplace();
             stats->Compilation->FromCache = (QueryState->CompileStats.FromCache);
+            stats->Compilation->GenericPlanReused = QueryState->CompileStats.GenericPlanReused;
             stats->Compilation->DurationUs = (QueryState->CompileStats.DurationUs);
             stats->Compilation->CpuTimeUs = (QueryState->CompileStats.CpuTimeUs);
             stats->Compilation->UsedNewRbo = QueryState->CompileResult->UsedNewRbo;

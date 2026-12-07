@@ -256,6 +256,7 @@ NKqpProto::TKqpStatsQuery TKqpQueryStats::ToProto() const {
 
     if (Compilation) {
         result.MutableCompilation()->SetFromCache(Compilation->FromCache);
+        result.MutableCompilation()->SetGenericPlanReused(Compilation->GenericPlanReused);
         result.MutableCompilation()->SetDurationUs(Compilation->DurationUs);
         result.MutableCompilation()->SetCpuTimeUs(Compilation->CpuTimeUs);
     }

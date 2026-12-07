@@ -459,7 +459,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
         featureFlags.SetEnableDataShardDetailedMetrics(true);
-        featureFlags.SetEnableCsDefaultValues(true);
+        featureFlags.SetEnableCsDefaultValues(false);
         TKikimrRunner kikimr(featureFlags);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -533,21 +533,31 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         alter(drop + " set_key_bloom_filter: ENABLED", "Row-table partition settings are not supported for column tables");
         alter(drop + R"( alter_storage_settings { tablet_commit_log0 { media: "ssd" } })",
             "Row-table partition settings are not supported for column tables");
-        alter(drop + R"(
+
+        auto queryClient = kikimr.GetQueryClient();
+        const auto insert = queryClient.ExecuteQuery("INSERT INTO `/Root/ColumnOrders` (order_id) VALUES (1);",
+            NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+
+        const TString addWithDefault = drop + R"(
             add_columns { name: "value" type { optional_type { item { type_id: UINT64 } } }
                 from_literal { type { type_id: UINT64 } value { uint64_value: 7 } } }
             add_statistics { name: "by_value" columns: "value" types: EQ_HEIGHT_HISTOGRAM }
-        )", "Literal column defaults are not supported alongside statistics");
+        )";
+        alter(addWithDefault, "Default values for column tables are disabled");
         UNIT_ASSERT(describeStatistics() == before);
 
-        alter(drop + R"(
-            add_columns { name: "value" type { optional_type { item { type_id: UINT64 } } } }
-            add_statistics { name: "by_value" columns: "value" types: EQ_HEIGHT_HISTOGRAM }
-        )");
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableCsDefaultValues(true);
+        alter(addWithDefault);
         const auto after = describeStatistics();
         UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(after[0].GetName(), "by_value");
         UNIT_ASSERT_VALUES_EQUAL(after[0].GetColumns(), std::vector<std::string>{"value"});
+
+        const auto select = queryClient.ExecuteQuery("SELECT value FROM `/Root/ColumnOrders`;",
+            NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(select.IsSuccess(), select.GetIssues().ToString());
+        CompareYson("[[[7u]]]", FormatResultSetYson(select.GetResultSet(0)));
 
         alter(R"(drop_statistics: "by_value")");
         UNIT_ASSERT(describeStatistics().empty());

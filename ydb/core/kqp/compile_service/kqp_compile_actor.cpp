@@ -360,8 +360,8 @@ private:
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
-        if (EnableNewRBO && OptimizerInput.CacheSnapshot) {
-            StartedWithInputSnapshot = true;
+        if (EnableNewRBO && OptimizerInput.PreCboGraph) {
+            StartedWithInputGraph = true;
         }
 
         switch (QueryId.Settings().QueryType) {
@@ -551,9 +551,11 @@ private:
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->CacheOutput = std::move(cacheOutput);
-        // A successful legacy fallback also means the attempt with the snapshot failed.
-        if (StartedWithInputSnapshot && (KqpCompileResult->Status != Ydb::StatusIds::SUCCESS || FallbackToYqlOptimizerIssue)) {
-            responseEv->CacheOutput.InputSnapshotInvalidated = true;
+        const auto status = KqpCompileResult->Status;
+        const bool compileError = status != Ydb::StatusIds::SUCCESS && !IsInterrupted(status);
+        // A legacy retry means the attempt with the graph already failed.
+        if (StartedWithInputGraph && (compileError || FallbackToYqlOptimizerIssue)) {
+            responseEv->CacheOutput.ShouldInvalidateInputGraph = true;
         }
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
@@ -776,8 +778,13 @@ private:
         Continue(ctx);
     }
 
+    static bool IsInterrupted(Ydb::StatusIds::StatusCode status) {
+        return status == Ydb::StatusIds::TIMEOUT || status == Ydb::StatusIds::CANCELLED;
+    }
+
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
-        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS;
+        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
+            && !(StartedWithInputGraph && IsInterrupted(status));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {
@@ -829,7 +836,7 @@ private:
 
     ECompileActorAction CompileAction;
     bool EnableNewRBO;
-    bool StartedWithInputSnapshot = false;
+    bool StartedWithInputGraph = false;
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;

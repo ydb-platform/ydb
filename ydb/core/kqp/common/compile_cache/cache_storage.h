@@ -9,8 +9,8 @@
 namespace NKikimr::NKqp {
 
 // The owner holds the lock and destroys dropped values after unlocking.
-// Weight is immutable while the value is stored.
-template <typename TKey, typename TValue, typename TWeight = TUniformSizeProvider<TValue>>
+// The size reported by TSizeProvider must stay constant while the value is stored.
+template <typename TKey, typename TValue, typename TSizeProvider = TUniformSizeProvider<TValue>>
 class TCacheStorage {
 public:
     struct TEvicted {
@@ -52,7 +52,8 @@ public:
         size_t Evicted;
     };
 
-    // The newest entry remains in the LRU. Only capacity removals count as evictions.
+    // The LRU keeps the newest entry even when its size alone exceeds the limit.
+    // Only capacity removals count as evictions.
     TInsertion Insert(const TKey& key, TValue value, TInstant now, TDropped& dropped) {
         Erase(key, dropped);
         const size_t before = dropped.size();
@@ -113,11 +114,11 @@ private:
         TInstant TouchedAt;
     };
 
-    struct TEntryWeight {
-        size_t operator()(const TEntry& entry) const { return TWeight{}(entry.Value); }
+    struct TEntrySizeProvider {
+        size_t operator()(const TEntry& entry) const { return TSizeProvider{}(entry.Value); }
     };
 
-    using TList = TLRUList<TKey, TEntry, TEntryWeight>;
+    using TList = TLRUList<TKey, TEntry, TEntrySizeProvider>;
     using TItem = typename TList::TItem;
 
     using TIndex = THashSet<TItem, typename TItem::THash, typename TItem::TEqualTo>;

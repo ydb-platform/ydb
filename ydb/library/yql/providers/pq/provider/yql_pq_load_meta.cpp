@@ -90,8 +90,8 @@ public:
         auto launchFetch = [&](TTopics& pendingTopics) {
             for (auto& [key, pending] : pendingTopics) {
                 auto& [cluster, topic] = key;
-                auto [databasePath, topicPath] = AdjustDatabaseAndTopicPaths(
-                    State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->DatabasePathsToAdjust);
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(State_->Configuration->GetDatabaseForTopic(cluster), topic, State_->DatabasePathsToAdjust);
                 pending.Future = State_->Gateway->DescribeFederatedTopic(
                     State_->SessionId, cluster, databasePath, topicPath, State_->Configuration->Tokens.at(cluster));
 

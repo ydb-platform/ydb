@@ -1302,11 +1302,11 @@ struct TDataPlacementSettingsEntry {
     TNodePtr GroupIndexesInDescriptor;
 };
 
-struct TFamilyEntry : TDataPlacementSettingsEntry {
+struct TFamilyEntry: TDataPlacementSettingsEntry {
     using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
 };
 
-struct TTierEntry : TDataPlacementSettingsEntry {
+struct TTierEntry: TDataPlacementSettingsEntry {
     using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
 };
 

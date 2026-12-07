@@ -2301,7 +2301,7 @@ bool TSqlQuery::AlterTableAlterFamily(const TRule_alter_table_alter_column_famil
     const auto name = IdEx(node.GetRule_an_id3(), *this);
     auto& entry = FindOrAddDataPlacementSettings(params.AlterColumnFamilies, name);
     return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
-        node.GetRule_family_setting_value6(), "column family");
+                                          node.GetRule_family_setting_value6(), "column family");
 }
 
 bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParameters& params) {
@@ -2314,16 +2314,16 @@ bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParam
 }
 
 bool TSqlQuery::AlterTableAlterTier(const TRule_alter_table_alter_tier& node,
-                                      TAlterTableParameters& params)
+                                    TAlterTableParameters& params)
 {
     const auto name = IdEx(node.GetRule_an_id3(), *this);
     auto& entry = FindOrAddDataPlacementSettings(params.AlterTiers, name);
     return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
-        node.GetRule_family_setting_value6(), "tier");
+                                          node.GetRule_family_setting_value6(), "tier");
 }
 
 bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entry, const TIdentifier& settingName,
-        const TRule_family_setting_value& value, TStringBuf entity)
+                                               const TRule_family_setting_value& value, TStringBuf entity)
 {
     const auto name = to_lower(settingName.Name);
     TNodePtr* target;
@@ -2350,11 +2350,13 @@ bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entr
     }
     const bool isInteger = name == "compression_level";
     const bool isBoolean = name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor";
-    const bool stored = isInteger ? StoreInt(value, *target, Ctx_)
-        : isBoolean ? StoreBool(value, *target, Ctx_) : StoreString(value, *target, Ctx_);
+    const bool stored = isInteger   ? StoreInt(value, *target, Ctx_)
+                        : isBoolean ? StoreBool(value, *target, Ctx_)
+                                    : StoreString(value, *target, Ctx_);
     if (!stored) {
         Ctx_.Error() << to_upper(settingName.Name) << " value should be "
-                     << (isInteger ? "an integer" : isBoolean ? "a boolean literal" : "a string literal");
+                     << (isInteger ? "an integer" : isBoolean ? "a boolean literal"
+                                                              : "a string literal");
         return false;
     }
     return true;

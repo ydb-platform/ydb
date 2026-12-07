@@ -2062,7 +2062,7 @@ bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& c
 }
 
 bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode,
-        TDataPlacementSettingsEntry& storage, bool isTier) {
+                                                     TDataPlacementSettingsEntry& storage, bool isTier) {
     TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
     const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
     const auto name = to_lower(id.Name);
@@ -2100,7 +2100,7 @@ bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings
 }
 
 bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode,
-        TDataPlacementSettingsEntry& storage, bool isTier) {
+                                                TDataPlacementSettingsEntry& storage, bool isTier) {
     // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
     if (settingsNode.HasBlock2()) {
         auto& settings = settingsNode.GetBlock2();

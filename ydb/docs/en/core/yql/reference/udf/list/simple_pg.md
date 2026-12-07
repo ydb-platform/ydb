@@ -1,7 +1,7 @@
 # SimplePg
 
 The SimplePg module provides access to some functions from the PostgreSQL codebase, with input and output arguments adapted to [primitive types](../../types/primitive.md).
-By default, these functions require the module name to be specified as `SimplePg::foo`, but by adding [PRAGMA `SimplePg`](../../syntax/pragma.md#simplepg), they can be used in the global scope as `foo` (which guarantees that they will override the built-in YQL function, if any).
+By default, these functions require the module name to be specified as `SimplePg::foo`, but by adding [PRAGMA `SimplePg`](../../syntax/pragma.md#simplepg), they can be used in the global scope as `foo`. With the pragma enabled, function names supported by `SimplePg` resolve to this module even when a namespace is explicitly specified, for example in a `Math::Round` call.
 
 Many of the functions in this module have equivalents among other YQL functions with better performance.
 
@@ -94,10 +94,10 @@ Available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7
 
 Arguments:
 
-* Component, possible [values](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT);
+* Component: permitted [values](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT) depend on the second argument type (timestamp or interval);
 * Timestamp or interval.
 
-Extracts the specified component from a timestamp or interval.
+Extracts the specified component from a timestamp or interval. Timestamps are converted to PostgreSQL `timestamp without time zone`, so the `timezone`, `timezone_hour`, and `timezone_minute` components are not supported for them.
 Original [documentation](https://www.postgresql.org/docs/16/functions-datetime.html).
 See also [DateTime::Get...](datetime.md#get).
 

@@ -1077,7 +1077,7 @@ A side effect is not:
 
 The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
 
-The `mode` argument must be a string literal or an expression evaluable during query compilation. A non-literal argument is evaluated using `EvaluateAtom`.
+In Table Service, the `mode` argument must be a string literal. Query Service also accepts an expression evaluable during query compilation. A non-literal argument uses `EvaluateAtom`, which Table Service does not support even when the expression is constant.
 
 Possible values ​​of mode:
 
@@ -1366,7 +1366,7 @@ SELECT
 
 ## AsOptional {#asoptional}
 
-Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Adds the ability to contain `NULL` to the passed value. If the value's type is already optional or `NULL`, it returns the value unchanged. Otherwise, it wraps the value in [Just](#optional-ops). Unlike [Just](#optional-ops), it does not add an additional level of nesting for already optional values.
+Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Adds the ability to contain `NULL` to the passed value. If the value's type is already optional, `NULL`, or a PostgreSQL type, it returns the value unchanged. Otherwise, it wraps the value in [Just](#optional-ops). Unlike [Just](#optional-ops), it does not add an additional level of nesting for already optional values.
 
 ### Examples
 

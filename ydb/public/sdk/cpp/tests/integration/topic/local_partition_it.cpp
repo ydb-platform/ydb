@@ -1,6 +1,7 @@
 #include "setup/fixture.h"
 
 #include "utils/local_partition.h"
+#include "utils/managed_executor.h"
 #include "utils/trace.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -273,6 +274,28 @@ TEST_F(LocalPartition, TEST_NAME(DescribeHang)) {
 
     std::cerr << "=== Close write session\n";
     writeSession->Close();
+}
+
+TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
+    auto responses = CreateSyncManagedExecutor();
+    TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
+    TTopicClient client(driver);
+    std::weak_ptr connections = CreateInternalInterface(driver);
+    const auto ownersBeforeSession = connections.use_count();
+    const auto queuedBeforeSession = responses->GetPlannedCount();
+
+    {
+        auto session = client.CreateWriteSession(CreateWriteSessionSettings(*this));
+        EXPECT_GT(responses->GetPlannedCount(), queuedBeforeSession);
+        EXPECT_TRUE(session->Close());
+    }
+
+    // The lookup is still queued. Destroying the writer must release all its driver references.
+    EXPECT_EQ(connections.use_count(), ownersBeforeSession);
+
+    // Discard the pending RPC before releasing the driver, including on assertion failure.
+    driver.Stop(false);
+    responses->RunAllTasks();
 }
 
 TEST_F(LocalPartition, TEST_NAME(DiscoveryHang)) {

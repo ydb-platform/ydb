@@ -436,7 +436,11 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
         TRACE_KV("path", request.path()),
         TRACE_KV("partition_id", request.partition_id()));
 
-    auto extractor = [cbContext = SelfContext, context = describePartitionContext](Ydb::Topic::DescribePartitionResponse* response, TPlainStatus status) mutable {
+    auto extractor = [cbContext = SelfContext, weakContext = std::weak_ptr(describePartitionContext)](Ydb::Topic::DescribePartitionResponse* response, TPlainStatus status) mutable {
+        auto context = weakContext.lock();
+        if (!context) {
+            return;
+        }
         Ydb::Topic::DescribePartitionResult result;
         if (response)
             response->operation().result().UnpackTo(&result);
@@ -452,9 +456,17 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     };
 
     auto callback = [req = std::move(request), extr = std::move(extractor),
-                     connections = std::shared_ptr<TGRpcConnectionsImpl>(Connections), dbState = DbDriverState,
-                     context = describePartitionContext, prefix = std::string(LogPrefixImpl()),
+                     weakConnections = std::weak_ptr(Connections), dbState = DbDriverState,
+                     weakContext = std::weak_ptr(describePartitionContext), prefix = std::string(LogPrefixImpl()),
                      partId = partition_id]() mutable {
+        auto context = weakContext.lock();
+        if (!context || context->IsCancelled()) {
+            return;
+        }
+        auto connections = weakConnections.lock();
+        if (!connections) {
+            return;
+        }
         LOG_LAZY(dbState->Log, TLOG_DEBUG, prefix + " Getting partition location, partition " + ToString(partId));
         connections->Run<Ydb::Topic::V1::TopicService, Ydb::Topic::DescribePartitionRequest, Ydb::Topic::DescribePartitionResponse>(
             std::move(req),

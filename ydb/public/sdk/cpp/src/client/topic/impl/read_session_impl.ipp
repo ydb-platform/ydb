@@ -3658,9 +3658,6 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     i64 dataProcessed = 0;
     size_t messagesProcessed = 0;
     std::optional<TReaderDecompressionMetrics::TTask> timings;
-    if (parent->ReceivedAt) {
-        timings.emplace(PartitionStream->GetMetricsTopic()->Durations, *parent->ReceivedAt);
-    }
     for (const TMessageRange& messages : Messages) {
         auto& batch = *parent->ServerMessage.mutable_batches(messages.Batch);
         for (size_t i = messages.MessageRange.first; i < messages.MessageRange.second; ++i) {
@@ -3691,6 +3688,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                         if (batchCodec != Ydb::Topic::CODEC_RAW
                             && batchCodec != Ydb::Topic::CODEC_UNSPECIFIED
                         ) {
+                            TReaderDecompressionMetrics::TTask::Start(timings, PartitionStream->GetMetricsTopic(), parent->ReceivedAt);
                             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(batch.codec()));
                             auto timer = TReaderDecompressionMetrics::TTask::TimeCodec(timings, batch.codec());
                             codecResult = codecImpl->DecompressData(data.data());

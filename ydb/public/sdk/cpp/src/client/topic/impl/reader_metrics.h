@@ -54,6 +54,17 @@ public:
         TTask& operator=(const TTask&) = delete;
         ~TTask();
 
+        // Creates the task state at the first message that needs a codec. A template because
+        // TReaderMetrics::TTopic is incomplete here.
+        template <class TTopicPtr>
+        static void Start(std::optional<TTask>& task, const TTopicPtr& topic,
+            const std::optional<TClock::time_point>& receivedAt)
+        {
+            if (!task && topic && receivedAt) {
+                task.emplace(topic->Durations, *receivedAt);
+            }
+        }
+
         static auto TimeCodec(std::optional<TTask>& task, int codec) {
             const auto exceptions = task ? std::uncaught_exceptions() : 0;
             const auto start = task ? TClock::now() : TClock::time_point{};

@@ -10,6 +10,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <util/generic/scope.h>
 #include <util/system/getpid.h>
 #include <ydb/core/sys_view/service/query_history.h>
 #include <ydb/core/sys_view/scan_factory/scan_factory.h>
@@ -71,13 +72,24 @@ std::unordered_map<std::string, std::unordered_set<std::string>> ParseCompileCac
         TVector<NYdb::TResultSet> ResultSets;
     };
 
+    template <typename TIssues>
+    void AssertCompileCacheScanWarning(const TIssues& issues, ui32 skippedNodeId) {
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(static_cast<ui32>(issues.begin()->GetSeverity()), static_cast<ui32>(NYql::TSeverityIds::S_WARNING),
+            issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "compile cache scan: skipped 1 of 2 nodes");
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), TStringBuilder() << "node_id=" << skippedNodeId);
+    }
+
     class TCompileCacheAggregateProbe : public TQueryBase {
     public:
         TCompileCacheAggregateProbe(TString query, NThreading::TPromise<TCompileCacheAggregateResult> promise)
             : TQueryBase(NKikimrServices::KQP_COMPILE_SERVICE, {}, "/Root", true, true)
             , Query(std::move(query))
             , Promise(std::move(promise))
-        {}
+        {
+            ForwardStreamIssuesOnSuccess = true;
+        }
 
     private:
         void OnRunQuery() override {
@@ -1438,8 +1450,10 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         Y_FAIL("Timeout waiting for from partition_stats");
     }
 
-    Y_UNIT_TEST_TWIN(CompileCachePeerScanWarnings, Disconnect) {
-        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+    Y_UNIT_TEST_QUAD(CompileCachePeerScanWarnings, Disconnect, SysViewSource) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
+        TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
         const ui32 liveNodeId = runtime.GetNodeId(0);
@@ -1459,6 +1473,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         });
         UNIT_ASSERT_C(populated.IsSuccess(), populated.GetIssues().ToString());
 
+        auto queryClient = kikimr.GetQueryClient();
         bool includeDeadPeer = false;
         ui32 failedRequests = 0;
         // Keep discovery deterministic: a real stopped node may disappear before
@@ -1494,26 +1509,72 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         // real cache must remain readable even when the other peer fails.
         for (bool failPeer : {false, true, true, false}) {
             includeDeadPeer = failPeer;
-            const ui32 requestsBefore = failedRequests;
-            auto result = kikimr.RunCall([&] {
-                return session.GetSession().ExecuteDataQuery(
-                    TStringBuilder() << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries`"
-                        << " WHERE Query = '" << probe << "'",
-                    TTxControl::BeginTx().CommitTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            TResultSetParser parser(result.GetResultSet(0));
-            UNIT_ASSERT(parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
-            UNIT_ASSERT(!parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(failedRequests - requestsBefore, failPeer ? 1 : 0);
-            UNIT_ASSERT_VALUES_EQUAL(warnings->Val() - baseline, failedRequests);
+            for (bool empty : {false, true}) {
+                const TString query = TStringBuilder()
+                    << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '"
+                    << (empty ? TString("__missing_peer_warning_probe__") : probe) << "'";
+                auto checkResult = [&](const auto& result) {
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                    if (failPeer) {
+                        AssertCompileCacheScanWarning(result.GetIssues(), deadNodeId);
+                    } else {
+                        UNIT_ASSERT_C(result.GetIssues().Empty(), result.GetIssues().ToString());
+                    }
+                    TResultSetParser parser(result.GetResultSet(0));
+                    if (!empty) {
+                        UNIT_ASSERT(parser.TryNextRow());
+                        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
+                        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
+                    }
+                    UNIT_ASSERT(!parser.TryNextRow());
+                };
+                for (bool queryService : {false, true}) {
+                    const ui32 requestsBefore = failedRequests;
+                    if (queryService) {
+                        checkResult(kikimr.RunCall([&] {
+                            return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+                        }));
+                    } else {
+                        checkResult(kikimr.RunCall([&] {
+                            return session.GetSession().ExecuteDataQuery(query,
+                                TTxControl::BeginTx().CommitTx()).GetValueSync();
+                        }));
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(failedRequests - requestsBefore, failPeer ? 1 : 0);
+                    UNIT_ASSERT_VALUES_EQUAL(warnings->Val() - baseline, failedRequests);
+                }
+            }
         }
+
+        includeDeadPeer = true;
+        const auto warningParts = kikimr.RunCall([&] {
+            auto stream = client.StreamExecuteScanQuery(
+                "SELECT Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '__missing_peer_warning_probe__'"
+            ).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+            ui32 count = 0;
+            for (;;) {
+                auto part = stream.ReadNext().GetValueSync();
+                if (part.EOS()) {
+                    return count;
+                }
+                UNIT_ASSERT_C(part.IsSuccess(), part.GetIssues().ToString());
+                if (!part.GetIssues().Empty()) {
+                    AssertCompileCacheScanWarning(part.GetIssues(), deadNodeId);
+                    ++count;
+                }
+                if (part.HasResultSet()) {
+                    UNIT_ASSERT_VALUES_EQUAL(part.GetResultSet().RowsCount(), 0u);
+                }
+            }
+        });
+        UNIT_ASSERT_VALUES_EQUAL(warningParts, 1u);
     }
 
-    Y_UNIT_TEST(CompileCacheWarmupAggregatePartialPeerFailure) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
+    Y_UNIT_TEST_TWIN(CompileCacheWarmupAggregatePartialPeerFailure, SysViewSource) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
+        TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
         const ui32 liveNodeId = runtime.GetNodeId(0);
@@ -1577,6 +1638,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                         << (empty ? TString("__missing_compile_cache_aggregate_probe__") : probe) << "'");
                 UNIT_ASSERT_C(failedRequests > requestsBefore, "One of the selected peers must fail after discovery");
                 AssertCompileCacheAggregate(result, empty ? std::nullopt : std::optional<i64>(0));
+                AssertCompileCacheScanWarning(result.Issues, deadNodeId);
                 UNIT_ASSERT_C(deliveredWarnings > warningsBefore,
                     "The compute actor must receive a partial scan warning");
             }
@@ -1593,17 +1655,16 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(deliveredWarnings, warningsBefore);
     }
 
-    Y_UNIT_TEST(CompileCacheQueriesCompositeKeyRanges) {
+    Y_UNIT_TEST_TWIN(CompileCacheQueriesCompositeKeyRanges, SysViewSource) {
         // The key is (NodeId, QueryId). A border that carries QueryId must keep
         // the boundary node and bound QueryId on that node only; inner nodes
         // are listed completely.
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableCompileCacheView(true);
-        TKikimrRunner kikimr(TKikimrSettings()
-            .SetNodeCount(3)
-            .SetWithSampleTables(false)
-            .SetUseRealThreads(false)
-            .SetFeatureFlags(featureFlags));
+        TKikimrSettings settings;
+        settings.SetNodeCount(3).SetWithSampleTables(false).SetUseRealThreads(false).SetFeatureFlags(featureFlags);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
+        TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const TString probe = "composite_range_probe";
 
@@ -1642,6 +1703,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     return;
                 }
                 const auto& record = ev->Get<TEvKqp::TEvListQueryCacheQueriesRequest>()->Record;
+                if (record.HasLimit() && record.GetLimit() == 0) {
+                    // An empty scan checks eligibility on its own node without reading cache entries.
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, ev->Sender.NodeId());
+                    return;
+                }
                 TRequestedRange range;
                 range.NodeId = ev->Cookie;
                 if (record.HasQueryIdStart()) {
@@ -1781,6 +1847,21 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             [&](const TKey&) { return false; });
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > 'z' AND QueryId < 'a'",
             [&](const TKey&) { return false; });
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId = ''",
+            [&](const TKey&) { return false; });
+        expect("NodeId IS NULL", [&](const TKey&) { return false; });
+
+        auto params = TParamsBuilder().AddParam("$nodes")
+            .EmptyList(TTypeBuilder().Primitive(EPrimitiveType::Uint32).Build()).Build().Build();
+        requested.clear();
+        auto empty = kikimr.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery(
+                "DECLARE $nodes AS List<Uint32>; SELECT QueryId FROM `/Root/.sys/compile_cache_queries` WHERE NodeId IN $nodes",
+                TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+        });
+        UNIT_ASSERT_C(empty.IsSuccess(), empty.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).RowsCount(), 0u);
+        UNIT_ASSERT(requested.empty());
     }
 
     Y_UNIT_TEST(CompileCacheListQueriesEmptyRange) {
@@ -1836,6 +1917,109 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(list(last, false, first, false).size(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(list(last, true, first, true).size(), 0u);
         UNIT_ASSERT(list(first, true, first, true) == TVector<TString>{first});
+    }
+
+    Y_UNIT_TEST(CompileCachePageAcknowledgements) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto root = kikimr.GetTestClient().Describe(&runtime, "/Root").GetPathDescription().GetSelf();
+        TPathId pathId(root.GetSchemeshardId(), root.GetPathId());
+        const auto reader = runtime.AllocateEdgeActor();
+        const auto scan = runtime.RunCall([&] {
+            TMaybe<NKikimrSysView::TSysViewDescription> description;
+            description.ConstructInPlace().SetType(NKikimrSysView::ECompileCacheQueries);
+            *description->MutableSourceObject() = pathId.ToProto();
+            return runtime.Register(NSysView::CreateSystemViewScan(reader, 1, "/Root", description,
+                TTableId(pathId), "/Root/.sys/compile_cache_queries", TTableRange({}, true, {}, true),
+                {}, {}, false).Release());
+        });
+
+        TAutoPtr<IEventHandle> firstTimeout;
+        TTestActorRuntimeBase::TScheduledEventFilter previous;
+        previous = runtime.SetScheduledEventFilter([&](auto& rt, auto& ev, TDuration delay, TInstant& deadline) {
+            if (ev->GetRecipientRewrite() == scan && delay == TDuration::Seconds(10) && !firstTimeout) {
+                firstTimeout = ev->Forward(scan);
+                return true;
+            }
+            return previous(rt, ev, delay, deadline);
+        });
+        Y_DEFER { runtime.SetScheduledEventFilter(previous); };
+
+        TVector<ui64> pageSizes;
+        const auto observer = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesRequest>(
+            [&](TEvKqp::TEvListQueryCacheQueriesRequest::TPtr& ev) {
+                if (ev->Sender != scan) {
+                    return;
+                }
+                pageSizes.push_back(ev->Get()->Record.GetFreeSpace());
+                const bool first = pageSizes.size() == 1;
+                if (!first) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetQueryIdStart(), "second");
+                    UNIT_ASSERT(ev->Get()->Record.GetQueryIdStartInclusive());
+                    UNIT_ASSERT(firstTimeout);
+                    runtime.Send(firstTimeout.Release(), 0, true);
+                }
+                auto reply = MakeHolder<TEvKqp::TEvListQueryCacheQueriesResponse>();
+                reply->Record.SetNodeId(runtime.GetNodeId(0));
+                reply->Record.SetFinished(!first);
+                if (first) {
+                    reply->Record.SetContinuationToken("second");
+                }
+                auto* entry = reply->Record.AddCacheCacheQueries();
+                entry->SetDatabase("/Root");
+                entry->SetQueryId(first ? "first" : "second");
+                runtime.Send(new IEventHandle(scan, ev->Recipient, reply.Release()), 0, true);
+                ev.Reset();
+            });
+        auto ack = [&](ui64 bytes) {
+            runtime.Send(new IEventHandle(scan, reader, new TEvKqpCompute::TEvScanDataAck(bytes)), 0, true);
+        };
+        ack(100);
+        auto first = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(reader);
+        UNIT_ASSERT(!first->Get()->Finished);
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Rows.size(), 1);
+        ack(0);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(pageSizes.size(), 1);
+        ack(200);
+        auto second = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(reader);
+        UNIT_ASSERT(second->Get()->Finished);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->Rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pageSizes, (TVector<ui64>{100, 200}));
+    }
+
+    Y_UNIT_TEST(CompileCacheTruncatedTextAndLastAccess) {
+        TKikimrRunner kikimr;
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        TString prefix = "SELECT 42 /*";
+        prefix.resize(10_KB - 1, 'x');
+        const TString sql = prefix + "Ж*/";
+
+        auto execute = [&](bool keep) {
+            auto result = session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx(),
+                TExecDataQuerySettings().KeepInQueryCache(keep)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        auto readEntry = [&] {
+            auto result = session.ExecuteDataQuery(
+                "SELECT Query, AccessCount, LastAccessedAt FROM `/Root/.sys/compile_cache_queries` WHERE IsTruncated",
+                TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), prefix);
+            auto count = parser.ColumnParser("AccessCount").GetOptionalUint64().value();
+            auto accessed = parser.ColumnParser("LastAccessedAt").GetOptionalTimestamp().value();
+            UNIT_ASSERT(!parser.TryNextRow());
+            return std::make_pair(count, accessed);
+        };
+
+        execute(true);
+        const auto [firstCount, firstAccess] = readEntry();
+        execute(false);
+        const auto [secondCount, secondAccess] = readEntry();
+        UNIT_ASSERT_VALUES_EQUAL(secondCount, firstCount + 1);
+        UNIT_ASSERT(secondAccess > firstAccess);
     }
 
     Y_UNIT_TEST_TWIN(CompileCacheBasic, EnableCompileCacheView) {

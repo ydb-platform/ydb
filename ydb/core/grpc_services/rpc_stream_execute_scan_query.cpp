@@ -480,8 +480,8 @@ private:
         YDB_LOG_INFO("Finish grpc stream",
             {"status", Ydb::StatusIds::StatusCode_Name(status)});
 
-        // Skip sending empty result in case of success status - simplify client logic
-        if (status != Ydb::StatusIds::SUCCESS) {
+        // Successful queries may still carry warnings, even without result rows.
+        if (status != Ydb::StatusIds::SUCCESS || !message.empty()) {
             TString out;
             Ydb::Table::ExecuteScanQueryPartialResponse response;
             response.set_status(status);

@@ -932,6 +932,11 @@ protected:
 
             case NYql::NDqProto::COMPUTE_STATE_EXECUTING:
             case NYql::NDqProto::COMPUTE_STATE_FINISHED: {
+                for (const auto& issue : state.GetIssues()) {
+                    if (issue.severity() == NYql::TSeverityIds::S_WARNING) {
+                        *ResponseEv->Record.MutableResponse()->AddIssues() = issue;
+                    }
+                }
                 if (populateChannels) {
                     auto& task = TasksGraph.GetTask(taskId);
                     THashMap<TActorId, THashSet<ui64>> updates;

@@ -32,12 +32,53 @@ void TSolomonRegistryDynamicConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TSolomonExporterMetricsAllowDenyRule::Register(TRegistrar registrar)
+{
+    registrar.Parameter("allow_prefixes", &TThis::AllowPrefixes)
+        .Default();
+    registrar.Parameter("deny_prefixes", &TThis::DenyPrefixes)
+        .Default();
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!config->AllowPrefixes.empty() && !config->DenyPrefixes.empty()) {
+            THROW_ERROR_EXCEPTION("\"allow_prefixes\" and \"deny_prefixes\" are mutually exclusive");
+        }
+    });
+}
+
+bool TSolomonExporterMetricsAllowDenyRule::Empty() const
+{
+    return AllowPrefixes.empty() && DenyPrefixes.empty();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TSolomonExporterMetricsAllowDenyRules::Register(TRegistrar registrar)
+{
+    registrar.Parameter("shards", &TThis::Shards)
+        .Default();
+    registrar.Parameter("global", &TThis::Global)
+        .Default();
+}
+
+bool TSolomonExporterMetricsAllowDenyRules::Empty() const
+{
+    return Shards.empty() && Global.Empty();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TSolomonExporterDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default();
     registrar.Parameter("thread_pool_polling_period", &TThis::ThreadPoolPollingPeriod)
         .Default();
+    registrar.Parameter("metrics_allow_deny_rules", &TThis::MetricsAllowDenyRules)
+        .Default();
+    registrar.Parameter("window_size", &TThis::WindowSize)
+        .Default()
+        .GreaterThan(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -80,7 +121,8 @@ void TSolomonExporterConfig::Register(TRegistrar registrar)
         .Default(TDuration::Minutes(5));
 
     registrar.Parameter("window_size", &TThis::WindowSize)
-        .Default(12);
+        .Default(12)
+        .GreaterThan(0);
 
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(1);

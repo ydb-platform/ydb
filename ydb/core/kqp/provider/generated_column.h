@@ -34,11 +34,12 @@ void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<
 
 // Compiles the stored SQL text of a GENERATED column into a normalized
 // `(lambda '(row) <expr>)` whose single argument is the table row.
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
 // Compiles an assembled GENERATED query into one row lambda per column, in columnNames order.
-TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
+TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, ui32 exprTextVersion,
+    TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
 bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTranslationSettings& settings,
@@ -46,11 +47,12 @@ bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTr
 
 // Compiles the stored SQL text of a DEFAULT column into `(lambda '(row) <expr>)`.
 // The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
 // Compiles an assembled DEFAULT query into one empty-row lambda per column, in columnNames order.
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, ui32 exprTextVersion,
+    TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
 }   // namespace NYql

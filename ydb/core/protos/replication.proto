@@ -183,6 +183,8 @@ message TReplicationConfig {
     // The set of row tables under the directory roots follows the source. Decided at CREATE.
     message TSchemaSync {
         optional bool Enabled = 1;
+        // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
+        optional bool FollowTopics = 2;
     }
     // 14 and 15 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSync SchemaSync = 16;

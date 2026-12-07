@@ -29,6 +29,17 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
         }
     }
 
+    if (join.IsMarkJoin()) {
+        // Only the block hash join has a mark, and the decorrelation builds a mark join only when it is enabled.
+        Y_ENSURE(config.GetUseBlockHashJoin() && config.GetEnableBlockHashJoinMark(), "Mark joins are disabled");
+        props.UseBlockHashJoin = true;
+        // The mark of a row depends on every right row with its join keys, so a shuffle uses the join keys and
+        // never the mark keys. Without join keys the right side is broadcast.
+        const bool broadcast = join.JoinKeys.Items().empty() || props.JoinAlgo == EJoinAlgoType::MapJoin;
+        props.JoinAlgo = broadcast ? EJoinAlgoType::MapJoin : EJoinAlgoType::GraceJoin;
+        return;
+    }
+
     const auto joinKind = GetValidJoinKind(join.JoinKind);
     if (joinKind == "Cross") {
         props.UseBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
@@ -322,7 +333,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         auto tableEffect = CastOperator<TOpTableEffect>(input);
         // OLAP sinks use the direct-write actor, which requires priority zero.
         const auto priority = tableEffect->Props.Metadata->StorageType == EStorageType::ColumnStorage ? 0 : props.EffectPriority;
-        const auto& newStage = props.StageGraph.AddSinkStage(tableEffect->BuildSettings(ctx.ExprCtx, priority));
+        const auto& newStage = props.StageGraph.AddSinkStage(tableEffect->BuildSettings(ctx, props, priority));
         const auto output = OutputIndex(*tableEffect->GetInput(), props.StageGraph);
         input->Props.StageId = newStage.Id();
         props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));

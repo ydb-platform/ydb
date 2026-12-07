@@ -32,6 +32,10 @@ void FillOperationParams(const TRequestSettings& settings, TProtoRequest& params
     if (settings.ReportCostInfo_) {
         operationParams.set_report_cost_info(Ydb::FeatureFlag::ENABLED);
     }
+
+    for (const auto& [key, value] : settings.Labels_) {
+        (*operationParams.mutable_labels())[key] = value;
+    }
 }
 
 template <typename TProtoRequest>

@@ -205,6 +205,7 @@ class TDataShard::TTxCdcStreamScanProgress
     THolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue> Response;
     TVector<IDataShardChangeCollector::TChange> ChangeRecords;
     bool Reschedule = false;
+    bool KeyedOperation = false;
 
     static TVector<TUpdateOp> MakeUpdates(TArrayRef<const TCell> cells, TArrayRef<const TTag> tags, TUserTable::TCPtr table) {
         TVector<TUpdateOp> updates(Reserve(cells.size()));
@@ -243,6 +244,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_SCAN_PROGRESS; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& ev = *Request->Get();
@@ -392,6 +394,7 @@ public:
             info->LastKey = key;
             info->Stats = ev.Stats;
             Self->CdcStreamScanManager.PersistProgress(db, tablePathId, streamPathId, *info);
+            KeyedOperation = true;
         }
 
         Response = MakeHolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>();
@@ -419,7 +422,7 @@ public:
 
 }; // TTxCdcStreamScanProgress
 
-class TCdcStreamScan: public IActorCallback, public IActorExceptionHandler, public IScan {
+class TCdcStreamScan: public NActors::TActorWithExceptionHandler<IActorCallback>, public IScan {
     using TStats = TCdcStreamScanManager::TStats;
 
     using TLimits = NStreamScan::TLimits;
@@ -449,7 +452,7 @@ public:
             const TPathId& tablePathId, const TPathId& streamPathId, const TRowVersion& readVersion,
             const TVector<TTag>& valueTags, const TMaybe<TSerializedCellVec>& lastKey,
             const TStats& stats, const TLimits& limits)
-        : IActorCallback(static_cast<TReceiveFunc>(&TCdcStreamScan::StateWork), NKikimrServices::TActivity::CDC_STREAM_SCAN_ACTOR)
+        : TActorWithExceptionHandler(static_cast<TReceiveFunc>(&TCdcStreamScan::StateWork), NKikimrServices::TActivity::CDC_STREAM_SCAN_ACTOR)
         , DataShardActorId(self->SelfId())
         , TxId(txId)
         , TablePathId(tablePathId)
@@ -573,6 +576,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_SCAN_RUN; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         const auto& record = Request->Get()->Record;

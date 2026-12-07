@@ -118,7 +118,7 @@ namespace NYql::NDqs {
             NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
             NKikimr::NMiniKQL::TTypeEnvironment env(alloc);
             NKikimr::NMiniKQL::TTypeBuilder typeBuilder(env);
-            NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Precompute");
+            NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Precompute");
             NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
 
             auto status = OptimizeExpr(input, output, [&](const TExprNode::TPtr& node, TExprContext& ctx) -> TExprNode::TPtr {

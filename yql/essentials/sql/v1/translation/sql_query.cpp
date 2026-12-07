@@ -168,7 +168,10 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
+        "consumer",
         "bootstrap",
+        "bootstrap_storage",
+        "bootstrap_prefix",
         "availability_period",
     };
 
@@ -212,6 +215,11 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
     } else if (keyName == "initial_scan") {
         if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
+            return false;
+        }
+    } else if (keyName == "consumer") {
+        if (!value->IsLiteral() || value->GetLiteralType() != "String" || value->GetLiteralValue().empty()) {
+            ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
             return false;
         }
     } else {
@@ -2799,6 +2807,7 @@ const THashSet<TStringBuf> LexicalScopePragmas = {
     "strictjoinkeytypes",
     "disablestrictjoinkeytypes",
     "checkedops",
+    "testbitstringsemantics",
     "unicodeliterals",
     "disableunicodeliterals",
     "warnuntypedstringliterals",
@@ -3366,7 +3375,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     }),
     TableElemExt({
         .CanonicalName = "CheckedOps",
-        .IsYqlSelectCompatible = false,
+        .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
@@ -3375,6 +3384,29 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return {};
             }
             return TNodePtr{};
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "TestBitStringSemantics",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            static const THashMap<TStringBuf, TStringBuf> bindings = {
+                {"legacy", "TestBitLegacy"},
+                {"new", "TestBitNew"},
+                {"fail", "TestBitFailOnString"},
+            };
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
+                if (const auto* binding = bindings.FindPtr(mode)) {
+                    ctx.Scoped->TestBitImplementation = *binding;
+                    return TNodePtr{};
+                }
+            }
+
+            query.Error() << "Expected `legacy|new|fail' argument for: " << pragma;
+            return {};
         },
     }),
     TableElemExt({

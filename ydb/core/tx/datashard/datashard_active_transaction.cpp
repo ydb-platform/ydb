@@ -346,6 +346,13 @@ bool TActiveTransaction::BuildSchemeTx()
     }
 
     if (SchemeTx->HasAlterTable()) {
+        const auto& alter = SchemeTx->GetAlterTable();
+        const bool detachesReplica = alter.HasReplicationConfig()
+            && alter.GetReplicationConfig().GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE;
+        if (alter.ActivateCdcStreamsSize() && !detachesReplica) {
+            return false;
+        }
+
         SchemeTxType = TSchemaOperation::ETypeAlter;
         count++;
     }
@@ -467,7 +474,11 @@ bool TDistributedEraseTx::TryParse(const TString& serialized) {
 bool TActiveTransaction::BuildDistributedEraseTx() {
     Y_ENSURE(TxBody);
     DistributedEraseTx.Reset(new TDistributedEraseTx);
-    return DistributedEraseTx->TryParse(TxBody);
+    if (!DistributedEraseTx->TryParse(TxBody)) {
+        return false;
+    }
+    KeyedWithoutValidation = DistributedEraseTx->GetRequest().KeyColumnsSize() != 0;
+    return true;
 }
 
 //
@@ -522,8 +533,10 @@ void TActiveTransaction::DbStoreLocksAccessLog(ui64 tabletId,
     using TLocksVector = TVector<TSysTables::TLocksTable::TPersistentLock>;
     TLocksVector vec;
     vec.reserve(LocksAccessLog().Locks.size());
-    for (auto &pr : LocksAccessLog().Locks)
-        vec.emplace_back(pr.second);
+    for (const auto& [lockId, lock] : LocksAccessLog().Locks) {
+        Y_ENSURE(lock.CreatedOn == lock.DataShard);
+        vec.emplace_back(lock);
+    }
 
     // Historically C++ column type was TVector<TLock>
     const char* vecDataStart = reinterpret_cast<const char*>(vec.data());
@@ -599,6 +612,7 @@ ERestoreDataStatus TActiveTransaction::RestoreTxData(
         LocksCache().Locks[lock.LockId] = lock;
 
     bool extractKeys = DataTx->IsTxInfoLoaded();
+    KeyedWithoutValidation = HasUserTableKeys();
     DataTx = std::make_shared<TValidatedDataTx>(self, txc, ctx, GetStepOrder(),
                                                 GetReceivedAt(), TxBody, IsMvccSnapshotRead(), userCtx);
     if (DataTx->Ready() && extractKeys) {

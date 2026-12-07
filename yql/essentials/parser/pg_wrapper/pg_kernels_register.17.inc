@@ -162,6 +162,7 @@ RegisterExec(4545, arrow_binary_upgrade_set_next_heap_relfilenode());
 RegisterExec(4546, arrow_binary_upgrade_set_next_index_relfilenode());
 RegisterExec(4547, arrow_binary_upgrade_set_next_toast_relfilenode());
 RegisterExec(4548, arrow_binary_upgrade_set_next_pg_tablespace_oid());
+RegisterExec(4551, arrow_binary_upgrade_set_next_attribute_versions());
 RegisterExec(4566, arrow_pg_event_trigger_table_rewrite_oid());
 RegisterExec(4567, arrow_pg_event_trigger_table_rewrite_reason());
 RegisterExec(5050, arrow_btvarstrequalimage());

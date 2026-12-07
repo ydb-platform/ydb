@@ -1,6 +1,6 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
 #include <ydb/core/tx/replication/service/transfer_writer_factory.h>
 #include <ydb/core/tx/schemeshard/schemeshard_operation_factory.h>
@@ -27,6 +27,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace NKikimr::NKqp {
+    class IQueryReplayBackendFactory;
+} // namespace NKikimr::NKqp
 
 namespace NKikimr {
 

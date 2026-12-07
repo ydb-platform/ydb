@@ -77,6 +77,25 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     virtual ~TIndexBuildInfo() = default;
 
+    struct THnswBuildStatus {
+        bool ShardReady = false;
+        bool StatisticsReady = false;
+        bool Building = false;
+        bool Finished = false;
+        bool Released = false;
+        TString FallbackReason;
+    };
+    THashMap<ui64, THnswBuildStatus> HnswBuildStatuses;
+    TInstant HnswProbeSentAt;
+    enum class EHnswPhase : ui32 { Partitioning = 0, Building = 1, Releasing = 2 };
+    EHnswPhase HnswPhase = EHnswPhase::Partitioning;
+    TInstant HnswWaitStartedAt;
+    ui64 HnswProbeRound = 0;
+    TActorId HnswProbeReplyTo;
+    bool HnswProgressScheduled = false;
+    TPathId HnswPostingPathId;
+    THashSet<ui64> HnswProbeTablets;
+
     enum class EState: ui32 {
         Invalid = 0,
         AlterMainTable = 5,
@@ -695,6 +714,10 @@ public:
         indexInfo->ApplyTxStatus =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxStatus>(
                 indexInfo->ApplyTxStatus);
+        indexInfo->HnswWaitStartedAt = TInstant::MicroSeconds(
+            row.template GetValueOrDefault<Schema::IndexBuild::HnswWaitStartedAt>(0));
+        indexInfo->HnswProbeRound = row.template GetValueOrDefault<Schema::IndexBuild::HnswProbeRound>(0);
+        indexInfo->HnswPhase = EHnswPhase(row.template GetValueOrDefault<Schema::IndexBuild::HnswPhase>());
         indexInfo->ApplyTxDone =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxDone>(
                 indexInfo->ApplyTxDone);

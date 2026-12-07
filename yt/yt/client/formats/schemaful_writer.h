@@ -37,12 +37,12 @@ public:
     std::optional<NTableClient::TRowsDigest> GetDigest() const override;
 
 private:
-    const NConcurrency::IAsyncOutputStreamPtr Stream_;
+    const NConcurrency::IAsyncZeroCopyOutputStreamPtr Stream_;
     const NTableClient::TTableSchemaPtr Schema_;
 
     TBlobOutput Buffer_;
 
-    TFuture<void> Result_;
+    TFuture<void> Result_ = OKFuture;
 
     const std::unique_ptr<NYson::IFlushableYsonConsumer> Consumer_;
 

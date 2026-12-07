@@ -13,12 +13,15 @@
 #include <contrib/libs/tcmalloc/tcmalloc/malloc_extension.h>
 
 #include <util/generic/bitops.h>
+#include <util/generic/hash.h>
 #include <util/stream/format.h>
 #include <util/system/backtrace.h>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -427,12 +430,51 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         }
     }
 
+    bool AllocateQuota(ui64 memorySize, bool isOptional) override {
+        const bool granted = TGuaranteeQuotaManager::AllocateQuota(memorySize, isOptional);
+        if (granted && isOptional) {
+            TotalExtraMemory += memorySize;
+        }
+        return granted;
+    }
+
+    void FreeQuota(ui64 memorySize) override {
+        TGuaranteeQuotaManager::FreeQuota(memorySize);
+        TotalExtraMemory -= std::min(TotalExtraMemory, memorySize);
+    }
+
     bool AllocateExtraQuota(ui64 extraSize, bool isOptional) override {
         return Query->AllocateQuota(extraSize, isOptional);
     }
 
     void FreeExtraQuota(ui64 extraSize) override {
         Query->FreeQuota(extraSize);
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
+        ui64 previous = 0;
+        if (extraMemory) {
+            previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
+        } else if (auto it = ExtraMemoryByOperator.find(op); it != ExtraMemoryByOperator.end()) {
+            previous = it->second;
+            ExtraMemoryByOperator.erase(it);
+        }
+
+        constexpr ui64 max = std::numeric_limits<ui64>::max();
+        if (OperatorsExtraMemory < max) {
+            OperatorsExtraMemory -= previous;
+            OperatorsExtraMemory += std::min(extraMemory, max - OperatorsExtraMemory);
+        } else if (extraMemory < previous) {
+            // A saturated sum may still exceed max after the decrease. Recompute it from the reports.
+            OperatorsExtraMemory = 0;
+            for (const auto& entry : ExtraMemoryByOperator) {
+                OperatorsExtraMemory += std::min(entry.second, max - OperatorsExtraMemory);
+                if (OperatorsExtraMemory == max) {
+                    break;
+                }
+            }
+        }
+        TotalExtraMemory = std::min(OperatorsExtraMemory, GetCurrentQuota());
     }
 
     i64 GetExtraMemoryAvailability() const override {
@@ -444,6 +486,11 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     const NYql::NDq::IMemoryQuotaManager::TPtr Query;
+
+private:
+    THashMap<void*, ui64> ExtraMemoryByOperator;
+    ui64 OperatorsExtraMemory = 0;
+    ui64 TotalExtraMemory = 0;
 };
 
 NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,

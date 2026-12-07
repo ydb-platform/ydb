@@ -3202,6 +3202,65 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(PersistentBufferEraseDuringInflightReadRemovesReadEntryOnce) {
+        TTestContext ctx;
+        auto router = std::make_shared<TScriptedUringClient>(ctx);
+        NDDisk::TPersistentBufferFormat format;
+        format.MaxInMemoryCache = 0;
+        format.MinFreeSectorsReserve = 0;
+        format.EnableWritesBatching = false;
+        const TDiskHandle disk = ctx.RegisterDDisk(97, 1, format);
+        // Disable the cache so the read reaches the router and stays in flight.
+        ctx.BootstrapDDisk(disk, TTestContext::ChunkSize, MinChunksReserved, nullptr, 0, {}, nullptr, router);
+        const auto creds = ConnectPersistentBufferWithUring(ctx, disk, *router, 907, 1);
+        const NDDisk::TBlockSelector selector(0, 0, BlockSize);
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, selector, 1, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', selector.Size)));
+        SendToDDisk(ctx, disk.PBServiceId, write.release());
+        router->CompleteSuccessfully(WaitSubmittedUring(ctx, disk, *router));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, 1, 1, {true}), 100);
+        auto* read = WaitSubmittedUring(ctx, disk, *router);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 1);
+
+        // Erase the record while its disk read is still in flight.
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvBatchErasePersistentBuffer(creds, {{1, 1}}), 101);
+        auto* erase = WaitSubmittedUring(ctx, disk, *router);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 2);
+        router->CompleteSuccessfully(erase);
+
+        const auto readResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->Cookie, 100);
+        const auto eraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
+        AssertStatus(eraseResult, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(eraseResult->Cookie, 101);
+
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
+            auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
+            // Both the read and the erase entries are gone, each removed exactly once.
+            UNIT_ASSERT_VALUES_EQUAL(pb.PersistentBufferDiskOperationInflight.size(), 0);
+        }));
+
+        // The late completion of the abandoned read must be ignored.
+        memset(const_cast<void*>(read->GetIovBase()), 0, read->GetOperationBytes());
+        router->CompleteSuccessfully(read);
+        UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
+
+        // The abandoned read's completion is queued before this read, so it is handled first;
+        // if it were not ignored, it would produce a second reply for cookie 100 ahead of this one.
+        SendToDDisk(ctx, disk.PBServiceId,
+            new NDDisk::TEvReadPersistentBuffer(creds, selector, 1, 1, {true}), 102);
+        const auto nextResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(nextResult, TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(nextResult->Cookie, 102);
+    }
+
     Y_UNIT_TEST(StoppingUringDoesNotRetryCriticalError) {
         TTestContext ctx;
         NDDisk::NTesting::IgnoreShutdownChunkForget(ctx.Runtime);
@@ -3863,6 +3922,37 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
     }
 
+    // https://github.com/ydb-platform/ydb/issues/60344
+    // A persistent buffer may own more chunks than the configured MaxChunks (e.g. MaxChunks was lowered
+    // across a restart, or InitChunks > MaxChunks). The free space must stay in [0, 1] and the erase
+    // reply must not abort the process.
+    Y_UNIT_TEST(PersistentBufferFreeSpaceWhenOwnedChunksExceedMaxChunks) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.MaxChunks = 2;
+        format.InitChunks = PersistentBufferInitChunks;
+        UNIT_ASSERT(format.MaxChunks < format.InitChunks);
+        const auto disk = ctx.CreateDDisk(96, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 100, 1);
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds, 10));
+        auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *erase, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        auto reply = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
+        AssertStatus(reply, TReplyStatus::OK);
+        UNIT_ASSERT(reply->Get()->Record.HasFreeSpace());
+        UNIT_ASSERT_GE(reply->Get()->Record.GetFreeSpace(), 0.0);
+        UNIT_ASSERT_LE(reply->Get()->Record.GetFreeSpace(), 1.0);
+
+        // Make sure the scenario really covers the bug: more chunks owned than MaxChunks allows.
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
+            auto* ddisk = static_cast<NDDisk::TDDiskActor*>(actor);
+            UNIT_ASSERT_GT(ddisk->PersistentBufferSpaceAllocator.OwnedChunks.size(),
+                ddisk->PersistentBufferFormat.MaxChunks);
+        }));
+    }
+
     Y_UNIT_TEST(PoisonFailsReservationWaitersBeforeGone) {
         TTestContext ctx;
         NDDisk::NTesting::IgnoreShutdownChunkForget(ctx.Runtime);
@@ -4430,38 +4520,42 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // 1. Pack distinct values into every field.
         // 2. Check the resulting Low and High words.
         // 3. Decode every field and compare it with the original value.
+        // 4. Check that only the low 40 bits of the random value are used,
+        //    so that a wider value cannot spill into the other fields.
+        const ui64 random = 0xfedc'ba66'7788'9912;
         NDDisk::TConnectionToken token = NDDisk::TConnectionToken::Make(
             0x1122'3344,
             0x55,
-            0x6677'8899,
             0xaabb,
             0xccdd,
             0xeeff,
-            0x12
+            random
         );
 
         UNIT_ASSERT_VALUES_EQUAL(0x6677'8899'1122'3344, token.Low);
         UNIT_ASSERT_VALUES_EQUAL(0xeeff'ccdd'aabb'1255, token.High);
         UNIT_ASSERT_VALUES_EQUAL(0x1122'3344, token.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(0x55, token.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(0x6677'8899, token.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(0xaabb, token.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(0xccdd, token.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(0xeeff, token.GetVSlotId());
-        UNIT_ASSERT_VALUES_EQUAL(0x12, token.GetRandom());
+        UNIT_ASSERT_VALUES_EQUAL(0x66'7788'9912ull, token.GetRandom());
     }
 
     Y_UNIT_TEST(ConnectionTokenValidation) {
         // Verify token validation and bounded stale-token history:
         // 1. Connect and check the issued token's slot and identity fields.
-        // 2. Corrupt the token and reject it as invalid.
-        // 3. Repeat the same connect idempotently, then reconnect in the same
+        // 2. Connect to the persistent buffer of the same VSlot and check that
+        //    its token differs from the DDisk token only in the random part and
+        //    is rejected by the DDisk.
+        // 3. Corrupt the token and reject it as invalid.
+        // 4. Repeat the same connect idempotently, then reconnect in the same
         //    slot with a larger session sequence and rotate the token.
-        // 4. Rotate twice more and check that the two recent tokens are stale
+        // 5. Rotate twice more and check that the two recent tokens are stale
         //    while the oldest token has fallen out of bounded history.
-        // 5. Use the current token successfully and verify the external request
+        // 6. Use the current token successfully and verify the external request
         //    contains no server-side context.
-        // 6. Disconnect, reuse the freed slot, and keep the disconnected token
+        // 7. Disconnect, reuse the freed slot, and keep the disconnected token
         //    classified as stale.
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(2, 4);
@@ -4473,10 +4567,32 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
         UNIT_ASSERT_VALUES_EQUAL(0, firstToken.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(TabletId), firstToken.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(NodeId, firstToken.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(disk.PDiskId, firstToken.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(disk.SlotId, firstToken.GetVSlotId());
+
+        // The persistent buffer of the same VSlot issues a token with the same slot, sequence number and
+        // location. Only the random part tells it apart from the token of the DDisk (they are equal with a
+        // probability of 2^-40), and the DDisk does not accept it.
+        NDDisk::TQueryCredentials pbCreds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        UNIT_ASSERT(pbCreds.ConnectionToken);
+        const NDDisk::TConnectionToken pbToken = *pbCreds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetConnectionIndex(), pbToken.GetConnectionIndex());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetSequenceNo(), pbToken.GetSequenceNo());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetNodeId(), pbToken.GetNodeId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetPDiskId(), pbToken.GetPDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetVSlotId(), pbToken.GetVSlotId());
+        UNIT_ASSERT(firstToken != pbToken);
+
+        NDDisk::TQueryCredentials pbTokenToDDisk = creds;
+        pbTokenToDDisk.ConnectionToken = pbToken;
+        auto pbTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(pbTokenToDDisk, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(pbTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL("invalid connection token", pbTokenRead->Get()->Record.GetErrorReason());
 
         NDDisk::TQueryCredentials corrupted = creds;
         corrupted.ConnectionToken->High ^= 1ull << 32;
@@ -4619,11 +4735,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         //    is issued for the same vector index.
         // 4. Use the new token successfully and reject the preceding token as
         //    stale.
+        // 5. Check that the token issued 255 tokens ago, which has the same
+        //    slot and sequence number as the current one, is a different
+        //    token and is rejected (issue 60318). It has fallen out of the
+        //    bounded history, so only the random part tells the two apart.
+        // 6. Check that every one of the 40 random bits varies over the issued
+        //    tokens, so a narrower random source is detected.
         TTestContext ctx;
         TDiskHandle disk = ctx.CreateDDisk(2, 6);
 
         NDDisk::TQueryCredentials creds = Connect(ctx, disk.ServiceId, 0x1234'5678'9abc'def0, 1);
         ui32 connectionIndex = creds.ConnectionToken->GetConnectionIndex();
+        const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
+        ui64 randomBitsVaried = 0;
         std::optional<NDDisk::TConnectionToken> tokenBeforeWrap;
 
         for (ui32 i = 0; i < 255; ++i) {
@@ -4644,10 +4769,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(connectionIndex, nextToken.GetConnectionIndex());
             UNIT_ASSERT(*creds.ConnectionToken != nextToken);
             creds.ConnectionToken = nextToken;
+            randomBitsVaried |= nextToken.GetRandom() ^ firstToken.GetRandom();
         }
 
         UNIT_ASSERT(tokenBeforeWrap);
         UNIT_ASSERT_VALUES_EQUAL(1, creds.ConnectionToken->GetSequenceNo());
+
+        // 256 tokens were issued: a bit of a uniformly random 40-bit part that does not differ from the first
+        // token in any of them has a probability of 2^-255.
+        UNIT_ASSERT_VALUES_EQUAL((ui64(1) << 40) - 1, randomBitsVaried);
+
+        // Same slot and sequence number as the current token, but not the same token.
+        UNIT_ASSERT(firstToken != *creds.ConnectionToken);
+
+        NDDisk::TQueryCredentials wrappedCreds = creds;
+        wrappedCreds.ConnectionToken = firstToken;
+        auto wrappedTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(wrappedCreds, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(wrappedTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "invalid connection token",
+            wrappedTokenRead->Get()->Record.GetErrorReason()
+        );
 
         auto currentTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
             ctx,

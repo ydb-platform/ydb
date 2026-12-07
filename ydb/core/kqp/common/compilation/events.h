@@ -143,6 +143,8 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     }
 
     TKqpCompileResult::TConstPtr CompileResult;
+    // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
+    std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
     std::optional<TString> ReplayMessage;
 

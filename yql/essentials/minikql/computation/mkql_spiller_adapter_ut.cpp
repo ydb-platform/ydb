@@ -117,7 +117,7 @@ Y_UNIT_TEST_SUITE(TWideUnboxedValuesSpillerAdapterTest) {
 
 Y_UNIT_TEST(TestBasicReadWrite) {
     TScopedAlloc alloc(__LOCATION__);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     TTypeEnvironment env(alloc);
 
@@ -137,7 +137,7 @@ Y_UNIT_TEST(TestBasicReadWrite) {
 Y_UNIT_TEST(TestLargeLimits) {
     TScopedAlloc Alloc(__LOCATION__);
     TTypeEnvironment TypeEnv(Alloc);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     auto holderFactory = THolderFactory(Alloc.Ref(), memInfo);
 
     TMemoryCounters counters;
@@ -156,7 +156,7 @@ Y_UNIT_TEST(TestLargeLimits) {
 Y_UNIT_TEST(TestFrequentMemoryReports) {
     TScopedAlloc Alloc(__LOCATION__);
     TTypeEnvironment TypeEnv(Alloc);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     auto holderFactory = THolderFactory(Alloc.Ref(), memInfo);
 
     TMemoryCounters counters;
@@ -175,7 +175,7 @@ Y_UNIT_TEST(TestFrequentMemoryReports) {
 Y_UNIT_TEST(TestZeroItems) {
     TScopedAlloc Alloc(__LOCATION__);
     TTypeEnvironment TypeEnv(Alloc);
-    TMemoryUsageInfo memInfo("test");
+    TMemoryUsageHolder memInfo("test");
     auto holderFactory = THolderFactory(Alloc.Ref(), memInfo);
 
     TMemoryCounters counters;

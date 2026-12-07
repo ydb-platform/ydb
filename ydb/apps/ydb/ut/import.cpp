@@ -5,6 +5,8 @@
 
 #include <library/cpp/json/json_reader.h>
 
+#include <tuple>
+
 const TString TEST_BUCKET = "test-bucket";
 const TString TEST_S3_ENDPOINT = "https://ydb.s3.local";
 const ui32 DEFAULT_RETRIES = 10;
@@ -467,38 +469,39 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/keep/data_00.csv");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/report/create_view.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/updates/create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 
-        Service<TImportImpl>()
-            .ExpectBucket(TEST_BUCKET)
-            .ExpectS3Endpoint(s3Endpoint)
-            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
-            .ExpectS3AccessKey("test-key")
-            .ExpectS3SecretKey("test-access-key")
-            .ExpectDisableVirtualAddressing(true)
-            .ExpectItem("source/prefix/keep", "/test_database/import-root/keep")
-            .ExpectItem("source/prefix/report", "/test_database/import-root/report")
-            .ExpectItem("source/prefix/updates", "/test_database/import-root/updates")
-            .ExpectItem("source/standalone", "/test_database/import-root/renamed");
+        for (const auto& [database, destination, expected] : {
+                 std::tuple<TString, TString, TString>{GetDatabase(), "/test_database/import-root", "/test_database/import-root"},
+                 {GetDatabase(), "import-root", "/test_database/parent/import-root"},
+                 {"tenant", "import-root", "import-root"}, {"tenant", ".", "."},
+                 {"tenant", "/test_database/import-root/.", "/test_database/import-root"}}) {
+            const TString root = destination == "/test_database/import-root" ? "" : "parent";
+            Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(s3Endpoint)
+                .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectDisableVirtualAddressing(true).ExpectCommonDestinationPath(root)
+                .ExpectItem("source/prefix/keep", expected + "/keep")
+                .ExpectItem("source/prefix/nested/source", expected + "/nested/source")
+                .ExpectItem("source/prefix/report", expected + "/report")
+                .ExpectItem("source/prefix/updates", expected + "/updates")
+                .ExpectItem("source/standalone", "/test_database/import-root/renamed");
 
-        RunCli(
-            {
-                "-v",
-                "-e", GetEndpoint(),
-                "-d", GetDatabase(),
-                "import", "s3",
-                "--bucket", TEST_BUCKET,
-                "--s3-endpoint", s3Endpoint,
-                "--scheme", "http",
-                "--access-key", "test-key",
-                "--secret-key", "test-access-key",
+            TList<TString> args = {"-e", GetEndpoint(), "-d", database, "import", "s3",
+                "--bucket", TEST_BUCKET, "--s3-endpoint", s3Endpoint, "--scheme", "http",
+                "--access-key", "test-key", "--secret-key", "test-access-key",
                 "--use-virtual-addressing", "false",
-                "--item", "src=source/prefix,dst=/test_database/import-root",
-                "--item", "src=source/standalone/,dst=/test_database/import-root/renamed",
-                "--exclude", "skip",
+                "--item", "src=source/prefix,dst=" + destination,
+                "--item", "src=source/standalone/,dst=/test_database/import-root/renamed", "--exclude", "skip"};
+            if (root) {
+                args.insert(args.end(), {"--destination-path", root});
             }
-        );
+            RunCli(args);
+        }
 
         Service<TImportImpl>()
             .ExpectBucket(TEST_BUCKET)

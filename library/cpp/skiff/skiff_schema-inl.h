@@ -34,6 +34,7 @@ inline ESchemaKind GetSchemaKind(EWireType type)
         case EWireType::Double:
         case EWireType::String32:
         case EWireType::StringVar:
+        case EWireType::Utf8Var:
         case EWireType::Yson32:
             return ESchemaKind::Simple;
 

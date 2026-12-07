@@ -79,6 +79,7 @@ PEERDIR(
     ydb/core/node_whiteboard
     ydb/core/persqueue/events
     ydb/core/persqueue/public/describer
+    ydb/core/persqueue/public/mlp
     ydb/core/protos
     ydb/core/quoter/public
     ydb/core/tx/scheme_cache

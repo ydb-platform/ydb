@@ -155,7 +155,7 @@ class TEngineHolder {
 public:
     TEngineHolder()
         : Alloc(__LOCATION__)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
     {
         Alloc.Release();
     }

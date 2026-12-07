@@ -22,6 +22,8 @@
 
 #include <util/string/builder.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NService {
 
 Y_UNIT_TEST_SUITE(ServiceCredentials) {
@@ -1632,6 +1634,127 @@ Y_UNIT_TEST_SUITE(Worker) {
     Y_UNIT_TEST(ReaderRetryBudgetResetsAfterData) {
         CheckReaderRetryLimit(3);
     }
+
+    class TDataEndReader final : public TActor<TDataEndReader> {
+    public:
+        TDataEndReader(const TActorId& edge, TActorId& self)
+            : TActor(&TThis::StateWork)
+            , Edge(edge)
+            , Self(self)
+        {}
+
+    private:
+        void Handle(TEvWorker::TEvHandshake::TPtr& ev) {
+            Self = SelfId();
+            Send(ev->Sender, new TEvWorker::TEvHandshake());
+            Send(ev->Sender, new TEvWorker::TEvReaderStarted(0));
+        }
+
+        void Handle(TEvWorker::TEvPoll::TPtr& ev) {
+            Send(Edge, new TEvWorker::TEvPoll(ev->Get()->SkipCommit));
+        }
+
+        STATEFN(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvWorker::TEvHandshake, Handle);
+                hFunc(TEvWorker::TEvPoll, Handle);
+                IgnoreFunc(TEvWorker::TEvCommit);
+            }
+        }
+
+        const TActorId Edge;
+        TActorId& Self;
+    };
+
+    class TDataEndWriter final : public TActor<TDataEndWriter> {
+    public:
+        TDataEndWriter(const TActorId& edge, TActorId& self)
+            : TActor(&TThis::StateWork)
+            , Edge(edge)
+            , Self(self)
+        {}
+
+    private:
+        void Handle(TEvWorker::TEvHandshake::TPtr& ev) {
+            Self = SelfId();
+            Worker = ev->Sender;
+            Send(Worker, new TEvWorker::TEvHandshake());
+        }
+
+        void Handle(TEvWorker::TEvData::TPtr& ev) {
+            Send(Edge, new TEvWorker::TEvData(ev->Get()->PartitionId, ev->Get()->Source, ev->Get()->Records));
+        }
+
+        void Handle(TEvents::TEvWakeup::TPtr&) {
+            Send(Worker, new TEvWorker::TEvPoll());
+        }
+
+        STATEFN(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvWorker::TEvHandshake, Handle);
+                hFunc(TEvWorker::TEvData, Handle);
+                hFunc(TEvents::TEvWakeup, Handle);
+            }
+        }
+
+        const TActorId Edge;
+        TActorId& Self;
+        TActorId Worker;
+    };
+
+    struct TDataEndSetup {
+        TEnv<> Env{true, ERuntimeMode::Simulated};
+        TActorId Edge;
+        TActorId Reader;
+        TActorId Writer;
+        TActorId Worker;
+
+        TDataEndSetup() {
+            auto& runtime = Env.GetRuntime();
+            Edge = Env.GetSender();
+            Worker = runtime.Register(CreateWorker(Edge,
+                [this] { return new TDataEndReader(Edge, Reader); },
+                [this] { return new TDataEndWriter(Edge, Writer); }));
+            UNIT_ASSERT_C(runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(Edge, TDuration::Seconds(5)),
+                "Reader did not receive the first poll");
+
+            runtime.Send(new IEventHandle(Worker, Reader, new TEvWorker::TEvData(0, "source", {
+                TTopicMessage(0, "first"),
+            })));
+            UNIT_ASSERT_C(runtime.GrabEdgeEventRethrow<TEvWorker::TEvData>(Edge, TDuration::Seconds(5)),
+                "Writer did not receive the data batch");
+        }
+
+        void SendDataEnd() {
+            Env.GetRuntime().Send(new IEventHandle(Worker, Reader, new TEvWorker::TEvDataEnd(0, {}, {1, 2})));
+        }
+    };
+
+    Y_UNIT_TEST(ShouldDelayDataEndWhileWriterAppliesInFlightData) {
+        // given
+        TDataEndSetup s;
+
+        // when
+        s.SendDataEnd();
+
+        // then
+        UNIT_ASSERT(!s.Env.GetRuntime().GrabEdgeEvent<TEvWorker::TEvDataEnd>(s.Edge, TDuration::Seconds(1)));
+    }
+
+    Y_UNIT_TEST(ShouldForwardDataEndWhenWriterPollsAfterInFlightData) {
+        // given
+        TDataEndSetup s;
+        s.SendDataEnd();
+
+        // when
+        s.Env.GetRuntime().Send(new IEventHandle(s.Writer, s.Edge, new TEvents::TEvWakeup()));
+
+        // then
+        const auto dataEnd = s.Env.GetRuntime().GrabEdgeEventRethrow<TEvWorker::TEvDataEnd>(s.Edge, TDuration::Seconds(5));
+        UNIT_ASSERT(dataEnd);
+        UNIT_ASSERT_VALUES_EQUAL(dataEnd->Get()->PartitionId, 0);
+        UNIT_ASSERT_VALUES_EQUAL(dataEnd->Get()->ChildPartitionsIds.size(), 2);
+    }
 }
 
 
@@ -1744,19 +1867,26 @@ public:
         UNIT_ASSERT_C(reports.empty(), "Repeated or older heartbeat must not be forwarded");
     }
 
-    void AssignTxId(ui64 step) {
+    void AssignTxId(ui64 step, std::optional<ui64> beginStep = std::nullopt) {
         auto result = MakeHolder<TEvService::TEvTxIdResult>(42, 1);
         auto* assignment = result->Record.AddVersionTxIds();
         TRowVersion(step, 0).ToProto(assignment->MutableVersion());
+        if (beginStep) {
+            TRowVersion(*beginStep, 0).ToProto(assignment->MutableBegin());
+        }
         assignment->SetTxId(step + 1000);
         Runtime.Send(new IEventHandle(Service, Controller, result.Release()), 0, true);
+    }
+
+    void RequestTxId(const TActorId& actor, ui64 step) {
+        Runtime.Send(new IEventHandle(Service, actor,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)})), 0, true);
     }
 
     void CheckTxId(const TActorId& actor, ui64 step, ui64 assignedStep, bool cached, TStringBuf reason) {
         UNIT_ASSERT(TxIdRequests.empty());
         UNIT_ASSERT(TxIdResults.empty());
-        Runtime.Send(new IEventHandle(Service, actor,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)})), 0, true);
+        RequestTxId(actor, step);
         Runtime.WaitFor("tx-id response or controller request", [&] {
             return !TxIdRequests.empty() || !TxIdResults.empty();
         }, TDuration::Seconds(30));
@@ -1775,6 +1905,31 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersions(0)), TRowVersion(step, 0));
         }
         TxIdResults.clear();
+        TxIdRequests.clear();
+    }
+
+    void CheckTxIdResults(const THashMap<TActorId, ui64>& assignedSteps) {
+        Runtime.WaitFor("tx-id results", [&] {
+            return TxIdResults.size() == assignedSteps.size();
+        }, TDuration::Seconds(30));
+        for (const auto& ev : TxIdResults) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.VersionTxIdsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersionTxIds(0).GetVersion()),
+                TRowVersion(assignedSteps.at(ev->GetRecipientRewrite()), 0));
+        }
+        TxIdResults.clear();
+    }
+
+    void CheckTxIdRequest(ui64 step) {
+        Runtime.WaitFor("tx-id response or controller request", [&] {
+            return !TxIdRequests.empty() || !TxIdResults.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(TxIdResults.size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TxIdRequests.size(), 1);
+        const auto& record = TxIdRequests.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.VersionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersions(0)), TRowVersion(step, 0));
         TxIdRequests.clear();
     }
 };
@@ -1898,6 +2053,37 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         fixture.Heartbeat(third, 100);
         fixture.CheckTxId(third, 140, 150, false,
             "Stopping before the first heartbeat corrupted subsequent heartbeat quorum");
+    }
+
+    Y_UNIT_TEST(ShouldKeepEarlierVersionWaitingWhenLaterIntervalIsAssignedFirst) {
+        // given
+        TServiceFixture fixture;
+        const auto ahead = fixture.Add(1);
+        const auto behind = fixture.Add(2);
+        fixture.CheckTxId(ahead, 75, 80, false, "The later interval must be requested from the controller");
+        fixture.CheckTxId(behind, 25, 30, false, "The earlier interval must be requested from the controller");
+        fixture.AssignTxId(80, 70);
+
+        // when
+        fixture.AssignTxId(30, 20);
+
+        // then
+        fixture.CheckTxIdResults({{ahead, 80}, {behind, 30}});
+    }
+
+    Y_UNIT_TEST(ShouldRequestControllerWhenCachedIntervalStartsAfterVersion) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.CheckTxId(worker, 75, 80, false, "The interval must be requested from the controller");
+        fixture.AssignTxId(80, 70);
+        fixture.CheckTxIdResults({{worker, 80}});
+
+        // when
+        fixture.RequestTxId(worker, 65);
+
+        // then
+        fixture.CheckTxIdRequest(65);
     }
 }
 

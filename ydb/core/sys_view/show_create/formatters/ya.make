@@ -14,13 +14,18 @@ PEERDIR(
     library/cpp/protobuf/interop
     ydb/core/base
     ydb/core/tx/columnshard/engines/storage/indexes/helper
+    ydb/core/formats/arrow
     ydb/core/formats/arrow/serializer
+    ydb/core/scheme
+    ydb/core/scheme_types
+    ydb/core/tx/columnshard/engines/scheme/defaults/common
     ydb/core/kqp/gateway/behaviour/streaming_query/common
     ydb/core/protos
     ydb/core/tx/columnshard/engines/scheme/defaults/protos
     ydb/core/tx/sequenceproxy
     ydb/core/ydb_convert
     ydb/library/formats/arrow/protos
+    ydb/library/sql_identifier
     ydb/library/yql/providers/pq/proto
     ydb/public/api/protos
     ydb/public/lib/json_value
@@ -28,6 +33,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/types
     yql/essentials/ast
     yql/essentials/minikql
+    yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
     yql/essentials/public/issue
     yql/essentials/public/udf
     yql/essentials/sql/settings

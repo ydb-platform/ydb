@@ -12,16 +12,7 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////////
         TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
                 const THullCtxPtr &hullCtx) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this);
-        }
-
-        TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
-                const THullCtxPtr &hullCtx,
-                ui64 firstTabletId,
-                ui64 lastTabletId,
-                int debugLevel) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this,
-                firstTabletId, lastTabletId, debugLevel);
+            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, MemViewSnap);
         }
 
         /////////////////////////////////////////////////////////////////////////////////////////////
@@ -32,7 +23,6 @@ namespace NKikimr {
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
                 settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
         {}
 
@@ -45,7 +35,6 @@ namespace NKikimr {
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
                 settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
         {}
 
@@ -90,12 +79,16 @@ namespace NKikimr {
             }
         }
 
-        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *as) {
-            return TBarriersDsSnapshot(TBase::GetSnapshot(as), MemView->GetSnapshot());
+        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *) {
+            return GetIndexSnapshot();
         }
 
         TBarriersDsSnapshot TBarriersDs::GetIndexSnapshot() {
-            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), MemView->GetSnapshot());
+            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), GetMemViewSnapshot());
+        }
+
+        TMemViewSnap TBarriersDs::GetMemViewSnapshot() {
+            return MemView->GetSnapshot();
         }
 
         void TBarriersDs::BuildMemView() {

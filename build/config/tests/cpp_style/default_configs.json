@@ -1,3 +1,4 @@
 {
-    "clang_format": "build/config/tests/cpp_style/.clang-format"
+    "clang_format": "build/config/tests/cpp_style/.clang-format",
+    "strictfmt": "build/config/tests/cpp_style/.cpp-format"
 }

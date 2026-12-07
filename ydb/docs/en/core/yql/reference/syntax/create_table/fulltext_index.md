@@ -8,7 +8,7 @@ CREATE TABLE `<table_name>` (
     INDEX `<index_name>`
         GLOBAL
         [SYNC]
-        USING fulltext_plain | fulltext_relevance
+        USING { fulltext_plain | fulltext_relevance }
         ON ( [<prefix_columns>,] <text_column> )
         [COVER ( <cover_columns> )]
         WITH ( <parameter_name> = <parameter_value>[, ...])

@@ -128,7 +128,7 @@ namespace NKikimr::NBlobDepot {
                 RunLoadSuccessorTx(accounting, tx);
             }
             Self->Data->OnLoadComplete();
-        }));
+        }, NKikimrBlobDepot::TXTYPE_DATA_LOAD));
     }
 
     TData::ELoadTrashResult TData::LoadTrash(NTabletFlatExecutor::TTransactionContext& txc, TString& from, bool& progress) {
@@ -316,7 +316,7 @@ namespace NKikimr::NBlobDepot {
             const auto result = RunLoadTrashLoop(tx, accounting, TrashLoadFrom);
             FinishLoadTx(accounting, tx);
             OnLoadTrashBatchComplete(result);
-        }));
+        }, NKikimrBlobDepot::TXTYPE_DATA_LOAD));
         return true;
     }
 

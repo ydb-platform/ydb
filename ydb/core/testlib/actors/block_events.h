@@ -37,8 +37,8 @@ namespace NActors {
                 ui32 nodeId = ev->GetRecipientRewrite().NodeId();
                 ui32 nodeIdx = nodeId - Runtime.GetFirstNodeId();
                 Cerr << "... unblocking " << (ev->HasEvent() ? TypeName(*ev->GetBase()) : TypeName<TEvType>())
-                    << " from " << Runtime.FindActorName(ev->Sender)
-                    << " to " << Runtime.FindActorName(ev->GetRecipientRewrite())
+                    << " from " << DescribeActor(ev->Sender)
+                    << " to " << DescribeActor(ev->GetRecipientRewrite())
                     << Endl;
                 Runtime.Send(ev.Release(), nodeIdx, /* viaActorSystem */ true);
                 this->pop_front();
@@ -59,6 +59,13 @@ namespace NActors {
         }
 
     private:
+        TString DescribeActor(const TActorId& actorId) const {
+            if (!actorId.NodeId()) {
+                return actorId.ToString();
+            }
+            return TString(Runtime.FindActorName(actorId));
+        }
+
         void Process(typename TEvType::TPtr& ev) {
             IEventHandle* ptr = ev.Get();
             auto it = UnblockedOnce.find(ptr);
@@ -72,8 +79,8 @@ namespace NActors {
             }
 
             Cerr << "... blocking " << (ev->HasEvent() ? TypeName(*ev->GetBase()) : TypeName<TEvType>())
-                << " from " << Runtime.FindActorName(ev->Sender)
-                << " to " << Runtime.FindActorName(ev->GetRecipientRewrite())
+                << " from " << DescribeActor(ev->Sender)
+                << " to " << DescribeActor(ev->GetRecipientRewrite())
                 << " cookie " << ptr->Cookie
                 << Endl;
             this->emplace_back(std::move(ev));

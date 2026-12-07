@@ -15,6 +15,7 @@ TEST_SRCS(
     kikimr_config.py
     test_all_tablets_alive_liveness_warden.py
     test_bs_config_invoke.py
+    test_bind_storage_pools.py
 )
 
 END()

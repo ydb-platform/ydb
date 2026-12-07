@@ -949,6 +949,29 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(found.GetResultSet(1)), "[[1u]]");
     }
 
+    Y_UNIT_TEST(HnswInlineBit8Upsert) {
+        TKikimrRunner kikimr{TKikimrSettings().SetEnableHnswIndex(true)};
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/BitHnsw` (
+                id Uint64 NOT NULL,
+                emb String,
+                PRIMARY KEY(id),
+                INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=bit,
+                          vector_dimension=8, levels=1, clusters=4)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto inserted = ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/BitHnsw` (id, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringBit(
+                    [0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f]), "BitVector"));
+        )");
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST(HnswLegacyInlineIndexRoutesWithoutCentroid) {
         NKikimrConfig::TFeatureFlags flags;
         flags.SetEnableAccessToIndexImplTables(true);
@@ -1376,6 +1399,17 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         )");
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), R"([[2u;["kept"]]])");
+        const TString coveredQuery = R"(
+            PRAGMA ydb.EnableOrderPreservingLookupJoin = "true";
+            SELECT id FROM Frozen VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([0.0f, 0.0f])) LIMIT 1;
+        )";
+        const auto explain = session.ExplainDataQuery(coveredQuery).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(explain.GetAst(), "KqpCnVectorSearch");
+        const auto covered = ExecuteDataQuery(session, coveredQuery);
+        UNIT_ASSERT_C(covered.IsSuccess(), covered.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(covered.GetResultSet(0)), "[[2u]]");
         const auto partitions = ExecuteDataQuery(session, R"(
             PRAGMA kikimr.EnableSystemColumns = "true";
             SELECT _yql_partition_id FROM Frozen VIEW idx

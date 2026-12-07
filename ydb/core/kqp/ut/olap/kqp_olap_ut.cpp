@@ -2986,6 +2986,50 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
+    Y_UNIT_TEST(LargeLimitThroughOlapProjection) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto res = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LargeLimitProj` (
+                a Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                PRIMARY KEY(a)
+            )
+            PARTITION BY HASH(a)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto inserted = querySession.ExecuteQuery(R"(
+            INSERT INTO `/Root/LargeLimitProj` (a, name, jsonDoc) VALUES
+                (1, 'foo', JsonDocument('{"file":"aa","name":"red"}')),
+                (2, 'foo', JsonDocument('{"file":"aa","name":"blue"}'));
+        )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        auto selected = querySession.ExecuteQuery(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
+            SELECT a,
+                JSON_VALUE(jsonDoc, "$.file") AS file,
+                JSON_VALUE(jsonDoc, "$.name") AS label
+            FROM `/Root/LargeLimitProj`
+            WHERE name = 'foo'
+                AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+            LIMIT 4294967297;
+        )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(selected.IsSuccess(), selected.GetIssues().ToString());
+        CompareYsonUnordered(
+            R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+            FormatResultSetYson(selected.GetResultSet(0)));
+    }
+
     // Unit tests for datetime pushdowns in query service
     Y_UNIT_TEST(PredicatePushdown_Datetime_QS) {
         auto settings = TKikimrSettings()

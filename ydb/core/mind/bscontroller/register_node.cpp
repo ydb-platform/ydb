@@ -485,7 +485,7 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
 
                 SerializeGroupInfo(serviceSetProto->AddGroups(), *group, info, scopeId);
             } else if (nodeId) {
-                // The group is published when its BlobDepot becomes ready.
+                // Publish the group once its BlobDepot setup succeeds or fails.
                 group->WaitingNodes.insert(nodeId);
                 GetNode(nodeId).WaitingForGroups.insert(group->ID);
             }

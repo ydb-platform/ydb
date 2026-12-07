@@ -28,11 +28,7 @@ namespace NKikimr::NBsController {
             maxPoolId = Max(maxPoolId, id);
         }
         if (!storagePoolId) {
-            for (const auto& [id, pool] : pools) {
-                if (pool.BackupPileName && pool.Name == cmd.GetName()) {
-                    throw TExError() << "storage pool name belongs to a backup infrastructure pool";
-                }
-            }
+            CheckStoragePoolName(cmd.GetName(), false);
             storagePoolId = maxPoolId + 1;
         }
 

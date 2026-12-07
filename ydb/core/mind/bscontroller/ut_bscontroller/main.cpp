@@ -3375,6 +3375,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         TEnvironmentSetup env(2, 1);
         TFinalizer finalizer(env);
         env.SetupRuntime(env.NodeCount, env.DataCenterCount);
+        env.Runtime->GetAppData().DomainsInfo->AddHive(MakeDefaultHiveID());
         env.SetupStorage();
 
         auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
@@ -3416,8 +3417,9 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         NKikimrBlobStorage::TConfigRequest request;
         request.SetIgnoreGroupReserve(true);
         env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, nodes, request);
-        auto defineBackupPool = [&](ui64 id, const TString& name, ui32 groups) {
-            env.DefineStoragePool(1, id, name, groups, NKikimrBlobStorage::ROT, {}, request, "none");
+        auto defineBackupPool = [&](ui64 id, const TString& name, ui32 groups,
+                NKikimrBlobStorage::EPDiskType type = NKikimrBlobStorage::ROT) {
+            env.DefineStoragePool(1, id, name, groups, type, {}, request, "none");
             request.MutableCommand()->rbegin()->MutableDefineStoragePool()->SetBackupPileName("backup");
         };
         defineBackupPool(1, "channels", 1);
@@ -3440,6 +3442,21 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
 
         const auto before = FetchBaseConfig(&env);
         UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        const auto slot = FindVSlot(before, before.GetGroup(0).GetVSlotId(0));
+        auto checkRefused = [&](NKikimrBlobStorage::TConfigRequest change) {
+            change.SetIgnoreGroupFailModelChecks(true);
+            const auto result = env.Invoke(change);
+            UNIT_ASSERT_C(!result.GetSuccess(), result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorDescription(), "unable to restore its data");
+        };
+        NKikimrBlobStorage::TConfigRequest wipe;
+        auto* cmd = wipe.AddCommand()->MutableWipeVDisk();
+        cmd->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+        VDiskIDFromVDiskID(TVDiskID(slot.GetGroupId(), slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
+            slot.GetFailDomainIdx(), slot.GetVDiskIdx()), cmd->MutableVDiskId());
+        checkRefused(std::move(wipe));
+        checkRefused(MakeReassignRequest(slot, slot.GetGroupGeneration()));
+
         request.Clear();
         request.SetRollback(true);
         auto proposed = *config;
@@ -3466,14 +3483,35 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         defineBackupPool(3, "unreferenced", 1);
         response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(FetchBaseConfig(&env).GroupSize(), 1);
         request.Clear();
         remove = request.AddCommand()->MutableDeleteStoragePool();
         remove->SetBoxId(1);
         remove->SetStoragePoolId(3);
         remove->SetItemConfigGeneration(1);
         response = env.Invoke(request);
-        UNIT_ASSERT(!response.GetSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "still in use");
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+#if !defined(_win_) && !defined(KIKIMR_DISABLE_S3_OPS)
+        // A pool staged while inactive must not prevent provisioning if no channel uses it and no disk matches it.
+        request.Clear();
+        request.MutableStorageConfig()->PackFrom(proposed);
+        defineBackupPool(4, "staged", 1, NKikimrBlobStorage::SSD);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        auto validate = MakeHolder<TEvBlobStorage::TEvControllerDistconfRequest>();
+        validate->Record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateAddBridgePile);
+        bridge->Piles[1].BridgePileId.CopyToProto(&validate->Record,
+            &NKikimrBlobStorage::TEvControllerDistconfRequest::SetBridgePileId);
+        proposed.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        validate->Record.MutableStorageConfig()->PackFrom(proposed);
+        const auto edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, validate.Release(), env.NodeId, GetPipeConfigWithRetries());
+        const auto validated = env.Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerDistconfResponse>(edge);
+        const auto& result = validated->Get()->Record;
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvControllerDistconfResponse::OK, result.DebugString());
+#endif
     }
 
     Y_UNIT_TEST(BackupMemberReportsSizeInUnitsWithoutAConnectedPhysicalMember) {

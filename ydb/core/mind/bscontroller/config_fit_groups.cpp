@@ -84,6 +84,12 @@ namespace NKikimr {
                 }
             }
 
+            bool CanAllocatePhysicalPart(TBridgePileId pileId) const {
+                const auto* pile = State.BridgeInfo->GetPile(pileId);
+                return pile->Type != NKikimrBridge::BACKUP && pile->State != NKikimrBridge::TClusterState::INACTIVE &&
+                    !State.Self.IsBridgePileBeingRemoved(pileId) && !State.Self.IsBridgePileAwaitingParts(pileId);
+            }
+
             void CheckReserve(ui32 total, ui32 min, ui32 part) {
                 auto check = [&](TBridgePileId pileId) {
                     SelectPile(pileId);
@@ -100,10 +106,7 @@ namespace NKikimr {
                 };
                 if (StoragePool.BridgeMode && State.BridgeInfo) {
                     State.BridgeInfo->ForEachPile([&](TBridgePileId pileId) {
-                        if (State.BridgeInfo->GetPile(pileId)->Type != NKikimrBridge::BACKUP
-                                && State.BridgeInfo->GetPile(pileId)->State != NKikimrBridge::TClusterState::INACTIVE
-                                && !State.Self.IsBridgePileBeingRemoved(pileId)
-                                && !State.Self.IsBridgePileAwaitingParts(pileId)) {
+                        if (CanAllocatePhysicalPart(pileId)) {
                             check(pileId);
                         }
                     });
@@ -143,18 +146,8 @@ namespace NKikimr {
             // one again when the original pile is the only one left. Groups of the cluster bridged from the very
             // beginning with several piles have no implicit pile, and get separate bridge proxy groups.
             TBridgePileId GetInlinePileIdForNewGroup() const {
-                const auto& bridgeInfo = State.BridgeInfo;
-                const TBridgePileId pileId = NBridge::GetImplicitPileId(bridgeInfo.get());
-                if (!pileId) {
-                    return {};
-                }
-                const auto *pile = bridgeInfo->GetPile(pileId);
-                if (pile->Type == NKikimrBridge::BACKUP || pile->State == NKikimrBridge::TClusterState::INACTIVE ||
-                        State.Self.IsBridgePileBeingRemoved(pileId) ||
-                        State.Self.IsBridgePileAwaitingParts(pileId)) {
-                    return {}; // the group gets no part in this pile
-                }
-                return pileId;
+                const auto pileId = NBridge::GetImplicitPileId(State.BridgeInfo.get());
+                return pileId && CanAllocatePhysicalPart(pileId) ? pileId : TBridgePileId();
             }
 
             void CreateGroup() {
@@ -1061,13 +1054,14 @@ namespace NKikimr {
 
                 if (storagePool.BackupPileName) {
                     const auto *pile = storagePool.GetBackupPile(state.BridgeInfo.get());
-                    if (!pile || !state.StorageConfig || NBridge::GetPileState(state.StorageConfig->GetClusterState(),
-                            pile->BridgePileId) == NKikimrBridge::TClusterState::INACTIVE ||
+                    if (!pile || !storagePool.ProvidesBackupChannels(*pile) || !state.StorageConfig ||
+                            NBridge::GetPileState(state.StorageConfig->GetClusterState(), pile->BridgePileId) ==
+                                NKikimrBridge::TClusterState::INACTIVE ||
                             state.Self.IsBridgePileBeingRemoved(pile->BridgePileId)) {
                         if (!createNewGroups) {
                             throw TExError() << "cannot fit individual groups in dormant backup storage pool " << storagePool.Name;
                         }
-                        continue; // keep desired capacity in the pool definition until the pile is provisioned
+                        continue; // allocate capacity when the provisioned pile needs this pool for its channels
                     }
                 }
                 if (createNewGroups) {

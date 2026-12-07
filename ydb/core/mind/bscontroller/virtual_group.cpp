@@ -1068,10 +1068,8 @@ namespace NKikimr::NBsController {
                 group.NeedAlter = false;
                 if (group.IsBackupPileMember()) {
                     group.BackupAppliedRevision = group.BackupDesiredRevision;
-                    state.Callbacks.push_back([&self = state.Self] {
-                        self.RecheckUnsyncedBridgePiles = true;
-                        self.CheckUnsyncedBridgePiles();
-                        self.ProcessSyncers();
+                    state.Callbacks.push_back([&self = state.Self, id = group.ID, pileId = group.BridgePileId] {
+                        self.OnBackupPileMemberReady(id, pileId);
                     });
                 }
                 if (group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING) {
@@ -1230,17 +1228,20 @@ namespace NKikimr::NBsController {
             const auto* prev = base && base->second->IsBackupPileMember() ? base->second.Get() : nullptr;
             const auto* cur = overlay->second && overlay->second->IsBackupPileMember() ? overlay->second.Get() : nullptr;
             if ((prev || cur) && (!prev || !cur || prev->BridgePileId != cur->BridgePileId ||
-                    prev->BackupDesiredRevision != cur->BackupDesiredRevision || prev->BackupAppliedRevision != cur->BackupAppliedRevision)) {
+                    prev->BackupDesiredRevision != cur->BackupDesiredRevision || prev->BackupAppliedRevision != cur->BackupAppliedRevision ||
+                    prev->IsBackupPileMemberAwaitingConfig() != cur->IsBackupPileMemberAwaitingConfig())) {
                 if (prev) {
                     auto it = BackupPileConfigs.find(prev->BridgePileId);
                     Y_ABORT_UNLESS(it != BackupPileConfigs.end());
-                    it->second.Remove(prev->ID, prev->BackupDesiredRevision.GetOrElse(0), prev->BackupAppliedRevision);
+                    it->second.Remove(prev->ID, prev->BackupDesiredRevision.GetOrElse(0),
+                        prev->BackupAppliedRevision, prev->IsBackupPileMemberAwaitingConfig());
                     if (it->second.Empty()) {
                         BackupPileConfigs.erase(it);
                     }
                 }
                 if (cur) {
-                    BackupPileConfigs[cur->BridgePileId].Add(cur->ID, cur->BackupDesiredRevision.GetOrElse(0), cur->BackupAppliedRevision);
+                    BackupPileConfigs[cur->BridgePileId].Add(cur->ID, cur->BackupDesiredRevision.GetOrElse(0),
+                        cur->BackupAppliedRevision, cur->IsBackupPileMemberAwaitingConfig());
                 }
                 rolloutChanged = true;
             }

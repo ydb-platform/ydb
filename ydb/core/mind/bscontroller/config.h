@@ -314,9 +314,10 @@ namespace NKikimr {
 
             void CheckConsistency() const;
 
-            // refuse the change of VDisks of the part of the bridged group that leaves the part unable to restore its
-            // data from its pile, when the pile takes part in data quorum; dataless are VDisks having no full data after
-            // the change
+            void CheckStoragePoolName(const TString& name, bool forBackupPile) const;
+
+            // Protect bridged parts and backup channel groups while their pile participates in data quorum.
+            // Dataless includes every VDisk that may lack data after the change.
             void CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const;
 

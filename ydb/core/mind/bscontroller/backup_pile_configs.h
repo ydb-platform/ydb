@@ -16,20 +16,27 @@ namespace NKikimr::NBsController {
         TMembers Applied;
         TMembers Unapplied;
         size_t Reconfiguring = 0; // excludes initial provisioning
+        size_t AwaitingConfig = 0; // includes group generation changes at the same revision
 
     public:
-        void Add(TGroupId id, ui64 desired, TMaybe<ui64> applied) {
+        void Add(TGroupId id, ui64 desired, TMaybe<ui64> applied, bool awaitingConfig) {
             (applied == desired ? Applied : Unapplied).emplace(desired, id);
             Reconfiguring += applied && *applied != desired;
+            AwaitingConfig += awaitingConfig;
         }
 
-        void Remove(TGroupId id, ui64 desired, TMaybe<ui64> applied) {
+        void Remove(TGroupId id, ui64 desired, TMaybe<ui64> applied, bool awaitingConfig) {
             (applied == desired ? Applied : Unapplied).erase({desired, id});
             Reconfiguring -= applied && *applied != desired;
+            AwaitingConfig -= awaitingConfig;
         }
 
         bool Empty() const {
             return Applied.empty() && Unapplied.empty();
+        }
+
+        bool AllReady() const {
+            return !AwaitingConfig;
         }
 
         bool HasUpdates(ui64 revision) const {

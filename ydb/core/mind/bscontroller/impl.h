@@ -1023,8 +1023,9 @@ public:
             return IsBridgePileOnly() && VirtualGroupState.Defined();
         }
 
-        bool IsBackupPileMemberReady() const {
-            return VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::WORKING && !NeedAlter.GetOrElse(false);
+        bool IsBackupPileMemberAwaitingConfig() const {
+            return IsBackupPileMember() && (VirtualGroupState != NKikimrBlobStorage::EVirtualGroupState::WORKING ||
+                NeedAlter.GetOrElse(false));
         }
 
         bool IsDecommitted() const {
@@ -1457,6 +1458,8 @@ public:
             const auto* pile = BackupPileName && bridge ? bridge->ResolvePile(*BackupPileName) : nullptr;
             return pile && pile->Type == NKikimrBridge::BACKUP ? pile : nullptr;
         }
+
+        bool ProvidesBackupChannels(const TBridgeInfo::TPile& pile) const;
 
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
@@ -2543,9 +2546,9 @@ private:
     void AddBridgeGroupParts(TConfigState& state, const std::vector<TBridgeGroupPart>& parts,
         std::vector<std::tuple<TGroupId, TGroupId>> *added, std::set<TBridgePileId> validatedBackupPiles = {});
 
-    // delete the part in the pile of every bridged group (inline pile keeps serving as bridge proxy group only); every
-    // group having VDisks in the pile has to be such part, as its data is lost otherwise; returns the number of bridged
-    // groups that have lost their part
+    // Remove bridged parts and their dedicated backup infrastructure. Inline groups keep serving as bridge proxies.
+    // Backing pools retain their requested capacity. VDisks from unrelated groups prevent removal.
+    // Returns the number of bridged groups that lost their part.
     size_t RemoveBridgePileGroups(TConfigState& state, TBridgePileId pileId);
 
     // make bridged pools and groups ordinary ones when the bridged cluster is being rolled back: the pile is the only one
@@ -2659,7 +2662,8 @@ private:
     void CheckSyncerDisconnectedNodes();
 
     void EnqueueSyncer(TSyncerState& syncerState);
-    void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {});
+    void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
+    void OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId);
     void SendSyncersToNodes(const THashSet<TNodeId>& nodeIds);
     bool IsNodeHostingSyncers(TNodeId nodeId) const;
     void UpdateBridgeSyncNodeRates(const THashSet<TNodeId>& nodesToUpdate);
@@ -2906,7 +2910,8 @@ public:
         for (const auto& [groupId, group] : GroupMap) {
             UpdateGroupStateActor(groupId);
             if (group->IsBackupPileMember()) {
-                BackupPileConfigs[group->BridgePileId].Add(groupId, group->BackupDesiredRevision.GetOrElse(0), group->BackupAppliedRevision);
+                BackupPileConfigs[group->BridgePileId].Add(groupId, group->BackupDesiredRevision.GetOrElse(0),
+                    group->BackupAppliedRevision, group->IsBackupPileMemberAwaitingConfig());
             }
         }
         Loaded = true;

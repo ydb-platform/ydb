@@ -26,6 +26,12 @@ namespace NKikimr::NBsController {
         }
     }
 
+    bool TBlobStorageController::TStoragePoolInfo::ProvidesBackupChannels(const TBridgeInfo::TPile& pile) const {
+        return std::ranges::any_of(pile.Backup.GetChannelProfiles(), [&](const auto& profile) {
+            return profile.GetStoragePoolName() == Name;
+        });
+    }
+
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::ResolveStoragePoolForPile(
             const TBoxStoragePoolId& id, const TStoragePoolInfo& pool, TBridgePileId pileId,
             const TBridgeInfo *bridgeInfo, const TStoragePoolPileOverrideRules *rules) {
@@ -109,6 +115,14 @@ namespace NKikimr::NBsController {
             return TStringBuilder() << "invalid storage pool pile override: " << ex.what();
         }
         return std::nullopt;
+    }
+
+    void TBlobStorageController::TConfigState::CheckStoragePoolName(const TString& name, bool forBackupPile) const {
+        for (const auto& [id, pool] : StoragePools.Get()) {
+            if (pool.Name == name && (forBackupPile || pool.BackupPileName)) {
+                throw TExError() << "a backup infrastructure pool requires a unique storage pool name: " << name;
+            }
+        }
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TDefineStoragePool& cmd, TStatus& status) {
@@ -212,11 +226,7 @@ namespace NKikimr::NBsController {
             throw TExError() << "unknown backup pile " << *backupPileName;
         }
         if (!existing || current->second.Name != storagePool.Name) {
-            for (const auto& [otherId, other] : StoragePools.Get()) {
-                if (other.Name == storagePool.Name && (backupPileName || other.BackupPileName)) {
-                    throw TExError() << "a backup infrastructure pool requires a unique storage pool name";
-                }
-            }
+            CheckStoragePoolName(storagePool.Name, backupPileName.Defined());
         }
 
         if (cmd.HasGeometry()) {
@@ -384,10 +394,7 @@ namespace NKikimr::NBsController {
 
         if (const auto* pile = it->second.GetBackupPile(BridgeInfo.get());
                 pile && pile->State != NKikimrBridge::TClusterState::INACTIVE) {
-            const auto& profiles = pile->Backup.GetChannelProfiles();
-            if (!groups.empty() || std::ranges::any_of(profiles, [&](const auto& profile) {
-                    return profile.GetStoragePoolName() == it->second.Name;
-                })) {
+            if (!groups.empty() || it->second.ProvidesBackupChannels(*pile)) {
                 throw TExError() << "backup infrastructure pool is still in use by pile " << pile->Name;
             }
         }
@@ -655,7 +662,7 @@ namespace NKikimr::NBsController {
                 throw TExError() << "GroupId# " << group.ID << " part in pile " << pile->Name << " is not synchronized";
             } else if (const auto* member = pile->Type == NKikimrBridge::BACKUP
                     ? Groups.Find(TGroupId::FromValue(part->GetGroupId())) : nullptr;
-                    member && member->IsBackupPileMember() && !member->IsBackupPileMemberReady()) {
+                    member && member->IsBackupPileMemberAwaitingConfig()) {
                 throw TExError() << "GroupId# " << group.ID << " backup member in " << pile->Name
                     << " is waiting for BlobDepot configuration";
             } else if (pileId == authorityPileId && !state.GetAuthorityPileId()) {

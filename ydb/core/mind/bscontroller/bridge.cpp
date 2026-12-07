@@ -35,14 +35,11 @@ public:
             if (unsyncedBridgePileId == pendingOperationPileId) {
                 continue; // groups don't have all their parts in this pile yet
             }
-            bool somethingUnsynced = false;
+            const auto members = Self->BackupPileConfigs.find(unsyncedBridgePileId);
+            bool somethingUnsynced = members != Self->BackupPileConfigs.end() && !members->second.AllReady();
 
             // find all bridged groups and check their sync states
             State->Groups.ForEach([&](TGroupId groupId, const TGroupInfo& groupInfo) {
-                if (groupInfo.IsBackupPileMember() && groupInfo.BridgePileId == unsyncedBridgePileId &&
-                        !groupInfo.IsBackupPileMemberReady()) {
-                    somethingUnsynced = true;
-                }
                 if (!groupInfo.BridgeGroupInfo) {
                     return; // this is not a bridge proxy group
                 }
@@ -1749,7 +1746,20 @@ void TBlobStorageController::HandleRetrySyncers() {
     ProcessSyncers();
 }
 
-void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
+void TBlobStorageController::OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId) {
+    if (auto it = TargetGroupToSyncerState.find(groupId); it != TargetGroupToSyncerState.end() && !it->second.Empty()) {
+        ProcessSyncers({}, &it->second);
+    }
+    const auto members = BackupPileConfigs.find(pileId);
+    if (members != BackupPileConfigs.end() && members->second.AllReady()) {
+        if (const auto* sync = FindPileSyncState(pileId); sync && sync->GetUnsyncedBSC()) {
+            RecheckUnsyncedBridgePiles = true;
+            CheckUnsyncedBridgePiles();
+        }
+    }
+}
+
+void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSyncerState *only) {
     const TMonotonic now = TActivationContext::Monotonic();
     if (now < LoadedAt + SyncerReportingTime) {
         // give nodes some time to connect to BSC and report their syncers: until then BSC doesn't know how many of them
@@ -1777,7 +1787,9 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
     TMonotonic retryAt = TMonotonic::Max();
     // groups being made fully bridged ones take the slots left by the piles getting back, which regain redundancy
     for (const bool upgradePass : {false, true}) {
-        for (auto it = SyncersRequiringAction.begin(); it != SyncersRequiringAction.end(); ) {
+        auto it = only ? decltype(SyncersRequiringAction)::TIterator(only) : SyncersRequiringAction.begin();
+        const auto end = only ? std::next(it) : SyncersRequiringAction.end();
+        for (; it != end; ) {
             TSyncerState& syncerState = *it++;
 
             if (limitReached() && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
@@ -1844,7 +1856,7 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
                     continue;
                 }
                 const auto* target = FindGroup(targetGroupId);
-                if (target && target->IsBackupPileMember() && !target->IsBackupPileMemberReady()) {
+                if (target && target->IsBackupPileMemberAwaitingConfig()) {
                     continue; // wait for the depot to fence writers using the previous generation
                 }
                 if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {

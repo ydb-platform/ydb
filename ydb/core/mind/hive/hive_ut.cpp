@@ -12679,7 +12679,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             Observer = Runtime.AddObserver<TEvNodeWardenStorageConfig>([this](auto&& ev) {
                 if (!IgnoreActors.contains(ev->Recipient)) {
                     auto pile = (ev->Sender.NodeId() - Runtime.GetNodeId(0)) % 2;
-                    ev->Get()->BridgeInfo = BridgeInfos[pile];
+                    const auto& info = BridgeInfos[pile];
+                    ev->Get()->BridgeInfo = info;
+                    if (info->Piles[1].Type == NKikimrBridge::BACKUP) {
+                        const auto& recipient = ev->GetRecipientRewrite();
+                        const auto* actor = recipient.NodeId() ? Runtime.FindActor(recipient) : nullptr;
+                        if (!actor || actor->GetActivityType() != NKikimrServices::TActivity::HIVE_ACTOR) {
+                            // Only Hive uses backup placement. The fixture has two regular physical storage piles.
+                            auto physical = std::make_shared<TBridgeInfo>();
+                            physical->Piles = info->Piles;
+                            physical->Piles[1].Type = NKikimrBridge::REGULAR;
+                            SetPilePointers(*physical, pile);
+                            ev->Get()->BridgeInfo = std::move(physical);
+                        }
+                    }
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
             });

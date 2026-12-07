@@ -1153,7 +1153,17 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::TConfigState::CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const {
-            if (!group.BridgePileId || !group.BridgeProxyGroupId || !BridgeInfo) {
+            if (!BridgeInfo) {
+                return;
+            }
+            if (!group.BridgePileId || !group.BridgeProxyGroupId) {
+                const auto& pool = StoragePools.Get().at(group.StoragePoolId);
+                if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
+                        NBridge::PileStateTraits(pile->State).RequiresDataQuorum &&
+                        !group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+                    throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
+                        << "', the change would leave it unable to restore its data from its pile";
+                }
                 return;
             }
             // The part of the pile taking part in data quorum keeps its sync stage, and the pile its state, whatever

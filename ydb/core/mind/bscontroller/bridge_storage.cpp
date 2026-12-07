@@ -228,7 +228,7 @@ namespace NKikimr::NBsController {
             const auto partId = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
             if (copy.State == NKikimrBridge::SYNCED && TGroupID(partId).ConfigurationType() == EGroupConfigurationType::Virtual) {
                 const auto member = GroupLookup.find(partId);
-                if (member != GroupLookup.end() && member->second->IsBackupPileMember() && !member->second->IsBackupPileMemberReady()) {
+                if (member != GroupLookup.end() && member->second->IsBackupPileMemberAwaitingConfig()) {
                     copy.State = NKikimrBridge::PENDING;
                 }
             }

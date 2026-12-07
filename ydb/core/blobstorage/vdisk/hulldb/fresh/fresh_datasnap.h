@@ -38,6 +38,7 @@ namespace NKikimr {
         class TBackwardCurDregSegsMerger;   // backward iterator, merges Cur and Dreg
 
     public:
+        TFreshDataSnapshot() = default;
         TFreshDataSnapshot(const TFreshDataSnapshot &snap) = default;
         TFreshDataSnapshot &operator=(const TFreshDataSnapshot &) = default;
         TFreshDataSnapshot(TFreshDataSnapshot &&) = default;
@@ -47,6 +48,14 @@ namespace NKikimr {
             Old.Destroy();
             Dreg.Destroy();
             Cur.Destroy();
+        }
+
+        // Call after constructing all iterators on this snapshot. They pin their
+        // indexes and still borrow the appendices from this snapshot.
+        void ReleaseIndexRegistrations() {
+            Old.ReleaseIndexRegistration();
+            Dreg.ReleaseIndexRegistration();
+            Cur.ReleaseIndexRegistration();
         }
 
         TFreshSegmentSnapshot Old;

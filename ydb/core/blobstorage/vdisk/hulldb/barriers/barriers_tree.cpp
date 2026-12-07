@@ -126,18 +126,17 @@ namespace NKikimr {
 
             DeadTablets.Mutable()->insert(tabletIds.begin(), tabletIds.end());
             if (DropBarriersOnTabletDeletion) {
-                const THashSet<ui64> added(tabletIds.begin(), tabletIds.end());
+                const auto tabletDeleted = [this](const TIndexKey &key) {
+                    return DeadTablets->contains(key.GetTabletId());
+                };
                 // Recovery can pass every tablet ever deleted on this group. Sweep the index
                 // instead of probing all channels for each tablet.
-                EraseNodesIf(Index, [&added](const auto &item) {
-                    return added.contains(item.first.GetTabletId());
+                EraseNodesIf(Index, [&tabletDeleted](const auto &item) {
+                    return tabletDeleted(item.first);
                 });
-                const auto channelDeleted = [&added](const TIndexKey &key) {
-                    return added.contains(key.GetTabletId());
-                };
                 // A purge with no matching markers can keep the shared set.
-                if (!Dead.Shared() || AnyOf(*Dead, channelDeleted)) {
-                    EraseNodesIf(*Dead.Mutable(), channelDeleted);
+                if (!Dead.Shared() || AnyOf(*Dead, tabletDeleted)) {
+                    EraseNodesIf(*Dead.Mutable(), tabletDeleted);
                 }
             }
 

@@ -146,10 +146,17 @@ public:
             Dropping,
         };
 
+        enum class EKind {
+            Unspecified,
+            Table,
+            Topic,
+        };
+
         std::string SrcPath;
         std::string DstPath;
         EState State = EState::Unspecified;
         NYdb::NIssue::TIssues Issues;
+        EKind Kind = EKind::Unspecified;
     };
 
     struct TSchemaSync {

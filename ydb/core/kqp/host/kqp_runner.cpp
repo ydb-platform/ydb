@@ -502,6 +502,9 @@ private:
             //    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             //    .Build(false);
 
+            auto rboTransformer = CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
+                SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx);
+            auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx, *rboTransformer);
             auto newRBOPhysicalOptimizeTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
@@ -519,10 +522,9 @@ private:
                     "TraceEndAnnotateKqlQuery")
                 //.AddCommonOptimization()
 
-                .Add(traced(CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx), "Rewrite select",
+                .Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
                     TCompileTraceLevels::Step), "RewriteSelect")
-                .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
-                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx),
+                .Add(traced(TAutoPtr<IGraphTransformer>(rboTransformer.Release()),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
                 .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),

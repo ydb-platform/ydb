@@ -667,6 +667,7 @@ static void FillColumnDefault(const NKikimrKqp::TKqpColumnMetadataProto& in,
             const auto& expression = in.GetDefaultFromExpression();
             auto& generated = *out.MutableDefaultFromExpression();
             generated.SetExprText(expression.GetExprText());
+            generated.SetExprTextVersion(expression.GetExprTextVersion());
             generated.SetStored(expression.GetStored());
             generated.SetWritable(expression.GetWritable());
             generated.MutableDependencyColumnNames()->CopyFrom(expression.GetDependencies());

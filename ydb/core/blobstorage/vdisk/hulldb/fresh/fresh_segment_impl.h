@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "fresh_packed_index.h"
 #include "fresh_segment.h"
 
 #include <ydb/core/base/appdata_fwd.h>
@@ -9,12 +10,36 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
 #include <library/cpp/threading/skip_list/skiplist.h>
 #include <library/cpp/monlib/service/pages/templates.h>
-#include <util/system/align.h>
+#include <util/generic/intrlist.h>
 #include <util/generic/set.h>
+#include <util/system/align.h>
+#include <util/system/mutex.h>
+
+#include <new>
+#include <variant>
 
 
 namespace NKikimr {
     namespace NFreshSegment {
+
+        // Packing runs in a single batch-pool activation and visits each node at most twice.
+        constexpr size_t MaxIndexPackingNodes = 10'000;
+
+        class TIndexPackingReservation : TNonCopyable {
+        public:
+            explicit TIndexPackingReservation(size_t bytes);
+            TIndexPackingReservation(TIndexPackingReservation&& other) noexcept;
+            ~TIndexPackingReservation();
+
+            explicit operator bool() const {
+                return Bytes != 0;
+            }
+
+            static size_t GetAvailableBytes();
+
+        private:
+            size_t Bytes = 0;
+        };
 
         /////////////////////////////////////////////////////////////////////////////////////////
         // NFreshSegment::TIdxKey
@@ -85,7 +110,9 @@ namespace NKikimr {
     // TFreshIndex
     /////////////////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TFreshIndex {
+    class TFreshIndex : public TAtomicRefCountWithDeleterInBatchPool<TFreshIndex<TKey, TMemRec>> {
+        using TBase = TAtomicRefCountWithDeleterInBatchPool<TFreshIndex<TKey, TMemRec>>;
+
     public:
         using TIdxKey = NFreshSegment::TIdxKey<TKey, TMemRec>;
         using TSkipList = NThreading::TSkipList<TIdxKey, typename TIdxKey::TLess, TTransparentMemoryPool>;
@@ -93,7 +120,8 @@ namespace NKikimr {
         class TIterator;
 
         TFreshIndex(TVDiskContextPtr vctx)
-            : LocalArena(TMemoryConsumer(vctx->FreshIndex), (8 << 20), TMemoryPool::TLinearGrow::Instance())
+            : TBase(TDeleteInBatchPool(vctx->ActorSystem))
+            , LocalArena(TMemoryConsumer(vctx->FreshIndex), (8 << 20), TMemoryPool::TLinearGrow::Instance())
             , Idx(LocalArena)
         {}
 
@@ -101,7 +129,17 @@ namespace NKikimr {
             return Idx.Insert(key);
         }
 
+        size_t GetSize() const {
+            return Idx.GetSize();
+        }
+
+        void HoldPackingReservation(NFreshSegment::TIndexPackingReservation&& reservation) {
+            PackingReservation.emplace(std::move(reservation));
+        }
+
     private:
+        // Return the overlap reservation after the skiplist arena is freed.
+        std::optional<NFreshSegment::TIndexPackingReservation> PackingReservation;
         TTransparentMemoryPool LocalArena;
         TSkipList Idx;
     };
@@ -137,28 +175,199 @@ namespace NKikimr {
             It.Prev();
         }
         void SeekToFirst() {
-            Y_DEBUG_ABORT_UNLESS(SkipListIndex);
-            It = SkipListIndex->Idx.SeekToFirst();
+            if (SkipListIndex) {
+                It = SkipListIndex->Idx.SeekToFirst();
+            }
         }
         void SeekToLast() {
-            Y_DEBUG_ABORT_UNLESS(SkipListIndex);
-            It = SkipListIndex->Idx.SeekToLast();
+            if (SkipListIndex) {
+                It = SkipListIndex->Idx.SeekToLast();
+            }
         }
-        void SeekTo(const TIdxKey &key) {
-            Y_DEBUG_ABORT_UNLESS(SkipListIndex);
-            It = SkipListIndex->Idx.SeekTo(key);
+        void Seek(const TKey &key) {
+            if (SkipListIndex) {
+                It = SkipListIndex->Idx.SeekTo(TIdxKey(0, key, TMemRec()));
+            }
         }
 
         const TIdxKey& GetValue() const {
             Y_DEBUG_ABORT_UNLESS(It.IsValid());
             return It.GetValue();
         }
+        const TKey& GetKey() const { return GetValue().Key; }
+        const TMemRec& GetMemRec() const { return GetValue().MemRec; }
+        ui64 GetLsn() const { return GetValue().Lsn; }
 
     private:
         const TSkipListIndex *SkipListIndex = nullptr;
         TSkipListIterator It;
     };
 
+    template <class TMemRec>
+    void ClearFreshRopeAddress(TMemRec& memRec) {
+        if constexpr (std::is_same_v<TMemRec, TMemRecLogoBlob>) {
+            if (memRec.GetType() == TBlobType::MemBlob) {
+                memRec.SetMemBlob(0, memRec.DataSize());
+            }
+        }
+    }
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexHandle {
+    public:
+        using TSkipList = TFreshIndex<TKey, TMemRec>;
+        using TPackedIndex = TFreshPackedIndex<TKey, TMemRec>;
+        using TIndex = std::variant<TIntrusiveConstPtr<TSkipList>, std::shared_ptr<const TPackedIndex>>;
+
+        struct TCutoff : TIntrusiveListItem<TCutoff> {
+            explicit TCutoff(ui64 lsn)
+                : Lsn(lsn)
+            {}
+
+            const ui64 Lsn;
+        };
+
+        explicit TFreshIndexHandle(TIntrusiveConstPtr<TSkipList> index)
+            : Index(std::move(index))
+        {}
+
+        void Register(TCutoff& cutoff) {
+            with_lock (Mutex) {
+                // Snapshot capture follows the writer's nondecreasing LSN.
+                Y_DEBUG_ABORT_UNLESS(Cutoffs.Empty() || Cutoffs.Back()->Lsn <= cutoff.Lsn);
+                Cutoffs.PushBack(&cutoff);
+            }
+        }
+
+        void Unregister(TCutoff& cutoff) {
+            with_lock (Mutex) {
+                cutoff.Unlink();
+            }
+        }
+
+        TIndex Pin() {
+            with_lock (Mutex) {
+                return Index;
+            }
+        }
+
+        // The last writer/data owner calls this after releasing the ropes. All
+        // remaining registrations belong to index readers, and can only disappear.
+        void Pack(TSkipList& skipList, ui64 lastLsn, TMemoryConsumer consumer) {
+            const size_t nodes = skipList.GetSize();
+            if (nodes > NFreshSegment::MaxIndexPackingNodes) {
+                return;
+            }
+            ui64 cutoff;
+            with_lock (Mutex) {
+                if (Cutoffs.Empty()) {
+                    return;
+                }
+                cutoff = Cutoffs.Back()->Lsn;
+            }
+
+            const size_t available = NFreshSegment::TIndexPackingReservation::GetAvailableBytes();
+            if (!available || (cutoff == lastLsn && TPackedIndex::GetPackedBytes(nodes, 0) > available)) {
+                return;
+            }
+
+            // Count first to allocate the final arrays directly and stop if they cannot fit.
+            size_t records = 0;
+            size_t highKeys = 0;
+            std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
+            typename TSkipList::TIterator it(&skipList);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                if (it.GetLsn() > cutoff) {
+                    continue;
+                }
+                ++records;
+                if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                    const NLogoBlobIndex::TLogoBlobIdHigh high(it.GetKey().LogoBlobID());
+                    if (NLogoBlobIndex::StartsHighRun(high, previous)) {
+                        ++highKeys;
+                        previous = high;
+                    }
+                }
+                if (TPackedIndex::GetPackedBytes(records, highKeys) > available) {
+                    return;
+                }
+            }
+            with_lock (Mutex) {
+                if (Cutoffs.Empty()) {
+                    return;
+                }
+            }
+            NFreshSegment::TIndexPackingReservation reservation(TPackedIndex::GetPackedBytes(records, highKeys));
+            if (!reservation) {
+                return;
+            }
+            std::shared_ptr<TPackedIndex> packed;
+            try {
+                packed = std::make_shared<TPackedIndex>(consumer, records, highKeys);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                if (it.GetLsn() <= cutoff) {
+                    TMemRec memRec = it.GetMemRec();
+                    ClearFreshRopeAddress(memRec);
+                    packed->Put(it.GetKey(), memRec, it.GetLsn());
+                }
+            }
+
+            skipList.HoldPackingReservation(std::move(reservation));
+            with_lock (Mutex) {
+                Index = std::move(packed);
+            }
+        }
+
+    private:
+        TMutex Mutex;
+        TIntrusiveList<TCutoff> Cutoffs;
+        TIndex Index;
+    };
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexSnapshot : TNonCopyable {
+        using THandle = TFreshIndexHandle<TKey, TMemRec>;
+
+    public:
+        TFreshIndexSnapshot(std::shared_ptr<THandle> handle, ui64 lsn)
+            : Handle(std::move(handle))
+            , Cutoff(lsn)
+        {
+            Handle->Register(Cutoff);
+        }
+
+        ~TFreshIndexSnapshot() {
+            Handle->Unregister(Cutoff);
+        }
+
+        typename THandle::TIndex Pin() const {
+            return Handle->Pin();
+        }
+
+    private:
+        std::shared_ptr<THandle> Handle;
+        typename THandle::TCutoff Cutoff;
+    };
+
+    template <class TKey, class TMemRec>
+    TFreshIndexAndDataSnapshot<TKey, TMemRec>::TFreshIndexAndDataSnapshot(
+            const TIntrusivePtr<TFreshIndexAndData>& indexAndData, EFreshSnapshot mode) {
+        if (!indexAndData->Empty()) {
+            SnapLsn = indexAndData->GetLastLsn();
+            if (mode == EFreshSnapshot::Index) {
+                auto& handle = indexAndData->IndexHandle;
+                if (!handle) {
+                    handle = std::make_shared<TFreshIndexHandle<TKey, TMemRec>>(indexAndData->Index);
+                }
+                IndexSnapshot = std::make_shared<TFreshIndexSnapshot<TKey, TMemRec>>(handle, SnapLsn);
+            } else {
+                IndexAndData = indexAndData;
+            }
+        }
+    }
 
 
 
@@ -172,10 +381,17 @@ namespace NKikimr {
             std::shared_ptr<TRopeArena> arena)
         : TBase(TDeleteInBatchPool(hullCtx->VCtx->ActorSystem))
         , HullCtx(hullCtx)
-        , Index(new TFreshIndex(hullCtx->VCtx))
-        , FreshDataMemConsumer(hullCtx->VCtx->FreshData)
-        , Arena(std::move(arena))
+        , Index(MakeIntrusive<TFreshIndex>(hullCtx->VCtx))
+        , RopeData(std::in_place, hullCtx->VCtx, std::move(arena))
     {}
+
+    template <class TKey, class TMemRec>
+    TFreshIndexAndData<TKey, TMemRec>::~TFreshIndexAndData() {
+        if (IndexHandle) {
+            RopeData.reset();
+            IndexHandle->Pack(*Index, LastLsn, TMemoryConsumer(HullCtx->VCtx->FreshIndex));
+        }
+    }
 
     template <class TKey, class TMemRec>
     void TFreshIndexAndData<TKey, TMemRec>::PutPrepared(ui64 lsn, const TKey &key, const TMemRec &memRec) {
@@ -207,30 +423,31 @@ namespace NKikimr {
         const size_t delta = buffer.size();
         const size_t newBlobSize = delta + TDiskBlob::GetBlobHeaderSize(blobHeaderMode);
         constexpr size_t worstRatioPer1k = 128;
+        auto& data = *RopeData;
         TRope blob;
         if (newBlobSize <= TDiskBlob::MaxContiguousBlobSize ||
                 (newBlobSize <= TDiskBlob::MaxContiguousCopiedBlobSize && buffer.IsSpaceWasted(worstRatioPer1k))) {
             // the data is copied together with the header
-            blob = TDiskBlob::CreateContiguous(fullDataSize, partId, totalPartCount, std::move(buffer), *Arena,
+            blob = TDiskBlob::CreateContiguous(fullDataSize, partId, totalPartCount, std::move(buffer), *data.Arena,
                 blobHeaderMode, checksum);
         } else {
-            buffer = TRope::CopySpaceOptimized(std::move(buffer), worstRatioPer1k, *Arena);
-            blob = TDiskBlob::Create(fullDataSize, partId, totalPartCount, std::move(buffer), *Arena, blobHeaderMode,
+            buffer = TRope::CopySpaceOptimized(std::move(buffer), worstRatioPer1k, *data.Arena);
+            blob = TDiskBlob::Create(fullDataSize, partId, totalPartCount, std::move(buffer), *data.Arena, blobHeaderMode,
                 checksum);
         }
-        FreshDataMemConsumer.Add(delta);
+        data.MemConsumer.Add(delta);
         const ui32 blobSize = blob.GetSize();
 
         // create additional extent if existing one has exhausted
-        if (LastRopeExtentSize == RopeExtentSize) {
-            RopeExtents.emplace_back();
-            LastRopeExtentSize = 0;
+        if (data.LastExtentSize == TRopeData::ExtentSize) {
+            data.Extents.emplace_back();
+            data.LastExtentSize = 0;
         }
 
         // get the last extent and put the rope to its end
-        Y_VERIFY_S(RopeExtents, HullCtx->VCtx->VDiskLogPrefix);
-        auto& extent = RopeExtents.back();
-        TRope& rope = extent[LastRopeExtentSize++];
+        Y_VERIFY_S(data.Extents, HullCtx->VCtx->VDiskLogPrefix);
+        auto& extent = data.Extents.back();
+        TRope& rope = extent[data.LastExtentSize++];
         rope = std::move(blob);
 
         // calculate buffer id from the rope address; the address is immutable during fresh segment lifetime, so we can
@@ -325,277 +542,237 @@ namespace NKikimr {
     }
 
     /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshIndexAndData::TBaseIterator
+    // TFreshIndexAndDataSnapshot iterators
     /////////////////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TFreshIndexAndData<TKey, TMemRec>::TBaseIterator {
-    public:
-        typedef ::NKikimr::TFreshIndexAndData<TKey, TMemRec> TFreshIndexAndData;
-        typedef TFreshIndexAndData TContType;
-        typedef typename TFreshIndex::TIterator TIterator;
-
-        TBaseIterator(const THullCtxPtr &hullCtx, const TContType *freshSegment, ui64 lsn)
-            : Seg(freshSegment)
-            , Lsn(lsn)
-            , It()
-        {
-            Y_UNUSED(hullCtx);
-        }
-
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            Y_DEBUG_ABORT_UNLESS(It.Valid());
-            const auto& key = It.GetValue().Key;
-            bool putSomething = false;
-            for (TIterator cursor = It; cursor.Valid() && cursor.GetValue().Key == key && cursor.GetValue().Lsn <= Lsn; cursor.Next()) {
-                PutToMerger(cursor.GetValue().MemRec, cursor.GetValue().Lsn, merger);
-                putSomething = true;
-            }
-            Y_DEBUG_ABORT_UNLESS(putSomething);
-        }
-
-        TKey GetCurKey() const {
-            return It.GetValue().Key;
-        }
-
-        TMemRec GetUnmergedMemRec() const {
-            return It.GetValue().MemRec;
-        }
-
-        // append chunk ids to the vector
-        void FillInChunkIds(TVector<ui32> &vec) const {
-            // fresh doesn't have chunks
-            Y_UNUSED(vec);
-        }
-
-        // dump all data of the segment accessible by this iterator
-        void DumpAll(IOutputStream &str) const {
-            str << "=== Fresh (lsn=" << Lsn << ")===\n";
-            TIterator it(Seg->Index.get());
-            it.SeekToFirst();
-            while (it.Valid()) {
-                const auto &item = it.GetValue();
-                str << item.Key.ToString() << " " << item.Lsn << "\n";
-                it.Next();
-            }
-        }
+    class TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBaseIterator {
+        using THandle = TFreshIndexHandle<TKey, TMemRec>;
+        using TSkipList = typename THandle::TSkipList;
+        using TPackedIndex = typename THandle::TPackedIndex;
+        using TIndex = typename THandle::TIndex;
 
     protected:
-        const TFreshIndexAndData *Seg;
-        const ui64 Lsn;
-        TIterator It;
+        using TIterator = std::variant<typename TSkipList::TIterator, typename TPackedIndex::TIterator>;
 
-        template <class TRecordMerger>
-        void PutToMerger(const TMemRec &memRec, ui64 lsn, TRecordMerger *merger) {
-            TKey key = It.GetValue().Key;
-            if (merger->HaveToMergeData() && memRec.GetType() == TBlobType::MemBlob) {
-                const TMemPart p = memRec.GetMemData();
-                const TRope& rope = Seg->GetLogoBlobData(p);
-                merger->AddFromFresh(memRec, &rope, key, lsn);
-            } else {
-                merger->AddFromFresh(memRec, nullptr, key, lsn);
-            }
-        }
-    };
-
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshIndexAndData::TForwardIterator
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshIndexAndData<TKey, TMemRec>::TForwardIterator : public TFreshIndexAndData<TKey, TMemRec>::TBaseIterator {
-    public:
-        typedef ::NKikimr::TFreshIndexAndData<TKey, TMemRec> TFreshIndexAndData;
-        typedef typename TFreshIndexAndData::TBaseIterator TBase;
-        typedef TFreshIndexAndData TContType;
-        typedef typename TFreshIndex::TIterator TIterator;
-
-    protected:
-        struct TSeekCache {
-            TKey SearchedKey;
-            TIterator FoundIt;
-            bool Initialized;
-
-            TSeekCache()
-                : SearchedKey()
-                , FoundIt()
-                , Initialized(false)
-            {}
-
-            bool Search(const TKey &key, TIterator &it) {
-                if (Initialized && SearchedKey <= key && (!FoundIt.Valid() || key <= FoundIt.GetValue().Key)) {
-                    it = FoundIt;
-                    return true;
-                } else {
-                    return false;
-                }
-            }
-
-            void Set(const TKey &key, const TIterator &it) {
-                SearchedKey = key;
-                FoundIt = it;
-                Initialized = true;
-            }
-        };
-
-    public:
-        TForwardIterator(const THullCtxPtr &hullCtx, const TContType *freshSegment, ui64 lsn)
-            : TBase(hullCtx, freshSegment, lsn)
+        explicit TBaseIterator(const TFreshIndexAndDataSnapshot* snapshot)
+            : Data(snapshot ? snapshot->IndexAndData : nullptr)
+            , PinnedIndex(snapshot && snapshot->IndexSnapshot ? snapshot->IndexSnapshot->Pin() : TIndex())
+            , Lsn(snapshot ? snapshot->SnapLsn : 0)
+            , It(MakeIterator(snapshot, PinnedIndex))
         {}
 
-        using TBase::PutToMerger;
-        using TBase::GetCurKey;
-
-        bool Valid() const {
-            return It.Valid();
+        static bool Valid(const TIterator& it) {
+            return std::visit([](const auto& cursor) { return cursor.Valid(); }, it);
         }
 
-        void Next() {
-            Y_DEBUG_ABORT_UNLESS(It.Valid());
-            const TKey& key = It.GetValue().Key;
-            for (It.Next(); It.Valid() && It.GetValue().Key == key; It.Next()) {}
-            for (; It.Valid() && Lsn < It.GetValue().Lsn; It.Next()) {}
-        }
-
-        void SeekToFirst() {
-            if (Seg) {
-                It = TIterator(Seg->Index.get());
-                // just find ANY value when Lsn less or equal than required, that'll do
-                for (It.SeekToFirst(); It.Valid() && Lsn < It.GetValue().Lsn; It.Next()) {}
-            } else {
-                It = TIterator();
-            }
-        }
-
-        void Seek(const TKey &key) {
-            if (!Seg) {
-                It = TIterator();
-            } else if (!SeekCache.Search(key, It)) {
-                typename TFreshIndex::TIdxKey idxKey(0, key, TMemRec());
-                It = TIterator(Seg->Index.get());
-                for (It.SeekTo(idxKey); It.Valid() && Lsn < It.GetValue().Lsn; It.Next()) {}
-                SeekCache.Set(key, It);
-            }
-        }
-
-    protected:
-        TSeekCache SeekCache;
-        using TBase::It;
-        using TBase::Seg;
-        using TBase::Lsn;
-    };
-
-
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshIndexAndData::TBackwardIterator
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshIndexAndData<TKey, TMemRec>::TBackwardIterator : public TFreshIndexAndData<TKey, TMemRec>::TBaseIterator {
-    public:
-        typedef ::NKikimr::TFreshIndexAndData<TKey, TMemRec> TFreshIndexAndData;
-        typedef typename TFreshIndexAndData::TBaseIterator TBase;
-        typedef TFreshIndexAndData TContType;
-        typedef typename TFreshIndex::TIterator TIterator;
-
-        TBackwardIterator(const THullCtxPtr &hullCtx, const TContType *freshSegment, ui64 lsn)
-            : TBase(hullCtx, freshSegment, lsn)
-        {}
-
-        using TBase::PutToMerger;
-        using TBase::GetCurKey;
-
-        bool Valid() const {
-            return It.Valid();
-        }
-
-        void Prev() {
-            Y_DEBUG_ABORT_UNLESS(It.Valid());
-            It.Prev();
-            Adjust();
-        }
-
-        void SeekToLast() {
-            if (Seg) {
-                It = TIterator(Seg->Index.get());
-                It.SeekToLast();
-                Adjust();
-            } else {
-                It = TIterator();
-            }
-        }
-
-        void Seek(const TKey &key) {
-            if (Seg) {
-                typename TFreshIndex::TIdxKey idxKey(0, key, TMemRec());
-                It = TIterator(Seg->Index.get());
-                It.SeekTo(idxKey);
-                if (!It.Valid()) {
-                    SeekToLast();
-                } else if (It.GetValue().Key != key) {
-                    Y_DEBUG_ABORT_UNLESS(key < It.GetValue().Key);
-                    Prev();
-                } else {
-                    Adjust();
-                }
-            } else {
-                It = TIterator();
-            }
+        static TKey GetKey(const TIterator& it) {
+            return std::visit([](const auto& cursor) -> TKey { return cursor.GetKey(); }, it);
         }
 
     private:
+        // Data readers borrow the skiplist from Data. Index readers pin their representation separately.
+        TIntrusivePtr<TFreshIndexAndData> Data;
+        TIndex PinnedIndex;
+
+        static TIterator MakeIterator(const TFreshIndexAndDataSnapshot* snapshot, const TIndex& pinnedIndex) {
+            if (snapshot && snapshot->IndexAndData) {
+                return typename TSkipList::TIterator(snapshot->IndexAndData->Index.get());
+            }
+            return std::visit([](const auto& index) -> TIterator {
+                using T = typename std::decay_t<decltype(index)>::element_type;
+                return typename T::TIterator(index.get());
+            }, pinnedIndex);
+        }
+
+        TMemRec ReadMemRec(const auto& cursor) const {
+            TMemRec memRec = cursor.GetMemRec();
+            if constexpr (std::is_same_v<std::decay_t<decltype(cursor)>, typename TSkipList::TIterator>) {
+                if (!Data) {
+                    ClearFreshRopeAddress(memRec);
+                }
+            }
+            return memRec;
+        }
+
+    protected:
+        ui64 Lsn;
+        TIterator It;
+
+    public:
+        using TContType = TFreshIndexAndDataSnapshot;
+
+        bool Valid() const {
+            return Valid(It);
+        }
+
+        TKey GetCurKey() const {
+            return GetKey(It);
+        }
+
+        TMemRec GetUnmergedMemRec() const {
+            return std::visit([&](const auto& cursor) { return ReadMemRec(cursor); }, It);
+        }
+
+        template <class TRecordMerger>
+        void PutToMerger(TRecordMerger* merger) {
+            std::visit([&](auto cursor) {
+                Y_DEBUG_ABORT_UNLESS(cursor.Valid() && cursor.GetLsn() <= Lsn);
+                const TKey key = cursor.GetKey();
+                do {
+                    const TMemRec memRec = ReadMemRec(cursor);
+                    const TRope* rope = nullptr;
+                    if constexpr (std::is_same_v<TMemRec, TMemRecLogoBlob>) {
+                        if (memRec.GetType() == TBlobType::MemBlob && merger->HaveToMergeData()) {
+                            Y_ABORT_UNLESS(Data);
+                            rope = &Data->GetLogoBlobData(memRec.GetMemData());
+                        }
+                    }
+                    merger->AddFromFresh(memRec, rope, key, cursor.GetLsn());
+                    cursor.Next();
+                } while (cursor.Valid() && cursor.GetLsn() <= Lsn && cursor.GetKey() == key);
+            }, It);
+        }
+
+        void FillInChunkIds(TVector<ui32>&) const {
+            // Fresh doesn't have SST chunks.
+        }
+
+        void DumpAll(IOutputStream& str) const {
+            str << "=== Fresh (lsn=" << Lsn << ")===\n";
+            std::visit([&](auto cursor) {
+                for (cursor.SeekToFirst(); cursor.Valid(); cursor.Next()) {
+                    if (cursor.GetLsn() <= Lsn) {
+                        str << cursor.GetKey().ToString() << " " << cursor.GetLsn() << "\n";
+                    }
+                }
+            }, It);
+        }
+    };
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexAndDataSnapshot<TKey, TMemRec>::TForwardIterator
+        : public TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBaseIterator
+    {
+        using TBase = typename TFreshIndexAndDataSnapshot::TBaseIterator;
+        using TIterator = typename TBase::TIterator;
         using TBase::It;
-        using TBase::Seg;
         using TBase::Lsn;
 
-        void Adjust() {
-            // move back and stop when iterator gets exhausted, or we have acceptable LSN
-            for (; It.Valid() && Lsn < It.GetValue().Lsn; It.Prev()) {}
-            // position to the first item of this key, if we got one
-            if (It.Valid()) {
-                Y_DEBUG_ABORT_UNLESS(It.GetValue().Lsn <= Lsn);
-                TIterator cursor = It;
-                for (cursor.Prev(); cursor.Valid() && cursor.GetValue().Key == It.GetValue().Key; cursor.Prev()) {
-                    It = cursor;
+        struct TSeekCache {
+            TKey SearchedKey;
+            TIterator FoundIt;
+        };
+        std::optional<TSeekCache> SeekCache;
+
+        void SkipInvisible(auto& cursor) const {
+            while (cursor.Valid() && Lsn < cursor.GetLsn()) {
+                cursor.Next();
+            }
+        }
+
+    public:
+        TForwardIterator(const THullCtxPtr&, const TFreshIndexAndDataSnapshot* snapshot)
+            : TBase(snapshot)
+        {}
+
+        void Next() {
+            std::visit([&](auto& cursor) {
+                Y_DEBUG_ABORT_UNLESS(cursor.Valid());
+                const TKey key = cursor.GetKey();
+                do {
+                    cursor.Next();
+                } while (cursor.Valid() && cursor.GetKey() == key);
+                SkipInvisible(cursor);
+            }, It);
+        }
+
+        void SeekToFirst() {
+            std::visit([&](auto& cursor) {
+                cursor.SeekToFirst();
+                SkipInvisible(cursor);
+            }, It);
+        }
+
+        void Seek(const TKey& key) {
+            if (SeekCache && SeekCache->SearchedKey <= key &&
+                    (!TBase::Valid(SeekCache->FoundIt) || key <= TBase::GetKey(SeekCache->FoundIt))) {
+                It = SeekCache->FoundIt;
+                return;
+            }
+            std::visit([&](auto& cursor) {
+                cursor.Seek(key);
+                SkipInvisible(cursor);
+            }, It);
+            SeekCache.emplace(TSeekCache{key, It});
+        }
+
+        template <class THeap>
+        void PutToHeap(THeap& heap) {
+            heap.Add(this);
+        }
+    };
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBackwardIterator
+        : public TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBaseIterator
+    {
+        using TBase = typename TFreshIndexAndDataSnapshot::TBaseIterator;
+        using TBase::It;
+        using TBase::Lsn;
+
+        void Adjust(auto& cursor) const {
+            while (cursor.Valid() && Lsn < cursor.GetLsn()) {
+                cursor.Prev();
+            }
+            // Position at the oldest visible version so PutToMerger can walk forward.
+            if (cursor.Valid()) {
+                const TKey key = cursor.GetKey();
+                auto previous = cursor;
+                for (previous.Prev(); previous.Valid() && previous.GetKey() == key; previous.Prev()) {
+                    cursor = previous;
                 }
             }
         }
-    };
 
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshIndexAndDataSnapshot
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshIndexAndDataSnapshot<TKey, TMemRec>::TForwardIterator : public ::NKikimr::TFreshIndexAndData<TKey, TMemRec>::TForwardIterator {
     public:
-        using TBase = typename ::NKikimr::TFreshIndexAndData<TKey, TMemRec>::TForwardIterator;
-        using TContType = ::NKikimr::TFreshIndexAndDataSnapshot<TKey, TMemRec>;
-
-        TForwardIterator(const THullCtxPtr &hullCtx, const TContType *data)
-            : TBase(hullCtx, (data ? data->IndexAndData.Get() : nullptr), (data ? data->SnapLsn : 0))
+        TBackwardIterator(const THullCtxPtr&, const TFreshIndexAndDataSnapshot* snapshot)
+            : TBase(snapshot)
         {}
+
+        void Prev() {
+            std::visit([&](auto& cursor) {
+                Y_DEBUG_ABORT_UNLESS(cursor.Valid());
+                cursor.Prev();
+                Adjust(cursor);
+            }, It);
+        }
+
+        void SeekToLast() {
+            std::visit([&](auto& cursor) {
+                cursor.SeekToLast();
+                Adjust(cursor);
+            }, It);
+        }
+
+        void Seek(const TKey& key) {
+            std::visit([&](auto& cursor) {
+                cursor.Seek(key);
+                if (!cursor.Valid()) {
+                    cursor.SeekToLast();
+                } else if (cursor.GetKey() != key) {
+                    Y_DEBUG_ABORT_UNLESS(key < cursor.GetKey());
+                    cursor.Prev();
+                }
+                Adjust(cursor);
+            }, It);
+        }
 
         template <class THeap>
         void PutToHeap(THeap& heap) {
             heap.Add(this);
         }
-
     };
 
-    template <class TKey, class TMemRec>
-    class TFreshIndexAndDataSnapshot<TKey, TMemRec>::TBackwardIterator : public ::NKikimr::TFreshIndexAndData<TKey, TMemRec>::TBackwardIterator {
-    public:
-        using TBase = typename ::NKikimr::TFreshIndexAndData<TKey, TMemRec>::TBackwardIterator;
-        using TContType = ::NKikimr::TFreshIndexAndDataSnapshot<TKey, TMemRec>;
-
-        TBackwardIterator(const THullCtxPtr &hullCtx, const TContType *data)
-            : TBase(hullCtx, (data ? data->IndexAndData.Get() : nullptr), (data ? data->SnapLsn : 0))
-        {}
-
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            heap.Add(this);
-        }
-
-    };
     /////////////////////////////////////////////////////////////////////////////////////////
     // TFreshSegmentSnapshot
     /////////////////////////////////////////////////////////////////////////////////////////

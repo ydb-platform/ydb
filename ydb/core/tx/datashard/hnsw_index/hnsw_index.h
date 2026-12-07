@@ -90,6 +90,10 @@ namespace NKikimr::NDataShard {
         size_t EstimatedBytes = 0;
     };
 
+    // The deletion pool must outlive the build workers that enqueue deletions.
+    void InitializeHnswDeletePool();
+    std::shared_ptr<THnswIndexChanges> CreateTabletHnswChanges();
+
     // In-memory HNSW index over a single Float vector column, backed by
     // ydb/library/nmslib. The graph is immutable; committed changes live in a
     // versioned journal shared by the tablet's retained graph generations.
@@ -113,6 +117,16 @@ namespace NKikimr::NDataShard {
             ui64 maxMemoryBytes,
             TString& error, bool allowEmpty = false,
             const std::atomic<bool>* cancelled = nullptr);
+
+        // MVCC state is private to each tablet view; immutable graph storage
+        // and its memory reservation live until the last view is released.
+        std::unique_ptr<THnswIndex> CreateView(TRowVersion base,
+            std::shared_ptr<THnswIndexChanges> changes,
+            TRowVersion upper = TRowVersion::Max()) const;
+        bool SharesGraphWith(const THnswIndex& other) const;
+        bool HasGraphReservation() const;
+        size_t GraphUseCount() const;
+        void SetGraphReservation(std::shared_ptr<void> reservation, bool deferDeletion = false);
 
         // Portable graph-only snapshot. Journals and transaction-local changes
         // are separate. Loading restores topology without running construction.

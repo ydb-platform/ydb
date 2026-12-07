@@ -449,7 +449,7 @@ void LoadFromSource(
                     return pathGetter() + "/" + NYPath::ToYPathLiteral(key);
                 },
                 unrecognizedStrategy);
-            map[TAssociativeContainerKeyHelper<TKey>::Deserialize(key)] = std::move(value);
+            map[TAssociativeContainerKeyTraits<TKey>::Deserialize(key)] = std::move(value);
         });
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error loading parameter %v", pathGetter())
@@ -577,7 +577,7 @@ inline void PostprocessRecursive(
         PostprocessRecursive(
             value,
             [&pathGetter, &key = key] {
-                return pathGetter() + "/" + NYPath::ToYPathLiteral(TAssociativeContainerKeyHelper<typename TMap::key_type>::Serialize(key));
+                return pathGetter() + "/" + NYPath::ToYPathLiteral(TAssociativeContainerKeyTraits<typename TMap::key_type>::Serialize(key));
             });
     }
 }

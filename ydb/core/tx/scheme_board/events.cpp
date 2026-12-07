@@ -13,6 +13,9 @@ namespace NKikimr::NSchemeBoard {
 namespace {
 
 constexpr size_t MinCompressedDescriptionSize = 4 * 1024;
+// A remote subscriber still receives a raw TEvNotify. Allow room beyond the
+// fields shared with TEvUpdate for the Strong flag and TClusterState.
+constexpr size_t NotifyMetadataAllowance = 64;
 
 const NBlockCodecs::ICodec& PathDescriptionCodec() {
     static const auto* codec = NBlockCodecs::Codec("lz4-fast14-safe");
@@ -32,14 +35,7 @@ TOpaquePathDescription MakeOpaquePathDescription(::NKikimrSchemeBoard::TEvUpdate
     // Mark field as empty to prevent subsequent extraction attempts
     TString data;
     auto* field = update.MutableDescribeSchemeResultSerialized();
-    if (update.HasDescribeSchemeResultLz4()) {
-        const auto& compressed = update.GetDescribeSchemeResultLz4();
-        const auto& codec = PathDescriptionCodec();
-        Y_ENSURE(codec.DecompressedLength(compressed) <= NActors::EventMaxByteSize,
-            "SchemeBoard description exceeds the LZ4 block size limit");
-        data = codec.Decode(compressed);
-        update.ClearDescribeSchemeResultLz4();
-    } else if (field->size() == 1) {
+    if (field->size() == 1) {
         data = std::move(*field->begin());
     } else {
         data = JoinRange("", field->begin(), field->end());
@@ -91,7 +87,9 @@ bool NInternalEvents::TEvUpdate::TryCompressPathDescription() {
 
     const auto& raw = Record.GetDescribeSchemeResultSerialized(0);
     const auto size = raw.size();
-    if (size < MinCompressedDescriptionSize || size > NActors::EventMaxByteSize) {
+    if (size < MinCompressedDescriptionSize || !Record.HasPathSubdomainPathId()
+        || CalculateSerializedSize() > NActors::EventMaxByteSize - NotifyMetadataAllowance)
+    {
         return false;
     }
 
@@ -100,8 +98,37 @@ bool NInternalEvents::TEvUpdate::TryCompressPathDescription() {
         return false;
     }
 
-    Record.ClearDescribeSchemeResultSerialized();
-    Record.SetDescribeSchemeResultLz4(std::move(compressed));
+    Record.MutableDescribeSchemeResultSerialized()->DeleteSubrange(0, 1);
+    Record.SetDescribeSchemeResultLz4(TString(compressed.data(), compressed.size()));
+    InvalidateCachedByteSize();
+    return true;
+}
+
+bool NInternalEvents::TEvUpdate::TryDecompressPathDescription() {
+    if (!Record.HasDescribeSchemeResultLz4()) {
+        return true;
+    }
+    if (!Record.HasLocalPathId() || Record.GetIsDeletion()
+        || !Record.HasPathSubdomainPathId() || Record.DescribeSchemeResultSerializedSize())
+    {
+        return false;
+    }
+
+    const auto& compressed = Record.GetDescribeSchemeResultLz4();
+    const auto& codec = PathDescriptionCodec();
+    TString raw;
+    try {
+        const size_t size = codec.DecompressedLength(compressed);
+        if (!size || size > NActors::EventMaxByteSize - NotifyMetadataAllowance) {
+            return false;
+        }
+        raw = codec.Decode(compressed);
+    } catch (const yexception&) {
+        return false;
+    }
+
+    Record.ClearDescribeSchemeResultLz4();
+    Record.AddDescribeSchemeResultSerialized(std::move(raw));
     InvalidateCachedByteSize();
     return true;
 }

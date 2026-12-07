@@ -326,7 +326,8 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
                 {"selfId", SelfId()},
                 {"replica", ev->Sender});
 
-            CompressUpdates = Replica.NodeId() != SelfId().NodeId() && record.GetSupportsLz4Update();
+            CompressUpdates = !CompressionRejected && Replica.NodeId() != SelfId().NodeId()
+                && record.GetSupportsLz4Update();
 
             if (generation < Generation) {
                 YDB_LOG_NOTICE("Start full sync",
@@ -373,6 +374,15 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             {"cookie", ev->Cookie});
 
         if (!CheckOwner(ev) || !CheckGeneration(ev)) {
+            return;
+        }
+
+        if (ev->Get()->Record.GetRejectedLz4()) {
+            if (ev->Sender.NodeId() == Replica.NodeId()) {
+                CompressionRejected = true;
+                CompressUpdates = false;
+                SomeSleep();
+            }
             return;
         }
 
@@ -612,6 +622,7 @@ private:
 
     ui64 HandshakeCookie = 0;
     bool CompressUpdates = false;
+    bool CompressionRejected = false;
 
     // used during sync
     TPathId CurPathId;

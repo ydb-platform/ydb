@@ -507,6 +507,7 @@ private:
         ui64 Generation = 0;
         ui64 PendingGeneration = 0;
         bool IsCommited = false;
+        bool AwaitingUpdateReplay = false;
         TActorId PopulatorActor;
     };
 
@@ -789,6 +790,7 @@ private:
 
         info.PendingGeneration = generation;
         info.PopulatorActor = ev->Sender;
+        info.AwaitingUpdateReplay = false;
 
         auto response = MakeHolder<NInternalEvents::TEvHandshakeResponse>(owner, info.Generation);
         response->Record.SetSupportsLz4Update(true);
@@ -827,6 +829,27 @@ private:
                     {"owner", owner},
                     {"generation", generation},
                     {"pendingGeneration", populatorIt->second.PendingGeneration});
+                return;
+            }
+
+            if (populatorIt->second.AwaitingUpdateReplay) {
+                return;
+            }
+            if (!ev->Get()->TryDecompressPathDescription()) {
+                // Updates ahead of the failed one must not advance the replay
+                // cursor or commit the generation before the next handshake.
+                populatorIt->second.AwaitingUpdateReplay = true;
+                YDB_LOG_ERROR("Reject invalid compressed description",
+                    {"selfId", SelfId()},
+                    {"sender", ev->Sender},
+                    {"owner", owner},
+                    {"generation", generation},
+                    {"pathId", pathId});
+                auto rejected = MakeHolder<NSchemeshardEvents::TEvUpdateAck>();
+                rejected->Record.SetOwner(owner);
+                rejected->Record.SetGeneration(generation);
+                rejected->Record.SetRejectedLz4(true);
+                Send(ev->Sender, std::move(rejected), 0, ev->Cookie);
                 return;
             }
 
@@ -1008,6 +1031,10 @@ private:
                 {"owner", owner},
                 {"generation", generation},
                 {"pendingGeneration", info.PendingGeneration});
+            return;
+        }
+
+        if (info.AwaitingUpdateReplay) {
             return;
         }
 

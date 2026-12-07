@@ -1,7 +1,10 @@
 #include "ut_utils/topic_sdk_test_setup.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 
@@ -9,8 +12,12 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,9 +28,22 @@ namespace {
 using NYdb::NTests::TFakeMetricRegistry;
 
 constexpr std::string_view ReaderName = "test-reader";
-constexpr auto Compression = "ydb.topic.reader.compression.duration";
-constexpr auto Processing = "ydb.topic.reader.message.processing.duration";
-const auto Timeout = TDuration::Seconds(10);
+
+const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
+const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string CommitQueuedMetric = "ydb.topic.reader.commit.queued";
+const std::string CommitAcknowledgedMetric = "ydb.topic.reader.commit.acknowledged";
+const std::string CompressionDurationMetric = "ydb.topic.reader.compression.duration";
+const std::string ProcessingDurationMetric = "ydb.topic.reader.message.processing.duration";
+const std::string TopicCounterMetrics[] = {
+    ReceivedMessagesMetric,
+    DeliveredMessagesMetric,
+    CommitQueuedMetric,
+    CommitAcknowledgedMetric,
+};
+
+const std::string UnitTopic = "/Root/topic";
+const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
 
 class TRecordingMetricRegistry : public TFakeMetricRegistry {
 public:
@@ -58,40 +78,76 @@ public:
     std::function<std::shared_ptr<NMetrics::IHistogram>(std::shared_ptr<NMetrics::IHistogram>)> OnHistogram;
 };
 
+// Runs a test action on every Add, then forwards the delta to the registry's counter.
 class TCallbackCounter : public NMetrics::ICounter {
 public:
-    explicit TCallbackCounter(std::function<void()> onAdd)
-        : OnAdd(std::move(onAdd))
+    TCallbackCounter(std::shared_ptr<NMetrics::ICounter> counter, std::function<void()> onAdd)
+        : Counter(std::move(counter))
+        , OnAdd(std::move(onAdd))
     {}
 
     void Inc() override {
         Add(1);
     }
 
-    void Add(std::uint64_t) override {
+    void Add(std::uint64_t delta) override {
         OnAdd();
+        Counter->Add(delta);
     }
 
 private:
+    std::shared_ptr<NMetrics::ICounter> Counter;
     std::function<void()> OnAdd;
 };
 
-class TCallbackHistogram : public NMetrics::IHistogram {
+// Gives registry callbacks running on SDK threads the reader that the test thread creates.
+class TReaderSlot {
 public:
-    TCallbackHistogram(std::shared_ptr<NMetrics::IHistogram> histogram, std::function<void()> onRecord)
-        : Histogram(std::move(histogram))
-        , OnRecord(std::move(onRecord))
-    {}
+    void Set(const std::shared_ptr<IReadSession>& reader) {
+        std::lock_guard guard(Lock);
+        Reader = reader;
+    }
 
-    void Record(double value) override {
-        Histogram->Record(value);
-        OnRecord();
+    std::shared_ptr<IReadSession> Get() {
+        std::lock_guard guard(Lock);
+        return Reader.lock();
     }
 
 private:
-    std::shared_ptr<NMetrics::IHistogram> Histogram;
-    std::function<void()> OnRecord;
+    std::mutex Lock;
+    std::weak_ptr<IReadSession> Reader;
 };
+
+class TThreadLog {
+public:
+    void Record() {
+        std::lock_guard guard(Lock);
+        Threads.insert(std::this_thread::get_id());
+        if (NYdbGrpc::IsGRpcCompletionThread()) {
+            ++CompletionThreadCalls;
+        }
+    }
+
+    std::set<std::thread::id> GetThreads() {
+        std::lock_guard guard(Lock);
+        return Threads;
+    }
+
+    std::size_t GetCompletionThreadCalls() {
+        std::lock_guard guard(Lock);
+        return CompletionThreadCalls;
+    }
+
+private:
+    std::mutex Lock;
+    std::set<std::thread::id> Threads;
+    std::size_t CompletionThreadCalls = 0;
+};
+
+std::int64_t ExportedValue(const TFakeMetricRegistry& registry, const std::string& name) {
+    const auto counter = registry.GetCounter(name, UnitTopicLabels);
+    return counter ? counter->Get() : 0;
+}
 
 TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName,
                                       std::optional<ui64> partitionId = std::nullopt) {
@@ -105,20 +161,60 @@ TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::stri
         .ReaderName(readerName);
 }
 
-TReadSessionEvent::TEvent NextEvent(IReadSession& reader, TInstant deadline) {
-    UNIT_ASSERT_C(reader.WaitEvent().Wait(deadline), "Timed out waiting for a reader event");
+NMetrics::TLabels MakeTopicLabels(TTopicSdkTestSetup& setup, const std::string& topicPath) {
+    return {
+        {"endpoint", setup.GetEndpoint()},
+        {"database", setup.GetDatabase()},
+        {"consumer", setup.GetConsumerName()},
+        {"reader.name", std::string(ReaderName)},
+        {"topic", topicPath},
+    };
+}
+
+NMetrics::TLabels GzipLabels(TTopicSdkTestSetup& setup, const std::string& topicPath) {
+    auto labels = MakeTopicLabels(setup, topicPath);
+    labels.emplace("codec", "gzip");
+    labels.emplace("outcome", "ok");
+    return labels;
+}
+
+void WaitCounters(const TFakeMetricRegistry& registry, const NMetrics::TLabels& labels, std::int64_t value) {
+    for (const auto& name : TopicCounterMetrics) {
+        UNIT_ASSERT_C(registry.WaitCounter(name, labels, value), name);
+    }
+}
+
+void AssertCounters(const TFakeMetricRegistry& registry, const NMetrics::TLabels& labels, std::int64_t value) {
+    for (const auto& name : TopicCounterMetrics) {
+        const auto counter = registry.GetCounter(name, labels);
+        UNIT_ASSERT_C(counter, name);
+        UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), value, name);
+    }
+}
+
+TReadSessionEvent::TEvent GetNextEvent(IReadSession& reader) {
+    UNIT_ASSERT_C(reader.WaitEvent().Wait(TDuration::Seconds(10)), "Timed out waiting for a read session event");
     auto event = reader.GetEvent(false);
     UNIT_ASSERT(event);
     return std::move(*event);
 }
 
 void ExpectPartitionStart(IReadSession& reader) {
-    const auto event = NextEvent(reader, TInstant::Now() + Timeout);
+    const auto event = GetNextEvent(reader);
     UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TStartPartitionSessionEvent>(event), DebugString(event));
 }
 
+std::string ConfirmPartitionStart(IReadSession& reader) {
+    auto event = GetNextEvent(reader);
+    auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event);
+    UNIT_ASSERT_C(start, DebugString(event));
+    auto topicPath = start->GetPartitionSession()->GetTopicPath();
+    start->Confirm();
+    return topicPath;
+}
+
 void ExpectDuplicateName(IReadSession& reader) {
-    const auto event = NextEvent(reader, TInstant::Now() + Timeout);
+    const auto event = GetNextEvent(reader);
     const auto* closed = std::get_if<TSessionClosedEvent>(&event);
     UNIT_ASSERT_C(closed, DebugString(event));
     const auto issues = closed->GetIssues().ToString();
@@ -127,44 +223,11 @@ void ExpectDuplicateName(IReadSession& reader) {
     UNIT_ASSERT_STRING_CONTAINS(issues, readerName);
 }
 
-std::string ConfirmStart(IReadSession& reader, TInstant deadline) {
-    auto event = NextEvent(reader, deadline);
-    auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event);
-    UNIT_ASSERT_C(start, DebugString(event));
-    auto topic = start->GetPartitionSession()->GetTopicPath();
-    start->Confirm();
-    return topic;
-}
-
-NMetrics::TLabels GzipLabels(TTopicSdkTestSetup& setup, const std::string& topic) {
-    return {
-        {"endpoint", setup.GetEndpoint()},
-        {"database", setup.GetDatabase()},
-        {"consumer", setup.GetConsumerName()},
-        {"reader.name", std::string(ReaderName)},
-        {"topic", topic},
-        {"codec", "gzip"},
-        {"outcome", "ok"},
-    };
-}
-
-void SignalAfterTwoSamples(TRecordingMetricRegistry& registry, NThreading::TPromise<void> recorded) {
-    registry.OnHistogram = [count = std::make_shared<std::atomic<unsigned>>(0), recorded](
-        std::shared_ptr<NMetrics::IHistogram> histogram
-    ) {
-        return std::make_shared<TCallbackHistogram>(std::move(histogram), [count, recorded]() mutable {
-            if (++*count == 2) {
-                recorded.TrySetValue();
-            }
-        });
-    };
-}
-
-template<class TOnMessage>
-void ReadMessages(IReadSession& reader, size_t count, TInstant deadline, TOnMessage onMessage) {
+template <class TOnMessage>
+void ReadMessages(IReadSession& reader, size_t count, TOnMessage onMessage) {
     size_t read = 0;
     while (read < count) {
-        auto event = NextEvent(reader, deadline);
+        auto event = GetNextEvent(reader);
         auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event);
         UNIT_ASSERT_C(data, DebugString(event));
         for (const auto& message : data->GetMessages()) {
@@ -176,18 +239,24 @@ void ReadMessages(IReadSession& reader, size_t count, TInstant deadline, TOnMess
 }
 
 std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
-    const auto deadline = TInstant::Now() + Timeout;
-    auto topicPath = ConfirmStart(reader, deadline);
+    std::string topicPath;
     for (;;) {
-        auto event = NextEvent(reader, deadline);
-        if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+        reader.WaitEvent().Wait();
+        auto event = reader.GetEvent(false);
+        if (!event) {
+            continue;
+        }
+        if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+            topicPath = start->GetPartitionSession()->GetTopicPath();
+            start->Confirm();
+        } else if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
             data->Commit();
-        } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&event)) {
+        } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&*event)) {
             if (ack->GetCommittedOffset() == messageCount) {
                 return topicPath;
             }
         } else {
-            UNIT_FAIL("Unexpected event: " << DebugString(event));
+            UNIT_FAIL("Unexpected event: " << DebugString(*event));
         }
     }
 }
@@ -195,51 +264,145 @@ std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(ReaderMetrics) {
-    Y_UNIT_TEST(RegistrationCanReenterWithoutLosingPendingMessages) {
+    Y_UNIT_TEST(ExportDrainsAccumulatedDeltasInOneAdd) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        metrics.GetTopic("/Root/idle");
+        topic->ReceivedMessages.Add(1);
+        topic->ReceivedMessages.Add(2);
+        topic->DeliveredMessages.Add(3);
+        topic->DeliveredMessages.Add(4);
+        topic->CommitQueued.Add(5);
+        topic->CommitQueued.Add(6);
+        topic->CommitAcknowledged.Add(7);
+        topic->CommitAcknowledged.Add(8);
+
+        metrics.Export();
+        metrics.Export();
+
+        const std::map<std::string, std::int64_t> expected{
+            {ReceivedMessagesMetric, 3},
+            {DeliveredMessagesMetric, 7},
+            {CommitQueuedMetric, 11},
+            {CommitAcknowledgedMetric, 15},
+        };
+        for (const auto& [name, value] : expected) {
+            const auto counter = registry->GetCounter(name, UnitTopicLabels);
+            UNIT_ASSERT_C(counter, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), value, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->AddCalls(), 1u, name);
+            UNIT_ASSERT_C(!registry->GetCounter(name, {{"topic", "/Root/idle"}}), name);
+        }
+    }
+
+    Y_UNIT_TEST(ValuesRecordedDuringExportReachNextPass) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderMetrics metrics(registry, {});
-        auto topic = metrics.GetTopic("/Root/topic");
-        registry->OnCounter = [&](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter) {
-            if (name == "ydb.topic.reader.received.messages") {
-                topic->ReceivedMessages.Add(2);
-                metrics.Flush();
+        auto topic = metrics.GetTopic(UnitTopic);
+        registry->OnCounter = [&topic](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
             }
-            return counter;
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&topic, recorded = false]() mutable {
+                if (!std::exchange(recorded, true)) {
+                    topic->ReceivedMessages.Add(2);
+                }
+            });
         };
 
         topic->ReceivedMessages.Add(1);
-        metrics.Flush();
-        auto counter = registry->GetCounter("ydb.topic.reader.received.messages", {{"topic", "/Root/topic"}});
-        UNIT_ASSERT(counter);
-        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 1);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 3);
     }
 
-    Y_UNIT_TEST(BackendFailureLeavesOtherCountersUsable) {
+    Y_UNIT_TEST(RegistrationFailureKeepsDeltaUntilRegistered) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnCounter = [](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
-            -> std::shared_ptr<NMetrics::ICounter> {
-            if (name == "ydb.topic.reader.received.messages") {
+        std::map<std::string, int> registrations;
+        registry->OnCounter = [&registrations](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            const bool first = ++registrations[name] == 1;
+            if (first && name == ReceivedMessagesMetric) {
                 throw std::runtime_error("registration failed");
             }
-            if (name == "ydb.topic.reader.delivered.messages") {
+            if (first && name == DeliveredMessagesMetric) {
                 return {};
-            }
-            if (name == "ydb.topic.reader.commit.queued") {
-                return std::make_shared<TCallbackCounter>([] { throw std::runtime_error("update failed"); });
             }
             return counter;
         };
         TReaderMetrics metrics(registry, {});
-        auto topic = metrics.GetTopic("/Root/topic");
+        auto topic = metrics.GetTopic(UnitTopic);
         topic->ReceivedMessages.Add(5);
         topic->DeliveredMessages.Add(5);
         topic->CommitQueued.Add(5);
         topic->CommitAcknowledged.Add(5);
-        metrics.Flush();
-        auto ack = registry->GetCounter("ydb.topic.reader.commit.acknowledged", {{"topic", "/Root/topic"}});
-        UNIT_ASSERT(ack);
-        UNIT_ASSERT_VALUES_EQUAL(ack->Get(), 5);
+
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, DeliveredMessagesMetric), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, CommitQueuedMetric), 5);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, CommitAcknowledgedMetric), 5);
+
+        metrics.Export();
+        for (const auto& name : TopicCounterMetrics) {
+            UNIT_ASSERT_VALUES_EQUAL_C(ExportedValue(*registry, name), 5, name);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(ReceivedMessagesMetric), 2);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(DeliveredMessagesMetric), 2);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(CommitQueuedMetric), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(CommitAcknowledgedMetric), 1);
+    }
+
+    Y_UNIT_TEST(FailedAddKeepsDelta) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [failed = false]() mutable {
+                if (!std::exchange(failed, true)) {
+                    throw std::runtime_error("update failed");
+                }
+            });
+        };
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        topic->ReceivedMessages.Add(5);
+
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 0);
+        metrics.Export();
+        const auto counter = registry->GetCounter(ReceivedMessagesMetric, UnitTopicLabels);
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(CountDeliveredMessagesSkipsEmptyEvent) {
+        TReadSessionSettings settings;
+        auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
+        auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            settings, "", "read-session", "", TLog{}, nullptr, events, nullptr, 1, 1);
+        auto partition = MakeIntrusive<TPartitionStreamImpl<false>>(
+            ui64{1}, UnitTopic, "read-session", 0, 1, 0, std::nullopt, context);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        partition->SetMetricsTopic(metrics.GetTopic(UnitTopic));
+
+        // Empty messages and compressed-messages vectors: the data decompressed to nothing.
+        TReadSessionEvent::TDataReceivedEvent event({}, {}, partition);
+        CountDeliveredMessages(event);
+        metrics.Export();
+
+        UNIT_ASSERT(!registry->GetCounter(DeliveredMessagesMetric, UnitTopicLabels));
     }
 
     Y_UNIT_TEST(CountsReadAndCommittedMessages) {
@@ -251,90 +414,69 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto registry = std::make_shared<TFakeMetricRegistry>();
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
-        const auto topicPath = ReadAndCommit(*reader, 3);
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 3));
 
-        const NMetrics::TLabels labels{
-            {"endpoint", setup.GetEndpoint()},
-            {"database", setup.GetDatabase()},
-            {"consumer", setup.GetConsumerName()},
-            {"reader.name", std::string(ReaderName)},
-            {"topic", topicPath},
-        };
-        for (const auto* name : {
-            "ydb.topic.reader.received.messages",
-            "ydb.topic.reader.delivered.messages",
-            "ydb.topic.reader.commit.queued",
-            "ydb.topic.reader.commit.acknowledged",
-        }) {
-            auto counter = registry->GetCounter(name, labels);
-            UNIT_ASSERT_C(counter, name);
-            UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), 3, name);
+        WaitCounters(*registry, labels, 3);
+        reader.reset();
+        driver.Stop(true);
+        AssertCounters(*registry, labels, 3);
+    }
+
+    Y_UNIT_TEST(ExportsWithoutPollingEvents) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
         }
-        reader->Close(TDuration::Zero());
-    }
 
-    Y_UNIT_TEST(RecordsOnlyMessagesThatUseADecompressor) {
-        TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        setup.Write("raw message");
-        setup.Write("compressed message", 0, std::nullopt, std::nullopt, ECodec::GZIP);
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
-        auto recorded = NThreading::NewPromise();
-        SignalAfterTwoSamples(*registry, recorded);
-        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        auto settings = MakeReadSettings(setup, std::string(ReaderName));
-        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
-        auto reader = TTopicClient(driver).CreateReadSession(settings);
-        const auto deadline = TInstant::Now() + Timeout;
-        const auto labels = GzipLabels(setup, ConfirmStart(*reader, deadline));
-        std::vector<std::string> messages;
-        ReadMessages(*reader, 2, deadline, [&](const auto& message) { messages.push_back(message.GetData()); });
-        UNIT_ASSERT_VALUES_EQUAL(messages[0], "raw message");
-        UNIT_ASSERT_VALUES_EQUAL(messages[1], "compressed message");
-        UNIT_ASSERT(recorded.GetFuture().Wait(deadline));
-        const auto compressionHistogram = registry->GetHistogram(Compression, labels);
-        const auto processingHistogram = registry->GetHistogram(Processing, labels);
-        UNIT_ASSERT(compressionHistogram && processingHistogram);
-        const auto compressionSamples = compressionHistogram->GetValues();
-        const auto processingSamples = processingHistogram->GetValues();
-        UNIT_ASSERT_VALUES_EQUAL(compressionSamples.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(processingSamples.size(), 1);
-        UNIT_ASSERT(compressionSamples.front() >= 0);
-        UNIT_ASSERT(processingSamples.front() >= compressionSamples.front());
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2);
-        reader->Close(TDuration::Zero());
-    }
-
-    Y_UNIT_TEST(RecordsDecompressionErrorsFromTheReader) {
-        TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
-        auto recorded = NThreading::NewPromise();
-        SignalAfterTwoSamples(*registry, recorded);
-        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        TTopicClient client(driver);
-        const std::string broken = "not a gzip stream";
-        auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
-            .Path(setup.GetTopicPath()).PartitionId(0).DeduplicationEnabled(false));
-        UNIT_ASSERT(writer->Write(TWriteMessage::CompressedMessage(broken, ECodec::GZIP, 100), nullptr, Timeout));
-        UNIT_ASSERT(writer->Close(Timeout));
-
-        auto settings = MakeReadSettings(setup, std::string(ReaderName));
-        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
-        auto reader = client.CreateReadSession(settings);
-        const auto deadline = TInstant::Now() + Timeout;
-        auto labels = GzipLabels(setup, ConfirmStart(*reader, deadline));
-        ReadMessages(*reader, 1, deadline, [&](const auto& message) {
-            UNIT_ASSERT_VALUES_EQUAL(message.GetBrokenData(), broken);
+        auto topicPath = NThreading::NewPromise<std::string>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.SimpleDataHandlers([topicPath](TReadSessionEvent::TDataReceivedEvent& data) mutable {
+            topicPath.TrySetValue(data.GetPartitionSession()->GetTopicPath());
         });
-        UNIT_ASSERT(recorded.GetFuture().Wait(deadline));
-        labels["outcome"] = "error";
-        labels["error.type"] = "decompression_error";
-        const auto compressionFailure = registry->GetHistogram(Compression, labels);
-        const auto processingFailure = registry->GetHistogram(Processing, labels);
-        UNIT_ASSERT(compressionFailure && processingFailure);
-        UNIT_ASSERT_VALUES_EQUAL(compressionFailure->Count(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(processingFailure->Count(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2);
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.EventHandlers(handlers);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+
+        UNIT_ASSERT(topicPath.GetFuture().Wait(TDuration::Seconds(60)));
+        const auto labels = MakeTopicLabels(setup, topicPath.GetFuture().GetValue());
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, labels, 3));
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetCounter(ReceivedMessagesMetric, labels)->Get(), 3);
+    }
+
+    Y_UNIT_TEST(FinalDeltasAreExportedWhenSessionIsDestroyed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 3));
+
+        reader.reset();
+        driver.Stop(true);
+        AssertCounters(*registry, labels, 3);
+    }
+
+    Y_UNIT_TEST(ClosedSessionDoesNotBlockDriverStop) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 3));
+
         reader->Close(TDuration::Zero());
+        driver.Stop(true);
+        AssertCounters(*registry, labels, 3);
+        reader.reset();
     }
 
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {
@@ -351,14 +493,10 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto settings = MakeReadSettings(setup, "");
         settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
         auto reader = TTopicClient(driver).CreateReadSession(settings);
-        const auto deadline = TInstant::Now() + Timeout;
-        ConfirmStart(*reader, deadline);
-        ReadMessages(*reader, 1, deadline, [](const auto& message) {
-            UNIT_ASSERT_VALUES_EQUAL(message.GetData(), "message");
-        });
+        ReadAndCommit(*reader, 1);
 
         UNIT_ASSERT(!registered);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
         reader->Close(TDuration::Zero());
     }
 
@@ -369,52 +507,109 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto settings = MakeReadSettings(setup, std::string(ReaderName));
         settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
         auto reader = TTopicClient(driver).CreateReadSession(settings);
-        const auto deadline = TInstant::Now() + Timeout;
-        ConfirmStart(*reader, deadline);
-        ReadMessages(*reader, 1, deadline, [](const auto& message) {
+        ConfirmPartitionStart(*reader);
+        ReadMessages(*reader, 1, [](const auto& message) {
             UNIT_ASSERT_VALUES_EQUAL(message.GetData(), "message");
         });
         reader->Close(TDuration::Zero());
     }
 
+    Y_UNIT_TEST(RecordsOnlyMessagesThatUseADecompressor) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("raw message");
+        setup.Write("compressed message", 0, std::nullopt, std::nullopt, ECodec::GZIP);
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+        const auto labels = GzipLabels(setup, ConfirmPartitionStart(*reader));
+        std::vector<std::string> messages;
+        ReadMessages(*reader, 2, [&](const auto& message) { messages.push_back(message.GetData()); });
+        UNIT_ASSERT_VALUES_EQUAL(messages[0], "raw message");
+        UNIT_ASSERT_VALUES_EQUAL(messages[1], "compressed message");
+
+        UNIT_ASSERT(registry->WaitHistogramCount(ProcessingDurationMetric, labels, 1));
+        reader.reset();
+        driver.Stop(true);
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compression && processing);
+        const auto compressionSamples = compression->GetValues();
+        const auto processingSamples = processing->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(compressionSamples.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(processingSamples.size(), 1u);
+        UNIT_ASSERT(compressionSamples.front() >= 0);
+        UNIT_ASSERT(processingSamples.front() >= compressionSamples.front());
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
+    }
+
+    Y_UNIT_TEST(RecordsDecompressionErrorsFromTheReader) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        const std::string broken = "not a gzip stream";
+        auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+            .Path(setup.GetTopicPath()).PartitionId(0).DeduplicationEnabled(false));
+        UNIT_ASSERT(writer->Write(TWriteMessage::CompressedMessage(broken, ECodec::GZIP, 100), nullptr, TDuration::Seconds(10)));
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(10)));
+
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
+        auto reader = client.CreateReadSession(settings);
+        auto labels = GzipLabels(setup, ConfirmPartitionStart(*reader));
+        ReadMessages(*reader, 1, [&](const auto& message) {
+            UNIT_ASSERT_VALUES_EQUAL(message.GetBrokenData(), broken);
+        });
+        labels["outcome"] = "error";
+        labels["error.type"] = "decompression_error";
+
+        UNIT_ASSERT(registry->WaitHistogramCount(ProcessingDurationMetric, labels, 1));
+        reader.reset();
+        driver.Stop(true);
+        const auto compressionFailure = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processingFailure = registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compressionFailure && processingFailure);
+        UNIT_ASSERT_VALUES_EQUAL(compressionFailure->Count(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(processingFailure->Count(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
+    }
+
     Y_UNIT_TEST(ProcessingIsCompleteWhileTheInlineHandlerIsBlocked) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("compressed", 0, std::nullopt, std::nullopt, ECodec::GZIP);
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        auto registry = std::make_shared<TFakeMetricRegistry>();
         auto entered = NThreading::NewPromise();
         auto release = NThreading::NewPromise();
         auto handled = NThreading::NewPromise<bool>();
-        const auto deadline = TInstant::Now() + Timeout;
         TReadSessionSettings::TEventHandlers handlers;
         handlers.HandlersExecutor(CreateSyncExecutor()).DataReceivedHandler(
-            [entered, release, handled, deadline](TReadSessionEvent::TDataReceivedEvent&) mutable {
+            [entered, release, handled](TReadSessionEvent::TDataReceivedEvent&) mutable {
                 entered.TrySetValue();
-                handled.TrySetValue(release.GetFuture().Wait(deadline));
+                handled.TrySetValue(release.GetFuture().Wait(TDuration::Seconds(60)));
             });
         auto settings = MakeReadSettings(setup, std::string(ReaderName));
         settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor()).EventHandlers(std::move(handlers));
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(settings);
-        const auto labels = GzipLabels(setup, ConfirmStart(*reader, deadline));
+        const auto labels = GzipLabels(setup, ConfirmPartitionStart(*reader));
 
-        UNIT_ASSERT(entered.GetFuture().Wait(deadline));
-        const auto registrationsOnWorker = registry->HistogramRegistrations.load();
-        reader->GetEvent(false);
-        const auto histogram = registry->GetHistogram(Processing, labels);
-        const auto samplesBeforeRelease = histogram ? histogram->Count() : 0;
+        UNIT_ASSERT(entered.GetFuture().Wait(TDuration::Seconds(60)));
+        // The export pass needs neither the user's call path nor a free borrow.
+        const bool exportedWhileBlocked = registry->WaitHistogramCount(ProcessingDurationMetric, labels, 1);
         release.SetValue();
 
-        UNIT_ASSERT(handled.GetFuture().Wait(deadline));
+        UNIT_ASSERT(handled.GetFuture().Wait(TDuration::Seconds(60)));
         UNIT_ASSERT(handled.GetFuture().GetValueSync());
-        UNIT_ASSERT_VALUES_EQUAL(registrationsOnWorker, 0);
-        UNIT_ASSERT_VALUES_EQUAL(samplesBeforeRelease, 1);
+        UNIT_ASSERT(exportedWhileBlocked);
         reader->Close(TDuration::Zero());
     }
 
     Y_UNIT_TEST(ExpandedMessagesHaveOneCodecSampleAndOneProcessingSamplePerRecord) {
         auto registry = std::make_shared<TFakeMetricRegistry>();
         TReaderMetrics metrics(registry, {});
-        auto topic = metrics.GetTopic("/Root/topic");
+        auto topic = metrics.GetTopic(UnitTopic);
         using TTimings = TReaderDecompressionMetrics;
         constexpr int codec = static_cast<int>(ECodec::KAFKA_BATCH);
         std::optional<TTimings::TTask> task(std::in_place, topic->Durations, TTimings::TClock::now());
@@ -423,40 +618,40 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         }
         task->Prepared(codec, 3);
         task->Ready();
-        metrics.Flush();
+        metrics.Export();
 
-        const NMetrics::TLabels labels{{"topic", "/Root/topic"}, {"codec", "kafka_batch"}, {"outcome", "ok"}};
-        const auto compression = registry->GetHistogram(Compression, labels);
-        const auto processing = registry->GetHistogram(Processing, labels);
+        const NMetrics::TLabels labels{{"topic", UnitTopic}, {"codec", "kafka_batch"}, {"outcome", "ok"}};
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
         UNIT_ASSERT(compression && processing);
-        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 3u);
     }
 
-    Y_UNIT_TEST(HistogramRegistrationRetriesAndCanReenterFlush) {
+    Y_UNIT_TEST(HistogramRegistrationRetriesAndCanReenterExport) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderMetrics metrics(registry, {});
-        auto topic = metrics.GetTopic("/Root/topic");
-        using ECodec = TReaderDecompressionMetrics::ECodecKind;
+        auto topic = metrics.GetTopic(UnitTopic);
+        using ECodecKind = TReaderDecompressionMetrics::ECodecKind;
         using EOutcome = TReaderDecompressionMetrics::EOutcome;
         registry->BeforeHistogram = [&] {
             if (registry->HistogramRegistrations.load() == 1) {
                 throw std::runtime_error("registration failed");
             }
-            topic->Durations.QueueCompression(ECodec::Gzip, EOutcome::Ok, 0.5);
-            metrics.Flush();
+            topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.5);
+            metrics.Export();
         };
-        topic->Durations.QueueCompression(ECodec::Gzip, EOutcome::Ok, 0.25);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0);
-        metrics.Flush();
-        topic->Durations.QueueCompression(ECodec::Gzip, EOutcome::Ok, 0.125);
-        metrics.Flush();
-        const auto histogram = registry->GetHistogram(Compression,
-            {{"topic", "/Root/topic"}, {"codec", "gzip"}, {"outcome", "ok"}});
+        topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.25);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
+        metrics.Export();
+        topic->Durations.QueueCompression(ECodecKind::Gzip, EOutcome::Ok, 0.125);
+        metrics.Export();
+        const auto histogram = registry->GetHistogram(CompressionDurationMetric,
+            {{"topic", UnitTopic}, {"codec", "gzip"}, {"outcome", "ok"}});
         UNIT_ASSERT(histogram);
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u);
         const auto samples = histogram->GetValues();
-        UNIT_ASSERT_VALUES_EQUAL(samples.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(samples.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(samples[0], 0.125);
         UNIT_ASSERT_VALUES_EQUAL(samples[1], 0.5);
     }
@@ -517,21 +712,58 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         ExpectPartitionStart(*second);
     }
 
-    Y_UNIT_TEST(DeliveredCounterCanRequestCloseFromAnInlineHandler) {
+    Y_UNIT_TEST(RegistryAddCanCloseReader) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");
 
-        auto requestClose = NThreading::NewPromise();
-        auto handled = NThreading::NewPromise<ui64>();
+        TReaderSlot slot;
+        auto closed = NThreading::NewPromise();
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnCounter = [&](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
-            -> std::shared_ptr<NMetrics::ICounter> {
-            if (name == "ydb.topic.reader.delivered.messages") {
-                return std::make_shared<TCallbackCounter>([requestClose]() mutable { requestClose.TrySetValue(); });
+        registry->OnCounter = [&slot, closed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
             }
-            return counter;
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&slot, closed]() mutable {
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Seconds(10));
+                }
+                closed.TrySetValue();
+            });
         };
 
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
+
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
+        reader.reset();
+    }
+
+    Y_UNIT_TEST(RegistryAddCanCloseReaderWithInlineHandlers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TReaderSlot slot;
+        auto closed = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&slot, closed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != DeliveredMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&slot, closed]() mutable {
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Zero());
+                }
+                closed.TrySetValue();
+            });
+        };
+
+        auto handled = NThreading::NewPromise<ui64>();
         TReadSessionSettings::TEventHandlers handlers;
         handlers.HandlersExecutor(CreateSyncExecutor()).DataReceivedHandler(
             [handled](TReadSessionEvent::TDataReceivedEvent& data) mutable {
@@ -541,40 +773,98 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         settings.DecompressionExecutor(CreateSyncExecutor()).EventHandlers(std::move(handlers));
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(settings);
-        ConfirmStart(*reader, TInstant::Now() + Timeout);
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
 
-        // The backend requests shutdown on the SDK thread. The application performs the blocking close.
-        UNIT_ASSERT(requestClose.GetFuture().Wait(TDuration::Seconds(10)));
-        UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
-        UNIT_ASSERT(handled.GetFuture().Wait(TDuration::Seconds(10)));
-        UNIT_ASSERT_VALUES_EQUAL(handled.GetFuture().GetValueSync(), 1);
+        UNIT_ASSERT(handled.GetFuture().Wait(TDuration::Seconds(60)));
+        UNIT_ASSERT_VALUES_EQUAL(handled.GetFuture().GetValue(), 1u);
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
+        reader.reset();
     }
 
-    Y_UNIT_TEST(CounterCanCloseReaderFromReadCallback) {
+    Y_UNIT_TEST(TransactionalGetEventsRunsNoRegistryCode) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");
 
-        std::shared_ptr<IReadSession> reader;
+        TThreadLog log;
+        TReaderSlot slot;
+        std::atomic<bool> gateOpen = false;
         auto closed = NThreading::NewPromise();
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnCounter = [&](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
-            -> std::shared_ptr<NMetrics::ICounter>
+        registry->OnCounter = [&log, &slot, &gateOpen, closed](const std::string&,
+            std::shared_ptr<NMetrics::ICounter> counter) -> std::shared_ptr<NMetrics::ICounter>
         {
-            if (name != "ydb.topic.reader.received.messages") {
-                return counter;
-            }
-            return std::make_shared<TCallbackCounter>([&] {
-                reader->Close(TDuration::Zero());
+            log.Record();
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&log, &slot, &gateOpen, closed]() mutable {
+                log.Record();
+                if (!gateOpen) {
+                    return;
+                }
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Zero());
+                }
                 closed.TrySetValue();
             });
         };
 
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
-        ConfirmStart(*reader, TInstant::Now() + Timeout);
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
 
+        NTable::TTableClient tableClient(driver);
+        auto sessionResult = tableClient.GetSession().ExtractValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto beginResult = session.BeginTransaction().ExtractValueSync();
+        UNIT_ASSERT_C(beginResult.IsSuccess(), beginResult.GetIssues().ToString());
+        auto transaction = beginResult.GetTransaction();
+        TTransactionBase& tx = transaction;
+
+        const auto events = reader->GetEvents(TReadSessionGetEventSettings().Block(true).Tx(tx));
+        UNIT_ASSERT(!events.empty());
+        for (const auto& event : events) {
+            UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(event), DebugString(event));
+        }
+        auto commitResult = transaction.Commit().ExtractValueSync();
+        UNIT_ASSERT_C(commitResult.IsSuccess(), commitResult.GetIssues().ToString());
+
+        gateOpen = true;
+        setup.Write("message");
         UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
         reader.reset();
+
+        const auto threads = log.GetThreads();
+        UNIT_ASSERT(!threads.empty());
+        UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
+    }
+
+    Y_UNIT_TEST(RegistryIsNotCalledOnCallerOrGrpcThreads) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TThreadLog log;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&log](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            log.Record();
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&log] { log.Record(); });
+        };
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 1));
+        reader->Close(TDuration::Seconds(10));
+
+        WaitCounters(*registry, labels, 1);
+        reader.reset();
+        driver.Stop(true);
+
+        const auto threads = log.GetThreads();
+        UNIT_ASSERT(!threads.empty());
+        UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
+        UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
     }
 }
 

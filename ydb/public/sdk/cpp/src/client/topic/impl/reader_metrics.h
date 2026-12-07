@@ -2,7 +2,9 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/scope.h>
 
 #include <array>
@@ -10,17 +12,21 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
-namespace NYdb::inline Dev::NTopic {
+namespace NYdb::inline Dev {
+
+class TGRpcConnectionsImpl;
+
+namespace NTopic {
 
 class TReaderDecompressionMetrics final {
 public:
@@ -31,7 +37,7 @@ public:
         Ok, LookupError, DecompressionError, Count,
     };
 
-    TReaderDecompressionMetrics(NMetrics::IMetricRegistry& registry, const NMetrics::TLabels& topicLabels);
+    explicit TReaderDecompressionMetrics(NMetrics::TLabels topicLabels);
     using TClock = std::chrono::steady_clock;
 
     // Local to a decompression task. Only the task that transitions to Ready
@@ -65,13 +71,14 @@ public:
     };
     static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
 
-    // Queue observations under Reader locks and publish them after leaving the Reader.
+    // Queue observations on reader threads; the export pass publishes them.
     void QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept;
     void QueueProcessing(ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
 
 private:
     friend class TReaderMetrics;
-    void Flush() noexcept;
+    void Export(NMetrics::IMetricRegistry& registry) noexcept;
+    void Release() noexcept;
 
     enum class EHistogram : std::uint8_t { Compression, Processing };
     struct TSample {
@@ -94,43 +101,41 @@ private:
 
     using TKey = std::tuple<EHistogram, ECodecKind, EOutcome>;
 
-    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(EHistogram type, ECodecKind codec, EOutcome outcome) noexcept;
-    void Record(EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
+    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(
+        NMetrics::IMetricRegistry& registry, EHistogram type, ECodecKind codec, EOutcome outcome) noexcept;
+    void Record(NMetrics::IMetricRegistry& registry,
+        EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
     static void RecordSample(NMetrics::IHistogram& instrument, TSample sample) noexcept;
 
-    NMetrics::IMetricRegistry& Registry_;
-    const NMetrics::TLabels& TopicLabels_;
+    const NMetrics::TLabels TopicLabels_;
     std::mutex Lock_;
     std::map<TKey, TSeries> Series_;
 };
 
-// Topic reader counters of the SDK metrics contract.
+// Topic reader metrics of the SDK metrics contract.
 //
-// The reader accumulates values in atomics, often under its own locks. Flush exports
-// them to the external registry and must be called only after the reader has released
-// its locks and the callback context, so registry code never runs inside the reader.
-class TReaderMetrics {
+// Reader threads only add to atomics. A per-reader timer exports the accumulated deltas
+// to the external registry on the client response pool, so registry code never runs under
+// a reader lock, inside a LockShared borrow or in the user's call path.
+class TReaderMetrics : public std::enable_shared_from_this<TReaderMetrics> {
 public:
-    class TTopic;
+    static constexpr TDuration ExportPeriod = TDuration::Seconds(1);
 
     class TCounter {
     public:
-        void Add(std::uint64_t count) {
+        // Any thread, any lock.
+        void Add(std::uint64_t count) noexcept {
             Pending.fetch_add(count, std::memory_order_relaxed);
         }
 
     private:
-        friend class TTopic;
+        friend class TReaderMetrics;
 
         std::atomic<std::uint64_t> Pending = 0;
-        std::shared_ptr<NMetrics::ICounter> Counter;
+        std::shared_ptr<NMetrics::ICounter> Instrument; // export pass only
     };
 
     class TTopic {
-        const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
-        const NMetrics::TLabels Labels;
-        const std::function<bool()> ReaderIsBorrowed;
-
     public:
         TCounter ReceivedMessages;
         TCounter DeliveredMessages;
@@ -138,38 +143,51 @@ public:
         TCounter CommitAcknowledged;
         TReaderDecompressionMetrics Durations;
 
-        void Flush();
-
     private:
         friend class TReaderMetrics;
 
-        TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
-               std::function<bool()> readerIsBorrowed);
-        void RegisterCounters();
+        explicit TTopic(NMetrics::TLabels labels);
 
-        enum class ERegistration : std::uint8_t { New, Registering, Ready };
-        std::atomic<ERegistration> Registration{ERegistration::New};
+        const NMetrics::TLabels Labels;
     };
 
     // Returns nullptr unless the driver has a metric registry and the reader has a name.
+    // Starts the export timer.
     static std::shared_ptr<TReaderMetrics> Create(
-        std::shared_ptr<NMetrics::IMetricRegistry> registry,
+        std::shared_ptr<TGRpcConnectionsImpl> connections,
         const std::string& endpoint,
         const std::string& database,
         const TReadSessionSettings& settings);
 
     TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
 
-    std::shared_ptr<TTopic> GetTopic(const std::string& path, std::function<bool()> readerIsBorrowed = {});
+    // Reader threads, under the session lock.
+    std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
-    void Flush();
+    // Requests the final export. Called when the read session is destroyed; any thread.
+    void Stop();
+
+    // One export pass. The timer runs it on the response pool; passes never overlap.
+    // Tests without a driver call it directly.
+    void Export();
 
 private:
-    std::shared_ptr<NMetrics::IMetricRegistry> Registry;
-    NMetrics::TLabels Labels;
+    bool Arm();
+    void Tick();
+    void Release();
+    std::vector<std::shared_ptr<TTopic>> CopyTopics();
+    void ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
+        std::string_view name, std::string_view description, std::string_view unit);
 
-    std::mutex Lock;
+    const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
+    const NMetrics::TLabels Labels;
+    std::shared_ptr<TGRpcConnectionsImpl> Connections; // empty when constructed without Create()
+
+    std::mutex Lock; // never held across a registry call
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;
+    NYdbGrpc::IQueueClientContextPtr TimerContext; // current timer; cleared by Stop() or a failed Arm()
+    bool Stopped = false;
 };
 
-} // namespace NYdb::NTopic
+} // namespace NTopic
+} // namespace NYdb

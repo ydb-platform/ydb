@@ -159,7 +159,7 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 TExprBase BuildYqlLiteralFromTypedValue(const Ydb::TypedValue& proto, TPositionHandle pos, TExprContext& ctx) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment typeEnv(alloc);
-    NMiniKQL::TMemoryUsageInfo memInfo("BuildYqlLiteralFromTypedValue");
+    NMiniKQL::TMemoryUsageHolder memInfo("BuildYqlLiteralFromTypedValue");
     NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     auto guard = typeEnv.BindAllocator();

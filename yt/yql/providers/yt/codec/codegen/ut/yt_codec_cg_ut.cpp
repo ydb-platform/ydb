@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
         NUdf::TUnboxedValue* items;
         NUdf::TUnboxedValue row = holderFactory.CreateDirectArrayHolder(11, items);
@@ -292,7 +292,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
         NUdf::TUnboxedValue* items;
         NUdf::TUnboxedValue row = holderFactory.CreateDirectArrayHolder(4, items);
@@ -325,7 +325,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
         NUdf::TUnboxedValue* items;
         NUdf::TUnboxedValue row = holderFactory.CreateDirectArrayHolder(1, items);
@@ -430,7 +430,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
         NUdf::TUnboxedValue* items;
         NUdf::TUnboxedValue row = holderFactory.CreateDirectArrayHolder(1, items);
@@ -462,7 +462,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
         NUdf::TUnboxedValue* items;
         NUdf::TUnboxedValue row = holderFactory.CreateDirectArrayHolder(2, items);
@@ -498,7 +498,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         YtCodecAddMappings(*codegen);
         codegen->Compile();
 
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
         NUdf::TUnboxedValue* list1items;
@@ -612,7 +612,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
         TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
         auto reader = MakeYtCodecCgReader(codegen, holderFactory);
@@ -670,7 +670,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadDataRowString) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -708,7 +708,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestSkipDataRowDyNumber) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -739,7 +739,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadDataRowDecimal) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -768,7 +768,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadDataRowDecimalNan) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -797,7 +797,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadOptionalRow) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -829,7 +829,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadContainerRow) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -874,7 +874,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadDefaultRow) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 
@@ -905,7 +905,7 @@ Y_UNIT_TEST_SUITE(TYtCodegenCodec) {
     Y_UNIT_TEST(TestReadDefaultRowString) {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->LoadBitCode(GetYtCodecBitCode(), "YtCodecFuncs");
-        TMemoryUsageInfo memInfo("test");
+        TMemoryUsageHolder memInfo("test");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo);
 

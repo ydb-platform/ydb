@@ -3,17 +3,32 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 namespace NYdb::NTests {
 
+struct TFakeCounterUpdates {
+    std::mutex Mutex;
+    std::condition_variable Changed;
+};
+
 class TFakeCounter : public NMetrics::ICounter {
 public:
+    TFakeCounter() = default;
+
+    explicit TFakeCounter(std::shared_ptr<TFakeCounterUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
     void Inc() override {
         Count_.fetch_add(1, std::memory_order_relaxed);
         IncCalls_.fetch_add(1, std::memory_order_relaxed);
+        NotifyChanged();
     }
 
     void Add(std::uint64_t delta) override {
@@ -22,6 +37,7 @@ public:
         }
         Count_.fetch_add(static_cast<int64_t>(delta), std::memory_order_relaxed);
         AddCalls_.fetch_add(1, std::memory_order_relaxed);
+        NotifyChanged();
     }
 
     int64_t Get() const {
@@ -37,6 +53,14 @@ public:
     }
 
 private:
+    void NotifyChanged() {
+        if (Updates_) {
+            std::lock_guard lock(Updates_->Mutex);
+            Updates_->Changed.notify_all();
+        }
+    }
+
+    const std::shared_ptr<TFakeCounterUpdates> Updates_;
     std::atomic<int64_t> Count_{0};
     std::atomic<std::uint64_t> IncCalls_{0};
     std::atomic<std::uint64_t> AddCalls_{0};
@@ -44,19 +68,31 @@ private:
 
 class TFakeHistogram : public NMetrics::IHistogram {
 public:
+    TFakeHistogram() = default;
+
+    explicit TFakeHistogram(std::shared_ptr<TFakeCounterUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
     void Record(double value) override {
-        std::lock_guard lock(Mutex_);
-        Values_.push_back(value);
-        ++RecordCalls_;
+        {
+            std::lock_guard lock(Mutex_);
+            Values_.push_back(value);
+            ++RecordCalls_;
+        }
+        NotifyChanged();
     }
 
     void RecordMany(const std::vector<double>& values) override {
         if (values.empty()) {
             return;
         }
-        std::lock_guard lock(Mutex_);
-        Values_.insert(Values_.end(), values.begin(), values.end());
-        ++RecordManyCalls_;
+        {
+            std::lock_guard lock(Mutex_);
+            Values_.insert(Values_.end(), values.begin(), values.end());
+            ++RecordManyCalls_;
+        }
+        NotifyChanged();
     }
 
     std::vector<double> GetValues() const {
@@ -80,6 +116,14 @@ public:
     }
 
 private:
+    void NotifyChanged() {
+        if (Updates_) {
+            std::lock_guard lock(Updates_->Mutex);
+            Updates_->Changed.notify_all();
+        }
+    }
+
+    const std::shared_ptr<TFakeCounterUpdates> Updates_;
     mutable std::mutex Mutex_;
     std::vector<double> Values_;
     std::uint64_t RecordCalls_ = 0;
@@ -120,7 +164,7 @@ public:
         if (it != Counters_.end()) {
             return it->second;
         }
-        auto counter = std::make_shared<TFakeCounter>();
+        auto counter = std::make_shared<TFakeCounter>(CounterUpdates_);
         Counters_[key] = counter;
         return counter;
     }
@@ -153,7 +197,7 @@ public:
         if (it != Histograms_.end()) {
             return it->second;
         }
-        auto histogram = std::make_shared<TFakeHistogram>();
+        auto histogram = std::make_shared<TFakeHistogram>(CounterUpdates_);
         Histograms_[key] = histogram;
         return histogram;
     }
@@ -164,10 +208,32 @@ public:
         return it != Counters_.end() ? it->second : nullptr;
     }
 
+    // Waits until the counter is registered and holds at least `value`; false on timeout.
+    bool WaitCounter(const std::string& name, const NMetrics::TLabels& labels, int64_t value,
+        std::chrono::seconds timeout = std::chrono::seconds(30)) const
+    {
+        std::unique_lock lock(CounterUpdates_->Mutex);
+        return CounterUpdates_->Changed.wait_for(lock, timeout, [&] {
+            const auto counter = GetCounter(name, labels);
+            return counter && counter->Get() >= value;
+        });
+    }
+
     std::shared_ptr<TFakeHistogram> GetHistogram(const std::string& name, const NMetrics::TLabels& labels = {}) const {
         std::lock_guard lock(Mutex_);
         auto it = Histograms_.find(TMetricKey{name, labels});
         return it != Histograms_.end() ? it->second : nullptr;
+    }
+
+    // Waits until the histogram is registered and holds at least `count` values; false on timeout.
+    bool WaitHistogramCount(const std::string& name, const NMetrics::TLabels& labels, size_t count,
+        std::chrono::seconds timeout = std::chrono::seconds(30)) const
+    {
+        std::unique_lock lock(CounterUpdates_->Mutex);
+        return CounterUpdates_->Changed.wait_for(lock, timeout, [&] {
+            const auto histogram = GetHistogram(name, labels);
+            return histogram && histogram->Count() >= count;
+        });
     }
 
     std::shared_ptr<TFakeGauge> GetGauge(const std::string& name, const NMetrics::TLabels& labels = {}) const {
@@ -178,6 +244,7 @@ public:
 
 private:
     mutable std::mutex Mutex_;
+    const std::shared_ptr<TFakeCounterUpdates> CounterUpdates_ = std::make_shared<TFakeCounterUpdates>();
     std::map<TMetricKey, std::shared_ptr<TFakeCounter>> Counters_;
     std::map<TMetricKey, std::shared_ptr<TFakeGauge>> Gauges_;
     std::map<TMetricKey, std::shared_ptr<TFakeHistogram>> Histograms_;

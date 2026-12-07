@@ -14,6 +14,7 @@
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
@@ -46,10 +47,10 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 // BlockStoreVolume mock for testing schemeshard
-class TFakeBlockStoreVolume : public TActor<TFakeBlockStoreVolume>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeBlockStoreVolume : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStoreVolume>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeBlockStoreVolume(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -96,10 +97,10 @@ private:
 };
 
 // BlockStorePartitionDirect mock for testing schemeshard
-class TFakeBlockStorePartitionDirect : public TActor<TFakeBlockStorePartitionDirect>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeBlockStorePartitionDirect : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStorePartitionDirect>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeBlockStorePartitionDirect(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -130,10 +131,10 @@ public:
     }
 };
 
-class TFakeFileStore : public TActor<TFakeFileStore>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeFileStore : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeFileStore>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeFileStore(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -635,6 +636,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     , SchemeShardLogPriority(opts.SchemeShardLogPriority_)
 {
     EnableYDBBacktraceFormat();
+    // Fresh test clusters reuse table path ids and must not share schema caches.
+    NOlap::TSchemaCachesManager::DropCaches();
+
     ui64 hive = TTestTxConfig::Hive;
     ui64 schemeRoot = TTestTxConfig::SchemeShard;
     ui64 coordinator = TTestTxConfig::Coordinator;
@@ -663,6 +667,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     app.FeatureFlags.SetEnableFulltextIndexRowId(opts.EnableFulltextIndexRowId_);
     if (opts.EnableCompactFulltextIndex_) {
         app.FeatureFlags.SetEnableCompactFulltextIndex(*opts.EnableCompactFulltextIndex_);
+    }
+    if (opts.EnableFulltextIndexTtl_) {
+        app.FeatureFlags.SetEnableFulltextIndexTtl(*opts.EnableFulltextIndexTtl_);
     }
     app.FeatureFlags.SetEnableSuperLemmer(opts.EnableSuperLemmer_);
     app.FeatureFlags.SetEnableJsonIndex(true);

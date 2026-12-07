@@ -24,6 +24,7 @@ private:
     std::optional<std::vector<ui32>> OverrideProcessingColumnsVector;
     // Unit tests turn hints on without AppData feature flags. Production uses EnableCsPatternIndexHints.
     bool PatternIndexHintsEnabled = false;
+    bool DeduplicationEnabled = false;
 
 public:
     bool IsGenerated(const ui32 columnId) const {
@@ -97,6 +98,15 @@ public:
         THashSet<ui32> columnsSet(data.begin(), data.end());
         OverrideProcessingColumnsVector = std::move(columnsVector);
         OverrideProcessingColumnsSet = std::move(columnsSet);
+    }
+
+    void EnableDeduplication() {
+        YDB_LOG_VERIFY(!Program);
+        DeduplicationEnabled = true;
+    }
+
+    bool HasDeduplication() const {
+        return DeduplicationEnabled;
     }
 
     void SetPatternIndexHintsEnabled(const bool value) {

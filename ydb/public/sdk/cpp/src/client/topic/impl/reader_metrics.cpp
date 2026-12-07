@@ -1,21 +1,24 @@
 #include "reader_metrics.h"
 
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
-TReaderDecompressionMetrics::TReaderDecompressionMetrics(
-    NMetrics::IMetricRegistry& registry, const NMetrics::TLabels& topicLabels)
-    : Registry_(registry)
-    , TopicLabels_(topicLabels)
+TReaderDecompressionMetrics::TReaderDecompressionMetrics(NMetrics::TLabels topicLabels)
+    : TopicLabels_(std::move(topicLabels))
 {
 }
 
@@ -56,7 +59,7 @@ void TReaderDecompressionMetrics::TTask::Ready() const noexcept {
 }
 
 std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram(
-    EHistogram type, ECodecKind codec, EOutcome outcome) noexcept
+    NMetrics::IMetricRegistry& registry, EHistogram type, ECodecKind codec, EOutcome outcome) noexcept
 {
     constexpr std::array<std::string_view, static_cast<size_t>(ECodecKind::Count)> codecNames = {
         "gzip", "lzop", "zstd", "kafka_batch", "custom", "unknown",
@@ -74,7 +77,7 @@ std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram
         const bool compression = type == EHistogram::Compression;
         // Use the provider's configured buckets. Registration may happen after
         // the meter provider has been shared with other threads.
-        return Registry_.Histogram(
+        return registry.Histogram(
             std::string(compression ? NObservability::MetricName::kTopicReaderCompressionDuration
                                     : NObservability::MetricName::kTopicReaderMessageProcessingDuration),
             {},
@@ -98,7 +101,7 @@ void TReaderDecompressionMetrics::RecordSample(NMetrics::IHistogram& instrument,
     }
 }
 
-void TReaderDecompressionMetrics::Record(
+void TReaderDecompressionMetrics::Record(NMetrics::IMetricRegistry& registry,
     EHistogram type, ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept
 {
     if (!count) {
@@ -123,7 +126,7 @@ void TReaderDecompressionMetrics::Record(
         }
         std::vector<TSample> pending;
         if (registerSeries) {
-            histogram = MakeHistogram(type, codec, outcome);
+            histogram = MakeHistogram(registry, type, codec, outcome);
             std::lock_guard guard(Lock_);
             if (!histogram) {
                 Series_.erase(key);
@@ -167,84 +170,58 @@ void TReaderDecompressionMetrics::Queue(TObservation observation) noexcept {
     }
 }
 
-void TReaderDecompressionMetrics::Flush() noexcept {
+void TReaderDecompressionMetrics::Export(NMetrics::IMetricRegistry& registry) noexcept {
     std::vector<TObservation> observations;
     {
         std::lock_guard guard(Lock_);
         observations.swap(Observations_);
     }
     for (const auto& observation : observations) {
-        Record(observation.Histogram, observation.Codec, observation.Outcome,
+        Record(registry, observation.Histogram, observation.Codec, observation.Outcome,
                observation.Sample.Elapsed, observation.Sample.Count);
     }
 }
 
-TReaderMetrics::TTopic::TTopic(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
-                              std::function<bool()> readerIsBorrowed)
-    : Registry(std::move(registry))
+void TReaderDecompressionMetrics::Release() noexcept {
+    std::map<TKey, TSeries> series;
+    std::lock_guard guard(Lock_);
+    series.swap(Series_);
+}
+
+namespace {
+
+struct TTopicCounter {
+    TReaderMetrics::TCounter TReaderMetrics::TTopic::* Counter;
+    std::string_view Name;
+    std::string_view Description;
+};
+
+constexpr TTopicCounter TopicCounters[] = {
+    {&TReaderMetrics::TTopic::ReceivedMessages,
+        NObs::MetricName::kTopicReaderReceivedMessages, NObs::MetricDescription::kTopicReaderReceivedMessages},
+    {&TReaderMetrics::TTopic::DeliveredMessages,
+        NObs::MetricName::kTopicReaderDeliveredMessages, NObs::MetricDescription::kTopicReaderDeliveredMessages},
+    {&TReaderMetrics::TTopic::CommitQueued,
+        NObs::MetricName::kTopicReaderCommitQueued, NObs::MetricDescription::kTopicReaderCommitQueued},
+    {&TReaderMetrics::TTopic::CommitAcknowledged,
+        NObs::MetricName::kTopicReaderCommitAcknowledged, NObs::MetricDescription::kTopicReaderCommitAcknowledged},
+};
+
+} // namespace
+
+TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels)
+    : Durations(labels)
     , Labels(std::move(labels))
-    , ReaderIsBorrowed(std::move(readerIsBorrowed))
-    , Durations(*Registry, Labels)
 {
 }
 
-void TReaderMetrics::TTopic::Flush() {
-    // An inline executor can reach a flush with an outer callback borrow and
-    // partition lock still held. Leave samples for the next unlocked caller.
-    if (ReaderIsBorrowed && ReaderIsBorrowed()) {
-        return;
-    }
-    if (Registration.load(std::memory_order_acquire) != ERegistration::Ready) {
-        auto expected = ERegistration::New;
-        if (!Registration.compare_exchange_strong(expected, ERegistration::Registering)) {
-            // The thread registering the counters will also drain values accumulated during registration.
-            if (expected == ERegistration::Registering) {
-                return;
-            }
-        } else {
-            RegisterCounters();
-            Registration.store(ERegistration::Ready, std::memory_order_release);
-        }
-    }
-
-    for (auto* counter : {&ReceivedMessages, &DeliveredMessages, &CommitQueued, &CommitAcknowledged}) {
-        const auto count = counter->Pending.exchange(0, std::memory_order_relaxed);
-        if (count && counter->Counter) {
-            try {
-                counter->Counter->Add(count);
-            } catch (...) {
-                // A failed measurement must not interrupt delivery or commit.
-            }
-        }
-    }
-    Durations.Flush();
-}
-
-void TReaderMetrics::TTopic::RegisterCounters() {
-    const auto makeCounter = [this](std::string_view name, std::string_view description) {
-        try {
-            return Registry->Counter(
-                std::string(name), Labels, std::string(description), std::string(NObs::MetricUnit::kMessage));
-        } catch (...) {
-            return std::shared_ptr<NMetrics::ICounter>{};
-        }
-    };
-    ReceivedMessages.Counter = makeCounter(
-        NObs::MetricName::kTopicReaderReceivedMessages, NObs::MetricDescription::kTopicReaderReceivedMessages);
-    DeliveredMessages.Counter = makeCounter(
-        NObs::MetricName::kTopicReaderDeliveredMessages, NObs::MetricDescription::kTopicReaderDeliveredMessages);
-    CommitQueued.Counter = makeCounter(
-        NObs::MetricName::kTopicReaderCommitQueued, NObs::MetricDescription::kTopicReaderCommitQueued);
-    CommitAcknowledged.Counter = makeCounter(
-        NObs::MetricName::kTopicReaderCommitAcknowledged, NObs::MetricDescription::kTopicReaderCommitAcknowledged);
-}
-
 std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
-    std::shared_ptr<NMetrics::IMetricRegistry> registry,
+    std::shared_ptr<TGRpcConnectionsImpl> connections,
     const std::string& endpoint,
     const std::string& database,
     const TReadSessionSettings& settings)
 {
+    auto registry = connections->GetExternalMetricRegistry();
     if (!registry || settings.ReaderName_.empty()) {
         return nullptr;
     }
@@ -257,7 +234,10 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     if (!settings.WithoutConsumer_) {
         labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
     }
-    return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels));
+    auto metrics = std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels));
+    metrics->Connections = std::move(connections);
+    metrics->Arm();
+    return metrics;
 }
 
 TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
@@ -266,28 +246,106 @@ TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> regist
 {
 }
 
-std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path, std::function<bool()> readerIsBorrowed) {
+std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) {
     std::lock_guard guard(Lock);
     auto& topic = Topics[path];
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(Registry, std::move(labels), std::move(readerIsBorrowed)));
+        topic.reset(new TTopic(std::move(labels)));
     }
     return topic;
 }
 
-void TReaderMetrics::Flush() {
-    std::vector<std::shared_ptr<TTopic>> topics;
+void TReaderMetrics::Stop() {
+    NYdbGrpc::IQueueClientContextPtr context;
     {
         std::lock_guard guard(Lock);
-        topics.reserve(Topics.size());
-        for (const auto& [_, topic] : Topics) {
-            topics.push_back(topic);
+        Stopped = true;
+        context = std::move(TimerContext);
+    }
+    if (context) {
+        context->Cancel();
+    }
+}
+
+void TReaderMetrics::Export() {
+    for (const auto& topic : CopyTopics()) {
+        for (const auto& counter : TopicCounters) {
+            ExportCounter(topic.get()->*counter.Counter, topic->Labels,
+                counter.Name, counter.Description, NObs::MetricUnit::kMessage);
+        }
+        topic->Durations.Export(*Registry);
+    }
+}
+
+bool TReaderMetrics::Arm() {
+    auto context = Connections->CreateContext(); // empty once the driver is stopping
+    NYdbGrpc::IQueueClientContextPtr fired; // the previous timer context is released outside Lock
+    {
+        std::lock_guard guard(Lock);
+        fired = std::exchange(TimerContext, Stopped ? nullptr : context);
+        if (!TimerContext) {
+            return false;
         }
     }
-    for (const auto& topic : topics) {
-        topic->Flush();
+    Connections->ScheduleCallback(ExportPeriod, [self = shared_from_this()](bool) {
+        // gRPC completion thread: only hand the pass over to the response pool.
+        self->Connections->PostToResponseQueue([self] { self->Tick(); });
+    }, std::move(context));
+    return true;
+}
+
+void TReaderMetrics::Tick() {
+    Export();
+    if (!Arm()) {
+        Export(); // values recorded while the pass above was running
+        Release();
+    }
+}
+
+void TReaderMetrics::Release() {
+    // Instruments are dropped on the export thread, so no registry destructor runs elsewhere.
+    for (const auto& topic : CopyTopics()) {
+        for (const auto& counter : TopicCounters) {
+            (topic.get()->*counter.Counter).Instrument.reset();
+        }
+        topic->Durations.Release();
+    }
+}
+
+std::vector<std::shared_ptr<TReaderMetrics::TTopic>> TReaderMetrics::CopyTopics() {
+    std::vector<std::shared_ptr<TTopic>> topics;
+    std::lock_guard guard(Lock);
+    topics.reserve(Topics.size());
+    for (const auto& [_, topic] : Topics) {
+        topics.push_back(topic);
+    }
+    return topics;
+}
+
+void TReaderMetrics::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
+    std::string_view name, std::string_view description, std::string_view unit)
+{
+    if (!counter.Pending.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::uint64_t delta = 0;
+    try {
+        if (!counter.Instrument) {
+            counter.Instrument = Registry->Counter(
+                std::string(name), labels, std::string(description), std::string(unit));
+        }
+        if (counter.Instrument) {
+            delta = counter.Pending.exchange(0, std::memory_order_relaxed);
+            counter.Instrument->Add(delta);
+            delta = 0;
+        }
+    } catch (...) {
+        // The registry failed: the delta stays pending for the next pass.
+    }
+    if (delta) {
+        counter.Pending.fetch_add(delta, std::memory_order_relaxed);
     }
 }
 

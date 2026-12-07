@@ -276,7 +276,7 @@ public:
     }
 };
 
-// Write message structured value to column as string
+// Write message text to column as string
 class TDBLogMessageStringValueColumn : public TTypedDBLogColumn<TString> {
 public:
     using TBase = TTypedDBLogColumn<TString>;

@@ -3,6 +3,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/text_writer.h>
 
+#include <util/charset/utf8.h>
+
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
@@ -10,8 +12,33 @@
 
 namespace NKikimr::NKqp::NEventLog {
 
+TString TBaseEventLogWriter::ConvertToUTF8(const TString& value) {
+    if (IsUtf(value)) {
+        return value;
+    }
+
+    TStringStream result;
+    const auto* begin = reinterpret_cast<const unsigned char*>(value.data());
+    const auto* end = begin + value.size();
+    const unsigned char* p = begin;
+    while (p < end) {
+        size_t runeLen = 0;
+        const RECODE_RESULT decodeResult = GetUTF8CharLen(runeLen, p, end);
+        if (decodeResult == RECODE_OK && runeLen > 0) {
+            result.Write(reinterpret_cast<const char*>(p), runeLen);
+            p += runeLen;
+            continue;
+        }
+
+        const unsigned char byte = *p;
+        result << "\\x" << HexDigit(byte >> 4) << HexDigit(byte & 0x0f);
+        ++p;
+    }
+    return result.Str();
+}
+
 TBaseEventLogWriter::TBaseEventLogWriter(
-    TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     ui32 maxBatchSize,
     const TDuration& flushInterval,
     TFilterFunction filter)
@@ -75,15 +102,15 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                 break;
             case TEventLogColumn::TWriteResultKind::DummyValueInsteadOfCastError:
                 errorText << "Dummy \"" << column->Name << "\" instead of not casted value "
-                          << TTextWriter::EscapeFieldValue(result.Value);
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
                 break;
             case TEventLogColumn::TWriteResultKind::NullInsteadOfCastError:
                 errorText << "Null \"" << column->Name << "\" instead of not casted value "
-                          << TTextWriter::EscapeFieldValue(result.Value);
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
                 break;
             case TEventLogColumn::TWriteResultKind::IncompleteWrite:
                 errorText << "Incomplete write \"" << column->Name << "\" "
-                          << TTextWriter::EscapeFieldValue(result.Value);
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
                 break;
             case TEventLogColumn::TWriteResultKind::ArrowError:
                 if (!column->WriteDummyValue()) {

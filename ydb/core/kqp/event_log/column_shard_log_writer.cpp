@@ -13,6 +13,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
+#include <ydb/library/actors/core/log.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT KQP_COLUMNSHARD_LOG
 
 namespace NKikimr::NKqp::NEventLog {
@@ -34,10 +36,35 @@ using TEvDeleteSessionRequest = NGRpcService::TGrpcRequestOperationCall<
 
 } // namespace
 
+TBaseColumnShardLogWriter::TDatabaseSettings TBaseColumnShardLogWriter::ValidateSettings(TDatabaseSettings settings) {
+    if (!settings.FlushTimeout && settings.FlushBatchSize.has_value() && settings.MaxBatchSize < settings.FlushBatchSize.value()) {
+        YDB_LOG_WARN("TBaseColumnShardLogWriter: If flush timeout disabled, then max batch size must great or equal FlushBatchSize",
+            {"storeName", settings.StoreName},
+            {"tableName", settings.TableName},
+            {"flushBatchSize", settings.FlushBatchSize.value()},
+            {"maxBatchSize", settings.MaxBatchSize});
+        settings.MaxBatchSize = settings.FlushBatchSize.value();
+    }
+    return settings;
+}
+
 TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
-    TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     TFilterFunction filter)
+    : TBaseColumnShardLogWriter(
+        ValidateSettings(std::move(settings)),
+        std::move(columns),
+        std::move(filter),
+        TValidatedSettingsTag{})
+{
+}
+
+TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
+    TDatabaseSettings settings,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+    TFilterFunction filter,
+    TValidatedSettingsTag)
     : TBaseEventLogWriter(std::move(columns), settings.MaxBatchSize, settings.FlushTimeout, std::move(filter))
     , Settings(std::move(settings))
 {

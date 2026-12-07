@@ -40,7 +40,7 @@ public:
 
     TBaseColumnShardLogWriter(
         TDatabaseSettings settings,
-        TVector<std::shared_ptr<TEventLogColumn>> columns,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         TFilterFunction filter);
 
     const TDatabaseSettings& GetDatabaseSettings() const {
@@ -75,14 +75,24 @@ protected:
     std::atomic<unsigned> ActiveWriteCount{0};
     void ProcessWriteBatch(const TWriteBatch& batch);
 
+    static TDatabaseSettings ValidateSettings(TDatabaseSettings settings);
+
     const TDatabaseSettings Settings;
+private:
+    struct TValidatedSettingsTag {};
+
+    TBaseColumnShardLogWriter(
+        TDatabaseSettings settings,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+        TFilterFunction filter,
+        TValidatedSettingsTag);
 };
 
 template <typename TLogClass>
 class TColumnShardLogWriter : public TBaseColumnShardLogWriter {
 public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
-        TBaseColumnShardLogWriter(settings, TLogClass::GetColumns(), TLogClass::CreateFilter())
+        TBaseColumnShardLogWriter(settings, std::move(TLogClass::GetColumns()), std::move(TLogClass::CreateFilter()))
     {}
 };
 

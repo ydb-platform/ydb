@@ -54,8 +54,9 @@ public:
         TCounter CommitAcknowledged;
 
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
+        // A partition session renewed by the server keeps its id; `renewed` is the topic of the session it replaces.
         void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
-            std::optional<std::uint64_t> replaced = std::nullopt) noexcept;
+            TTopic* renewed = nullptr) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
         void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
         void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;

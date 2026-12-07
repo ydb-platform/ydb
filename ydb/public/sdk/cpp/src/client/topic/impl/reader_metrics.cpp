@@ -45,14 +45,17 @@ std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
 }
 
 void TReaderMetrics::TTopic::StartPartitionAssignment(
-    std::uint64_t incarnationId, std::int64_t committedOffset, std::optional<std::uint64_t> replaced) noexcept
+    std::uint64_t incarnationId, std::int64_t committedOffset, TTopic* renewed) noexcept
 {
+    if (renewed && renewed != this) {
+        renewed->RemovePartitionAssignment(incarnationId);
+    }
     if (!TrackAssignments) {
         return;
     }
     std::lock_guard guard(AssignmentLock);
-    if (replaced) {
-        RemovePartitionAssignmentLocked(*replaced);
+    if (renewed == this) {
+        RemovePartitionAssignmentLocked(incarnationId);
     }
     try {
         TPartitionOffsets offsets;

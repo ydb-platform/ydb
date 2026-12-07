@@ -819,13 +819,10 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStream
             startRead.set_max_offset(*maxOffset);
         }
 
-        const auto& metricsTopic = partitionStream->GetMetricsTopic();
-        const bool trackRequestedOffset = metricsTopic && commitOffset && Processor;
-        WriteToProcessorImpl(std::move(req));
-        if (trackRequestedOffset) {
-            metricsTopic->UpdateCommitOffsetLagMaxRequestedEnd(
-                GetPartitionStreamId(partitionStream), *commitOffset);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic(); metricsTopic && commitOffset && Processor) {
+            metricsTopic->UpdateCommitOffsetLagMaxRequestedEnd(GetPartitionStreamId(partitionStream), *commitOffset);
         }
+        WriteToProcessorImpl(std::move(req));
 
         if (IsDirectRead()) {
             Y_ABORT_UNLESS(DirectReadSessionManager);
@@ -869,10 +866,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ConfirmPartitionStream
             NTopic::TReadSessionEvent::TPartitionSessionClosedEvent
     >;
 
-    if constexpr (!UseMigrationProtocol) {
-        if (const auto& topic = partitionStream->GetMetricsTopic()) {
-            topic->RemovePartitionAssignment(GetPartitionStreamId(partitionStream));
-        }
+    if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+        metricsTopic->RemovePartitionAssignment(GetPartitionStreamId(partitionStream));
     }
 
     CookieMapping.RemoveMapping(GetPartitionStreamId(partitionStream));
@@ -953,13 +948,10 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::Commit(const TPartitio
     }
 
     if (hasSomethingToCommit) {
-        auto* const metricsTopic = UseMigrationProtocol ? nullptr : partitionStream->GetMetricsTopic().get();
-        const bool trackRequestedOffset = metricsTopic && Processor;
-        WriteToProcessorImpl(std::move(req));
-        if (trackRequestedOffset) {
-            metricsTopic->UpdateCommitOffsetLagMaxRequestedEnd(
-                GetPartitionStreamId(partitionStream), endOffset);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic(); metricsTopic && Processor) {
+            metricsTopic->UpdateCommitOffsetLagMaxRequestedEnd(GetPartitionStreamId(partitionStream), endOffset);
         }
+        WriteToProcessorImpl(std::move(req));
     }
 }
 
@@ -1739,21 +1731,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         msg.has_partition_location() ? std::optional<TPartitionLocation>(msg.partition_location()) : std::nullopt,
         SelfContext);
     if (ReaderMetrics) {
-        const auto topic = ReaderMetrics->GetTopic(msg.partition_session().path());
-        partitionStream->SetMetricsTopic(topic);
-        std::optional<std::uint64_t> replacedId;
-        if (partitionStreamIt != PartitionStreams.end()) {
-            const auto& replaced = partitionStreamIt->second;
-            if (const auto& replacedTopic = replaced->GetMetricsTopic()) {
-                const auto id = GetPartitionStreamId(replaced.Get());
-                if (replacedTopic == topic) {
-                    replacedId = id;
-                } else {
-                    replacedTopic->RemovePartitionAssignment(id);
-                }
-            }
-        }
-        topic->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(), replacedId);
+        partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
+        partitionStream->GetMetricsTopic()->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
+            partitionStreamIt == PartitionStreams.end() ? nullptr : partitionStreamIt->second->GetMetricsTopic().get());
     }
 
     NextPartitionStreamId += PartitionStreamIdStep;
@@ -2003,10 +1983,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::DestroyAllPartitionStr
             NTopic::TReadSessionEvent::TPartitionSessionClosedEvent
     >;
 
-    if constexpr (!UseMigrationProtocol) {
-        if (ReaderMetrics) {
-            ReaderMetrics->ResetPartitionAssignments();
-        }
+    if (ReaderMetrics) {
+        ReaderMetrics->ResetPartitionAssignments();
     }
     for (auto&& [key, partitionStream] : PartitionStreams) {
         bool pushRes = EventsQueue->PushEvent(partitionStream,
@@ -2206,10 +2184,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
 
     if (!Aborting) {
         Aborting = true;
-        if constexpr (!UseMigrationProtocol) {
-            if (ReaderMetrics) {
-                ReaderMetrics->ResetPartitionAssignments();
-            }
+        if (ReaderMetrics) {
+            ReaderMetrics->ResetPartitionAssignments();
         }
         CallCloseCallbackImpl(deferred);
 

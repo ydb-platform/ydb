@@ -1,4 +1,5 @@
 #include "defs.h"
+#include "change_exchange_impl.h"
 #include "change_record.h"
 #include "change_record_cdc_serializer.h"
 #include "datashard_distributed_erase.h"
@@ -15,6 +16,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -6175,6 +6177,77 @@ Y_UNIT_TEST_SUITE(Cdc) {
             Sprintf(R"({"update":{"value":"%s"},"key":[2]})", value.c_str()),
             Sprintf(R"({"update":{"value":"%s"},"key":[3]})", value.c_str()),
         });
+    }
+
+    Y_UNIT_TEST(BroadcastBodiesCountOnceUntilLastPartitionIsReady) {
+        using TExchange = NChangeExchange::TEvChangeExchange;
+        using TReady = NChangeExchange::TEvChangeExchangePrivate::TEvReady;
+        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+        stream.TopicPartitions = 2;
+        TTestPqEnv env(SimpleTable(), stream, false);
+        auto& runtime = *env.GetServer()->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const auto streamId = Ls(runtime, edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId;
+        const auto shard = GetTableShards(env.GetServer(), edge, "/Root/Table").at(0);
+        // Use the edge actor as the change server so we can observe exactly which bodies are requested.
+        const auto sender = runtime.Register(CreateCdcStreamChangeSender({ shard, 1, edge }, streamId, {}, {}));
+
+        TActorId stalled;
+        size_t fastReady = 0;
+        auto ready = runtime.AddObserver<TReady>([&](auto& ev) {
+            if (ev->Recipient != sender) {
+                return;
+            }
+            if (ev->Get()->PartitionId == 0) {
+                ++fastReady;
+            } else if (!stalled) {
+                stalled = ev->Sender;
+                ev.Reset();
+            }
+        });
+
+        // Pad the heartbeat so two broadcast bodies fit in the 192 KiB budget and a third must wait.
+        NKikimrChangeExchange::TCdcHeartbeat heartbeat;
+        heartbeat.mutable_unknown_fields()->AddLengthDelimited(1, TString(80_KB, 'x'));
+        const auto body = heartbeat.SerializeAsString();
+        auto enqueue = [&](ui64 order) {
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords({ { order, streamId, body.size() } })), 0, true);
+        };
+        auto supplyBody = [&](ui64 order) {
+            auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(request);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.front().Order, order);
+            auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
+        };
+
+        enqueue(1);
+        supplyBody(1);
+        runtime.WaitFor("first heartbeat acknowledged by the fast partition", [&] {
+            return stalled && fastReady == 2;
+        }, TDuration::Seconds(10));
+        enqueue(2);
+        supplyBody(2);
+        enqueue(3);
+        runtime.WaitFor("second heartbeat acknowledged by the fast partition", [&] {
+            return fastReady == 3;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
+
+        using TWriter = NPQ::TEvPartitionWriter;
+        runtime.Send(new IEventHandle(stalled, edge, new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)),
+            0, true);
+        // The replacement replays both retained bodies and frees the budget for the third.
+        supplyBody(3);
+        TVector<ui64> removed;
+        while (removed.size() < 3) {
+            auto ack = runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(ack);
+            const auto& orders = ack->Get()->Records;
+            removed.insert(removed.end(), orders.begin(), orders.end());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(removed, (TVector<ui64>{ 1, 2, 3 }));
     }
 
     Y_UNIT_TEST(AwsRegion) {

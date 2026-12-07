@@ -18,8 +18,8 @@ void TChangeSender::LazyCreateSender(THashMap<ui64, TSender>& senders, ui64 part
 
     for (const auto& [order, broadcast] : Broadcasting) {
         if (AddBroadcastPartition(order, partitionId)) {
-            // re-enqueue record to send it in the correct order
-            Enqueued.insert(ReEnqueue(broadcast.Record));
+            // Replay the retained body in order with any re-enqueued data changes.
+            PendingSent.emplace(order, broadcast.Record);
         }
     }
 }
@@ -87,9 +87,7 @@ void TChangeSender::CreateSendersImpl(const TVector<ui64>& partitionIds) {
 
     GonePartitions.clear();
 
-    if (!Enqueued || !RequestRecords()) {
-        SendRecords();
-    }
+    SendRecords();
 }
 
 void TChangeSender::CreateSenders(const TVector<ui64>& partitionIds) {
@@ -121,9 +119,9 @@ void TChangeSender::EnqueueRecords(TVector<TEvChangeExchange::TEvEnqueueRecords:
     RequestRecords();
 }
 
-bool TChangeSender::RequestRecords() {
+void TChangeSender::RequestRecords() {
     if (!Enqueued) {
-        return false;
+        return;
     }
 
     auto it = Enqueued.begin();
@@ -146,12 +144,9 @@ bool TChangeSender::RequestRecords() {
         it = Enqueued.erase(it);
     }
 
-    if (!records) {
-        return false;
+    if (records) {
+        ActorOps->Send(GetChangeServer(), new TEvChangeExchange::TEvRequestRecords(std::move(records)));
     }
-
-    ActorOps->Send(GetChangeServer(), new TEvChangeExchange::TEvRequestRecords(std::move(records)));
-    return true;
 }
 
 void TChangeSender::ProcessRecords(TVector<IChangeRecord::TPtr>&& records) {
@@ -166,11 +161,6 @@ void TChangeSender::ProcessRecords(TVector<IChangeRecord::TPtr>&& records) {
             MemUsage += record->GetBodySize();
         }
 
-        if (record->IsBroadcast()) {
-            // assume that broadcast records are too small to affect memory consumption
-            MemUsage -= record->GetBodySize();
-        }
-
         PendingSent.emplace(record->GetOrder(), std::move(record));
         PendingBody.erase(it);
     }
@@ -179,11 +169,8 @@ void TChangeSender::ProcessRecords(TVector<IChangeRecord::TPtr>&& records) {
 }
 
 void TChangeSender::SendRecords() {
-    if (!PathResolver->IsResolved()) {
-        return;
-    }
-
-    if (!PendingSent) {
+    if (!PathResolver->IsResolved() || !PendingSent) {
+        RequestRecords();
         return;
     }
 
@@ -269,7 +256,7 @@ void TChangeSender::ForgetRecords(TVector<ui64>&& records) {
         PendingBody.erase(it);
     }
 
-    RequestRecords();
+    SendRecords();
 }
 
 void TChangeSender::OnReady(ui64 partitionId) {
@@ -371,10 +358,10 @@ void TChangeSender::ReEnqueueRecords(const TSender& sender) {
         }
     }
     // Keep broadcasts in Broadcasting until the partition is recreated.
-    // LazyCreateSender will re-enqueue them, including unsent Prepared records.
+    // LazyCreateSender will replay them, including unsent Prepared records.
 }
 
-TChangeSender::TBroadcast& TChangeSender::EnsureBroadcast(IChangeRecord::TPtr record) {
+TChangeSender::TBroadcast& TChangeSender::EnsureBroadcast(const IChangeRecord::TPtr& record) {
     Y_ABORT_UNLESS(record->IsBroadcast());
 
     auto it = Broadcasting.find(record->GetOrder());
@@ -391,7 +378,7 @@ TChangeSender::TBroadcast& TChangeSender::EnsureBroadcast(IChangeRecord::TPtr re
     }
 
     auto res = Broadcasting.emplace(record->GetOrder(), TBroadcast{
-        .Record = {record->GetOrder(), record->GetBodySize()},
+        .Record = record,
         .Partitions = partitionIds,
         .PendingPartitions = partitionIds,
     });
@@ -445,6 +432,9 @@ bool TChangeSender::MaybeCompleteBroadcast(ui64 order) {
         return false;
     }
 
+    MemUsage -= broadcast.Record->GetBodySize();
+    // A partition may have been removed while its replay was waiting for an earlier record.
+    PendingSent.erase(order);
     Broadcasting.erase(it);
     return true;
 }
@@ -683,7 +673,7 @@ void TChangeSender::RenderHtmlPage(ui64 tabletId, NMon::TEvRemoteHttpInfo::TPtr&
                             TABLER() {
                                 TABLED() { html << ++i; }
                                 TABLED() { html << order; }
-                                TABLED() { html << broadcast.Record.BodySize; }
+                                TABLED() { html << broadcast.Record->GetBodySize(); }
                                 TABLED() { html << broadcast.Partitions.size(); }
                                 TABLED() { html << broadcast.PendingPartitions.size(); }
                                 TABLED() { html << broadcast.CompletedPartitions.size(); }

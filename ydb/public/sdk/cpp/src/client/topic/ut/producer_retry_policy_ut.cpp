@@ -39,7 +39,7 @@ struct TProducerRetryPolicyTestHelper {
 namespace {
 
 constexpr auto Timeout = TDuration::Seconds(15);
-enum class ETeardownFailure { DescribeError, MissingLocation, StreamFinish };
+enum class ETeardownFailure { DescribeError, MissingLocation, StreamFinish, MissingStreamPayload };
 
 class TOverloadedWriteService : public Ydb::Topic::V1::TopicService::Service {
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -72,6 +72,11 @@ public:
                 return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "stream finished after write");
             }
             response.Clear();
+            if (Failure == ETeardownFailure::MissingStreamPayload) {
+                response.add_issues()->set_message("missing stream payload");
+                stream->Write(response);
+                return grpc::Status::OK;
+            }
             // A third write fails immediately so a regression fails the assertion instead of timing out.
             response.set_status(WriteAttempts <= 2 ? Ydb::StatusIds::OVERLOADED : Ydb::StatusIds::BAD_REQUEST);
             auto* issue = response.add_issues();
@@ -93,7 +98,7 @@ public:
         if (!AllowFailure.GetFuture().Wait(Timeout)) {
             return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Test did not release DescribePartition");
         }
-        if (Failure == ETeardownFailure::StreamFinish) {
+        if (Failure == ETeardownFailure::StreamFinish || Failure == ETeardownFailure::MissingStreamPayload) {
             return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Use indirect write");
         }
         auto* operation = response->mutable_operation();
@@ -156,7 +161,7 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
             settings.Path("topic").Codec(ECodec::RAW);
             settings.ProducerIdPrefix("describe-error");
             // Allow direct-write fallback to establish the stream in the finish case.
-            settings.RetryPolicy(failure == ETeardownFailure::StreamFinish
+            settings.RetryPolicy(failure == ETeardownFailure::StreamFinish || failure == ETeardownFailure::MissingStreamPayload
                 ? IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(10), TDuration::MilliSeconds(10), 1)
                 : IRetryPolicy::GetNoRetryPolicy());
             settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
@@ -176,9 +181,10 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
         auto status = closed.GetFuture();
         UNIT_ASSERT_C(status.Wait(Timeout), "Producer did not report the session error");
         UNIT_ASSERT_VALUES_EQUAL(status.GetValue().GetStatus(), expectedStatus);
-        if (failure == ETeardownFailure::StreamFinish) {
+        if (failure == ETeardownFailure::StreamFinish || failure == ETeardownFailure::MissingStreamPayload) {
             UNIT_ASSERT_VALUES_EQUAL(service.WriteAttempts.load(), 1u);
-            UNIT_ASSERT_STRING_CONTAINS(status.GetValue().GetIssues().ToString(), "stream finished after write");
+            UNIT_ASSERT_STRING_CONTAINS(status.GetValue().GetIssues().ToString(),
+                failure == ETeardownFailure::StreamFinish ? "stream finished after write" : "missing stream payload");
         }
         UNIT_ASSERT_C(destroyed.GetFuture().Wait(Timeout), "Producer did not release its handlers");
     }
@@ -193,6 +199,10 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
 
     Y_UNIT_TEST(ReleasesLastProducerOwnerOnStreamWriteFinishError) {
         CheckProducerTeardown(ETeardownFailure::StreamFinish, EStatus::CLIENT_UNAUTHENTICATED);
+    }
+
+    Y_UNIT_TEST(ReleasesLastProducerOwnerOnMissingStreamPayload) {
+        CheckProducerTeardown(ETeardownFailure::MissingStreamPayload, EStatus::STATUS_UNDEFINED);
     }
 
     Y_UNIT_TEST(RetriesTemporaryOverload) {

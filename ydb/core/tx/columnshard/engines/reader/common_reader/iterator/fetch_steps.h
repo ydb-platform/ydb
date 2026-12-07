@@ -6,7 +6,7 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 class TAllocateMemoryStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const TSpecialReadContext*) const override;
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const TSpecialReadContext*) const override;
 
 private:
     using TBase = IFetchingStep;
@@ -117,8 +117,8 @@ public:
 };
 
 class TAssemblerStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TAssembleStepDetails{ .Columns = ResolveStatisticsColumns(Columns->GetColumnIds(), context) };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        FillStatisticsColumns(*step.MutableAssemble()->MutableColumns(), Columns->GetColumnIds(), context);
     }
 
 private:
@@ -159,8 +159,8 @@ public:
 };
 
 class TOptionalAssemblerStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TAssembleStepDetails{ .Columns = ResolveStatisticsColumns(Columns->GetColumnIds(), context) };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        FillStatisticsColumns(*step.MutableAssemble()->MutableColumns(), Columns->GetColumnIds(), context);
     }
 
 private:
@@ -186,8 +186,8 @@ public:
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TFetchColumnsStepDetails{ .Columns = ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        FillStatisticsColumns(*step.MutableFetchColumns()->MutableColumns(), Columns.GetColumnIds(), context);
     }
 
 private:

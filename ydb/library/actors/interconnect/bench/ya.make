@@ -12,6 +12,7 @@ PEERDIR(
     ydb/library/actors/interconnect/ut/protos
     ydb/library/actors/util
     library/cpp/getopt/small
+    library/cpp/histogram/hdr
     library/cpp/monlib/dynamic_counters
 )
 

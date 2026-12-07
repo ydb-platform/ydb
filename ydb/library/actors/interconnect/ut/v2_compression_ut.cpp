@@ -182,8 +182,6 @@ namespace {
         std::vector<TContiguousSpan> XdcLogical;
         TString MainWire;
         TString XdcWire;
-        ui64 MainLogicalCommitted = 0;
-        ui64 XdcLogicalCommitted = 0;
 
         TSender(TV2CompressionMode mode, bool useXdc, TV2CompressionSenderSettings settings = {})
             : UseXdc(useXdc)
@@ -221,7 +219,6 @@ namespace {
             }
             if (written) {
                 const size_t logical = xdc ? Output.CommitXdc(written) : Output.CommitMain(written);
-                (xdc ? XdcLogicalCommitted : MainLogicalCommitted) += logical;
                 Serializer.CommitProducedBytes(xdc ? 0 : logical, xdc ? logical : 0);
             }
             return written;
@@ -241,10 +238,14 @@ namespace {
             return Write(spans.data(), n, limit, true);
         }
 
+        bool CompressStep(size_t mainWireRoom = Max<size_t>()) {
+            return Output.CompressStep(MainLogical, XdcLogical, Codec, mainWireRoom);
+        }
+
         // Engine-like loop: one compression step, then whatever both sockets accept (in `piece`-sized writes).
         void Drain(size_t piece = Max<size_t>()) {
             for (;;) {
-                bool progress = Output.CompressStep(MainLogical, XdcLogical, Codec);
+                bool progress = CompressStep();
                 progress |= WriteMain(piece) != 0;
                 progress |= WriteXdc(piece) != 0;
                 if (!progress) {
@@ -259,13 +260,9 @@ namespace {
             UNIT_ASSERT(ConcatSpans(XdcLogical).empty());
             UNIT_ASSERT(!Output.HasMainWireData());
             UNIT_ASSERT(!Output.HasXdcWireData());
-            const auto& stats = Output.GetStats();
-            UNIT_ASSERT_VALUES_EQUAL(MainLogicalCommitted, Serializer.GetCumulativeProducedMain());
-            UNIT_ASSERT_VALUES_EQUAL(XdcLogicalCommitted, Serializer.GetCumulativeProducedXdc());
-            UNIT_ASSERT_VALUES_EQUAL(stats.MainLogicalCommitted, MainLogicalCommitted);
-            UNIT_ASSERT_VALUES_EQUAL(stats.XdcLogicalCommitted, XdcLogicalCommitted);
-            UNIT_ASSERT_VALUES_EQUAL(stats.MainWireCommitted, MainWire.size());
-            UNIT_ASSERT_VALUES_EQUAL(stats.XdcWireCommitted, XdcWire.size());
+            UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedMain(), Serializer.GetCumulativeProducedMain());
+            UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedXdc(), Serializer.GetCumulativeProducedXdc());
+            UNIT_ASSERT_VALUES_EQUAL(Output.GetPendingMainWireBytes(Serializer.GetCumulativeProducedMain()), 0u);
         }
     };
 
@@ -349,19 +346,23 @@ namespace {
     }
 
     void CheckReceiverCounters(TReceiver& receiver, TSender& sender) {
-        const auto& stats = sender.Output.GetStats();
         UNIT_ASSERT_VALUES_EQUAL(receiver.Deserializer.GetWireBytesMain(), sender.MainWire.size());
         UNIT_ASSERT_VALUES_EQUAL(receiver.Deserializer.GetWireBytesXdc(), sender.XdcWire.size());
-        // The receiver counts framed main bytes: logical bytes plus one descriptor per compressed XDC block.
-        const ui64 descriptorBytes = stats.XdcBlocksCompressed * TV2Compression::XdcDescriptorSize;
         UNIT_ASSERT_VALUES_EQUAL(receiver.Deserializer.GetLogicalBytesMain(),
-            sender.Serializer.GetCumulativeProducedMain() + descriptorBytes);
+            sender.Serializer.GetCumulativeCommittedMain());
         UNIT_ASSERT_VALUES_EQUAL(receiver.Deserializer.GetLogicalBytesXdc(),
-            sender.Serializer.GetCumulativeProducedXdc());
+            sender.Serializer.GetCumulativeCommittedXdc());
     }
 
+    struct TRoundTripStats : TV2CompressedOutput::TStats {
+        ui64 MainLogicalCommitted;
+        ui64 MainWireCommitted;
+        ui64 XdcLogicalCommitted;
+        ui64 XdcWireCommitted;
+    };
+
     // Sends p.NumEvents events through the compressed output and the deserializer, checks delivery and counters.
-    TV2CompressedOutput::TStats CheckRoundTrip(const TRoundTripParams& p) {
+    TRoundTripStats CheckRoundTrip(const TRoundTripParams& p) {
         TSender sender(p.Mode, p.UseXdc, p.Settings);
         for (ui64 i = 0; i < p.NumEvents; ++i) {
             sender.Push(MakeEvent(i % 3, i, p.Kind, p.DataLen, p.PayloadLen));
@@ -392,7 +393,8 @@ namespace {
         receiver.Receive(sender.MainWire, sender.XdcWire, p.MainReadPiece, p.XdcReadPiece);
         CheckDelivery(receiver, p);
         CheckReceiverCounters(receiver, sender);
-        return stats;
+        return {stats, sender.Serializer.GetCumulativeCommittedMain(), sender.MainWire.size(),
+            sender.Serializer.GetCumulativeCommittedXdc(), sender.XdcWire.size()};
     }
 
     constexpr TV2CompressionMode ModeMain{.Main = true, .Xdc = false};
@@ -613,7 +615,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
 
         auto accept = makeSender(accepted);
         UNIT_ASSERT(ConcatSpans(accept->MainLogical) == logical);
-        UNIT_ASSERT(accept->Output.CompressStep(accept->MainLogical, accept->XdcLogical, accept->Codec));
+        UNIT_ASSERT(accept->CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(accept->Output.GetStats().MainBatchesCompressed, 1u);
         UNIT_ASSERT_VALUES_EQUAL(accept->Output.GetStats().MainBatchWireBytes, wire);
         UNIT_ASSERT_VALUES_EQUAL(accept->Output.GetStats().MainBatchLogicalBytes, logical.size());
@@ -622,7 +624,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
 
         auto miss = makeSender(missed);
         UNIT_ASSERT(ConcatSpans(miss->MainLogical) == logical);
-        UNIT_ASSERT(miss->Output.CompressStep(miss->MainLogical, miss->XdcLogical, miss->Codec));
+        UNIT_ASSERT(miss->CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(miss->Output.GetStats().MainBatchesCompressed, 0u);
         UNIT_ASSERT_VALUES_EQUAL(miss->Output.GetStats().MainBatchesMissed, 1u);
         miss->Drain();
@@ -676,7 +678,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
 
         auto sender = makeSender(dataLen, perMille);
         UNIT_ASSERT(ConcatSpans(sender->MainLogical) == logical);
-        UNIT_ASSERT(sender->Output.CompressStep(sender->MainLogical, sender->XdcLogical, sender->Codec));
+        UNIT_ASSERT(sender->CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchesCompressed, 1u);
         UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchesMissed, 0u);
         UNIT_ASSERT_VALUES_EQUAL(sender->Output.GetStats().MainBatchWireBytes, wire);
@@ -767,7 +769,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         UNIT_ASSERT_LE(logicalXdc, TV2Compression::MaxBlockSize);
 
         // The first main batch would reach an undecided PUSH, so the step decides the XDC block instead.
-        UNIT_ASSERT(sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec));
+        UNIT_ASSERT(sender.CompressStep());
         {
             const auto& stats = sender.Output.GetStats();
             UNIT_ASSERT_VALUES_EQUAL(stats.XdcBlocksCompressed, 1u);
@@ -779,14 +781,18 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         // No XDC credit before the PUSH commands are submitted on main.
         UNIT_ASSERT_VALUES_EQUAL(sender.WriteXdc(), 0u);
 
-        UNIT_ASSERT(sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec));
+        UNIT_ASSERT(sender.CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().MainBatchesCompressed, 1u);
-        UNIT_ASSERT(!sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec));
+        UNIT_ASSERT(!sender.CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(sender.WriteXdc(), 0u);
 
         UNIT_ASSERT_GT(sender.WriteMain(), 0u);
         UNIT_ASSERT_GT(sender.WriteXdc(), 0u);
         sender.CheckFlushed();
+
+        const auto& stats = sender.Output.GetStats();
+        UNIT_ASSERT_VALUES_EQUAL(stats.MainBatchWireBytes + stats.XdcBlockWireBytes,
+            sender.MainWire.size() + sender.XdcWire.size());
 
         // In the framed stream the descriptor immediately precedes the first PUSH, and the PUSH commands that follow
         // cover exactly the block.
@@ -821,6 +827,52 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         CheckDelivery(receiver, {.NumEvents = 4, .DataLen = 2000, .PayloadLen = 8000});
     }
 
+    Y_UNIT_TEST(ReserveMainWireSpaceForXdcDescriptor) {
+        for (size_t room : {TV2Compression::XdcDescriptorSize - 1, TV2Compression::XdcDescriptorSize}) {
+            TSender sender(ModeMainXdc, true);
+            sender.Push(MakeEvent(1, 0, EData::Repetitive, 500, 30000));
+            sender.Produce();
+            const ui64 produced = sender.Serializer.GetCumulativeProducedMain();
+            const ui64 window = produced + room;
+            UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetPendingMainWireBytes(produced), produced);
+            UNIT_ASSERT(sender.CompressStep(room));
+            const bool compressed = room == TV2Compression::XdcDescriptorSize;
+            UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, compressed);
+            const ui64 pending = sender.Output.GetPendingMainWireBytes(produced);
+            UNIT_ASSERT_VALUES_EQUAL(pending, produced + (compressed ? TV2Compression::XdcDescriptorSize : 0));
+            UNIT_ASSERT(sender.Output.StageRaw(sender.MainLogical, sender.XdcLogical, Max<size_t>()));
+            UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetPendingMainWireBytes(produced), pending);
+            sender.Drain(37);
+            UNIT_ASSERT_VALUES_EQUAL(sender.MainWire.size(), pending);
+            UNIT_ASSERT_LE(sender.MainWire.size(), window);
+            TReceiver receiver(ModeMainXdc);
+            receiver.Receive(sender.MainWire, sender.XdcWire, 100, 100);
+            UNIT_ASSERT_VALUES_EQUAL(receiver.Events.size(), 1u);
+            CheckEvent(*receiver.Events.front(), EData::Repetitive, 500, 30000);
+            CheckReceiverCounters(receiver, sender);
+        }
+    }
+
+    Y_UNIT_TEST(StageMainPrefixBeforePlanningNextXdcBlock) {
+        TSender sender(ModeMainXdc, true);
+        constexpr size_t payloadLen = 1 << 20;
+        sender.Push(MakeEvent(1, 0, EData::Repetitive, 500, payloadLen));
+        sender.Produce();
+        UNIT_ASSERT(sender.CompressStep());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
+        UNIT_ASSERT(!sender.Output.HasMainWireData());
+        UNIT_ASSERT(sender.CompressStep());
+        UNIT_ASSERT(sender.Output.HasMainWireData());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
+        sender.Drain();
+        UNIT_ASSERT_GT(sender.Output.GetStats().XdcBlocksCompressed, 1u);
+        TReceiver receiver(ModeMainXdc);
+        receiver.Receive(sender.MainWire, sender.XdcWire, 511, 1024);
+        UNIT_ASSERT_VALUES_EQUAL(receiver.Events.size(), 1u);
+        CheckEvent(*receiver.Events.front(), EData::Repetitive, 500, payloadLen);
+        CheckReceiverCounters(receiver, sender);
+    }
+
     Y_UNIT_TEST(ShortWritesCompleteLogicalBytes) {
         TSender sender(ModeMain, false);
         for (ui64 i = 0; i < 8; ++i) {
@@ -832,7 +884,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
 
         // A raw chunk followed by a wrapper.
         UNIT_ASSERT(sender.Output.StageRaw(sender.MainLogical, sender.XdcLogical, 1));
-        UNIT_ASSERT(sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec));
+        UNIT_ASSERT(sender.CompressStep());
         const auto& stats = sender.Output.GetStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.MainBatchesCompressed, 1u);
         const size_t wrapper = stats.MainBatchWireBytes;
@@ -841,16 +893,16 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         // Raw bytes complete one by one.
         for (size_t i = 1; i <= raw; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(sender.WriteMain(1), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(sender.MainLogicalCommitted, i);
+            UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedMain(), i);
         }
         // Wrapper bytes complete nothing until the last one.
         for (size_t i = 1; i < wrapper; i += 3) {
             UNIT_ASSERT_VALUES_EQUAL(sender.WriteMain(Min<size_t>(3, wrapper - i)), Min<size_t>(3, wrapper - i));
-            UNIT_ASSERT_VALUES_EQUAL(sender.MainLogicalCommitted, raw);
+            UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedMain(), raw);
         }
         UNIT_ASSERT_VALUES_EQUAL(sender.WriteMain(1), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(sender.MainLogicalCommitted, raw + wrapped);
-        UNIT_ASSERT_VALUES_EQUAL(stats.MainWireCommitted, raw + wrapper);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedMain(), raw + wrapped);
+        UNIT_ASSERT_VALUES_EQUAL(sender.MainWire.size(), raw + wrapper);
 
         sender.Drain(5);
         TReceiver receiver(ModeMain);
@@ -865,7 +917,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
             sender.Push(MakeEvent(i, i, EData::Repetitive, 1000, 15000));
         }
         sender.Produce();
-        while (sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec)) {
+        while (sender.CompressStep()) {
         }
         UNIT_ASSERT_GT(sender.Output.GetStats().XdcBlocksCompressed, 0u);
 
@@ -876,8 +928,8 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         UNIT_ASSERT_GT(mainBytes, 0u);
         UNIT_ASSERT_GT(sender.WriteXdc(), 0u);
         UNIT_ASSERT(!sender.Output.HasXdcWireData());
-        UNIT_ASSERT_VALUES_EQUAL(sender.XdcLogicalCommitted, sender.Serializer.GetCumulativeProducedXdc());
-        UNIT_ASSERT_VALUES_EQUAL(sender.MainLogicalCommitted, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedXdc(), sender.Serializer.GetCumulativeProducedXdc());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedMain(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(sender.Write(mainSpans.data(), n, Max<size_t>(), false), mainBytes);
         sender.CheckFlushed();
 
@@ -892,7 +944,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         sender.Push(MakeEvent(1, 0, EData::Repetitive, 500, 30000));
         sender.Produce();
         // Decide the XDC block compressed, then stage main raw so that its PUSH commands are visible on the wire.
-        UNIT_ASSERT(sender.Output.CompressStep(sender.MainLogical, sender.XdcLogical, sender.Codec));
+        UNIT_ASSERT(sender.CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
         UNIT_ASSERT(sender.Output.StageRaw(sender.MainLogical, sender.XdcLogical, Max<size_t>()));
         sender.WriteMain();
@@ -923,6 +975,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         }
         UNIT_ASSERT(cut);
         UNIT_ASSERT_VALUES_EQUAL(encoded, xdc.size());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlockWireBytes, encoded + TV2Compression::XdcDescriptorSize);
 
         TReceiver receiver(ModeMainXdc);
         receiver.PushMain(TStringBuf(mainWire.data(), cut));

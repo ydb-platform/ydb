@@ -383,7 +383,7 @@ namespace NActors {
 
         TV2CompressionMode CompressionMode;
         ui64 WireBytesMain = 0; // bytes pushed into Push()
-        ui64 LogicalBytesMain = 0; // framed main bytes parsed (after expanding kCompressedChunk)
+        ui64 LogicalBytesMain = 0; // serializer bytes parsed, excluding compression framing
         ui64 WireBytesXdc = 0; // bytes committed through CommitXdcBytes()
         ui64 LogicalBytesXdc = 0; // XDC bytes delivered into event destinations
 

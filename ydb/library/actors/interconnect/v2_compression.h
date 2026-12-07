@@ -6,6 +6,7 @@
 #include <util/system/types.h>
 
 #include <deque>
+#include <optional>
 #include <vector>
 
 struct ZSTD_CCtx_s;
@@ -121,10 +122,6 @@ namespace NActors {
     class TV2CompressedOutput : TNonCopyable {
     public:
         struct TStats {
-            ui64 MainLogicalCommitted = 0; // logical main bytes whose wire bytes were completely written
-            ui64 MainWireCommitted = 0;
-            ui64 XdcLogicalCommitted = 0;
-            ui64 XdcWireCommitted = 0;
             ui64 MainBatchesCompressed = 0; // kCompressedChunk wrappers staged
             ui64 MainBatchesMissed = 0; // batches that missed the savings threshold and went raw
             ui64 MainBatchLogicalBytes = 0; // logical bytes put into compressed wrappers
@@ -132,7 +129,7 @@ namespace NActors {
             ui64 XdcBlocksCompressed = 0;
             ui64 XdcBlocksMissed = 0;
             ui64 XdcBlockLogicalBytes = 0;
-            ui64 XdcBlockWireBytes = 0; // frame bytes plus descriptor chunk bytes
+            ui64 XdcBlockWireBytes = 0; // XDC frames plus descriptors sent verbatim on main
             ui64 RawStages = 0; // StageRaw calls that staged something
             ui64 RawStagedMainBytes = 0; // framed main bytes staged by StageRaw (including descriptors)
         };
@@ -154,17 +151,6 @@ namespace NActors {
             ui64 LogicalCommitted = 0;
         };
 
-        // A decided part of the logical XDC stream that the main framer has not passed completely yet.
-        struct TXdcRegion {
-            ui64 LogicalStart = 0;
-            ui64 LogicalEnd = 0;
-            ui64 WireStart = 0;
-            ui64 WireEnd = 0;
-            bool Compressed = false;
-            bool DescriptorEmitted = false;
-            TCompressedXdcBlock Descriptor{};
-        };
-
         const TV2CompressionMode Mode;
         const TV2CompressionSenderSettings Settings;
 
@@ -173,9 +159,8 @@ namespace NActors {
 
         // Logical XDC offset of the next kXdcPush the main framer will stage (sum of staged PUSH lengths).
         ui64 MainFramerXdcPos = 0;
-        // End of the decided part of the logical XDC stream; equals the logical XDC bytes consumed from xdcLogical.
-        ui64 XdcDecidedEnd = 0;
-        std::deque<TXdcRegion> XdcRegions;
+        // Frame the PUSHes of this region before deciding another XDC block.
+        std::optional<TCompressedXdcBlock> XdcBlock;
 
         // XDC send credit: XDC wire bytes up to .first may be written once the submitted main wire range reaches
         // .second (the main wire end of the last PUSH covering them, or of the whole wrapper containing it).
@@ -198,10 +183,10 @@ namespace NActors {
         static void WriteDescriptorChunk(char *dst, const TCompressedXdcBlock& descriptor);
 
         bool FrontNeedsDescriptor(ui64 xdcPos) const;
-        void DecideXdcRaw(TSpanCursor& xdc, ui64 xdcPos, size_t length);
-        void CompressXdcBlock(const TSpanCursor& pushCursor, TSpanCursor& xdc, TV2Codec& codec);
+        void DecideXdcRaw(TSpanCursor& xdc, size_t length);
+        void CompressXdcBlock(const TSpanCursor& pushCursor, TSpanCursor& xdc, TV2Codec& codec, size_t mainWireRoom);
         size_t StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk);
-        void OnPushStaged(ui64 xdcPos, size_t length, ui64 mainWireEnd, bool descriptorStaged);
+        void OnPushStaged(ui64 xdcPos, size_t length, ui64 mainWireEnd);
         void AddCredit(ui64 xdcWireEnd, ui64 mainWireEnd);
 
     public:
@@ -226,7 +211,10 @@ namespace NActors {
         //   * otherwise compresses the next main batch (whole chunks, at most MaxBlockSize framed bytes) into one
         //     kCompressedChunk wrapper, or stages the batch raw when it misses the savings threshold.
         bool CompressStep(std::vector<TContiguousSpan>& mainLogical, std::vector<TContiguousSpan>& xdcLogical,
-            TV2Codec& codec);
+            TV2Codec& codec, size_t mainWireRoom);
+
+        // Staged wire bytes still outstanding, plus the raw fallback size of unstaged chunks and their descriptor.
+        ui64 GetPendingMainWireBytes(ui64 logicalProduced) const;
 
         bool HasMainWireData() const { return !Main.Spans.empty(); }
         bool HasXdcWireData() const { return !Xdc.Spans.empty(); }

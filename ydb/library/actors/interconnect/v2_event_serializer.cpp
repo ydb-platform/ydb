@@ -872,7 +872,6 @@ namespace NActors {
                 ExpandCompressedChunk(header, eventProcessor, sessionId, codec);
             } else {
                 ProcessChunk(header, Accum, eventProcessor, sessionId, codec);
-                LogicalBytesMain += chunkSize;
             }
         }
     }
@@ -948,12 +947,13 @@ namespace NActors {
 
             case TChunkHeader::kCompressedXdcBlock:
                 OpenXdcBlock(header, source);
-                break;
+                return; // the descriptor occupies no serializer bytes
 
             default:
                 // Includes kCompressedChunk nested inside an expanded block.
                 throw TExEventFormatError();
         }
+        LogicalBytesMain += header.GetMainChannelLength();
     }
 
     void TEventDeserializer::ExpandCompressedChunk(const TChunkHeader& header, IEventProcessor *eventProcessor,
@@ -992,7 +992,6 @@ namespace NActors {
             }
             ProcessChunk(inner, block, eventProcessor, sessionId, codec);
         }
-        LogicalBytesMain += content;
     }
 
     bool TEventDeserializer::IsXdcBlockOpen() const {

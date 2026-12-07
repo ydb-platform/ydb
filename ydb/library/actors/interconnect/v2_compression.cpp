@@ -275,17 +275,9 @@ namespace NActors {
     size_t TV2CompressedOutput::Commit(TWireQueue& queue, size_t wireBytes) {
         Y_ABORT_UNLESS(wireBytes <= queue.WireStaged - queue.WireCommitted, "committing more wire bytes than staged");
 
-        size_t index = 0;
-        for (size_t remaining = wireBytes; remaining; ++index) {
-            Y_DEBUG_ABORT_UNLESS(index < queue.Spans.size());
-            if (TContiguousSpan& front = queue.Spans[index]; front.size() <= remaining) {
-                remaining -= front.size();
-            } else {
-                front = TContiguousSpan(front.data() + remaining, front.size() - remaining);
-                break;
-            }
-        }
-        queue.Spans.erase(queue.Spans.begin(), queue.Spans.begin() + index);
+        TSpanCursor written(queue.Spans);
+        Y_ABORT_UNLESS(written.Advance(wireBytes));
+        written.Commit();
         queue.WireCommitted += wireBytes;
 
         const ui64 prevLogical = queue.LogicalCommitted;
@@ -324,37 +316,24 @@ namespace NActors {
     }
 
     bool TV2CompressedOutput::FrontNeedsDescriptor(ui64 xdcPos) const {
-        if (XdcRegions.empty()) {
-            return false;
-        }
-        const TXdcRegion& region = XdcRegions.front();
-        return region.Compressed && region.LogicalStart == xdcPos && !region.DescriptorEmitted;
+        return XdcBlock && xdcPos == Xdc.LogicalStaged - XdcBlock->LogicalLength;
     }
 
-    void TV2CompressedOutput::DecideXdcRaw(TSpanCursor& xdc, ui64 xdcPos, size_t length) {
-        Y_DEBUG_ABORT_UNLESS(xdcPos == XdcDecidedEnd);
-        Y_DEBUG_ABORT_UNLESS(length);
-        const ui64 wireStart = Xdc.WireStaged;
+    ui64 TV2CompressedOutput::GetPendingMainWireBytes(ui64 logicalProduced) const {
+        Y_DEBUG_ABORT_UNLESS(logicalProduced >= Main.LogicalStaged);
+        const ui64 unstaged = logicalProduced - Main.LogicalStaged;
+        const size_t descriptor = FrontNeedsDescriptor(MainFramerXdcPos) ? TV2Compression::XdcDescriptorSize : 0;
+        return Main.WireStaged - Main.WireCommitted + unstaged + descriptor;
+    }
+
+    void TV2CompressedOutput::DecideXdcRaw(TSpanCursor& xdc, size_t length) {
+        Y_DEBUG_ABORT_UNLESS(!XdcBlock && length);
         xdc.Take(length, [&](TContiguousSpan span) { AppendRaw(Xdc, span); });
-        if (!XdcRegions.empty() && !XdcRegions.back().Compressed && XdcRegions.back().LogicalEnd == xdcPos
-                && XdcRegions.back().WireEnd == wireStart) {
-            XdcRegions.back().LogicalEnd += length;
-            XdcRegions.back().WireEnd += length;
-        } else {
-            XdcRegions.push_back(TXdcRegion{
-                .LogicalStart = xdcPos,
-                .LogicalEnd = xdcPos + length,
-                .WireStart = wireStart,
-                .WireEnd = wireStart + length,
-            });
-        }
-        XdcDecidedEnd += length;
-        Y_DEBUG_ABORT_UNLESS(Xdc.WireStaged == wireStart + length);
     }
 
-    void TV2CompressedOutput::CompressXdcBlock(const TSpanCursor& pushCursor, TSpanCursor& xdc, TV2Codec& codec) {
-        const ui64 start = XdcDecidedEnd;
-
+    void TV2CompressedOutput::CompressXdcBlock(const TSpanCursor& pushCursor, TSpanCursor& xdc, TV2Codec& codec,
+            size_t mainWireRoom) {
+        Y_DEBUG_ABORT_UNLESS(!XdcBlock && MainFramerXdcPos == Xdc.LogicalStaged);
         // Collect whole PUSH commands, starting with the undecided one at pushCursor; every later PUSH is undecided as
         // well because decisions advance in PUSH order.
         const size_t limit = xdc.Available(TV2Compression::MaxBlockSize);
@@ -378,7 +357,7 @@ namespace NActors {
         Y_ABORT_UNLESS(length, "XDC bytes of an undecided PUSH are missing");
 
         const size_t maxWire = TV2Compression::MaxAcceptableWireBytes(length, Settings.MinSavingsPerMille);
-        if (maxWire > TV2Compression::XdcDescriptorSize) {
+        if (mainWireRoom >= TV2Compression::XdcDescriptorSize && maxWire > TV2Compression::XdcDescriptorSize) {
             char *scratch = codec.GetScratch(length);
             TSpanCursor gather = xdc;
             gather.CopyTo(scratch, length);
@@ -391,53 +370,33 @@ namespace NActors {
                 Y_DEBUG_ABORT_UNLESS(encoded < length);
                 frame.TrimBack(encoded);
                 xdc = gather;
-                const ui64 wireStart = Xdc.WireStaged;
                 AppendOwned(Xdc, std::move(frame), length);
-                XdcRegions.push_back(TXdcRegion{
-                    .LogicalStart = start,
-                    .LogicalEnd = start + length,
-                    .WireStart = wireStart,
-                    .WireEnd = Xdc.WireStaged,
-                    .Compressed = true,
-                    .DescriptorEmitted = false,
-                    .Descriptor = TCompressedXdcBlock{
-                        .LogicalLength = static_cast<ui32>(length),
-                        .EncodedLength = static_cast<ui32>(encoded),
-                    },
-                });
-                XdcDecidedEnd += length;
+                XdcBlock = TCompressedXdcBlock{
+                    .LogicalLength = static_cast<ui32>(length),
+                    .EncodedLength = static_cast<ui32>(encoded),
+                };
                 ++Stats.XdcBlocksCompressed;
                 Stats.XdcBlockLogicalBytes += length;
-                Stats.XdcBlockWireBytes += encoded + TV2Compression::XdcDescriptorSize;
+                Stats.XdcBlockWireBytes += encoded;
                 return;
             }
         }
 
-        DecideXdcRaw(xdc, start, length);
+        DecideXdcRaw(xdc, length);
         ++Stats.XdcBlocksMissed;
     }
 
-    void TV2CompressedOutput::OnPushStaged(ui64 xdcPos, size_t length, ui64 mainWireEnd, bool descriptorStaged) {
+    void TV2CompressedOutput::OnPushStaged(ui64 xdcPos, size_t length, ui64 mainWireEnd) {
         Y_DEBUG_ABORT_UNLESS(xdcPos == MainFramerXdcPos);
-        Y_DEBUG_ABORT_UNLESS(xdcPos + length <= XdcDecidedEnd);
-        Y_ABORT_UNLESS(!XdcRegions.empty());
-        TXdcRegion& region = XdcRegions.front();
-        Y_DEBUG_ABORT_UNLESS(region.LogicalStart <= xdcPos && xdcPos + length <= region.LogicalEnd);
         const ui64 end = xdcPos + length;
-        if (region.Compressed) {
-            // The descriptor goes right before the first PUSH of the block and nowhere else.
-            Y_DEBUG_ABORT_UNLESS(descriptorStaged == (xdcPos == region.LogicalStart));
-            Y_DEBUG_ABORT_UNLESS(!descriptorStaged || !region.DescriptorEmitted);
-            region.DescriptorEmitted = region.DescriptorEmitted || descriptorStaged;
-            if (end == region.LogicalEnd) {
-                AddCredit(region.WireEnd, mainWireEnd);
+        Y_DEBUG_ABORT_UNLESS(end <= Xdc.LogicalStaged);
+        if (XdcBlock) {
+            if (end == Xdc.LogicalStaged) {
+                AddCredit(Xdc.WireStaged, mainWireEnd);
+                XdcBlock.reset();
             }
         } else {
-            Y_DEBUG_ABORT_UNLESS(!descriptorStaged);
-            AddCredit(region.WireStart + (end - region.LogicalStart), mainWireEnd);
-        }
-        if (end == region.LogicalEnd) {
-            XdcRegions.pop_front();
+            AddCredit(Xdc.WireStaged - (Xdc.LogicalStaged - end), mainWireEnd);
         }
         MainFramerXdcPos = end;
     }
@@ -464,20 +423,18 @@ namespace NActors {
     size_t TV2CompressedOutput::StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk) {
         size_t framed = chunk.MainBytes;
         const ui64 xdcPos = MainFramerXdcPos;
-        bool descriptor = false;
         if (chunk.IsPush) {
-            if (xdcPos >= XdcDecidedEnd) {
-                Y_DEBUG_ABORT_UNLESS(xdcPos == XdcDecidedEnd);
-                DecideXdcRaw(xdcIn, xdcPos, chunk.XdcBytes);
+            if (xdcPos == Xdc.LogicalStaged) {
+                DecideXdcRaw(xdcIn, chunk.XdcBytes);
             } else if (FrontNeedsDescriptor(xdcPos)) {
-                AppendOwned(Main, MakeDescriptorChunk(XdcRegions.front().Descriptor), 0);
+                AppendOwned(Main, MakeDescriptorChunk(*XdcBlock), 0);
                 framed += TV2Compression::XdcDescriptorSize;
-                descriptor = true;
+                Stats.XdcBlockWireBytes += TV2Compression::XdcDescriptorSize;
             }
         }
         mainIn.Take(chunk.MainBytes, [&](TContiguousSpan span) { AppendRaw(Main, span); });
         if (chunk.IsPush) {
-            OnPushStaged(xdcPos, chunk.XdcBytes, Main.WireStaged, descriptor);
+            OnPushStaged(xdcPos, chunk.XdcBytes, Main.WireStaged);
         }
         return framed;
     }
@@ -496,7 +453,7 @@ namespace NActors {
                 break;
             }
             const ui64 xdcPos = MainFramerXdcPos;
-            const bool undecided = chunk.IsPush && xdcPos >= XdcDecidedEnd;
+            const bool undecided = chunk.IsPush && xdcPos == Xdc.LogicalStaged;
             const size_t framed = chunk.MainBytes
                 + (chunk.IsPush && !undecided && FrontNeedsDescriptor(xdcPos) ? TV2Compression::XdcDescriptorSize : 0);
             const size_t xdcNew = undecided ? chunk.XdcBytes : 0;
@@ -519,7 +476,7 @@ namespace NActors {
     }
 
     bool TV2CompressedOutput::CompressStep(std::vector<TContiguousSpan>& mainLogical,
-            std::vector<TContiguousSpan>& xdcLogical, TV2Codec& codec) {
+            std::vector<TContiguousSpan>& xdcLogical, TV2Codec& codec, size_t mainWireRoom) {
         TSpanCursor mainIn(mainLogical);
         TSpanCursor xdcIn(xdcLogical);
         if (mainIn.Empty()) {
@@ -530,13 +487,11 @@ namespace NActors {
             TChunkInfo Chunk;
             ui64 XdcPos = 0;
             bool HasDescriptor = false;
-            TCompressedXdcBlock Descriptor{};
         };
         std::vector<TPlanItem> plan;
         size_t framed = 0;
         size_t descriptorBytes = 0;
         ui64 xdcPos = MainFramerXdcPos;
-        size_t regionIndex = 0;
         std::optional<TChunkInfo> oversized;
 
         for (TSpanCursor look = mainIn;;) {
@@ -549,34 +504,23 @@ namespace NActors {
             size_t cost = chunk.MainBytes;
             bool decideRaw = false;
             if (chunk.IsPush) {
-                if (xdcPos >= XdcDecidedEnd) {
-                    Y_DEBUG_ABORT_UNLESS(xdcPos == XdcDecidedEnd);
+                if (xdcPos == Xdc.LogicalStaged) {
                     if (Mode.Xdc) {
-                        if (!plan.empty() && framed + cost + TV2Compression::XdcDescriptorSize
+                        // Emit the PUSHes already planned before starting another XDC block.
+                        if (xdcPos != MainFramerXdcPos || framed + cost + TV2Compression::XdcDescriptorSize
                                 > TV2Compression::MaxBlockSize) {
-                            // This batch ends before the PUSH anyway.
                             break;
                         }
                         // The XDC block has to be decided before its first PUSH can be framed (the descriptor goes
                         // in front of it); the chunks planned so far go into the next batch.
-                        CompressXdcBlock(look, xdcIn, codec);
+                        CompressXdcBlock(look, xdcIn, codec, mainWireRoom);
                         xdcIn.Commit();
                         return true;
                     }
                     decideRaw = true;
-                } else if (Mode.Xdc) {
-                    for (;; ++regionIndex) {
-                        Y_ABORT_UNLESS(regionIndex < XdcRegions.size());
-                        if (xdcPos < XdcRegions[regionIndex].LogicalEnd) {
-                            break;
-                        }
-                    }
-                    const TXdcRegion& region = XdcRegions[regionIndex];
-                    if (region.Compressed && region.LogicalStart == xdcPos && !region.DescriptorEmitted) {
-                        item.HasDescriptor = true;
-                        item.Descriptor = region.Descriptor;
-                        cost += TV2Compression::XdcDescriptorSize;
-                    }
+                } else if (FrontNeedsDescriptor(xdcPos)) {
+                    item.HasDescriptor = true;
+                    cost += TV2Compression::XdcDescriptorSize;
                 }
             }
             if (framed + cost > TV2Compression::MaxBlockSize) {
@@ -586,7 +530,7 @@ namespace NActors {
                 break;
             }
             if (decideRaw) {
-                DecideXdcRaw(xdcIn, xdcPos, chunk.XdcBytes);
+                DecideXdcRaw(xdcIn, chunk.XdcBytes);
             }
             plan.push_back(item);
             framed += cost;
@@ -613,7 +557,7 @@ namespace NActors {
             TSpanCursor gather = mainIn;
             for (const TPlanItem& item : plan) {
                 if (item.HasDescriptor) {
-                    WriteDescriptorChunk(p, item.Descriptor);
+                    WriteDescriptorChunk(p, *XdcBlock);
                     p += TV2Compression::XdcDescriptorSize;
                 }
                 gather.CopyTo(p, item.Chunk.MainBytes);
@@ -640,7 +584,7 @@ namespace NActors {
                 const ui64 wireEnd = Main.WireStaged;
                 for (const TPlanItem& item : plan) {
                     if (item.Chunk.IsPush) {
-                        OnPushStaged(item.XdcPos, item.Chunk.XdcBytes, wireEnd, item.HasDescriptor);
+                        OnPushStaged(item.XdcPos, item.Chunk.XdcBytes, wireEnd);
                     }
                 }
                 mainIn.Commit();
@@ -700,18 +644,12 @@ namespace NActors {
     }
 
     size_t TV2CompressedOutput::CommitMain(size_t wireBytes) {
-        const size_t logical = Commit(Main, wireBytes);
-        Stats.MainWireCommitted = Main.WireCommitted;
-        Stats.MainLogicalCommitted = Main.LogicalCommitted;
-        return logical;
+        return Commit(Main, wireBytes);
     }
 
     size_t TV2CompressedOutput::CommitXdc(size_t wireBytes) {
         Y_DEBUG_ABORT_UNLESS(Xdc.WireCommitted + wireBytes <= XdcAllowed);
-        const size_t logical = Commit(Xdc, wireBytes);
-        Stats.XdcWireCommitted = Xdc.WireCommitted;
-        Stats.XdcLogicalCommitted = Xdc.LogicalCommitted;
-        return logical;
+        return Commit(Xdc, wireBytes);
     }
 
 } // NActors

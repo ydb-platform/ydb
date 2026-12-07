@@ -28,6 +28,7 @@
 #include <ydb/library/actors/util/rope.h>
 
 #include <library/cpp/getopt/small/last_getopt.h>
+#include <library/cpp/histogram/hdr/histogram.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/datetime/base.h>
@@ -159,10 +160,11 @@ namespace {
         opts.AddLongOption("warmup", "initial period of the bulk phase excluded from the reported statistics")
             .RequiredArgument("TIME").DefaultValue("5s")
             .Handler1T<TString>([&](const TString& s) { cfg.Warmup = TDuration::Parse(s); });
-        opts.AddLongOption("payload-min", "minimum message payload size, bytes")
-            .RequiredArgument("NUM").StoreResult(&cfg.PayloadMin).DefaultValue(cfg.PayloadMin);
-        opts.AddLongOption("payload-max", "maximum message payload size, bytes")
-            .RequiredArgument("NUM").StoreResult(&cfg.PayloadMax).DefaultValue(cfg.PayloadMax);
+        // No DefaultValue on payload-min/max: defaults are applied after parsing and would overwrite --payload.
+        opts.AddLongOption("payload-min", "minimum message payload size, bytes (default 4096)")
+            .RequiredArgument("NUM").StoreResult(&cfg.PayloadMin);
+        opts.AddLongOption("payload-max", "maximum message payload size, bytes (default 4096)")
+            .RequiredArgument("NUM").StoreResult(&cfg.PayloadMax);
         opts.AddLongOption("payload", "shorthand setting both payload-min and payload-max")
             .RequiredArgument("NUM")
             .Handler1T<ui32>([&](ui32 v) { cfg.PayloadMin = cfg.PayloadMax = v; });
@@ -444,52 +446,40 @@ namespace {
         return TRcBuf(std::move(data));
     }
 
-    // Round-trip samples tagged with their completion time, so each phase takes only its own window. Used by the
-    // probe only: one actor at a low rate, so the lock is uncontended.
-    class TLatencyLog {
+    NHdr::THistogram MakeRttHistogram() {
+        return NHdr::THistogram(Max<i64>(), /*significant digits=*/3);
+    }
+
+    class TProbeLatency {
     public:
-        void Add(TClock::time_point sent, TClock::time_point completed) {
-            std::lock_guard<std::mutex> guard(Mutex);
-            Samples.emplace_back(completed, NanoSecondsBetween(sent, completed));
+        void Measure(NHdr::THistogram *target) {
+            std::lock_guard guard(Mutex);
+            Target = target;
         }
 
-        TVector<ui64> Collect(TClock::time_point begin, TClock::time_point end) {
-            TVector<ui64> result;
-            std::lock_guard<std::mutex> guard(Mutex);
-            for (const auto& [completed, rttNs] : Samples) {
-                if (begin <= completed && completed < end) {
-                    result.push_back(rttNs);
-                }
+        void Add(TClock::time_point sent) {
+            std::lock_guard guard(Mutex);
+            if (Target) {
+                Target->RecordValue(NanoSecondsBetween(sent, TClock::now()));
             }
-            Sort(result);
-            return result;
         }
 
     private:
         std::mutex Mutex;
-        TVector<std::pair<TClock::time_point, ui64>> Samples;
+        NHdr::THistogram *Target = nullptr;
     };
 
-    // Round-trip samples of one bulk actor: no lock on the reply path. The actor appends only while Measuring is
-    // set (a little wider than the bulk window, the exact window is applied on merge) and sets Stopped as its last
-    // action, after which the main thread may read Samples.
+    // Each bulk actor records independently. Its histogram can be merged after it stops.
     struct TBulkLatency {
-        TVector<std::pair<TClock::time_point, ui64>> Samples; // (completed at, round trip ns)
+        NHdr::THistogram Rtt = MakeRttHistogram();
         std::atomic<bool> Stopped = false;
     };
 
-    TVector<ui64> CollectBulkLatency(const TVector<std::unique_ptr<TBulkLatency>>& logs, TClock::time_point begin,
-            TClock::time_point end) {
-        TVector<ui64> result;
+    NHdr::THistogram CollectBulkLatency(const TVector<std::unique_ptr<TBulkLatency>>& logs) {
+        auto result = MakeRttHistogram();
         for (const auto& log : logs) {
-            Y_ABORT_UNLESS(log->Stopped.load(std::memory_order_acquire));
-            for (const auto& [completed, rttNs] : log->Samples) {
-                if (begin <= completed && completed < end) {
-                    result.push_back(rttNs);
-                }
-            }
+            result.Add(log->Rtt);
         }
-        Sort(result);
         return result;
     }
 
@@ -578,8 +568,7 @@ namespace {
                 return;
             }
             if (Measuring->load(std::memory_order_relaxed)) {
-                const TClock::time_point now = TClock::now();
-                Latency->Samples.emplace_back(now, NanoSecondsBetween(it->second.first, now));
+                Latency->Rtt.RecordValue(NanoSecondsBetween(it->second.first, TClock::now()));
             }
             Counters->Bytes.fetch_add(it->second.second, std::memory_order_relaxed);
             Counters->Messages.fetch_add(1, std::memory_order_relaxed);
@@ -611,7 +600,7 @@ namespace {
     // One small request in flight at a time, the next one Interval after the reply.
     class TProbeActor : public TActorBootstrapped<TProbeActor> {
     public:
-        TProbeActor(const TActorId& sink, ui32 size, TDuration interval, TRcBuf pool, TLatencyLog *latency,
+        TProbeActor(const TActorId& sink, ui32 size, TDuration interval, TRcBuf pool, TProbeLatency *latency,
                 std::atomic<ui64> *replies)
             : Sink(sink)
             , Size(size)
@@ -653,7 +642,7 @@ namespace {
             if (ev->Cookie != Seq) {
                 return; // reported undelivered, but delivered after all
             }
-            Latency->Add(SentAt, TClock::now());
+            Latency->Add(SentAt);
             Replies->fetch_add(1, std::memory_order_release);
             if (Interval) {
                 Schedule(Interval, new TEvents::TEvWakeup);
@@ -666,7 +655,7 @@ namespace {
         const ui32 Size;
         const TDuration Interval;
         const TRcBuf Pool;
-        TLatencyLog *const Latency;
+        TProbeLatency *const Latency;
         std::atomic<ui64> *const Replies;
         ui64 Seq = 0;
         TClock::time_point SentAt;
@@ -931,21 +920,15 @@ namespace {
         Line("dropped:", Sprintf("%" PRIu64, dropped));
     }
 
-    // Exact quantiles over sorted samples (nanoseconds).
-    void ReportRoundTrips(TStringBuf title, const TVector<ui64>& samples) {
-        Line(title, samples.empty() ? TString("(no samples)") : Sprintf("%zu samples", samples.size()));
-        if (samples.empty()) {
-            return;
+    void ReportRoundTrips(TStringBuf title, const NHdr::THistogram& rtt) {
+        const auto count = rtt.GetTotalCount();
+        Line(title, count ? Sprintf("%" PRIi64 " samples (HDR, 3 significant digits)", count) : TString("(no samples)"));
+        if (count) {
+            for (double percentile : {50., 90., 99., 99.9}) {
+                Line(Sprintf("  p%g:", percentile), Sprintf("%.1f us", rtt.GetValueAtPercentile(percentile) / 1e3));
+            }
+            Line("  max:", Sprintf("%.1f us", rtt.GetMax() / 1e3));
         }
-        auto quantile = [&](double q) {
-            const size_t index = Min(samples.size() - 1, static_cast<size_t>(q * samples.size()));
-            return samples[index] / 1e3;
-        };
-        Line("  p50:", Sprintf("%.1f us", quantile(0.5)));
-        Line("  p90:", Sprintf("%.1f us", quantile(0.9)));
-        Line("  p99:", Sprintf("%.1f us", quantile(0.99)));
-        Line("  p99.9:", Sprintf("%.1f us", quantile(0.999)));
-        Line("  max:", Sprintf("%.1f us", samples.back() / 1e3));
     }
 
     void ReportEventToWire(const TUringSnapshot& delta) {
@@ -960,8 +943,9 @@ namespace {
         }
     }
 
-    void ReportLatency(const TConfig& cfg, const TVector<ui64>& probeIdle,
-            const std::optional<TUringSnapshot>& idleUring, const TVector<ui64>& probeBulk, const TVector<ui64>& bulk) {
+    void ReportLatency(const TConfig& cfg, const NHdr::THistogram& probeIdle,
+            const std::optional<TUringSnapshot>& idleUring, const NHdr::THistogram& probeBulk,
+            const NHdr::THistogram& bulk) {
         Cout << Endl << "=== small request/reply round trip ===" << Endl;
         if (cfg.IdleDuration) {
             ReportRoundTrips("alone:", probeIdle);
@@ -1036,7 +1020,7 @@ namespace {
         if (compressedLogical || delta.Get("CompressionMisses") || delta.Get("RawStages")) {
             Line("compressed main batches:", Sprintf("%" PRIu64 " (%" PRIu64 " missed the savings threshold)",
                 delta.Get("CompressedBatches"), delta.Get("CompressionMisses")));
-            Line("compressed xdc blocks:", Sprintf("%" PRIu64 " (%" PRIu64 " missed the savings threshold)",
+            Line("compressed xdc blocks:", Sprintf("%" PRIu64 " (%" PRIu64 " sent raw)",
                 delta.Get("CompressedXdcBlocks"), delta.Get("XdcCompressionMisses")));
             Line("compressed bytes:", Sprintf("%" PRIu64 " logical -> %" PRIu64 " wire (%s saved)",
                 compressedLogical, compressedWire,
@@ -1105,7 +1089,9 @@ namespace {
         }
 
         // Declared before the cluster: the actors keep reporting until the actor systems are torn down.
-        TLatencyLog probeLatency;
+        auto probeIdle = MakeRttHistogram();
+        auto probeBulk = MakeRttHistogram();
+        TProbeLatency probeLatency;
         TVector<std::unique_ptr<TBulkLatency>> bulkLatency; // one per bulk actor
         std::atomic<bool> bulkMeasuring = false;
         TBulkCounters bulkCounters;
@@ -1148,15 +1134,13 @@ namespace {
         }
 
         // phase 1: the probe alone
-        TClock::time_point idleBegin;
-        TClock::time_point idleEnd;
         std::optional<TUringSnapshot> idleUring;
         if (cfg.IdleDuration) {
             Sleep(TDuration::MilliSeconds(200)); // let the session settle after the handshake
             const TUringSnapshot begin = TakeUringSnapshot(cluster.GetCounters());
-            idleBegin = TClock::now();
+            probeLatency.Measure(&probeIdle);
             Sleep(cfg.IdleDuration);
-            idleEnd = TClock::now();
+            probeLatency.Measure(nullptr);
             if (v2Negotiated) {
                 idleUring = Subtract(TakeUringSnapshot(cluster.GetCounters()), begin);
             }
@@ -1184,11 +1168,11 @@ namespace {
         const TRusage rusageBegin = TRusage::Get();
         const TInstant begin = TInstant::Now();
         bulkMeasuring.store(true, std::memory_order_relaxed);
-        const TClock::time_point bulkBegin = TClock::now();
+        probeLatency.Measure(&probeBulk);
 
         Sleep(cfg.Duration - cfg.Warmup);
 
-        const TClock::time_point bulkEnd = TClock::now();
+        probeLatency.Measure(nullptr);
         bulkMeasuring.store(false, std::memory_order_relaxed);
         const TDuration window = TInstant::Now() - begin;
         const TRusage rusageEnd = TRusage::Get();
@@ -1218,8 +1202,7 @@ namespace {
         }
 
         ReportConfig(cfg, v2Negotiated, compression);
-        ReportLatency(cfg, probeLatency.Collect(idleBegin, idleEnd), idleUring,
-            probeLatency.Collect(bulkBegin, bulkEnd), CollectBulkLatency(bulkLatency, bulkBegin, bulkEnd));
+        ReportLatency(cfg, probeIdle, idleUring, probeBulk, CollectBulkLatency(bulkLatency));
         ReportTraffic(bytes, messages, dropped, window);
         ReportCpu(cfg, rusageEnd.Utime - rusageBegin.Utime, rusageEnd.Stime - rusageBegin.Stime, window, bytes,
             messages);

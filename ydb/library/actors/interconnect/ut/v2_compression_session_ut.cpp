@@ -1,14 +1,14 @@
+#include "v2_session_test_helpers.h"
+
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
 #include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
-#include <ydb/library/actors/interconnect/v2_probes.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/protos/interconnect.pb.h>
 
-#include <library/cpp/testing/common/env.h>
 #include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/future.h>
@@ -16,24 +16,22 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/is_in.h>
-#include <util/generic/singleton.h>
-#include <util/stream/file.h>
-#include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
-#include <util/system/thread.h>
 
 #include <atomic>
 #include <cstring>
-#include <exception>
 #include <optional>
 
 // Session-level coverage of ICv2 stream compression: negotiation as seen in the session diagnostics, compressed
 // round trips through the real engine, and the latency-first send scheduling observed through LWTrace IO probes.
 
 using namespace NActors;
+using namespace NActors::NV2SessionTest;
 
 namespace {
+
+    constexpr TStringBuf CompressionSuite = "InterconnectSessionV2Compression";
 
     enum class EPayloadKind {
         Repetitive,
@@ -289,184 +287,6 @@ namespace {
         std::atomic<ui64> Sent = 0;
         std::atomic<ui64> Received = 0;
         std::atomic<ui64> MaxRttUs = 0;
-    };
-
-    // Counts disconnect notifications for a peer, re-subscribing after each one.
-    class TConnectionMonitorActor : public TActorBootstrapped<TConnectionMonitorActor> {
-    public:
-        explicit TConnectionMonitorActor(ui32 peerNodeId)
-            : PeerNodeId(peerNodeId)
-        {}
-
-        void Bootstrap() {
-            Become(&TThis::StateFunc);
-            Subscribe();
-        }
-
-        size_t Connects() const { return ConnectCount.load(std::memory_order_acquire); }
-        size_t Disconnects() const { return DisconnectCount.load(std::memory_order_acquire); }
-
-    private:
-        STRICT_STFUNC(StateFunc,
-            cFunc(TEvInterconnect::TEvNodeConnected::EventType, HandleConnected)
-            cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleDisconnected)
-        )
-
-        void Subscribe() {
-            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
-        }
-
-        void HandleConnected() {
-            ConnectCount.fetch_add(1, std::memory_order_release);
-        }
-
-        void HandleDisconnected() {
-            DisconnectCount.fetch_add(1, std::memory_order_release);
-            Subscribe();
-        }
-
-        const ui32 PeerNodeId;
-        std::atomic<size_t> ConnectCount = 0;
-        std::atomic<size_t> DisconnectCount = 0;
-    };
-
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    // LWTrace
-
-    struct TIoRecord {
-        ui64 Cycles = 0;
-        TThread::TId Tid = 0;
-        ui64 Session = 0; // 0 for ring-level records ("ring-submit")
-        TString Operation;
-        bool Xdc = false;
-        i64 Size = 0;
-
-        bool IsCompress() const {
-            return Operation == "compress-main" || Operation == "compress-xdc";
-        }
-    };
-
-    // Application/state probes and the IO tail, as in v2_session_ut.cpp; the IO log size is configurable so the
-    // scheduling test can keep the whole burst.
-    class TTestTrace {
-    public:
-        explicit TTestTrace(ui32 ioLogSize = 2048)
-            : Manager(*Singleton<NLWTrace::TProbeRegistry>(), false)
-        {
-            NLWTrace::TQuery progress;
-            progress.SetPerThreadLogSize(8192);
-            AddGroup(&progress, "ICV2Load");
-            AddGroup(&progress, "ICV2State");
-            Manager.New("progress", progress);
-            NLWTrace::TQuery io;
-            io.SetPerThreadLogSize(ioLogSize);
-            AddGroup(&io, "ICV2IO");
-            Manager.New("io", io);
-        }
-
-        void Stop() {
-            Manager.Stop("progress");
-            Manager.Stop("io");
-        }
-
-        void Dump(IOutputStream *out) {
-            Stop();
-            TTextReader reader;
-            Manager.ReadLog("progress", reader);
-            Manager.ReadLog("io", reader);
-            StableSortBy(reader.Rows, [](const auto& row) { return row.first; });
-            *out << "LWTrace bounded per-thread tails; earlier events may have been overwritten.\n";
-            for (const auto& row : reader.Rows) {
-                *out << row.second << '\n';
-            }
-        }
-
-        // IO probe records of all threads in timestamp order.
-        std::vector<TIoRecord> ReadIo() {
-            Stop();
-            TIoReader reader;
-            Manager.ReadLog("io", reader);
-            StableSortBy(reader.Records, [](const TIoRecord& r) { return r.Cycles; });
-            return std::move(reader.Records);
-        }
-
-    private:
-        static void AddGroup(NLWTrace::TQuery *query, const TString& group) {
-            auto *block = query->AddBlocks();
-            block->MutableProbeDesc()->SetGroup(group);
-            block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
-        }
-
-        struct TTextReader {
-            TVector<std::pair<ui64, TString>> Rows;
-
-            void Push(TThread::TId tid, const NLWTrace::TLogItem& item) {
-                TStringStream line;
-                line << item.Timestamp << " cycles=" << item.TimestampCycles << " tid=" << tid << ' '
-                    << item.Probe->Event.Name;
-                TString values[LWTRACE_MAX_PARAMS];
-                item.Probe->Event.Signature.SerializeParams(item.Params, values);
-                for (size_t i = 0; i < item.SavedParamsCount; ++i) {
-                    line << ' ' << item.Probe->Event.Signature.ParamNames[i] << '=' << values[i];
-                }
-                Rows.emplace_back(item.TimestampCycles, line.Str());
-            }
-        };
-
-        struct TIoReader {
-            std::vector<TIoRecord> Records;
-
-            void Push(TThread::TId tid, const NLWTrace::TLogItem& item) {
-                if (TStringBuf(item.Probe->Event.Name) != "IO") {
-                    return;
-                }
-                // IO(session, operation, xdc, resultOrSize, unsent)
-                TString values[LWTRACE_MAX_PARAMS];
-                item.Probe->Event.Signature.SerializeParams(item.Params, values);
-                Records.push_back(TIoRecord{
-                    .Cycles = item.TimestampCycles,
-                    .Tid = tid,
-                    .Session = FromString<ui64>(values[0]),
-                    .Operation = values[1],
-                    .Xdc = values[2] == "1" || values[2] == "true",
-                    .Size = FromString<i64>(values[3]),
-                });
-            }
-        };
-
-        NLWTrace::TManager Manager;
-    };
-
-    // Declare after the cluster: dumps the trace when an assertion is unwinding, before the cluster is torn down.
-    class TTraceOnFailure {
-    public:
-        TTraceOnFailure(TTestTrace *trace, const TString& testName)
-            : Trace(trace)
-            , TestName(testName)
-            , Exceptions(std::uncaught_exceptions())
-        {}
-
-        ~TTraceOnFailure() {
-            try {
-                Trace->Stop();
-                if (std::uncaught_exceptions() > Exceptions) {
-                    const auto path = GetOutputPath()
-                        / ("InterconnectSessionV2Compression." + TestName + ".lwtrace.log");
-                    path.Parent().MkDirs();
-                    TFileOutput output(path.GetPath());
-                    Trace->Dump(&output);
-                    output.Finish();
-                    Cerr << TestName << " failed; LWTrace: " << path.GetPath() << Endl;
-                }
-            } catch (const std::exception& error) {
-                Cerr << "Failed to save " << TestName << " LWTrace: " << error.what() << Endl;
-            }
-        }
-
-    private:
-        TTestTrace *const Trace;
-        const TString TestName;
-        const int Exceptions;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -738,9 +558,9 @@ namespace {
     void RunCompressedRoundTrip(EMode mode, EPayloadKind kind, const TString& name) {
         TClusterOptions opts;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = mode == EMode::MainXdc;
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, name);
+        TTraceOnFailure traceOnFailure(&trace, name, CompressionSuite);
 
         // The main stream carries the inline payloads; the ropes go over XDC, raw unless XDC compression is on.
         const TRunningLoad inlineLoad = StartLoad(*cluster, 1, 2, TRequestShape{.InlineSize = 16384, .Kind = kind},
@@ -805,9 +625,9 @@ namespace {
         opts.Node1 = c.Node1;
         opts.Node2 = c.Node2;
         opts.Locations = c.Locations;
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, name);
+        TTraceOnFailure traceOnFailure(&trace, name, CompressionSuite);
 
         const ui32 a = c.Initiator;
         const ui32 b = 3 - a;
@@ -896,9 +716,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         opts.Node1.EnableXdc = opts.Node2.EnableXdc = false;
         // Pings are system traffic through the same path; keep them rare so that none overlaps a request.
         opts.DeadPeer = TDuration::Seconds(60);
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, "IsolatedSmallRequestGoesRaw");
+        TTraceOnFailure traceOnFailure(&trace, "IsolatedSmallRequestGoesRaw", CompressionSuite);
 
         Establish(*cluster, 1, 2);
         AssertMode(*cluster, 1, 2, EMode::Main);
@@ -963,8 +783,8 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         AssertMode(*cluster, 1, 2, EMode::Main);
         Sleep(TDuration::MilliSeconds(100));
 
-        TTestTrace trace(/*ioLogSize=*/16384);
-        TTraceOnFailure traceOnFailure(&trace, "BulkBurstWritesBeforeCompressing");
+        TLoadTrace trace(/*ioLogSize=*/16384);
+        TTraceOnFailure traceOnFailure(&trace, "BulkBurstWritesBeforeCompressing", CompressionSuite);
 
         RunLoad(*cluster, 1, 2, TRequestShape{.InlineSize = 32768, .Kind = EPayloadKind::Repetitive},
             /*total=*/64, /*inFly=*/64, /*channel=*/1, "burst");
@@ -1025,9 +845,12 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         std::optional<size_t> firstSubmit;
         std::optional<size_t> firstCompress;
         bool stagedRawBeforeFirstSubmit = false;
+        size_t serializedBeforeFirstSubmit = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             const TIoRecord& r = *list[i];
-            if (r.Operation == "stage-raw" && !firstSubmit) {
+            if (r.Operation == "serialize" && !firstSubmit) {
+                serializedBeforeFirstSubmit += r.Size;
+            } else if (r.Operation == "stage-raw" && !firstSubmit) {
                 stagedRawBeforeFirstSubmit = true;
             } else if (r.Operation == "write-submit" && !r.Xdc && !firstSubmit) {
                 firstSubmit = i;
@@ -1050,6 +873,8 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             }
             UNIT_ASSERT_C(ringSubmitted, "compression started before the first write was submitted to the ring");
         }
+        UNIT_ASSERT_GT(serializedBeforeFirstSubmit, 0u);
+        UNIT_ASSERT_LE(serializedBeforeFirstSubmit, minWriteBufferSize);
         UNIT_ASSERT_C(stagedRawBeforeFirstSubmit, "the first write was not staged raw");
         UNIT_ASSERT_C(list[*firstSubmit]->Size <= minWriteBufferSize, TStringBuilder()
             << "first write of the burst# " << list[*firstSubmit]->Size << " bytes");
@@ -1081,9 +906,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         TClusterOptions opts;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = true;
         opts.DeadPeer = TDuration::Seconds(2); // starved pings would show up as a dead peer
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, "ControlTrafficDuringBulk");
+        TTraceOnFailure traceOnFailure(&trace, "ControlTrafficDuringBulk", CompressionSuite);
 
         auto *monitor = new TConnectionMonitorActor(2);
         cluster->RegisterActor(monitor, 1);
@@ -1127,9 +952,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         TClusterOptions opts;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = true;
         opts.TcpSocketBufferSize = 8192;
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, "BackpressureSmallSocketBuffer");
+        TTraceOnFailure traceOnFailure(&trace, "BackpressureSmallSocketBuffer", CompressionSuite);
 
         const TRunningLoad inlineLoad = StartLoad(*cluster, 1, 2,
             TRequestShape{.InlineSize = 16384, .Kind = EPayloadKind::Repetitive}, /*total=*/2000, /*inFly=*/16,
@@ -1149,6 +974,22 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         }, "main stream compressed under backpressure");
     }
 
+    Y_UNIT_TEST(FixedWindowCompressesSingleLargeEvent) {
+        SKIP_WITHOUT_URING();
+        TClusterOptions opts;
+        opts.Node1.EnableXdc = opts.Node2.EnableXdc = false;
+        opts.MinWriteBufferSize = opts.MaxSerializeWindowSize = 4096;
+        TLoadTrace trace;
+        auto cluster = MakeCluster(opts);
+        TTraceOnFailure traceOnFailure(&trace, "FixedWindowCompressesSingleLargeEvent", CompressionSuite);
+        Establish(*cluster, 1, 2);
+        RunLoad(*cluster, 1, 2, TRequestShape{.InlineSize = 256 << 10, .Kind = EPayloadKind::Repetitive},
+            /*total=*/1, /*inFly=*/1, /*channel=*/1, "single large event");
+        WaitStats(*cluster, 1, 2, [](const TSessionStats& s) {
+            return s.MainBatchesCompressed > 0 && s.MainWireSent < s.MainLogicalSent;
+        }, "compressed with the window fixed at the minimum write size");
+    }
+
     // A small serialize window bounds how far staging and compression run ahead of the socket.
     Y_UNIT_TEST(BackpressureSmallSerializeWindow) {
         SKIP_WITHOUT_URING();
@@ -1156,9 +997,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         TClusterOptions opts;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = true;
         opts.MaxSerializeWindowSize = 8192;
-        TTestTrace trace;
+        TLoadTrace trace;
         auto cluster = MakeCluster(opts);
-        TTraceOnFailure traceOnFailure(&trace, "BackpressureSmallSerializeWindow");
+        TTraceOnFailure traceOnFailure(&trace, "BackpressureSmallSerializeWindow", CompressionSuite);
 
         const TRunningLoad inlineLoad = StartLoad(*cluster, 1, 2,
             TRequestShape{.InlineSize = 16384, .Kind = EPayloadKind::Repetitive}, /*total=*/2000, /*inFly=*/16,

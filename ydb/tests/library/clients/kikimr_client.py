@@ -126,6 +126,13 @@ class KiKiMRMessageBusClient(object):
     def close(self):
         self._channel.close()
 
+    def query_base_config(self):
+        request = msgbus.TBlobStorageConfigRequest(Domain=self.__domain_id)
+        request.Request.Command.add().QueryBaseConfig.SetInParent()
+        response = self.send(request, 'BlobStorageConfig').BlobStorageConfigResponse
+        assert response.Success and len(response.Status) == 1 and response.Status[0].Success, response
+        return response.Status[0]
+
     def update_self_heal(self, enable, domain=1):
         request = msgbus.TBlobStorageConfigRequest()
         request.Domain = domain

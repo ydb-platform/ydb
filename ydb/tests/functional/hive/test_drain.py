@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 import logging
+from ydb.public.api.protos import ydb_keyvalue_pb2
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 
 import yatest
 from ydb.tests.library.common.delayed import wait_tablets_are_active
 from ydb.tests.library.common.types import Erasure
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
@@ -18,11 +21,14 @@ TimeoutSeconds = 300
 
 
 class TestHive(object):
+    erasure = Erasure.BLOCK_4_2
+    value = b"drain-persistent-value" * 4096
+
     @classmethod
     def setup_class(cls):
         cls.cluster = KiKiMR(
             KikimrConfigGenerator(
-                Erasure.BLOCK_4_2,
+                cls.erasure,
                 additional_log_configs={
                     'HIVE': LogLevels.TRACE, 'LOCAL': LogLevels.TRACE
                 },
@@ -47,27 +53,47 @@ class TestHive(object):
         if hasattr(cls, 'cluster'):
             cls.cluster.stop()
 
+    def wait_storage_ready(self):
+        def ready():
+            config = self.cluster.client.query_base_config().BaseConfig
+            connected_nodes = {node.NodeId for node in config.Node
+                               if node.LastConnectTimestamp > node.LastDisconnectTimestamp}
+            return (set(self.cluster.nodes).issubset(connected_nodes)
+                    and config.VSlot and all(slot.Ready for slot in config.VSlot))
+
+        assert wait_for(ready, timeout_seconds=TimeoutSeconds), 'Storage nodes or VDisks are not ready'
+
+    def write_probe(self, table_path):
+        response = self.cluster.kv_client.kv_write(table_path, 0, 'persistent-key', self.value)
+        assert response.operation.status == StatusIds.SUCCESS
+
+    def check_probe(self, table_path):
+        response = self.cluster.kv_client.kv_read(table_path, 0, 'persistent-key')
+        assert response.operation.status == StatusIds.SUCCESS
+        result = ydb_keyvalue_pb2.ReadResult()
+        assert response.operation.result.Unpack(result)
+        assert result.value == self.value
+
     def test_drain_tablets(self):
         path = '/Root/mydb'
         table_path = '/Root/mydb/mytable'
         self.cluster.scheme_client.make_directory(path)
         all_tablet_ids = create_kv_tablets_and_wait_for_start(self.cluster.client, self.cluster.kv_client, self.swagger_client, TabletsCount, table_path)
+        self.wait_storage_ready()
+        self.write_probe(table_path)
         for node_id, node in self.cluster.nodes.items():
             if node_id == 1:
                 continue
 
             logger.info("Started tablets drain")
 
-            try:
-                yatest.common.execute(
-                    [
-                        param_constants.kikimr_driver_path(), '--mb-total-timeout', str(TimeoutSeconds),
-                        '-s', 'localhost:%d' % node.grpc_port, 'admin', 'node', str(node_id), 'drain'
-                    ]
-                )
-
-            except yatest.common.ExecutionError:
-                pass
+            yatest.common.execute(
+                [
+                    param_constants.kikimr_driver_path(),
+                    '-s', 'localhost:%d' % node.grpc_port, 'admin', 'node', str(node_id), 'drain',
+                ],
+                timeout=TimeoutSeconds,
+            )
 
             node.stop()
 
@@ -76,13 +102,18 @@ class TestHive(object):
                 all_tablet_ids,
             )
 
+            self.check_probe(table_path)
             node.start()
+            self.wait_storage_ready()
+            self.check_probe(table_path)
 
     def test_drain_on_stop(self):
         path = '/Root/mydb'
         table_path = '/Root/mydb/mytable'
         self.cluster.scheme_client.make_directory(path)
         all_tablet_ids = create_kv_tablets_and_wait_for_start(self.cluster.client, self.cluster.kv_client, self.swagger_client, TabletsCount, table_path)
+        self.wait_storage_ready()
+        self.write_probe(table_path)
         for node_id, node in self.cluster.nodes.items():
             if node_id == 1:
                 continue
@@ -98,4 +129,11 @@ class TestHive(object):
                     0,  # Tablets should already be active, as drain must be finished at this point
                 )
 
+            self.check_probe(table_path)
             node.start()
+            self.wait_storage_ready()
+            self.check_probe(table_path)
+
+
+class TestHiveBlock82(TestHive):
+    erasure = Erasure.BLOCK_8_2

@@ -1559,6 +1559,14 @@ public:
                 break;
             case TimeoutFinal:
                 Span.Event("TimeoutFinal");
+                if (IsSpecificDatabaseFilter() && SchemeCacheNavigateError.empty()) {
+                    for (auto& [cookie, response] : NavigateKeySet) {
+                        if (response.Error("Timeout")) {
+                            SetSchemeCacheNavigateError(cookie, response.GetError());
+                            break;
+                        }
+                    }
+                }
                 ReplyAndPassAway();
                 break;
         }
@@ -1759,6 +1767,13 @@ public:
         }
     }
 
+    void SetSchemeCacheNavigateError(ui64 cookie, const TString& error) {
+        SchemeCacheNavigateError = TStringBuilder()
+            << "SchemeCache could not navigate the "
+            << (FilterDatabaseNavigateCookie == cookie ? "requested database: " : "shared database: ")
+            << error;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const ui64 cookie = ev->Get()->Request->Cookie;
         TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[cookie];
@@ -1830,10 +1845,7 @@ public:
                 return ReplyAndPassAway(std::move(result));
             }
             if (specificDatabase) {
-                SchemeCacheNavigateError = TStringBuilder()
-                    << "SchemeCache could not navigate the "
-                    << (requestedDatabase ? "requested database: " : "shared database: ")
-                    << error;
+                SetSchemeCacheNavigateError(cookie, error);
             }
         }
         RequestDone("TEvNavigateKeySetResult");

@@ -98,13 +98,16 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
         }, nullptr);
 
         TWaitingStats<ui64> stats;
-        // Keep the update unordered with both stats accesses for ThreadSanitizer.
-        std::thread updateThreadCount([&pool] {
+        // Run the stats calls on separate threads so one cannot synchronize the other with the update.
+        std::jthread updateThreadCount([&pool] {
             pool.SetFullThreadCount(1);
         });
+        std::jthread clearWaitingStats([&pool] {
+            pool.ClearWaitingStats();
+        });
         pool.GetWaitingStats(stats);
-        pool.ClearWaitingStats();
         updateThreadCount.join();
+        clearWaitingStats.join();
 
         UNIT_ASSERT_VALUES_EQUAL(pool.GetFullThreadCount(), 1);
     }

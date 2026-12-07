@@ -413,6 +413,7 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbCountersRequest::TPtr& ev) {
     }
 
     if (auto* aggregator = GetDetailedAggregator()) {
+        TWriteGuard guard(DetailedGroup->ReportLock);
         bool hasLeaderRole = false;
         bool hasFollowerRole = false;
         for (const auto& roleCounters : record.GetDetailedCounters()) {
@@ -566,6 +567,7 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
         auto& state = it->second;
         if (state.FreshCount > 1) {
             if (auto* aggregator = DetailedAggregator.Get()) {
+                TWriteGuard guard(DetailedGroup->ReportLock);
                 aggregator->DropNode(it->first);
             }
             it = NodeCountersStates.erase(it);
@@ -599,6 +601,7 @@ void TSysViewProcessor::Handle(TEvPrivate::TEvApplyCounters::TPtr&) {
     }
 
     if (auto* aggregator = DetailedAggregator.Get()) {
+        TWriteGuard guard(DetailedGroup->ReportLock);
         aggregator->RecalculateAllCounters();
     }
 

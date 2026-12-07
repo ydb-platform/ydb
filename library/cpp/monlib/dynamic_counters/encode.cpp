@@ -46,6 +46,11 @@ namespace NMonitoring {
                 EncodeHistogram(labelName, labelValue, std::move(snapshot), derivative, false);
             }
 
+            void OnHistogramSnapshot(const TString& name, const TString& value,
+                    IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly) override {
+                EncodeHistogram(name, value, std::move(snapshot), derivative, memOnly);
+            }
+
             void OnHistogramCounter(
                 const TString& labelName, const TString& labelValue,
                 const THistogramCounter* histogram) override {

@@ -9,7 +9,7 @@
 
 namespace NKikimr::NColumnShard {
 
-// Buckets are registered on the first Add, so an unused histogram is not exported.
+// Buckets are registered on the first nonzero update, so an unused histogram is not exported.
 class TIncrementalHistogram {
 private:
     class TBuckets: public TCommonCountersOwner {
@@ -53,6 +53,13 @@ public:
         std::shared_ptr<TBuckets> Buckets;
         std::vector<i64> Values;
 
+        i64& GetBalance(const ui32 index) {
+            if (Values.empty()) {
+                Values.resize(Buckets->GetSize());
+            }
+            return Values[index];
+        }
+
     public:
         explicit TGuard(std::shared_ptr<TBuckets> buckets)
             : Buckets(std::move(buckets)) {
@@ -70,22 +77,21 @@ public:
             if (!count) {
                 return;
             }
-            if (Values.empty()) {
-                Values.resize(Buckets->GetSize());
-            }
             const ui32 index = Buckets->GetIndex(value);
+            i64& balance = GetBalance(index);
             Buckets->GetCounter(index)->Add(count);
-            Values[index] += count;
+            balance += count;
         }
 
         void Sub(const i64 value, const i64 count) {
-            if (!count) {
+            if (!count && Values.empty()) {
                 return;
             }
             const ui32 index = Buckets->GetIndex(value);
-            Y_ABORT_UNLESS(index < Values.size() && Values[index] >= count);
+            i64& balance = GetBalance(index);
+            Y_ABORT_UNLESS(balance >= count);
             Buckets->GetCounter(index)->Sub(count);
-            Values[index] -= count;
+            balance -= count;
         }
     };
 

@@ -35,12 +35,6 @@ public:
         return InsertLocked(key, std::move(value), now, dropped).Evicted;
     }
 
-    bool Erase(const TKey& key) {
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        return EraseLocked(key, dropped);
-    }
-
     size_t EraseExpired() {
         const TInstant now = TDerived::Now();
         TDropped dropped;

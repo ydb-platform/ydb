@@ -2656,10 +2656,6 @@ private:
                 using TPatternQuery = NKqpProto::TKqpFullTextSource::TKqpQuerySettings::TPatternQuery;
                 if (query.GetMode() == TPatternQuery::REGEX) {
                     hasRegex = true;
-                    if (!IndexTableReader->GetIsCompact()) {
-                        RuntimeError("Regex full-text search requires a compact index", NYql::NDqProto::StatusIds::BAD_REQUEST);
-                        return false;
-                    }
                     auto candidates = NFulltext::BuildRegexCandidates(query.GetPattern(), column.analyzers());
                     using EOp = NFulltext::TRegexCandidates::EOp;
                     // The extractor flattens conjunctions. Standalone terms and

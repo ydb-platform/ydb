@@ -2333,7 +2333,6 @@ struct TFulltextMatchContext {
     const Ydb::Table::FulltextIndexSettings::Analyzers* Analyzers = nullptr;
     const TExprNode* Row = nullptr;
     bool EnableRegex = false;
-    bool CompactIndex = false;
     TVector<TString> PrefixColumns;
     TVector<std::pair<TString, TExprNode::TPtr>> PrefixValues;
 
@@ -2416,8 +2415,8 @@ struct TFulltextQuery {
             if (!context.EnableRegex) {
                 return " FulltextMatch Regex mode is disabled.";
             }
-            if (!context.CompactIndex || !context.HasNgrams()) {
-                return " FulltextMatch Regex mode requires a compact n-gram index.";
+            if (!context.HasNgrams()) {
+                return " FulltextMatch Regex mode requires an n-gram index.";
             }
             if (NamedOptions->ChildrenSize() != 1) {
                 return " FulltextMatch Regex mode accepts no other named options.";
@@ -2502,7 +2501,7 @@ struct TFulltextQuery {
             query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="CONTAINS"};
         } else if (node->Content() == "==") {
             query = TFulltextQuery{.Node=node, .Column=node->HeadPtr(), .Query=node->TailPtr(), .PatternMode="EXACT"};
-        } else if (matchContext && matchContext->EnableRegex && matchContext->CompactIndex) {
+        } else if (matchContext && matchContext->EnableRegex) {
             const auto regex = TryParseRegexExpression(node);
             if (!regex) {
                 return {};
@@ -3161,8 +3160,6 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto& fulltextMetadataInfo = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexDesc->SpecializedIndexDescription);
 
     TFulltextMatchContext matchContext;
-    matchContext.CompactIndex = indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
-        || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance;
     matchContext.Row = flatMap.Lambda().Args().Arg(0).Raw();
     YQL_ENSURE(fulltextMetadataInfo.GetSettings().columns_size() == 1);
     const auto& textColumn = fulltextMetadataInfo.GetSettings().columns(0);
@@ -3202,10 +3199,12 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     // Only free-text Match/Score needs other predicates to remain residual for scoring/MSM.
     std::erase_if(result.Queries, [priority](const auto& query) { return priority == 2 && query.Priority() < priority; });
 
+    const bool hasRegex = AnyOf(result.Queries, [](const auto& query) { return query.PatternMode == "REGEX"; });
+    const bool compactRegex = hasRegex && indexDesc->IsCompact();
     const auto columnType = RemoveOptionalType(tableDesc.GetColumnType(matchContext.Column))->Cast<TDataExprType>();
     TVector<const TExprNode*> exactMatchers;
     const TFulltextQuery* boundRegex = nullptr;
-    if (matchContext.CompactIndex && columnType->GetSlot() == EDataSlot::Utf8
+    if (compactRegex && columnType->GetSlot() == EDataSlot::Utf8
         && NFulltext::SupportsExactRegexPostings(textColumn.analyzers())) {
         for (const auto& query : result.Queries) {
             if (!query.RegexGrep) {
@@ -3282,12 +3281,10 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     TExprBase input = indexRead;
     // Key-only projections with an exact posting usually need no fallback at all.
     const auto& lastKey = tableDesc.Metadata->KeyColumnNames.back();
-    const bool compactRegex = matchContext.CompactIndex
-        && AnyOf(result.Queries, [](const auto& query) { return query.PatternMode == "REGEX"; });
     const auto& options = result.Queries.front().NamedOptions;
     const auto defaultOperator = options ? GetSetting(*options, TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) : nullptr;
     auto primaryCondition = MakeBool<true>(node.Pos(), ctx);
-    if (compactRegex && defaultOperator) {
+    if (hasRegex && defaultOperator) {
         auto op = defaultOperator->TailPtr();
         if (op->IsCallable("Just")) {
             op = op->HeadPtr();

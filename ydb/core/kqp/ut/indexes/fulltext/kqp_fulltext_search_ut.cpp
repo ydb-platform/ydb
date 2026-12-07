@@ -3613,23 +3613,40 @@ Y_UNIT_TEST_TWIN(RegexOnLegacyFulltextIndex, Relevance) {
     auto kikimr = Kikimr(std::move(flags));
     auto db = kikimr.GetQueryClient();
     CreateTexts(db, true);
-    UpsertSomeTexts(db);
-    AddIndexNGram(db, 3, 3, Relevance);
+    ExecOk(db, R"(
+        UPSERT INTO Texts (Key, Text) VALUES (1, "fox"), (2, "dog"), (3, "fox dog"), (4, "dog fox"), (5, "x"), (6, NULL);
+    )");
+    AddIndexNGram(db, 3, 3, Relevance, false, false, "whitespace", {.Lowercase = false});
 
-    const auto execute = [&](TStringBuf predicate) {
-        const auto sql = TStringBuilder() << "SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE " << predicate;
-        return db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+    const auto run = [&](TStringBuf view, TStringBuf select, TStringBuf where, const char* pattern) {
+        const auto sql = TStringBuilder() << "DECLARE $p AS Utf8; SELECT " << select
+            << " FROM Texts VIEW " << view << ' ' << where << " ORDER BY Key";
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(pattern).Build().Build();
+        const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return FormatResultSetYson(result.GetResultSet(0));
     };
-    const auto rawRegex = execute("Text REGEXP 'foxes'");
-    UNIT_ASSERT(!rawRegex.IsSuccess());
-    UNIT_ASSERT_STRING_CONTAINS(rawRegex.GetIssues().ToString(), "Unsupported index access");
-    const auto withLike = execute("Text LIKE '%foxes%' AND Text REGEXP 'foxes'");
-    UNIT_ASSERT_C(withLike.IsSuccess(), withLike.GetIssues().ToString());
-    CompareYson("[[[200u]]]", FormatResultSetYson(withLike.GetResultSet(0)));
+    for (const auto* pattern : {"fox|dog", "fox.*dog", "fox|x"}) {
+        const auto expected = run("PRIMARY KEY", "Key", "WHERE Text REGEXP $p", pattern);
+        for (const auto* where : {"WHERE Text REGEXP $p", "WHERE FulltextMatch(Text, $p, 'Regex' AS Mode)"}) {
+            CompareYson(expected, run("fulltext_idx", "Key", where, pattern));
+        }
+    }
+    const auto projected = run("PRIMARY KEY", "Key, Text REGEXP $p AS hit", "", "fox");
+    CompareYson(projected, run("fulltext_idx", "Key, FulltextMatch(Text, $p, 'Regex' AS Mode) AS hit", "", "fox"));
+    CompareYson("[[[2u]];[[3u]];[[4u]]]", run("fulltext_idx", "Key", "WHERE Text LIKE '%dog%' AND Text REGEXP $p", "fox|dog"));
 
-    const auto explicitRegex = execute("FulltextMatch(Text, 'foxes', 'Regex' AS Mode)");
-    UNIT_ASSERT(!explicitRegex.IsSuccess());
-    UNIT_ASSERT_STRING_CONTAINS(explicitRegex.GetIssues().ToString(), "requires a compact n-gram index");
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    for (const auto* predicate : {"Text REGEXP 'fox|dog'", "FulltextMatch(Text, 'fox|dog', 'Regex' AS Mode)"}) {
+        const auto explain = session.ExplainDataQuery(TStringBuilder()
+            << "SELECT Key FROM Texts VIEW fulltext_idx WHERE " << predicate).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+        const auto read = FindPlanNodeByKv(plan, "Name", "ReadFullTextIndex");
+        UNIT_ASSERT_VALUES_EQUAL(read["SearchTerms"].GetStringSafe(), "dog, fox");
+        UNIT_ASSERT_VALUES_EQUAL(read["RegexPostingFilters"][0]["AnyOf"].GetArraySafe().size(), 2);
+    }
 }
 
 Y_UNIT_TEST_TWIN(RegexModeValidation, Enabled) {
@@ -3685,15 +3702,17 @@ Y_UNIT_TEST_TWIN(RegexModeValidation, Enabled) {
 
     DropIndex(db);
     AddIndex(db);
-    reject(match, "requires a compact n-gram index");
+    reject(match, "requires an n-gram index");
     reject("Text REGEXP $p", "Regex index search requires an n-gram index");
     const auto residual = execute("FulltextMatch(Text, 'love') AND Text REGEXP $p");
     UNIT_ASSERT_C(residual.IsSuccess(), residual.GetIssues().ToString());
     CompareYson("[[[200u]]]", FormatResultSetYson(residual.GetResultSet(0)));
 }
 
-Y_UNIT_TEST(RegexNgramBinaryString) {
-    auto kikimr = Kikimr(CompactRegexFlags());
+Y_UNIT_TEST_TWIN(RegexNgramBinaryString, Compact) {
+    auto flags = CompactRegexFlags();
+    flags.SetEnableCompactFulltextIndex(Compact);
+    auto kikimr = Kikimr(std::move(flags));
     auto db = kikimr.GetQueryClient();
     CreateTexts(db);
     const auto insert = [&](ui64 key, const char* text) {

@@ -63,11 +63,13 @@ class TReplication::TImpl: public TLagProvider {
         return false;
     }
 
-    // A stream create in flight may belong to a removal that waits for its result.
-    bool HasSchemaSyncStreamWork() const {
+    // A stream or destination create in flight may belong to a removal that waits for its result.
+    bool HasSchemaSyncSourceWork() const {
         return IsSchemaSync(Config) && AnyOf(Targets, [](const auto& item) {
             const auto state = item.second->GetStreamState();
-            return state == EStreamState::Removing || state == EStreamState::Creating;
+            const auto dst = item.second->GetDstState();
+            return state == EStreamState::Removing || state == EStreamState::Creating
+                || (!item.second->GetDstPathId() && (dst == EDstState::Creating || dst == EDstState::Alter));
         });
     }
 
@@ -298,7 +300,7 @@ public:
         if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
-            if (!YdbProxy && HasSchemaSyncStreamWork()) {
+            if (!YdbProxy && HasSchemaSyncSourceWork()) {
                 // A schema-sync removal still reaches the source when no secret must be resolved.
                 if (auto ydbProxy = MakeYdbProxyWithoutResolving()) {
                     YdbProxy = ctx.Register(ydbProxy.Release());

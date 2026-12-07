@@ -338,6 +338,32 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
     }
 
+    // From PAUSED no round timer is left: the DONE that restarts the removal must start its remover itself.
+    Y_UNIT_TEST(DoneFromPausedRetriesFailedDstDrop) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
+        FailDstDrop(env, rid, tid);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
+        // Let the last scheduled round fire: nothing else wakes the replication up.
+        Sleep(TDuration::Seconds(4));
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/t"));
+        UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+
     // A replication DROP CASCADE does not wait for a round to retry a failed destination drop.
     Y_UNIT_TEST(DropCascadeAfterFailedDstDrop) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});

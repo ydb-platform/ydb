@@ -84,6 +84,7 @@ class TController::TTxAlterReplication: public TTxBase {
     bool ResetFailedSchemaBarriers = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
     THashSet<TWorkerId> BarrierWorkersToRestart;
+    bool RetriedRemovals = false;
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -361,7 +362,7 @@ public:
                     );
                 }
             }
-            Self->RetryFailedSchemaSyncRemovals(db, *Replication);
+            RetriedRemovals = Self->RetryFailedSchemaSyncRemovals(db, *Replication);
         }
 
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
@@ -388,7 +389,8 @@ public:
                 NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
             YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until schema barriers complete",
                 {"rid", Replication->GetId()});
-            if (BarrierWorkersToRestart.empty()) {
+            // Restarted removals have nothing else to start their removers.
+            if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {
                 Replication.Reset();
             }
             return true;

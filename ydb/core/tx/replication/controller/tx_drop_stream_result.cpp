@@ -67,7 +67,10 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        if (target->GetDstState() == TReplication::EDstState::Removing) {
+        // A failed drop of our destination keeps the target for a retry; only the stream is done.
+        const bool keepForDstRetry = target->GetDstState() == TReplication::EDstState::Error && target->GetDstPathId()
+            && Replication->GetState() != TReplication::EState::Removing && Self->FindSchemaObject(*Replication, *target);
+        if (target->GetDstState() == TReplication::EDstState::Removing || keepForDstRetry) {
             Self->DeleteProcessedSourceOffsets(rid, tid, db);
             target->SetStreamState(TReplication::EStreamState::Removed);
             db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());

@@ -74,6 +74,19 @@ Y_UNIT_TEST_SUITE(CallCombineRegexpsTest) {
         }
     }
 
+    Y_UNIT_TEST(SkipVerbDoesNotSuppressSiblingPattern) {
+        const auto regexps = CallCombineRegexps({"foo(*SKIP)(*F)|bar", "foo"});
+        const auto matches = [&](const char* path) {
+            return std::any_of(regexps.begin(), regexps.end(), [&](const TRegExMatch& regexp) {
+                return regexp.Match(path);
+            });
+        };
+
+        UNIT_ASSERT(matches("foo"));
+        UNIT_ASSERT(matches("bar"));
+        UNIT_ASSERT(!matches("qux"));
+    }
+
     Y_UNIT_TEST(SpecialCharactersPreservedInCombinedRegexp) {
         auto regexps = CallCombineRegexps({"n|m", "(s)", "^abc", "xyz$"});
 

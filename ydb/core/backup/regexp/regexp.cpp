@@ -4,8 +4,8 @@ namespace NKikimr::NBackup {
 
 std::vector<TRegExMatch> CombineRegexps(const google::protobuf::RepeatedPtrField<TString>& regexps) {
     // Combining can renumber captures or change the target of recursion.
-    // Scan for reference syntax without parsing PCRE: even literal occurrences may trigger fallback.
-    static const TRegExMatch referenceSyntax(R"(\\[1-9gk]|\(\?(?:[0-9R&(]|[+-][0-9]|P[=>]))");
+    // PCRE verbs can affect sibling alternatives. Scan conservatively, even for literal occurrences.
+    static const TRegExMatch unsafeToCombineSyntax(R"(\\[1-9gk]|\(\?(?:[0-9R&(]|[+-][0-9]|P[=>])|\(\*)");
 
     std::vector<TRegExMatch> compiled;
     compiled.reserve(regexps.size());
@@ -16,7 +16,7 @@ std::vector<TRegExMatch> CombineRegexps(const google::protobuf::RepeatedPtrField
         if (regexp) {
             compiled.emplace_back(regexp); // can throw
             estimatedCombinedSize += regexp.size() + 5; // wrap each regexp with (?:...)
-            needsIndependentMatching = needsIndependentMatching || referenceSyntax.Match(regexp.c_str());
+            needsIndependentMatching = needsIndependentMatching || unsafeToCombineSyntax.Match(regexp.c_str());
         }
     }
 

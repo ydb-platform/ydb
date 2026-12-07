@@ -417,9 +417,10 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false),
         nullptr);
 
-    NSQLTranslation::TTranslationSettings effectiveSettings;
+    NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr,
         generatedBody ? &effectiveSettings : nullptr);
+    ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (generatedBody) {
         TIssues issues;
         const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
@@ -429,7 +430,6 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         }
     }
 
-    ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
     }

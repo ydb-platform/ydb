@@ -121,6 +121,13 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "unspecified tie order");
     }
 
+    Y_UNIT_TEST_F(MalformedForbiddenCallPreservesSyntaxError, TFixture) {
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "AssumeStrict(lhs) +"}, Sql, Validation, Ctx));
+        const auto issues = Ctx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "extraneous input");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "does not support explicit AssumeStrict");
+    }
+
     Y_UNIT_TEST_F(StandaloneInputMustBeOneExpression, TFixture) {
         UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs)"}, Sql, Validation, Ctx));
         const auto issues = Ctx.IssueManager.GetIssues().ToString();

@@ -1,5 +1,6 @@
 #include "generated_column.h"
 #include "column_expression_impl.h"
+#include "row_expression_dependencies.h"
 #include "row_expression_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
@@ -119,7 +120,7 @@ bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TStrin
 }
 
 bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TExprNode& lambda,
-    const TGeneratedColumnValidation& validation, TExprContext& ctx)
+    const TGeneratedColumnValidation& validation, const TRowUdfResolver& udfs, TExprContext& ctx)
 {
     if (!column.DeclaredType) {
         return true;
@@ -145,7 +146,7 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
         if (!AnnotateGeneratedColumn(probe, validation, ctx)) {
             return false;
         }
-        const auto resolved = CheckResolvedRowExpression(probe->Tail(), &validation.Types, validation.Registry);
+        const auto resolved = CheckResolvedRowExpression(probe->Tail(), udfs);
         if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx)) {
             return false;
         }
@@ -180,8 +181,9 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
 
     // Annotation can erase value expressions (e.g. TypeOf) and their named dependencies.
     const auto& row = lambda->Head().Head();
+    const TRowUdfResolver udfs(&validation.Types, validation.Registry);
     TRowUdfOverloadChecks deferred;
-    const auto original = AnalyzeRowExpression(lambda->Tail(), row, &validation.Types, validation.Registry, &deferred);
+    const auto original = AnalyzeRowExpression(lambda->Tail(), row, udfs, &deferred);
     if (!ReportGeneratedColumnDeterminism(original, column.Name, ctx)) {
         return Nothing();
     }
@@ -200,8 +202,8 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
             << "Failed to infer the type of generated column " << column.Name));
         return Nothing();
     }
-    const auto resolved = CheckResolvedRowExpression(lambda->Tail(), &validation.Types, validation.Registry);
-    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, validation, ctx)) {
+    const auto resolved = CheckResolvedRowExpression(lambda->Tail(), udfs);
+    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, validation, udfs, ctx)) {
         return Nothing();
     }
 

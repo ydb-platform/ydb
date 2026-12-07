@@ -1,6 +1,6 @@
 #include "generated_columns/default_column.h"
 #include "generated_columns/generated_column.h"
-#include "generated_columns/row_expression_determinism.h"
+#include "generated_columns/row_expression_dependencies.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"

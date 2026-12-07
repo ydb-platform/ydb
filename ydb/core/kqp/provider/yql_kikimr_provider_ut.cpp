@@ -1,4 +1,5 @@
 #include "generated_columns/default_column.h"
+#include "generated_columns/row_expression_dependencies.h"
 #include "generated_columns/row_expression_determinism.h"
 #include "generated_columns/row_expression_udf_determinism.h"
 #include "yql_kikimr_provider_impl.h"
@@ -189,8 +190,9 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
         TTypeAnnotationContext types;
         auto registry = CreateStaticUdfRegistry(types);
+        const TRowUdfResolver udfs(&types, registry.Get());
         types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, registry.Get()).Result == RowDeterministic);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, udfs).Result == RowDeterministic);
 
         auto typed = Ctx.NewLambda(Pos, Ctx.NewArguments(Pos, {Row}), TExprNode::TPtr(call));
         const auto* jsonType = Ctx.MakeType<TDataExprType>(EDataSlot::Json);
@@ -199,17 +201,17 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         });
         UNIT_ASSERT(UpdateLambdaAllArgumentsTypes(typed, {rowType}, Ctx));
         UNIT_ASSERT_C(InstantAnnotateTypes(typed, Ctx, false, types), Ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT(CheckResolvedRowExpression(typed->Tail(), &types, registry.Get()).Result == RowDeterministic);
+        UNIT_ASSERT(CheckResolvedRowExpression(typed->Tail(), udfs).Result == RowDeterministic);
 
         const auto random = Ctx.NewCallable(Pos, "Random", {});
         const auto withRandom = Ctx.NewCallable(Pos, "Apply", {udf, random});
-        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *Row, &types, registry.Get()).Node, random.Get());
+        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *Row, udfs).Node, random.Get());
 
         const auto configured = Ctx.NewCallable(Pos, "Udf", {udf->HeadPtr(), json});
-        UNIT_ASSERT(AnalyzeRowExpression(*configured, *Row, &types, registry.Get()).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*configured, *Row, udfs).Result == Unknown);
 
         types.UdfModules.emplace("Json2", TUdfInfo{.FileAlias = "import.so", .Prefix = {}});
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, registry.Get()).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, udfs).Result == Unknown);
     }
 
     Y_UNIT_TEST(RowDeterminismRejectsDsvSerialization) {
@@ -221,9 +223,10 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
         TExprContext ctx;
         const auto pos = TPositionHandle();
+        const TRowUdfResolver udfs(&types, registry.Get());
         const auto classify = [&](TStringBuf name) {
             auto udf = ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, name), ctx.NewCallable(pos, "Void", {})});
-            return ClassifyRowUdf(*udf, &types, registry.Get());
+            return udfs.Classify(*udf);
         };
 
         UNIT_ASSERT(classify("Dsv.Parse") == Deterministic);

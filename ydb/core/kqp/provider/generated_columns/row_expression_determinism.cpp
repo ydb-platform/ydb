@@ -1,5 +1,5 @@
 #include "row_expression_determinism.h"
-#include "row_expression_udf_determinism.h"
+#include "row_expression_dependencies.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -27,15 +27,15 @@ TStringBuf NonRepeatableOperation(const TExprNode& node) {
         return "WithSideEffectsMode";
     }
 
-    if (NNodes::TCoNonDeterministicBase::Match(&node) || IsNonRowColumnNode(node)
-        || node.IsCallable({"ListSample", "ListSampleN", "ListShuffle", "Parameter", "CurrentActorId",
+    if (const auto dependency = GetExternalRowDependency(node); !dependency.empty()) {
+        return dependency;
+    }
+
+    if (NNodes::TCoNonDeterministicBase::Match(&node)
+        || node.IsCallable({"ListSample", "ListSampleN", "ListShuffle", "CurrentActorId",
             "HostRuntimeSetting", "UdfRuntimeSetting", "KqlSequencer", "WithContext", "NewMTRand", "NextMTRand"}))
     {
         return node.Content();
-    }
-
-    if (node.IsCallable({"SqlCall", "Udf"}) && node.ChildrenSize() && node.Head().IsAtom("Knn.ApplyRemoteEmbedder")) {
-        return "Knn.ApplyRemoteEmbedder";
     }
 
     return {};
@@ -158,15 +158,14 @@ TConstArrayRef<TExprNode::TPtr> GetSqlCallArguments(const TExprNode& node) {
     return {};
 }
 
-bool CheckResolvedUdfApplication(const TExprNode& node, const TTypeAnnotationContext* types,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+bool CheckResolvedUdfApplication(const TExprNode& node, const TRowUdfResolver& udfs)
 {
     if (!node.IsCallable({"Apply", "NamedApply"}) || !node.ChildrenSize()) {
         return true;
     }
 
     const auto& callee = UnwrapCallable(node.Head());
-    if (!callee.IsCallable("Udf") || ClassifyRowUdf(callee, types, registry) != ERowUdfDeterminism::NeedsArguments) {
+    if (!callee.IsCallable("Udf") || udfs.Classify(callee) != ERowUdfDeterminism::NeedsArguments) {
         return true;
     }
 
@@ -233,17 +232,34 @@ ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollec
     return ECollectionObservation::Values;
 }
 
-bool IsSortByExactValue(const TExprNode& sort) {
-    const auto& key = sort.Tail();
-    if (!IsIdentityLambda(key) || !key.GetTypeAnn()) {
-        return false;
+bool HasExactSortComparison(const TTypeAnnotationNode* type) {
+    type = RemoveOptionalType(type);
+    if (type->GetKind() == ETypeAnnotationKind::Tuple) {
+        const auto& items = type->Cast<TTupleExprType>()->GetItems();
+        return std::all_of(items.begin(), items.end(), HasExactSortComparison);
     }
-    const auto* type = RemoveOptionalType(key.GetTypeAnn().Get());
     if (type->GetKind() != ETypeAnnotationKind::Data) {
         return false;
     }
     const auto slot = type->Cast<TDataExprType>()->GetSlot();
-    return IsDataTypeIntegral(slot) || slot == EDataSlot::String || slot == EDataSlot::Utf8;
+    switch (slot) {
+        case EDataSlot::Bool:
+        case EDataSlot::String:
+        case EDataSlot::Utf8:
+        case EDataSlot::Uuid:
+        case EDataSlot::Date:
+        case EDataSlot::Datetime:
+        case EDataSlot::Timestamp:
+        case EDataSlot::Interval:
+            return true;
+        default:
+            return IsDataTypeIntegral(slot);
+    }
+}
+
+bool IsSortByExactValue(const TExprNode& sort) {
+    const auto& key = sort.Tail();
+    return IsIdentityLambda(key) && key.GetTypeAnn() && HasExactSortComparison(key.GetTypeAnn().Get());
 }
 
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node, ECollectionObservation observation) {
@@ -284,7 +300,7 @@ bool ReturnsKnownUdfCallable(const TExprNode& node) {
 }
 
 TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, ECollectionObservation observation,
-    const TTypeAnnotationContext* types, const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+    const TRowUdfResolver& udfs)
 {
     if (const auto operation = UnsupportedResolvedOperation(node, observation); !operation.empty()) {
         return {EResult::Unknown, &node, TString(operation)};
@@ -292,10 +308,10 @@ TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, ECollecti
     if (node.IsCallable() && NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
         return {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
     }
-    if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {
+    if (IsUdf(node) && udfs.Classify(node) == ERowUdfDeterminism::Unknown) {
         return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};
     }
-    if (!CheckResolvedUdfApplication(node, types, registry)) {
+    if (!CheckResolvedUdfApplication(node, udfs)) {
         return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(UnwrapCallable(node.Head()))};
     }
     return {};
@@ -313,11 +329,9 @@ struct TScope {
 
 class TRowExpressionAnalyzer {
 public:
-    TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types,
-        const NKikimr::NMiniKQL::IFunctionRegistry* registry, TRowUdfOverloadChecks* deferred)
+    TRowExpressionAnalyzer(const TExprNode& rowArg, const TRowUdfResolver& udfs, TRowUdfOverloadChecks* deferred)
         : RowArg(rowArg)
-        , Types(types)
-        , Registry(registry)
+        , Udfs(udfs)
         , Deferred(deferred)
     {}
 
@@ -394,7 +408,7 @@ private:
     }
 
     bool IsAcceptedUdf(const TExprNode& node, const TScope& scope) {
-        switch (ClassifyRowUdf(node, Types, Registry)) {
+        switch (Udfs.Classify(node)) {
             case ERowUdfDeterminism::Deterministic:
                 return true;
             case ERowUdfDeterminism::NeedsArguments: {
@@ -491,8 +505,7 @@ private:
     }
 
     const TExprNode& RowArg;
-    const TTypeAnnotationContext* Types;
-    const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
+    const TRowUdfResolver& Udfs;
     TRowUdfOverloadChecks* Deferred;
     size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
@@ -532,14 +545,12 @@ TRowExpressionFinding TRowUdfOverloadChecks::Unchecked() const {
 }
 
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TTypeAnnotationContext* types,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry, TRowUdfOverloadChecks* deferred)
+    const TRowUdfResolver& udfs, TRowUdfOverloadChecks* deferred)
 {
-    return TRowExpressionAnalyzer(rowArg, types, registry, deferred).Analyze(body);
+    return TRowExpressionAnalyzer(rowArg, udfs, deferred).Analyze(body);
 }
 
-TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TRowUdfResolver& udfs)
 {
     TRowExpressionFinding finding;
     TNodeSet visitedValues;
@@ -557,7 +568,7 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
         {
             finding = {EResult::ContainsNonRepeatableOperation, &node, "side effects"};
         } else if (!finding.Node) {
-            finding = ClassifyResolvedOperation(node, observation, types, registry);
+            finding = ClassifyResolvedOperation(node, observation, udfs);
         }
         for (size_t i = 0; i < node.ChildrenSize(); ++i) {
             self(self, *node.Child(i), ObserveChild(node, i, observation));

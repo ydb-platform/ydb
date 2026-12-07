@@ -1,6 +1,6 @@
 #include "generated_column.h"
 #include "default_column.h"
-#include "row_expression_determinism.h"
+#include "row_expression_dependencies.h"
 #include "column_expression_impl.h"
 
 #include <ydb/core/kqp/sql/translator.h>
@@ -125,31 +125,6 @@ namespace {
 
 using namespace NNodes;
 
-const THashSet<TStringBuf>& NonRowCallables() {
-    static const THashSet<TStringBuf> callables = {
-        "TablePath",
-        "TableName",
-        "TableRecord",
-        "TableRow",
-        "JoinTableRow",
-        "SystemMetadata",
-        "FilePath",
-        "FileContent",
-        "FolderPath",
-        "Files",
-        "EvaluateAtom",
-        "EvaluateExpr",
-        "EvaluateType",
-        "EvaluateCode",
-        "CurrentOperationId",
-        "CurrentOperationSharedId",
-        "CurrentAuthenticatedUser",
-        "CurrentLanguageVersion",
-        "SecureParam",
-    };
-    return callables;
-}
-
 const THashSet<TStringBuf>& ReadsDataCallables() {
     static const THashSet<TStringBuf> callables = {
         "Read!",
@@ -221,13 +196,23 @@ bool IsWindowNode(const TExprNode& node) {
         || IsWindowCallable(node.Content()) || WindowExtraCallables().contains(node.Content());
 }
 
-bool IsNonRowNode(const TExprNode& node) {
-    return TCoTablePropBase::Match(&node) || TCoSecureParam::Match(&node)
-        || NonRowCallables().contains(node.Content());
+// TypeOf needs the schema of its operand, but never evaluates its scalar functions.
+void CollectTypeOnlyStructure(const TExprNode& root, TGeneratedFindings& findings, TNodeSet& visited) {
+    VisitExpr(root, [&](const TExprNode& node) {
+        if (node.IsCallable()) {
+            findings.ReadsData |= IsReadsDataNode(node);
+            // A local ListAggregate can lower to Aggregate. Only a SQL projection implies a subquery here.
+            findings.HasSqlProjection |= node.IsCallable({"SqlProject", "OrderedSqlProject"});
+            findings.HasWindow |= TCoCalcOverWindowBase::Match(&node) || TCoCalcOverWindowGroup::Match(&node);
+            findings.HasParameter |= TCoParameter::Match(&node);
+        }
+        return true;
+    }, visited);
 }
 
 TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool generated, EFindingsScope scope) {
     TGeneratedFindings findings;
+    TNodeSet visitedTypeOnly;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
         if (!node->IsCallable()) {
@@ -236,6 +221,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool generated, 
 
         const TStringBuf name = node->Content();
         if (generated && node->IsCallable("TypeOf")) {
+            CollectTypeOnlyStructure(*node, findings, visitedTypeOnly);
             return false;
         }
 
@@ -261,16 +247,13 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool generated, 
             findings.HasAggregation = true;
         } else if (IsWindowNode(*node)) {
             findings.HasWindow = true;
-        } else if (TCoParameter::Match(node.Get())) {
-            findings.HasParameter = true;
-        } else if (!findings.NonRowNode && node->IsCallable({"SqlCall", "Udf"}) && node->ChildrenSize()
-            && node->Head().IsAtom("Knn.ApplyRemoteEmbedder"))
-        {
-            findings.NonRowNode = node.Get();
-            findings.NonRowCallable = "Knn::ApplyRemoteEmbedder";
-        } else if (!findings.NonRowNode && IsNonRowNode(*node) && (!generated || NColumnExpression::GetEvaluationCallName(name).empty())) {
-            findings.NonRowNode = node.Get();
-            findings.NonRowCallable = name;
+        } else if (const auto dependency = GetExternalRowDependency(*node); !dependency.empty()) {
+            if (dependency == "Parameter") {
+                findings.HasParameter = true;
+            } else if (!findings.NonRowNode && (!generated || NColumnExpression::GetEvaluationCallName(name).empty())) {
+                findings.NonRowNode = node.Get();
+                findings.NonRowCallable = dependency;
+            }
         }
 
         return true;
@@ -507,23 +490,6 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sql
 }
 
 }   // namespace
-
-bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg) {
-    return node.IsCallable("Member") && node.ChildrenSize() == 2 && node.Child(0) == rowArg && node.Child(1)->IsAtom();
-}
-
-void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs) {
-    VisitExpr(body, [&](const TExprNode& node) {
-        if (IsColumnReference(node, rowArg)) {
-            refs.insert(TString(node.Child(1)->Content()));
-        }
-        return true;
-    });
-}
-
-bool IsNonRowColumnNode(const TExprNode& node) {
-    return node.IsCallable() && IsNonRowNode(node);
-}
 
 namespace {
 

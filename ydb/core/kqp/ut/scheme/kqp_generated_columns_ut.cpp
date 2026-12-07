@@ -1763,6 +1763,17 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(TypeOfRejectsSubqueriesAndIO, Stored) {
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+        CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf((SELECT a FROM OtherTable))) IS NULL, 0, k)", "uses a subquery"},
+            {"IF(FormatType(TypeOf((SELECT 1 AS x))) IS NULL, 0, k)", "uses a subquery"},
+            {"IF(FormatType(TypeOf(YQL::@@(Commit! (World) (DataSink 'kikimr 'cluster))@@)) IS NULL, 0, k)",
+                "uses a subquery"},
+        }, Stored, config);
+    }
+
     Y_UNIT_TEST(NamedExpressionWithReadRejected) {
         CheckGeneratedColumnsRejected({
             {GeneratedColumnDDL("k + $x", true, "$x = SELECT MAX(a) FROM OtherTable;\n"), "Unknown name: $x"},
@@ -2330,6 +2341,27 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )", Stored), "INSERT INTO TestTable (k, u) VALUES (-2, 0ul), (0, 1ul), (4, 9ul);");
         fixture.Check("SELECT k, smallest, largest FROM TestTable ORDER BY k;",
             "[[-2;[-2];[1u]];[0;[0];[1u]];[4;[0];[9u]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedIdentitySortAcceptsExactScalarAndTupleItems, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                first_flag Bool GENERATED ALWAYS AS (ListHead(ListSort(AsList(k > 0, k < 0)))) {mode},
+                first_key Int32 GENERATED ALWAYS AS (ListHead(ListSort(AsList(
+                    AsTuple(AsTuple(Date('2025-01-01'), Datetime('2025-01-01T00:00:00Z')), Timestamp('2025-01-01T00:00:00Z'),
+                        Interval('P1D'), Uuid('00000000-0000-0000-0000-000000000001'), k),
+                    AsTuple(AsTuple(Date('2025-01-01'), Datetime('2025-01-01T00:00:00Z')), Timestamp('2025-01-01T00:00:00Z'),
+                        Interval('P1D'), Uuid('00000000-0000-0000-0000-000000000001'), -k)
+                ))).4) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k) VALUES (3);");
+        fixture.Check("SELECT first_flag, first_key FROM TestTable;", "[[[%false];[-3]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {"ListHead(ListSort(AsList(AsTuple(k, 0.0), AsTuple(k, -0.0)))).0", "unspecified tie order"},
+        }, Stored);
     }
 
     Y_UNIT_TEST_TWIN(GeneratedSortCardinalityIgnoresTies, Stored) {

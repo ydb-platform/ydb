@@ -190,20 +190,6 @@ bool HasSupportedConfiguration(const TExprNode& node, bool allowRunConfig) {
     return settings.IsList() && std::all_of(settings.Children().begin(), settings.Children().end(), IsSupportedSetting);
 }
 
-bool HasTrustedBinding(TStringBuf module, TStringBuf function, const TTypeAnnotationContext& types,
-    const IFunctionRegistry& registry)
-{
-    if (!types.UdfResolver || types.UdfModules.contains(module) || !registry.GetAllModuleNames().contains(module)) {
-        return false;
-    }
-
-    const TString staticPath = TStringBuilder() << NKikimr::NMiniKQL::StaticModulePrefix << module;
-    const auto binding = types.UdfResolver->GetSystemModulePath(module);
-    const auto registryPath = registry.FindUdfPath(module);
-    return binding && binding->Path == staticPath && registryPath && *registryPath == staticPath
-        && registry.GetModuleFunctions(module).contains(TString(function));
-}
-
 const TExprNode& SkipJust(const TExprNode& node) {
     return node.IsCallable("Just") && node.ChildrenSize() == 1 ? node.Head() : node;
 }
@@ -231,8 +217,23 @@ bool HasStatelessDateTimeFormat(const TExprNode& node) {
 
 } // namespace
 
-ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationContext* types, const IFunctionRegistry* registry) {
-    if (!types || !registry || !node.IsCallable({"SqlCall", "Udf"}) || !node.ChildrenSize() || !node.Head().IsAtom()) {
+bool TRowUdfResolver::HasTrustedBinding(TStringBuf name, TStringBuf module, TStringBuf function) const {
+    if (!Types->UdfResolver || Types->UdfModules.contains(module)) {
+        return false;
+    }
+    const auto [it, inserted] = TrustedBindings.try_emplace(TString(name), false);
+    if (inserted && Registry->IsLoadedUdfModule(module)) {
+        const TString staticPath = TStringBuilder() << NKikimr::NMiniKQL::StaticModulePrefix << module;
+        const auto binding = Types->UdfResolver->GetSystemModulePath(module);
+        const auto registryPath = Registry->FindUdfPath(module);
+        it->second = binding && binding->Path == staticPath && registryPath && *registryPath == staticPath
+            && Registry->GetModuleFunctions(module).contains(TString(function));
+    }
+    return it->second;
+}
+
+ERowUdfDeterminism TRowUdfResolver::Classify(const TExprNode& node) const {
+    if (!Types || !Registry || !node.IsCallable({"SqlCall", "Udf"}) || !node.ChildrenSize() || !node.Head().IsAtom()) {
         return EContract::Unknown;
     }
 
@@ -244,7 +245,7 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
 
     const bool regexp = UsesRegexpRunConfig(module, function);
     auto contract = FindContract(module, function);
-    if (regexp && types->LangVer >= NFeature::ValidateRegexp.MinLangVer) {
+    if (regexp && Types->LangVer >= NFeature::ValidateRegexp.MinLangVer) {
         // Before ValidateRegexp, an invalid regexp can consult
         // YQL_RE2_REGEXP_PROBABILITY_FAIL.
         contract = EContract::Deterministic;
@@ -252,7 +253,7 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
 
     const bool allowRunConfig = regexp || (module == "Dsv" && function == "ReadRecord");
     if (contract == EContract::Unknown || !HasSupportedConfiguration(node, allowRunConfig)
-        || !HasTrustedBinding(module, function, *types, *registry))
+        || !HasTrustedBinding(node.Head().Content(), module, function))
     {
         return EContract::Unknown;
     }

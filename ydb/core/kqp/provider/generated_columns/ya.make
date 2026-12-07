@@ -4,6 +4,7 @@ SRCS(
     column_expression.cpp
     column_expression_sql.cpp
     generated_column.cpp
+    row_expression_dependencies.cpp
     row_expression_determinism.cpp
     row_expression_udf_determinism.cpp
 )

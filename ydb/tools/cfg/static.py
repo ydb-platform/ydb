@@ -1799,6 +1799,8 @@ class StaticConfigGenerator(object):
         by_node_id_index = {node.node_id: node for node in self.__cluster_details.hosts}
         already_appear = set()
         for ring in ss.get("rings", []):
+            if "use_ring_index_for_node_selection" in ring:
+                raise RuntimeError("use_ring_index_for_node_selection must be set on the ring group")
             ring_cfg = ss_cfg.Ring.Ring.add()
             this_ring_racks = set()
             node_ids = ring.get("node_ids", [])

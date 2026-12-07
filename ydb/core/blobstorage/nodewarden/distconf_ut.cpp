@@ -5299,7 +5299,7 @@ selector_config: []
 
     enum class EDisableDistconfCase { Normal, QueuedRepeat, LostPublication };
 
-    Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {
+    void CheckYamlReplacementPreservesSelfHealedSchemeBoard(bool duringMigration) {
         TCommitConfirmationFixture fixture(true);
         const TString section = "  domains_config:\n    explicit_scheme_board_config:\n";
         const TString layout = section + "      ring_groups: [{nto_select: 1, ring: [{node: [1, 2]}]}]\n";
@@ -5315,12 +5315,19 @@ selector_config: []
         stateStorage->AddNode(1);
         *fixture.Config.MutableStateStorageBoardConfig() = fixture.Config.GetStateStorageConfig();
 
-        // The committed group has completed a policy-only SelfHeal migration since the YAML was installed.
+        // SelfHeal has introduced a new group since this YAML was installed.
         auto *group = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
         group->SetNToSelect(1);
         auto *ring = group->AddRing();
         ring->AddNode(1);
         ring->AddNode(2);
+        if (duringMigration) {
+            // Keep the readable group in its original position.
+            auto *target = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
+            target->CopyFrom(*group);
+            group = target;
+            group->SetWriteOnly(true);
+        }
         group->SetRingGroupActorIdOffset(1);
         group->SetUseRingIndexForNodeSelection(true);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
@@ -5352,6 +5359,14 @@ selector_config: []
             "      ring_groups: [{nto_select: 1, ring: [{node: [2, 1]}]}]\n", false);
         UNIT_ASSERT_C(response.GetStatus() == TResult::ERROR, response.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "SchemeBoard");
+    }
+
+    Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {
+        CheckYamlReplacementPreservesSelfHealedSchemeBoard(false);
+    }
+
+    Y_UNIT_TEST(FullYamlOptOutPreservesWriteOnlySchemeBoard) {
+        CheckYamlReplacementPreservesSelfHealedSchemeBoard(true);
     }
 
     Y_UNIT_TEST(NodeWardenRestartsWithPromotedExplicitSchemeBoard) {

@@ -6,6 +6,11 @@
 #include "extstorage_usage_config.h"
 #include "import_common.h"
 #include "import_s3.h"
+<<<<<<< HEAD
+=======
+#include "import_s3_engine.h"
+#include "backup_table_digest.h"
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
 
 #include <ydb/core/tablet_flat/flat_direct_part_writer.h>
 
@@ -856,13 +861,19 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             {"logPrefix", LogPrefix()},
             {"ev", ev->Get()->ToString()});
         if (!info.DataETag) {
-            this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
-                ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
-            }));
-            return;
+            return StoreDownloadInfo();
         }
 
         ProcessDownloadInfo(info, TStringBuf("DownloadInfo"), true);
+    }
+
+    void StoreDownloadInfo() {
+        if (DataDigest) {
+            DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
+        this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
+            ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
+        }));
     }
 
     void ProcessDownloadInfo(const TS3Download& info, const TStringBuf marker, bool loadState = false) {
@@ -887,7 +898,28 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             if (Checksum) {
                 Checksum->SetState(info.ProcessedChecksumState);
             }
+<<<<<<< HEAD
             if (TString restoreErr; !Reader->RestoreFromState(DownloadState, restoreErr)) {
+=======
+            if (DataDigest && !preserveLiveEngineState) {
+                DataDigest->Reset();
+                const auto& saved = DownloadState.GetDataDigest();
+                try {
+                    if (!saved.empty()) {
+                        const auto state = NYql::NDigest::TState::Deserialize(saved);
+                        Y_ENSURE(
+                            state.GetCount() == info.WrittenRows,
+                            "Table digest does not match restore progress");
+                        DataDigest->Merge(state);
+                    } else {
+                        Y_ENSURE(!info.WrittenRows, "Committed restore rows have no table digest");
+                    }
+                } catch (const std::exception& e) {
+                    return Finish(false, e.what());
+                }
+            }
+            if (auto result = Engine->RestoreFromState(info.ProcessedBytes, DownloadState); !result) {
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
                 const TString error = TStringBuilder() << Settings.GetDataKey(DataFormat, CompressionCodec)
                     << ": failed to restore reader state: " << restoreErr;
                 YDB_LOG_ERROR("[Import]",
@@ -906,6 +938,10 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
+            if (DataDigest && !WrittenRows && DownloadState.GetDataDigest().empty()) {
+                // A legacy checkpoint for an empty shard has no digest
+                return StoreDownloadInfo();
+            }
             if (!CheckChecksum()) {
                 return;
             }
@@ -1036,6 +1072,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             while (ProcessData(data, pool));
         }
 
+<<<<<<< HEAD
         // ProcessData may have finished the actor (e.g. a parse error or unsorted
         // keys); if so, stop here without advancing progress or uploading.
         if (DownloadInterrupted) {
@@ -1045,6 +1082,88 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         if (const auto processed = Reader->ReadyBytes()) { // has progress
             ProcessedBytes += processed;
             if (Checksum) {
+=======
+        // A row is rejected here, where the table is known; the parser adds its place in the file.
+        auto addRow = [&](const TVector<TCell>& keys, const TVector<TCell>& values) -> std::expected<void, TString> {
+            if (keys.empty()) {
+                return std::unexpected("row has no key columns");
+            }
+
+            if (const auto* column = NotNullColumns->FindNull(keys, values)) {
+                return std::unexpected(TStringBuilder() << "column '" << *column
+                    << "' has a NULL value but is NOT NULL");
+            }
+
+            if (!TableInfo.IsMyKey(keys)) {
+                return std::unexpected("key is out of range");
+            }
+
+            if (DirectPartImportEnabled) {
+                if (auto error = CheckUploadKeySizeLimit(keys)) {
+                    return std::unexpected(std::move(error));
+                }
+                if (auto error = CheckUploadValueSizeLimit(values)) {
+                    return std::unexpected(std::move(error));
+                }
+                auto ctx = TActivationContext::AsActorContext();
+                if (!DirectImport->FeedRow(keys, values, ctx)) {
+                    TString error = DirectImport->Error();
+                    return std::unexpected(error.empty()
+                        ? TString("failed to add row to direct import writer")
+                        : std::move(error));
+                }
+            } else {
+                RequestBuilder.AddRow(keys, values);
+            }
+
+            if (DataDigest) {
+                DigestCells.assign(keys.begin(), keys.end());
+                DigestCells.insert(DigestCells.end(), values.begin(), values.end());
+                try {
+                    DataDigest->AddRow(DigestCells);
+                } catch (const std::exception& e) {
+                    return std::unexpected(TString(e.what()));
+                }
+            }
+
+            return {};
+        };
+
+        IImportS3Engine::TAddChecksumChunkFn addChecksumChunk;
+        if (Checksum) {
+            addChecksumChunk = [&](TStringBuf chunk) {
+                Checksum->AddData(chunk);
+            };
+        }
+
+        TMemoryPool pool(256);
+        auto result = Engine->GetData(pool, addRow, addChecksumChunk);
+        Counters.LatencyProcess.Finish(Now());
+
+        if (!result) {
+            return Finish(false, TStringBuilder() << Settings.GetDataKey(DataFormat, CompressionCodec)
+                << ": cannot process data: " << result.error());
+        }
+
+        switch (result->Status) {
+        case IImportS3Engine::EDataStatus::Ready: {
+            Y_ENSURE(!PendingBatchId, "new import batch while another batch is in flight");
+            ProcessedBytes = result->Batch.ProcessedBytesAfter;
+            auto& checkpoint = result->Batch.DownloadStateAfter;
+            if (DataDigest) {
+                if (result->Batch.Checkpoint) {
+                    checkpoint.SetDataDigest(DataDigest->GetState().Serialize());
+                } else if (DownloadState.HasDataDigest()) {
+                    // A partial batch is replayed after restart with the previous checkpoint
+                    checkpoint.SetDataDigest(std::move(*DownloadState.MutableDataDigest()));
+                }
+            }
+            DownloadState = std::move(checkpoint);
+            WrittenBytes += result->Batch.DataBytes;
+            WrittenRows += result->Batch.Rows;
+            PendingBatchId = result->Batch.Id;
+            if (Checksum && result->Batch.Checkpoint) {
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
                 ProcessedChecksumState = Checksum->GetState();
             }
 
@@ -1201,6 +1320,13 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         info.WrittenBytes = WrittenBytes;
         info.WrittenRows = WrittenRows;
         info.ProcessedChecksumState = ProcessedChecksumState;
+<<<<<<< HEAD
+=======
+        info.DownloadState = DownloadState;
+        if (DataDigest) {
+            info.DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
 
         YDB_LOG_INFO("[Import] Direct import completed",
             {"logPrefix", LogPrefix()},
@@ -1514,6 +1640,7 @@ public:
         , CompressionCodec(NBackupRestoreTraits::ECompressionCodec::None)
         , TableInfo(tableInfo)
         , Scheme(task.GetTableDescription())
+        , TableChecksumAlgorithm(task.GetTableChecksumAlgorithm())
         , Retries(task.GetNumberOfRetries())
         , ReadBatchSize(GetReadBatchSize(task))
         , ReadBufferSizeLimit(AppData()->DataShardConfig.GetRestoreReadBufferSizeLimit())
@@ -1533,8 +1660,34 @@ public:
             return;
         }
 
+<<<<<<< HEAD
         if (DirectPartImportEnabled) {
             DirectImport = MakeHolder<TDirectImportWriter>(TableInfo, Scheme);
+=======
+        if (TableChecksumAlgorithm) {
+            try {
+                TVector<TString> names;
+                for (const auto& column : Scheme.GetColumns()) {
+                    names.push_back(column.GetName());
+                }
+                auto columnIds = TableInfo.GetKeyColumnIds();
+                const auto valueColumnIds = TableInfo.GetValueColumnIds(names);
+                columnIds.insert(columnIds.end(), valueColumnIds.begin(), valueColumnIds.end());
+                DataDigest = MakeBackupDataDigest(
+                    columnIds,
+                    [this](ui32 id) -> const auto& {
+                        return TableInfo.GetColumn(id);
+                    },
+                    NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
+            } catch (const std::exception& e) {
+                this->Send(
+                    DataShard,
+                    new TEvDataShard::TEvAsyncJobComplete(
+                        TAutoPtr<IDestructable>(new TImportJobProduct(false, e.what(), 0, 0))),
+                    0, TxId);
+                return PassAway();
+            }
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
         }
 
         AllocateResource();
@@ -1592,6 +1745,13 @@ private:
     NBackupRestoreTraits::ECompressionCodec CompressionCodec;
     const TTableInfo TableInfo;
     const NKikimrSchemeOp::TTableDescription Scheme;
+<<<<<<< HEAD
+=======
+    const TString TableChecksumAlgorithm;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
+    TVector<TCell> DigestCells;
+    TMaybe<TNotNullColumns> NotNullColumns; // set by the first row: the scheme is checked by then
+>>>>>>> 7430b9c3bd6 (Compute per-shard checksums during backup and restore (#60881))
 
     const ui32 Retries;
     ui32 Attempt = 0;

@@ -4249,6 +4249,8 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
                     CHANGEFEED feedName WITH (
                         MODE = 'KEYS_ONLY',
                         FORMAT = 'json',
+                        COMPRESSION = 'zstd',
+                        COMPRESSION_LEVEL = 7,
                         INITIAL_SCAN = TRUE,
                         USER_SIDS = TRUE,
                         TRACE_IDS = TRUE,
@@ -4270,6 +4272,8 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("KEYS_ONLY"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("format"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("json"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("initial_scan"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("user_sids"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("trace_ids"));
@@ -4288,6 +4292,61 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
     TWordCountHive elementStat = {{TString("Write"), 0}};
     VerifyProgram(res, elementStat, verifyLine);
 
+    UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+}
+
+Y_UNIT_TEST(ChangefeedCompressionParsing) {
+    auto parse = [](TStringBuf settings) {
+        return SqlToYql(TStringBuilder() << R"(
+            USE ydb;
+            CREATE TABLE tableName (
+                Key Uint32, PRIMARY KEY (Key),
+                CHANGEFEED feedName WITH (
+                    MODE = 'UPDATES',
+                    FORMAT = 'JSON',
+        )" << settings << R"(
+                )
+            );
+        )");
+    };
+
+    auto result = parse("COMPRESSION_LEVEL = 7");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    result = parse("COMPRESSION = 'NONE', COMPRESSION_LEVEL = 7");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    result = parse("COMPRESSION = 'LZ4'");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(ChangefeedCompressionSettingsAreInAst) {
+    const auto result = SqlToYql(R"(
+        USE ydb;
+        CREATE TABLE tableName (
+            Key Uint32,
+            PRIMARY KEY (Key),
+            CHANGEFEED feedName WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                COMPRESSION = 'zstd',
+                COMPRESSION_LEVEL = 9
+            )
+        );
+    )");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+        if (word == "Write") {
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("zstd"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("9"));
+        }
+    };
+
+    TWordCountHive elementStat = {{TString("Write"), 0}};
+    VerifyProgram(result, elementStat, verifyLine);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
@@ -5976,6 +6035,44 @@ Y_UNIT_TEST(AlterAsyncReplicationAvailabilityPeriod) {
     const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (AVAILABILITY_PERIOD = 'UNLIMITED');");
     UNIT_ASSERT(!res.IsOk());
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "AVAILABILITY_PERIOD is not supported in ALTER");
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'account/replication-reader');");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+        if (word == "Write") {
+            UNIT_ASSERT_STRING_CONTAINS(line, "consumer");
+            UNIT_ASSERT_STRING_CONTAINS(line, "account/replication-reader");
+        }
+    };
+    TWordCountHive elementStat = {{TString("Write"), 0}};
+    VerifyProgram(res, elementStat, verifyLine);
+    UNIT_ASSERT_VALUES_EQUAL(elementStat["Write"], 1);
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInvalidConsumerName) {
+    for (const auto* value : {"1", "TRUE", "NULL", "''"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                                  << "WITH (CONSUMER = " << value << ");");
+        UNIT_ASSERT(!res.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER");
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationDuplicateConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'one', consumer = 'two');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting: consumer");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (CONSUMER = 'new-reader');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER is not supported in ALTER");
 }
 
 Y_UNIT_TEST(CreateAsyncReplicationInitialScan) {

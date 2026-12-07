@@ -70,7 +70,7 @@ const size_t MAX_PARSE_ERRORS = 100;
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry(CreateFunctionRegistry(CreateBuiltinRegistry())); \
     TScopedAlloc Alloc(__LOCATION__);                                                                   \
     TTypeEnvironment Env(Alloc);                                                                        \
-    TMemoryUsageInfo MemInfo("Memory");                                                                 \
+    TMemoryUsageHolder MemInfo("Memory");                                                               \
     THolderFactory HolderFactory(Alloc.Ref(), MemInfo, FunctionRegistry.Get());                         \
     TDefaultValueBuilder ValueBuilder(HolderFactory);
 

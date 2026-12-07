@@ -125,120 +125,33 @@ namespace NKikimr {
     };
 
     template <>
-    class TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator {
-    protected:
-        typedef ::NKikimr::TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob> TLevelSegment;
-
-        const TLevelSegment* Segment = nullptr;
-
-        const TLevelSegment::TRecHigh* High = nullptr;
-        const TLevelSegment::TRecLow* Low = nullptr;
-        const TLevelSegment::TRecLow* LowRangeBegin = nullptr;
+    class TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator : private NLogoBlobIndex::TSplitIndex::TIterator {
+        using TBase = NLogoBlobIndex::TSplitIndex::TIterator;
+        using TLevelSegment = ::NKikimr::TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>;
 
     public:
         TMemIterator(const TLevelSegment* segment)
-            : Segment(segment)
+            : TBase(segment)
         {}
 
         TMemIterator() = default;
 
-        TMemIterator(const TMemIterator& i) {
-            Segment = i.Segment;
-            High = i.High;
-            Low = i.Low;
-            LowRangeBegin = i.LowRangeBegin;
-        }
-
-        TMemIterator& operator=(const TMemIterator& i) {
-            Segment = i.Segment;
-            High = i.High;
-            Low = i.Low;
-            LowRangeBegin = i.LowRangeBegin;
-            return *this;
-        }
-
-        bool Valid() const {
-            return Segment && Low && Low >= Segment->IndexLow.begin() && Low < Segment->IndexLow.end();
-        }
-
-        void Next() {
-            Y_DEBUG_ABORT_UNLESS(Valid());
-            ++Low;
-            if (Y_UNLIKELY(Low == Segment->IndexLow.begin() + High->GetLowRangeEndIndex())) {
-                ++High;
-                LowRangeBegin = Low;
-            }
-        }
-
-        void Prev() {
-            Y_DEBUG_ABORT_UNLESS(Segment && Low
-                    && Low >= Segment->IndexLow.begin() && Low <= Segment->IndexLow.end());
-
-            if (Y_UNLIKELY(Low == LowRangeBegin)) {
-                --High;
-                LowRangeBegin = Segment->IndexLow.begin() +
-                        (High <= Segment->IndexHigh.begin() ? 0 : (High - 1)->GetLowRangeEndIndex());
-            }
-            --Low;
-        }
+        using TBase::GetMemRec;
+        using TBase::Next;
+        using TBase::Prev;
+        using TBase::Seek;
+        using TBase::SeekToFirst;
+        using TBase::SeekToLast;
+        using TBase::Valid;
 
         TKeyLogoBlob GetCurKey() const {
-            Y_DEBUG_ABORT_UNLESS(Valid());
-            const auto high = High->GetKey();
-            const auto low = Low->GetKey();
-            return TKeyLogoBlob(TLogoBlobID(high.Raw.X[0], high.Raw.X[1], low.Raw.X));
-        }
-
-        TMemRecLogoBlob GetMemRec() const {
-            Y_DEBUG_ABORT_UNLESS(Valid());
-            return Low->GetMemRec();
-        }
-
-        void SeekToFirst() {
-            High = Segment->IndexHigh.begin();
-            Low = LowRangeBegin = Segment->IndexLow.begin();
-        }
-
-        void SeekToLast() {
-            High = Segment->IndexHigh.end();
-            Low = LowRangeBegin = Segment->IndexLow.end();
-            Prev();
-        }
-
-        void Seek(const TKeyLogoBlob& key) {
-            TLevelSegment::TLogoBlobIdHigh keyHigh(key.LogoBlobID());
-            TLevelSegment::TLogoBlobIdLow keyLow(key.LogoBlobID());
-
-            High = std::lower_bound(Segment->IndexHigh.begin(), Segment->IndexHigh.end(), keyHigh);
-
-            if (High == Segment->IndexHigh.end()) {
-                Low = LowRangeBegin = Segment->IndexLow.end();
-                return;
-            }
-
-            auto rangeBegin = Segment->IndexLow.begin() +
-                    (High == Segment->IndexHigh.begin() ? 0 : (High - 1)->GetLowRangeEndIndex());
-
-            if (High->GetKey() != keyHigh) {
-                Low = LowRangeBegin = rangeBegin;
-                return;
-            }
-
-            auto rangeEnd = Segment->IndexLow.begin() + High->GetLowRangeEndIndex();
-
-            Low = std::lower_bound(rangeBegin, rangeEnd, keyLow);
-
-            if (Low == rangeEnd) {
-                LowRangeBegin = rangeEnd;
-                ++High;
-            } else {
-                LowRangeBegin = rangeBegin;
-            }
+            return GetKey();
         }
 
         template <class TRecordMerger>
         void PutToMerger(TRecordMerger* merger) {
-            merger->AddFromSegment(GetMemRec(), Segment->GetOutbound(), GetCurKey(), Segment->Info.LastLsn, Segment);
+            const auto* segment = GetSstPtr();
+            merger->AddFromSegment(GetMemRec(), segment->GetOutbound(), GetCurKey(), segment->Info.LastLsn, segment);
         }
 
         template <class Heap>
@@ -247,24 +160,19 @@ namespace NKikimr {
         }
 
         bool operator == (const TMemIterator& it) const {
-            Y_ABORT_UNLESS(Segment == it.Segment);
-            return High == it.High && Low == it.Low;
-        }
-
-        bool operator != (const TMemIterator& it) const {
-            return !(operator == (it));
+            return TBase::operator==(it);
         }
 
         TDiskDataExtractor* GetDiskData(TDiskDataExtractor* extr) const {
-            return GetMemRec().GetDiskData(extr, Segment->GetOutbound());
+            return GetMemRec().GetDiskData(extr, GetOutbound());
         }
 
         const TLevelSegment* GetSstPtr() const {
-            return Segment;
+            return static_cast<const TLevelSegment*>(GetIndex());
         }
 
         const TDiskPart* GetOutbound() const {
-            return Segment->GetOutbound();
+            return GetSstPtr()->GetOutbound();
         }
     };
 

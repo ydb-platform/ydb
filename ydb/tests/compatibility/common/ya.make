@@ -24,6 +24,7 @@ TEST_SRCS(
     test_snapshot_isolation.py
     test_row_table_compression.py
     test_checksum_table.py
+    test_vdisk_leader_election.py
 )
 
 SIZE(LARGE)

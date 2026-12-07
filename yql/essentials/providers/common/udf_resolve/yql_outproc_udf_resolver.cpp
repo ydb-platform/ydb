@@ -208,7 +208,9 @@ public:
         return FunctionRegistry_->IsLoadedUdfModule(moduleName);
     }
 
-    bool LoadMetadata(const TVector<TImport*>& imports, const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const override {
+    bool LoadMetadata(const TVector<TImport*>& imports, const TVector<TFunction*>& functions,
+                      TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage,
+                      const NUdf::ISecureParamsProvider* secureParamsProvider) const override {
         THashSet<TString> requiredLoadedModules;
         THashSet<TString> requiredExternalModules;
         TVector<TFunction*> loadedFunctions;
@@ -303,7 +305,7 @@ public:
 
         // extract regardless of hasErrors value
         hasErrors = !ExtractMetadata(response, usedImports, externalFunctions, ctx) || hasErrors;
-        hasErrors = !LoadFunctionsMetadata(loadedFunctions, *FunctionRegistry_, TypeInfoHelper_, ctx, logLevel) || hasErrors;
+        hasErrors = !LoadFunctionsMetadata(loadedFunctions, *FunctionRegistry_, TypeInfoHelper_, ctx, logLevel, secureParamsProvider) || hasErrors;
 
         if (!hasErrors) {
             for (auto& m : FunctionRegistry_->GetAllModuleNames()) {

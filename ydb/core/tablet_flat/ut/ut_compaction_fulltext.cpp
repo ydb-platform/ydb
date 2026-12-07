@@ -665,6 +665,75 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1, 5, 10}));
     }
 
+    Y_UNIT_TEST(NonFinalMultipleSameSignCopies) {
+        auto lay = MakeFulltextLayout();
+        auto segment = MakeSegment({10});
+
+        // Two added copies of the same document: folding them into one segment would let a single
+        // later removal cancel a live document, so the token must be replayed as-is.
+        auto adds = NTest::TPartCook(lay, { false, 4096 })
+            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 10_u64, true, segment)
+            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, true, segment)
+            .Finish();
+        auto addResult = TFulltextCompaction(false /* non-final */).Do(adds, {100, 1});
+        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(ReadFulltextRows(addResult), 10), 2);
+
+        // Same for two removed copies: collapsing them into one delete marker would lose one
+        // removal and could resurrect the document on the final level.
+        auto removes = NTest::TPartCook(lay, { false, 4096 })
+            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 10_u64, false, segment)
+            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, false, segment)
+            .Finish();
+        auto removeResult = TFulltextCompaction(false /* non-final */).Do(removes, {100, 1});
+        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(ReadFulltextRows(removeResult), 10), -2);
+    }
+
+    Y_UNIT_TEST(NonFinalAbortDoesNotLeakPrefetchedPosting) {
+        auto lay = MakeFulltextLayout();
+
+        // Token "hello" has two added copies of doc 10, so its merge aborts as soon as Read()
+        // returns +2 for doc 10. By then doc 20 from the same segment is already prefetched into
+        // the merger's look-ahead slot.
+        auto hello1 = MakeSegment({10, 20});
+        auto hello2 = MakeSegment({10});
+        auto world = MakeSegment({30});
+
+        auto part = NTest::TPartCook(lay, { false, 4096 })
+            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 20_u64, true, hello1)
+            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, true, hello2)
+            // Token "world" is newer than the compaction snapshot, so it is replayed instead of
+            // merged and its merger has no readers of its own.
+            .Ver({101, 1}).AddN(TString("world"), 300_u64, 30_u64, true, world)
+            .Finish();
+
+        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
+        auto rows = ReadFulltextRows(result);
+
+        auto tokenBalance = [&](TStringBuf token, ui64 docId) {
+            i64 balance = 0;
+            for (const auto& row : rows) {
+                if (row.RowOp != ERowOp::Upsert || row.Token != token) {
+                    continue;
+                }
+                for (ui64 id : row.DocIds) {
+                    if (id == docId) {
+                        balance += row.Added ? 1 : -1;
+                    }
+                }
+            }
+            return balance;
+        };
+
+        // Both copies of doc 10 and the single copy of doc 20 survive in "hello" as-is.
+        UNIT_ASSERT_VALUES_EQUAL(tokenBalance("hello", 10), 2);
+        UNIT_ASSERT_VALUES_EQUAL(tokenBalance("hello", 20), 1);
+
+        // The aborted "hello" merge must not leak its prefetched doc 20 into "world".
+        UNIT_ASSERT_VALUES_EQUAL_C(tokenBalance("world", 20), 0,
+            "Prefetched posting leaked from token 'hello' into token 'world'");
+        UNIT_ASSERT_VALUES_EQUAL(tokenBalance("world", 30), 1);
+    }
+
     Y_UNIT_TEST(NonFinalPrefixedRepeatedDeltas) {
         auto lay = MakePrefixedFulltextLayout();
         auto segment = MakeSegment({51});

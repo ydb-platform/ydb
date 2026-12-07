@@ -1005,6 +1005,8 @@ message TBaseConfig {
     TInferPDiskSlotCountSettings InferPDiskSlotCountSettings = 7;
     // Present when the controller supplies typed DDisk pool groups.
     optional bool HasDDiskPools = 8;
+    // The controller reports donors of static group VDisks in TVSlot.Donors.
+    optional bool SupportsStaticGroupDonorReporting = 9;
 }
 
 message TMoveCommand {

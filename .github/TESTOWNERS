@@ -95,6 +95,8 @@
 /ydb/tests/functional/kqp @ydb-platform/qp
 /ydb/tests/functional/query_cache @ydb-platform/qp
 /ydb/tests/functional/suite_tests @ydb-platform/qp
+/ydb/tools/query_replay @ydb-platform/qp
+/ydb/tools/query_replay_yt @ydb-platform/qp
 
 #YDB Application Team @asmyasnikov TEAM:@ydb-platform/appteam
 /ydb/apps/ydb @ydb-platform/appteam
@@ -248,6 +250,7 @@
 /ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools @ydb-platform/fq
 /ydb/library/query_actor @ydb-platform/fq
+/ydb/library/sql_identifier @ydb-platform/fq
 /ydb/library/wasm @ydb-platform/fq
 /ydb/library/yql/providers/common/db_id_async_resolver @ydb-platform/fq
 /ydb/library/yql/providers/common/http_gateway @ydb-platform/fq

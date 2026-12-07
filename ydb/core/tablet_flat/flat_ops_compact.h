@@ -27,6 +27,7 @@
 #include <ydb/library/actors/core/actor.h>
 
 #include <bitset>
+#include <variant>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -140,6 +141,8 @@ namespace NTabletFlatExecutor {
         TVector<ui32> FtKeyColPos;      // keyOrder -> Cols position
         TRowVersion FtMinRowVersion;
         bool FtMergerStarted = false;
+        bool AbortMerge = false;
+        bool GuardMerge = false;
         ui64 AddedGen = 0;
         size_t AddedDeltas = 0;
         NFulltext::TMultiDeltaReader FtMerger;
@@ -368,6 +371,8 @@ namespace NTabletFlatExecutor {
         void StartFulltextMerge() {
             if (!FtMergerStarted) {
                 FtMergerStarted = true;
+                AbortMerge = false;
+                GuardMerge = false;
                 FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
                 AddedDeltas = 0;
                 RemovedDeltas = 0;
@@ -416,45 +421,60 @@ namespace NTabletFlatExecutor {
                 return;
             }
 
-            // Flush remaining delta-lists
+            // Flush remaining lists. Set GuardMerge when AbortMerge is possible
             StartFulltextMerge();
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen < RemovedGen && key.Gen < AddedGen) {
-                    ReplayKey(key);
-                }
-            }
-            if (RemovedDeltas > 0) {
-                // Flush and accumulate in RemovedSegments/AddedSegments
-                FlushSegments();
-                for (auto& seg: RemovedSegments) {
-                    WriteFulltextSegment(seg.MaxId, seg.Buf, false, RemovedGen);
-                }
-                if (RemovedWriter.GetCount() > 0) {
-                    WriteFulltextSegment(RemovedWriter.GetMaxId(), RemovedWriter.GetBuf(), false, RemovedGen);
-                }
-            }
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen > RemovedGen && key.Gen < AddedGen) {
-                    ReplayKey(key);
-                }
-            }
-            if (RemovedDeltas == 0) {
-                // Otherwise, flush only added segments with instant streaming
+            GuardMerge = !Conf->Params->IsFinal && !Conf->FulltextWithRelevance
+                && (AddedDeltas >= 2 || RemovedDeltas >= 2);
+            if (GuardMerge) {
                 FlushSegments();
             }
-            for (auto& seg: AddedSegments) {
-                WriteFulltextSegment(seg.MaxId, seg.Buf, true, AddedGen);
-            }
-            if (FtWriter.GetCount() > 0) {
-                WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);
-            }
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen > AddedGen) {
+            if (GuardMerge && AbortMerge) {
+                for (const auto& key: FtTokenBuf) {
                     ReplayKey(key);
+                }
+            } else {
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen < RemovedGen && key.Gen < AddedGen) {
+                        ReplayKey(key);
+                    }
+                }
+                if (RemovedDeltas > 0) {
+                    if (!GuardMerge) {
+                        // Merge now so that removed segments are written before added
+                        FlushSegments();
+                    }
+                    for (auto& seg: RemovedSegments) {
+                        WriteFulltextSegment(seg.MaxId, seg.Buf, false, RemovedGen);
+                    }
+                    if (RemovedWriter.GetCount() > 0) {
+                        WriteFulltextSegment(RemovedWriter.GetMaxId(), RemovedWriter.GetBuf(), false, RemovedGen);
+                    }
+                }
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen > RemovedGen && key.Gen < AddedGen) {
+                        ReplayKey(key);
+                    }
+                }
+                if (RemovedDeltas == 0 && !GuardMerge) {
+                    // No removed segments: stream merged additions without buffering
+                    FlushSegments();
+                }
+                for (auto& seg: AddedSegments) {
+                    WriteFulltextSegment(seg.MaxId, seg.Buf, true, AddedGen);
+                }
+                if (FtWriter.GetCount() > 0) {
+                    WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);
+                }
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen > AddedGen) {
+                        ReplayKey(key);
+                    }
                 }
             }
 
             FtMergerStarted = false;
+            AbortMerge = false;
+            GuardMerge = false;
             RemovedSegments.clear();
             AddedSegments.clear();
             FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
@@ -468,11 +488,19 @@ namespace NTabletFlatExecutor {
             i64 freq = 0;
             FtMerger.Start();
             while (FtMerger.Read(docId, freq)) {
+                if (!Conf->Params->IsFinal && !Conf->FulltextWithRelevance && (freq >= 2 || freq <= -2)) {
+                    // Multiple additions of the same document can't be represented in a segment
+                    // without frequency, so replay keys instead of merging them
+                    // Compaction may hit it in edge cases when the addition and the deletion
+                    // land in different SSTs
+                    AbortMerge = true;
+                    return;
+                }
                 if (freq > 0) {
                     Y_ENSURE(freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
                     FtWriter.Add(docId, (ui32)freq);
                     if (FtWriter.GetCount() >= Conf->FulltextMaxSegment) {
-                        if (RemovedDeltas > 0) {
+                        if (GuardMerge || RemovedDeltas > 0) {
                             AddedSegments.emplace_back(FtWriter);
                         } else {
                             WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);
@@ -492,7 +520,7 @@ namespace NTabletFlatExecutor {
         }
     };
 
-    class TOpsCompact: private ::NActors::IActorCallback, public IActorExceptionHandler, public NTable::IVersionScan {
+    class TOpsCompact: private NActors::TActorWithExceptionHandler<::NActors::IActorCallback>, public NTable::IVersionScan {
         using TEvPut = TEvBlobStorage::TEvPut;
         using TEvPutResult = TEvBlobStorage::TEvPutResult;
         using ELockMode = NTable::ELockMode;
@@ -506,10 +534,11 @@ namespace NTabletFlatExecutor {
 
         TOpsCompact(TActorId owner, TLogoBlobID mask, TAutoPtr<TCompactCfg> conf,
                 THolder<ICompactionRouter> router)
-            : ::NActors::IActorCallback(static_cast<TReceiveFunc>(&TOpsCompact::Inbox), NKikimrServices::TActivity::OPS_COMPACT_A)
+            : TActorWithExceptionHandler(static_cast<TReceiveFunc>(&TOpsCompact::Inbox), NKikimrServices::TActivity::OPS_COMPACT_A)
             , Mask(mask)
             , Owner(owner)
             , Conf(std::move(conf))
+            , TierAware(Conf->Params->Mode == NTable::TCompactionParams::EMode::TierAware)
             , Outputs(Mask, *Conf, std::move(router))
         {
         }
@@ -543,6 +572,18 @@ namespace NTabletFlatExecutor {
             PageCache = GetWrittenPageCache();
             Scheme = std::move(scheme);
             Driver = driver;
+
+            if (TierAware && Conf->Params->Context) {
+                for (const auto& part : Conf->Params->Context->Inputs) {
+                    SourceTiers.emplace(part.Label(), part.TierId);
+                }
+            }
+            Outputs.Prepare(*Scheme);
+            for (ui32 tierId : Outputs.GetUnrepresentableTierIds()) {
+                if (auto logl = Logger->Log(ELnLev::Warn)) {
+                    logl << NFmt::Do(*this) << " unrepresentable tier predicate bound for tier " << tierId;
+                }
+            }
 
             NTable::IScan::TConf conf;
 
@@ -599,7 +640,16 @@ namespace NTabletFlatExecutor {
                 return Flush(false);
             }
 
-            Outputs.BeginKey(key);
+            if (TierAware) {
+                Y_ENSURE(!PendingKeyActive && !Outputs.HasActiveKey() && BufferedDeltas.empty() && DeltasOrder.empty(),
+                    "Previous compaction key is not finished");
+                PendingKey = TOwnedCellVec(key);
+                PendingKeyActive = true;
+                CurrentSourceTier.reset();
+                FallbackSourceTier.reset();
+            } else {
+                Outputs.BeginKey(key, nullptr, Conf->Params->TierId);
+            }
 
             if (auto logl = Logger->Log(ELnLev::Dbg03)) {
                 logl
@@ -610,6 +660,30 @@ namespace NTabletFlatExecutor {
 
             Y_DEBUG_ABORT_UNLESS(!IsLocked);
             return Flush(false /* intermediate, sleep or feed */);
+        }
+
+        void SetSource(const NTable::TVersionScanSource& source) override
+        {
+            if (!TierAware) {
+                return;
+            }
+            Y_ENSURE(PendingKeyActive, "Compaction source outside a key");
+            ui32 tier = Conf->Params->TierId;
+            if (Conf->Params->Context) {
+                Y_ENSURE(std::visit([](const auto* pointer) { return pointer != nullptr; }, source),
+                    "Unknown compaction row source");
+                if (const auto* part = std::get_if<const NTable::TPart*>(&source)) {
+                    const auto it = SourceTiers.find((*part)->Label);
+                    Y_ENSURE(it != SourceTiers.end(), "Compaction row source is outside the prepared inputs");
+                    tier = it->second;
+                } else {
+                    tier = 0;
+                }
+            }
+            CurrentSourceTier = tier;
+            if (!FallbackSourceTier) {
+                FallbackSourceTier = tier;
+            }
         }
 
         EScan BeginDeltas() override
@@ -633,6 +707,20 @@ namespace NTabletFlatExecutor {
                 }
 
                 logl << " txId " << txId << " }";
+            }
+
+            if (TierAware) {
+                Y_ENSURE(!Outputs.HasActiveKey(), "Uncommitted delta after a committed compaction row");
+                auto [it, inserted] = BufferedDeltas.try_emplace(txId);
+                if (inserted) {
+                    it->second = MakeHolder<TBufferedRow>(row);
+                    DeltasOrder.emplace_back(txId);
+                } else if (!it->second->Row.IsFinalized()) {
+                    TRow merged = it->second->Row;
+                    merged.Merge(row);
+                    it->second = MakeHolder<TBufferedRow>(merged);
+                }
+                return Flush(false);
             }
 
             // Note: we assume the number of uncommitted transactions is limited
@@ -659,7 +747,12 @@ namespace NTabletFlatExecutor {
 
             // We write the first (latest) lock we observe
             if (!IsLocked) {
-                Outputs.AddKeyLock(mode, txId);
+                if (Outputs.HasActiveKey()) {
+                    Outputs.AddKeyLock(mode, txId);
+                } else {
+                    PendingLockMode = mode;
+                    PendingLockTxId = txId;
+                }
                 IsLocked = true;
             }
 
@@ -678,21 +771,17 @@ namespace NTabletFlatExecutor {
                 return Flush(false);
             }
 
-            if (!Deltas.empty()) {
-                if (auto logl = Logger->Log(ELnLev::Dbg03)) {
-                    logl << NFmt::Do(*this) << " flushing " << Deltas.size() << " deltas";
-                }
-
+            // Regular writes the merged deltas at the end of this scan phase.
+            // TAC keeps its owned deltas until the destination is known.
+            if (!TierAware && !Deltas.empty()) {
                 for (ui64 txId : DeltasOrder) {
-                    auto it = Deltas.find(txId);
-                    Y_ENSURE(it != Deltas.end(), "Unexpected failure to find txId " << txId);
+                    const auto it = Deltas.find(txId);
+                    Y_ENSURE(it != Deltas.end(), "Missing compaction delta for txId " << txId);
                     Outputs.AddKeyDelta(it->second, txId);
                 }
-
                 Deltas.clear();
                 DeltasOrder.clear();
             }
-
             return Flush(false /* intermediate, sleep or feed */);
         }
 
@@ -720,6 +809,9 @@ namespace NTabletFlatExecutor {
                 return Flush(false);
             }
 
+            if (TierAware && !Outputs.HasActiveKey()) {
+                SelectWriter(&row, CurrentSourceTier);
+            }
             Outputs.AddKeyVersion(row, rowVersion);
 
             return Flush(false /* intermediate, sleep or feed */);
@@ -737,7 +829,19 @@ namespace NTabletFlatExecutor {
                 return Flush(false);
             }
 
-            ui32 written = Outputs.EndKey();
+            ui32 written = 0;
+            if (TierAware) {
+                if (!Outputs.HasActiveKey() && (PendingLockMode != ELockMode::None || !BufferedDeltas.empty())) {
+                    SelectWriter(nullptr, FallbackSourceTier);
+                }
+                if (Outputs.HasActiveKey()) {
+                    written = Outputs.EndKey();
+                }
+                PendingKey = TOwnedCellVec();
+                PendingKeyActive = false;
+            } else {
+                written = Outputs.EndKey();
+            }
 
             if (auto logl = Logger->Log(ELnLev::Dbg03)) {
                 logl << NFmt::Do(*this) << " end key { written " << written << " row versions }";
@@ -746,6 +850,25 @@ namespace NTabletFlatExecutor {
             IsLocked = false;
 
             return Flush(false /* intermediate, sleep or feed */);
+        }
+
+        void SelectWriter(const TRow* row, std::optional<ui32> sourceTier)
+        {
+            Y_ENSURE(PendingKeyActive && !Outputs.HasActiveKey(), "Unexpected compaction writer selection");
+            Y_ENSURE(sourceTier || !Conf->Params->Context, "Missing compaction source placement");
+            Outputs.BeginKey({PendingKey.data(), PendingKey.size()}, row,
+                sourceTier.value_or(Conf->Params->TierId));
+            if (PendingLockMode != ELockMode::None) {
+                Outputs.AddKeyLock(PendingLockMode, PendingLockTxId);
+                PendingLockMode = ELockMode::None;
+            }
+            for (ui64 txId : DeltasOrder) {
+                const auto it = BufferedDeltas.find(txId);
+                Y_ENSURE(it != BufferedDeltas.end(), "Missing buffered compaction delta");
+                Outputs.AddKeyDelta(it->second->Row, txId);
+            }
+            BufferedDeltas.clear();
+            DeltasOrder.clear();
         }
 
         void WriteTxStatus()
@@ -851,7 +974,7 @@ namespace NTabletFlatExecutor {
                 NTable::TLoader loader(std::move(environment), std::move(parts));
 
                 // do not preload index as it may be already offloaded
-                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false});
+                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false, .PreferBTreeIndex = true});
 
                 if (Y_UNLIKELY(fetch)) {
                     TStringBuilder error;
@@ -1084,6 +1207,7 @@ namespace NTabletFlatExecutor {
         TAutoPtr<NUtil::ILogger> Logger;
         IDriver * Driver = nullptr;
         THolder<TCompactCfg> Conf;
+        const bool TierAware;
         TIntrusiveConstPtr<TScheme> Scheme;
 
         TCompactionOutputs Outputs;
@@ -1106,6 +1230,46 @@ namespace NTabletFlatExecutor {
         TVector<ui32> YellowMoveChannels;
         TVector<ui32> YellowStopChannels;
         TDeque<NPageCollection::TGlob> WriteQueue;
+
+        // The scan may release source pages before routing the first committed
+        // row. Each pending delta owns its cells, preserving cell operations
+        // (including Empty/Reset/Null and external references).
+        struct TBufferedRow {
+            explicit TBufferedRow(const TRow& row)
+                : Row(row.Size())
+                , Cells(row.Size())
+            {
+                Row.Touch(row.GetRowState());
+                if (row.GetRowState() == NTable::ERowOp::Erase) {
+                    return;
+                }
+                for (ui32 pos = 0; pos < row.Size(); ++pos) {
+                    const auto op = row.GetCellOp(pos);
+                    if (op == NTable::ECellOp::Empty) {
+                        continue;
+                    }
+                    const auto& cell = row.Get(pos);
+                    TCell saved;
+                    if (!cell.IsNull()) {
+                        Cells[pos].assign(cell.Data(), cell.Size());
+                        saved = TCell(Cells[pos].data(), Cells[pos].size());
+                    }
+                    Row.Set(pos, op, saved);
+                }
+            }
+
+            TRow Row;
+            TVector<TString> Cells;
+        };
+
+        THashMap<TLogoBlobID, ui32> SourceTiers;
+        TOwnedCellVec PendingKey;
+        bool PendingKeyActive = false;
+        std::optional<ui32> CurrentSourceTier;
+        std::optional<ui32> FallbackSourceTier;
+        ELockMode PendingLockMode = ELockMode::None;
+        ui64 PendingLockTxId = 0;
+        THashMap<ui64, THolder<TBufferedRow>> BufferedDeltas;
 
         THashMap<ui64, TRow> Deltas;
         TSmallVec<ui64> DeltasOrder;

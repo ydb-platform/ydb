@@ -645,6 +645,10 @@ public:
         auto classifier = QueryClassifier;
 
         if (!classifier) {
+            // A local internal query can inherit its parent's resolved pool and admission.
+            if (QueryState->RequestEv->IsInternalCall() && QueryState->UserRequestContext->PoolConfig) {
+                return false;
+            }
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
             return false;
         }
@@ -1277,7 +1281,7 @@ public:
             const auto& deadlines = QueryState->QueryDeadlines;
             ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
                 deadlines.CancelAt ? Min(deadlines.TimeoutAt, deadlines.CancelAt) : deadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
-                QueryState->IsStreamResult(), QueryState->GetFormatsSettings()));
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext));
             ++QueryState->CurrentTx;
             QueryState->Commited = QueryState->Commit;
             co_return;

@@ -1,8 +1,14 @@
 #include "digest_test_common.h"
 
+#include <ydb/core/base/request_types.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/testlib/actors/block_events.h>
+
 #include <ydb/public/api/protos/ydb_query_stats.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/services/workload_manager/events.h>
 
 #include <openssl/sha.h>
 #include <util/digest/city.h>
@@ -543,6 +549,98 @@ Y_UNIT_TEST_SUITE(Digest) {
         const auto& stats = partitions.front().GetPartitionStats();
         UNIT_ASSERT(stats);
         UNIT_ASSERT_VALUES_EQUAL(stats->GetEndOffset(), 0);
+    }
+
+    Y_UNIT_TEST(PublicationScanInheritsAdmittedPool) {
+        auto settings = ChecksumTableSettings();
+        settings.SetUseRealThreads(false).SetNodeCount(2);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        settings.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.RunCall([&] {
+            return kikimr.GetQueryClient();
+        });
+        const auto setup = kikimr.RunCall([&] {
+            return client
+                .ExecuteQuery(R"(
+                CREATE TABLE digest_a (key Uint64 NOT NULL, PRIMARY KEY (key)) WITH (PARTITION_AT_KEYS = (10, 20));
+                ALTER TABLE digest_a ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');
+                CREATE RESOURCE POOL checksum_pool WITH (CONCURRENT_QUERY_LIMIT = 1, TOTAL_CPU_LIMIT_PERCENT_PER_NODE = 25);
+            )", NQuery::TTxControl::NoTx())
+                .GetValueSync();
+        });
+        UNIT_ASSERT_C(setup.IsSuccess(), setup.GetIssues().ToString());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        ui32 admissions = 0;
+        auto admissionObserver = runtime.AddObserver<NWorkloadManager::TEvContinueRequest>([&](auto& ev) {
+            if (ev->Get()->PoolId == "checksum_pool") {
+                ++admissions;
+            }
+        });
+        ui32 scanTasks = 0;
+        auto taskObserver = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            const auto& tasks = ev->Get()->Record;
+            if (tasks.GetUseBatchPool()) {
+                ++scanTasks;
+                UNIT_ASSERT_VALUES_EQUAL(tasks.GetPoolId(), "checksum_pool");
+                UNIT_ASSERT_VALUES_EQUAL(tasks.GetPoolMaxCpuShare(), 0.25);
+            }
+        });
+
+        const auto result = kikimr.RunCall([&] {
+            return client
+                .ExecuteQuery("CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))", NQuery::TTxControl::BeginTx().CommitTx(),
+                    NQuery::TExecuteQuerySettings().ResourcePool("checksum_pool").ClientTimeout(TDuration::Seconds(30)))
+                .GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(admissions, 1);
+        UNIT_ASSERT_GT(scanTasks, 0);
+    }
+
+    Y_UNIT_TEST(PublicationCancellationAbortsRunningScan) {
+        auto settings = ChecksumTableSettings();
+        settings.SetUseRealThreads(false).SetNodeCount(2);
+        settings.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto setup = runtime.WaitFuture(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE digest_a (key Uint64 NOT NULL, PRIMARY KEY (key)) WITH (PARTITION_AT_KEYS = (10, 20));
+            ALTER TABLE digest_a ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');
+        )"));
+        UNIT_ASSERT_C(setup.IsSuccess(), setup.GetIssues().ToString());
+
+        TActorId scanSession;
+        auto scan = runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](auto& ev) {
+            if (ev->Get()->IsInternalCall() && ev->Get()->GetRequestType() == NRequestTypes::ChecksumTable && ev->Get()->GetSessionId()) {
+                scanSession = ev->GetRecipientRewrite();
+            }
+        });
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> tasks(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetUseBatchPool();
+        });
+        auto query =
+            session.ExecuteDataQuery("CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))", TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("checksum scan tasks", [&] {
+            return scanSession && !tasks.empty();
+        }, TDuration::Seconds(10));
+
+        bool aborted = false;
+        auto abort = runtime.AddObserver<TEvKqp::TEvAbortExecution>([&](auto& ev) {
+            aborted |= ev->Sender == scanSession;
+        });
+        auto close = session.Close();
+        runtime.WaitFor("inner session aborting its scan", [&] {
+            return aborted;
+        }, TDuration::Seconds(10));
+        tasks.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(query).GetStatus(), EStatus::CANCELLED);
+        const auto closed = runtime.WaitFuture(close);
+        UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(PublicationReportsSourceScanStatsAndRu) {

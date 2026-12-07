@@ -10,9 +10,11 @@
 #include <util/generic/hash_set.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <functional>
 #include <memory>
 
 namespace Ydb {
+    class ResultSet;
     enum StatusIds_StatusCode : int;
 }
 
@@ -30,6 +32,8 @@ struct TTableChecksum {
 struct TEvResult: TEventLocal<TEvResult, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 100> {
     TEvResult();
     ~TEvResult() override;
+
+    void ReadChecksumRow(const Ydb::ResultSet* rows, TStringBuf algorithm);
 
     Ydb::StatusIds_StatusCode Status{};
     NYql::TIssues Issues;
@@ -60,7 +64,8 @@ struct TSettings {
     TRowVersion Snapshot = TRowVersion::Min();
     TInstant Deadline;
     TMaybe<TString> UserToken;
-    bool CollectScanStats = false;
+    // The source supplies a KQP scan in the caller's resource pool. Each scan replies with TEvResult.
+    std::function<IActor*(TActorId parent, const TSettings&, TString sql)> CreateScan;
     TString Algorithm = "CityHash64";
     bool ShowPrivatePath = false;
 };

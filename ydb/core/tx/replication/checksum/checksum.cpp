@@ -9,6 +9,7 @@
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/api/protos/ydb_query_stats.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
 #include <util/string/escape.h>
@@ -19,20 +20,47 @@ namespace NKikimr::NReplication::NChecksum {
 TEvResult::TEvResult() = default;
 TEvResult::~TEvResult() = default;
 
+void TEvResult::ReadChecksumRow(const Ydb::ResultSet* rows, TStringBuf algorithm) {
+    auto fail = [&](const TString& message) {
+        Status = Ydb::StatusIds::INTERNAL_ERROR;
+        Issues.AddIssue(message);
+    };
+    if (!rows || rows->rows_size() != 1 || rows->columns_size() != 4) {
+        return fail("Unexpected checksum result shape");
+    }
+
+    try {
+        NYdb::TResultSet resultSet(*rows);
+        NYdb::TResultSetParser parser(resultSet);
+        parser.TryNextRow();
+        if (parser.ColumnParser("version").GetUint32() != 1 || algorithm != parser.ColumnParser("algorithm").GetUtf8()) {
+            return fail("Unsupported checksum result format");
+        }
+        const auto count = parser.ColumnParser("count").GetUint64();
+        const auto& hash = parser.ColumnParser("hash").GetString();
+        if (!NYql::NDigest::IsValidHexDigest(NYql::NDigest::ParseAlgorithm(algorithm), hash)) {
+            return fail("Unexpected checksum hash format");
+        }
+        Checksum.RowCount = count;
+        Checksum.Hash = hash;
+    } catch (const std::exception& e) {
+        fail(e.what());
+    }
+}
+
 namespace {
 
 class TChecksumQueryActor: public TQueryBase {
 public:
-    TChecksumQueryActor(const TActorId& parent, const TSettings& settings)
+    TChecksumQueryActor(TActorId parent, const TSettings& settings, TString sql)
         : TQueryBase(NKikimrServices::REPLICATION_CONTROLLER, {}, settings.Database, !settings.UserToken, false, settings.UserToken)
         , Parent(parent)
-        , Path(settings.Path)
-        , Algorithm(NYql::NDigest::TryParseAlgorithm(settings.Algorithm))
+        , Sql(std::move(sql))
+        , Algorithm(settings.Algorithm)
         , Deadline(settings.Deadline)
     {
         RequestType = TString(NRequestTypes::ChecksumTable);
         MvccVersion = settings.Snapshot;
-        CollectDataQueryStats = settings.CollectScanStats;
     }
 
 private:
@@ -44,42 +72,13 @@ private:
         if (now >= Deadline) {
             return Finish(Ydb::StatusIds::TIMEOUT, "Checksum deadline expired");
         }
-        if (!Algorithm) {
-            return Finish(Ydb::StatusIds::UNSUPPORTED, "Unsupported checksum algorithm");
-        }
-
-        auto path = EscapeC(Path);
-        SubstGlobal(path, "`", "\\`");
-        const auto name = NYql::NDigest::GetAlgorithmName(*Algorithm);
-        RunDataQuery(TStringBuilder() << "CHECKSUM TABLE `" << path << "` WITH (ALGORITHM = \"" << name << "\");",
-            nullptr, TTxControl::BeginAndCommitTx(true), Deadline - now);
+        RunDataQuery(std::move(Sql), nullptr, TTxControl::BeginAndCommitTx(true), Deadline - now);
     }
 
     void OnQueryResult() override {
         if (Finished) {
             return;
         }
-
-        if (ResultSets.size() != 1 || ResultSets[0].RowsCount() != 1 || ResultSets[0].ColumnsCount() != 4) {
-            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected checksum result shape");
-        }
-
-        NYdb::TResultSetParser parser(ResultSets[0]);
-        parser.TryNextRow();
-        if (parser.ColumnParser("version").GetUint32() != 1
-            || NYql::NDigest::GetAlgorithmName(*Algorithm) != parser.ColumnParser("algorithm").GetUtf8())
-        {
-            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unsupported checksum result format");
-        }
-
-        const auto count = parser.ColumnParser("count").GetUint64();
-        const auto& hash = parser.ColumnParser("hash").GetString();
-        if (!NYql::NDigest::IsValidHexDigest(*Algorithm, hash)) {
-            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected checksum hash format");
-        }
-
-        Checksum.RowCount = count;
-        Checksum.Hash = hash;
         Finish();
     }
 
@@ -92,8 +91,9 @@ private:
         auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
-        result->Checksum = std::move(Checksum);
-        result->ScanStats = std::move(DataQueryStats);
+        if (status == Ydb::StatusIds::SUCCESS) {
+            result->ReadChecksumRow(ResultSets.size() == 1 ? &NYdb::TProtoAccessor::GetProto(ResultSets.front()) : nullptr, Algorithm);
+        }
         Send(Parent, result.Release());
     }
 
@@ -111,10 +111,9 @@ private:
     }
 
     const TActorId Parent;
-    const TString Path;
-    const TMaybe<NYql::NDigest::EAlgorithm> Algorithm;
+    TString Sql;
+    const TString Algorithm;
     const TInstant Deadline;
-    TTableChecksum Checksum;
     bool Cancelled = false;
     bool Reported = false;
 };
@@ -184,7 +183,14 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         }
 
         Settings.Schema = std::move(schema);
-        Query = Register(new TChecksumQueryActor(SelfId(), Settings));
+        if (!NYql::NDigest::TryParseAlgorithm(Settings.Algorithm)) {
+            return Fail(Ydb::StatusIds::UNSUPPORTED, "Unsupported checksum algorithm");
+        }
+        auto path = EscapeC(Settings.Path);
+        SubstGlobal(path, "`", "\\`");
+        TString sql = TStringBuilder() << "CHECKSUM TABLE `" << path << "` WITH (ALGORITHM = \"" << Settings.Algorithm << "\");";
+        Query = Register(Settings.CreateScan ? Settings.CreateScan(SelfId(), Settings, std::move(sql))
+                                             : new TChecksumQueryActor(SelfId(), Settings, std::move(sql)));
     }
 
     void Handle(TEvResult::TPtr& ev) {

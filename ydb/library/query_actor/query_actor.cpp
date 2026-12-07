@@ -241,9 +241,6 @@ void TQueryBase::RunDataQuery(TString sql, NYdb::TParamsBuilder* params, TTxCont
     request.set_session_id(SessionId);
     *request.mutable_query()->mutable_yql_text() = std::move(sql);
     request.mutable_query_cache_policy()->set_keep_in_cache(true);
-    if (CollectDataQueryStats) {
-        request.set_collect_stats(Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
-    }
 
     if (operationTimeout) {
         const auto maxTimeout = TDuration::Seconds(google::protobuf::util::TimeUtil::kDurationMaxSeconds);
@@ -289,7 +286,6 @@ void TQueryBase::Handle(TEvQueryBasePrivate::TEvDataQueryResult::TPtr& ev) {
     NumberRequests++;
     AmountRequestsTime += TInstant::Now() - RequestStartTime;
     RunningQuery = false;
-    DataQueryStats.reset(ev->Get()->Result.release_query_stats());
     TxId = ev->Get()->Result.tx_meta().id();
     YDB_LOG_DEBUG("Data query finished",
         {"logPrefix", LogPrefix()},

@@ -181,7 +181,7 @@ IActor* CreateKqpSchemeExecuter(
 
 IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
-    NFormats::TFormatsSettings formats);
+    NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext);
 
 IActor* CreateKqpUnsafeTruncateExecuter(
     TKqpPhyTxHolder::TConstPtr phyTx, const TActorId& target, const TString& database,

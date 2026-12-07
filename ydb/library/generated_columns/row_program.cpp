@@ -51,7 +51,7 @@ class TRowProgram final : public IRowProgram {
 public:
     TRowProgram(TStringBuf program, TConstArrayRef<TRowColumn> input, const TRowColumn& output,
         const IFunctionRegistry& registry, ui64 memoryLimit, const TAlignedPagePoolCounters* counters)
-        : Registry(&registry)
+        : Registry(const_cast<IFunctionRegistry*>(&registry))
         , Alloc(__LOCATION__, counters ? *counters : TAlignedPagePoolCounters{})
         , Env(ConfigureAllocator(Alloc, memoryLimit))
         , Input(input.begin(), input.end())
@@ -142,6 +142,7 @@ private:
         }
     }
 
+    // The intrusive pointer needs mutable access to the reference count.
     const TIntrusiveConstPtr<IFunctionRegistry> Registry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;

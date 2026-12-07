@@ -17,8 +17,10 @@
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <util/string/strip.h>
+#include <util/system/env.h>
 
 #include <ydb/core/client/scheme_cache_lib/yql_db_scheme_resolver.h>
 
@@ -31,6 +33,18 @@ using namespace NYql::NDq;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
+// Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
+// real captures can contain ydb_user / session identity.
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJsonValue& replayDetails) {
+    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
+        return;
+    }
+    // One write so concurrent --query actors cannot interleave prefix/payload.
+    const TString line = TStringBuilder()
+        << "Replay GUC: query_id=" << replayDetails["query_id"].GetStringSafe() << ' '
+        << gucSettings.SerializeToString() << '\n';
+    Cerr << line;
+}
 
 struct TMetadataInfoHolder {
     const THashMap<TString, NYql::TKikimrTableMetadataPtr> TableMetadata;
@@ -279,6 +293,7 @@ private:
         gucSettings->ImportFromJson(ReplayDetails);
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails);
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;

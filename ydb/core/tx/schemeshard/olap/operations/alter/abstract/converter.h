@@ -9,6 +9,10 @@ namespace NKikimr::NSchemeShard::NOlap::NAlter {
 class TConverterModifyToAlter {
 private:
     TConclusionStatus ParseFromDSRequest(const NKikimrSchemeOp::TTableDescription& dsDescription, NKikimrSchemeOp::TAlterColumnTable& olapDescription) const {
+        if (dsDescription.GetPartitionConfig().TiersSize()) {
+            return TConclusionStatus::Fail("TIER is not supported for column tables");
+        }
+
         olapDescription.SetName(dsDescription.GetName());
 
         if (dsDescription.HasTTLSettings()) {

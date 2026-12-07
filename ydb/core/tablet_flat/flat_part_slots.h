@@ -16,6 +16,10 @@ namespace NTable {
         bool KeyIndexInDescriptor = false;
         bool GroupIndexesInDescriptor = false;
 
+        // In-memory compatibility state for pre-33 parts: indexes outside a separate
+        // descriptor use their own group's data collection. Not stored in TLayout.
+        bool LegacyGroupIndexPlacement = false;
+
         bool operator==(const TPartLayout&) const = default;
     };
 
@@ -65,8 +69,12 @@ namespace NTable {
          */
         ui32 IndexSlot(NPage::TGroupId groupId) const noexcept
         {
+            if (!Layout.SeparateDescriptorCollection) {
+                return 0;
+            }
             const bool inDescriptor = groupId.Index == 0 ? Layout.KeyIndexInDescriptor : Layout.GroupIndexesInDescriptor;
-            return inDescriptor ? DescriptorSlot() : DataSlot(NPage::TGroupId(0));
+            return inDescriptor ? DescriptorSlot()
+                : DataSlot(Layout.LegacyGroupIndexPlacement ? groupId : NPage::TGroupId(0));
         }
 
         /**

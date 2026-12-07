@@ -1,5 +1,7 @@
 #include "tiers.h"
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr {
 
 bool ApplyCreateTableTierSettings(
@@ -9,7 +11,13 @@ bool ApplyCreateTableTierSettings(
         TString* error)
 {
     TTierManager tiers(partitionConfig);
+    THashSet<TStringBuf> tierNames;
     for (const auto& settings : request.tiers()) {
+        if (!tierNames.emplace(settings.name()).second) {
+            *code = Ydb::StatusIds::BAD_REQUEST;
+            *error = TStringBuilder() << "Tier " << settings.name() << " specified more than once";
+            return false;
+        }
         if (!tiers.ApplyTierSettings(settings, code, error)) {
             return false;
         }

@@ -61,6 +61,7 @@ message TLayout {
     // Slot 0 holds the descriptor. When dedicated, data for group G starts at slot G + 1.
     optional bool SeparateDescriptorCollection = 15 [default = false];
     // True puts indexes in the descriptor. False keeps them with the leading group's data.
+    // Before evolution 33, indexes outside a separate descriptor use their own group's data.
     optional bool KeyIndexInDescriptor = 16 [default = false]; // Main group index
     optional bool GroupIndexesInDescriptor = 17 [default = false]; // Other group indexes
 }

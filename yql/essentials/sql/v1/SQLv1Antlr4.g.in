@@ -1301,7 +1301,7 @@ alter_secret_stmt: ALTER SECRET (IF EXISTS)? object_ref
 drop_secret_stmt: DROP SECRET (IF EXISTS)? object_ref;
 
 // Special rules that allow to use certain keywords as identifiers.
-identifier: ID_PLAIN | ID_QUOTED;
+identifier: ID_PLAIN | ID_QUOTED | TIER;
 id: identifier | keyword;
 
 id_schema:
@@ -1718,7 +1718,6 @@ keyword_as_compat:
   | TEMP
   | TEMPORARY
   | THEN
-  | TIER
   | TIES
   | TO
   | TOPIC
@@ -1969,7 +1968,6 @@ keyword_compat: (
   | TEMP
   | TEMPORARY
   | THEN
-  | TIER
   | TIES
   | TO
   | TOPIC

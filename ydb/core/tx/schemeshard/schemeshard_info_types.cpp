@@ -607,6 +607,12 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetExprTextVersion() != 1) {
+            errStr = TStringBuilder() << "Unsupported expression text version "
+                << col.GetDefaultFromExpression().GetExprTextVersion() << " for column '" << colName << "'";
+            return nullptr;
+        }
+
         if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
             const auto& expression = col.GetDefaultFromExpression();
             if (!expression.GetStored()) {
@@ -816,8 +822,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     break;
                 }
                 case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
-                    column.DefaultKind = ETableColumnDefaultKind::FromExpression;
-                    column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                    column.SetDefaultExpression(col.GetDefaultFromExpression());
                     break;
                 }
                 default: break;
@@ -924,8 +929,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 column.DefaultKind = ETableColumnDefaultKind::FromLiteral;
                 column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
             } else if (col.HasDefaultFromExpression()) {
-                column.DefaultKind = ETableColumnDefaultKind::FromExpression;
-                column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                column.SetDefaultExpression(col.GetDefaultFromExpression());
             }
         }
     }

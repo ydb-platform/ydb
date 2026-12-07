@@ -458,6 +458,7 @@ RESOURCE(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/zstd
     library/cpp/containers/absl
     library/cpp/containers/stack_vector

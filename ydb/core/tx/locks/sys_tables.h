@@ -26,6 +26,7 @@ struct TSysTables {
 
         struct TDefaultExpressionColumnInfo {
             TString ExprText;
+            ui32 ExprTextVersion = 1;
             TVector<TString> Dependencies;
             bool Stored = false;
             bool Writable = false;

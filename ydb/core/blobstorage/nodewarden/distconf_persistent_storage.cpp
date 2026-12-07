@@ -151,6 +151,9 @@ namespace NKikimr::NStorage {
         NKikimrBlobStorage::TStorageConfig prev;
         prev.SetGeneration(parent.GetGeneration());
         prev.SetFingerprint(parent.GetFingerprint());
+        if (parent.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+            prev.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+        }
 
         // Older roots use this list for new-node admission. Once all supported roots use their proposal base,
         // move this copy into the bootstrap block below.
@@ -224,13 +227,20 @@ namespace NKikimr::NStorage {
         const THashSet<TString> paths(drives.begin(), drives.end());
         for (const TString& path : paths) {
             if (const auto it = MetadataByPath.find(path); it != MetadataByPath.end()) {
+                auto& metadata = it->second;
+                const auto& proposed = metadata.GetProposedStorageConfig();
+                if (!metadata.GetCommitPendingFingerprint().empty()
+                    && (metadata.GetCommitPendingFingerprint() != proposed.GetFingerprint()
+                        || metadata.GetCommittedStorageConfig().GetGeneration() >= proposed.GetGeneration())) {
+                    metadata.ClearCommitPendingFingerprint();
+                }
                 auto& queue = PersistQ[path];
                 if (!cookie && queue.size() > 1 && !queue.back().Cookie) {
                     // Keep the latest not-started committed save on this side of a proposal barrier.
-                    queue.back().Metadata = it->second;
+                    queue.back().Metadata = metadata;
                 } else {
                     auto& item = queue.emplace_back();
-                    item.Metadata = it->second;
+                    item.Metadata = metadata;
                     item.Cookie = cookie;
                 }
                 if (operation) {
@@ -380,13 +390,18 @@ namespace NKikimr::NStorage {
                         if (guid) {
                             disk->SetGuid(*guid);
                         }
+                        return ptr;
                     };
 
                     if (m.HasCommittedStorageConfig()) {
                         addConfig(m.GetCommittedStorageConfig(), &TEvGather::TCollectConfigs::AddCommittedConfigs, committed);
                     }
                     if (m.HasProposedStorageConfig()) {
-                        addConfig(m.GetProposedStorageConfig(), &TEvGather::TCollectConfigs::AddProposedConfigs, proposed);
+                        const auto& config = m.GetProposedStorageConfig();
+                        auto *item = addConfig(config, &TEvGather::TCollectConfigs::AddProposedConfigs, proposed);
+                        if (!m.GetCommitPendingFingerprint().empty() && m.GetCommitPendingFingerprint() == config.GetFingerprint()) {
+                            item->SetCommitPending(true);
+                        }
                     }
                 }
 

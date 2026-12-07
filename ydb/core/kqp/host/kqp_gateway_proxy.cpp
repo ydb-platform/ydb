@@ -2518,8 +2518,9 @@ public:
             tableDesc->SetName(pathPair.second);
             if (!FillColumnTableSchema(*tableDesc->MutableSchema(), *metadata, code, error)) {
                 IKqpGateway::TGenericResult errResult;
-                errResult.AddIssue(NYql::TIssue(error));
-                errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
+                const auto issueCode = NYql::YqlStatusFromYdbStatus(code);
+                errResult.AddIssue(NYql::TIssue(error).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
+                errResult.SetStatus(issueCode);
                 return MakeFuture(std::move(errResult));
             }
 
@@ -2584,8 +2585,9 @@ public:
                 TString error;
                 if (!BuildAlterColumnTableModifyScheme(&req, &schemeTx, metadata, code, error)) {
                     IKqpGateway::TGenericResult errResult;
-                    errResult.AddIssue(NYql::TIssue(error));
-                    errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
+                    const auto issueCode = NYql::YqlStatusFromYdbStatus(code);
+                    errResult.AddIssue(NYql::TIssue(error).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
+                    errResult.SetStatus(issueCode);
                     return MakeFuture(errResult);
                 }
                 phyTx.MutableSchemeOperation()->MutableAlterColumnTable()->Swap(&schemeTx);

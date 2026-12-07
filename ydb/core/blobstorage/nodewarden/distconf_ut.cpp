@@ -22,6 +22,7 @@
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/testlib/helpers.h>
 
+#include <contrib/libs/yaml-cpp/include/yaml-cpp/yaml.h>
 #include <google/protobuf/text_format.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -9521,14 +9522,6 @@ selector_config: []
         }), "the expansion did not become durable on the healthy nodes");
     }
 
-    Y_UNIT_TEST(OldNodeDisconnectPreservesAddedNodeResponses) {
-        CheckDisconnectPreservesOtherAddedNodeResponses(2);
-    }
-
-    Y_UNIT_TEST(AddedNodeDisconnectPreservesOtherAddedNodeResponses) {
-        CheckDisconnectPreservesOtherAddedNodeResponses(10);
-    }
-
     auto MakeThreeNodeStateStorageSelfHealRequest() {
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         auto *heal = request->Record.MutableSelfHealNodesStateUpdate();
@@ -9543,6 +9536,14 @@ selector_config: []
             node->SetState(NKikimr::GOOD);
         }
         return request;
+    }
+
+    Y_UNIT_TEST(OldNodeDisconnectPreservesAddedNodeResponses) {
+        CheckDisconnectPreservesOtherAddedNodeResponses(2);
+    }
+
+    Y_UNIT_TEST(AddedNodeDisconnectPreservesOtherAddedNodeResponses) {
+        CheckDisconnectPreservesOtherAddedNodeResponses(10);
     }
 
     enum class ESchemeBoardOptOut { BeforeMigration, AfterWriteOnlyCommit, DisableAndReenable };
@@ -9744,22 +9745,11 @@ selector_config: []
             fixture.Keepers.push_back(RegisterKeeper(runtime, fixture.Config, nodeId, fixture.State, {}, &bridge, &policy));
         }
         UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
+        auto request = MakeThreeNodeStateStorageSelfHealRequest();
         if (loseAdvanceReplies) {
             CheckStaysConverged(runtime, fixture.Keepers);
         }
         edge = runtime.AllocateEdgeActor(1);
-        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto *command = request->Record.MutableSelfHealNodesStateUpdate();
-        command->SetEnableSelfHealStateStorage(true);
-        command->SetWaitForConfigStep(1);
-        command->SetPileupReplicas(true);
-        command->SetOverrideRingsCount(3);
-        command->SetOverrideReplicasInRingCount(1);
-        for (ui32 nodeId : {1, 2, 3}) {
-            auto *nodeState = command->AddNodesState();
-            nodeState->SetNodeId(nodeId);
-            nodeState->SetState(0);
-        }
         runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
         if (advanceCase != EBoardHealAdvance::None) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return releaseCommit.has_value(); }));
@@ -10105,14 +10095,11 @@ selector_config: []
         TSelfHealReassignFixture fixture;
         fixture.StartSelfHeal();
         const auto root = fixture.Keepers.front();
-        TActorId replaceClient = fixture.Runtime.AllocateEdgeActor(1);
+        const auto replaceClient = fixture.Runtime.AllocateEdgeActor(1);
         auto replace = fixture.MakeReplaceRequest();
-        auto yaml = replace->Record.GetReplaceStorageConfig().GetYAML();
-        const TStringBuf policy = "erasure_species: none";
-        const auto pos = yaml.find(policy);
-        UNIT_ASSERT(pos != TString::npos);
-        yaml.insert(pos + policy.size(), ", state_storage_self_heal_allowed_nodes: [1, 2, 5]");
-        replace->Record.MutableReplaceStorageConfig()->SetYAML(yaml);
+        auto yaml = YAML::Load(replace->Record.GetReplaceStorageConfig().GetYAML());
+        yaml["config"]["self_management_config"]["state_storage_self_heal_allowed_nodes"] = std::vector<ui32>{1, 2, 5};
+        replace->Record.MutableReplaceStorageConfig()->SetYAML(YAML::Dump(yaml));
         fixture.InjectFault = [&](ui32 nodeId, auto& ev) {
             return !ReplyToReplaceController(fixture.Runtime, nodeId, *ev, replaceClient);
         };

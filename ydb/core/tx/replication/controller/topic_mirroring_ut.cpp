@@ -466,6 +466,11 @@ public:
     }
 
     void CheckReverseSwitchover() {
+        auto& runtime = Source.GetRuntime();
+        auto& appData = runtime.GetAppData(0);
+        appData.PersQueueMirrorReaderFactory->Initialize(
+            runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
+
         const auto pathId = Source.GetPathId(SourceTopic);
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");

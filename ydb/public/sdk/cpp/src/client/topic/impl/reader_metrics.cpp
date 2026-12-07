@@ -40,41 +40,50 @@ std::optional<TReaderDecompressionMetrics::ECodecKind> TReaderDecompressionMetri
     }
 }
 
+TReaderDecompressionMetrics::TTask::~TTask() {
+    HandOver(std::nullopt);
+}
+
 void TReaderDecompressionMetrics::TTask::Prepared(int codec, size_t count) noexcept {
     if (const auto kind = ClassifyCodec(codec)) {
-        Counts[static_cast<size_t>(*kind)][static_cast<size_t>(Outcome)] += count;
+        Counts[SeriesIndex(*kind, Outcome)] += count;
     }
     Outcome = EOutcome::LookupError;
 }
 
-void TReaderDecompressionMetrics::TTask::Ready() const noexcept {
-    const auto elapsed = std::chrono::duration<double>(TClock::now() - ReceivedAt).count();
-    for (size_t codec = 0; codec < Counts.size(); ++codec) {
-        for (size_t outcome = 0; outcome < Counts[codec].size(); ++outcome) {
-            if (const auto count = Counts[codec][outcome]) {
-                Durations.QueueProcessing(static_cast<ECodecKind>(codec), static_cast<EOutcome>(outcome), elapsed, count);
-            }
-        }
-    }
+void TReaderDecompressionMetrics::TTask::Ready() noexcept {
+    HandOver(TClock::now());
 }
 
-void TReaderDecompressionMetrics::QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept {
-    Queue(SeriesIndex(codec, outcome), {elapsed, 1});
-}
-
-void TReaderDecompressionMetrics::QueueProcessing(
-    ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept
-{
-    Queue(SeriesPerHistogram + SeriesIndex(codec, outcome), {elapsed, count});
-}
-
-void TReaderDecompressionMetrics::Queue(size_t series, TSample sample) noexcept {
+void TReaderDecompressionMetrics::TTask::AddCompression(int codec, double elapsed) noexcept {
     try {
-        std::lock_guard guard(Lock);
-        Append(Series[series], sample);
+        Compression.emplace_back(SeriesIndex(*ClassifyCodec(codec), Outcome), elapsed);
     } catch (...) {
         // A telemetry allocation failure must not interrupt delivery.
     }
+}
+
+void TReaderDecompressionMetrics::TTask::HandOver(std::optional<TClock::time_point> readyAt) noexcept {
+    if (Compression.empty() && !readyAt) {
+        return;
+    }
+    try {
+        std::lock_guard guard(Durations.Lock);
+        for (const auto& [series, elapsed] : Compression) {
+            Durations.Append(Durations.Series[series], {elapsed, 1});
+        }
+        if (readyAt) {
+            const auto sinceReceipt = std::chrono::duration<double>(*readyAt - ReceivedAt).count();
+            for (size_t series = 0; series < Counts.size(); ++series) {
+                if (Counts[series]) {
+                    Durations.Append(Durations.Series[SeriesPerHistogram + series], {sinceReceipt, Counts[series]});
+                }
+            }
+        }
+    } catch (...) {
+        // A telemetry allocation failure drops the samples of this task.
+    }
+    Compression.clear();
 }
 
 void TReaderDecompressionMetrics::Append(TSeries& series, TSample sample) {

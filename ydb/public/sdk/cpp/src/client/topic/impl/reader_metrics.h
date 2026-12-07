@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev {
@@ -38,40 +39,47 @@ public:
     explicit TReaderDecompressionMetrics(NMetrics::TLabels topicLabels);
     using TClock = std::chrono::steady_clock;
 
-    // Local to a decompression task. Only the task that transitions to Ready
-    // publishes these counts; cancellation drops them with the stack frame.
+private:
+    static constexpr size_t OutcomeCount = static_cast<size_t>(EOutcome::Count);
+    static constexpr size_t SeriesPerHistogram = static_cast<size_t>(ECodecKind::Count) * OutcomeCount;
+
+public:
+    // Local to a decompression task frame. The samples are handed over under one lock acquisition
+    // when the task becomes ready; a task that cleanup abandoned hands over its codec samples at the end.
     class TTask {
     public:
         TTask(TReaderDecompressionMetrics& durations, TClock::time_point receivedAt)
             : Durations(durations), ReceivedAt(receivedAt) {}
+        TTask(const TTask&) = delete;
+        TTask& operator=(const TTask&) = delete;
+        ~TTask();
 
         static auto TimeCodec(std::optional<TTask>& task, int codec) {
             const auto exceptions = task ? std::uncaught_exceptions() : 0;
             const auto start = task ? TClock::now() : TClock::time_point{};
             return TDeferredOnceFunction([&task, codec, exceptions, start]() noexcept {
                 if (task) {
-                    const auto elapsed = std::chrono::duration<double>(TClock::now() - start).count();
                     task->Outcome = std::uncaught_exceptions() == exceptions ? EOutcome::Ok : EOutcome::DecompressionError;
-                    task->Durations.QueueCompression(*ClassifyCodec(codec), task->Outcome, elapsed);
+                    task->AddCompression(codec, std::chrono::duration<double>(TClock::now() - start).count());
                 }
             });
         }
 
         void Prepared(int codec, size_t count) noexcept;
-        void Ready() const noexcept;
+        void Ready() noexcept;
 
     private:
+        void AddCompression(int codec, double elapsed) noexcept;
+        void HandOver(std::optional<TClock::time_point> readyAt) noexcept;
+
         TReaderDecompressionMetrics& Durations;
         TClock::time_point ReceivedAt;
         // If lookup throws, TimeCodec never runs for this input.
         EOutcome Outcome = EOutcome::LookupError;
-        std::array<std::array<size_t, static_cast<size_t>(EOutcome::Count)>, static_cast<size_t>(ECodecKind::Count)> Counts{};
+        std::array<size_t, SeriesPerHistogram> Counts{}; // prepared records per codec and outcome
+        std::vector<std::pair<size_t, double>> Compression; // (series, elapsed) per codec call
     };
     static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
-
-    // Queue observations on reader threads; the export pass publishes them.
-    void QueueCompression(ECodecKind codec, EOutcome outcome, double elapsed) noexcept;
-    void QueueProcessing(ECodecKind codec, EOutcome outcome, double elapsed, size_t count) noexcept;
 
 private:
     friend class TReaderMetrics;
@@ -80,8 +88,6 @@ private:
     void Export(NMetrics::IMetricRegistry& registry) noexcept;
     void Release() noexcept;
 
-    static constexpr size_t OutcomeCount = static_cast<size_t>(EOutcome::Count);
-    static constexpr size_t SeriesPerHistogram = static_cast<size_t>(ECodecKind::Count) * OutcomeCount;
     static constexpr size_t SeriesCount = 2 * SeriesPerHistogram; // compression series, then processing series
     static constexpr size_t MaxPendingSamples = 16'384;
     static constexpr size_t MaxRecordManyValues = 1'024;
@@ -99,7 +105,6 @@ private:
     static constexpr size_t SeriesIndex(ECodecKind codec, EOutcome outcome) {
         return static_cast<size_t>(codec) * OutcomeCount + static_cast<size_t>(outcome);
     }
-    void Queue(size_t series, TSample sample) noexcept;
     void Append(TSeries& series, TSample sample);
     std::shared_ptr<NMetrics::IHistogram> MakeHistogram(NMetrics::IMetricRegistry& registry, size_t series) const;
     void ExportSeries(NMetrics::IMetricRegistry& registry, size_t series,

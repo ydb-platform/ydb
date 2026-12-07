@@ -726,6 +726,53 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 16'385u);
     }
 
+    Y_UNIT_TEST(TaskSamplesAreHandedOverWhenTheTaskIsReady) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        using TTimings = TReaderDecompressionMetrics;
+        constexpr int codec = static_cast<int>(ECodec::GZIP);
+        std::optional<TTimings::TTask> task(std::in_place, topic->Durations, TTimings::TClock::now());
+        for (int i = 0; i < 3; ++i) {
+            auto timer = TTimings::TTask::TimeCodec(task, codec);
+        }
+        task->Prepared(codec, 3);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
+
+        task->Ready();
+        metrics.Export();
+        task.reset();
+        metrics.Export();
+        const auto labels = UnitHistogramLabels("gzip");
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compression && processing);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 3u);
+    }
+
+    Y_UNIT_TEST(AbandonedTaskHandsOverOnlyCodecSamples) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        using TTimings = TReaderDecompressionMetrics;
+        constexpr int codec = static_cast<int>(ECodec::GZIP);
+        std::optional<TTimings::TTask> task(std::in_place, topic->Durations, TTimings::TClock::now());
+        {
+            auto timer = TTimings::TTask::TimeCodec(task, codec);
+        }
+        task->Prepared(codec, 1);
+        task.reset();
+        metrics.Export();
+
+        const auto labels = UnitHistogramLabels("gzip");
+        const auto compression = registry->GetHistogram(CompressionDurationMetric, labels);
+        UNIT_ASSERT(compression);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1u);
+        UNIT_ASSERT(!registry->GetHistogram(ProcessingDurationMetric, labels));
+    }
+
     Y_UNIT_TEST(RegistrationFailureKeepsSamples) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         registry->BeforeHistogram = [&registry] {

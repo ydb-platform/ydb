@@ -126,6 +126,9 @@ void FillExternalDataSourceDescription(
     for (const auto& [key, value] : inDesc.GetProperties().GetProperties()) {
         properties[to_upper(key)] = value;
     }
+    if (!inDesc.GetInstallation().empty()) {
+        properties["INSTALLATION"] = inDesc.GetInstallation();
+    }
     Convert(inDesc.GetAuth(), properties);
     Convert(inDesc.GetReferences(), properties);
 }

@@ -32,7 +32,13 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
-TVector<TSecretSetting> GetSecretSettings(const TString& query);
+// On malformed literals, return no settings and report errors when issues is supplied.
+TVector<TSecretSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues = nullptr);
+
+// Missing settings yield an empty value; malformed literals are reported as errors.
+bool GetQueryStringValue(const TString& query, TStringBuf name, TString& value, NYql::TIssues& issues);
+// Escape the contents of a single-quoted SQL literal, without the surrounding quotes.
+TString EscapeSqlString(TStringBuf value);
 
 std::string KeyValueToString(std::string_view key, std::string_view value);
 
@@ -46,7 +52,7 @@ void RewriteSecretSettings(
 bool RewriteQuerySecrets(
     TString& query,
     TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues);
+    NYql::TIssues& issues);
 
 bool RewriteQuerySecretsNoCheck(
     TString& query,

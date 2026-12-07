@@ -9550,10 +9550,17 @@ selector_config: []
     void CheckSelfHealSchemeBoardOptOut(ESchemeBoardOptOut optOut) {
         const bool disableDuringMigration = optOut != ESchemeBoardOptOut::BeforeMigration;
         TCommitConfirmationFixture fixture(true);
+        auto *group = fixture.Config.MutableStateStorageConfig()->AddRingGroups();
+        group->SetNToSelect(1);
+        group->AddRing()->AddNode(1);
+        *fixture.Config.MutableStateStorageBoardConfig() = fixture.Config.GetStateStorageConfig();
+        *fixture.Config.MutableSchemeBoardConfig() = fixture.Config.GetStateStorageConfig();
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            fixture.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
+        }
         fixture.Start();
-        const TString layout = "  domains_config:\n"
-            "    state_storage: [{ssid: 1, ring_groups: [{nto_select: 1, ring: [{node: [1]}]}]}]\n";
-        const auto replaced = ReplaceStateStorageYaml(fixture, 0, layout, disableDuringMigration);
+        const auto replaced = ReplaceStateStorageYaml(fixture, 0, {}, disableDuringMigration);
         UNIT_ASSERT_C(replaced.GetStatus() == replaced.OK, replaced.DebugString());
         auto& runtime = fixture.Runtime;
         const auto root = fixture.Root();
@@ -9603,7 +9610,14 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(),
             optOut == ESchemeBoardOptOut::DisableAndReenable);
         UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), frozenSchemeBoard.SerializeAsString());
-        if (!after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement()) {
+        if (optOut == ESchemeBoardOptOut::DisableAndReenable) {
+            InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest());
+            UNIT_ASSERT(SimUntil(runtime, [&] {
+                const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetSchemeBoardConfig();
+                return board.HasRing() && !board.RingGroupsSize() && !board.GetRing().GetWriteOnly()
+                    && board.GetRing().GetNToSelect() == 3;
+            }));
+        } else {
             auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
             const auto response = InvokeKeeper(runtime, root, std::move(query));
@@ -10085,6 +10099,35 @@ selector_config: []
         fixture.CheckNoReplacementFor(TDuration::Seconds(31));
         fixture.ReleaseDisableCommit();
         fixture.CheckReplacement(3, fixture.Runtime.GetClock());
+    }
+
+    Y_UNIT_TEST(SelfHealReassignmentHonorsNarrowedAllowedNodes) {
+        TSelfHealReassignFixture fixture;
+        fixture.StartSelfHeal();
+        const auto root = fixture.Keepers.front();
+        TActorId replaceClient = fixture.Runtime.AllocateEdgeActor(1);
+        auto replace = fixture.MakeReplaceRequest();
+        auto yaml = replace->Record.GetReplaceStorageConfig().GetYAML();
+        const TStringBuf policy = "erasure_species: none";
+        const auto pos = yaml.find(policy);
+        UNIT_ASSERT(pos != TString::npos);
+        yaml.insert(pos + policy.size(), ", state_storage_self_heal_allowed_nodes: [1, 2, 5]");
+        replace->Record.MutableReplaceStorageConfig()->SetYAML(yaml);
+        fixture.InjectFault = [&](ui32 nodeId, auto& ev) {
+            return !ReplyToReplaceController(fixture.Runtime, nodeId, *ev, replaceClient);
+        };
+        fixture.Runtime.Send(new IEventHandle(root, replaceClient, replace.release()), 1);
+        fixture.ReleaseDisableCommit();
+        const auto result = fixture.WaitForReply(replaceClient);
+        UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] { return fixture.SelfHealReplies.size() == 2; }));
+        const auto& completion = fixture.SelfHealReplies.back();
+        UNIT_ASSERT_C(completion.GetStatus() == completion.ERROR, completion.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(completion.GetErrorReason(), "fresh State Storage self-heal plan");
+        const auto committed = QueryKeeper(fixture.Runtime, root).GetQueryConfig().GetConfig();
+        const auto& ring = committed.GetStateStorageConfig().GetRing().GetRing(2);
+        UNIT_ASSERT(ring.GetIsDisabled());
+        UNIT_ASSERT_VALUES_EQUAL(ring.GetNode(0), 3);
     }
 
     Y_UNIT_TEST(SelfHealResumesDisableRingAfterAdvanceGeneration) {

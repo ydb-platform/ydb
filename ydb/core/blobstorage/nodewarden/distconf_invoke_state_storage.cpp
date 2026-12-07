@@ -459,7 +459,7 @@ namespace NKikimr::NStorage {
                 return;
             }
         }
-        throw TExRace() << "Automatic management was disabled for all subsystems in the State Storage self-heal step";
+        throw TExRace() << "Current policy requires a fresh State Storage self-heal plan for all subsystems in this step";
     }
 
     void TInvokeRequestHandlerActor::ReconfigStateStorage(const NKikimrBlobStorage::TStateStorageConfig& cmd) {

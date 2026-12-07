@@ -1122,6 +1122,70 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         waitFor(allocated);
     }
 
+    Y_UNIT_TEST(TestLocalNodeCpuUsageDenominator) {
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(1, false);
+        THashSet<TActorId> localActors;
+        std::function<void(NKikimrWhiteboard::TSystemStateInfo&)> adjustSystemState;
+        ui32 metricsPackets = 0;
+        double reportedCpuUsage = 0;
+        auto systemUsage = runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([&](auto& ev) {
+            if (adjustSystemState) {
+                for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                    adjustSystemState(info);
+                }
+            }
+        });
+        auto capture = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            ++metricsPackets;
+            reportedCpuUsage = ev->Get()->Record.GetTotalNodeCpuUsage();
+        });
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Setup(runtime, true, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        auto reported = [&](ui32 numberOfCpus, ui32 coresTotal) {
+            adjustSystemState = [=](NKikimrWhiteboard::TSystemStateInfo& info) {
+                info.SetNumberOfCpus(numberOfCpus);
+                info.ClearPoolStats();
+                if (coresTotal != 0) {
+                    info.SetCoresTotal(coresTotal);
+                    info.SetCoresUsed(12);
+                } else {
+                    info.ClearCoresTotal();
+                    info.ClearCoresUsed();
+                    auto* pool = info.AddPoolStats();
+                    pool->SetUsage(0.5);
+                    pool->SetLimit(24);
+                }
+            };
+            // let Local poll the whiteboard with the new state, then wait for metrics sent after that
+            runtime.SimulateSleep(TDuration::Seconds(3));
+            const ui32 packetsBefore = metricsPackets;
+            for (int i = 0; i < 15 && metricsPackets == packetsBefore; ++i) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT(metricsPackets > packetsBefore);
+            return reportedCpuUsage;
+        };
+        // no visible cgroup quota: the machine has far more CPUs than the actor system is configured to use
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(384, 24), 0.5, 1e-9);
+        // more threads than CPUs
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(16, 24), 0.75, 1e-9);
+        // no aggregated cores in the whiteboard
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(48, 0), 0.25, 1e-9);
+    }
+
     Y_UNIT_TEST(TestCreateTablet) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

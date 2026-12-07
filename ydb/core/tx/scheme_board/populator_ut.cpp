@@ -50,9 +50,90 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
         UNIT_ASSERT(received.Record.ParseFromString(update.Record.SerializeAsString()));
         UNIT_ASSERT(received.Record.GetNeedAck());
         UNIT_ASSERT_VALUES_EQUAL(received.GetPathId(), pathId);
+        UNIT_ASSERT(received.TryDecompressPathDescription());
         const auto decoded = received.ExtractPathDescription();
         UNIT_ASSERT_VALUES_EQUAL(decoded.DescribeSchemeResultSerialized, raw);
         UNIT_ASSERT_VALUES_EQUAL(decoded.PathVersion, description.PathVersion);
+    }
+
+    Y_UNIT_TEST(RemoteReplicaRenegotiatesCompressionOnReconnect) {
+        TTestBasicRuntime runtime(2);
+        const THashMap<ui32, TVector<ui32>> replicaNodes{{0, {1}}};
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaNodes));
+
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 1);
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto info = GetStateStorageInfo(runtime);
+        const auto replicaService = info->RingGroups.front().Rings.front().Replicas.front();
+        const auto replica = runtime.GetLocalServiceId(replicaService, 1);
+        UNIT_ASSERT(replica);
+        UNIT_ASSERT_VALUES_EQUAL(replica.NodeId(), runtime.GetNodeId(1));
+
+        TActorId child;
+        size_t handshakeCount = 0;
+        auto handshakes = runtime.AddObserver<NInternalEvents::TEvHandshakeResponse>([&](auto& ev) {
+            if (ev->Sender == replica) {
+                child = ev->Recipient;
+                ++handshakeCount;
+                if (handshakeCount == 2) {
+                    // A replica from before compression does not send this field.
+                    ev->Get()->Record.ClearSupportsLz4Update();
+                }
+            }
+        });
+        bool sawCompressed = false;
+        bool sawUncompressed = false;
+        auto updates = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
+            if (!child || ev->Sender != child || ev->Get()->GetPathId() != pathId) {
+                return;
+            }
+            const auto& record = ev->Get()->GetRecord();
+            if (handshakeCount == 1) {
+                UNIT_ASSERT(record.HasDescribeSchemeResultLz4());
+                UNIT_ASSERT_VALUES_EQUAL(record.DescribeSchemeResultSerializedSize(), 0);
+                sawCompressed = true;
+            } else if (handshakeCount == 2) {
+                UNIT_ASSERT(!record.HasDescribeSchemeResultLz4());
+                UNIT_ASSERT_VALUES_EQUAL(record.DescribeSchemeResultSerializedSize(), 1);
+                sawUncompressed = true;
+            }
+        });
+
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        runtime.WaitFor("initial replica handshake", [&] { return handshakeCount == 1; }, TDuration::Seconds(10));
+        const TString path = "/Root/TestPath";
+        auto publishAndRead = [&](ui64 version, char value) {
+            auto msg = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            msg->Record = GenerateDescribe(path, pathId, version);
+            msg->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            auto* attribute = msg->Record.MutablePathDescription()->AddUserAttributes();
+            attribute->SetKey("compression-test");
+            attribute->SetValue(TString(16384, value));
+            const TString serialized = msg->Record.SerializeAsString();
+
+            runtime.Send(new IEventHandle(populator, edge, msg.Release(), 0, version));
+            auto ack = runtime.GrabEdgeEvent<NSchemeshardEvents::TEvUpdateAck>(edge, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, version);
+
+            const auto subscriber = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)), 0, true);
+            auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, TDuration::Seconds(10));
+            const auto& record = notify->Get()->GetRecord();
+            UNIT_ASSERT(!record.GetIsDeletion());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetVersion(), version);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetDescribeSchemeResultSerialized(), serialized);
+        };
+
+        publishAndRead(1, 'a');
+        UNIT_ASSERT(sawCompressed);
+
+        runtime.EnableScheduleForActor(child, true);
+        runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+        runtime.WaitFor("replica handshake without compression", [&] { return handshakeCount == 2; }, TDuration::Seconds(10));
+
+        publishAndRead(2, 'b');
+        UNIT_ASSERT(sawUncompressed);
     }
 
     Y_UNIT_TEST(PreservesSmallAndFragmentedPayloads) {

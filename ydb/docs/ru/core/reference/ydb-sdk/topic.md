@@ -1069,6 +1069,33 @@
 
   {% endlist %}
 
+  Для записи по ключу в несколько партиций используйте `topic_client.multiwriter()` (Python SDK 3.37.0 и выше). Передавайте строковый ключ в параметре `key` каждого сообщения. SDK выбирает партицию по ключу и сохраняет порядок сообщений с одинаковым ключом.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    async with driver.topic_client.multiwriter(topic_path) as writer:
+        await writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  {% endlist %}
+
+  Обычный `topic_client.writer()` отклоняет сообщения с ключом.
+
+  Чтобы выбрать стратегию явно, передайте её в параметре `partition_chooser` метода `multiwriter()`, например `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
+
+  - `ydb.TopicWriterPartitionByKeyBound()` выбирает партицию, в диапазон которой попадает хеш ключа. SDK использует эту стратегию по умолчанию, если включено автопартиционирование или в описании топика указаны диапазоны ключей.
+  - `ydb.TopicWriterPartitionByKeyKafka()` использует совместимый с Kafka хеш ключа и выбирает партицию по остатку от деления на число партиций. Это стратегия по умолчанию для топиков с фиксированным числом партиций без диапазонов ключей. Эта стратегия отклоняет партиции с диапазонами ключей. Для топиков с автопартиционированием используйте `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}

@@ -6,7 +6,6 @@
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <util/generic/guid.h>
-#include <util/generic/scope.h>
 
 #include <initializer_list>
 #include <mutex>
@@ -107,6 +106,9 @@ TReadSession::~TReadSession() {
     if (DumpCountersContext) {
         DumpCountersContext->Cancel();
     }
+    if (ReaderMetrics) {
+        ReaderMetrics->Stop();
+    }
 }
 
 void TReadSession::Start() {
@@ -117,7 +119,7 @@ void TReadSession::Start() {
     }
 
     ReaderMetrics = TReaderMetrics::Create(
-        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings);
+        Connections, DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings);
 
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Starting read session");
 
@@ -216,7 +218,6 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::
                 CountDeliveredMessages(*data);
             }
         }
-        ReaderMetrics->Flush();
     }
     return res;
 }
@@ -243,7 +244,6 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size
         if (const auto* data = res ? std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*res) : nullptr) {
             CountDeliveredMessages(*data);
         }
-        ReaderMetrics->Flush();
     }
     return res;
 }
@@ -260,11 +260,6 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(const TReadSessi
 }
 
 bool TReadSession::Close(TDuration timeout) {
-    Y_DEFER {
-        if (ReaderMetrics) {
-            ReaderMetrics->GetBufferMetrics().Flush(false);
-        }
-    };
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Closing read session. Close timeout: " << timeout);
     // Log final counters.
     if (CountersLogger) {

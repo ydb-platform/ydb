@@ -32,17 +32,21 @@ namespace {
 
 class TInMemoryMetricReader : public sdkmetrics::MetricReader {
 public:
+    explicit TInMemoryMetricReader(sdkmetrics::AggregationTemporality temporality)
+        : Temporality(temporality)
+    {}
+
     sdkmetrics::AggregationTemporality GetAggregationTemporality(
-        sdkmetrics::InstrumentType instrumentType) const noexcept override
+        sdkmetrics::InstrumentType /*instrumentType*/) const noexcept override
     {
-        return instrumentType == sdkmetrics::InstrumentType::kObservableGauge
-            ? sdkmetrics::AggregationTemporality::kDelta
-            : sdkmetrics::AggregationTemporality::kCumulative;
+        return Temporality;
     }
 
 private:
     bool OnForceFlush(std::chrono::microseconds /*timeout*/) noexcept override { return true; }
     bool OnShutDown(std::chrono::microseconds /*timeout*/) noexcept override { return true; }
+
+    const sdkmetrics::AggregationTemporality Temporality;
 };
 
 struct TFixture {
@@ -51,10 +55,10 @@ struct TFixture {
     std::shared_ptr<IMetricRegistry> Registry;
 };
 
-TFixture MakeFixture() {
+TFixture MakeFixture(sdkmetrics::AggregationTemporality temporality = sdkmetrics::AggregationTemporality::kCumulative) {
     TFixture f;
 
-    auto reader = std::make_unique<TInMemoryMetricReader>();
+    auto reader = std::make_unique<TInMemoryMetricReader>(temporality);
     f.Reader = reader.get();
 
     f.RawProvider = std::make_shared<sdkmetrics::MeterProvider>(
@@ -68,14 +72,21 @@ TFixture MakeFixture() {
     return f;
 }
 
-std::map<std::string, double> ReadGaugePointsByTopic(TInMemoryMetricReader* reader, const std::string& name,
-                                                   bool withConsumer, bool includeReaderName) {
-    std::map<std::string, double> result;
+constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.count";
+constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
+
+using TPoints = std::map<std::string, double>;
+
+// One collection; returns the points of both assignment gauges by gauge name, keyed by topic.
+std::map<std::string, TPoints> CollectAssignmentGauges(TInMemoryMetricReader* reader, bool withConsumer,
+                                                       bool includeReaderName) {
+    std::map<std::string, TPoints> result;
     bool valid = true;
     reader->Collect([&](sdkmetrics::ResourceMetrics& rm) -> bool {
         for (const auto& sm : rm.scope_metric_data_) {
             for (const auto& md : sm.metric_data_) {
-                if (md.instrument_descriptor.name_ != name) {
+                const auto& name = md.instrument_descriptor.name_;
+                if (name != PartitionSessionCountName && name != CommitOffsetLagMaxName) {
                     continue;
                 }
                 for (const auto& point : md.point_data_attr_) {
@@ -93,15 +104,15 @@ std::map<std::string, double> ReadGaugePointsByTopic(TInMemoryMetricReader* read
                     std::string key = *topic;
                     if (includeReaderName) {
                         const auto label = point.attributes.find("reader.name");
-                        const auto* name = label == point.attributes.end()
+                        const auto* readerName = label == point.attributes.end()
                             ? nullptr : nostd::get_if<std::string>(&label->second);
-                        if (!name) {
+                        if (!readerName) {
                             valid = false;
                             continue;
                         }
-                        key = *name + "/" + key;
+                        key = *readerName + "/" + key;
                     }
-                    if (!result.emplace(std::move(key), *value).second) {
+                    if (!result[name].emplace(std::move(key), *value).second) {
                         valid = false;
                     }
                 }
@@ -109,18 +120,20 @@ std::map<std::string, double> ReadGaugePointsByTopic(TInMemoryMetricReader* read
         }
         return true;
     });
-    UNIT_ASSERT_C(valid, name);
+    UNIT_ASSERT(valid);
     return result;
 }
 
-constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.count";
-constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
+std::shared_ptr<NTopic::TReaderMetrics> MakeReaderMetrics(const TFixture& fixture, const std::string& readerName) {
+    return std::make_shared<NTopic::TReaderMetrics>(fixture.Registry, TLabels{
+        {"endpoint", "endpoint:2135"}, {"database", "/Root"}, {"consumer", "consumer"}, {"reader.name", readerName}});
+}
 
-void ExpectAssignmentGauges(const TFixture& fixture, const std::map<std::string, double>& counts,
-                            const std::map<std::string, double>& lags, bool withConsumer = true,
-                            bool includeReaderName = false) {
-    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, PartitionSessionCountName, withConsumer, includeReaderName) == counts);
-    UNIT_ASSERT(ReadGaugePointsByTopic(fixture.Reader, CommitOffsetLagMaxName, withConsumer, includeReaderName) == lags);
+void ExpectAssignmentGauges(const TFixture& fixture, const TPoints& counts, const TPoints& lags,
+                            bool withConsumer = true, bool includeReaderName = false) {
+    auto points = CollectAssignmentGauges(fixture.Reader, withConsumer, includeReaderName);
+    UNIT_ASSERT(points[PartitionSessionCountName] == counts);
+    UNIT_ASSERT(points[CommitOffsetLagMaxName] == lags);
 }
 
 std::optional<double> ReadSumPointDouble(TInMemoryMetricReader* reader, const std::string& name) {
@@ -148,6 +161,84 @@ std::optional<double> ReadSumPointDouble(TInMemoryMetricReader* reader, const st
     });
     UNIT_ASSERT_VALUES_EQUAL_C(pointCount, 1u, name);
     return result;
+}
+
+void RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    auto reader = MakeReaderMetrics(f, "reader");
+    auto orders = reader->GetTopic("orders");
+    auto returns = reader->GetTopic("returns");
+    orders->StartPartitionAssignment(1, 10);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 15);
+    returns->StartPartitionAssignment(2, 20);
+    returns->UpdateCommitOffsetLagMaxRequestedEnd(2, 22);
+    reader->Export();
+    ExpectAssignmentGauges(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 5}, {"returns", 2}});
+
+    // The reader callback omits the topic once its last partition is gone.
+    orders->RemovePartitionAssignment(1);
+    ExpectAssignmentGauges(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}});
+    ExpectAssignmentGauges(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}});
+
+    // The export pass releases the handles before any collection has seen the revocation.
+    orders->StartPartitionAssignment(3, 30);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(3, 34);
+    reader->Export();
+    ExpectAssignmentGauges(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}});
+    orders->RemovePartitionAssignment(3);
+    reader->Export();
+    ExpectAssignmentGauges(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}});
+    ExpectAssignmentGauges(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}});
+}
+
+void ReleasedGaugeReportsZeroOnce(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    UNIT_ASSERT(registry);
+    int calls = 0;
+    auto gauge = registry->ObservableGauge(PartitionSessionCountName,
+        [&calls] { ++calls; return 5.0; }, {{"topic", "orders"}});
+    UNIT_ASSERT(gauge);
+    ExpectAssignmentGauges(f, {{"orders", 5}}, {}, false);
+
+    gauge.reset();
+    ExpectAssignmentGauges(f, {{"orders", 0}}, {}, false);
+    ExpectAssignmentGauges(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false);
+    UNIT_ASSERT_VALUES_EQUAL(calls, 1);
+}
+
+void GaugeReleasedBeforeCollectionLeavesNoPoint(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    UNIT_ASSERT(registry);
+    int calls = 0;
+    auto gauge = registry->ObservableGauge(PartitionSessionCountName,
+        [&calls] { ++calls; return 5.0; }, {{"topic", "orders"}});
+    UNIT_ASSERT(gauge);
+    gauge.reset();
+    ExpectAssignmentGauges(f, {}, {}, false);
+    UNIT_ASSERT_VALUES_EQUAL(calls, 0);
+}
+
+void ReregisteredSeriesSupersedesRetiringOne(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    UNIT_ASSERT(registry);
+    auto first = registry->ObservableGauge(PartitionSessionCountName, [] { return 5.0; }, {{"topic", "orders"}});
+    UNIT_ASSERT(first);
+    ExpectAssignmentGauges(f, {{"orders", 5}}, {}, false);
+
+    first.reset();
+    auto second = registry->ObservableGauge(PartitionSessionCountName, [] { return 7.0; }, {{"topic", "orders"}});
+    UNIT_ASSERT(second);
+    ExpectAssignmentGauges(f, {{"orders", 7}}, {}, false);
+    ExpectAssignmentGauges(f, {{"orders", 7}}, {}, false);
 }
 
 } // namespace
@@ -295,7 +386,7 @@ Y_UNIT_TEST_SUITE(OtelObservableGauge) {
     }
 
     Y_UNIT_TEST(ThrowingCallbackDoesNotPreventOtherObservations) {
-        auto f = MakeFixture();
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
         auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
         UNIT_ASSERT(registry);
         auto failing = registry->ObservableGauge(PartitionSessionCountName,
@@ -306,73 +397,92 @@ Y_UNIT_TEST_SUITE(OtelObservableGauge) {
         UNIT_ASSERT(failing && active);
         ExpectAssignmentGauges(f, {{"active", 1}}, {}, false);
         active.reset();
+        ExpectAssignmentGauges(f, {{"active", 0}}, {}, false);
         ExpectAssignmentGauges(f, {}, {}, false);
+    }
+
+    Y_UNIT_TEST(ReleasedGaugeReportsZeroOnceCumulative) {
+        ReleasedGaugeReportsZeroOnce(sdkmetrics::AggregationTemporality::kCumulative);
+    }
+
+    Y_UNIT_TEST(ReleasedGaugeReportsZeroOnceDelta) {
+        ReleasedGaugeReportsZeroOnce(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(GaugeReleasedBeforeCollectionLeavesNoPointCumulative) {
+        GaugeReleasedBeforeCollectionLeavesNoPoint(sdkmetrics::AggregationTemporality::kCumulative);
+    }
+
+    Y_UNIT_TEST(GaugeReleasedBeforeCollectionLeavesNoPointDelta) {
+        GaugeReleasedBeforeCollectionLeavesNoPoint(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(ReregisteredSeriesSupersedesRetiringOneCumulative) {
+        ReregisteredSeriesSupersedesRetiringOne(sdkmetrics::AggregationTemporality::kCumulative);
+    }
+
+    Y_UNIT_TEST(ReregisteredSeriesSupersedesRetiringOneDelta) {
+        ReregisteredSeriesSupersedesRetiringOne(sdkmetrics::AggregationTemporality::kDelta);
     }
 }
 
 Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
-    Y_UNIT_TEST(AssignmentGaugesOmitInactiveTopics) {
-        auto f = MakeFixture();
-        const auto settings = NTopic::TReadSessionSettings()
-                                  .ConsumerName("consumer")
-                                  .ReaderName("reader")
-                                  .AppendTopics(NTopic::TTopicReadSettings("orders"))
-                                  .AppendTopics(NTopic::TTopicReadSettings("returns"));
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceCumulative) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kCumulative);
+    }
 
-        auto neverAssigned = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings);
-        UNIT_ASSERT(neverAssigned != nullptr);
-        ExpectAssignmentGauges(f, {}, {});
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceDelta) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesFollowPartitionSessions) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+
+        auto neverAssigned = MakeReaderMetrics(f, "reader");
         neverAssigned->GetTopic("orders");
-        neverAssigned->Flush(true);
-        neverAssigned->MarkPartitionAssignmentsTerminal();
-        neverAssigned.reset();
+        neverAssigned->Export();
         ExpectAssignmentGauges(f, {}, {});
+        neverAssigned.reset();
 
-        auto reader = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings);
-        UNIT_ASSERT(reader != nullptr);
+        auto reader = MakeReaderMetrics(f, "reader");
         auto orders = reader->GetTopic("orders");
         auto returns = reader->GetTopic("returns");
-        UNIT_ASSERT(orders != nullptr);
-        UNIT_ASSERT(returns != nullptr);
 
         orders->StartPartitionAssignment(1, 10);
-        reader->Flush(true);
+        reader->Export();
         ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 0}});
         orders->StartPartitionAssignment(2, 20);
-        reader->Flush(true);
         returns->StartPartitionAssignment(3, 30);
-        reader->Flush(true);
         orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 17);
         orders->UpdateCommitOffsetLagMaxRequestedEnd(2, 24);
         returns->UpdateCommitOffsetLagMaxRequestedEnd(3, 32);
-        reader->Flush();
+        reader->Export();
         ExpectAssignmentGauges(f, {{"orders", 2}, {"returns", 1}}, {{"orders", 7}, {"returns", 2}});
 
         orders->RemovePartitionAssignment(1);
-        reader->Flush();
         ExpectAssignmentGauges(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}});
         orders->RemovePartitionAssignment(2);
-        ExpectAssignmentGauges(f, {{"returns", 1}}, {{"returns", 2}});
-        reader->Flush(true);
+        ExpectAssignmentGauges(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}});
+        reader->Export();
         ExpectAssignmentGauges(f, {{"returns", 1}}, {{"returns", 2}});
 
         orders->StartPartitionAssignment(4, 100);
-        reader->Flush(true);
+        reader->Export();
         ExpectAssignmentGauges(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}});
         orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 106);
         orders->UpdateCommitOffsetLagMaxAcknowledged(4, 103);
-        reader->Flush();
         ExpectAssignmentGauges(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 3}, {"returns", 2}});
 
         reader->ResetPartitionAssignments();
+        ExpectAssignmentGauges(f, {{"orders", 0}, {"returns", 0}}, {{"orders", 0}, {"returns", 0}});
         ExpectAssignmentGauges(f, {}, {});
         orders->StartPartitionAssignment(5, 103);
-        reader->Flush(true);
+        reader->Export();
         orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
         ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 0}});
 
-        reader->MarkPartitionAssignmentsTerminal();
-        ExpectAssignmentGauges(f, {}, {});
+        reader->ResetPartitionAssignments();
+        ExpectAssignmentGauges(f, {{"orders", 0}}, {});
         orders.reset();
         returns.reset();
         reader.reset();
@@ -380,67 +490,34 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
     }
 
     Y_UNIT_TEST(AssignmentGaugesForNamedReadersOnTheSameTopicAreIndependent) {
-        auto f = MakeFixture();
-        auto settings = NTopic::TReadSessionSettings()
-                                  .ConsumerName("consumer")
-                                  .ReaderName("first")
-                                  .AppendTopics(NTopic::TTopicReadSettings("orders"));
-        auto first = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings);
-        auto second = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings.ReaderName("second"));
-        UNIT_ASSERT(first != nullptr);
-        UNIT_ASSERT(second != nullptr);
-        ExpectAssignmentGauges(f, {}, {});
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        auto first = MakeReaderMetrics(f, "first");
+        auto second = MakeReaderMetrics(f, "second");
         auto firstTopic = first->GetTopic("orders");
         auto secondTopic = second->GetTopic("orders");
-        UNIT_ASSERT(firstTopic != nullptr);
-        UNIT_ASSERT(secondTopic != nullptr);
         firstTopic->StartPartitionAssignment(11, 100);
-        first->Flush(true);
         secondTopic->StartPartitionAssignment(22, 50);
-        second->Flush(true);
         firstTopic->UpdateCommitOffsetLagMaxRequestedEnd(11, 107);
         secondTopic->UpdateCommitOffsetLagMaxRequestedEnd(22, 53);
-        first->Flush();
-        second->Flush();
+        first->Export();
+        second->Export();
         ExpectAssignmentGauges(f, {{"first/orders", 1}, {"second/orders", 1}},
             {{"first/orders", 7}, {"second/orders", 3}}, true, true);
 
-        first->MarkPartitionAssignmentsTerminal();
-        ExpectAssignmentGauges(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true);
-        first->Flush(true);
+        first->ResetPartitionAssignments();
+        ExpectAssignmentGauges(f, {{"first/orders", 0}, {"second/orders", 1}},
+            {{"first/orders", 0}, {"second/orders", 3}}, true, true);
+        first->Export();
         firstTopic.reset();
         first.reset();
-        second->MarkPartitionAssignmentsTerminal();
-        secondTopic.reset();
-        second.reset();
-        ExpectAssignmentGauges(f, {}, {});
+        ExpectAssignmentGauges(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true);
 
-        auto replacement = NTopic::TReaderMetrics::Create(f.Registry, "endpoint:2135", "/Root", settings.ReaderName("first"));
-        UNIT_ASSERT(replacement != nullptr);
-        ExpectAssignmentGauges(f, {}, {});
+        auto replacement = MakeReaderMetrics(f, "first");
         const auto topic = replacement->GetTopic("orders");
-        UNIT_ASSERT(topic != nullptr);
         topic->StartPartitionAssignment(23, 50);
-        replacement->Flush(true);
         topic->UpdateCommitOffsetLagMaxRequestedEnd(23, 56);
-        replacement->Flush();
-        ExpectAssignmentGauges(f, {{"first/orders", 1}}, {{"first/orders", 6}}, true, true);
-    }
-
-    Y_UNIT_TEST(AssignmentGaugesDoNotRequireAConsumer) {
-        auto f = MakeFixture();
-        const auto settings = NTopic::TReadSessionSettings().ReaderName("reader").WithoutConsumer();
-        UNIT_ASSERT(!NTopic::TReaderMetrics::Create({}, "endpoint", "/Root", settings));
-        UNIT_ASSERT(!NTopic::TReaderMetrics::Create(f.Registry, "endpoint", "/Root", NTopic::TReadSessionSettings()));
-        ExpectAssignmentGauges(f, {}, {}, false);
-
-        auto reader = NTopic::TReaderMetrics::Create(f.Registry, "endpoint", "/Root", settings);
-        UNIT_ASSERT(reader);
-        auto topic = reader->GetTopic("orders");
-        topic->StartPartitionAssignment(1, 10);
-        reader->Flush(true);
-        ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 0}}, false);
-        reader->MarkPartitionAssignmentsTerminal();
-        ExpectAssignmentGauges(f, {}, {}, false);
+        replacement->Export();
+        ExpectAssignmentGauges(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 6}, {"second/orders", 3}}, true, true);
     }
 }

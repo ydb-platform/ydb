@@ -12,8 +12,11 @@
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/async_instruments.h>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -26,6 +29,20 @@ using namespace opentelemetry;
 
 common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) {
     return common::KeyValueIterableView<TLabels>(labels);
+}
+
+std::string MakeKey(const std::string& name, const TLabels& labels) {
+    std::string key;
+    key.reserve(name.size() + labels.size() * 24);
+    key.append(name);
+    key.push_back('\x1f');
+    for (const auto& [k, v] : labels) {
+        key.append(k);
+        key.push_back('\x1e');
+        key.append(v);
+        key.push_back('\x1f');
+    }
+    return key;
 }
 
 class TOtelCounter : public ICounter {
@@ -110,50 +127,164 @@ private:
     TLabels Labels_;
 };
 
-class TOtelObservableGauge final : public IObservableGauge {
-public:
-    TOtelObservableGauge(
-        nostd::shared_ptr<metrics::ObservableInstrument> instrument,
-        IObservableGaugeRegistry::TObservableGaugeCallback callback,
-        const TLabels& labels)
-        : Instrument_(std::move(instrument))
-        , State_(std::make_unique<TState>(TState{std::move(callback), labels}))
+struct TObservableGaugeState {
+    TObservableGaugeState(nostd::shared_ptr<metrics::ObservableInstrument> instrument, std::string key,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback, TLabels labels)
+        : Instrument(std::move(instrument))
+        , Key(std::move(key))
+        , Callback(std::move(callback))
+        , Labels(std::move(labels))
     {}
 
-    ~TOtelObservableGauge() override {
-        if (Registered_) {
-            Instrument_->RemoveCallback(&Observe, State_.get());
+    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument;
+    const std::string Key;
+    const IObservableGaugeRegistry::TObservableGaugeCallback Callback;
+    const TLabels Labels;
+
+    std::mutex Mutex;
+    std::optional<double> LastObserved;
+    bool Retired = false;
+};
+
+// A cumulative OTel reader keeps exporting the last value of a series that is no longer observed,
+// so a series that stops after a non-zero value is observed as 0 once.
+void ObserveGauge(metrics::ObserverResult result, void* opaque) noexcept {
+    auto& state = *static_cast<TObservableGaugeState*>(opaque);
+    std::lock_guard lock(state.Mutex);
+    std::optional<double> value;
+    if (!state.Retired) {
+        try {
+            value = state.Callback();
+        } catch (...) {
+            // A failed callback omits the point.
+        }
+    }
+    if (!value && state.LastObserved.value_or(0.0) != 0.0) {
+        value = 0.0;
+    }
+    auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
+    if (value && observer && *observer) {
+        (*observer)->Observe(*value, MakeAttributes(state.Labels));
+        state.LastObserved = value;
+    }
+}
+
+// Observable gauge bookkeeping, shared by the registry and its handles so that a handle may outlive the registry.
+// Lock order: Lock_, then OTel; a state's Mutex is taken alone.
+class TOtelObservableGauges : public std::enable_shared_from_this<TOtelObservableGauges> {
+public:
+    explicit TOtelObservableGauges(nostd::shared_ptr<metrics::Meter> meter)
+        : Meter_(std::move(meter))
+    {}
+
+    ~TOtelObservableGauges() {
+        for (const auto& state : Retiring_) {
+            state->Instrument->RemoveCallback(&ObserveGauge, state.get());
         }
     }
 
-    void Register() {
-        Instrument_->AddCallback(&Observe, State_.get());
-        Registered_ = true;
+    std::shared_ptr<IObservableGauge> Register(const std::string& name,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
+        const std::string& description, const std::string& unit);
+
+    // The user callback is not called after this returns. A series whose last observed value is not 0
+    // stays registered until a collection has observed its 0.
+    void Release(const std::shared_ptr<TObservableGaugeState>& state) noexcept {
+        bool zeroPending = false;
+        {
+            std::lock_guard lock(state->Mutex);
+            state->Retired = true;
+            zeroPending = state->LastObserved.value_or(0.0) != 0.0;
+        }
+        {
+            std::lock_guard lock(Lock_);
+            try {
+                if (zeroPending) {
+                    Retiring_.push_back(state);
+                }
+            } catch (...) {
+                zeroPending = false;
+            }
+            if (!zeroPending) {
+                state->Instrument->RemoveCallback(&ObserveGauge, state.get());
+            }
+        }
+        Sweep();
     }
 
 private:
-    struct TState {
-        IObservableGaugeRegistry::TObservableGaugeCallback Callback;
-        TLabels Labels;
-    };
-
-    static void Observe(metrics::ObserverResult result, void* opaque) noexcept {
-        auto& self = *static_cast<TState*>(opaque);
-        try {
-            if (const auto value = self.Callback()) {
-                auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
-                if (observer && *observer) {
-                    (*observer)->Observe(*value, MakeAttributes(self.Labels));
-                }
+    // Removes the callbacks of retiring series whose 0 has been observed.
+    void Sweep() noexcept {
+        std::vector<std::shared_ptr<TObservableGaugeState>> observed;
+        {
+            std::lock_guard lock(Lock_);
+            try {
+                observed = Retiring_;
+            } catch (...) {
+                return; // the next sweep retries
             }
-        } catch (...) {
+        }
+        std::erase_if(observed, [](const auto& state) {
+            std::lock_guard lock(state->Mutex);
+            return state->LastObserved != 0.0;
+        });
+        std::lock_guard lock(Lock_);
+        for (const auto& state : observed) {
+            if (std::erase(Retiring_, state)) {
+                state->Instrument->RemoveCallback(&ObserveGauge, state.get());
+            }
         }
     }
 
-    nostd::shared_ptr<metrics::ObservableInstrument> Instrument_;
-    const std::unique_ptr<TState> State_;
-    bool Registered_ = false;
+    const nostd::shared_ptr<metrics::Meter> Meter_;
+    std::mutex Lock_;
+    // One instrument per descriptor: series differ only by the labels each callback observes.
+    std::unordered_map<std::string, nostd::shared_ptr<metrics::ObservableInstrument>> Instruments_;
+    std::vector<std::shared_ptr<TObservableGaugeState>> Retiring_;
 };
+
+class TOtelObservableGauge final : public IObservableGauge {
+public:
+    TOtelObservableGauge(std::shared_ptr<TOtelObservableGauges> gauges, std::shared_ptr<TObservableGaugeState> state)
+        : Gauges_(std::move(gauges))
+        , State_(std::move(state))
+    {}
+
+    ~TOtelObservableGauge() override {
+        Gauges_->Release(State_);
+    }
+
+private:
+    const std::shared_ptr<TOtelObservableGauges> Gauges_;
+    const std::shared_ptr<TObservableGaugeState> State_;
+};
+
+std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::string& name,
+    IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
+    const std::string& description, const std::string& unit)
+{
+    Sweep();
+    std::lock_guard lock(Lock_);
+    auto& instrument = Instruments_[name + '\x1f' + description + '\x1f' + unit];
+    if (!instrument) {
+        instrument = Meter_->CreateDoubleObservableGauge(name, description, unit);
+    }
+    // Only the SDK instrument guarantees that RemoveCallback waits for collection.
+    if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
+        return {};
+    }
+    auto state = std::make_shared<TObservableGaugeState>(instrument, MakeKey(name, labels), std::move(callback), labels);
+    auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), state);
+    // The new callback supersedes a retiring series with the same name and labels.
+    const auto superseded = std::find_if(Retiring_.begin(), Retiring_.end(),
+        [&](const auto& retiring) { return retiring->Key == state->Key; });
+    if (superseded != Retiring_.end()) {
+        (*superseded)->Instrument->RemoveCallback(&ObserveGauge, superseded->get());
+        Retiring_.erase(superseded);
+    }
+    instrument->AddCallback(&ObserveGauge, state.get());
+    return gauge;
+}
 
 class TOtelMetricRegistry : public IMetricRegistry,
                             public IObservableGaugeRegistry {
@@ -222,43 +353,13 @@ public:
         }
 
         try {
-            const auto key = MakeKey(name, labels);
-            nostd::shared_ptr<metrics::ObservableInstrument> instrument;
-            {
-                std::lock_guard lock(WrappersLock_);
-                auto& cached = ObservableInstruments_[key];
-                if (!cached) {
-                    cached = Meter_->CreateDoubleObservableGauge(name, description, unit);
-                }
-                instrument = cached;
-            }
-            // Only the SDK instrument guarantees that RemoveCallback waits for collection.
-            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
-                return {};
-            }
-            auto result = std::make_shared<TOtelObservableGauge>(std::move(instrument), std::move(callback), labels);
-            result->Register();
-            return result;
+            return ObservableGauges_->Register(name, std::move(callback), labels, description, unit);
         } catch (...) {
             return {};
         }
     }
 
 private:
-    static std::string MakeKey(const std::string& name, const TLabels& labels) {
-        std::string key;
-        key.reserve(name.size() + labels.size() * 24);
-        key.append(name);
-        key.push_back('\x1f');
-        for (const auto& [k, v] : labels) {
-            key.append(k);
-            key.push_back('\x1e');
-            key.append(v);
-            key.push_back('\x1f');
-        }
-        return key;
-    }
-
     void ConfigureHistogramBuckets(const std::string& name, const std::string& unit, const std::vector<double>& buckets) {
         if (buckets.empty()) {
             return;
@@ -308,7 +409,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ICounter>> Counters_;
     std::unordered_map<std::string, std::shared_ptr<IGauge>> Gauges_;
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> Histograms_;
-    std::unordered_map<std::string, nostd::shared_ptr<metrics::ObservableInstrument>> ObservableInstruments_;
+    const std::shared_ptr<TOtelObservableGauges> ObservableGauges_ = std::make_shared<TOtelObservableGauges>(Meter_);
 };
 
 } // namespace

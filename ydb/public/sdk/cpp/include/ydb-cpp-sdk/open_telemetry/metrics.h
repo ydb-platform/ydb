@@ -15,6 +15,8 @@ namespace NYdb::inline Dev::NMetrics {
 
 // The observable gauge capability requires the bundled SDK instrument for
 // synchronous callback removal. Other instruments use the public OTel API.
+// A gauge series that stops being observed after a non-zero value reports one 0 first,
+// because cumulative OpenTelemetry readers keep the last value of an unobserved series.
 std::shared_ptr<IMetricRegistry> CreateOtelMetricRegistry(
     opentelemetry::nostd::shared_ptr<opentelemetry::metrics::MeterProvider> meterProvider);
 

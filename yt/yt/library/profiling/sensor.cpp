@@ -110,6 +110,20 @@ void TSummary::Record(double value) const
     Summary_->Record(value);
 }
 
+void TSummary::RecordBatch(i64 count, double sum, double min, double max, double last) const
+{
+    if (!Summary_) {
+        return;
+    }
+
+    YT_VERIFY(count >= 0);
+    if (count == 0) {
+        return;
+    }
+
+    Summary_->RecordBatch(count, sum, min, max, last);
+}
+
 TSummary::operator bool() const
 {
     return Summary_.operator bool();

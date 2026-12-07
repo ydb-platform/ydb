@@ -12,6 +12,7 @@ TEST_SRCS(
     test_pybuild.py
     test_requirements.py
     test_res.py
+    test_pybuild_staging.py
     test_yql_prebuilt.py
     test_yql_python_udf.py
     test_ytest.py
@@ -33,5 +34,7 @@ DATA(
     arcadia/build/rules/go/migrations.yaml
     arcadia/build/rules/go/risky_imports.yaml
 )
+
+EXPLICIT_DATA()
 
 END()

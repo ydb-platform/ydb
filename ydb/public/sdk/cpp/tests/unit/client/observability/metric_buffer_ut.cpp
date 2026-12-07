@@ -272,6 +272,38 @@ TEST(MetricBufferTest, GaugeIsPassThrough) {
 }
 
 // ---------------------------------------------------------------------------
+// Observable gauges.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class TObservableGaugeRegistry final : public TFakeMetricRegistry, public IObservableGaugeRegistry {
+public:
+    std::shared_ptr<IObservableGauge> ObservableGauge(const std::string&, TObservableGaugeCallback,
+        const TLabels&, const std::string&, const std::string&) override
+    {
+        ++Registrations;
+        return std::make_shared<IObservableGauge>();
+    }
+
+    int Registrations = 0;
+};
+
+} // namespace
+
+TEST(MetricBufferTest, ObservableGaugesAreAdvertisedOnlyWhenTheUnderlyingRegistryHasThem) {
+    auto counters = CreateBufferedMetricRegistry(std::make_shared<TFakeMetricRegistry>());
+    EXPECT_EQ(dynamic_cast<IObservableGaugeRegistry*>(counters.get()), nullptr);
+
+    auto underlying = std::make_shared<TObservableGaugeRegistry>();
+    auto buffered = CreateBufferedMetricRegistry(underlying);
+    auto* gauges = dynamic_cast<IObservableGaugeRegistry*>(buffered.get());
+    ASSERT_NE(gauges, nullptr);
+    EXPECT_NE(gauges->ObservableGauge("test.gauge", [] { return 1.0; }), nullptr);
+    EXPECT_EQ(underlying->Registrations, 1);
+}
+
+// ---------------------------------------------------------------------------
 // Self-observability metrics are wired up.
 // ---------------------------------------------------------------------------
 

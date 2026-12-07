@@ -4,6 +4,8 @@
 #include "blobstorage_hulldefs.h"
 #include "hullds_settings.h"
 
+#include <util/generic/yexception.h>
+
 namespace NKikimr {
 
     class TTestContexts {
@@ -54,6 +56,17 @@ namespace NKikimr {
 
         const TLevelIndexSettings &GetLevelIndexSettings() const {
             return LevelIndexSettings;
+        }
+
+        template <class TLevelIndex>
+        i64 RetireFresh(TLevelIndex& index) const {
+            Y_ENSURE(index.NeedsFreshCompaction(0, true), "Expected a Fresh segment to compact");
+            auto segment = index.FindFreshSegmentForCompaction();
+            const auto bytes = VCtx->FreshIndex.GetCounter();
+            const i64 beforeRetirement = bytes->Val();
+            index.FreshCompactionSstCreated(std::move(segment));
+            index.FreshCompactionFinished();
+            return bytes->Val() - beforeRetirement;
         }
 
     private:

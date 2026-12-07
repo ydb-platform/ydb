@@ -3,6 +3,8 @@
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
 #include <algorithm>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace NYdb::inline Dev::NTopic {
@@ -13,15 +15,6 @@ TReaderBufferMetrics::TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegi
     : Registry_(std::move(registry))
     , Labels_(std::move(labels))
 {
-}
-
-TReaderBufferMetrics::~TReaderBufferMetrics() {
-    // Balance signed Add()s before the reader name can be reused.
-    ClearPartitions();
-    Credit_ = 0;
-    if (Registered_) {
-        Publish();
-    }
 }
 
 void TReaderBufferMetrics::Receive(std::uint64_t partition, std::uint64_t firstOffset, std::uint64_t endOffset,
@@ -101,38 +94,7 @@ void TReaderBufferMetrics::AdjustCredit(size_t generation, std::int64_t delta) n
     }
 }
 
-void TReaderBufferMetrics::RegisterGauges() noexcept {
-    const auto makeGauge = [&](auto name, auto description, auto unit) {
-        try {
-            return Registry_->Gauge(std::string(name), Labels_, std::string(description), std::string(unit));
-        } catch (...) {
-            return std::shared_ptr<NMetrics::IGauge>{};
-        }
-    };
-    CountGauge_ = makeGauge(NObs::MetricName::kTopicReaderLocalBufferMessages,
-        NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage);
-    CreditGauge_ = makeGauge(NObs::MetricName::kTopicReaderCreditBalanceBytes,
-        NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes);
-    if (auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get())) {
-        try {
-            AgeGauge_ = registry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
-                [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
-                    const auto snapshot = weak.lock();
-                    if (!snapshot) {
-                        return std::nullopt;
-                    }
-                    const auto oldest = snapshot->load();
-                    return oldest == TClock::time_point::max() ? 0.0
-                        : std::chrono::duration<double>(TClock::now() - oldest).count();
-                }, Labels_, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
-                std::string(NObs::MetricUnit::kSeconds));
-        } catch (...) {
-        }
-    }
-    Registered_ = true;
-}
-
-void TReaderBufferMetrics::Publish() noexcept {
+void TReaderBufferMetrics::Export() noexcept {
     std::int64_t count, credit;
     {
         std::lock_guard guard(Lock_);
@@ -146,40 +108,64 @@ void TReaderBufferMetrics::Publish() noexcept {
         }
         Oldest_->store(oldest);
     }
-    const auto publish = [](const auto& gauge, std::int64_t value, std::int64_t& published) {
-        if (gauge && value != published) {
-            try {
-                gauge->Add(static_cast<double>(value - published));
-                published = value;
-            } catch (...) {
-            }
+    ExportCount(count);
+    ExportCredit(credit);
+    auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get());
+    if (!AgeGauge_ && registry) {
+        try {
+            AgeGauge_ = registry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
+                [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
+                    const auto oldest = weak.lock();
+                    if (!oldest) {
+                        return std::nullopt;
+                    }
+                    const auto receivedAt = oldest->load();
+                    return receivedAt == TClock::time_point::max() ? 0.0
+                        : std::chrono::duration<double>(TClock::now() - receivedAt).count();
+                }, Labels_, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
+                std::string(NObs::MetricUnit::kSeconds));
+        } catch (...) {
+            // The next pass retries this gauge.
         }
-    };
-    publish(CreditGauge_, credit, PublishedCredit_);
-    publish(CountGauge_, count, PublishedCount_);
+    }
 }
 
-void TReaderBufferMetrics::Flush(bool allowGaugeRegistryCalls) noexcept {
-    std::unique_lock lock(FlushLock_);
-    RegistrationRequested_ |= allowGaugeRegistryCalls;
-    if (Flushing_) {
-        FlushRequested_ = true;
+void TReaderBufferMetrics::Unregister() noexcept {
+    // A released reader contributes zero, so its name can be reused.
+    ExportCount(0);
+    ExportCredit(0);
+    CountGauge_.reset();
+    CreditGauge_.reset();
+    AgeGauge_.reset();
+}
+
+void TReaderBufferMetrics::ExportCount(std::int64_t value) noexcept {
+    ExportUpDownCounter(CountGauge_, value, PublishedCount_, NObs::MetricName::kTopicReaderLocalBufferMessages,
+        NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage);
+}
+
+void TReaderBufferMetrics::ExportCredit(std::int64_t value) noexcept {
+    ExportUpDownCounter(CreditGauge_, value, PublishedCredit_, NObs::MetricName::kTopicReaderCreditBalanceBytes,
+        NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes);
+}
+
+void TReaderBufferMetrics::ExportUpDownCounter(std::shared_ptr<NMetrics::IGauge>& gauge, std::int64_t value,
+    std::int64_t& published, std::string_view name, std::string_view description, std::string_view unit) noexcept
+{
+    if (value == published) {
         return;
     }
-    Flushing_ = true;
-    do {
-        const bool registerGauges = std::exchange(RegistrationRequested_, false) && !Registered_;
-        FlushRequested_ = false;
-        lock.unlock(); // registry callbacks can reenter Flush
-        if (registerGauges) {
-            RegisterGauges();
+    try {
+        if (!gauge) {
+            gauge = Registry_->Gauge(std::string(name), Labels_, std::string(description), std::string(unit));
         }
-        if (Registered_) {
-            Publish();
+        if (gauge) {
+            gauge->Add(static_cast<double>(value - published));
+            published = value;
         }
-        lock.lock();
-    } while (FlushRequested_);
-    Flushing_ = false;
+    } catch (...) {
+        // The registry failed: the next pass publishes the whole change.
+    }
 }
 
 } // namespace NYdb::NTopic

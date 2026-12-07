@@ -11,6 +11,9 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 
+#include <util/generic/scope.h>
+#include <set>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_LOGCUTTER
 
 using namespace NKikimrServices;
@@ -39,6 +42,29 @@ namespace NKikimr {
             TActorId CommitterId = {};
             // FirstLsnToKeep reported to LogCutter last time
             TMaybe<ui64> LastReportedFirstLsnToKeep;
+            std::set<std::tuple<ui64, TActorId, ui64>> LogWatches; // after LSN, subscriber, session cookie
+
+            void NotifyLogWatches() {
+                if (!LogWatches.empty()) {
+                    const ui64 last = KeepState.GetLastLsn();
+                    auto it = LogWatches.begin();
+                    while (it != LogWatches.end() && std::get<0>(*it) < last) {
+                        const auto& [_, actor, cookie] = *it;
+                        Send(actor, new TEvSyncLogChanged, 0, cookie);
+                        it = LogWatches.erase(it);
+                    }
+                }
+            }
+
+            void Handle(TEvSyncLogWatch::TPtr& ev) {
+                auto key = std::make_tuple(ev->Get()->AfterLsn, ev->Sender, ev->Cookie);
+                if (ev->Get()->Subscribe) {
+                    LogWatches.emplace(key);
+                    NotifyLogWatches();
+                } else {
+                    LogWatches.erase(key);
+                }
+            }
 
             void Bootstrap(const TActorContext &ctx) {
                 KeepState.Init(
@@ -80,6 +106,7 @@ namespace NKikimr {
             // PERFORM ACTIONS
             ////////////////////////////////////////////////////////////////////////
             void PerformActions(const TActorContext &ctx) {
+                Y_DEFER { NotifyLogWatches(); };
                 KeepState.UpdateAtomics(TActivationContext::Now());
 
                 if (auto v = KeepState.GetChunksToForget(); !v.empty()) {
@@ -234,7 +261,7 @@ namespace NKikimr {
             void Handle(TEvSyncLogSnapshot::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncLogGetSnapshot();
                 if (const auto& peer = ev->Get()->PeerRead) {
-                    KeepState.NotePeerReadSnapshot(peer->OrderNumber, peer->SyncedLsn);
+                    KeepState.NotePeerReadSnapshot(peer->OrderNumber, peer->SyncedLsn, peer->Speculative);
                 }
                 auto snap = KeepState.GetSyncLogSnapshot();
                 TString sublogContent;
@@ -348,6 +375,7 @@ namespace NKikimr {
                 hFunc(TEvPhantomFlagStorageCommitData, Handle)
                 hFunc(TEvLocalSyncData, Handle)
                 hFunc(TEvSyncLogReserveFullSync, Handle)
+                hFunc(TEvSyncLogWatch, Handle)
                 hFunc(TEvSyncLogUpdateNeighbourSyncedLsn, Handle)
                 cFunc(TEvents::TEvWakeup::EventType, UpdateCounters)
                 hFunc(NPDisk::TEvChunkForgetResult, [&](auto&) {});

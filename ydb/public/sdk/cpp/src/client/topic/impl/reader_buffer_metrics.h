@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 
 namespace NYdb::inline Dev::NTopic {
@@ -17,7 +19,6 @@ public:
     using TClock = std::chrono::steady_clock;
 
     TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
-    ~TReaderBufferMetrics();
 
     void Receive(std::uint64_t partition, std::uint64_t firstOffset, std::uint64_t endOffset, std::uint64_t count,
         TClock::time_point receivedAt = TClock::now()) noexcept;
@@ -27,7 +28,10 @@ public:
     void StartCreditStream(size_t generation) noexcept;
     void FinishCreditStream(size_t generation) noexcept;
     void AdjustCredit(size_t generation, std::int64_t delta) noexcept;
-    void Flush(bool allowGaugeRegistryCalls) noexcept;
+
+    // Export thread only (TReaderMetrics::Export and TReaderMetrics::Release).
+    void Export() noexcept;
+    void Unregister() noexcept;
 
 private:
     struct TReceipt {
@@ -37,11 +41,13 @@ private:
         TClock::time_point ReceivedAt;
     };
 
-    void RegisterGauges() noexcept;
-    void Publish() noexcept;
+    void ExportCount(std::int64_t value) noexcept;
+    void ExportCredit(std::int64_t value) noexcept;
+    void ExportUpDownCounter(std::shared_ptr<NMetrics::IGauge>& gauge, std::int64_t value, std::int64_t& published,
+        std::string_view name, std::string_view description, std::string_view unit) noexcept;
 
-    std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
-    NMetrics::TLabels Labels_;
+    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    const NMetrics::TLabels Labels_;
     std::mutex Lock_;
     std::unordered_map<std::uint64_t, std::deque<TReceipt>> Pending_;
     std::int64_t Count_ = 0;
@@ -49,18 +55,14 @@ private:
     std::int64_t Credit_ = 0;
 
     using TOldest = std::atomic<TClock::time_point>;
-    std::shared_ptr<TOldest> Oldest_ = std::make_shared<TOldest>(TClock::time_point::max());
+    const std::shared_ptr<TOldest> Oldest_ = std::make_shared<TOldest>(TClock::time_point::max());
+
+    // Export thread only.
     std::shared_ptr<NMetrics::IGauge> CountGauge_;
     std::shared_ptr<NMetrics::IGauge> CreditGauge_;
     std::shared_ptr<NMetrics::IObservableGauge> AgeGauge_;
     std::int64_t PublishedCount_ = 0;
     std::int64_t PublishedCredit_ = 0;
-    bool Registered_ = false;
-
-    std::mutex FlushLock_;
-    bool Flushing_ = false;
-    bool FlushRequested_ = false;
-    bool RegistrationRequested_ = false;
 };
 
 } // namespace NYdb::NTopic

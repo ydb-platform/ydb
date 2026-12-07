@@ -963,7 +963,7 @@ public:
         auto& buffer = metrics->GetBufferMetrics();
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
-        metrics->Flush(true);
+        metrics->Export();
         const auto credit = registry->GetGauge("ydb.topic.reader.credit_balance_bytes", labels);
         UNIT_ASSERT(credit);
         UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 120);
@@ -995,6 +995,7 @@ public:
                 session.OnReadDoneImpl(std::move(response), deferred);
             }
             callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
+            metrics->Export();
         };
         receiveEmpty(1, 20);
         UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);

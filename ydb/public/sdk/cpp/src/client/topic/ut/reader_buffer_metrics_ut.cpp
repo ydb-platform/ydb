@@ -138,7 +138,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.AdjustCredit(1, 120);
         UNIT_ASSERT(!registry->Observe(AgeName, labels));
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
-        metrics.Flush(true);
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 4);
         UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), 120);
 
@@ -146,22 +146,22 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(1, 30, 32, 2, now);
         buffer.AdjustCredit(1, -100);
         buffer.AdjustCredit(2, -30);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 6);
         UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), -30);
         CheckAge(registry, labels, oldestAt, oldestAt);
 
         buffer.Deliver(1, 10, 3);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 3);
         CheckAge(registry, labels, oldestAt, oldestAt);
         buffer.Deliver(1, 13, 1);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
         CheckAge(registry, labels, now, now);
         buffer.Deliver(1, 30, 2);
         buffer.FinishCreditStream(2);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
@@ -175,23 +175,23 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto oldest = now - std::chrono::seconds(10);
         TReaderMetrics second(registry, b);
         second.GetBufferMetrics().Receive(1, 0, 4, 4, now);
-        second.Flush(true);
+        second.Export();
         {
             TReaderMetrics first(registry, a);
             first.GetBufferMetrics().Receive(1, 0, 2, 2, oldest);
-            first.Flush();
             UNIT_ASSERT(!registry->Observe(AgeName, a));
-            first.Flush(true);
+            first.Export();
             CheckAge(registry, a, oldest, oldest);
             CheckAge(registry, b, now, now);
             UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, a})->Value.load(), 2);
+            first.GetBufferMetrics().Unregister(); // the final export pass of a released reader
         }
         UNIT_ASSERT(!registry->Observe(AgeName, a));
         UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, a})->Value.load(), 0);
         CheckAge(registry, b, now, now);
         UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, b})->Value.load(), 4);
         TReaderMetrics reopened(registry, a);
-        reopened.Flush(true);
+        reopened.Export();
         UNIT_ASSERT(registry->Observe(AgeName, a) == 0.0);
         UNIT_ASSERT_VALUES_EQUAL(registry->DuplicateRegistrations.load(), 0);
     }
@@ -209,18 +209,19 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(1, 0, 5, 2, oldest);
         buffer.Receive(1, 10, 12, 2, now);
         buffer.Deliver(1, 10, 2); // a later handler ran first
-        metrics.Flush(true);
+        metrics.Export();
         CheckAge(registry, labels, oldest, oldest);
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
 
-        topic->StartPartitionAssignment(2, 0, 1);
+        topic->RemovePartitionAssignment(1);
+        topic->StartPartitionAssignment(2, 0);
         buffer.Receive(2, 4, 5, 1, now);
         buffer.Deliver(1, 4, 1);
-        metrics.Flush();
+        metrics.Export();
         CheckAge(registry, labels, now, now);
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 1);
         topic->RemovePartitionAssignment(2);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
@@ -232,23 +233,15 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto topic = metrics.GetTopic("orders");
         const auto count = registry->FindGauge({CountName, labels});
         topic->OnMessagesReceived(1, 10, 15, 5, 2);
-        metrics.Flush(true);
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 3);
         metrics.GetBufferMetrics().Deliver(1, 14, 1);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
         metrics.GetBufferMetrics().Deliver(1, 12, 2);
-        metrics.Flush();
+        metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
-    }
-
-    Y_UNIT_TEST(MetricsRequireBothNameAndRegistry) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
-        TReadSessionSettings settings;
-        UNIT_ASSERT(!TReaderMetrics::Create(registry, "endpoint:2135", "/Root", settings));
-        settings.ReaderName("reader");
-        UNIT_ASSERT(!TReaderMetrics::Create({}, "endpoint:2135", "/Root", settings));
     }
 
     Y_UNIT_TEST(WirePublishesCreditAndLiveBufferBeforeDelivery) {

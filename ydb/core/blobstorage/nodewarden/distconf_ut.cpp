@@ -9644,6 +9644,22 @@ selector_config: []
         }), "the expansion did not become durable on the healthy nodes");
     }
 
+    auto MakeThreeNodeStateStorageSelfHealRequest() {
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *heal = request->Record.MutableSelfHealNodesStateUpdate();
+        heal->SetEnableSelfHealStateStorage(true);
+        heal->SetPileupReplicas(true);
+        heal->SetWaitForConfigStep(1);
+        heal->SetOverrideRingsCount(3);
+        heal->SetOverrideReplicasInRingCount(1);
+        for (ui32 nodeId : {1, 2, 3}) {
+            auto *node = heal->AddNodesState();
+            node->SetNodeId(nodeId);
+            node->SetState(NKikimr::GOOD);
+        }
+        return request;
+    }
+
     Y_UNIT_TEST(OldNodeDisconnectPreservesAddedNodeResponses) {
         CheckDisconnectPreservesOtherAddedNodeResponses(2);
     }
@@ -9770,27 +9786,17 @@ selector_config: []
             fixture.Keepers.push_back(RegisterKeeper(runtime, fixture.Config, nodeId, fixture.State, {}, &bridge, &policy));
         }
         UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
+        auto request = MakeThreeNodeStateStorageSelfHealRequest();
         if (loseAdvanceReplies) {
             CheckStaysConverged(runtime, fixture.Keepers);
         }
         if (migrateSelection) {
+            request->Record.MutableSelfHealNodesStateUpdate()->SetPileupReplicas(false);
             UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
                 AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
             }));
         }
         edge = runtime.AllocateEdgeActor(1);
-        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto *command = request->Record.MutableSelfHealNodesStateUpdate();
-        command->SetEnableSelfHealStateStorage(true);
-        command->SetWaitForConfigStep(1);
-        command->SetPileupReplicas(!migrateSelection);
-        command->SetOverrideRingsCount(3);
-        command->SetOverrideReplicasInRingCount(1);
-        for (ui32 nodeId : {1, 2, 3}) {
-            auto *nodeState = command->AddNodesState();
-            nodeState->SetNodeId(nodeId);
-            nodeState->SetState(0);
-        }
         runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
         if (advanceCase != EBoardHealAdvance::None) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return releaseCommit.has_value(); }));

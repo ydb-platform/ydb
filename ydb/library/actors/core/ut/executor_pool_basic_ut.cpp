@@ -8,6 +8,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <thread>
+
 using namespace NActors;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -87,6 +89,25 @@ THolder<TActorSystemSetup> GetActorSystemSetup(TBasicExecutorPool* pool)
 }
 
 Y_UNIT_TEST_SUITE(BasicExecutorPool) {
+
+    Y_UNIT_TEST(WaitingStatsDuringThreadCountChange) {
+        TBasicExecutorPool pool(TBasicExecutorPoolConfig{
+            .Threads = 2,
+            .MinThreadCount = 1,
+            .MaxThreadCount = 2,
+        }, nullptr);
+
+        TWaitingStats<ui64> stats;
+        // Keep the update unordered with both stats accesses for ThreadSanitizer.
+        std::thread updateThreadCount([&pool] {
+            pool.SetFullThreadCount(1);
+        });
+        pool.GetWaitingStats(stats);
+        pool.ClearWaitingStats();
+        updateThreadCount.join();
+
+        UNIT_ASSERT_VALUES_EQUAL(pool.GetFullThreadCount(), 1);
+    }
 
     Y_UNIT_TEST(CheckCompleteOne) {
         const size_t size = 4;

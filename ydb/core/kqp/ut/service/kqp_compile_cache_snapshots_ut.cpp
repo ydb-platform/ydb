@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_replay_test_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -100,11 +101,12 @@ struct TPreCboFixture {
     }
 
     void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
-        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>()) {
+        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false) {
         auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
             Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
         request->StaleEntry = std::move(stale);
+        request->UsePessimisticLocks = usePessimisticLocks;
         Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
     }
 
@@ -211,20 +213,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
     }
 
     // The optimizer's answer decides the record: the same graph keeps it, a new one replaces it,
-    // none stores the plan. V1 ignores pre-CBO graphs.
-    Y_UNIT_TEST_TWIN(PublishRules, CompileCacheV2) {
-        TPreCboFixture f(CompileCacheV2);
+    // none stores the plan.
+    Y_UNIT_TEST(PublishRules) {
+        TPreCboFixture f(true);
 
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
         f.Send();
         const auto cold = f.Receive(false);
         const TString uid = cold->Uid;
-
-        if (!CompileCacheV2) {
-            f.Send();
-            UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
-            return;
-        }
 
         // Echo only what reaches RBO on resume. The service must keep the original publication.
         f.Output.reset();
@@ -339,7 +335,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
     }
 
     Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {
-        TPreCboFixture f(true);
+        TPreCboFixture f(true, /*readCommitted=*/false);
         f.Send();
         const auto prepared = f.Receive(false);
 
@@ -350,6 +346,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto result = f.Receive(false);
         UNIT_ASSERT(result->Query->DecodeGUCSettings() == *guc);
         f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+
+        f.SendRecompile(prepared->Uid, "root@builtin", prepared, false, guc, /*usePessimisticLocks=*/true);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::BAD_REQUEST);
+        f.SendByUid(prepared->Uid);
         UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
     }
 

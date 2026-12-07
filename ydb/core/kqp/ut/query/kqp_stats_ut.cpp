@@ -498,10 +498,10 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
         return TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
     };
-    auto send = [&](const TString& text, bool prepare = false) {
+    auto send = [&](const TString& text, bool prepare = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = makeQuery(text);
         runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
-            token, "", Nothing(), std::move(query), true, prepare, TInstant::Max(), nullptr, gucSettings,
+            token, "", Nothing(), std::move(query), true, prepare, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     auto recompile = [&](const TString& uid) {
@@ -602,6 +602,25 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
     auto execute = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
     UNIT_ASSERT(execute && execute->Get()->CompileResult);
     UNIT_ASSERT_VALUES_EQUAL(execute->Get()->CompileResult->Status, CompileCacheV2 ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::NOT_FOUND);
+
+    if (CompileCacheV2) {
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Minutes(5);
+        send("SELECT 45 AS expired_prepare;", true, deadline);
+        holdCompile();
+        invalidateCache();
+        runtime.UpdateCurrentTime(deadline + TDuration::MicroSeconds(1));
+
+        const auto counters = runtime.GetAppData().Counters->FindSubgroup("counters", "ydb");
+        UNIT_ASSERT(counters);
+        const auto started = counters->FindNamedCounter("name", "table.query.compilation.count");
+        UNIT_ASSERT(started);
+        const auto beforeRetry = started->Val();
+        runtime.Send(blockedCompile.Release());
+        auto expired = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(expired && expired->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->CompileResult->Status, Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeRetry);
+    }
 }
 
 auto GetYqlStreamIterator(

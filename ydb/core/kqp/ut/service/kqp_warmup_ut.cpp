@@ -1761,11 +1761,12 @@ namespace {
                 "WarmupSavedCompileMs must be non-decreasing"
                 << " (was " << savedMsBeforeWarmup << ", now " << savedMsAfterFirstClientRound << ")");
 
-            VerifyQueriesServedFromCache(kikimr, env.UserSids, env.IsThreadLocked);
-
-            const i64 hitsAfterSecondClientRound = counters.WarmupHitsInWindow->Val();
-            UNIT_ASSERT_VALUES_EQUAL_C(hitsAfterSecondClientRound, hitsAfterFirstClientRound,
-                "Repeated client hits on the same warmup uid must not be counted again");
+            // The cache UT covers repeated hits for V2.
+            if (!CompileCacheV2) {
+                VerifyQueriesServedFromCache(kikimr, env.UserSids, env.IsThreadLocked);
+                UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupHitsInWindow->Val(), hitsAfterFirstClientRound,
+                    "Repeated client hits on the same warmup uid must not be counted again");
+            }
         }
 
         Y_UNIT_TEST_TWIN(ObservationWindowHitsAreAttributedToWarmupQueryApi, CompileCacheV2) {

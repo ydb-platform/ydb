@@ -444,6 +444,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
                     ev->Recipient == MakeBlobStorageProxyID(pileGroups[1])) {
                 const auto *msg = ev->Get<TEvBlobStorage::TEvGet>();
                 UNIT_ASSERT(msg->DoNotReportIndexRestoreGetMissingBlobs);
+                UNIT_ASSERT_VALUES_EQUAL(msg->DataKind, NKikimrBlobStorage::TDataKind::SYSTEM);
                 for (ui32 i = 0; i < msg->QuerySize; ++i) {
                     fallbackQueries.push_back(msg->Queries[i]);
                 }
@@ -458,6 +459,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
             queries[1].Set(ids[1], shift, size);
             auto get = std::make_unique<TEvBlobStorage::TEvGet>(queries, 2, TInstant::Max(), NKikimrBlobStorage::FastRead);
             get->DoNotReportIndexRestoreGetMissingBlobs = true;
+            get->DataKind = NKikimrBlobStorage::TDataKind::SYSTEM;
             SendToBSProxy(edge, groupId, get.release());
         });
         const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

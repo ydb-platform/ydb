@@ -171,6 +171,7 @@ namespace NKikimr {
                 result->PhantomCheck = original.PhantomCheck;
                 result->Decommission = original.Decommission;
                 result->ReaderTabletData = original.ReaderTabletData;
+                result->DataKind = original.DataKind;
             }
             result->DoNotReportIndexRestoreGetMissingBlobs = original.DoNotReportIndexRestoreGetMissingBlobs;
             return result;

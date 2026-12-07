@@ -43,7 +43,8 @@ def test_ballot_metadata_round_trip(tmp_path, accepted):
     base.Generation = 41
     base.Fingerprint = hashlib.sha1(base.SerializeToString()).digest()
     record.PromisedBallot.Round = 7
-    record.PromisedBallot.RootId = b"A"
+    record.PromisedBallot.RootId.RawX1 = 1
+    record.PromisedBallot.RootId.RawX2 = 1 << 32
     if accepted:
         proposed = record.ProposedStorageConfig
         proposed.Generation = 42

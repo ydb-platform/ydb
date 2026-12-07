@@ -3655,7 +3655,7 @@ selector_config: []
             if constexpr (hasAcceptedBallot) {
                 NKikimrBlobStorage::TConfigBallot ballot;
                 ballot.SetRound(7);
-                ballot.SetRootId("A");
+                ActorIdToProto(fixture.Root(), ballot.MutableRootId());
                 const TString path = "/dev/disk" + std::to_string(nodeId) + "_1";
                 const auto vote = [&](std::optional<NKikimrBlobStorage::TStorageConfig> value) {
                     const auto edge = fixture.Runtime.AllocateEdgeActor(nodeId);

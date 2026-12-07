@@ -659,7 +659,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         }
         NKikimrBlobStorage::TConfigBallot ballot;
         ballot.SetRound(1);
-        ballot.SetRootId("A");
+        ActorIdToProto(edge, ballot.MutableRootId());
         runtime->Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenWriteMetadata(path, ballot, std::nullopt)), 1);
         const auto vote = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false,
             runtime->GetClock() + TDuration::Seconds(1));

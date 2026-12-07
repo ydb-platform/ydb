@@ -206,8 +206,12 @@ namespace NKikimr::NStorage {
 
     bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
             const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config) {
-        const auto validBallot = [](const auto& b) { return b.GetRound() && !b.GetRootId().empty(); };
-        const auto order = [](const auto& b) { return std::pair{b.GetRound(), TStringBuf(b.GetRootId())}; };
+        const auto validBallot = [](const auto& b) {
+            const auto& id = b.GetRootId();
+            const auto root = ActorIdFromProto(id);
+            return b.GetRound() && id.IsInitialized() && root && !root.IsService();
+        };
+        const auto order = [](const auto& b) { return std::pair{b.GetRound(), ActorIdFromProto(b.GetRootId())}; };
         const auto& base = record.GetCommittedStorageConfig();
         if (!validBallot(ballot) || !base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)
                 || !record.GetCommitPendingFingerprint().empty()) {

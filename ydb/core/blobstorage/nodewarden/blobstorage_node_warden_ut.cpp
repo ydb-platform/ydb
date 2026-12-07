@@ -1737,10 +1737,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&y);
         TConfigBallot oldRoot;
         oldRoot.SetRound(7);
-        oldRoot.SetRootId("A");
+        ActorIdToProto(TActorId(1, 0, 512, 1), oldRoot.MutableRootId());
         TConfigBallot newRoot;
         newRoot.SetRound(8);
-        newRoot.SetRootId("B");
+        ActorIdToProto(TActorId(255, 0, 256, 1), newRoot.MutableRootId());
 
         for (const bool restarted : {false, true}) {
             TTestBasicRuntime runtime(1, false);
@@ -1777,11 +1777,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
                 checkNewRoot();
                 auto competingRoot = newRoot;
-                competingRoot.SetRootId("C");
+                ActorIdToProto(TActorId(256, 0, 256, 1), competingRoot.MutableRootId());
                 receive(send(new TWrite(path, competingRoot, std::nullopt)));
                 receive(send(new TWrite(path, newRoot, std::nullopt)), true);
                 receive(send(new TWrite(path, newRoot, x)), true);
                 receive(send(new TWrite(path, competingRoot, x)));
+                auto nextRound = competingRoot;
+                nextRound.SetRound(competingRoot.GetRound() + 1);
+                receive(send(new TWrite(path, nextRound, std::nullopt)));
+                receive(send(new TWrite(path, competingRoot, x)), true);
                 break;
             }
             auto pending = initial;
@@ -1789,6 +1793,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             receive(send(new TWrite(path, pending)));
             receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
             receive(send(new TWrite(path, initial)));
+            for (const auto& invalidId : {TActorId{}, warden}) {
+                auto invalid = oldRoot;
+                ActorIdToProto(invalidId, invalid.MutableRootId());
+                receive(send(new TWrite(path, invalid, std::nullopt)), true);
+            }
+            auto incomplete = oldRoot;
+            incomplete.MutableRootId()->ClearRawX2();
+            receive(send(new TWrite(path, incomplete, std::nullopt)), true);
             receive(send(new TWrite(path, oldRoot, x)), true);
             receive(send(new TWrite(path, oldRoot, std::nullopt)));
             {
@@ -1833,7 +1845,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         base->SetGeneration(41);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
         record.MutablePromisedBallot()->SetRound(8);
-        record.MutablePromisedBallot()->SetRootId("B");
+        ActorIdToProto(TActorId(1, 0, 256, 1), record.MutablePromisedBallot()->MutableRootId());
         ui64 offset;
         {
             TTestBasicRuntime runtime(1, false);

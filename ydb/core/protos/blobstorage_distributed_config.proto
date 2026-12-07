@@ -45,7 +45,8 @@ message TStorageConfig { // contents of storage metadata
 
 message TConfigBallot {
     uint64 Round = 1;
-    bytes RootId = 2;
+    reserved 2;
+    NActorsProto.TActorId RootId = 3;
 }
 
 message TPDiskMetadataRecord {

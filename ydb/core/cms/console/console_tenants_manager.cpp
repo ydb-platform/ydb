@@ -1898,6 +1898,7 @@ void TTenantsManager::ClearState()
     TenantIdToName.clear();
     RemovedTenants.clear();
     DatabaseReadOnlyOperations.clear();
+    DatabaseReadOnlyHistory.clear();
     DatabaseReadOnlyIdempotencyKeys.clear();
     DatabaseReadOnlyProgress.clear();
     DatabaseReadOnlySubscribers.clear();
@@ -3020,6 +3021,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
     auto registeredRowset = db.Table<Schema::RegisteredUnits>().Range().Select<Schema::RegisteredUnits::TColumns>();
     auto decommitRowset = db.Table<Schema::DecommittedGroups>().Range().Select<Schema::DecommittedGroups::TColumns>();
     auto readOnlyRowset = db.Table<Schema::DatabaseReadOnlyOperations>().Range().Select();
+    auto nextReadOnlyEpochRow = db.Table<Schema::Config>().Key(TConsole::ConfigKeyNextDatabaseReadOnlyEpoch).Select<Schema::Config::Value>();
 
     if (!tenantRowset.IsReady()
         || !removedRowset.IsReady()
@@ -3028,6 +3030,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         || !registeredRowset.IsReady()
         || !decommitRowset.IsReady()
         || !readOnlyRowset.IsReady()
+        || !nextReadOnlyEpochRow.IsReady()
         )
         return false;
 
@@ -3118,6 +3121,10 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         sharedTenant->HostedTenants.emplace(tenant);
     }
 
+    if (nextReadOnlyEpochRow.IsValid()) {
+        NextDatabaseReadOnlyEpoch = FromString<ui64>(nextReadOnlyEpochRow.GetValue<Schema::Config::Value>());
+        Y_ENSURE(NextDatabaseReadOnlyEpoch);
+    }
     while (!readOnlyRowset.EndOfSet()) {
         NKikimrConsole::TDatabaseReadOnlyOperation operation;
         Y_ENSURE(operation.ParseFromString(readOnlyRowset.GetValue<Schema::DatabaseReadOnlyOperations::State>()));
@@ -3268,6 +3275,24 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         pr.second->ParseComputationalUnits(Config);
         SlotStats.AllocateSlots(pr.second->Slots);
     }
+
+    // Apply retention to existing history on recovery as well. Loading is not
+    // externally visible until the enclosing transaction commits.
+    TVector<ui64> removedOperations;
+    for (const auto& [domainId, history] : DatabaseReadOnlyHistory) {
+        if (GetTenant(domainId)) {
+            const auto removed = DbPruneDatabaseReadOnlyOperations(domainId, DatabaseReadOnlyHistoryLimit, txc);
+            removedOperations.insert(removedOperations.end(), removed.begin(), removed.end());
+        } else {
+            for (const auto epoch : history) {
+                db.Table<Schema::DatabaseReadOnlyOperations>().Key(epoch).Delete();
+                removedOperations.push_back(epoch);
+            }
+        }
+    }
+    RemoveDatabaseReadOnlyOperations(removedOperations);
+    db.Table<Schema::Config>().Key(TConsole::ConfigKeyNextDatabaseReadOnlyEpoch)
+        .Update<Schema::Config::Value>(ToString(NextDatabaseReadOnlyEpoch));
 
     return true;
 }

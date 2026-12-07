@@ -151,11 +151,61 @@ namespace NKikimr::NConsole {
     }
 
     void TTenantsManager::IndexDatabaseReadOnlyOperation(const NKikimrConsole::TDatabaseReadOnlyOperation& operation) {
-        if (!operation.GetIdempotencyKey() || !operation.GetDomainOwnerId() || !operation.GetDomainLocalPathId()) {
-            return;
+        const TDomainId domainId(operation.GetDomainOwnerId(), operation.GetDomainLocalPathId());
+        DatabaseReadOnlyHistory[domainId].insert(operation.GetEpoch());
+        if (operation.GetIdempotencyKey()) {
+            DatabaseReadOnlyIdempotencyKeys.emplace(std::make_pair(domainId, operation.GetIdempotencyKey()), operation.GetEpoch());
         }
-        const auto key = std::make_pair(TDomainId(operation.GetDomainOwnerId(), operation.GetDomainLocalPathId()), operation.GetIdempotencyKey());
-        DatabaseReadOnlyIdempotencyKeys.emplace(key, operation.GetEpoch());
+    }
+
+    TVector<ui64> TTenantsManager::DbPruneDatabaseReadOnlyOperations(const TDomainId& domainId, size_t keepCount,
+                                                                    TTransactionContext& txc) const
+    {
+        TVector<ui64> removed;
+        const auto history = DatabaseReadOnlyHistory.find(domainId);
+        if (history == DatabaseReadOnlyHistory.end()) {
+            return removed;
+        }
+        const auto tenant = GetTenant(domainId);
+        size_t remaining = history->second.size();
+        for (const auto epoch : history->second) {
+            if (remaining <= keepCount) {
+                break;
+            }
+            // Keep running operations and the state used to restore a live database.
+            if (!DatabaseReadOnlyOperations.at(epoch).GetReady()
+                || (keepCount && tenant && tenant->DataReadOnlyEpoch == epoch))
+            {
+                continue;
+            }
+            NIceDb::TNiceDb(txc.DB).Table<Schema::DatabaseReadOnlyOperations>().Key(epoch).Delete();
+            removed.push_back(epoch);
+            --remaining;
+        }
+        return removed;
+    }
+
+    void TTenantsManager::RemoveDatabaseReadOnlyOperations(const TVector<ui64>& epochs) {
+        for (const auto epoch : epochs) {
+            const auto operation = DatabaseReadOnlyOperations.find(epoch);
+            Y_ENSURE(operation != DatabaseReadOnlyOperations.end());
+            const TDomainId domainId(operation->second.GetDomainOwnerId(), operation->second.GetDomainLocalPathId());
+            if (operation->second.GetIdempotencyKey()) {
+                const auto key = DatabaseReadOnlyIdempotencyKeys.find(std::make_pair(domainId, operation->second.GetIdempotencyKey()));
+                if (key != DatabaseReadOnlyIdempotencyKeys.end() && key->second == epoch) {
+                    DatabaseReadOnlyIdempotencyKeys.erase(key);
+                }
+            }
+            auto history = DatabaseReadOnlyHistory.find(domainId);
+            Y_ENSURE(history != DatabaseReadOnlyHistory.end());
+            history->second.erase(epoch);
+            if (history->second.empty()) {
+                DatabaseReadOnlyHistory.erase(history);
+            }
+            DatabaseReadOnlyProgress.erase(epoch);
+            DatabaseReadOnlySubscribers.erase(epoch);
+            DatabaseReadOnlyOperations.erase(operation);
+        }
     }
 
     void TTenantsManager::FillDatabaseReadOnlyOperation(ui64 epoch, Ydb::Operations::Operation& result) {
@@ -200,6 +250,10 @@ namespace NKikimr::NConsole {
         ui64 Epoch = 0;
         ui64 CancelledEpoch = 0;
         NKikimrConsole::TDatabaseReadOnlyOperation Cancelled;
+        NKikimrConsole::TDatabaseReadOnlyOperation NewOperation;
+        TTenant::TPtr Tenant;
+        ui64 NewGeneration = 0;
+        TVector<ui64> RemovedOperations;
         bool Start = false;
 
     public:
@@ -298,20 +352,24 @@ namespace NKikimr::NConsole {
                 Cancelled.SetIssue("Superseded by another data_read_only request");
                 db.Table<Schema::DatabaseReadOnlyOperations>().Key(CancelledEpoch).Update<Schema::DatabaseReadOnlyOperations::State>(Cancelled.SerializeAsString());
             }
-            Epoch = Self->NextDatabaseReadOnlyEpoch++;
-            Y_ENSURE(Epoch && Self->NextDatabaseReadOnlyEpoch);
-            auto& operation = Self->DatabaseReadOnlyOperations[Epoch];
-            operation.SetPath(tenant->Path);
-            operation.SetDomainOwnerId(tenant->DomainId.OwnerId);
-            operation.SetDomainLocalPathId(tenant->DomainId.LocalPathId);
-            operation.SetEpoch(Epoch);
-            operation.SetDataReadOnly(request.data_read_only());
-            operation.SetIdempotencyKey(idempotencyKey);
-            db.Table<Schema::DatabaseReadOnlyOperations>().Key(Epoch).Update<Schema::DatabaseReadOnlyOperations::State>(operation.SerializeAsString());
-            tenant->DataReadOnlyEpoch = Epoch;
-            Self->DbUpdateTenantGeneration(tenant, tenant->Generation + 1, txc, ctx);
-            ++tenant->Generation;
-            Self->FillDatabaseReadOnlyOperation(Epoch, result);
+            // TxProcessor serializes tenant transactions through Complete(),
+            // so the epoch counter can also be advanced only after commit.
+            Epoch = Self->NextDatabaseReadOnlyEpoch;
+            Y_ENSURE(Epoch && Epoch < Max<ui64>());
+            NewOperation.SetPath(tenant->Path);
+            NewOperation.SetDomainOwnerId(tenant->DomainId.OwnerId);
+            NewOperation.SetDomainLocalPathId(tenant->DomainId.LocalPathId);
+            NewOperation.SetEpoch(Epoch);
+            NewOperation.SetDataReadOnly(request.data_read_only());
+            NewOperation.SetIdempotencyKey(idempotencyKey);
+            db.Table<Schema::DatabaseReadOnlyOperations>().Key(Epoch).Update<Schema::DatabaseReadOnlyOperations::State>(NewOperation.SerializeAsString());
+            // Persist the high-water mark independently of rows that may be pruned.
+            db.Table<Schema::Config>().Key(TConsole::ConfigKeyNextDatabaseReadOnlyEpoch)
+                .Update<Schema::Config::Value>(ToString(Epoch + 1));
+            RemovedOperations = Self->DbPruneDatabaseReadOnlyOperations(tenant->DomainId, DatabaseReadOnlyHistoryLimit - 1, txc);
+            Tenant = tenant;
+            NewGeneration = tenant->Generation + 1;
+            Self->DbUpdateTenantGeneration(tenant, NewGeneration, txc, ctx);
             Start = true;
             return true;
         }
@@ -322,6 +380,7 @@ namespace NKikimr::NConsole {
                 // GetOperation reads this map directly, so publish cancellation
                 // only after its result has been committed.
                 Self->DatabaseReadOnlyOperations.at(CancelledEpoch).CopyFrom(Cancelled);
+                Self->Counters.Inc(Ydb::StatusIds::CANCELLED, COUNTER_ALTER_RESPONSES);
                 auto it = Self->DatabaseReadOnlyWorkers.find(CancelledEpoch);
                 if (it != Self->DatabaseReadOnlyWorkers.end()) {
                     ctx.Send(it->second, new TEvents::TEvPoisonPill);
@@ -331,8 +390,21 @@ namespace NKikimr::NConsole {
                 Self->NotifyDatabaseReadOnly(CancelledEpoch, ctx);
             }
             if (Start) {
-                Self->IndexDatabaseReadOnlyOperation(Self->DatabaseReadOnlyOperations.at(Epoch));
+                // GetOperation and GetDatabaseStatus must only expose committed state.
+                auto [it, inserted] = Self->DatabaseReadOnlyOperations.emplace(Epoch, std::move(NewOperation));
+                Y_ENSURE(inserted);
+                Self->NextDatabaseReadOnlyEpoch = Epoch + 1;
+                Tenant->DataReadOnlyEpoch = Epoch;
+                Tenant->Generation = NewGeneration;
+                Self->IndexDatabaseReadOnlyOperation(it->second);
+                Self->RemoveDatabaseReadOnlyOperations(RemovedOperations);
+                Self->FillDatabaseReadOnlyOperation(Epoch, *Response->Record.MutableResponse()->mutable_operation());
                 Self->StartDatabaseReadOnly(Epoch, ctx);
+            }
+            const auto status = Response->Record.GetResponse().operation().status();
+            // Pending replies have no final status; count their outcome on completion.
+            if (status) {
+                Self->Counters.Inc(status, COUNTER_ALTER_RESPONSES);
             }
             ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
             Self->TxProcessor->TxCompleted(this, ctx);
@@ -356,9 +428,11 @@ namespace NKikimr::NConsole {
         }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            const auto& operation = Self->DatabaseReadOnlyOperations.at(Epoch);
-            if (!operation.GetReady()) {
-                Completed.CopyFrom(operation);
+            const auto operation = Self->DatabaseReadOnlyOperations.find(Epoch);
+            // A delayed completion may belong to a superseded operation whose
+            // history has already expired.
+            if (operation != Self->DatabaseReadOnlyOperations.end() && !operation->second.GetReady()) {
+                Completed.CopyFrom(operation->second);
                 Completed.SetReady(true);
                 Completed.SetStatus(Status);
                 Completed.SetIssue(Issue);
@@ -370,12 +444,16 @@ namespace NKikimr::NConsole {
 
         void Complete(const TActorContext& executorCtx) override {
             const auto ctx = executorCtx.MakeFor(Self->SelfId());
-            if (Changed && !Self->DatabaseReadOnlyOperations.at(Epoch).GetReady()) {
-                Self->DatabaseReadOnlyOperations.at(Epoch).CopyFrom(Completed);
+            const auto operation = Self->DatabaseReadOnlyOperations.find(Epoch);
+            if (operation != Self->DatabaseReadOnlyOperations.end()) {
+                if (Changed && !operation->second.GetReady()) {
+                    operation->second.CopyFrom(Completed);
+                    Self->Counters.Inc(static_cast<Ydb::StatusIds::StatusCode>(Status), COUNTER_ALTER_RESPONSES);
+                }
+                Self->NotifyDatabaseReadOnly(Epoch, ctx);
             }
             Self->DatabaseReadOnlyWorkers.erase(Epoch);
             Self->DatabaseReadOnlyProgress.erase(Epoch);
-            Self->NotifyDatabaseReadOnly(Epoch, ctx);
             Self->TxProcessor->TxCompleted(this, ctx);
         }
     };

@@ -2,6 +2,8 @@
 #include "rpc_calls.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/counters.h>
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
@@ -11,12 +13,15 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 #include <library/cpp/json/json_reader.h>
 #include <util/string/builder.h>
+#include <util/string/cast.h>
 
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
@@ -122,6 +127,21 @@ namespace NKikimr::NGRpcService {
                 Ydb::Cms::GetDatabaseStatusResult status;
                 UNIT_ASSERT(operation.result().UnpackTo(&status));
                 return status;
+            }
+
+            auto StartAlter(Ydb::Cms::AlterDatabaseRequest request, const TString& token = {}) {
+                if (request.path().empty()) {
+                    request.set_path(Database);
+                }
+                using TAlter = TGrpcRequestOperationCall<Ydb::Cms::AlterDatabaseRequest, Ydb::Cms::AlterDatabaseResponse>;
+                auto promise = NThreading::NewPromise<TAlter::TResponse>();
+                using TCb = NRpcService::TPromiseWrapper<TAlter::TResponse>;
+                // DoLocalRpc forces SYNC, but these tests also need pending ASYNC replies.
+                auto* context = new NRpcService::TLocalRpcCtx<TAlter, TCb>(
+                    std::move(request), TCb(promise), "", token, Nothing(), false);
+                Runtime.GetActorSystem(0)->Register(TAlter::CreateRpcActor(context),
+                    TMailboxType::HTSwap, Runtime.GetAppData(0).UserPoolId);
+                return promise.GetFuture();
             }
 
             Ydb::Operations::Operation Alter(Ydb::Cms::AlterDatabaseRequest request) {
@@ -805,6 +825,11 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT(!removal.id().empty());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(removal.id()).status(), Ydb::StatusIds::SUCCESS);
             env.Tenants.Stop(Database);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldDataReadOnly.id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldReadWrite.id()).status(), Ydb::StatusIds::NOT_FOUND);
+            // No mode-operation rows remain. The persisted counter must still
+            // prevent reusing their epochs after recovery and recreation.
+            RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             env.CreateDatabase(Database);
             const auto newDataReadOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key");
             UNIT_ASSERT(!newDataReadOnly.id().empty());
@@ -812,7 +837,7 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(newDataReadOnly.id()).status(), Ydb::StatusIds::SUCCESS);
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "incarnation-key").id(), newDataReadOnly.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldDataReadOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(oldDataReadOnly.id()).status(), Ydb::StatusIds::NOT_FOUND);
             const auto newReadWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "incarnation-read-write-key");
             UNIT_ASSERT(newReadWrite.id() != oldReadWrite.id());
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(newReadWrite.id()).status(), Ydb::StatusIds::SUCCESS);
@@ -1447,6 +1472,536 @@ namespace NKikimr::NGRpcService {
                 UNIT_ASSERT_VALUES_EQUAL_C(write.IsSuccess(), !readOnly, write.GetIssues().ToString());
             }
         }
+
+        Y_UNIT_TEST(PendingOperationRecoversAfterSchemeShardPipeRetryExhaustion) {
+            TEnv env;
+            env.CreateTable(true);
+            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+
+            TActorId worker;
+            ui64 epoch = 0;
+            THashSet<TActorId> workerPipes;
+            // Capture the pipe before its connection attempt, including clients
+            // that exhaust retries without ever connecting successfully.
+            auto requests = env.Runtime.AddObserver<IEventHandle>([&](IEventHandle::TPtr& ev) {
+                if (ev->Type != NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze::EventType
+                    || ev->GetTypeRewrite() != TEvTabletPipe::EvSend)
+                {
+                    return;
+                }
+                const auto& request = ev->Get<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>()->Record;
+                if (!request.GetFreeze()) {
+                    return;
+                }
+                if (!worker) {
+                    worker = ev->Sender;
+                    epoch = request.GetEpoch();
+                }
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, worker);
+                UNIT_ASSERT_VALUES_EQUAL(request.GetEpoch(), epoch);
+                workerPipes.insert(ev->GetRecipientRewrite());
+                env.Runtime.EnableScheduleForActor(ev->GetRecipientRewrite());
+            });
+            TActorId connectedPipe;
+            TActorId failedPipe;
+            auto connections = env.Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
+                if (ev->GetRecipientRewrite() != worker || ev->Get()->TabletId != env.TableSchemeShard) {
+                    return;
+                }
+                if (ev->Get()->Status == NKikimrProto::OK) {
+                    connectedPipe = ev->Get()->ClientId;
+                } else {
+                    failedPipe = ev->Get()->ClientId;
+                }
+            });
+            ui32 deliveredRequests = 0;
+            auto delivered = env.Runtime.AddObserver<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>([&](auto& ev) {
+                if (ev->Sender == worker) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetEpoch(), epoch);
+                    ++deliveredRequests;
+                }
+            });
+
+            const TString key = "scheme-shard-pipe-recovery";
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, key);
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!readOnly.ready());
+            env.WaitProgress(readOnly.id(), "DRAIN_CDC");
+            UNIT_ASSERT(worker);
+            UNIT_ASSERT(epoch);
+            UNIT_ASSERT(connectedPipe);
+            UNIT_ASSERT(deliveredRequests);
+            const auto initialPipe = connectedPipe;
+            const auto generation = env.DatabaseStatus().generation();
+
+            bool disconnected = false;
+            auto disconnects = env.Runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](auto& ev) {
+                if (ev->GetRecipientRewrite() == worker && ev->Get()->ClientId == initialPipe) {
+                    disconnected = true;
+                }
+            });
+            THashMap<TActorId, ui32> rejectedConnections;
+            auto rejectConnect = env.Runtime.AddObserver<TEvTabletPipe::TEvConnect>([&](auto& ev) {
+                if (ev->Get()->Record.GetTabletId() == env.TableSchemeShard && workerPipes.contains(ev->Sender)) {
+                    ++rejectedConnections[ev->Sender];
+                    const ui32 nodeIndex = ev->GetRecipientRewrite().NodeId() - env.Runtime.GetFirstNodeId();
+                    env.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                        new TEvTabletPipe::TEvConnectResult(NKikimrProto::ERROR,
+                            env.TableSchemeShard, ev->Sender, {}, true, 0, {}), 0, ev->Cookie), nodeIndex, true);
+                    ev.Reset();
+                }
+            });
+            // Keep Console and SchemeShard alive. Only the worker's transport
+            // fails, so recovery cannot be attributed to restarting the worker.
+            env.Runtime.Send(new IEventHandle(initialPipe, env.Sender, new TEvents::TEvPoisonPill));
+            env.Runtime.WaitFor("SchemeShard pipe disconnect", [&] { return disconnected; }, TDuration::Seconds(30));
+            env.Runtime.WaitFor("SchemeShard pipe retry exhaustion", [&] { return bool(failedPipe); }, TDuration::Seconds(30));
+            UNIT_ASSERT(failedPipe != initialPipe);
+            // The worker configures three retries after the first connection attempt.
+            UNIT_ASSERT_C(rejectedConnections.at(failedPipe) >= 4, "Pipe failed without exhausting connection retries");
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+
+            const auto requestsBeforeRecovery = deliveredRequests;
+            rejectConnect.Remove();
+            env.Runtime.WaitFor("new SchemeShard pipe delivers the same operation", [&] {
+                return connectedPipe != initialPipe && connectedPipe != failedPipe
+                    && deliveredRequests > requestsBeforeRecovery;
+            }, TDuration::Seconds(30));
+            const auto retried = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, key);
+            UNIT_ASSERT_VALUES_EQUAL(retried.id(), readOnly.id());
+            UNIT_ASSERT(!retried.ready());
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+            UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+
+            delivery.Stop().Unblock();
+            const auto done = env.Wait(readOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL(done.id(), readOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(done.status(), Ydb::StatusIds::SUCCESS, done.DebugString());
+            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+        }
+
+        Y_UNIT_TEST(NewOperationAndGenerationArePublishedOnlyAfterCommit) {
+            TEnv env;
+            env.CreateTable();
+            auto previous = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "before-commit-seed");
+            previous = env.Wait(previous.id());
+            UNIT_ASSERT_VALUES_EQUAL(previous.status(), Ydb::StatusIds::SUCCESS);
+
+            for (const bool readOnly : {true, false}) {
+                // This isolated Console only allocates epochs for this test.
+                // Derive the next id to query it before AlterDatabase replies.
+                const NOperationId::TOperationId previousId(previous.id());
+                NOperationId::TOperationId nextId;
+                nextId.SetKind(previousId.GetKind());
+                for (auto data : previousId.GetData()) {
+                    if (data.Key == "txid") {
+                        data.Value = std::to_string(FromString<ui64>(data.Value) + 1);
+                    }
+                    nextId.AddOptionalValue(data.Key, data.Value);
+                }
+                const TString expectedId = nextId.ToString();
+                const auto generation = env.DatabaseStatus().generation();
+                const TString key = readOnly ? "committed-read-only" : "committed-read-write";
+                const auto stage = readOnly ? NKikimrTxDataShard::TDatabaseFreezeState::FENCE_WRITES
+                                            : NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+                TBlockEvents<TEvDataShard::TEvDatabaseFreeze> participants(env.Runtime, [stage](const auto& ev) {
+                    return ev->Get()->Record.GetStage() == stage;
+                });
+                TBlockEvents<TEvBlobStorage::TEvPut> commits(env.Runtime, [](const auto& ev) {
+                    return ev->Get()->Id.TabletID() == MakeConsoleID() && ev->Get()->Id.Channel() == 0;
+                });
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_path(Database);
+                request.set_data_read_only(readOnly);
+                request.set_idempotency_key(key);
+                request.set_generation(generation);
+                request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+                auto future = env.StartAlter(std::move(request));
+                env.Runtime.WaitFor("new Console operation awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
+                UNIT_ASSERT(!future.IsReady());
+                const auto unpublished = env.Get(expectedId);
+                UNIT_ASSERT_C(unpublished.ready(), unpublished.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(unpublished.status(), Ydb::StatusIds::NOT_FOUND, unpublished.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+                UNIT_ASSERT_VALUES_EQUAL(env.Get(previous.id()).status(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT(participants.empty());
+
+                commits.Stop().Unblock();
+                const auto accepted = env.Runtime.WaitFuture(future).operation();
+                // Parsing canonicalizes query parameter order in OperationId.
+                UNIT_ASSERT_VALUES_EQUAL(NOperationId::TOperationId(accepted.id()).ToString(), expectedId);
+                UNIT_ASSERT(!accepted.ready());
+                env.Runtime.WaitFor("committed operation reaches DataShards", [&] { return !participants.empty(); }, TDuration::Seconds(30));
+                UNIT_ASSERT(!env.Get(expectedId).ready());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+                const auto repeated = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key);
+                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), accepted.id());
+                UNIT_ASSERT(!repeated.ready());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+
+                participants.Stop().Unblock();
+                previous = env.Wait(expectedId);
+                UNIT_ASSERT_VALUES_EQUAL(previous.status(), Ydb::StatusIds::SUCCESS);
+                RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                const auto restored = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key);
+                UNIT_ASSERT_VALUES_EQUAL(restored.id(), accepted.id());
+                UNIT_ASSERT(restored.ready());
+                UNIT_ASSERT_VALUES_EQUAL(restored.status(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+                const auto write = env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);");
+                UNIT_ASSERT_VALUES_EQUAL_C(write.IsSuccess(), !readOnly, write.GetIssues().ToString());
+            }
+        }
+
+        Y_UNIT_TEST(HistoryRetainsLastTwentyOperationsPerDatabase) {
+            TEnv env(2);
+            env.CreateTable();
+            const TString otherDatabase = "/Root/OtherHistoryDatabase";
+            env.CreateDatabase(otherDatabase, "hdd2");
+            Ydb::Cms::AlterDatabaseRequest otherRequest;
+            otherRequest.set_path(otherDatabase);
+            otherRequest.set_data_read_only(false);
+            otherRequest.set_idempotency_key("history-0");
+            otherRequest.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+            const auto other = env.Alter(otherRequest);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(other.id()).status(), Ydb::StatusIds::SUCCESS);
+
+            TVector<Ydb::Operations::Operation> operations;
+            for (ui32 i = 0; i < 22; ++i) {
+                const auto operation = env.SetDataReadOnly(i % 2 == 0, Ydb::Operations::OperationParams::ASYNC, TStringBuilder() << "history-" << i);
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+                operations.push_back(operation);
+                // The twentieth entry still retains the first operation.
+                if (i == 19) {
+                    UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::SUCCESS);
+                }
+                if (i >= 20) {
+                    UNIT_ASSERT_VALUES_EQUAL(env.Get(operations[i - 20].id()).status(), Ydb::StatusIds::NOT_FOUND);
+                    UNIT_ASSERT_VALUES_EQUAL(env.Get(operations[i - 19].id()).status(), Ydb::StatusIds::SUCCESS);
+                }
+            }
+            const auto generation = env.DatabaseStatus().generation();
+            for (const bool reboot : {false, true}) {
+                if (reboot) {
+                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                }
+                for (ui32 i = 0; i < operations.size(); ++i) {
+                    const auto status = i < 2 ? Ydb::StatusIds::NOT_FOUND : Ydb::StatusIds::SUCCESS;
+                    UNIT_ASSERT_VALUES_EQUAL_C(env.Get(operations[i].id()).status(), status, "Operation " << i);
+                }
+                // Retention is scoped to the database incarnation, not Console.
+                UNIT_ASSERT_VALUES_EQUAL(env.Get(other.id()).status(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(env.Alter(otherRequest).id(), other.id());
+                // Replaying a retained read-only key must not undo the latest read-write.
+                const auto retained = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "history-2");
+                UNIT_ASSERT_VALUES_EQUAL(retained.id(), operations[2].id());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+                UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            }
+            // An expired key has no cached result and starts a fresh operation.
+            const auto reused = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "history-0");
+            UNIT_ASSERT(reused.id() != operations.front().id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(reused.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operations[2].id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+            const auto readWrite = env.SetDataReadOnly(false);
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        Y_UNIT_TEST(HistoryPruningIsPublishedOnlyAfterCommit) {
+            TEnv env;
+            TVector<Ydb::Operations::Operation> operations;
+            for (ui32 i = 0; i < 20; ++i) {
+                const auto operation = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, TStringBuilder() << "commit-history-" << i);
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+                operations.push_back(operation);
+            }
+            const auto generation = env.DatabaseStatus().generation();
+            TBlockEvents<TEvBlobStorage::TEvPut> commits(env.Runtime, [](const auto& ev) {
+                return ev->Get()->Id.TabletID() == MakeConsoleID() && ev->Get()->Id.Channel() == 0;
+            });
+            Ydb::Cms::AlterDatabaseRequest request;
+            request.set_path(Database);
+            request.set_data_read_only(false);
+            request.set_idempotency_key("commit-history-20");
+            request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::ASYNC);
+            auto future = env.StartAlter(std::move(request));
+            env.Runtime.WaitFor("history pruning awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT(!future.IsReady());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+
+            commits.Stop().Unblock();
+            const auto accepted = env.Runtime.WaitFuture(future).operation();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(accepted.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operations[1].id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+            RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(accepted.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto reused = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "commit-history-0");
+            UNIT_ASSERT(reused.id() != operations.front().id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(reused.id()).status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        Y_UNIT_TEST(HistoryRetentionPreservesPendingAndCancelledOperations) {
+            TEnv env;
+            env.CreateTable(true);
+            TVector<Ydb::Operations::Operation> history;
+            for (ui32 i = 0; i < 20; ++i) {
+                const auto operation = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, TStringBuilder() << "pending-history-" << i);
+                UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+                history.push_back(operation);
+            }
+            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "retained-pending");
+            env.WaitProgress(pending.id(), "DRAIN_CDC");
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(history[0].id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(history[1].id()).status(), Ydb::StatusIds::SUCCESS);
+            RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+            const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "retained-pending");
+            UNIT_ASSERT_VALUES_EQUAL(repeated.id(), pending.id());
+            UNIT_ASSERT(!repeated.ready());
+            UNIT_ASSERT(!env.Get(pending.id()).ready());
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "retained-cancellation");
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(pending.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(history[1].id()).status(), Ydb::StatusIds::NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(history[2].id()).status(), Ydb::StatusIds::SUCCESS);
+            delivery.Stop().Unblock();
+            RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(pending.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "retained-pending").id(), pending.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "retained-cancellation").id(), readWrite.id());
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+        }
+
+        Y_UNIT_TEST(OperationPollingAndCompletionSubscriptionRequireAdministrator) {
+            TEnv env;
+            env.CreateTable(true);
+            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+
+            const TString adminSid = "read-only-admin";
+            const TString adminToken = NACLib::TUserToken(adminSid, {}).SerializeAsString();
+            const TString userToken = NACLib::TUserToken("read-only-user", {}).SerializeAsString();
+            for (ui32 node = 0; node < env.Runtime.GetNodeCount(); ++node) {
+                env.Runtime.GetAppData(node).AdministrationAllowedSIDs = {adminSid};
+            }
+            // Supply authenticated identities to the real RPC actors; Console
+            // performs the administrative authorization itself.
+            auto startAlter = [&](bool readOnly, Ydb::Operations::OperationParams::OperationMode mode) {
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_path(Database);
+                request.set_data_read_only(readOnly);
+                request.set_idempotency_key(readOnly ? "authorized-read-only" : "authorized-read-write");
+                request.mutable_operation_params()->set_operation_mode(mode);
+                return env.StartAlter(std::move(request), adminToken);
+            };
+            const auto readOnly = env.Runtime.WaitFuture(startAlter(true, Ydb::Operations::OperationParams::ASYNC)).operation();
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!readOnly.ready());
+
+            THashSet<TActorId> forwardedGets;
+            auto requests = env.Runtime.AddObserver<NConsole::TEvConsole::TEvGetOperationRequest>([&](auto& ev) {
+                if (ev->GetTypeRewrite() == NConsole::TEvConsole::TEvGetOperationRequest::EventType
+                    && ev->Get()->Record.GetRequest().id() == readOnly.id())
+                {
+                    // Console forwards the same request to TenantsManager.
+                    forwardedGets.insert(ev->Sender);
+                }
+            });
+            using TGet = TGrpcRequestOperationCall<Ydb::Operations::GetOperationRequest, Ydb::Operations::GetOperationResponse>;
+            auto get = [&](const TString& token) {
+                Ydb::Operations::GetOperationRequest request;
+                request.set_id(readOnly.id());
+                const auto before = forwardedGets.size();
+                auto future = NRpcService::DoLocalRpc<TGet>(std::move(request), "", token, env.Runtime.GetActorSystem(0));
+                const auto response = env.Runtime.WaitFuture(future);
+                // Rejections must come from Console, not an earlier RPC check.
+                UNIT_ASSERT_VALUES_EQUAL(forwardedGets.size(), before + 1);
+                return response.operation();
+            };
+            auto checkAccess = [&](bool ready) {
+                const auto authorized = get(adminToken);
+                UNIT_ASSERT_VALUES_EQUAL(authorized.id(), readOnly.id());
+                UNIT_ASSERT_VALUES_EQUAL(authorized.ready(), ready);
+                if (ready) {
+                    UNIT_ASSERT_VALUES_EQUAL(authorized.status(), Ydb::StatusIds::SUCCESS);
+                }
+                for (const TString& token : {userToken, TString()}) {
+                    const auto denied = get(token);
+                    UNIT_ASSERT(denied.ready());
+                    UNIT_ASSERT_VALUES_EQUAL(denied.status(), Ydb::StatusIds::UNAUTHORIZED);
+                    UNIT_ASSERT(!denied.has_metadata());
+                    UNIT_ASSERT(!denied.has_result());
+                }
+            };
+            checkAccess(false);
+            for (const TString& token : {userToken, TString()}) {
+                auto request = MakeHolder<NConsole::TEvConsole::TEvNotifyOperationCompletionRequest>();
+                request->Record.MutableRequest()->set_id(readOnly.id());
+                request->Record.SetUserToken(token);
+                env.Runtime.SendToPipe(MakeConsoleID(), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+                const auto response = env.Runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvOperationCompletionNotification>(
+                    env.Sender, TDuration::Seconds(30));
+                UNIT_ASSERT(response);
+                const auto& denied = response->Get()->Record.GetResponse().operation();
+                UNIT_ASSERT(denied.ready());
+                UNIT_ASSERT_VALUES_EQUAL(denied.status(), Ydb::StatusIds::UNAUTHORIZED);
+                UNIT_ASSERT(!denied.has_metadata());
+            }
+
+            ui32 subscriptions = 0;
+            auto completionRequests = env.Runtime.AddObserver<NConsole::TEvConsole::TEvNotifyOperationCompletionRequest>([&](auto& ev) {
+                if (ev->GetTypeRewrite() == NConsole::TEvConsole::TEvNotifyOperationCompletionRequest::EventType
+                    && ev->Get()->Record.GetRequest().id() == readOnly.id())
+                {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetUserToken(), adminToken);
+                    ++subscriptions;
+                }
+            });
+            auto sync = startAlter(true, Ydb::Operations::OperationParams::SYNC);
+            env.Runtime.WaitFor("authorized Console completion subscription", [&] { return subscriptions > 0; }, TDuration::Seconds(30));
+            UNIT_ASSERT(!sync.IsReady());
+            delivery.Stop().Unblock();
+            const auto done = env.Runtime.WaitFuture(sync).operation();
+            UNIT_ASSERT_VALUES_EQUAL(done.id(), readOnly.id());
+            UNIT_ASSERT(done.ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(done.status(), Ydb::StatusIds::SUCCESS, done.DebugString());
+            checkAccess(true);
+
+            const auto readWrite = env.Runtime.WaitFuture(startAlter(false, Ydb::Operations::OperationParams::SYNC)).operation();
+            UNIT_ASSERT(readWrite.ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(readWrite.status(), Ydb::StatusIds::SUCCESS, readWrite.DebugString());
+        }
+
+        Y_UNIT_TEST(DataReadOnlyResponseCounters) {
+            TEnv env;
+            env.CreateTable(true);
+            // Use the same Console counter hierarchy as console_ut_tenants.cpp.
+            ::NMonitoring::TDynamicCounterPtr consoleCounters;
+            for (ui32 node = 0; node < env.Runtime.GetNodeCount() && !consoleCounters; ++node) {
+                const auto tablets = GetServiceCounters(env.Runtime.GetDynamicCounters(node), "tablets");
+                consoleCounters = tablets->FindSubgroup("type", "CONSOLE");
+            }
+            UNIT_ASSERT(consoleCounters);
+            const auto requestCounter = consoleCounters->GetCounter("AlterDatabaseRequests", true);
+            auto responses = [&](const TString& status) {
+                return consoleCounters->GetSubgroup("status", status)->GetCounter("AlterDatabaseResponses", true)->Val();
+            };
+            auto expectedRequests = requestCounter->Val();
+            THashMap<TString, ui64> expectedResponses;
+            for (const auto* status : {"SUCCESS", "NOT_FOUND", "BAD_REQUEST", "CANCELLED", "PRECONDITION_FAILED"}) {
+                expectedResponses[status] = responses(status);
+            }
+            auto checkCounters = [&] {
+                UNIT_ASSERT_VALUES_EQUAL(requestCounter->Val(), expectedRequests);
+                for (const auto& [status, count] : expectedResponses) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(responses(status), count, status);
+                }
+            };
+
+            Ydb::Cms::AlterDatabaseRequest missing;
+            missing.set_path(Database + "/Missing");
+            missing.set_data_read_only(true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Alter(std::move(missing)).status(), Ydb::StatusIds::NOT_FOUND);
+            ++expectedRequests;
+            ++expectedResponses["NOT_FOUND"];
+            Ydb::Cms::AlterDatabaseRequest stale;
+            stale.set_data_read_only(true);
+            stale.set_generation(Max<ui64>());
+            UNIT_ASSERT_VALUES_EQUAL(env.Alter(std::move(stale)).status(), Ydb::StatusIds::BAD_REQUEST);
+            ++expectedRequests;
+            ++expectedResponses["BAD_REQUEST"];
+            checkCounters();
+
+            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-pending");
+            ++expectedRequests;
+            env.WaitProgress(pending.id(), "DRAIN_CDC");
+            checkCounters(); // Pending is not a successful final response.
+            const auto repeatedPending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-pending");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(repeatedPending.id(), pending.id());
+            UNIT_ASSERT(!repeatedPending.ready());
+            checkCounters();
+
+            const auto readWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "counter-read-write");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(pending.id()).status(), Ydb::StatusIds::CANCELLED);
+            ++expectedResponses["SUCCESS"];
+            ++expectedResponses["CANCELLED"];
+            checkCounters();
+            const auto repeatedCancelled = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-pending");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(repeatedCancelled.id(), pending.id());
+            UNIT_ASSERT_VALUES_EQUAL(repeatedCancelled.status(), Ydb::StatusIds::CANCELLED);
+            ++expectedResponses["CANCELLED"];
+            const auto repeatedReadWrite = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "counter-read-write");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(repeatedReadWrite.id(), readWrite.id());
+            UNIT_ASSERT_VALUES_EQUAL(repeatedReadWrite.status(), Ydb::StatusIds::SUCCESS);
+            ++expectedResponses["SUCCESS"];
+            checkCounters();
+
+            auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
+                auto& result = ev->Get()->Record;
+                if (result.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+                    result.SetReady(true);
+                    result.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
+                    result.SetIssue("Injected failure for response counter test");
+                }
+            });
+            const auto failed = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-failure");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(failed.id()).status(), Ydb::StatusIds::PRECONDITION_FAILED);
+            failure.Remove();
+            ++expectedResponses["PRECONDITION_FAILED"];
+            checkCounters();
+            const auto repeatedFailure = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-failure");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(repeatedFailure.id(), failed.id());
+            UNIT_ASSERT_VALUES_EQUAL(repeatedFailure.status(), Ydb::StatusIds::PRECONDITION_FAILED);
+            ++expectedResponses["PRECONDITION_FAILED"];
+            const auto recovery = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "counter-recovery");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(recovery.id()).status(), Ydb::StatusIds::SUCCESS);
+            ++expectedResponses["SUCCESS"];
+            checkCounters();
+
+            delivery.Stop().Unblock();
+            const auto completed = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-completed");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(completed.id()).status(), Ydb::StatusIds::SUCCESS);
+            ++expectedResponses["SUCCESS"];
+            checkCounters();
+            const auto repeatedCompleted = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-completed");
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(repeatedCompleted.id(), completed.id());
+            UNIT_ASSERT_VALUES_EQUAL(repeatedCompleted.status(), Ydb::StatusIds::SUCCESS);
+            ++expectedResponses["SUCCESS"];
+            const auto resumed = env.SetDataReadOnly(false);
+            ++expectedRequests;
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(resumed.id()).status(), Ydb::StatusIds::SUCCESS);
+            ++expectedResponses["SUCCESS"];
+            checkCounters();
+        }
+
     } // Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly)
 
 } // namespace NKikimr::NGRpcService

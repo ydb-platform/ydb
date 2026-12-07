@@ -215,6 +215,8 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
     // Enable before replication switchover to block schema changes and row-table writes; reads remain available.
     // Success means accepted updates finished and CDC reached source topics, not that a replica applied them.
     // false resumes writes; omission keeps the mode. Cannot be combined with other database changes.
+    // The latest 20 mode operations and their idempotency keys are retained until database removal.
+    // An evicted key starts a new operation; GetOperation returns NOT_FOUND for an evicted id.
     FLUENT_SETTING_OPTIONAL(bool, DataReadOnly);
 };
 

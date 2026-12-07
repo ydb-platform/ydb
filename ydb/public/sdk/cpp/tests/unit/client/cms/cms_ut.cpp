@@ -7,14 +7,22 @@
 
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
+#include <grpcpp/server_context.h>
 #include <grpcpp/security/server_credentials.h>
 
 #include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace {
+
+    bool HasAuthToken(grpc::ServerContext* context, const std::string& expected) {
+        const auto& metadata = context->client_metadata();
+        const auto token = metadata.find("x-ydb-auth-ticket");
+        return token != metadata.end() && std::string(token->second.data(), token->second.length()) == expected;
+    }
 
     struct TReply {
         Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
@@ -26,20 +34,30 @@ namespace {
     class TCmsService: public Ydb::Cms::V1::CmsService::Service {
     public:
         const TReply Reply;
+        const std::string RequiredToken;
         std::atomic<ui32> Requests = 0;
+        std::atomic<ui32> UnauthorizedRequests = 0;
         std::atomic<bool> HasDataReadOnly = false;
         std::atomic<bool> DataReadOnly = false;
         std::atomic<int> OperationMode = Ydb::Operations::OperationParams::OPERATION_MODE_UNSPECIFIED;
         std::atomic<i64> OperationTimeoutSeconds = 0;
 
-        explicit TCmsService(TReply reply)
+        explicit TCmsService(TReply reply, std::string requiredToken = {})
             : Reply(reply)
+            , RequiredToken(std::move(requiredToken))
         {
         }
 
-        grpc::Status AlterDatabase(grpc::ServerContext*, const Ydb::Cms::AlterDatabaseRequest* request,
+        grpc::Status AlterDatabase(grpc::ServerContext* context, const Ydb::Cms::AlterDatabaseRequest* request,
                                    Ydb::Cms::AlterDatabaseResponse* response) override {
             ++Requests;
+            if (!RequiredToken.empty() && !HasAuthToken(context, RequiredToken)) {
+                ++UnauthorizedRequests;
+                auto* operation = response->mutable_operation();
+                operation->set_ready(true);
+                operation->set_status(Ydb::StatusIds::UNAUTHORIZED);
+                return grpc::Status::OK;
+            }
             HasDataReadOnly = request->has_data_read_only();
             DataReadOnly = request->data_read_only();
             OperationMode = request->operation_params().operation_mode();
@@ -62,15 +80,28 @@ namespace {
 
     class TOperationService: public Ydb::Operation::V1::OperationService::Service {
     public:
+        const std::string RequiredToken;
         std::atomic<ui32> Polls = 0;
+        std::atomic<ui32> UnauthorizedRequests = 0;
         std::atomic<ui32> Cancellations = 0;
         std::atomic<bool> Ready = true;
 
-        grpc::Status GetOperation(grpc::ServerContext*, const Ydb::Operations::GetOperationRequest* request,
+        explicit TOperationService(std::string requiredToken = {})
+            : RequiredToken(std::move(requiredToken))
+        {
+        }
+
+        grpc::Status GetOperation(grpc::ServerContext* context, const Ydb::Operations::GetOperationRequest* request,
                                   Ydb::Operations::GetOperationResponse* response) override {
             ++Polls;
             auto* operation = response->mutable_operation();
             operation->set_id(request->id());
+            if (!RequiredToken.empty() && !HasAuthToken(context, RequiredToken)) {
+                ++UnauthorizedRequests;
+                operation->set_ready(true);
+                operation->set_status(Ydb::StatusIds::UNAUTHORIZED);
+                return grpc::Status::OK;
+            }
             operation->set_ready(Ready.load());
             if (operation->ready()) {
                 operation->set_status(Ydb::StatusIds::SUCCESS);
@@ -93,8 +124,9 @@ namespace {
         std::string Endpoint;
         std::unique_ptr<grpc::Server> Server;
 
-        explicit TServer(TReply reply = {})
-            : Cms(reply)
+        explicit TServer(TReply reply = {}, std::string requiredToken = {})
+            : Cms(reply, requiredToken)
+            , Operations(std::move(requiredToken))
         {
             grpc::ServerBuilder builder;
             int port = 0;
@@ -111,8 +143,8 @@ namespace {
             Server->Shutdown();
         }
 
-        NYdb::TStatus Alter(NYdb::NCms::TAlterDatabaseSettings settings) {
-            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(Endpoint).SetDatabase("/Root"));
+        NYdb::TStatus Alter(NYdb::NCms::TAlterDatabaseSettings settings, const std::string& authToken = {}) {
+            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(Endpoint).SetDatabase("/Root").SetAuthToken(authToken));
             NYdb::NCms::TCmsClient client(driver, NYdb::TCommonClientSettings().DiscoveryMode(NYdb::EDiscoveryMode::Off));
             auto result = client.AlterDatabase("/Root/Database", settings.ClientTimeout(TDuration::Seconds(10)));
             UNIT_ASSERT_C(result.Wait(TDuration::Seconds(15)), "AlterDatabase future did not complete");
@@ -273,6 +305,24 @@ Y_UNIT_TEST_SUITE(CmsDataReadOnlyClient) {
             UNIT_ASSERT_VALUES_EQUAL(server.Cms.OperationTimeoutSeconds.load(), 1);
             UNIT_ASSERT(server.Operations.Polls.load() > 0);
             UNIT_ASSERT(!server.Operations.Ready.load());
+            UNIT_ASSERT_VALUES_EQUAL(server.Operations.Cancellations.load(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(DeferredPollingPreservesAuthenticationToken) {
+        for (const bool readOnly : {false, true}) {
+            const std::string token = "cms-read-only-admin-token";
+            // Return pending even for SYNC so that the SDK must poll GetOperation.
+            // Both services reject a missing or incorrect credential.
+            TServer server({.Pending = true}, token);
+            const auto result = server.Alter(NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(readOnly), token);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.Requests.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.OperationMode.load(), static_cast<int>(Ydb::Operations::OperationParams::SYNC));
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.DataReadOnly.load(), readOnly);
+            UNIT_ASSERT(server.Operations.Polls.load() > 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.Cms.UnauthorizedRequests.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.Operations.UnauthorizedRequests.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(server.Operations.Cancellations.load(), 0);
         }
     }

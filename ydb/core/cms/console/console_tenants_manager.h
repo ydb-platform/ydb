@@ -756,7 +756,11 @@ public:
     ITransaction* CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
     ITransaction* CreateTxSetTenantDataReadOnlyDone(ui64 epoch, ui32 status, const TString& issue);
     void StartDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
+    static constexpr size_t DatabaseReadOnlyHistoryLimit = 20;
     void IndexDatabaseReadOnlyOperation(const NKikimrConsole::TDatabaseReadOnlyOperation& operation);
+    TVector<ui64> DbPruneDatabaseReadOnlyOperations(const TDomainId& domainId, size_t keepCount,
+                                                   TTransactionContext& txc) const;
+    void RemoveDatabaseReadOnlyOperations(const TVector<ui64>& epochs);
     void FillDatabaseReadOnlyOperation(ui64 epoch, Ydb::Operations::Operation& result);
     void NotifyDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
     bool IsDatabaseReadOnlyPending(TTenant::TPtr tenant) const;
@@ -1087,6 +1091,7 @@ private:
     THashMap<TString, TRemovedTenant> RemovedTenants;
     ui64 NextDatabaseReadOnlyEpoch = 1;
     THashMap<ui64, NKikimrConsole::TDatabaseReadOnlyOperation> DatabaseReadOnlyOperations;
+    THashMap<TDomainId, TSet<ui64>> DatabaseReadOnlyHistory;
     THashMap<std::pair<TDomainId, TString>, ui64> DatabaseReadOnlyIdempotencyKeys;
     THashMap<ui64, Ydb::Cms::DatabaseReadOnlyMetadata> DatabaseReadOnlyProgress;
     THashMap<ui64, TActorId> DatabaseReadOnlyWorkers;

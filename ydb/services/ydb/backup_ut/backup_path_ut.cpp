@@ -554,6 +554,7 @@ void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap, bool en
 
 template <typename TExportSettings, typename TBackupTestFixture>
 void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
+    f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(false);
     TBackupTraits<TExportSettings> traits;
     auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing/dir1");
     exportSettings
@@ -562,6 +563,7 @@ void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
         .AppendItem(typename TExportSettings::TItem{.Src = "dir2/"});
     auto res = traits.Export(f, exportSettings);
     f.WaitOpStatus(res, EStatus::BAD_REQUEST);
+    UNIT_ASSERT_STRING_CONTAINS(res.Status().GetIssues().ToString(), "Duplicate export item source path");
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
@@ -2683,8 +2685,7 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
             .AppendItem({.Src = "./Table0", .Dst = "Selected"})
             .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Selected"});
 
-        NExport::TExportClient client(YdbDriver(), TCommonClientSettings().Database("Root"));
-        const auto result = client.ExportToS3(settings).GetValueSync();
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
         WaitOpSuccess(result);
 
         const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();

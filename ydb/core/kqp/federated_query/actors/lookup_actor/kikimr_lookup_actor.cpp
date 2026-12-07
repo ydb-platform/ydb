@@ -223,23 +223,18 @@ namespace {
                 TRANSLATE(Profile, FULL); // TRACE logging will remap to `STATS_MODE_PROFILE` (see below)
 #undef TRANSLATE
             }
-            if (auto token = LookupSource.GetToken(); !token.empty()) {
-                Token.emplace(token);
+            if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
+                auto parser = NYql::CreateStructuredTokenParser(it->second);
+                Y_ENSURE(parser.HasTransientToken());
+                Token.emplace(parser.GetTransientToken());
             }
             InitMonCounters(args.TaskCounters);
             auto guard = Guard(*Alloc);
             Pickle.emplace(/*stable=*/false, MakePickleType(args.TypeEnv, KeyType));
         }
-<<<<<<< HEAD
 
         ~TDqSourceKikimrLookupActor() {
             Free();
-=======
-        if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
-            auto parser = NYql::CreateStructuredTokenParser(it->second);
-            Y_ENSURE(parser.HasTransientToken());
-            Token.emplace(parser.GetTransientToken());
->>>>>>> 7e48cc0043e (dq streamlookup/kikimr lookup: fix token passing (YQ-5908) (#61645))
         }
 
     private:

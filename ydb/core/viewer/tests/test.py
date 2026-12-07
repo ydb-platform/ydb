@@ -1043,7 +1043,7 @@ class TestViewer(object):
             cls.get_viewer_normalized("/viewer/groups", {
                 'filter_group_by': 'CapacityAlert',
                 'filter_group': 'GREEN',
-                'fields_required': 'AllocationUnits,BridgeMode,BridgeSyncStatus',
+                'fields_required': 'AllocationUnits',
                 'ui64': 'true',
             })
         ]

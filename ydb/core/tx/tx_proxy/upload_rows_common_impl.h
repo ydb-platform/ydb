@@ -14,7 +14,7 @@
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
-#include <ydb/core/tx/data_events/workload_manager_context.h>
+#include "upload_workload_manager.h"
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/upload_rows_counters.h>
@@ -29,9 +29,7 @@
 
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
-#include <ydb/services/workload_manager/common/session_id.h>
 #include <ydb/services/workload_manager/events.h>
-#include <ydb/services/workload_manager/gateway.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
@@ -143,11 +141,7 @@ private:
     };
 
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
-    TWorkloadManagerContext WorkloadManagerContext;
-    NResourcePool::TPoolSettings PoolConfig;
-    TString SessionId;
-    TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
-    bool WorkloadManagerCleanupRequired = false;
+    TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
     TActorId LeaderPipeCache;
     TDuration Timeout;
@@ -253,13 +247,7 @@ public:
     }
 
     void Die(const NActors::TActorContext& ctx) override {
-        if (WorkloadManagerCleanupRequired) {
-            const auto duration = TAppData::TimeProvider->Now() - StartTime;
-            const auto cpuConsumed = TDuration::Seconds(this->GetElapsedTicksAsSeconds());
-            ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),
-                new NWorkloadManager::TEvCleanupRequest(WorkloadManagerContext.DatabaseId, SessionId,
-                    WorkloadManagerContext.PoolId, duration, cpuConsumed));
-        }
+        WorkloadManager.Cleanup(ctx, TAppData::TimeProvider->Now() - StartTime, TDuration::Seconds(this->GetElapsedTicksAsSeconds()));
         for (auto& pr : ShardUploadRetryStates) {
             if (pr.second.SentOverloadSeqNo) {
                 auto* msg = new TEvDataShard::TEvOverloadUnsubscribe(pr.second.SentOverloadSeqNo);
@@ -858,86 +846,36 @@ private:
             }
         }
 
-        if (!StartWorkloadManagerAdmission(entry, ctx)) {
-            ContinueAfterResolve(ctx);
+        auto result = WorkloadManager.StartBulkUpsert(ctx, {
+            .Database = GetDatabase(),
+            .Domain = entry.DomainInfo.Get(),
+            .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
+            .CheckAccess = [this](TString& error) { return CheckAccess(error); },
+            .Span = Span,
+        });
+        if (const auto* error = std::get_if<TUploadStatus>(&result)) {
+            return ReplyWithError(*error, ctx);
         }
+        if (std::get<TUploadWorkloadManager::EAction>(result) == TUploadWorkloadManager::EAction::Wait) {
+            TBase::Become(&TThis::StateWaitWorkloadManagerAdmission);
+            return;
+        }
+        ContinueAfterResolve(ctx);
     }
 
     bool IsColumnTable() const {
         return TableKind == NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
     }
 
-    bool StartWorkloadManagerAdmission(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TActorContext& ctx) {
-        if (!AppData(ctx)->FeatureFlags.GetEnableResourcePoolsForBulkUpsert()) {
-            return false;
-        }
-        auto context = GetBulkUpsertContext();
-        if (!context || !AppData(ctx)->WorkloadManagerGateway) {
-            return false;
-        }
-        if (!entry.DomainInfo) {
-            ReplyWithError(Ydb::StatusIds::INTERNAL_ERROR, "missing domain information for workload manager admission", ctx);
-            return true;
-        }
-
-        auto databaseId = CreateDatabaseId(GetDatabase(), entry.DomainInfo->IsServerless(), entry.DomainInfo->DomainKey);
-        UserToken = context->UserToken;
-        auto classifier = AppData(ctx)->WorkloadManagerGateway->TryCreateBulkUpsertClassifier(databaseId, std::move(*context));
-        if (!classifier) {
-            return false;
-        }
-
-        auto result = classifier->Classify();
-        if (std::holds_alternative<NWorkloadManager::TBypass>(result)) {
-            return false;
-        }
-        if (const auto* reject = std::get_if<NWorkloadManager::TReject>(&result)) {
-            ReplyWithError(reject->Code, reject->Message, ctx);
-            return true;
-        }
-
-        auto& resolved = std::get<NWorkloadManager::TResolvedPoolId>(result);
-        WorkloadManagerContext = {std::move(databaseId), std::move(resolved.PoolId)};
-        if (resolved.SkipAdmission) {
-            PoolConfig = std::move(resolved.PoolConfig);
-            return false;
-        }
-
-        TString accessError;
-        if (!CheckAccess(accessError)) {
-            ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessError, ctx);
-            return true;
-        }
-
-        SessionId = NWorkloadManager::CreateSessionId("bulk-upsert");
-        Span && Span.Event("WorkloadManagerAdmission", {{"pool_id", WorkloadManagerContext.PoolId}});
-        ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),
-            new NWorkloadManager::TEvPlaceRequestIntoPool(0, WorkloadManagerContext.DatabaseId, SessionId,
-                WorkloadManagerContext.PoolId, UserToken), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
-        WorkloadManagerCleanupRequired = true;
-        TBase::Become(&TThis::StateWaitWorkloadManagerAdmission);
-        return true;
-    }
-
     void Handle(NWorkloadManager::TEvContinueRequest::TPtr& ev, const TActorContext& ctx) {
         const auto& response = *ev->Get();
-        using EAdmissionResult = NWorkloadManager::TEvContinueRequest::EAdmissionResult;
-        // A disk-full response allows reads to proceed, but BulkUpsert always writes.
-        if (response.IsDiskFull() || response.GetAdmissionResult() == EAdmissionResult::Reject) {
-            WorkloadManagerCleanupRequired = false;
+        if (!WorkloadManager.OnReply(response)) {
             for (const auto& issue : response.Issues) {
                 RaiseIssue(issue);
             }
             return ReplyWithResult(response.Status, ctx);
         }
 
-        if (response.GetAdmissionResult() == EAdmissionResult::ContinueWithoutPool) {
-            WorkloadManagerContext = {};
-            WorkloadManagerCleanupRequired = false;
-        } else {
-            WorkloadManagerContext.PoolId = response.PoolId;
-            PoolConfig = response.PoolConfig;
-        }
         ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
     }
 
@@ -947,9 +885,8 @@ private:
         }
 
         YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Workload manager admission request was not delivered",
-            {"logPrefix", LogPrefix()}, {"poolId", WorkloadManagerContext.PoolId});
-        WorkloadManagerContext = {};
-        WorkloadManagerCleanupRequired = false;
+            {"logPrefix", LogPrefix()}, {"poolId", WorkloadManager.GetContext().PoolId});
+        WorkloadManager.ContinueWithoutPool();
         ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
     }
 
@@ -1182,7 +1119,7 @@ private:
         TString dedupId = ToString(batchNo);
         DoLongTxWriteSameMailbox(
             ctx, ctx.SelfID, LongTxId, dedupId, GetDatabase(), GetTable(), ResolveNamesResult, Batch, Issues, UserCtx, false,
-            Deadline(), Timeout, WorkloadManagerContext);
+            Deadline(), Timeout, WorkloadManager.GetContext());
     }
 
     void RollbackLongTx(const TActorContext& ctx) {
@@ -1433,7 +1370,7 @@ private:
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);
                 }
-                WorkloadManagerContext.ApplyToShardRequest(ev->Record);
+                WorkloadManager.ApplyToShardRequest(ev->Record);
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
             }

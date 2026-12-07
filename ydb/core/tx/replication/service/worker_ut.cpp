@@ -2124,6 +2124,23 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         // then
         fixture.CheckTxIdRequest(160);
     }
+
+    Y_UNIT_TEST(ShouldEvictOldestIntervalWhenHeartbeatStallsAndTxIdCacheIsFull) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.Heartbeat(worker, 100);
+        const ui64 lastStep = 100 * (MaxCachedTxIdsPerSession + 2);
+
+        // when
+        for (ui64 step = 200; step <= lastStep; step += 100) {
+            fixture.AssignTxId(step, step - 100);
+        }
+
+        // then
+        fixture.CheckTxId(worker, 150, 200, false, "The oldest interval must leave a full tx-id cache");
+        fixture.CheckTxId(worker, lastStep - 50, lastStep, true, "The newest interval must stay in the tx-id cache");
+    }
 }
 
 }

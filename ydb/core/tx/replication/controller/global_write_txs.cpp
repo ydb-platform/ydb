@@ -83,7 +83,8 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
-    const TIndexBuilds& indexBuilds)
+    const TIndexBuilds& indexBuilds,
+    ui64 committingWriteTxId)
 {
     TWriteTxAssignment result;
     auto it = pendingVersions.begin();
@@ -105,7 +106,7 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     }
 
     result.StopReason = EWriteTxAssignStop::TooManyOpenTxIds;
-    if (!CoverOverflowVersions(pendingVersions.rbegin()->first, indexBuilds)) {
+    if (!CoverOverflowVersions(pendingVersions.rbegin()->first, indexBuilds, committingWriteTxId)) {
         return result;
     }
 
@@ -194,10 +195,15 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(
 
 bool TGlobalWriteTxs::CoverOverflowVersions(
     const TRowVersion& lastOverflowVersion,
-    const TIndexBuilds& indexBuilds)
+    const TIndexBuilds& indexBuilds,
+    ui64 committingWriteTxId)
 {
     const auto lastVersion = AssignedTxIds.rbegin()->first.To;
-    if (lastVersion < lastOverflowVersion && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion)) {
+    const auto lastWriteTxId = AssignedTxIds.rbegin()->second;
+    if (lastVersion < lastOverflowVersion
+        && lastWriteTxId != committingWriteTxId
+        && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion))
+    {
         ExtendLastWriteTx(lastOverflowVersion);
     }
 

@@ -4696,7 +4696,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         {
             Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before');");
             WaitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1;", "Destination did not receive the initial row");
-            for (const auto& target : DescribeReplication(Env, Info)->Get()->Record.GetTargets()) {
+            const auto description = DescribeReplication(Env, Info);
+            for (const auto& target : description->Get()->Record.GetTargets()) {
                 if (target.GetDstPath() == "/Root/replica1/by_value/indexImplTable") {
                     IndexId = target.GetId();
                 }

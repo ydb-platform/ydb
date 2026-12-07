@@ -50,10 +50,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldReturnAssignedWriteTxWhenVersionWasAssigned) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -63,10 +63,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldExtendLastWriteTxToPendingVersionWhenLimitIsReached) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -79,11 +79,11 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignByNextVersionWhenLimitIsReachedBelowLastVersion) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
         writeTxs.ExtractChanges();
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -96,10 +96,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenExtensionCrossesIndexJoin) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)));
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)), 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
@@ -112,7 +112,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         writeTxs.StartIndexJoin(Version(30));
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)));
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)), 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
@@ -122,10 +122,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldExtendLastWriteTxWhenIndexJoinIsBeforeLastWriteTx) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(10)));
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(10)), 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -137,10 +137,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldLeaveVersionUnassignedWhenIndexJoinNeedsWriteTxAndTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)));
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), IndexBuildWithJoin(Version(30)), 0);
 
         // then
         UNIT_ASSERT(assignment.PendingWriteTxIds.empty());
@@ -151,10 +151,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignEveryOverflowVersionToExtendedWriteTxWhenLimitIsReached) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30), Version(40)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30), Version(40)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({1, 1}));
@@ -166,10 +166,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignEveryOverflowVersionToSeparateWriteTxWhenExtensionCrossesIndexJoin) {
         // given
         auto writeTxs = MakeWriteTxs(2, {1, 2, 3});
-        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(25), Version(40)}), IndexBuildWithJoin(Version(30)));
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(25), Version(40)}), IndexBuildWithJoin(Version(30)), 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({3, 3}));
@@ -178,12 +178,29 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(20)), 2);
     }
 
+    Y_UNIT_TEST(ShouldKeepCommittingWriteTxEndWhenOverflowVersionArrivesAfterReplay) {
+        // given
+        auto writeTxs = MakeWriteTxs(2, {1, 2, 3});
+        writeTxs.AssignTableWriteTxs(Pending({Version(50)}), {}, 0);
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 1);
+
+        // when
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(60)}), {}, 1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{3});
+        const auto committingWriteTx = writeTxs.FindWriteTx(1);
+        UNIT_ASSERT(committingWriteTx);
+        UNIT_ASSERT_VALUES_EQUAL(committingWriteTx->Version, Version(50));
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 3);
+    }
+
     Y_UNIT_TEST(ShouldReportTxIdsExhaustedWhenNoTxIdsAreAllocated) {
         // given
         auto writeTxs = MakeWriteTxs(5, TVector<ui64>{});
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT(assignment.PendingWriteTxIds.empty());
@@ -195,7 +212,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         auto writeTxs = MakeWriteTxs(5, {1});
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -205,10 +222,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignLaterWriteTxWhenIndexBuildExists) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), IndexBuildWithoutJoin());
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), IndexBuildWithoutJoin(), 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
@@ -218,12 +235,12 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignExtendedVersionToItsWriteTxWhenLimitIsNoLongerReached) {
         // given
         auto writeTxs = MakeWriteTxs(2, {1, 2, 3});
-        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {}, 0);
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
         writeTxs.ConfirmWriteTxCommit(1);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
@@ -233,12 +250,12 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldAssignVersionToWriteTxWhenVersionIsInsideItsRange) {
         // given
         auto writeTxs = MakeWriteTxs(2, {1, 2, 3});
-        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {});
-        writeTxs.AssignTableWriteTxs(Pending({Version(40)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20)}), {}, 0);
+        writeTxs.AssignTableWriteTxs(Pending({Version(40)}), {}, 0);
         writeTxs.ConfirmWriteTxCommit(1);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
@@ -248,10 +265,10 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldOpenWriteTxWhenUnassignedVersionIsBelowOpenWriteTx) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
@@ -261,11 +278,11 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldSaveFirstVersionWhenLastWriteTxIsExtended) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
         writeTxs.ExtractChanges();
 
         // when
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // then
         const auto changes = writeTxs.ExtractChanges();
@@ -281,7 +298,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         auto writeTxs = MakeWriteTxs(1, {1, 2});
 
         // when
-        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20), Version(30)}), {});
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20), Version(30)}), {}, 0);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({1, 1}));
@@ -295,12 +312,12 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldDeleteEveryExtendedVersionWhenLastWriteTxIsExtendedTwiceBeforeSave) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
         writeTxs.ExtractChanges();
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // when
-        writeTxs.AssignTableWriteTxs(Pending({Version(40)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(40)}), {}, 0);
 
         // then
         const auto changes = writeTxs.ExtractChanges();
@@ -314,7 +331,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldReturnWriteTxWithSmallestEndWhenCommitIsRequested) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20), Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20), Version(30)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.GetWriteTxToCommit();
@@ -328,7 +345,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldDeleteVersionWhenWriteTxCommitIsConfirmed) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
         writeTxs.ExtractChanges();
 
         // when
@@ -345,8 +362,8 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldFindCommittingWriteTxWhenEarlierWriteTxIsOpened) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.FindWriteTx(1);
@@ -359,8 +376,8 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldConfirmCommitWhenEarlierWriteTxIsOpenedDuringIt) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
         writeTxs.ConfirmWriteTxCommit(1);
@@ -390,7 +407,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldReturnFoundVersionForIndexWhenLaterWriteTxExists) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.AssignIndexWriteTx(Version(20), Version(10), 0);
@@ -404,7 +421,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldExtendLastWriteTxForIndexWhenItEndsAfterJoin) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.AssignIndexWriteTx(Version(30), Version(10), 0);
@@ -419,7 +436,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldOpenWriteTxForIndexWhenLastWriteTxIsCommitting) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1, 2});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.AssignIndexWriteTx(Version(30), Version(10), 1);
@@ -433,7 +450,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
     Y_UNIT_TEST(ShouldNotAssignIndexWriteTxWhenLastWriteTxEndsBeforeJoinAndTxIdsAreExhausted) {
         // given
         auto writeTxs = MakeWriteTxs(1, {1});
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
 
         // when
         const auto writeTx = writeTxs.AssignIndexWriteTx(Version(30), Version(25), 0);
@@ -447,7 +464,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // given
         const auto allocatedTxIds = MakeAllocatedTxIds({1, 2, 3});
         auto writeTxs = MakeWriteTxsWithAllocatedTxIds(1, allocatedTxIds);
-        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0);
         writeTxs.AssignIndexWriteTx(Version(30), Version(10), 1);
 
         // when

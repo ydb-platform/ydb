@@ -481,6 +481,10 @@ public:
             }
         }
 
+        while (TxIds.size() > MaxCachedTxIdsPerSession) {
+            TxIds.erase(TxIds.begin());
+        }
+
         for (const auto& [actorId, result] : results) {
             SendTxIdResult(ops, actorId, result);
         }

@@ -56,7 +56,7 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
         UNIT_ASSERT_VALUES_EQUAL(decoded.PathVersion, description.PathVersion);
     }
 
-    Y_UNIT_TEST(RemoteReplicaRenegotiatesCompressionOnReconnect) {
+    void CheckRemoteReplicaCompressionFallback(bool rejectCompressedUpdate) {
         TTestBasicRuntime runtime(2);
         const THashMap<ui32, TVector<ui32>> replicaNodes{{0, {1}}};
         SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaNodes));
@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
             if (ev->Sender == replica) {
                 child = ev->Recipient;
                 ++handshakeCount;
-                if (handshakeCount == 2) {
+                if (handshakeCount == 2 && !rejectCompressedUpdate) {
                     // A replica from before compression does not send this field.
                     ev->Get()->Record.ClearSupportsLz4Update();
                 }
@@ -84,6 +84,23 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
         });
         bool sawCompressed = false;
         bool sawUncompressed = false;
+        bool sawRejectedUpdate = false;
+        auto acknowledgements = runtime.AddObserver<NSchemeshardEvents::TEvUpdateAck>([&](auto& ev) {
+            if (!child || ev->Sender != replica || ev->Recipient != child) {
+                return;
+            }
+
+            const auto& ack = ev->Get()->Record;
+            if (ack.GetRejectedLz4()) {
+                UNIT_ASSERT(rejectCompressedUpdate);
+                UNIT_ASSERT(sawCompressed);
+                UNIT_ASSERT(!sawUncompressed);
+                sawRejectedUpdate = true;
+            } else if (rejectCompressedUpdate && ev->Get()->GetPathId() == pathId) {
+                UNIT_ASSERT(sawRejectedUpdate);
+                UNIT_ASSERT(sawUncompressed);
+            }
+        });
         auto updates = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
             if (!child || ev->Sender != child || ev->Get()->GetPathId() != pathId) {
                 return;
@@ -93,6 +110,10 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
                 UNIT_ASSERT(record.HasDescribeSchemeResultLz4());
                 UNIT_ASSERT_VALUES_EQUAL(record.DescribeSchemeResultSerializedSize(), 0);
                 sawCompressed = true;
+                if (rejectCompressedUpdate) {
+                    // The block's length header declares an empty description.
+                    ev->Get()->MutableRecord()->SetDescribeSchemeResultLz4(TString(sizeof(ui64), '\0'));
+                }
             } else if (handshakeCount == 2) {
                 UNIT_ASSERT(!record.HasDescribeSchemeResultLz4());
                 UNIT_ASSERT_VALUES_EQUAL(record.DescribeSchemeResultSerializedSize(), 1);
@@ -125,15 +146,27 @@ Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetDescribeSchemeResultSerialized(), serialized);
         };
 
+        runtime.EnableScheduleForActor(child, true);
         publishAndRead(1, 'a');
         UNIT_ASSERT(sawCompressed);
 
-        runtime.EnableScheduleForActor(child, true);
-        runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
-        runtime.WaitFor("replica handshake without compression", [&] { return handshakeCount == 2; }, TDuration::Seconds(10));
-
-        publishAndRead(2, 'b');
+        if (rejectCompressedUpdate) {
+            UNIT_ASSERT(sawRejectedUpdate);
+            UNIT_ASSERT_VALUES_EQUAL(handshakeCount, 2);
+        } else {
+            runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.WaitFor("replica handshake without compression", [&] { return handshakeCount == 2; }, TDuration::Seconds(10));
+            publishAndRead(2, 'b');
+        }
         UNIT_ASSERT(sawUncompressed);
+    }
+
+    Y_UNIT_TEST(RemoteReplicaRenegotiatesCompressionOnReconnect) {
+        CheckRemoteReplicaCompressionFallback(false);
+    }
+
+    Y_UNIT_TEST(RemoteReplicaReplaysRejectedUpdateWithoutCompression) {
+        CheckRemoteReplicaCompressionFallback(true);
     }
 
     Y_UNIT_TEST(PreservesSmallAndFragmentedPayloads) {

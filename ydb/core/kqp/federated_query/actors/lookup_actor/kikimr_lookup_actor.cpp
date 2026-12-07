@@ -25,6 +25,7 @@
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 #include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/public/udf/udf_type_printer.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -237,6 +238,7 @@ namespace {
             KeyTypeHelper.reset();
             Pickle.reset();
         }
+<<<<<<< HEAD
         void InitMonCounters(const ::NMonitoring::TDynamicCounterPtr& taskCounters) {
             if (!taskCounters) {
                 return;
@@ -252,6 +254,12 @@ namespace {
             CpuTime = component->GetCounter("CpuUs", true);
             InFlight = component->GetCounter("InFlight");
             ActiveSessions = component->GetCounter("Sessions");
+=======
+        if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
+            auto parser = NYql::CreateStructuredTokenParser(it->second);
+            Y_ENSURE(parser.HasTransientToken());
+            Token.emplace(parser.GetTransientToken());
+>>>>>>> 7e48cc0043e (dq streamlookup/kikimr lookup: fix token passing (YQ-5908) (#61645))
         }
     public:
 

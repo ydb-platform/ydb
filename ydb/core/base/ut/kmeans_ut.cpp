@@ -72,6 +72,38 @@ Y_UNIT_TEST_SUITE(NKMeans) {
         recompute->RecomputeClusters();
     }
 
+    Y_UNIT_TEST(SparseRecomputeRounds) {
+        TString error;
+        const auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 3);
+        auto clusters = CreateClusters(settings, 3, error);
+        UNIT_ASSERT_C(clusters, error);
+        const auto first = SerializeVector<float>({1, 0, 0});
+        const auto second = SerializeVector<float>({0, 1, 0});
+        const auto third = SerializeVector<float>({0, 0, 1});
+        UNIT_ASSERT(clusters->SetClusters({first, second}));
+
+        clusters->AggregateToCluster(0, third, 2);
+        clusters->RecomputeClusters();
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes(), (TVector<ui64>{2, 0}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{third, second}));
+
+        // A new recompute scan starts with the centroids from the previous round.
+        auto centroids = clusters->GetClusters();
+        UNIT_ASSERT(clusters->SetClusters(std::move(centroids)));
+        clusters->SetRound(2);
+        clusters->AggregateToCluster(0, third);
+        clusters->AggregateToCluster(1, first, 3);
+        UNIT_ASSERT(!clusters->NextRound());
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusterSizes(), (TVector<ui64>{1, 3}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{third, first}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes(), (TVector<ui64>{0, 0}));
+
+        clusters->AggregateToCluster(1, second);
+        UNIT_ASSERT(clusters->NextRound());
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusterSizes(), (TVector<ui64>{1}));
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters(), (TVector<TString>{second}));
+    }
+
     Y_UNIT_TEST(EmptyIndexCentroidsKeepLegacyCompatibility) {
         for (const auto vectorType : {
                 Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT,

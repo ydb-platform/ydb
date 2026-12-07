@@ -11,6 +11,8 @@ message TLocalPathIdRange {
 message TEvHandshake {
     optional uint64 Owner = 1;
     optional uint64 Generation = 2;
+    // Advertised by the replica in its response.
+    optional bool SupportsLz4Update = 3;
 }
 
 // Here and below.
@@ -83,6 +85,9 @@ message TEvUpdate {
 
     //  DescribeSchemeResult.PathDescription.AbandonedTenantsSchemeShards
     repeated uint64 PathAbandonedTenantsSchemeShards = 14;
+
+    // An LZ4 block replacing DescribeSchemeResultSerialized for a capable replica.
+    optional bytes DescribeSchemeResultLz4 = 15;
 }
 
 message TEvUpdateAck {

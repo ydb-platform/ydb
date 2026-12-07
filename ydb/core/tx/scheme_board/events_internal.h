@@ -206,6 +206,7 @@ struct TEvUpdate: public TEventPreSerializedPB<TEvUpdate, NKikimrSchemeBoard::TE
         );
     }
 
+    bool TryCompressPathDescription();
     TOpaquePathDescription ExtractPathDescription();
 
     TString ToString() const override {

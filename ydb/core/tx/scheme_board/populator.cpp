@@ -90,6 +90,13 @@ bool IsMajorityReached(const TStateStorageInfo::TRingGroup& ringGroup, ui32 ring
 }
 
 class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
+    void SendUpdate(THolder<NInternalEvents::TEvUpdateBuilder> update, ui64 cookie) {
+        if (CompressUpdates) {
+            update->TryCompressPathDescription();
+        }
+        Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, cookie);
+    }
+
     void ProcessSync(NInternalEvents::TEvDescribeResult* msg = nullptr, const TPathId& pathId = TPathId()) {
         if (msg == nullptr) {
             BatchSize = 0;
@@ -148,7 +155,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             BatchSize = 0;
         }
 
-        Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, FullSyncCookie);
+        SendUpdate(std::move(update), FullSyncCookie);
     }
 
     void ResumeSync(const TPathId& fromPathId) {
@@ -182,7 +189,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             if (needSend) {
                 // Publication cookies are retained in UpdatesInFlight. The
                 // replica only needs to echo the kind of update being ACKed.
-                Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, IncrementalUpdateCookie);
+                SendUpdate(std::move(update), IncrementalUpdateCookie);
             }
         } else {
             auto it = UpdatesRequested.find(pathId);
@@ -304,11 +311,12 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             {"ev", ev->Get()->ToString()},
             {"sender", ev->Sender});
 
-        if (!CheckOwner(ev)) {
+        if (ev->Cookie != HandshakeCookie || !CheckOwner(ev)) {
             return;
         }
 
-        const ui64 generation = ev->Get()->Record.GetGeneration();
+        const auto& record = ev->Get()->Record;
+        const ui64 generation = record.GetGeneration();
         if (generation > Generation) {
             YDB_LOG_CRIT("Keep calm",
                 {"selfId", SelfId()});
@@ -317,6 +325,8 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             YDB_LOG_NOTICE("Successful handshake",
                 {"selfId", SelfId()},
                 {"replica", ev->Sender});
+
+            CompressUpdates = Replica.NodeId() != SelfId().NodeId() && record.GetSupportsLz4Update();
 
             if (generation < Generation) {
                 YDB_LOG_NOTICE("Start full sync",
@@ -488,7 +498,8 @@ public:
         TMonitorableActor::Bootstrap();
 
         auto handshake = MakeHolder<NInternalEvents::TEvHandshakeRequest>(Owner, Generation);
-        Send(Replica, std::move(handshake), IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
+        Send(Replica, std::move(handshake),
+            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, ++HandshakeCookie);
         Become(&TThis::StateHandshake);
     }
 
@@ -598,6 +609,9 @@ private:
     // They are independent of the original publication cookie (which may be zero).
     static constexpr ui64 FullSyncCookie = 0;
     static constexpr ui64 IncrementalUpdateCookie = 1;
+
+    ui64 HandshakeCookie = 0;
+    bool CompressUpdates = false;
 
     // used during sync
     TPathId CurPathId;

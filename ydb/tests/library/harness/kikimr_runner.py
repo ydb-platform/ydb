@@ -356,6 +356,9 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
         if getattr(self.__configurator, "tiny_mode", False):
             command.append("--tiny-mode")
 
+        if getattr(self.__configurator, "positional_config_path", None) is not None:
+            command.append(self.__configurator.positional_config_path)
+
         logger.info('CFG_DIR_PATH="%s"', self.__config_path)
         logger.info("Final command: %s", ' '.join(command).replace(self.__config_path, '$CFG_DIR_PATH'))
         return command

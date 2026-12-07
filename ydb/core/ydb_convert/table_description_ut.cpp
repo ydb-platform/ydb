@@ -163,7 +163,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         Ydb::Table::Changefeed changefeed;
         changefeed.mutable_compression()->mutable_zstd()->set_level(-1);
         const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
-        const auto& stream = result.GetCreateCdcStream();
+        const auto& stream = result.GetCreateCdcStream().GetStreamDescription();
         UNIT_ASSERT_VALUES_EQUAL(stream.GetCompression(), NKikimrSchemeOp::ECdcStreamCompressionZstd);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetCompressionLevel(), -1);
     }

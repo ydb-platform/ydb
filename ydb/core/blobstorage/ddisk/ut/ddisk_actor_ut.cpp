@@ -3709,6 +3709,27 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TestPersistentBufferFanOutCompletesUndeliveredPart(2, NodeId + 1, NodeId + 1);
     }
 
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorUnsubscribesAfterUndeliveredWrites) {
+        constexpr ui32 remoteNode = NodeId + 1;
+        TTestContext ctx(false, "ddisk.", 2);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, remoteNode, remoteNode);
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
+
+        const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
+        ui32 unsubscribes = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvents::TEvUnsubscribe::EventType && ev->Sender == fanOut.Coordinator
+                    && ev->GetRecipientRewrite() == proxy) {
+                ++unsubscribes;
+            }
+            return true;
+        };
+        AssertPersistentBufferFanOutFinished(ctx, fanOut);
+        ctx.Runtime.FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(unsubscribes, 1);
+    }
+
     Y_UNIT_TEST(PersistentBufferFanOutCompletesPartForNodeWithoutInterconnectProxy) {
         // https://github.com/ydb-platform/ydb/issues/60302
         // The test actor system has no Interconnect proxy for node NodeId + 1 and no proxy factory to

@@ -1031,7 +1031,7 @@ void TExecutor::FollowerBoot(TEvTablet::TEvFBoot::TPtr &ev, const TActorContext 
 
     TEvTablet::TEvFBoot *msg = ev->Get();
     Generation0 = msg->Generation;
-    Step0 = 0;
+    Step0 = msg->Update ? msg->Update->Step : 0;
     Launcher = msg->Launcher;
     Memory->SetProfiles(msg->ResourceProfiles);
     FollowerId = msg->FollowerID;

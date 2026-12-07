@@ -1076,6 +1076,29 @@ namespace NKikimr::NDataShard {
         UNIT_ASSERT_STRING_CONTAINS(error, "Incompatible HNSW snapshot settings");
     }
 
+    Y_UNIT_TEST(SearchAdmissionBoundsTemporaryStorageBySearchWidthAndTopK) {
+        auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+            Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);
+        auto target = SerializeFloatVector({0, 0});
+        TString error;
+        auto graph = THnswIndex::Build(settings, {{"base", SerializeFloatVector({1, 0})}}, 1_MB, error);
+        UNIT_ASSERT_C(graph, error);
+        auto tracker = std::make_shared<THnswCacheMemoryTracker>();
+        const auto owner = THnswCacheMemoryTracker::AllocateOwner();
+        const auto baseBytes = graph->EstimatedMemoryBytes();
+        tracker->SetLimit(baseBytes + 8 * 1024);
+        graph->SetGraphReservation(TryReserveHnswMemory(tracker, baseBytes, owner));
+        graph->SetGraphMemoryTracker(tracker, owner);
+        auto view = graph->CreateView({10, 0}, std::make_shared<THnswIndexChanges>());
+        for (ui32 i = 0; i < 1000; ++i) {
+            view->Upsert(KeyFor(i), target, {15, 0});
+        }
+        const auto result = view->Search(target, 1, {20, 0}, 999);
+        UNIT_ASSERT(result.Covered);
+        UNIT_ASSERT_VALUES_EQUAL(result.Results.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result.Results.front().second, 0.0f);
+    }
+
     Y_UNIT_TEST(SharedGraphViewsRespectSearchMemoryAdmission) {
         auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
             Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2);

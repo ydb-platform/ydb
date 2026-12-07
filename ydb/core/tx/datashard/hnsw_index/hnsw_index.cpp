@@ -526,7 +526,9 @@ namespace NKikimr::NDataShard {
                 return result;
             }
 
-            const auto memory = Graph->AcquireSearchMemory(EstimatedSearchAuxMemoryBytes(k, efSearch));
+            const size_t graphK = GetGraphSearchK(k, efSearch);
+            const size_t graphEf = Min<size_t>(efSearch, Graph->Keys.size());
+            const auto memory = Graph->AcquireSearchMemory(EstimatedSearchAuxMemoryBytes(k, graphK, graphEf));
             if (!memory) {
                 result.Covered = false;
                 return result;
@@ -534,13 +536,9 @@ namespace NKikimr::NDataShard {
             std::unique_ptr<const similarity::Object> queryObj(
                 new similarity::Object(-1, -1, Graph->Dimension * sizeof(float), view.Data));
 
-            // Dirty base nodes may hide live candidates, but a large journal
-            // must never turn ANN into an ef ~= journal-size traversal.
-            const size_t baseK = Min(k, Graph->Keys.size());
-            const size_t graphK = baseK + Min(Min(ChangeCount(), Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
             similarity::KNNQuery<float> query(*Graph->Space, queryObj.get(), static_cast<unsigned>(Max<size_t>(graphK, 1)));
             if (Graph->Index) {
-                Graph->Index->SearchWithEf(&query, efSearch);
+                Graph->Index->SearchWithEf(&query, graphEf);
             }
 
             const similarity::KNNQueue<float>* queue = query.Result();
@@ -607,11 +605,20 @@ namespace NKikimr::NDataShard {
         }
 
         size_t EstimatedSearchAuxMemoryBytes(size_t k, ui32 efSearch) const {
-            const auto rows = Graph->Keys.size();
-            const auto changes = ChangeCount();
-            const auto graphK = Min(k, rows) + Min(changes, rows - Min(k, rows));
-            const auto candidates = Min(Max<size_t>(efSearch, graphK), rows);
-            const auto queues = SaturatingMultiply(SaturatingAdd(candidates, changes), 256);
+            return EstimatedSearchAuxMemoryBytes(k, GetGraphSearchK(k, efSearch), Min<size_t>(efSearch, Graph->Keys.size()));
+        }
+
+        size_t GetGraphSearchK(size_t k, ui32 efSearch) const {
+            // Dirty base nodes may hide live candidates. Bound ANN overfetch
+            // independently of the size of the change journal.
+            const size_t baseK = Min(k, Graph->Keys.size());
+            return baseK + Min(Min(ChangeCount(), Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
+        }
+
+        size_t EstimatedSearchAuxMemoryBytes(size_t k, size_t graphK, size_t graphEf) const {
+            const auto candidates = Max(graphK, graphEf);
+            const auto merge = Min(k, SaturatingAdd(graphK, ChangeCount()));
+            const auto queues = SaturatingMultiply(SaturatingAdd(candidates, merge), 256);
             const auto query = SaturatingAdd(SaturatingMultiply(Graph->Dimension, 2 * sizeof(float)), 4096);
             return SaturatingAdd(queues, query);
         }

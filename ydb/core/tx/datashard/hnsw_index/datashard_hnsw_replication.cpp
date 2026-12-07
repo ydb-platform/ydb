@@ -160,7 +160,9 @@ public:
                         continue;
                     }
                 }
-                if (ctx.Now() < entry.NextScanAttemptAt)
+                if (ctx.Now() < entry.NextScanAttemptAt
+                        || (entry.EvictedMemoryBytes
+                            && !Self->HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)))
                     continue;
                 // Covered redo may be omitted once the manifest arrives. Reads
                 // use the exact path until the new graph and journal are installed.
@@ -312,25 +314,48 @@ public:
         result.SetBaseTxId(base.TxId);
         result.SetRowCount(entry.Index->Size());
         result.SetGraphMemoryBytes(entry.Index->EstimatedMemoryBytes() + 4096);
-        result.SetJournalKey(TStringBuilder() << entry.GraphKey << ":journal:"
-            << result.GetCheckpointStep() << ':' << ++Self->NextHnswJournalId);
-        const ui64 journalBytes = entry.Changes->GetEstimatedBytes() + 4096;
-        result.SetJournalMemoryBytes(journalBytes);
-        auto reservation = Self->TryReserveHnswCacheMemory(journalBytes, entry.MemoryOwner);
-        if (!reservation) {
-            result.SetError("HNSW journal memory admission pending");
-            return true;
-        }
-        auto journal = std::make_shared<THnswJournalSnapshot>();
-        journal->Reservation = std::move(reservation);
-        journal->LowerReadVersion = lower;
-        for (const auto& [key, history] : entry.Changes->Rows) {
-            for (const auto& change : history) {
-                if (change.Version > base)
-                    journal->Changes.push_back({key, change.Version, change.Vector});
+        auto journal = entry.ExportedJournal.lock();
+        if (!journal || entry.ExportedJournalCheckpoint != result.GetCheckpointStep() || journal->LowerReadVersion != lower) {
+            PreviousJournalKey = std::exchange(entry.ExportedJournalKey, TString{});
+            entry.ExportedJournal.reset();
+            journal.reset();
+            ui64 journalBytes = 4096;
+            size_t versionCount = 0;
+            for (const auto& [key, history] : entry.Changes->Rows) {
+                for (const auto& change : history) {
+                    if (change.Version > base) {
+                        journalBytes += THnswIndexChanges::EstimateBytes(key, change.Vector ? change.Vector->size() : 0);
+                        ++versionCount;
+                    }
+                }
             }
+            auto reservation = Self->TryReserveHnswCacheMemory(journalBytes, entry.MemoryOwner);
+            if (!reservation) {
+                result.SetError("HNSW journal memory admission pending");
+                return true;
+            }
+            auto exported = std::make_shared<THnswJournalSnapshot>();
+            exported->Reservation = std::move(reservation);
+            exported->LowerReadVersion = lower;
+            exported->Changes.reserve(versionCount);
+            for (const auto& [key, history] : entry.Changes->Rows) {
+                for (const auto& change : history) {
+                    if (change.Version > base) {
+                        exported->Changes.push_back({key, change.Version, change.Vector});
+                    }
+                }
+            }
+            entry.ExportedJournalKey = TStringBuilder() << entry.GraphKey
+                << ":journal:" << result.GetCheckpointStep() << ':' << ++Self->NextHnswJournalId;
+            entry.ExportedJournalCheckpoint = result.GetCheckpointStep();
+            entry.ExportedJournalBytes = journalBytes;
+            entry.ExportedJournal = exported;
+            journal = std::move(exported);
         }
+        result.SetJournalKey(entry.ExportedJournalKey);
+        result.SetJournalMemoryBytes(entry.ExportedJournalBytes);
         Graph = Self->MakeHnswGraphPublication(table.LocalTid, resolvedIndexId);
+        Graph->LeaseForTransfer = true;
         Journal = MakeHolder<TEvHnswCache::TEvPublish>();
         Journal->Key = result.GetJournalKey();
         Journal->Journal = std::move(journal);
@@ -339,6 +364,9 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (!PreviousJournalKey.empty()) {
+            ctx.Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::move(PreviousJournalKey), true));
+        }
         if (Graph)
             ctx.Send(MakeHnswCacheId(), Graph.Release());
         if (Journal)
@@ -351,6 +379,7 @@ private:
     THolder<TEvHnswCache::TEvSnapshotResponse> Response;
     THolder<TEvHnswCache::TEvPublish> Graph;
     THolder<TEvHnswCache::TEvPublish> Journal;
+    TString PreviousJournalKey;
 };
 
 void TDataShard::Handle(TEvHnswCache::TEvSnapshotRequest::TPtr& ev, const TActorContext& ctx) {
@@ -407,16 +436,25 @@ void TDataShard::Handle(TEvHnswCache::TEvSnapshotResponse::TPtr& ev, const TActo
         entry.Building = false;
         return;
     }
-    for (bool journal : {false, true}) {
-        auto request = MakeHolder<TEvHnswCache::TEvAcquire>();
-        request->Key = journal ? snapshot.GetJournalKey() : snapshot.GetGraphKey();
-        request->SourceNodeId = snapshot.GetSourceNodeId();
-        request->RequestId = snapshot.GetRequestId();
-        request->MemoryBytes = journal ? snapshot.GetJournalMemoryBytes() : snapshot.GetGraphMemoryBytes();
-        request->Journal = journal;
+    // Both objects fit under one transfer buffer. Fetch the journal first so
+    // it is already pinned while the larger graph is downloading.
+    AcquireFollowerHnswSnapshotPart(localTid, indexId, true);
+}
+
+void TDataShard::AcquireFollowerHnswSnapshotPart(ui32 localTid, TPathId indexId, bool journal) {
+    const auto& snapshot = FindHnswIndexEntry(localTid, indexId)->FollowerSnapshot;
+    auto request = MakeHolder<TEvHnswCache::TEvAcquire>();
+    request->Key = journal ? snapshot.GetJournalKey() : snapshot.GetGraphKey();
+    request->SourceNodeId = snapshot.GetSourceNodeId();
+    request->RequestId = snapshot.GetRequestId();
+    request->MemoryBytes = journal ? snapshot.GetJournalMemoryBytes() : snapshot.GetGraphMemoryBytes();
+    request->Journal = journal;
+    if (!journal) {
+        request->FollowerLocalTid = localTid;
+        request->FollowerIndexId = indexId;
         request->Settings = snapshot.GetSettings();
-        Send(MakeHnswCacheId(), request.Release());
     }
+    Send(MakeHnswCacheId(), request.Release());
 }
 
 void TDataShard::Handle(TEvHnswCache::TEvAcquired::TPtr& ev, const TActorContext& ctx) {
@@ -436,9 +474,10 @@ void TDataShard::Handle(TEvHnswCache::TEvAcquired::TPtr& ev, const TActorContext
         }
         if (result.Key == entry.FollowerSnapshot.GetGraphKey() && result.Graph && !result.Journal)
             entry.FollowerGraph = result.Graph;
-        else if (result.Key == entry.FollowerSnapshot.GetJournalKey() && result.Journal && !result.Graph)
+        else if (result.Key == entry.FollowerSnapshot.GetJournalKey() && result.Journal && !result.Graph) {
             entry.FollowerJournal = result.Journal;
-        else
+            AcquireFollowerHnswSnapshotPart(localTid, indexId, false);
+        } else
             return;
         entry.FollowerProgressAt = ctx.Now();
         TryInstallFollowerHnswIndex(localTid, indexId);

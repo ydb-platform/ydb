@@ -2050,6 +2050,7 @@ public:
     class TTxHnswSnapshot;
     void ScheduleHnswFollowerSync();
     void TryInstallFollowerHnswIndex(ui32 localTid, TPathId indexId);
+    void AcquireFollowerHnswSnapshotPart(ui32 localTid, TPathId indexId, bool journal);
     bool TrackFollowerHnswCommit(ui32 localTid, TPathId indexId, TRowVersion version);
     void Handle(TEvPrivate::TEvHnswFollowerSync::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvHnswPipeStatus::TPtr& ev, const TActorContext& ctx);
@@ -3328,6 +3329,10 @@ private:
     // retain the scan path until graph replication and readiness are implemented.
     struct THnswIndexCacheEntry {
         TString GraphKey;
+        TString ExportedJournalKey;
+        std::weak_ptr<const THnswJournalSnapshot> ExportedJournal;
+        ui32 ExportedJournalCheckpoint = 0;
+        ui64 ExportedJournalBytes = 0;
         static constexpr ui64 PendingTransactionBytes = 256;
         ui32 LocalTid = 0;
         std::shared_ptr<NDataShard::THnswIndex> Index;

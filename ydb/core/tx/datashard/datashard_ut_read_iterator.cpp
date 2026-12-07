@@ -8773,12 +8773,13 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             UNIT_ASSERT(DestinationTracker != Tracker);
         }
 
-        void Start(TActorId requester, ui64 requestId = 123, ui64 bytes = 0) {
+        void Start(TActorId requester, ui64 requestId = 123, ui64 bytes = 0, ui32 followerLocalTid = 0) {
             auto request = MakeHolder<TEvHnswCache::TEvAcquire>();
             request->Key = Key;
             request->RequestId = requestId;
             request->SourceNodeId = SourceNode;
             request->MemoryBytes = bytes ? bytes : Budget;
+            request->FollowerLocalTid = followerLocalTid;
             request->Settings = Settings();
             auto& runtime = *Helper.Server->GetRuntime();
             runtime.Send(new IEventHandle(Cache, requester, request.Release()), requester.NodeId() - runtime.GetNodeId(0));
@@ -8854,6 +8855,101 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT(restored->Changes[1].Version == TRowVersion(11, 2));
         UNIT_ASSERT(!restored->Changes[1].Vector);
         UNIT_ASSERT(!fixture.Acquire("remote-journal", fixture.Destination)->Get()->Error.empty());
+    }
+
+    Y_UNIT_TEST(HnswTransferRetriesChunkAfterSourceMemoryGrantGrows) {
+        THnswTransferFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto limit = fixture.Tracker->GetLimit();
+        ui64 grant = fixture.Tracker->GetUsed() + 64_KB;
+        const auto source = runtime.GetLocalServiceId(MakeHnswCacheId(fixture.SourceNode));
+        auto fixedGrant = runtime.AddObserver<NMemory::TEvConsumerLimit>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == source) {
+                ev->Get()->LimitBytes = grant;
+            }
+        });
+        fixture.Tracker->SetLimit(grant);
+        bool pending = false;
+        auto retry = runtime.AddObserver<TEvHnswCache::TEvChunkResponse>([&](auto& ev) {
+            pending |= ev->Get()->Record.GetRetry();
+        });
+        fixture.Start(fixture.Destination);
+        runtime.WaitFor("source to report chunk memory demand", [&] { return pending; }, TDuration::Seconds(10));
+        UNIT_ASSERT_GT(fixture.Tracker->GetAdmissionDeficit(), 0u);
+        grant = limit;
+        fixture.Tracker->SetLimit(grant);
+        auto result = fixture.Wait(fixture.Destination);
+        UNIT_ASSERT_C(result->Get()->Graph, result->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetAdmissionDeficit(), 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(HnswGraphExportExpiresAfterAnActiveTransfer, Superseded) {
+        THnswTransferFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        TAutoPtr<IEventHandle> firstChunk;
+        auto observe = runtime.AddObserver<TEvHnswCache::TEvChunkResponse>([&](auto& ev) {
+            if (ev->Get()->Record.GetKey() == fixture.Key && !ev->Get()->Record.GetOffset()) {
+                firstChunk = ev.Release();
+            }
+        });
+        fixture.Start(fixture.Destination);
+        runtime.WaitFor("first chunk of graph export", [&] { return bool(firstChunk); }, TDuration::Seconds(10));
+        UNIT_ASSERT_GT(firstChunk->Get<TEvHnswCache::TEvChunkResponse>()->Record.GetTotalBytes(), 256_KB);
+        const auto source = MakeHnswCacheId(fixture.SourceNode);
+        if (Superseded) {
+            runtime.Send(new IEventHandle(source, fixture.Client, new TEvHnswCache::TEvForget(fixture.Key, true)));
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        observe.Remove();
+        runtime.Send(firstChunk.Release());
+        auto result = fixture.Wait(fixture.Destination);
+        UNIT_ASSERT_C(result->Get()->Graph, result->Get()->Error);
+
+        runtime.SimulateSleep(TDuration::Minutes(2));
+        bool regenerated = false;
+        auto fileReady = runtime.AddObserver([&](auto& ev) {
+            regenerated |= ev->GetTypeRewrite() == TEvHnswCache::EvFileReady;
+        });
+        auto request = MakeHolder<TEvHnswCache::TEvChunkRequest>();
+        request->Record.SetKey(fixture.Key);
+        runtime.Send(new IEventHandle(source, fixture.Destination, request.Release()), 1);
+        auto expired = runtime.GrabEdgeEvent<TEvHnswCache::TEvChunkResponse>(fixture.Destination);
+        UNIT_ASSERT_VALUES_EQUAL(!expired->Get()->Record.GetError().empty(), Superseded);
+        UNIT_ASSERT_VALUES_EQUAL(regenerated, !Superseded);
+    }
+
+    Y_UNIT_TEST(HnswAdmissionEvictsDownloadedFollowerGraph) {
+        THnswTransferFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto actor = runtime.GetLocalServiceId(fixture.Cache, 1);
+        const ui64 limit = fixture.DestinationTracker->GetLimit();
+        auto fixedGrant = runtime.AddObserver<NMemory::TEvConsumerLimit>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == actor) {
+                ev->Get()->LimitBytes = limit;
+            }
+        });
+        fixture.Start(fixture.Destination, 123, 0, 42);
+        auto result = fixture.Wait(fixture.Destination);
+        UNIT_ASSERT_C(result->Get()->Graph, result->Get()->Error);
+        const auto owner = THnswCacheMemoryTracker::AllocateOwner();
+        UNIT_ASSERT(!fixture.DestinationTracker->TryAcquire(limit, owner));
+        bool evicted = false;
+        auto observe = runtime.AddObserver<TEvHnswCache::TEvEvictIdleGraph>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == fixture.Destination) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->LocalTid, 42u);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->RequestId, 123u);
+                evicted = true;
+            }
+        });
+        runtime.WaitFor("destination cache asks the follower to release its graph", [&] { return evicted; },
+            TDuration::Seconds(30));
+        result.Reset();
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Destination,
+            new TEvHnswCache::TEvCancelAcquire(fixture.Key, 123)), 1);
+        runtime.WaitFor("released follower graph to be reclaimed", [&] {
+            return fixture.DestinationTracker->GetUsed() == 0;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(TryReserveHnswMemory(fixture.DestinationTracker, limit, owner));
     }
 
     Y_UNIT_TEST_TWIN(HnswTransferRejectsCorruptionAndCanRetry, BadOffset) {
@@ -9074,6 +9170,69 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         } else {
             UNIT_ASSERT(!source->SharesGraphWith(*replica));
         }
+    }
+
+    Y_UNIT_TEST(HnswFollowerBootUsesAppliedSnapshotCheckpoint) {
+        THnswReplicaFixture fixture;
+        fixture.WarmReplica();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto tablet = fixture.Helper.Tables.at("hnsw-lifecycle").TabletId;
+        TActorId rebooter;
+        ui32 checkpoint = 0;
+        auto boot = runtime.AddObserver<TEvTablet::TEvFBoot>([&](auto& ev) {
+            if (ev->Get()->TabletID == tablet && ev->Get()->Update) {
+                rebooter = ev->GetRecipientRewrite();
+                checkpoint = ev->Get()->Update->Step;
+            }
+        });
+        auto pauseRedo = runtime.AddObserver<TEvTablet::TEvFUpdate>([&](auto& ev) {
+            if (rebooter && ev->GetRecipientRewrite() == rebooter) {
+                ev.Reset();
+            }
+        });
+        SendViaPipeCache(runtime, tablet, fixture.Helper.Sender, std::make_unique<TEvents::TEvPoison>(),
+            { .Follower = true });
+        runtime.WaitFor("follower to boot from a log snapshot", [&] { return checkpoint != 0; }, TDuration::Seconds(30));
+        runtime.WaitFor("idle follower installs its HNSW graph at the boot checkpoint", [&] {
+            auto* follower = dynamic_cast<TDataShard*>(runtime.FindActor(rebooter));
+            if (!follower || follower->GetUserTables().empty()) {
+                return false;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(follower->GetExecutorStep(), checkpoint);
+            const auto tid = follower->GetUserTables().begin()->second->LocalTid;
+            const auto version = follower->GetSnapshotManager().GetFollowerReadEdge().first;
+            return bool(follower->GetHnswIndex(tid, 3, fixture.Settings(), false, version));
+        }, TDuration::Seconds(20));
+    }
+
+    Y_UNIT_TEST(HnswAdmissionEvictsColocatedFollowerBeforeLeader) {
+        THnswReplicaFixture fixture;
+        fixture.WarmReplica();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto node = fixture.ReplicaActor.NodeId();
+        const auto service = MakeHnswCacheId(node);
+        const auto client = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+        UNIT_ASSERT(fixture.ReplicaIndex()->SharesGraphWith(*fixture.Index()));
+        const auto actor = runtime.GetLocalServiceId(service);
+        const ui64 limit = tracker->GetLimit();
+        auto fixedGrant = runtime.AddObserver<NMemory::TEvConsumerLimit>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == actor) {
+                ev->Get()->LimitBytes = limit;
+            }
+        });
+        const auto owner = THnswCacheMemoryTracker::AllocateOwner();
+        UNIT_ASSERT(!tracker->TryAcquire(limit, owner));
+        runtime.WaitFor("co-located follower releases its graph", [&] {
+            return !fixture.ReplicaIndex();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(fixture.Index());
+        runtime.WaitFor("memory for the competing admission", [&] {
+            return tracker->GetUsed() == 0;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(TryReserveHnswMemory(tracker, limit, owner));
     }
 
     Y_UNIT_TEST_TWIN(HnswFollowerReconcilesRedoDuringDelayedBootstrap, Manifest) {

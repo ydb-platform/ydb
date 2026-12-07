@@ -33,6 +33,7 @@ struct TEvHnswCache {
         EvLoaded,
         EvGraphAnnouncement,
         EvCancelAcquire,
+        EvRetryChunk,
         EvEnd,
     };
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_HNSW_CACHE));
@@ -53,6 +54,7 @@ struct TEvHnswCache {
         ui64 MemoryOwner = 0;
         ui32 LocalTid = 0;
         TPathId IndexId;
+        bool LeaseForTransfer = false;
     };
     struct TEvAcquire : NActors::TEventLocal<TEvAcquire, EvAcquire> {
         TString Key;
@@ -60,6 +62,9 @@ struct TEvHnswCache {
         ui32 SourceNodeId = 0;
         ui64 MemoryBytes = 0;
         bool Journal = false;
+        // A nonzero local table tracks the follower's long-lived graph borrow.
+        ui32 FollowerLocalTid = 0;
+        TPathId FollowerIndexId;
         Ydb::Table::VectorIndexSettings Settings;
     };
     struct TEvAcquired : NActors::TEventLocal<TEvAcquired, EvAcquired> {
@@ -77,16 +82,19 @@ struct TEvHnswCache {
         ui64 RequestId;
     };
     struct TEvForget : NActors::TEventLocal<TEvForget, EvForget> {
-        explicit TEvForget(TString key) : Key(std::move(key)) {}
+        explicit TEvForget(TString key, bool finishTransfers = false)
+            : Key(std::move(key)), FinishTransfers(finishTransfers) {}
         TString Key;
+        bool FinishTransfers;
     };
     struct TEvEvictIdleGraph : NActors::TEventLocal<TEvEvictIdleGraph, EvEvictIdleGraph> {
-        TEvEvictIdleGraph(const TString& key, ui32 localTid, TPathId indexId)
-            : Key(key), LocalTid(localTid), IndexId(indexId) {}
+        TEvEvictIdleGraph(const TString& key, ui32 localTid, TPathId indexId, ui64 requestId = 0)
+            : Key(key), LocalTid(localTid), IndexId(indexId), RequestId(requestId) {}
 
         TString Key;
         ui32 LocalTid;
         TPathId IndexId;
+        ui64 RequestId;
     };
     struct TEvChunkRequest : NActors::TEventPB<TEvChunkRequest, NKikimrHnsw::TChunkRequest, EvChunkRequest> {};
     struct TEvChunkResponse : NActors::TEventPB<TEvChunkResponse, NKikimrHnsw::TChunkResponse, EvChunkResponse> {

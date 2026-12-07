@@ -19,6 +19,7 @@ message TChunkResponse {
     optional string Error = 5;
     // The first graph chunk identifies the only snapshot covered by the graph alone.
     optional NKikimrProto.TRowVersion GraphBaseVersion = 6;
+    optional bool Retry = 7;
 }
 
 message TSnapshotRequest {

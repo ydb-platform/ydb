@@ -626,6 +626,10 @@ namespace NKikimr::NDataShard {
         if (!entry.GraphKey.empty()) {
             Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::exchange(entry.GraphKey, TString{})));
         }
+        if (!entry.ExportedJournalKey.empty()) {
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::exchange(entry.ExportedJournalKey, TString{})));
+            entry.ExportedJournal.reset();
+        }
         // Readers may still own a graph. They must stop using it if its journal
         // no longer receives every write (including eviction on memory pressure).
         entry.Changes->Valid = false;
@@ -690,6 +694,16 @@ namespace NKikimr::NDataShard {
     void TDataShard::Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&) {
         const auto& request = *ev->Get();
         auto* entry = FindHnswIndexEntry(request.LocalTid, request.IndexId);
+        if (IsFollower()) {
+            if (entry && entry->BuildToken == request.RequestId && request.RequestId
+                    && entry->FollowerSnapshot.GetGraphKey() == request.Key
+                    && (!entry->Index || entry->Index.use_count() == 1)) {
+                const bool local = entry->FollowerSnapshot.GetSourceNodeId() == SelfId().NodeId();
+                const ui64 bytes = local ? 1 : entry->FollowerSnapshot.GetGraphMemoryBytes();
+                EvictHnswIndex(request.LocalTid, request.IndexId, *entry, bytes);
+            }
+            return;
+        }
         if (!entry || entry->GraphKey != request.Key || entry->Building || !entry->Index
                 || entry->Index.use_count() != 1 || entry->Index->GraphUseCount() != 2) {
             return;
@@ -790,7 +804,11 @@ namespace NKikimr::NDataShard {
     void TDataShard::PublishHnswGraph(ui32 localTid, const TPathId& indexId) {
         auto& entry = *FindHnswIndexEntry(localTid, indexId);
         if (!entry.GraphKey.empty()) {
-            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::move(entry.GraphKey)));
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::move(entry.GraphKey), true));
+        }
+        if (!entry.ExportedJournalKey.empty()) {
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::exchange(entry.ExportedJournalKey, TString{}), true));
+            entry.ExportedJournal.reset();
         }
         entry.GraphKey = TStringBuilder() << SelfId() << ':' << localTid << ':' << ++NextHnswGraphId;
         Send(MakeHnswCacheId(), MakeHnswGraphPublication(localTid, indexId).Release());

@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
 #include "events.h"
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/protos/data_events.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -55,6 +56,7 @@ struct TEvScanData: public NActors::TEventLocal<TEvScanData, TKqpComputeEvents::
     TOwnedCellVec LastKey;
     NKikimrKqp::TEvKqpScanCursor LastCursorProto;
     TScanStatistics CurrentStats;
+    std::optional<NColumnShard::TScanStats> CsScanStats;
     TDuration CpuTime;
     TDuration WaitTime;
     ui64 RawBytes = 0;
@@ -124,6 +126,9 @@ struct TEvScanData: public NActors::TEventLocal<TEvScanData, TKqpComputeEvents::
         ev->RequestedBytesLimitReached = pbEv->Record.GetRequestedBytesLimitReached();
         ev->LastKey = TOwnedCellVec(TSerializedCellVec(pbEv->Record.GetLastKey()).GetCells());
         ev->LastCursorProto = pbEv->Record.GetLastCursor();
+        if (pbEv->Record.HasCsScanStats()) {
+            ev->CsScanStats.emplace(std::move(*pbEv->Record.MutableCsScanStats()));
+        }
         if (pbEv->Record.HasAvailablePacks()) {
             ev->AvailablePacks = pbEv->Record.GetAvailablePacks();
         }
@@ -149,6 +154,9 @@ private:
 
             Remote->Record.SetScanId(ScanId);
             Remote->Record.SetGeneration(Generation);
+            if (CsScanStats) {
+                *Remote->Record.MutableCsScanStats() = *CsScanStats;
+            }
             Remote->Record.SetCpuTimeUs(CpuTime.MicroSeconds());
             Remote->Record.SetWaitTimeMs(WaitTime.MilliSeconds());
             Remote->Record.SetPageFaults(PageFaults);

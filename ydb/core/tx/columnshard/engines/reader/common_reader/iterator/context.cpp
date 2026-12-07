@@ -1,6 +1,5 @@
 #include "context.h"
 
-#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
@@ -15,10 +14,9 @@ namespace NKikimr::NOlap::NReader::NCommon {
 TSpecialReadContext::TSpecialReadContext(const std::shared_ptr<TReadContext>& commonContext)
     : CommonContext(commonContext)
     , GroupedMemoryLimiterOperator(commonContext->GetReadMetadataPtrVerifiedAs<TReadMetadata>()->GetGroupedMemoryLimiterOperator())
-    , ReadMetadata(CommonContext->GetReadMetadataPtrVerifiedAs<TReadMetadata>())
-    , CsScanStatisticsEnabled(HasAppData() && AppData()->FeatureFlags.GetEnableColumnShardStats() &&
-                              ReadMetadata->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE)
 {
+    ReadMetadata = CommonContext->GetReadMetadataPtrVerifiedAs<TReadMetadata>();
+
     double kffAccessors = 0.01;
     double kffFilter = 0.45;
     double kffFetching = 0.45;

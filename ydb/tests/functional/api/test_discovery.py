@@ -417,10 +417,12 @@ class TestMirror3DCDiscovery(object):
 
 def test_trigger_rediscovery_is_local_to_node_and_database(request):
     admin = "root@builtin"
+    owner = "owner@builtin"
     cluster = KiKiMR(KikimrConfigGenerator(
         nodes=1, erasure=types.Erasure.NONE,
         extra_feature_flags=["enable_discovery_long_polling"],
         extra_grpc_services=["database_management"], default_clusteradmin=admin,
+        default_user_sid=admin,
     ))
     request.addfinalizer(cluster.stop)
     cluster.start()
@@ -430,6 +432,9 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
     cluster.wait_tenant_up(shared, token=admin)
     target = cluster.create_serverless_database("/Root/first", shared, token=admin)
     other = cluster.create_serverless_database("/Root/second", shared, token=admin)
+    with ydb.Driver(ydb.DriverConfig(cluster.nodes[1].endpoint, "/Root", auth_token=admin)) as driver:
+        driver.wait(timeout=10)
+        driver.scheme_client.modify_permissions(other, ydb.ModifyPermissionsSettings().change_owner(owner))
 
     def snapshot(stub, database, expected_port=slot.grpc_port):
         result = discovery.ListEndpointsResult()
@@ -445,9 +450,11 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         return stub.ListEndpoints.future(query, timeout=30)
 
     def trigger(channel, database, user=admin):
+        metadata = [("x-ydb-database", database)]
+        if user is not None:
+            metadata.append(("x-ydb-auth-ticket", user))
         return DatabaseManagementServiceStub(channel).TriggerRediscovery(
-            TriggerRediscoveryRequest(), timeout=10,
-            metadata=(("x-ydb-database", database), ("x-ydb-auth-ticket", user)),
+            TriggerRediscoveryRequest(), timeout=10, metadata=metadata,
         ).operation
 
     with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
@@ -457,7 +464,8 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         other_db = poll(local, other)
         other_node = poll(remote, target)
         root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)
-        assert trigger(static, target, "reader@builtin").status == StatusIds.UNAUTHORIZED
+        assert trigger(static, target, None).status == StatusIds.UNAUTHORIZED
+        assert trigger(static, target, owner).status == StatusIds.UNAUTHORIZED
         assert trigger(dynamic, "/Root", "reader@builtin").status == StatusIds.UNAUTHORIZED
         for pending in [*local_polls, other_db, other_node, root_on_slot]:
             with pytest.raises(grpc.FutureTimeoutError):
@@ -480,5 +488,5 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         assert other_node.result(timeout=5).operation.status == StatusIds.ABORTED
         assert trigger(dynamic, "/Root").status == StatusIds.SUCCESS
         assert root_on_slot.result(timeout=5).operation.status == StatusIds.ABORTED
-        assert trigger(static, other).status == StatusIds.SUCCESS
+        wait_for_and_assert(lambda: trigger(static, other, owner).status, is_(StatusIds.SUCCESS), timeout_seconds=10)
         assert other_db.result(timeout=5).operation.status == StatusIds.ABORTED

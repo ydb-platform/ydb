@@ -2,6 +2,7 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -140,6 +141,44 @@ Y_UNIT_TEST_SUITE(Discovery) {
         check(false, false);
         setState(NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
         check(true, true);
+    }
+
+    Y_UNIT_TEST(RediscoveryDuringFirstBoardLookup) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData(0).FeatureFlags.SetEnableDiscoveryLongPolling(true);
+        runtime.GetAppData(0).FeatureFlags.SetEnableSubscriptionsInDiscovery(true);
+        const auto root = kikimr.GetTestClient().Describe(&runtime, "/Root");
+        const auto id = TPathId::FromDomainKey(root.GetPathDescription().GetDomainDescription().GetDomainKey());
+        const auto edge = runtime.AllocateEdgeActor();
+
+        TString hash = "stale";
+        for (bool stale : {true, false}) {
+            const auto cache = runtime.Register(CreateDiscoveryCache());
+            NActors::TBlockEvents<TEvStateStorage::TEvBoardInfo> board(runtime, [&](const auto& ev) {
+                return ev->Recipient == cache;
+            });
+            runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, "/Root", true, edge, cache, {hash}));
+            runtime.WaitFor("first board reply", [&] { return !board.empty(); }, TDuration::Seconds(10));
+            runtime.Send(cache, edge, new TEvDiscovery::TEvTriggerRediscovery(id));
+            runtime.GrabEdgeEvent<TEvDiscovery::TEvRediscoveryComplete>(edge);
+
+            board.Stop();
+            auto snapshot = MakeHolder<TEvStateStorage::TEvBoardInfo>(TEvStateStorage::TEvBoardInfo::EStatus::Ok,
+                MakeEndpointsBoardPath("/Root"));
+            snapshot->InfoEntries = MakeBoardEntries();
+            runtime.Send(cache, edge, snapshot.Release());
+            if (stale) {
+                const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge, TDuration::Seconds(5));
+                UNIT_ASSERT(data);
+                hash = UnpackDiscoveryData(data->Get()->CachedMessage).snapshot_hash();
+                UNIT_ASSERT(!hash.empty());
+            } else {
+                const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge, TDuration::Seconds(5));
+                UNIT_ASSERT(error);
+                UNIT_ASSERT_VALUES_EQUAL(error->Get()->Status, TEvDiscovery::TEvError::REDISCOVERY_REQUESTED);
+            }
+        }
     }
 
     Y_UNIT_TEST(DelayedNameserviceResponse) {

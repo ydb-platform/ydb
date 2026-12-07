@@ -331,20 +331,33 @@ namespace NDiscoveryPrivate {
         THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
         TBridgeInfo::TPtr BridgeInfo;
 
+        struct TWaiter;
+        struct TDatabasePolls {
+            TIntrusiveList<TWaiter> Parked;
+            bool Triggered = false;
+        };
+
+        using TPollsByDatabase = THashMap<TPathId, std::shared_ptr<TDatabasePolls>>;
+
         struct TWaiter : TIntrusiveListItem<TWaiter> {
             TActorId ActorId;
             ui64 Cookie;
             bool ReturnSerializedMessage;
             TPendingPoll Poll;
+            std::shared_ptr<TDatabasePolls> DatabasePolls;
 
-            TWaiter(TEvPrivate::TEvRequest::TPtr& ev, THashMap<TPathId, TIntrusiveList<TWaiter>>& pollsByDatabase)
+            TWaiter(TEvPrivate::TEvRequest::TPtr& ev, TPollsByDatabase& pollsByDatabase)
                 : ActorId(ev->Sender)
                 , Cookie(ev->Cookie)
                 , ReturnSerializedMessage(ev->Get()->ReturnSerializedMessage)
                 , Poll(std::move(ev->Get()->Poll))
             {
                 if (const auto poll = ReturnSerializedMessage && Poll ? Poll->lock() : nullptr) {
-                    pollsByDatabase[poll->DatabaseId].PushBack(this);
+                    auto& group = pollsByDatabase[poll->DatabaseId];
+                    if (!group) {
+                        group = std::make_shared<TDatabasePolls>();
+                    }
+                    DatabasePolls = group;
                 }
             }
 
@@ -356,8 +369,7 @@ namespace NDiscoveryPrivate {
             TWaiter Waiter;
         };
 
-        // The queues own the waiters. Moving or erasing one also updates its database list.
-        THashMap<TPathId, TIntrusiveList<TWaiter>> PollsByDatabase;
+        TPollsByDatabase PollsByDatabase;
         THashMap<TString, TVector<TWaiter>> Requested;
         TVector<TAwaitingRequest> AwaitingRequests;
 
@@ -398,24 +410,38 @@ namespace NDiscoveryPrivate {
             return EndpointId.GetOrElse({}).empty() && IsDiscoveryLongPollingEnabled();
         }
 
-        bool ReplyIfChanged(const TWaiter& waiter, const NDiscovery::TCachedMessageData& data) {
+        void AbortPoll(TWaiter& waiter) {
+            waiter.Poll->reset();
+            Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter.Cookie);
+        }
+
+        void ReplyOrPark(TWaiter& waiter, const NDiscovery::TCachedMessageData& data) {
+            waiter.Unlink();
             if (waiter.Poll) {
                 const auto poll = waiter.Poll->lock();
                 if (!poll) {
-                    return true;
+                    return;
                 }
-                if (waiter.ReturnSerializedMessage && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
+                if (waiter.DatabasePolls && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
                         && poll->SnapshotHash == (poll->Ssl ? data.SnapshotHashSsl : data.SnapshotHash)) {
-                    return false;
+                    if (waiter.DatabasePolls->Triggered) {
+                        AbortPoll(waiter);
+                    } else {
+                        waiter.DatabasePolls->Parked.PushBack(&waiter);
+                    }
+                    return;
                 }
             }
             Send(waiter.ActorId, data.ToEvent(waiter.ReturnSerializedMessage, waiter.Poll.has_value()), 0, waiter.Cookie);
-            return true;
         }
 
         void NotifyWaiters(const TString& path, const NDiscovery::TCachedMessageData& data) {
             if (auto it = Requested.find(path); it != Requested.end()) {
-                EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
+                for (auto& waiter : it->second) {
+                    ReplyOrPark(waiter, data);
+                }
+                EraseIf(it->second, [](const TWaiter& waiter) { return waiter.Empty(); });
                 if (it->second.empty()) {
                     Requested.erase(it);
                 }
@@ -424,12 +450,12 @@ namespace NDiscoveryPrivate {
 
         void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
             if (auto it = PollsByDatabase.find(ev->Get()->DatabaseId); it != PollsByDatabase.end()) {
-                while (!it->second.Empty()) {
-                    auto* waiter = it->second.PopFront();
+                auto& group = *it->second;
+                group.Triggered = true;
+                while (!group.Parked.Empty()) {
+                    auto* waiter = group.Parked.PopFront();
                     if (!waiter->Cancelled()) {
-                        waiter->Poll->reset();
-                        Send(waiter->ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
-                            "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter->Cookie);
+                        AbortPoll(*waiter);
                     }
                 }
                 PollsByDatabase.erase(it);
@@ -539,7 +565,7 @@ namespace NDiscoveryPrivate {
             }
 
             DirtyCachedMessages.clear();
-            EraseNodesIf(PollsByDatabase, [](const auto& entry) { return entry.second.Empty(); });
+            EraseNodesIf(PollsByDatabase, [](const auto& entry) { return entry.second.use_count() == 1; });
 
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
@@ -591,7 +617,8 @@ namespace NDiscoveryPrivate {
                     NotifyWaiters(msg->Database, **cachedData);
                 }
             }
-            if (!ReplyIfChanged(waiter, **cachedData)) {
+            ReplyOrPark(waiter, **cachedData);
+            if (!waiter.Empty()) {
                 Requested[msg->Database].push_back(std::move(waiter));
             }
         }
@@ -637,7 +664,7 @@ namespace NDiscoveryPrivate {
 
         void WakeupOnInitialization() {
             EraseIf(AwaitingRequests, [](const auto& request) { return request.Waiter.Cancelled(); });
-            EraseNodesIf(PollsByDatabase, [](const auto& entry) { return entry.second.Empty(); });
+            EraseNodesIf(PollsByDatabase, [](const auto& entry) { return entry.second.use_count() == 1; });
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 

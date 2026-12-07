@@ -38,7 +38,12 @@ public:
     TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
-    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
+    struct TUpdate {
+        NThreading::TFuture<TEndpointUpdateResult> Future;
+        bool Started = false;
+        bool HadSnapshotHash = false;
+    };
+    TUpdate UpdateAsync(
         EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
     std::string GetInFlightSnapshotHash();
     using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;

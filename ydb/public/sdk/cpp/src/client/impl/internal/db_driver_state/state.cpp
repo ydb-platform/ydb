@@ -117,8 +117,8 @@ void TDbDriverState::SignalDiscoveryCompleted() {
     DiscoveryCompletedPromise.TrySetValue();
 }
 
-static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason) {
-    state.EndpointPool.UpdateAsync(reason, [state = state.shared_from_this()](const TEndpointUpdateResult& result) {
+TEndpointPool::TUpdate TDbDriverState::RefreshDiscovery(TEndpointPool::EUpdate reason) {
+    return EndpointPool.UpdateAsync(reason, [state = shared_from_this()](const TEndpointUpdateResult& result) {
         if (result.Unchanged) {
             return;
         }
@@ -132,10 +132,6 @@ static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason
     });
 }
 
-void TDbDriverState::RefreshDiscovery() {
-    UpdateDiscovery(*this, TEndpointPool::EUpdate::FullRefresh);
-}
-
 static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool longPolling) {
     auto weak = std::weak_ptr(state);
     if (longPolling) {
@@ -144,7 +140,7 @@ static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool lo
                 const auto now = TDeadline::Clock::now();
                 state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
                     if (auto state = weak.lock(); state && status == EStatus::SUCCESS) {
-                        UpdateDiscovery(*state, TEndpointPool::EUpdate::RenewLongPoll);
+                        state->RefreshDiscovery(TEndpointPool::EUpdate::RenewLongPoll);
                     }
                     return false;
                 }, std::max(nextPollAt, now) - now);
@@ -266,8 +262,8 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
 
     if (strongState->DiscoveryMode != EDiscoveryMode::Off) {
         auto updateResult = strongState->EndpointPool.UpdateAsync();
-        updateResult.first.Subscribe([weak = std::weak_ptr(strongState), state = strongState->shared_from_this(),
-                                      started = updateResult.second, longPolling = DiscoveryLongPolling_](const auto& future) {
+        updateResult.Future.Subscribe([weak = std::weak_ptr(strongState), state = strongState->shared_from_this(),
+                                      started = updateResult.Started, longPolling = DiscoveryLongPolling_](const auto& future) {
             if (started && state->DiscoveryMode == EDiscoveryMode::Sync) {
                 std::unique_lock guard(state->LastDiscoveryStatusRWLock);
                 state->LastDiscoveryStatus = future.GetValue().DiscoveryStatus;

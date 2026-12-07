@@ -30,7 +30,7 @@ TEndpointPool::~TEndpointPool() {
     }
 }
 
-std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
+TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
     EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
     NThreading::TFuture<TEndpointUpdateResult> future;
     bool hadSnapshotHash;
@@ -52,7 +52,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
                 return {}; // Requests only wait for a bounded, hashless refresh.
             }
-            return {DiscoveryPromise_.GetFuture(), false};
+            return {DiscoveryPromise_.GetFuture(), false, !SnapshotHash_.empty()};
         }
         const auto now = TDeadline::Clock::now();
         const bool needsFullRefresh = FullRefreshRequested_ || NeedsFullRefresh();
@@ -166,6 +166,10 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             std::lock_guard guard(Mutex_);
             if (result.DiscoveryStatus.Ok()) {
                 SnapshotHash_ = result.Result.snapshot_hash();
+                if (!hadSnapshotHash && !SnapshotHash_.empty()) {
+                    LongPollFailed_ = false;
+                    NextProbeAt_ = TDeadline::TimePoint::min();
+                }
             }
             const auto now = TDeadline::Clock::now();
             if (LongPollInFlight_) {
@@ -198,7 +202,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     };
 
     Provider_().Subscribe(handler);
-    return {future, true};
+    return {future, true, hadSnapshotHash};
 }
 
 std::string TEndpointPool::GetInFlightSnapshotHash() {

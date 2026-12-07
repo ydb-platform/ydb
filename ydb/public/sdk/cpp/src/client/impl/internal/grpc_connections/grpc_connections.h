@@ -422,7 +422,7 @@ public:
                         };
 
                     requestWrapper.DoRequest(serviceConnection, std::move(responseCbLow), rpc, meta, context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context, requestSettings.Deadline);
     }
 
     template<typename TService, typename TRequest, typename TResponse>
@@ -651,7 +651,7 @@ public:
                     std::move(rpc),
                     std::move(meta),
                     context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context, requestSettings.Deadline);
     }
 
     template<class TService, class TRequest, class TResponse, class TCallback>
@@ -759,7 +759,7 @@ public:
                         std::move(rpc),
                         std::move(meta),
                         context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, context, requestSettings.Deadline);
     }
 
     TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState) override;
@@ -804,7 +804,7 @@ private:
     YDB_ASAN_SIZE_ATTRIBUTES
     void WithServiceConnection(TCallback callback, TDbDriverStatePtr dbState,
         const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy,
-        const IQueueClientContextPtr& context, bool allowDiscovery = true)
+        const IQueueClientContextPtr& context, TDeadline deadline, bool allowDiscovery = true)
     {
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         TConnection serviceConnection;
@@ -865,35 +865,21 @@ private:
                     newVal = val + 1;
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
-                NThreading::TFuture<TEndpointUpdateResult> discovery;
-                bool needUpdateChannels = false;
-                if (allowDiscovery) {
-                    std::tie(discovery, needUpdateChannels) = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
-                }
-                if (!discovery.Initialized()) {
+                auto update = allowDiscovery ? dbState->RefreshDiscovery(TEndpointPool::EUpdate::UserRequest) : TEndpointPool::TUpdate{};
+                if (!update.Future.Initialized()) {
                     dbState->StatCollector.IncReqFailNoEndpoint();
-                    CompleteEmptyPoolRequest(context, [callback = std::move(callback), scope = DriverScope_](TPlainStatus status) mutable {
-                        RunServiceConnectionCallback<TService>(callback, std::move(status), {}, {}, scope);
-                    });
-                    return;
                 }
-                auto driverScope = DriverScope_;
-                discovery.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, context, driverScope = std::move(driverScope)]
-                    (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
+                WaitForDiscovery(update, deadline, context, [this, callback = std::move(callback), dbState, preferredEndpoint,
+                    endpointPolicy, context = context, deadline, driverScope = DriverScope_](const TEndpointUpdateResult& updateResult) mutable {
                     --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
-                            const auto& updateResult = future.GetValue();
-                            if (needUpdateChannels) {
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                                DeleteChannels(updateResult.Removed);
-#endif
-                            }
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy,
-                                    context, updateResult.RetryOnEmpty);
+                                    context, deadline, updateResult.RetryOnEmpty);
                             } else {
+                                context.reset();
                                 callback(
                                     TPlainStatus(discoveryStatus.Status, std::move(discoveryStatus.Issues)),
                                     TConnection{nullptr},
@@ -914,7 +900,8 @@ private:
             DriverScope_);
     }
 
-    void CompleteEmptyPoolRequest(const IQueueClientContextPtr& context, std::function<void(TPlainStatus)> callback);
+    void WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline, const IQueueClientContextPtr& context,
+        std::function<void(const TEndpointUpdateResult&)> callback);
     void EnqueueResponse(IObjectInQueue* action);
     void StopResponseQueue();
 

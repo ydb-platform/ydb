@@ -4,6 +4,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <library/cpp/threading/future/subscription/subscription.h>
+
 #include <string>
 #include <utility>
 
@@ -207,16 +209,16 @@ protected:
     TScheduledObject() { }
 
     void Start(TDuration timeout, IQueueClientContextProvider* provider) {
+        StartAt(gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN)), provider);
+    }
+
+    void StartAt(gpr_timespec deadline, IQueueClientContextProvider* provider) {
         CallbackGuardFactory = provider->GetCallbackGuardFactory();
         auto context = provider->CreateContext();
         if (!context) {
             Complete(false);
             return;
         }
-
-        auto deadline = gpr_time_add(
-            gpr_now(GPR_CLOCK_MONOTONIC),
-            gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN));
 
         {
             std::lock_guard guard(Mutex);
@@ -262,9 +264,8 @@ public:
         : Callback(std::move(callback))
     { }
 
-    void Start(TDuration timeout, IQueueClientContextProvider* provider) {
-        TBase::Start(timeout, provider);
-    }
+    using TBase::Start;
+    using TBase::StartAt;
 
     void OnComplete(bool ok) {
         auto callback = std::move(Callback);
@@ -696,18 +697,44 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
 }
 
-void TGRpcConnectionsImpl::CompleteEmptyPoolRequest(const IQueueClientContextPtr& context, std::function<void(TPlainStatus)> callback) {
-    // The caller may be the only worker that can drain the bounded response queue.
-    ScheduleCallback(TDuration::Zero(), [this, queue = ResponseQueue_, requestContext = context, callback = std::move(callback)](bool ok) mutable {
-        queue->Post([this, ok, context = std::move(requestContext), callback = std::move(callback)]() mutable {
-            --QueuedRequests_;
-            const bool cancelled = !ok || context->IsCancelled();
+void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline,
+    const IQueueClientContextPtr& context, std::function<void(const TEndpointUpdateResult&)> callback)
+{
+    if (update.Future.Initialized() && !update.HadSnapshotHash) {
+        update.Future.Subscribe([callback = std::move(callback)](const auto& future) { callback(future.GetValue()); });
+        return;
+    }
+
+    auto alarmContext = context;
+    std::optional<NThreading::TSubscriptionId> subscription;
+    if (update.Future.Initialized()) {
+        // Wake only this request's alarm when the shared refresh completes.
+        alarmContext = context->CreateContext();
+        subscription = NThreading::TSubscriptionManager::Default()->Subscribe(update.Future,
+            [alarmContext](const auto&) { alarmContext->Cancel(); });
+    }
+    auto deliver = [queue = ResponseQueue_, context = context, callback = std::move(callback), future = update.Future, deadline, subscription](bool ok) mutable {
+        if (subscription) {
+            NThreading::TSubscriptionManager::Default()->Unsubscribe(*subscription);
+        }
+        // The submitting thread may be the only worker that can drain the response queue.
+        queue->Post([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, ok]() mutable {
+            const bool ready = future.Initialized() && future.HasValue();
+            const bool cancelled = context->IsCancelled() || (!ok && !ready);
             context.reset();
-            callback(cancelled
-                ? TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")
-                : TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"));
+            if (cancelled) {
+                callback({{}, TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")});
+            } else if (deadline <= TDeadline::Now() || (future.Initialized() && ok)) {
+                callback({{}, TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED, "Request deadline exceeded while waiting for discovery")});
+            } else if (ready) {
+                callback(future.GetValue());
+            } else {
+                callback({{}, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty")});
+            }
         });
-    }, context);
+    };
+    const auto at = update.Future.Initialized() ? deadline : TDeadline::Now();
+    MakeIntrusive<TScheduledCallback>(std::move(deliver))->StartAt(grpc::TimePoint<TDeadline>(at).raw_time(), alarmContext.get());
 }
 
 void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {

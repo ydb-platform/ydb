@@ -1299,9 +1299,9 @@ private:
                     ev->Record.SetUpsertIfExists(true);
                 }
                 if (ColumnBuild) {
-                    ev->Record.SetFillIfUnset(true);
-                    ev->Record.SetFillIfUnsetBuildIndexId(ColumnBuild->BuildId);
-                    ev->Record.SetFillIfUnsetColumnId(ColumnBuild->ColumnId);
+                    auto& target = *ev->Record.MutableFillIfUnset();
+                    target.SetBuildIndexId(ColumnBuild->BuildId);
+                    target.SetColumnId(ColumnBuild->ColumnId);
                 }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);

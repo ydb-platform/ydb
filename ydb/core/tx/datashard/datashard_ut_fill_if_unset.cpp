@@ -162,16 +162,16 @@ public:
         return ResolveTablet(Runtime, Shards.front());
     }
 
-    void SendFill(std::initializer_list<ui32> keys, ui32 value, bool stale = false) {
+    THolder<TUpload> MakeFillRequest(std::initializer_list<ui32> keys, ui32 value) const {
         auto request = MakeHolder<TUpload>();
         auto& record = request->Record;
         record.SetTableId(TableId.PathId.LocalPathId);
         record.SetSchemaVersion(TableId.SchemaVersion);
         record.SetUpsertIfExists(true);
         record.SetDisableChangeCollection(true);
-        record.SetFillIfUnset(true);
-        record.SetFillIfUnsetColumnId(ValueColumn);
-        record.SetFillIfUnsetBuildIndexId(stale ? BuildId + 1 : BuildId);
+        auto& target = *record.MutableFillIfUnset();
+        target.SetColumnId(ValueColumn);
+        target.SetBuildIndexId(BuildId);
         record.MutableRowScheme()->AddKeyColumnIds(KeyColumn);
         record.MutableRowScheme()->AddValueColumnIds(ValueColumn);
 
@@ -181,7 +181,15 @@ public:
             row->SetKeyColumns(TSerializedCellVec::Serialize({TCell::Make(key)}));
             row->SetValueColumns(cells);
         }
+        return request;
+    }
+
+    void SendFill(THolder<TUpload> request) {
         Runtime.SendToPipe(Shards.front(), Uploader, request.Release(), 0, GetPipeConfigWithRetries());
+    }
+
+    void SendFill(std::initializer_list<ui32> keys, ui32 value) {
+        SendFill(MakeFillRequest(keys, value));
     }
 
     void WaitFill(NKikimrTxDataShard::TError::EKind expected = NKikimrTxDataShard::TError::OK) {
@@ -263,7 +271,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.WriteKeys({1, 2, 3});
 
         TBlockEvents<TUpload> fills(test.Runtime, [](const auto& event) {
-            return event->Get()->Record.GetFillIfUnset();
+            return event->Get()->Record.HasFillIfUnset();
         });
         test.SendFill({1, 2, 3, 4}, 100);
         test.Runtime.WaitFor("queued conditional upload", [&] { return !fills.empty(); }, TDuration::Seconds(10));
@@ -311,9 +319,22 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
     Y_UNIT_TEST(RejectsStaleBuild) {
         TFillIfUnsetTest test;
         test.WriteKeys({1});
-        test.SendFill({1}, 100, true);
+        auto request = test.MakeFillRequest({1}, 100);
+        auto& target = *request->Record.MutableFillIfUnset();
+        target.SetBuildIndexId(target.GetBuildIndexId() + 1);
+        test.SendFill(std::move(request));
         test.WaitFill(NKikimrTxDataShard::TError::SCHEME_CHANGED);
         test.CheckRows({{1, std::nullopt}});
+    }
+
+    Y_UNIT_TEST(RejectsEmptyFillIfUnset) {
+        TFillIfUnsetTest test;
+        test.WriteValue(1, 11);
+        auto request = test.MakeFillRequest({1}, 100);
+        request->Record.MutableFillIfUnset()->Clear();
+        test.SendFill(std::move(request));
+        test.WaitFill(NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        test.CheckRows({{1, 11}});
     }
 }
 

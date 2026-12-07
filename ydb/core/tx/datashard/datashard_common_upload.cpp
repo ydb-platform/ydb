@@ -96,7 +96,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
-    const bool fillIfUnset = record.GetFillIfUnset();
+    const bool fillIfUnset = record.HasFillIfUnset();
 
     if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
         || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
@@ -105,8 +105,9 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     }
 
     if (fillIfUnset) {
-        const ui32 columnId = record.GetFillIfUnsetColumnId();
-        const ui64 buildIndexId = record.GetFillIfUnsetBuildIndexId();
+        const auto& target = record.GetFillIfUnset();
+        const ui32 columnId = target.GetColumnId();
+        const ui64 buildIndexId = target.GetBuildIndexId();
         const auto* column = tableInfo.Columns.FindPtr(columnId);
         if (!columnId || record.GetRowScheme().GetValueColumnIds(0) != columnId
             || !column || !column->MatchesActiveBuild(buildIndexId))

@@ -278,7 +278,7 @@ Allows you to change the logging level of calculations (for example, for UDFs) d
 | --- | --- |
 | Flag | false |
 
-When enabled, functions from the [SimplePg](../udf/list/simple_pg.md) module are imported into the global function scope.
+When enabled, functions from the [SimplePg](../udf/list/simple_pg.md) module can be called without a prefix. Function names supported by `SimplePg` also resolve to this module in explicitly qualified calls, for example `Math::Round` calls `SimplePg::round`.
 When disabled, the `SimplePg::` prefix is ​​required to call them.
 
 `SimplePg` is a [scoped](#pragmascope) setting.

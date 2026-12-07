@@ -141,17 +141,16 @@ To escape a single quotation within a value, double it:
 --+ foo('value with single quote '' inside')
 ```
 
-Handling of repeated hints depends on the hint. For example, specifying a JOIN strategy more than once raises the `Duplicate join strategy hint` error.
+Handling of repeated hints depends on the hint. For example, specifying the same JOIN strategy more than once raises the `Duplicate join strategy hint` error.
 
-Unknown SQL hint names (or syntactically incorrect hints) never result in errors, they're simply ignored:
+Syntactically incomplete SQL hints are ignored:
 
 ```yql
---+ foo(value1) bar(value2  baz(value3)
+--+ foo(value1) bar(value2 value3
 -- due to a missing closing parenthesis in bar, is equivalent to
 --+ foo(value1)
 ```
 
-Thanks to this behavior, previous valid YQL queries with comments that look like hints remain intact.
 Syntactically correct SQL hints in a place unexpected for YQL result in a warning:
 
 ```yql

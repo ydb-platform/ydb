@@ -32,17 +32,13 @@ using namespace NNodeWhiteboard;
 #endif
 
 Y_UNIT_TEST_SUITE(THealthCheckTest) {
-    Ydb::Monitoring::SelfCheckResult BasicTest(IEventBase* ev,
-            std::optional<TSchemeCacheNavigate::EStatus> navigateError = std::nullopt) {
+    Ydb::Monitoring::SelfCheckResult BasicTest(IEventBase* ev) {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
         ui16 grpcPort = tp.GetPort(2135);
 
         auto settings = TServerSettings(port);
         settings.SetDomainName("Root");
-        if (navigateError) {
-            settings.SetUseRealThreads(false);
-        }
         TServer server(settings);
         server.EnableGRpc(grpcPort);
 
@@ -54,15 +50,6 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        auto observer = runtime->AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([navigateError](auto&& response) {
-            if (navigateError) {
-                for (auto& entry : response->Get()->Request->ResultSet) {
-                    if (CanonizePath(entry.Path) == "/Root/this/db/does/not/exist") {
-                        entry.Status = *navigateError;
-                    }
-                }
-            }
-        });
         runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev, 0));
         NHealthCheck::TEvSelfCheckResult* result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
@@ -91,10 +78,32 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Y_UNIT_TEST(DatabaseSchemeCacheNavigateFails) {
+        const TString database = "/Root/this/db/does/not/exist";
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&database](auto&& response) {
+                for (auto& entry : response->Get()->Request->ResultSet) {
+                    if (CanonizePath(entry.Path) == database) {
+                        entry.Status = TSchemeCacheNavigate::EStatus::LookupError;
+                    }
+                }
+            });
+
         auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
-        ev->Database = "/Root/this/db/does/not/exist";
+        ev->Database = database;
         ev->Request.set_return_verbose_status(true);
-        const auto result = BasicTest(ev.release(), TSchemeCacheNavigate::EStatus::LookupError);
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        const auto& result = response->Result;
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
         UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);

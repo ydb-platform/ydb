@@ -426,10 +426,8 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         if (Aborting) {
             return false;
         }
-        if constexpr (!UseMigrationProtocol) {
-            if (ReaderMetrics) {
-                ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
-            }
+        if (ReaderMetrics) {
+            ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
         }
         connectContext = ClientContext->CreateContext();
         connectTimeoutContext = ClientContext->CreateContext();
@@ -596,10 +594,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnect(
 
             if (st.Ok()) {
                 Processor = std::move(processor);
-                if constexpr (!UseMigrationProtocol) {
-                    if (ReaderMetrics) {
-                        ReaderMetrics->GetBufferMetrics().StartCreditStream(ConnectionGeneration);
-                    }
+                if (ReaderMetrics) {
+                    ReaderMetrics->GetBufferMetrics().StartCreditStream(ConnectionGeneration);
                 }
                 ConnectionAttemptsDone = 0;
                 InitImpl(deferred);
@@ -1174,10 +1170,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
                 }
             }
         }
-        if constexpr (!UseMigrationProtocol) {
-            if (ReaderMetrics && !errorStatus.Ok()) {
-                ReaderMetrics->GetBufferMetrics().FinishCreditStream(connectionGeneration);
-            }
+        if (ReaderMetrics && !errorStatus.Ok()) {
+            ReaderMetrics->GetBufferMetrics().FinishCreditStream(connectionGeneration);
         }
     }
     if (!errorStatus.Ok()) {
@@ -2279,10 +2273,8 @@ template<bool UseMigrationProtocol>
 void TSingleClusterReadSessionImpl<UseMigrationProtocol>::CallCloseCallbackImpl(TDeferredActions<UseMigrationProtocol>* deferred) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
-    if constexpr (!UseMigrationProtocol) {
-        if (ReaderMetrics) {
-            ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
-        }
+    if (ReaderMetrics) {
+        ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
     }
     if (CloseCallback) {
         CloseCallback();

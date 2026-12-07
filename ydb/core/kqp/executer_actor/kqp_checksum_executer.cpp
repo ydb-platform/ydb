@@ -2,9 +2,11 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
 
@@ -31,6 +33,8 @@ public:
             Settings.Path = database + "/" + Settings.Path;
         }
         Settings.Algorithm = publication.GetAlgorithm();
+        // RU accounting needs the scan metrics even when the caller omits query statistics.
+        Settings.CollectScanStats = true;
         Settings.Deadline = deadline;
         if (userToken && !userToken->GetSerializedToken().empty()) {
             Settings.UserToken = userToken->GetSerializedToken();
@@ -62,6 +66,23 @@ private:
         }
         Publisher = {};
         const auto& result = *ev->Get();
+        if (result.ScanStats) {
+            auto* stats = Response->Record.MutableResponse()->MutableResult()->MutableStats();
+            stats->SetCpuTimeUs(result.ScanStats->total_cpu_time_us());
+            stats->SetDurationUs(result.ScanStats->total_duration_us());
+            NKqpProto::TKqpExecutionExtraStats extra;
+            for (const auto& phase : result.ScanStats->query_phases()) {
+                extra.SetAffectedShards(extra.GetAffectedShards() + phase.affected_shards());
+                for (const auto& table : phase.table_access()) {
+                    auto* reads = stats->AddTables();
+                    reads->SetTablePath(table.name());
+                    reads->SetReadRows(table.reads().rows());
+                    reads->SetReadBytes(table.reads().bytes());
+                    reads->SetAffectedPartitions(table.partitions_count());
+                }
+            }
+            stats->MutableExtra()->PackFrom(extra);
+        }
         if (result.Status != Ydb::StatusIds::SUCCESS) {
             return Finish(result.Status, result.Issues);
         }

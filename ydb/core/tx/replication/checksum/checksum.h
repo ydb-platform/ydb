@@ -10,8 +10,14 @@
 #include <util/generic/hash_set.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <memory>
+
 namespace Ydb {
     enum StatusIds_StatusCode : int;
+}
+
+namespace Ydb::TableStats {
+    class QueryStats;
 }
 
 namespace NKikimr::NReplication::NChecksum {
@@ -22,9 +28,13 @@ struct TTableChecksum {
 };
 
 struct TEvResult: TEventLocal<TEvResult, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 100> {
+    TEvResult();
+    ~TEvResult() override;
+
     Ydb::StatusIds_StatusCode Status{};
     NYql::TIssues Issues;
     TTableChecksum Checksum;
+    std::unique_ptr<const Ydb::TableStats::QueryStats> ScanStats;
 };
 
 struct TEvSnapshot: TEventLocal<TEvSnapshot, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 101> {
@@ -50,6 +60,7 @@ struct TSettings {
     TRowVersion Snapshot = TRowVersion::Min();
     TInstant Deadline;
     TMaybe<TString> UserToken;
+    bool CollectScanStats = false;
     TString Algorithm = "CityHash64";
     bool ShowPrivatePath = false;
 };

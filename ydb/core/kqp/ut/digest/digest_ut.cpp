@@ -1,5 +1,7 @@
 #include "digest_test_common.h"
 
+#include <ydb/public/api/protos/ydb_query_stats.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <openssl/sha.h>
@@ -541,6 +543,56 @@ Y_UNIT_TEST_SUITE(Digest) {
         const auto& stats = partitions.front().GetPartitionStats();
         UNIT_ASSERT(stats);
         UNIT_ASSERT_VALUES_EQUAL(stats->GetEndOffset(), 0);
+    }
+
+    Y_UNIT_TEST(PublicationReportsSourceScanStatsAndRu) {
+        auto settings = ChecksumTableSettings();
+        settings.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        PrepareTables(session);
+        const auto populate = session
+                                  .ExecuteDataQuery(R"(
+            UPSERT INTO digest_a SELECT key FROM AS_TABLE(ListMap(ListFromRange(0ul, 512ul), ($k) -> (AsStruct($k AS key))));
+        )", TTxControl::BeginTx().CommitTx())
+                                  .GetValueSync();
+        UNIT_ASSERT_C(populate.IsSuccess(), populate.GetIssues().ToString());
+        const auto feed =
+            session.ExecuteSchemeQuery("ALTER TABLE digest_a ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES')").GetValueSync();
+        UNIT_ASSERT_C(feed.IsSuccess(), feed.GetIssues().ToString());
+
+        const TString local = "CHECKSUM TABLE digest_a";
+        const TString publish = local + " WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))";
+        const auto execute = [&](const TString& sql, ECollectQueryStatsMode mode) {
+            auto result = session
+                              .ExecuteDataQuery(
+                                  sql, TTxControl::BeginTx().CommitTx(), TExecDataQuerySettings().CollectQueryStats(mode).ReportCostInfo(true))
+                              .GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_GE(result.GetConsumedRu(), 512);
+            return result;
+        };
+        const auto reads = [](const TDataQueryResult& result) {
+            UNIT_ASSERT(result.GetStats());
+            const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+            ui64 rows = 0;
+            ui64 bytes = 0;
+            for (const auto& phase : stats.query_phases()) {
+                for (const auto& table : phase.table_access()) {
+                    if (table.name() == "/Root/digest_a") {
+                        rows += table.reads().rows();
+                        bytes += table.reads().bytes();
+                    }
+                }
+            }
+            return std::pair(rows, bytes);
+        };
+        const auto expected = reads(execute(local, ECollectQueryStatsMode::Basic));
+        UNIT_ASSERT_VALUES_EQUAL(expected.first, 512);
+        UNIT_ASSERT_GT(expected.second, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reads(execute(publish, ECollectQueryStatsMode::Basic)), expected);
+        UNIT_ASSERT_VALUES_EQUAL(reads(execute(publish, ECollectQueryStatsMode::Profile)), expected);
+        UNIT_ASSERT(!execute(publish, ECollectQueryStatsMode::None).GetStats());
     }
 
     Y_UNIT_TEST(PublicationReturnsPreparedAndStreamedResults) {

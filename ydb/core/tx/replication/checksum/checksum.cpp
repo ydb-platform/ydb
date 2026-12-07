@@ -8,12 +8,17 @@
 
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/table_digest/aggregate.h>
+#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
 #include <util/string/escape.h>
 #include <util/string/subst.h>
 
 namespace NKikimr::NReplication::NChecksum {
+
+TEvResult::TEvResult() = default;
+TEvResult::~TEvResult() = default;
+
 namespace {
 
 class TChecksumQueryActor: public TQueryBase {
@@ -27,6 +32,7 @@ public:
     {
         RequestType = TString(NRequestTypes::ChecksumTable);
         MvccVersion = settings.Snapshot;
+        CollectDataQueryStats = settings.CollectScanStats;
     }
 
 private:
@@ -87,6 +93,7 @@ private:
         result->Status = status;
         result->Issues = std::move(issues);
         result->Checksum = std::move(Checksum);
+        result->ScanStats = std::move(DataQueryStats);
         Send(Parent, result.Release());
     }
 
@@ -140,7 +147,9 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& error) {
-        Result = MakeHolder<TEvResult>();
+        if (!Result) {
+            Result = MakeHolder<TEvResult>();
+        }
         Result->Status = status;
         Result->Issues.AddIssue(error);
         Send(Parent, Result.Release());

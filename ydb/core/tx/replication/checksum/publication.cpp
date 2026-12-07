@@ -7,6 +7,7 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 
 #include <util/generic/algorithm.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -31,6 +32,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;
     TTableChecksum ScanChecksum;
+    std::unique_ptr<const Ydb::TableStats::QueryStats> ScanStats;
     EPhase Phase = EPhase::Table;
     TActorId Child;
 
@@ -107,6 +109,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
+        result->ScanStats = std::move(ScanStats);
         if (status == Ydb::StatusIds::SUCCESS) {
             result->Checksum = std::move(ScanChecksum);
         }
@@ -223,6 +226,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         }
         Child = {};
 
+        ScanStats = std::move(ev->Get()->ScanStats);
         Result.SetStatus(ev->Get()->Status);
         NYql::IssuesToMessage(ev->Get()->Issues, Result.MutableIssues());
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {

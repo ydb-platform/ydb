@@ -228,6 +228,8 @@ protected:
 
     NActors::TActorId Owner;
     std::vector<NYdb::TResultSet> ResultSets;
+    bool CollectDataQueryStats = false;
+    std::unique_ptr<Ydb::TableStats::QueryStats> DataQueryStats;
 
     TString OperationName;
     TString StateDescription;

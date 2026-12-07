@@ -534,11 +534,25 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
 
     Y_UNIT_TEST_F(IndivisibleRowExceedsPayloadLimit, TAncestorsControllerFixture) {
         TShardedWriteControllerSettings settings;
+        // One row with two Uint64 cells needs 6 + 2 * (4 + 8) = 30 bytes in CELLVEC.
         settings.DataShardMaxWritePayloadBytes = 29;
         Controller = CreateShardedWriteController(settings, Alloc);
         SetPartitions({{1, std::nullopt}});
         WriteRound(1, 1, 1);
-        UNIT_ASSERT_EXCEPTION_CONTAINS(Controller->StartFlush(/*limitPayload=*/true), TDataShardRowTooLarge, "requires 30 bytes");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Controller->StartFlush(/*limitPayload=*/true), TDataShardRowTooLarge,
+            "Serialized operation requires 30 bytes, exceeding DataShardMaxWritePayloadBytes of 29");
+    }
+
+    Y_UNIT_TEST_F(MultiRowOperationExceedsPayloadLimit, TAncestorsControllerFixture) {
+        TShardedWriteControllerSettings settings;
+        settings.DataShardMaxWritePayloadBytes = 53;
+        Controller = CreateShardedWriteController(settings, Alloc);
+        SetPartitions({{TestShardId, std::nullopt}});
+
+        // Each row fits alone (6 + 24 bytes). Together they share one header (6 + 2 * 24 bytes).
+        WriteRows({{1, 10}, {2, 20}}, 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Controller->StartFlush(/*limitPayload=*/true), TDataShardRowTooLarge,
+            "Serialized operation requires 54 bytes, exceeding DataShardMaxWritePayloadBytes of 53");
     }
 
     Y_UNIT_TEST_F(ReroutePreservesOversizedRow, TAncestorsControllerFixture) {

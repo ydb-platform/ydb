@@ -1564,11 +1564,10 @@ public:
             for (; BatchesToFlush < Batches.size(); ++BatchesToFlush) {
                 auto& batch = Batches[BatchesToFlush];
                 YDB_LOG_ENSURE(batch.Data && !batch.SelectedForFlush);
-                // The operation batching target is below the minimum flush limit. Only
-                // a single indivisible row can exceed that limit. Commit has no such limit.
+                // Size-limited flushes send whole CELLVEC operations.
                 const ui64 bytes = batch.GetSerializedMemory();
                 if (bytes > maxPayloadBytes) {
-                    ythrow TDataShardRowTooLarge() << "Serialized row requires " << bytes
+                    ythrow TDataShardRowTooLarge() << "Serialized operation requires " << bytes
                         << " bytes, exceeding DataShardMaxWritePayloadBytes of " << maxPayloadBytes;
                 }
                 batch.SelectedForFlush = true;

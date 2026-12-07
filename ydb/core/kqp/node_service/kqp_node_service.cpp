@@ -352,15 +352,7 @@ private:
         ptr->InFlightMemoryLimitPerActorBytes = settings.GetInFlightMemoryLimitPerActorBytes();
 
         ptr->EnableDataShardWritePayloadLimit = settings.GetEnableDataShardWritePayloadLimit();
-        const ui64 payloadLimit = settings.GetDataShardMaxWritePayloadBytes();
-        if (payloadLimit && payloadLimit < 64_MB) {
-            // An invalid update must not silently disable an active limit.
-            ptr->DataShardMaxWritePayloadBytes = GetWriteActorSettings().DataShardMaxWritePayloadBytes;
-            YDB_LOG_ERROR("DataShardMaxWritePayloadBytes must be zero or at least 64 MiB; keeping the current limit",
-                {"marker", "KQPNS"}, {"configuredBytes", payloadLimit}, {"currentBytes", ptr->DataShardMaxWritePayloadBytes});
-        } else {
-            ptr->DataShardMaxWritePayloadBytes = payloadLimit;
-        }
+        ptr->DataShardMaxWritePayloadBytes = settings.GetDataShardMaxWritePayloadBytes();
 
         ui64 configuredMaxOperationBytes = settings.GetColumnShardMaxOperationBytes();
         if (configuredMaxOperationBytes < 1_MB || configuredMaxOperationBytes > 1_GB) {

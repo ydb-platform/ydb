@@ -1698,7 +1698,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
     }
 
     void CheckBufferedPayloadOnExplicitFlush(ui64 payloadLimit, bool streamWrite, bool enablePayloadLimit = true) {
-        // Eight one-row matrices hit the smallest production limit exactly.
+        // Eight one-row matrices hit the 64 MiB limit exactly.
         TBufferedWriteFixture fixture(payloadLimit, 128_MB, {}, streamWrite, enablePayloadLimit);
         fixture.Write({1, 2, 3, 4, 5, 6, 7, 8}, TString(8_MB - 22, 'x'), /*finished=*/false);
         fixture.Runtime.WaitFor("open frame acknowledged", [&] { return fixture.Callbacks.Resumes > 0; });

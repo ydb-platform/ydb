@@ -463,6 +463,11 @@ public:
     }
 
     void CheckReverseSwitchover() {
+        auto& runtime = Source.GetRuntime();
+        auto& appData = runtime.GetAppData(0);
+        appData.PersQueueMirrorReaderFactory->Initialize(
+            runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
+
         const auto pathId = Source.GetPathId(SourceTopic);
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
@@ -801,7 +806,8 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(ReverseSwitchoverPreservesTopicAndOffsets) {
-        TTopicMirroringFixture test("[::1]");
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
         test.ReplicateFirstMessage();
         test.CheckReverseSwitchover();
     }

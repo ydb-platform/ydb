@@ -103,6 +103,7 @@ public:
     void KeepInfoFromOtherRingGroup();
     void IgnoreWriteOnlyRingGroupOnLookup();
     void ReturnNotAvailableWithoutReadableRingGroup();
+    void ResetWatchIsolationAndConfigChange();
     void LookupCollectsDelayedReplica();
     void LookupWithUnavailableReplica();
     void LookupWithSilentReplica();
@@ -126,6 +127,7 @@ class TBoardSubscriberTest : public TBoardSubscriberTestBase {
     UNIT_TEST(ReconnectReplica);
     UNIT_TEST(RepublishAfterReplicaShutdown);
     UNIT_TEST(RepublishAfterInitialUndelivery);
+    UNIT_TEST(ResetWatchIsolationAndConfigChange);
     UNIT_TEST(LookupCollectsDelayedReplica);
     UNIT_TEST(LookupWithUnavailableReplica);
     UNIT_TEST(LookupWithSilentReplica);
@@ -196,6 +198,91 @@ UNIT_TEST_SUITE_REGISTRATION(TBoardSubscriber2DCTest);
 UNIT_TEST_SUITE_REGISTRATION(TBoardSubscriberTest);
 UNIT_TEST_SUITE_REGISTRATION(TBoardLookupWriteOnlyTest);
 UNIT_TEST_SUITE_REGISTRATION(TBoardLookupAllWriteOnlyTest);
+
+void TBoardSubscriberTestBase::ResetWatchIsolationAndConfigChange() {
+    using TEv = TEvStateStorage;
+    const auto caller = Context->AllocateEdgeActor(0);
+    const auto watcher = Context->AllocateEdgeActor(1);
+    const auto sibling = Context->AllocateEdgeActor(1);
+    const auto ordinary = Context->AllocateEdgeActor(1);
+    Context->Send(MakeStateStorageProxyID(), caller, new TEv::TEvListBoard());
+    auto config = Context->GrabEdgeEvent<TEv::TEvListBoardResult>(caller)->Get()->Info;
+    const auto generation = config->ClusterStateGeneration;
+    const auto guid = config->ClusterStateGuid;
+    const auto target = ResolveReplicas().front();
+    auto requestGeneration = generation;
+
+    auto expectAck = [&](TActorId recipient, ui64 cookie, bool applied) {
+        auto ack = Context->GrabEdgeEvent<TEv::TEvReplicaBoardResetAck>(recipient);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(bool(ack->InterconnectSession), recipient != caller);
+        UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(ack->Get()->Record.GetReplica()), target);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetApplied(), applied);
+    };
+    auto watch = [&](TActorId client, const TString& path, ui64 cookie, bool accepted) {
+        auto request = MakeHolder<TEv::TEvReplicaBoardLookup>(path, false, requestGeneration, guid);
+        request->Record.SetResetWatch(true);
+        Context->Send(new IEventHandle(target, client, request.Release(), 0, cookie), 1);
+        expectAck(client, cookie, accepted);
+    };
+    auto reset = [&](bool applied) {
+        Context->Send(target, caller, new TEv::TEvReplicaBoardReset("path", requestGeneration, guid));
+        expectAck(caller, 0, applied);
+    };
+
+    auto cancel = [&](TActorId client, ui64 cookie) {
+        auto unsubscribe = MakeHolder<TEv::TEvReplicaBoardUnsubscribe>(generation, guid);
+        unsubscribe->Record.SetResetWatch(true);
+        Context->Send(new IEventHandle(target, client, unsubscribe.Release(), 0, cookie), 1);
+    };
+    watch(watcher, "path", 2, true);
+    NActors::TBlockEvents<TEv::TEvReplicaBoardUnsubscribe> stale(*Context, [](const auto& ev) { return bool(ev->InterconnectSession); });
+    cancel(watcher, 2);
+    Context->WaitFor("unsubscribe on old session", [&] { return !stale.empty(); });
+    Disconnect(0, 1);
+    watch(watcher, "path", 2, true);
+    stale.Stop().Unblock();
+    watch(watcher, "path", 2, true);
+    watch(watcher, "sibling", 3, false);
+    watch(sibling, "sibling", 3, true);
+    watch(ordinary, "path", 4, true);
+    cancel(ordinary, 4);
+    Context->Send(new IEventHandle(target, ordinary,
+        new TEv::TEvReplicaBoardLookup("path", true, generation, guid), 0, 5), 1);
+    auto subscribed = Context->GrabEdgeEvent<TEv::TEvReplicaBoardInfo>(ordinary);
+    UNIT_ASSERT_VALUES_EQUAL(subscribed->Cookie, 5);
+
+    NActors::TBlockEvents<TEv::TEvReplicaShutdown> revoked(*Context);
+    ++requestGeneration;
+    watch(ordinary, "path", 1, false);
+    reset(false);
+    requestGeneration = generation;
+    watch(ordinary, "path", 5, false);
+    Context->SimulateSleep(TDuration::MilliSeconds(1));
+    UNIT_ASSERT(revoked.empty());
+    reset(true);
+    Context->WaitFor("one watch revoked", [&] { return revoked.size() == 1; }, TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(revoked.front()->Cookie, 2);
+    UNIT_ASSERT_VALUES_EQUAL(revoked.front()->InterconnectSession, subscribed->InterconnectSession);
+    reset(true);
+    Context->Send(target, caller, new TEv::TEvReplicaBoardPublish("path", "endpoint", 0, true, caller, generation, guid));
+    auto update = Context->GrabEdgeEvent<TEv::TEvReplicaBoardInfoUpdate>(ordinary);
+    UNIT_ASSERT_VALUES_EQUAL(update->Cookie, 5);
+    UNIT_ASSERT_VALUES_EQUAL(update->Get()->Record.GetInfo().GetPayload(), "endpoint");
+
+    // WriteOnly changes eligibility without changing the generation, GUID or content hash.
+    auto next = MakeIntrusive<TStateStorageInfo>();
+    next->ClusterStateGeneration = generation;
+    next->ClusterStateGuid = guid;
+    next->RingGroups = config->RingGroups;
+    next->RingGroups.front().WriteOnly = true;
+    UNIT_ASSERT_VALUES_EQUAL(next->ContentHash(), config->ContentHash());
+    Context->Send(target, caller, new TEv::TEvUpdateGroupConfig(nullptr, next, nullptr));
+    Context->WaitFor("remaining watch revoked", [&] { return revoked.size() == 2; }, TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(revoked.back()->Cookie, 3);
+    watch(watcher, "path", 6, false);
+    reset(true);
+}
 
 void TBoardSubscriberTestBase::SimpleSubscriber() {
     const auto edgeSubscriber = Context->AllocateEdgeActor(0);

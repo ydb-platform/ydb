@@ -933,6 +933,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["cms"] = &hasCms;
         TServiceCfg hasMaintenance = services.empty();
         names["maintenance"] = &hasMaintenance;
+        TServiceCfg hasDatabaseManagement = false;
+        names["database_management"] = &hasDatabaseManagement;
         TServiceCfg hasKesus = services.empty();
         names["locking"] = names["kesus"] = &hasKesus;
         TServiceCfg hasMonitoring = services.empty();
@@ -1239,6 +1241,11 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasMaintenance) {
             server.AddService(new NGRpcService::TGRpcMaintenanceService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasMaintenance.IsRlAllowed()));
+        }
+
+        if (hasDatabaseManagement) {
+            server.AddService(new NGRpcService::TGRpcDatabaseManagementService(ActorSystem.Get(), Counters,
+                grpcRequestProxies[0], hasDatabaseManagement.IsRlAllowed()));
         }
 
         if (hasDiscovery) {

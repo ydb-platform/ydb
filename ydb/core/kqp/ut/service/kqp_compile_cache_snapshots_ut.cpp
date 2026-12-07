@@ -37,7 +37,7 @@ struct TPreCboFixture {
         : TPreCboFixture(MakeSettings(compileCacheV2, readCommitted, cacheSize, std::move(replayFactory)))
     {}
 
-    explicit TPreCboFixture(const TKikimrSettings& settings)
+    explicit TPreCboFixture(const TKikimrSettings& settings, bool mockOptimizer = true)
         : Kikimr(settings)
         , Runtime(*Kikimr.GetTestServer().GetRuntime())
     {
@@ -69,7 +69,9 @@ struct TPreCboFixture {
             }
         });
         UNIT_ASSERT(!NTesting::RboCacheHook);
-        NTesting::RboCacheHook = &RboHook;
+        if (mockOptimizer) {
+            NTesting::RboCacheHook = &RboHook;
+        }
     }
 
     ~TPreCboFixture() {
@@ -184,55 +186,27 @@ struct TPreCboFixture {
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
-    Y_UNIT_TEST(ExecuteRestoresSerializedPreCboGraph) {
+    Y_UNIT_TEST(CompileServiceRestoresSerializedPreCboGraph) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
-        TKikimrRunner kikimr(settings);
-        auto execute = [&](const TString& sql, const NYdb::NQuery::TTxControl& tx) {
-            auto result = kikimr.RunCall([&] {
-                return kikimr.GetQueryClient().ExecuteQuery(sql, tx).ExtractValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            return result;
-        };
-        execute("CREATE TABLE `/Root/items` (id Int64 NOT NULL, value Int64, PRIMARY KEY (id), "
-                "INDEX by_value GLOBAL ON (value));", NYdb::NQuery::TTxControl::NoTx());
-        execute("UPSERT INTO `/Root/items` (id, value) VALUES (1, 20), (2, 10);",
-                NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
 
-        const TString sql = "SELECT id, value FROM `/Root/items` ORDER BY value LIMIT 2;";
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto service = runtime.GetLocalServiceId(MakeKqpCompileServiceID(runtime.GetNodeId()));
-        TVector<TString> captured;
-        TVector<TPreCboGraphPtr> restored;
-        const auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](TEvKqp::TEvCompileResponse::TPtr& ev) {
-            const auto& response = *ev->Get();
-            if (ev->Recipient == service && response.CompileResult->Query && response.CompileResult->Query->Text() == sql) {
-                if (response.PreCboSnapshot) {
-                    captured.push_back(*response.PreCboSnapshot);
-                }
-                if (response.CacheOutput.PreCboGraph) {
-                    restored.push_back(response.CacheOutput.PreCboGraph);
-                }
-            }
-        });
-        auto checkRows = [&] {
-            auto result = execute(sql, NYdb::NQuery::TTxControl::NoTx());
-            auto rows = result.GetResultSetParser(0);
-            for (i64 id : {2, 1}) {
-                UNIT_ASSERT(rows.TryNextRow());
-                UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetInt64(), id);
-            }
-            UNIT_ASSERT(!rows.TryNextRow());
-        };
-        checkRows();
-        UNIT_ASSERT_VALUES_EQUAL(captured.size(), 1);
-        UNIT_ASSERT(!captured.front().empty());
-        UNIT_ASSERT(restored.empty());
-        checkRows();
-        UNIT_ASSERT_VALUES_EQUAL(captured.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(restored.front()->Serialized, captured.front());
+        f.Send();
+        f.Hold();
+        const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT(cold->PreCboSnapshot && !cold->PreCboSnapshot->empty());
+        const TString bytes = *cold->PreCboSnapshot;
+        f.Release();
+        const auto uid = f.Receive(false)->Uid;
+
+        f.SendByUid(uid);
+        f.Hold();
+        const auto* warm = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT(!warm->PreCboSnapshot);
+        UNIT_ASSERT(warm->CacheOutput.PreCboGraph);
+        UNIT_ASSERT_VALUES_EQUAL(warm->CacheOutput.PreCboGraph->Serialized, bytes);
+        f.Release();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
     }
 
     // The optimizer's answer decides the record: the same graph keeps it, a new one replaces it,

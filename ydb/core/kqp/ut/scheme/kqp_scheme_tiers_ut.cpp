@@ -78,10 +78,9 @@ Ydb::Table::CreateTableRequest PublicCreateRequest(const TString& path) {
     return request;
 }
 
-Ydb::Table::CreateTableResponse CreateTableViaRpc(
-        TKikimrRunner& kikimr, Ydb::Table::CreateTableRequest request) {
-    using TEvRequest = NGRpcService::TGrpcRequestOperationCall<
-        Ydb::Table::CreateTableRequest, Ydb::Table::CreateTableResponse>;
+template <typename TResponse, typename TRequest>
+TResponse TableRpc(TKikimrRunner& kikimr, TRequest request) {
+    using TEvRequest = NGRpcService::TGrpcRequestOperationCall<TRequest, TResponse>;
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
     const auto response = runtime.WaitFuture(NRpcService::DoLocalRpc<TEvRequest>(
         std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)));
@@ -141,7 +140,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         cold->set_key_index_in_descriptor(false);
         cold->set_group_indexes_in_descriptor(false);
 
-        const auto created = CreateTableViaRpc(kikimr, std::move(request));
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
         const auto config = DescribeConfig(kikimr);
         UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 1);
@@ -174,7 +173,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
                 tier->set_name("cold");
                 tier->set_compression(static_cast<Ydb::Table::Tier::Compression>(999));
             }
-            const auto response = CreateTableViaRpc(kikimr, std::move(request));
+            const auto response = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(request));
             UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST,
                 response.DebugString());
             UNIT_ASSERT_STRING_CONTAINS(response.DebugString(),
@@ -189,7 +188,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         flags.SetEnableDataTiering(false);
         auto disabled = PublicCreateRequest("/Root/DisabledTiers");
         disabled.add_tiers()->set_name("cold");
-        const auto rejected = CreateTableViaRpc(kikimr, std::move(disabled));
+        const auto rejected = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(disabled));
         UNIT_ASSERT_C(rejected.operation().status() != Ydb::StatusIds::SUCCESS, rejected.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "Data tiering is not enabled");
         AssertTableMissing(kikimr, "/Root/DisabledTiers");
@@ -199,11 +198,37 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         column.set_store_type(Ydb::Table::STORE_TYPE_COLUMN);
         column.mutable_partitioning_settings()->add_partition_by("Key");
         column.add_tiers()->set_name("cold");
-        const auto unsupported = CreateTableViaRpc(kikimr, std::move(column));
+        const auto unsupported = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(column));
         UNIT_ASSERT_VALUES_EQUAL_C(unsupported.operation().status(), Ydb::StatusIds::BAD_REQUEST,
             unsupported.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(unsupported.DebugString(), "TIER is not supported for column tables");
         AssertTableMissing(kikimr, "/Root/ColumnWithTiers");
+    }
+
+    Y_UNIT_TEST(PublicAlterColumnTableRejectsAddColumnAndTierTogether) {
+        TKikimrRunner kikimr(TierTestSettings());
+        EnableTiers(kikimr);
+        const TString path = "/Root/ColumnTable";
+        auto create = PublicCreateRequest(path);
+        create.set_store_type(Ydb::Table::STORE_TYPE_COLUMN);
+        create.mutable_partitioning_settings()->add_partition_by("Key");
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(create));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path(path);
+        auto* column = alter.add_add_columns();
+        column->set_name("Value");
+        column->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        alter.add_add_tiers()->set_name("cold");
+        const auto rejected = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::SCHEME_ERROR, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "TIER is not supported for column tables");
+
+        const auto described = kikimr.GetTestClient().Ls(path);
+        const auto& schema = described->Record.GetPathDescription().GetColumnTableDescription().GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL_C(schema.ColumnsSize(), 1, described->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(0).GetName(), "Key");
     }
 
     Y_UNIT_TEST_TWIN(CreateAddAndAlterPreserveSettings, UseQueryService) {

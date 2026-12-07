@@ -140,6 +140,23 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         }
     }
 
+    Y_UNIT_TEST(CreateRejectsDuplicateTierNames) {
+        TActorSystemStub actorSystem;
+        auto request = MakeCreateTableRequest();
+        for (const auto* pool : {"ssd", "rot"}) {
+            auto* tier = request.add_tiers();
+            tier->set_name("cold");
+            tier->mutable_data()->set_media(pool);
+        }
+
+        NKikimrSchemeOp::TModifyScheme scheme;
+        auto code = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!FillTableDescription(scheme, request, TTableProfiles{}, code, error));
+        UNIT_ASSERT(code == Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Tier cold specified more than once");
+    }
+
     Y_UNIT_TEST(DefaultTierIsNotFoldedIntoFamily) {
         TActorSystemStub actorSystem;
         auto request = MakeCreateTableRequest();

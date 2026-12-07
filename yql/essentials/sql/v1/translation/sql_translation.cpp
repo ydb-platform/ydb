@@ -86,7 +86,6 @@ TPosition GetPos(const TToken& token) {
 }
 
 TString Id(const TRule_identifier& node, TTranslation& ctx) {
-    // identifier: ID_PLAIN | ID_QUOTED;
     return ctx.Identifier(node.GetToken1());
 }
 
@@ -307,7 +306,6 @@ bool IsQuotedId(const TRule_id_expr& node, TTranslation& ctx) {
         return false;
     }
     const auto& id = ctx.Token(node.GetAlt_id_expr1().GetRule_identifier1().GetToken1());
-    // identifier: ID_PLAIN | ID_QUOTED;
     return id.StartsWith('`');
 }
 

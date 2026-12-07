@@ -642,9 +642,12 @@ Y_UNIT_TEST(TierRemainsAnIdentifier) {
              "CREATE TABLE tier (tier Uint64, PRIMARY KEY (tier));",
              "SELECT tier FROM tier;",
              "ALTER TABLE tier ADD COLUMN tier Uint64;",
-             "CREATE TABLE docs (key Uint64, PRIMARY KEY (key), FAMILY tier (DATA = \"ssd\"));"}) {
+             "CREATE TABLE docs (key Uint64, PRIMARY KEY (key), FAMILY tier (DATA = \"ssd\"));",
+             "ALTER TOPIC t DROP CONSUMER tier;",
+             "SELECT * FROM Input MATCH_RECOGNIZE (PATTERN (tier) DEFINE tier AS true);",
+             "ALTER TABLE t ADD TIER tier ();"}) {
         const auto res = SqlToYql("USE ydb; " + statement);
-        UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        UNIT_ASSERT_C(res.IsOk(), TStringBuilder() << statement << ": " << Err2Str(res));
     }
 }
 

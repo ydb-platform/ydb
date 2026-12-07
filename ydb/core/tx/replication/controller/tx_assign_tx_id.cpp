@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <ydb/core/base/appdata.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -72,7 +74,7 @@ public:
             Self->PendingTxId.clear();
             return true;
         }
-        if (replication) {
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
             CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }

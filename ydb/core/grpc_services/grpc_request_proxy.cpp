@@ -141,7 +141,7 @@ private:
     template<typename TEvent>
     void HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
     template<typename TEvent>
-    static constexpr bool IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
+    static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
     template<class TEvent>
     void PreHandle(TAutoPtr<TEventHandle<TEvent>>& event, const TActorContext& ctx) {
@@ -193,7 +193,8 @@ private:
         const EEmptyDatabaseMode emptyDatabaseMode = requestBaseCtx->GetEmptyDatabaseMode();
 
         if (state.State == NYdbGrpc::TAuthState::AS_NOT_PERFORMED) {
-            if (IsBootstrapClusterEvent(event)) {
+            const auto eventType = GetRuntimeEventType(event);
+            if (eventType == NRuntimeEvents::EType::BOOTSTRAP_CLUSTER) {
                 // Allow handle bootstrap cluster event without database
                 HandleBootstrapClusterEvent(event);
                 return;
@@ -201,6 +202,7 @@ private:
             const auto& maybeDatabaseName = requestBaseCtx->GetDatabaseName();
             if (maybeDatabaseName && !maybeDatabaseName.GetRef().empty()) {
                 databaseName = CanonizePath(maybeDatabaseName.GetRef());
+                skipResourceCheck = eventType == NRuntimeEvents::EType::TRIGGER_REDISCOVERY;
             } else {
                 if (!std::is_same_v<TEvent, TEvHttpRequestAuthAndCheck>) { // TEvHttpRequestAuthAndCheck is allowed to be processed without database
                     Counters->IncEmptyDatabaseNameCounter();
@@ -502,17 +504,11 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
 }
 
 template<typename TEvent>
-constexpr bool TGRpcRequestProxyImpl::IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event) {
+NRuntimeEvents::EType TGRpcRequestProxyImpl::GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event) {
     if constexpr (TEvent::EventType == TRpcServices::EvGrpcRuntimeRequest) {
-        switch (event->Get()->GetRuntimeEventType()) {
-        case NRuntimeEvents::EType::BOOTSTRAP_CLUSTER:
-            return true;
-        case NRuntimeEvents::EType::COMMON:
-            return false;
-        }
-    } else {
-        return false;
+        return event->Get()->GetRuntimeEventType();
     }
+    return NRuntimeEvents::EType::COMMON;
 }
 
 template<class TEvent>

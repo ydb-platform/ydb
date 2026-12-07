@@ -203,7 +203,7 @@ void TGRpcRequestProxy::Handle(TEvListEndpointsRequest::TPtr& ev, const TActorCo
 }
 
 using TTriggerRediscoveryRequest = TGrpcRequestOperationCall<DatabaseManagement::TriggerRediscoveryRequest,
-    DatabaseManagement::TriggerRediscoveryResponse>;
+    DatabaseManagement::TriggerRediscoveryResponse, NRuntimeEvents::EType::TRIGGER_REDISCOVERY>;
 
 class TTriggerRediscoveryRPC : public TRpcOperationRequestActor<TTriggerRediscoveryRPC, TTriggerRediscoveryRequest> {
     using TBase = TRpcOperationRequestActor<TTriggerRediscoveryRPC, TTriggerRediscoveryRequest>;

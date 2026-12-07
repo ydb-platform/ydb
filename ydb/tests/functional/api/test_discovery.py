@@ -431,16 +431,16 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
     target = cluster.create_serverless_database("/Root/first", shared, token=admin)
     other = cluster.create_serverless_database("/Root/second", shared, token=admin)
 
-    def snapshot(stub, database):
+    def snapshot(stub, database, expected_port=slot.grpc_port):
         result = discovery.ListEndpointsResult()
         reply = stub.ListEndpoints(discovery.ListEndpointsRequest(database=database), timeout=5)
         assert reply.operation.result.Unpack(result), reply.operation
-        assert {ep.port for ep in result.endpoints} == {slot.grpc_port}
+        assert {ep.port for ep in result.endpoints} == {expected_port}
         assert result.snapshot_hash
         return result
 
-    def poll(stub, database):
-        current = retry_assertions(lambda: snapshot(stub, database))
+    def poll(stub, database, expected_port=slot.grpc_port):
+        current = retry_assertions(lambda: snapshot(stub, database, expected_port))
         query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
         return stub.ListEndpoints.future(query, timeout=30)
 
@@ -456,8 +456,10 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         local_polls = [poll(local, target) for _ in range(2)]
         other_db = poll(local, other)
         other_node = poll(remote, target)
+        root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)
         assert trigger(static, target, "reader@builtin").status == StatusIds.UNAUTHORIZED
-        for pending in [*local_polls, other_db, other_node]:
+        assert trigger(dynamic, "/Root", "reader@builtin").status == StatusIds.UNAUTHORIZED
+        for pending in [*local_polls, other_db, other_node, root_on_slot]:
             with pytest.raises(grpc.FutureTimeoutError):
                 pending.result(timeout=0.25)
 
@@ -476,5 +478,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
 
         assert trigger(dynamic, target).status == StatusIds.SUCCESS
         assert other_node.result(timeout=5).operation.status == StatusIds.ABORTED
+        assert trigger(dynamic, "/Root").status == StatusIds.SUCCESS
+        assert root_on_slot.result(timeout=5).operation.status == StatusIds.ABORTED
         assert trigger(static, other).status == StatusIds.SUCCESS
         assert other_db.result(timeout=5).operation.status == StatusIds.ABORTED

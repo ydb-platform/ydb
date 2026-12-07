@@ -633,6 +633,7 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
+    // TODO: Consume the ColumnShard scan statistics from msg.CsScanStats.
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {

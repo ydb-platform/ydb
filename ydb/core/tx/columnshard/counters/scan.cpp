@@ -3,6 +3,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/formats/arrow/program/graph_execute.h>
+#include <ydb/core/tx/columnshard/engines/metadata_accessor.h>
 
 #include <algorithm>
 #include <functional>
@@ -68,9 +69,10 @@ void TScanCounters::FillStats(::NKikimrTableStats::TTableStats& output) const {
     output.SetRangeReads(ScansFinishedByStatus[(ui32)EStatusFinish::Success]->Val());
 }
 
-TConcreteScanCounters::TConcreteScanCounters(
-    const TScanCounters& counters, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program)
+TConcreteScanCounters::TConcreteScanCounters(const TScanCounters& counters,
+    const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program, std::optional<NOlap::NReader::EReaderClass> statsReader)
     : TBase(counters)
+    , FetchingStepCounters(statsReader ? TMetastepCounters::ForReader(*statsReader) : std::nullopt)
 {
     if (program) {
         for (auto&& i : program->GetNodes()) {
@@ -215,6 +217,15 @@ void MergeStepDetails(TStep& target, const TStep& source) {
 
 }   // namespace
 
+std::optional<TThreadSafeValue<TConcreteScanCounters::TMetastepCounters>> TConcreteScanCounters::TMetastepCounters::ForReader(
+    NOlap::NReader::EReaderClass readerClass) {
+    using NOlap::NReader::EReaderClass;
+    if (readerClass == EReaderClass::Simple || readerClass == EReaderClass::Trivial) {
+        return std::optional<TThreadSafeValue<TMetastepCounters>>(std::in_place);
+    }
+    return std::nullopt;
+}
+
 TConcreteScanCounters::TMetastepCounters::TMetastepCounters() {
     const auto addMetastep = [this](EMetastepKind kind) -> TMetastep& {
         auto& metastep = Metasteps[kind];
@@ -287,7 +298,10 @@ void RecordStepMeasurement(TMeasurement& counter, ui64 value) {
 
 void TConcreteScanCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime, std::optional<ui64> inputRows,
     std::optional<ui64> outputRows, std::optional<ui64> inputBytes, std::optional<ui64> outputBytes) const {
-    auto lock = FetchingStepCounters.WriteGuard();
+    if (!FetchingStepCounters) {
+        return;
+    }
+    auto lock = FetchingStepCounters->WriteGuard();
     auto& step = lock.Value.GetStep(kind, description.GetName());
     Y_ABORT_UNLESS(description.GetDetailsCase() == TStep::DETAILS_NOT_SET || step.GetDetailsCase() == description.GetDetailsCase(),
         "Inconsistent details type for step %s", step.GetName().c_str());
@@ -309,26 +323,38 @@ void TConcreteScanCounters::AddStepExecution(EMetastepKind kind, const TStep& de
 }
 
 void TConcreteScanCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const {
-    auto lock = FetchingStepCounters.WriteGuard();
+    if (!FetchingStepCounters) {
+        return;
+    }
+    auto lock = FetchingStepCounters->WriteGuard();
     auto& step = lock.Value.GetStep(kind, name);
     step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
 }
 
 void TConcreteScanCounters::AddStepReadBytes(EMetastepKind kind, TStringBuf name, ui64 readBytes) const {
-    auto lock = FetchingStepCounters.WriteGuard();
+    if (!FetchingStepCounters) {
+        return;
+    }
+    auto lock = FetchingStepCounters->WriteGuard();
     RecordStepMeasurement(*lock.Value.GetStep(kind, name).MutableReadBytes(), readBytes);
 }
 
 void TConcreteScanCounters::AddStepRequestedBytes(EMetastepKind kind, TStringBuf name, ui64 requestedBytes) const {
-    auto lock = FetchingStepCounters.WriteGuard();
+    if (!FetchingStepCounters) {
+        return;
+    }
+    auto lock = FetchingStepCounters->WriteGuard();
     auto& step = lock.Value.GetStep(kind, name);
     Y_ABORT_UNLESS(step.HasReserveMemory());
     auto& reserve = *step.MutableReserveMemory();
     reserve.SetRequestedBytes(reserve.GetRequestedBytes() + requestedBytes);
 }
 
-TScanStats TConcreteScanCounters::GetStepStats() const {
-    auto lock = FetchingStepCounters.ReadGuard();
+std::optional<TScanStats> TConcreteScanCounters::GetStepStats() const {
+    if (!FetchingStepCounters) {
+        return std::nullopt;
+    }
+    auto lock = FetchingStepCounters->ReadGuard();
     TScanStats stats;
     for (const auto& metastep : lock.Value.Metasteps) {
         if (metastep.GetKind() != UNSPECIFIED) {

@@ -37,10 +37,10 @@ std::optional<ui64> GetStepRows(const IDataSource& source) {
 }   // namespace
 
 void TFetchingScriptCursor::RecordReadBytes(const IDataSource& source, const NBlobOperations::NRead::TCompositeReadBlobs& blobs) const {
-    const auto& context = *source.GetContext();
+    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
     const auto& step = Script->GetStep(CurrentStepIdx);
-    if (context.ShouldCollectCsScanStatistics(step->GetMetastepKind())) {
-        context.GetCommonContext()->GetCounters().AddStepReadBytes(step->GetMetastepKind(), step->GetName(), blobs.GetTotalBlobsSize());
+    if (counters.HasStepStats() && step->GetMetastepKind() != NColumnShard::UNSPECIFIED) {
+        counters.AddStepReadBytes(step->GetMetastepKind(), step->GetName(), blobs.GetTotalBlobsSize());
     }
 }
 
@@ -77,7 +77,7 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             }
             const auto& previousStep = Script->GetStep(CurrentStepIdx - 1);
             counters.CountersForStep(previousStep->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
-            if (context.ShouldCollectCsScanStatistics(previousStep->GetMetastepKind())) {
+            if (counters.HasStepStats() && previousStep->GetMetastepKind() != NColumnShard::UNSPECIFIED) {
                 counters.AddStepWait(previousStep->GetMetastepKind(), previousStep->GetName(), waitDuration);
             }
         }
@@ -91,7 +91,7 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             {"scanStepIdx", CurrentStepIdx});
 
         const auto kind = step->GetMetastepKind();
-        const bool collectStats = context.ShouldCollectCsScanStatistics(kind);
+        const bool collectStats = counters.HasStepStats() && kind != NColumnShard::UNSPECIFIED;
         const auto inputRows = collectStats ? GetStepRows(source) : std::nullopt;
         const TMonotonic startInstant = TMonotonic::Now();
         auto resultStep = step->ExecuteInplace(source, *this);

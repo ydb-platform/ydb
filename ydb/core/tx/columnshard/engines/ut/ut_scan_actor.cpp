@@ -4,11 +4,43 @@
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 
+#include <ydb/library/actors/core/event_pb.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NOlap::NReader {
 
 Y_UNIT_TEST_SUITE(TColumnShardScanActorTests) {
+    Y_UNIT_TEST(ScanDataStatsSurviveSerialization) {
+        using TScanData = NKqp::TEvKqpCompute::TEvScanData;
+        const auto roundTrip = [](const TScanData& event) {
+            NActors::TAllocChunkSerializer serializer;
+            UNIT_ASSERT(event.SerializeToArcadiaStream(&serializer));
+            auto buffer = serializer.Release(event.CreateSerializationInfo(false));
+            return std::unique_ptr<TScanData>(TScanData::Load(buffer.Get()));
+        };
+
+        TScanData withoutStats(7, 3);
+        const auto restoredWithoutStats = roundTrip(withoutStats);
+        UNIT_ASSERT(!restoredWithoutStats->CsScanStats.has_value());
+
+        TScanData withStats(7, 3);
+        withStats.Finished = true;
+        auto& stats = withStats.CsScanStats.emplace();
+        auto* metastep = stats.AddMetasteps();
+        metastep->SetKind(NColumnShard::FETCH_COLUMNS);
+        auto* step = metastep->AddSteps();
+        step->SetName("FETCHING_COLUMNS");
+        step->SetCalls(2);
+        step->MutableReadBytes()->SetSum(123);
+        step->MutableFetchColumns()->AddColumns()->SetId(5);
+
+        const auto restored = roundTrip(withStats);
+        UNIT_ASSERT(restored->Finished);
+        UNIT_ASSERT(restored->CsScanStats.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(restored->CsScanStats->SerializeAsString(), stats.SerializeAsString());
+    }
+
     class TIdleIterator: public TScanIteratorBase {
         TConclusionStatus Start() override {
             return TConclusionStatus::Success();

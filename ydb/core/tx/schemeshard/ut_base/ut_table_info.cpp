@@ -551,6 +551,47 @@ Y_UNIT_TEST(UpdateShardStats_StaleDropped) {
     UNIT_ASSERT_VALUES_EQUAL(info->GetStats().Aggregated.RowCount, 100u);
 }
 
+Y_UNIT_TEST(UpdateShardStats_TierStats) {
+    TTableAggregatedStats stats;
+    const TShardIdx shardA{1, 0}, shardB{1, 1};
+    stats.PartitionStats.try_emplace(shardA);
+    stats.PartitionStats.try_emplace(shardB);
+    const auto report = [&](TShardIdx shard, const TPartitionStats& update) {
+        TDiskSpaceUsageDelta delta;
+        return stats.UpdateShardStats(&delta, shard, update, TInstant::Zero());
+    };
+    const auto checkTier = [&](ui32 tierId, ui64 bytes, ui64 rows) {
+        const auto* tier = stats.Aggregated.TierStats.FindPtr(tierId);
+        UNIT_ASSERT_VALUES_EQUAL(tier ? tier->DataSize : 0, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(tier ? tier->RowCount : 0, rows);
+    };
+
+    TPartitionStats first;
+    first.SeqNo = {1, 1};
+    first.TierStats[0] = {.DataSize = 100, .RowCount = 3};
+    first.TierStats[42] = {.DataSize = 200, .RowCount = 5};
+    UNIT_ASSERT(report(shardA, first));
+    TPartitionStats second;
+    second.SeqNo = {1, 1};
+    second.TierStats[42] = {.DataSize = 80, .RowCount = 2};
+    UNIT_ASSERT(report(shardB, second));
+    checkTier(0, 100, 3);
+    checkTier(42, 280, 7);
+
+    TPartitionStats replacement;
+    replacement.SeqNo = {1, 2};
+    replacement.TierStats[0] = {.DataSize = 230, .RowCount = 6};
+    UNIT_ASSERT(report(shardA, replacement));
+    UNIT_ASSERT(!report(shardA, first));
+    checkTier(0, 230, 6);
+    checkTier(42, 80, 2);
+
+    stats.RemoveShardStats({shardB}, TInstant::Zero());
+    UNIT_ASSERT(!report(shardB, replacement));
+    checkTier(0, 230, 6);
+    checkTier(42, 0, 0);
+}
+
 Y_UNIT_TEST(UpdateShardStats_GenerationRollover) {
     auto info = MakeTable();
     info->SetPartitioning(MakeShards(2));

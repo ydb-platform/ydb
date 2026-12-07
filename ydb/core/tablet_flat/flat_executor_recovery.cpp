@@ -304,6 +304,7 @@ public:
     ui64 QueueScan(ui32, TAutoPtr<NTable::IScan>, ui64, const TScanOptions&) override { Y_TABLET_ERROR("Not supported"); }
     bool CancelScan(ui32, ui64) override { Y_TABLET_ERROR("Not supported"); }
     TFinishedCompactionInfo GetFinishedCompactionInfo(ui32) const override { Y_TABLET_ERROR("Not supported"); }
+    NTable::TTierStats GetTierStats(ui32) const override { Y_TABLET_ERROR("Not supported"); }
     bool HasSchemaChanges(ui32) const override { Y_TABLET_ERROR("Not supported"); }
     ui64 CompactBorrowed(ui32) override { Y_TABLET_ERROR("Not supported"); }
     ui64 CompactMemTable(ui32) override { Y_TABLET_ERROR("Not supported"); }

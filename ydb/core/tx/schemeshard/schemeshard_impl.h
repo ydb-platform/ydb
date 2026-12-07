@@ -28,6 +28,7 @@
 #include "schemeshard__tenant_shred_manager.h"
 
 #include <ydb/core/base/channel_profiles.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/storage_pools.h>
 #include <ydb/core/base/subdomain.h>
@@ -301,6 +302,21 @@ public:
 
     TDbRefMap<TTableInfo::TPtr> Tables{"Tables", this, DbRefMaps};
     THashMap<TPathId, TTableInfo::TPtr> TTLEnabledTables;
+
+    struct TTableTierCounters {
+        struct TGauges {
+            ::NMonitoring::TDynamicCounters::TCounterPtr DataSize;
+            ::NMonitoring::TDynamicCounters::TCounterPtr RowCount;
+        };
+        THashMap<ui32, TGauges> Tiers;
+        ui64 AlterVersion = 0;
+    };
+    THashMap<TPathId, TTableTierCounters> TableTierCounters;
+    ::NMonitoring::TDynamicCounterPtr TierCountersRoot;
+    ::NMonitoring::TDynamicCounterPtr TierCountersActor;
+    void UpdateTableTierCounters(TPathId pathId, const TTableInfo& table);
+    void RemoveTableTierCounters(TPathId pathId);
+    void ClearTableTierCounters();
 
     // Batch processing for conditional erase responses
     TVector<TEvDataShard::TEvConditionalEraseRowsResponse::TPtr> PendingCondEraseResponses;

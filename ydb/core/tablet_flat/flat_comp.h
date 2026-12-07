@@ -6,6 +6,7 @@
 #include "flat_part_iface.h"
 #include "flat_row_versions.h"
 #include "flat_table_subset.h"
+#include "flat_table_stats.h"
 #include "flat_dbase_scheme.h"
 #include <ydb/core/base/memory_controller_iface.h>
 
@@ -317,6 +318,8 @@ namespace NTable {
          * Backing size of all currently active parts owned by this tablet id
          */
         virtual ui64 GetBackingSize(ui64 ownerTabletId) = 0;
+
+        virtual TTierStats GetTierStats() const = 0;
 
         /**
          * Called when backend needs to compact in-memory data

@@ -2,6 +2,7 @@
 #include "defs.h"
 
 #include "flat_scan_iface.h"
+#include "flat_table_stats.h"
 #include "util_fmt_abort.h"
 
 #include <ydb/core/base/tablet.h>
@@ -628,6 +629,8 @@ namespace NFlatExecutorSetup {
 
         // edge and ts of last full compaction
         virtual TFinishedCompactionInfo GetFinishedCompactionInfo(ui32 tableId) const = 0;
+        // On-disk part statistics by tier id. An empty map means the strategy has no snapshot.
+        virtual NTable::TTierStats GetTierStats(ui32 tableId) const = 0;
         virtual bool HasSchemaChanges(ui32 table) const = 0;
 
         // Forces full compaction of the specified table in the near future

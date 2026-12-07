@@ -2651,6 +2651,8 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     // (our only caller) asserts every dst shard has TabletID == InvalidTabletId.
     Y_ABORT_UNLESS(Stats.Aggregated.RowCount == 0 && Stats.Aggregated.DataSize == 0);
     Stats.PartitionStats.clear();
+    Stats.ShardsWithTierStats = 0;
+    Stats.Aggregated.TierStats.clear();
     Stats.UpdatedStats.clear();
     // New physical shard IDs: any history copied from the source table is keyed by stale
     // shard idxs and must be dropped to keep PartitionSplitMergeStates keys subset of PartitionStats keys.
@@ -3046,6 +3048,23 @@ void TTableInfo::VerifyConsistency() const {
     LastVerifyConsistencyTime = ui64(1e9 * cpuTimer.PassedReset());
 }
 
+void TTableAggregatedStats::SubtractTierStats(const NTable::TTierStats& shard) {
+    if (shard.empty()) {
+        return;
+    }
+    --ShardsWithTierStats;
+    auto& total = Aggregated.TierStats;
+    for (const auto& [id, stats] : shard) {
+        if (auto it = total.find(id); it != total.end()) {
+            it->second.DataSize -= Min(it->second.DataSize, stats.DataSize);
+            it->second.RowCount -= Min(it->second.RowCount, stats.RowCount);
+            if (!it->second.DataSize && !it->second.RowCount) {
+                total.erase(it);
+            }
+        }
+    }
+}
+
 void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TInstant now) {
     auto saturating_sub = [](ui64& value, const ui64 delta) {
         value = ((value > delta) ? value - delta : 0);
@@ -3057,6 +3076,7 @@ void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TIn
             continue;
         }
         const TPartitionStats& s = it->second;
+        SubtractTierStats(s.TierStats);
         saturating_sub(Aggregated.RowCount, s.RowCount);
         saturating_sub(Aggregated.DataSize, s.DataSize);
         saturating_sub(Aggregated.IndexSize, s.IndexSize);
@@ -3165,6 +3185,14 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
         auto& r = Aggregated.StoragePoolsStats[poolKind];
         r.DataSize += delta.DataSize;
         r.IndexSize += delta.IndexSize;
+    }
+
+    SubtractTierStats(oldStats.TierStats);
+    if (!newStats.TierStats.empty()) {
+        ++ShardsWithTierStats;
+    }
+    for (const auto& [id, stats] : newStats.TierStats) {
+        Aggregated.TierStats[id] += stats;
     }
 
     Aggregated.RowCount += (newStats.RowCount - oldStats.RowCount);

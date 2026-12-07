@@ -10,6 +10,8 @@
 #include "ydb/core/tablet_flat/shared_sausagecache.h"
 #include <ydb/core/protos/datashard_config.pb.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -884,6 +886,32 @@ TDuration TDataShard::GetStatsReportInterval(const TAppData& appData) const {
         return TDuration::Seconds(interval);
     } else {
         return TDuration::Seconds(appData.DataShardConfig.GetStatsReportIntervalSeconds());
+    }
+}
+
+void TDataShard::FillTierStats(const TUserTable& table, NKikimrTableStats::TTableStats& report) const {
+    if (!AnyOf(table.Families, [](const auto& family) { return family.second.IsNamedTier; })) {
+        return;
+    }
+
+    auto tiers = Executor()->GetTierStats(table.LocalTid);
+    if (tiers.empty()) {
+        return;
+    }
+    if (table.ShadowTid) {
+        const auto shadowTiers = Executor()->GetTierStats(table.ShadowTid);
+        if (shadowTiers.empty()) {
+            return; // Wait for a complete snapshot of both local tables.
+        }
+        for (const auto& [tierId, stats] : shadowTiers) {
+            tiers[tierId] += stats;
+        }
+    }
+    for (const auto& [tierId, stats] : tiers) {
+        auto* item = report.AddTierStats();
+        item->SetTierId(tierId);
+        item->SetDataSize(stats.DataSize);
+        item->SetRowCount(stats.RowCount);
     }
 }
 

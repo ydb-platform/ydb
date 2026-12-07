@@ -70,13 +70,20 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
     target_label: instance
     regex: '([^:]+)(:[0-9]+)?'
     replacement: '${1}'
-  {{- if not $counter.skipNameRelabeling }}
+  {{- if or (not $counter.skipNameRelabeling) (eq $counter.counter "tablets") }}
   metric_relabel_configs:
+  {{- end }}
+  {{- if not $counter.skipNameRelabeling }}
   - source_labels:
     - __name__
     target_label: __name__
     regex: (.*)
     replacement: {{ $counter.counter }}_$1
+  {{- end }}
+  {{- if eq $counter.counter "tablets" }}
+  - source_labels: [tier_database]
+    target_label: database
+    regex: (.+)
   {{- end }}
   static_configs:
   - targets:
@@ -108,13 +115,20 @@ spec:
     params: {{ include "ydb-prometheus.counter.metricsPathParams" (tuple $spec $counter) | nindent 6 }}
     {{- end }}
     port: {{ $spec.port.name }}
-    {{- if not $counter.skipNameRelabeling }}
+    {{- if or (not $counter.skipNameRelabeling) (eq $counter.counter "tablets") }}
     metricRelabelings:
+    {{- end }}
+    {{- if not $counter.skipNameRelabeling }}
     - sourceLabels:
       - __name__
       targetLabel: __name__
       regex: (.*)
       replacement: {{ $counter.counter }}_$1
+    {{- end }}
+    {{- if eq $counter.counter "tablets" }}
+    - sourceLabels: [tier_database]
+      targetLabel: database
+      regex: (.+)
     {{- end }}
     relabelings:
     - sourceLabels:

@@ -243,6 +243,7 @@ public:
     float GetOverloadFactor() const;
     ui64 GetBackingSize() const;
     ui64 GetBackingSize(ui64 ownerTabletId) const;
+    NTable::TTierStats GetTierStats(ui32 table) const;
 
     TTableCompactionResult CompleteCompaction(
         ui64 compactionId,

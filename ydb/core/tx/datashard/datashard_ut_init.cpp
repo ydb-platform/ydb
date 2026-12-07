@@ -89,9 +89,12 @@ struct TTieringTestTable {
     ui64 Shard;
     TTableId Id;
     NTable::TTieringPolicy Policy;
-    NLocalDb::TCompactionPolicyPtr CompactionPolicy = NLocalDb::CreateDefaultUserTablePolicy();
+    NLocalDb::TCompactionPolicyPtr CompactionPolicy;
 
-    TTieringTestTable(Tests::TServer::TPtr server, TActorId sender) {
+    TTieringTestTable(Tests::TServer::TPtr server, TActorId sender,
+            NLocalDb::TCompactionPolicyPtr policy = NLocalDb::CreateDefaultUserTablePolicy())
+        : CompactionPolicy(std::move(policy))
+    {
         auto& runtime = *server->GetRuntime();
         runtime.GetAppData().AllowShadowDataInSchemeShardForTests = true;
         InitRoot(server, sender);
@@ -356,6 +359,66 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
             ALTER TABLE `/Root/tiered` ADD COLUMN unrelated Uint32;
         )", "/Root"), "SUCCESS");
         check(false, 0);
+    }
+
+    Y_UNIT_TEST(ReportsOnDiskStatsForEachTier) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableDataShardConfig()->SetStatsReportIntervalSeconds(1);
+        auto server = MakeIntrusive<Tests::TServer>(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+        policy->InMemStepsToSnapshot = 2;
+        policy->InMemForceStepsToSnapshot = 2;
+        policy->BackgroundSnapshotPolicy.Threshold = 100;
+        const TTieringTestTable table(server, sender, std::move(policy));
+
+        // Keep both rows in the default tier, including after the full compaction.
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(false);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/tiered` (key, value) VALUES (1, 1), (2, 2)");
+        const auto inMemory = WaitTableStats(runtime, table.Shard, [](const auto& stats) {
+            return stats.GetRowCount() == 2 && stats.GetPartCount() == 0;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(inMemory.GetTableStats().TierStatsSize(), 2);
+        for (const auto& tier : inMemory.GetTableStats().GetTierStats()) {
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetDataSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetRowCount(), 0);
+        }
+
+        CompactTable(runtime, table.Shard, table.Id, false);
+        const auto onDisk = WaitTableStats(runtime, table.Shard, [](const auto& stats) {
+            return stats.GetPartCount() > 0;
+        });
+        const auto& tiers = onDisk.GetTableStats().GetTierStats();
+        UNIT_ASSERT_VALUES_EQUAL(tiers.size(), 2);
+        const auto* hot = FindIfPtr(tiers, [](const auto& tier) { return tier.GetTierId() == 0; });
+        const auto* cold = FindIfPtr(tiers, [](const auto& tier) { return tier.GetTierId() == TTieringTestTable::TierId; });
+        UNIT_ASSERT(hot && cold);
+        UNIT_ASSERT(hot->GetDataSize() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(hot->GetRowCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(cold->GetDataSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cold->GetRowCount(), 0);
+
+        // Two separate writes flush the same two keys from the shadow table.
+        for (ui32 key : {1u, 2u}) {
+            NKikimrMiniKQL::TResult result;
+            const auto update = Sprintf(R"((
+                (let key '('('key (Uint32 '%u))))
+                (let row '('('value (Uint32 '%u))))
+                (return (AsList (UpdateRow '__shadow__tiered key row)))
+            ))", key, key);
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, table.Shard, update, result), NKikimrProto::OK);
+        }
+        const auto combined = WaitTableStats(runtime, table.Shard, [](const auto& stats) {
+            return stats.GetPartCount() >= 2 && stats.GetInMemSize() == 0;
+        });
+        const auto* combinedHot = FindIfPtr(combined.GetTableStats().GetTierStats(),
+            [](const auto& tier) { return tier.GetTierId() == 0; });
+        UNIT_ASSERT(combinedHot);
+        UNIT_ASSERT_VALUES_EQUAL(combinedHot->GetRowCount(), 4);
+        UNIT_ASSERT(combinedHot->GetDataSize() > hot->GetDataSize());
     }
 
     Y_UNIT_TEST(RejectsInvalidTieringAltersBeforePrepare) {

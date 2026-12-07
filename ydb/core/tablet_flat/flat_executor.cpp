@@ -4761,6 +4761,10 @@ bool TExecutor::CancelScan(ui32, ui64 serial) {
     return false;
 }
 
+NTable::TTierStats TExecutor::GetTierStats(ui32 tableId) const {
+    return CompactionLogic ? CompactionLogic->GetTierStats(tableId) : NTable::TTierStats{};
+}
+
 TFinishedCompactionInfo TExecutor::GetFinishedCompactionInfo(ui32 tableId) const {
     if (CompactionLogic) {
         return CompactionLogic->GetFinishedCompactionInfo(tableId);

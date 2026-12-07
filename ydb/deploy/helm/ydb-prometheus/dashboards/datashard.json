@@ -2814,6 +2814,72 @@
           ],
           "title": "Compactions finished",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$ds"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic-by-name"
+              },
+              "min": 0,
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 0,
+            "y": 20
+          },
+          "id": 65,
+          "targets": [
+            {
+              "expr": "max by (table, tier) (tablets_TierDataSizeBytes{tier_database=\"$database\"})",
+              "legendFormat": "{{table}} / {{tier}}",
+              "refId": "A"
+            }
+          ],
+          "description": "Backing bytes of loaded on-disk parts in all generations and the final level of each tier. Sliced parts contribute in proportion to their row count.",
+          "title": "Data size by tier",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$ds"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic-by-name"
+              },
+              "min": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 12,
+            "y": 20
+          },
+          "id": 66,
+          "targets": [
+            {
+              "expr": "max by (table, tier) (tablets_TierRowCount{tier_database=\"$database\"})",
+              "legendFormat": "{{table}} / {{tier}}",
+              "refId": "A"
+            }
+          ],
+          "description": "Physical primary-key entries in loaded on-disk parts. A key counts once per part, including a stored erase marker.",
+          "title": "Row count by tier",
+          "type": "timeseries"
         }
       ],
       "title": "Compactions",

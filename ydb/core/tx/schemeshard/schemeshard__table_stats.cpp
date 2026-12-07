@@ -11,6 +11,64 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+void TSchemeShard::ClearTableTierCounters() {
+    if (TierCountersRoot) {
+        TierCountersRoot->RemoveSubgroup("schemeshard_actor", SelfId().ToString());
+        TierCountersActor.Reset();
+        TierCountersRoot.Reset();
+    }
+    TableTierCounters.clear();
+}
+
+void TSchemeShard::RemoveTableTierCounters(TPathId pathId) {
+    if (TableTierCounters.erase(pathId)) {
+        TierCountersActor->RemoveSubgroup("path_id", pathId.ToString());
+    }
+}
+
+void TSchemeShard::UpdateTableTierCounters(TPathId pathId, const TTableInfo& table) {
+    const auto& config = table.PartitionConfig();
+    const auto& stats = table.GetStats();
+    // Publishing a partial total would look like data disappeared on a split or restart.
+    if (!config.TiersSize() || !stats.ShardsWithTierStats || stats.ShardsWithTierStats != stats.PartitionStats.size()) {
+        RemoveTableTierCounters(pathId);
+        return;
+    }
+
+    auto& counters = TableTierCounters[pathId];
+    if (counters.Tiers.empty() || counters.AlterVersion != table.AlterVersion) {
+        if (!TierCountersRoot) {
+            TierCountersRoot = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "data_tiering");
+            TierCountersActor = TierCountersRoot->GetSubgroup("schemeshard_actor", SelfId().ToString());
+        }
+        const TString id = pathId.ToString();
+        if (!counters.Tiers.empty()) {
+            TierCountersActor->RemoveSubgroup("path_id", id);
+            counters.Tiers.clear();
+        }
+        const auto path = PathsById.at(pathId);
+        auto group = TierCountersActor->GetSubgroup("path_id", id)
+            ->GetSubgroup("tier_database", PathToString(PathsById.at(ResolvePathIdForDomain(path))))
+            ->GetSubgroup("table", PathToString(path));
+        auto addTier = [&](ui32 tierId, const TString& name) {
+            auto tier = group->GetSubgroup("tier", name);
+            counters.Tiers[tierId] = {tier->GetCounter("TierDataSizeBytes"), tier->GetCounter("TierRowCount")};
+        };
+        addTier(0, "default");
+        for (const auto& tier : config.GetTiers()) {
+            const auto& family = tier.GetFamily();
+            addTier(family.GetId(), family.GetName());
+        }
+        counters.AlterVersion = table.AlterVersion;
+    }
+
+    for (const auto& [id, gauges] : counters.Tiers) {
+        const auto* tier = stats.Aggregated.TierStats.FindPtr(id);
+        gauges.DataSize->Set(tier ? tier->DataSize : 0);
+        gauges.RowCount->Set(tier ? tier->RowCount : 0);
+    }
+}
+
 template <typename T>
 static ui64 GetThroughput(const T& c) {
     ui64 acc = 0;
@@ -207,6 +265,10 @@ TPartitionStats TTxStoreTableStats::PrepareStats(const T& rec,
     newStats.SmallBlobsCount = tableStats.GetSmallBlobsCount();
     newStats.LastAccessTime = TInstant::MilliSeconds(tableStats.GetLastAccessTime());
     newStats.LastUpdateTime = TInstant::MilliSeconds(tableStats.GetLastUpdateTime());
+
+    for (const auto& tier : tableStats.GetTierStats()) {
+        newStats.TierStats[tier.GetTierId()] = {tier.GetDataSize(), tier.GetRowCount()};
+    }
 
     for (const auto& channelStats : tableStats.GetChannels()) {
         const ui32 channel = channelStats.GetChannel();
@@ -481,6 +543,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
 
         table = Self->Tables.at(pathId);
         table->UpdateShardStats(&diskSpaceUsageDelta, shardIdx, newStats, now);
+        Self->UpdateTableTierCounters(pathId, *table);
 
         if (!table->IsBackup) {
             Self->UpdateBackgroundCompaction(shardIdx, newStats);

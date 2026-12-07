@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -213,6 +214,92 @@ void WriteRows(TTestActorRuntime& runtime, ui64& txId, int partitionIdx, ui32 fr
 
 Y_UNIT_TEST_SUITE(TSchemeshardStatsBatchingTest) {
     constexpr ui64 WRITTEN_TOPIC_DATA_SIZE = 16975298; // unstable value, can change if internal message store changes
+
+    Y_UNIT_TEST(NamedTierMetricsFollowPartitionReports) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().DisableStatsBatching(true).EnablePersistentPartitionStats(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto statsObserver = runtime.AddObserver<TEvDataShard::TEvPeriodicTableStats>([&](auto& ev) {
+            if (ev->Sender != sender) {
+                ev.Reset();
+            }
+        });
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tiered"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 2
+            PartitionConfig {
+                Tiers { Family { Name: "archive" Id: 7 } }
+                PartitioningPolicy { MinPartitionsCount: 2 MaxPartitionsCount: 2 }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString path = "/MyRoot/Tiered";
+        const ui64 owner = TTestTxConfig::SchemeShard;
+        const auto shards = GetTableShards(runtime, owner, path);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        const ui64 localId = DescribePath(runtime, path).GetPathId();
+        const auto report = [&](ui64 shard, ui64 round, ui64 bytes, ui64 rows) {
+            auto event = MakeHolder<TEvDataShard::TEvPeriodicTableStats>(shard, owner, localId);
+            event->Record.SetGeneration(Max<ui64>());
+            event->Record.SetRound(round);
+            auto* stats = event->Record.MutableTableStats();
+            stats->SetDataSize(bytes);
+            stats->SetRowCount(rows);
+            auto* tier = stats->AddTierStats();
+            tier->SetTierId(7);
+            tier->SetDataSize(bytes);
+            tier->SetRowCount(rows);
+            runtime.SendToPipe(owner, sender, event.Release());
+        };
+        auto tablets = GetServiceCounters(runtime.GetDynamicCounters(0), "tablets");
+        const auto findTable = [&] {
+            auto group = tablets->FindSubgroup("subsystem", "data_tiering");
+            auto actor = group ? group->FindSubgroup("schemeshard_actor") : nullptr;
+            auto id = actor ? actor->FindSubgroup("path_id", TPathId(owner, localId).ToString()) : nullptr;
+            auto database = id ? id->FindSubgroup("tier_database", "/MyRoot") : nullptr;
+            return database ? database->FindSubgroup("table", path) : nullptr;
+        };
+        const auto waitGauges = [&](i64 bytes, i64 rows) {
+            runtime.WaitFor("named tier size and row count", [&] {
+                auto table = findTable();
+                auto tier = table ? table->FindSubgroup("tier", "archive") : nullptr;
+                if (!tier) {
+                    return false;
+                }
+                auto dataSize = tier->FindCounter("TierDataSizeBytes");
+                auto rowCount = tier->FindCounter("TierRowCount");
+                return dataSize && rowCount && dataSize->Val() == bytes && rowCount->Val() == rows;
+            }, TDuration::Seconds(10));
+        };
+
+        report(shards[0], 1, 200, 3);
+        runtime.WaitFor("first partition report applied", [&] {
+            return DescribePath(runtime, path).GetPathDescription().GetTableStats().GetDataSize() == 200;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!findTable());
+        report(shards[1], 1, 700, 11);
+        waitGauges(900, 14);
+        report(shards[0], 2, 50, 1);
+        waitGauges(750, 12);
+
+        GracefulRestartTablet(runtime, owner, sender);
+        report(shards[0], 3, 60, 2);
+        runtime.WaitFor("first partition refreshed after restart", [&] {
+            return DescribePath(runtime, path).GetPathDescription().GetTableStats().GetDataSize() == 760;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!findTable());
+        report(shards[1], 2, 710, 12);
+        waitGauges(770, 14);
+
+        TestDropTable(runtime, ++txId, "/MyRoot", "Tiered");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(!findTable());
+    }
 
     Y_UNIT_TEST(ShouldNotBatchWhenDisabled) {
         TTestBasicRuntime runtime;

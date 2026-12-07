@@ -16,6 +16,12 @@ message TChannelStats {
     optional uint64 IndexSize = 3;
 }
 
+message TTierStats {
+    optional uint32 TierId = 1;
+    optional uint64 DataSize = 2; // backing bytes of on-disk parts
+    optional uint64 RowCount = 3; // physical main rows, including erase markers
+}
+
 message TStoragePoolsStats {
     message TPoolUsage {
         optional string PoolKind = 1;
@@ -88,4 +94,6 @@ message TTableStats {
 
     optional uint64 CPUWithKeys = 43;
     optional uint64 CPUWithoutKeys = 44;
+
+    repeated TTierStats TierStats = 45;
 }

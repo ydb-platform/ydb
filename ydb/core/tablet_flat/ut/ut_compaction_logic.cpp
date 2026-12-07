@@ -19,6 +19,7 @@ namespace {
         void UpdateCompactions() override { }
         ui64 GetBackingSize() override { return 0; }
         ui64 GetBackingSize(ui64) override { return 0; }
+        TTierStats GetTierStats() const override { return {}; }
         ui64 GetLastFinishedForcedCompactionId() const override { return FinishedForcedId; }
         TInstant GetLastFinishedForcedCompactionTs() const override { return {}; }
         bool AllowForcedCompaction() override { return true; }

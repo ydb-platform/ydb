@@ -4,6 +4,7 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/log_sink.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
@@ -21,7 +22,7 @@ class TBaseEventLogWriter : public NActors::NStructuredLog::ILogSink,
 public:
     using TFilterFunction = std::function<bool(const NActors::NStructuredLog::TLogMessage&)>;
 
-    TBaseEventLogWriter(TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TBaseEventLogWriter(TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         ui32 maxBatchSize,
         const TDuration& flushInterval,
         TFilterFunction filter);
@@ -34,6 +35,13 @@ public:
 
     void Stop() override {
         State.store(TState(TStateKind::Stop));
+
+        TGuard<TMutex> guard(BatchMutex);
+        if (CurrentBatchSize != 0 || DropRecordCount.load() !=0 ) {
+            DropRecordCount += CurrentBatchSize;
+            YDB_LOG_ERROR_COMP(KQP_COLUMNSHARD_LOG, "Event writer stoped and drop pending records",
+                {"count", DropRecordCount.load()});
+        }
     }
 
     virtual void Flush();
@@ -59,6 +67,13 @@ public:
     virtual bool IsAlive() const {
         return GetStateKind() != TStateKind::Stop;
     };
+
+private:
+    static inline char HexDigit(unsigned char value) {
+        return static_cast<char>(value < 10 ? '0' + value : 'a' + value - 10);
+    }
+
+    static TString ConvertToUTF8(const TString& value);
 
 protected:
     virtual void CreateOrUpdateStorage() = 0;

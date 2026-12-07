@@ -24,9 +24,7 @@ public:
 
     struct TDatabaseSettings {
         TString DatabasePath;
-        TString StoreName;
         TString TableName;
-        ui32 StoreShardsCount = 5;
         ui32 TableShardsCount = 5;
         TDuration FlushTimeout;
         std::optional<ui32> FlushBatchSize;
@@ -40,7 +38,7 @@ public:
 
     TBaseColumnShardLogWriter(
         TDatabaseSettings settings,
-        TVector<std::shared_ptr<TEventLogColumn>> columns,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         TFilterFunction filter);
 
     const TDatabaseSettings& GetDatabaseSettings() const {
@@ -50,19 +48,15 @@ public:
     void Write(const NActors::NStructuredLog::TLogMessage&) override;
 
 protected:
-    TString GetCreateStoreQuery();
     TString GetCreateTableQuery();
-
-    TString GetStorePath() const;
     TString GetTablePath() const;
 
     void CreateSession();
     void CloseSession(const TString& sessionId);
     void ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle);
-    void CreateStorage(const TString& sessionId);
     void CreateTable(const TString& sessionId);
     void CreateOrUpdateStorage() override;
-    void SetTryCreateAgainState();
+    void SetTryCreateAgainState(bool nextAttempt=true);
     void SetCreateErrorState();
 
     void WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) override;
@@ -75,14 +69,24 @@ protected:
     std::atomic<unsigned> ActiveWriteCount{0};
     void ProcessWriteBatch(const TWriteBatch& batch);
 
+    static TDatabaseSettings ValidateSettings(TDatabaseSettings settings);
+
     const TDatabaseSettings Settings;
+private:
+    struct TValidatedSettingsTag {};
+
+    TBaseColumnShardLogWriter(
+        TDatabaseSettings settings,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+        TFilterFunction filter,
+        TValidatedSettingsTag);
 };
 
 template <typename TLogClass>
 class TColumnShardLogWriter : public TBaseColumnShardLogWriter {
 public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
-        TBaseColumnShardLogWriter(settings, TLogClass::GetColumns(), TLogClass::CreateFilter())
+        TBaseColumnShardLogWriter(settings, std::move(TLogClass::GetColumns()), std::move(TLogClass::CreateFilter()))
     {}
 };
 

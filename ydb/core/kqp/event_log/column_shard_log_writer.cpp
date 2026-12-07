@@ -13,6 +13,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
+#include <ydb/library/actors/core/log.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT KQP_COLUMNSHARD_LOG
 
 namespace NKikimr::NKqp::NEventLog {
@@ -34,16 +36,39 @@ using TEvDeleteSessionRequest = NGRpcService::TGrpcRequestOperationCall<
 
 } // namespace
 
+TBaseColumnShardLogWriter::TDatabaseSettings TBaseColumnShardLogWriter::ValidateSettings(TDatabaseSettings settings) {
+    if (!settings.FlushTimeout && settings.FlushBatchSize.has_value() && settings.MaxBatchSize < settings.FlushBatchSize.value()) {
+        YDB_LOG_WARN("TBaseColumnShardLogWriter: If flush timeout disabled, then max batch size must great or equal FlushBatchSize",
+            {"tableName", settings.TableName},
+            {"flushBatchSize", settings.FlushBatchSize.value()},
+            {"maxBatchSize", settings.MaxBatchSize});
+        settings.MaxBatchSize = settings.FlushBatchSize.value();
+    }
+    return settings;
+}
+
 TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
-    TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     TFilterFunction filter)
+    : TBaseColumnShardLogWriter(
+        ValidateSettings(std::move(settings)),
+        std::move(columns),
+        std::move(filter),
+        TValidatedSettingsTag{})
+{
+}
+
+TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
+    TDatabaseSettings settings,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+    TFilterFunction filter,
+    TValidatedSettingsTag)
     : TBaseEventLogWriter(std::move(columns), settings.MaxBatchSize, settings.FlushTimeout, std::move(filter))
     , Settings(std::move(settings))
 {
     if (!Settings.FlushBatchSize.has_value() && !Settings.FlushTimeout) {
         YDB_LOG_ERROR("TBaseColumnShardLogWriter: batching settings are not specified. Each record will be saved separately",
-            {"storeName", Settings.StoreName},
             {"tableName", Settings.TableName});
     }
 }
@@ -59,43 +84,11 @@ void TBaseColumnShardLogWriter::Write(const NActors::NStructuredLog::TLogMessage
     return;
 }
 
-TString TBaseColumnShardLogWriter::GetCreateStoreQuery() {
-    TStringBuilder sb;
-    sb << " CREATE TABLESTORE IF NOT EXISTS `" << Settings.DatabasePath << "/" << Settings.StoreName << "` (";
-
-    for (const auto& column : Columns) {
-        sb << "`" << column->Name << "` " << column->Type;
-
-        if (column->Settings.IsNotNull || column->Settings.IsPK) {
-            sb << " NOT NULL";
-        }
-
-        if (column->Settings.IsDictionary) {
-            sb << " ENCODING(DICT)";
-        }
-        sb << ", ";
-    }
-    sb << " PRIMARY KEY(";
-    bool first = true;
-    for (const auto& column : Columns) {
-        if (!column->Settings.IsPK) continue;
-
-        if (!first) {
-            sb << ", ";
-        } else {
-            first = false;
-        }
-        sb << "`" << column->Name << "`";
-    }
-    sb << ") ) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = " << Settings.StoreShardsCount << ");";
-    return sb;
-}
-
 TString TBaseColumnShardLogWriter::GetCreateTableQuery() {
 
     TStringBuilder sb;
 
-    sb << " CREATE TABLE IF NOT EXISTS `" << Settings.DatabasePath << "/" << Settings.StoreName << "/" << Settings.TableName<< "` (";
+    sb << " CREATE TABLE IF NOT EXISTS `" << GetTablePath() << "` (";
     for (const auto& column : Columns) {
         sb << "`" << column->Name << "` " << column->Type;
 
@@ -124,12 +117,8 @@ TString TBaseColumnShardLogWriter::GetCreateTableQuery() {
     return sb;
 }
 
-TString TBaseColumnShardLogWriter::GetStorePath() const {
-    return TStringBuilder() << Settings.DatabasePath << "/" << Settings.StoreName;
-}
-
 TString TBaseColumnShardLogWriter::GetTablePath() const {
-    return TStringBuilder() << Settings.DatabasePath << "/" << Settings.StoreName << "/" << Settings.TableName;
+    return TStringBuilder() << Settings.DatabasePath << "/" << Settings.TableName;
 }
 
 void TBaseColumnShardLogWriter::CreateSession() {
@@ -149,16 +138,14 @@ void TBaseColumnShardLogWriter::CreateSession() {
         const auto response = f.GetValueSync();
         if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't create session",
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
-            pThis->SetTryCreateAgainState();
+            pThis->SetTryCreateAgainState(response.operation().status() != Ydb::StatusIds::OVERLOADED);
             return;
         }
 
         Ydb::Table::CreateSessionResult result;
         if (!response.operation().result().UnpackTo(&result)) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't unpack session description",
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
             pThis->SetTryCreateAgainState();
             return;
@@ -167,7 +154,6 @@ void TBaseColumnShardLogWriter::CreateSession() {
         const TString sessionId = result.session_id();
         if (sessionId.empty()) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received empty session id",
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
             pThis->SetTryCreateAgainState();
             return;
@@ -175,7 +161,7 @@ void TBaseColumnShardLogWriter::CreateSession() {
 
         YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Session is created",
             {"sessionId", sessionId});
-        pThis->CreateStorage(sessionId);
+        pThis->CreateTable(sessionId);
     });
 }
 
@@ -201,7 +187,6 @@ void TBaseColumnShardLogWriter::CloseSession(const TString& sessionId) {
         if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't close session",
                 {"sessionId", sessionId},
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName},
                 {"issue", response.operation().issues()},
                 {"status", response.operation().status()});
@@ -227,22 +212,20 @@ void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, con
         }
 
         const auto response = f.GetValueSync();
-        if (response.operation().status() == Ydb::StatusIds::UNAVAILABLE) {
+        if (response.operation().status() == Ydb::StatusIds::UNAVAILABLE || response.operation().status() == Ydb::StatusIds::OVERLOADED) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received UNAVAILABLE status, try later",
                 {"sessionId", sessionId},
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName},
                 {"query", query},
                 {"issue", response.operation().issues()});
             pThis->CloseSession(sessionId);
-            pThis->SetTryCreateAgainState();
+            pThis->SetTryCreateAgainState(response.operation().status() != Ydb::StatusIds::OVERLOADED);
             return ;
         }
 
         if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Failed to execute query",
                 {"sessionId", sessionId},
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName},
                 {"query", query},
                 {"issue", response.operation().issues()},
@@ -254,34 +237,15 @@ void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, con
 
         YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Success query execution",
             {"sessionId", sessionId},
-            {"storeName", pThis->Settings.StoreName},
             {"tableName", pThis->Settings.TableName},
             {"query", query});
         handle();
     });
 }
 
-void TBaseColumnShardLogWriter::CreateStorage(const TString& sessionId) {
-    YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Try to create storage",
-        {"sessionId", sessionId},
-        {"storeName", Settings.StoreName},
-        {"tableName", Settings.TableName});
-
-    const auto storeQuery = GetCreateStoreQuery();
-    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
-    ExecuteSchemeQuery(sessionId, storeQuery,
-        [pThis, sessionId]() {
-            if (pThis->State.load().Kind == TStateKind::Stop) {
-                return ;
-            }
-            pThis->CreateTable(sessionId);
-        });
-}
-
 void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
     YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Try to create table",
         {"sessionId", sessionId},
-        {"storeName", Settings.StoreName},
         {"tableName", Settings.TableName});
 
     const auto tableQuery = GetCreateTableQuery();
@@ -294,7 +258,6 @@ void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
 
             YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Table created. Start to write log messages",
                 {"sessionId", sessionId},
-                {"storeName", pThis->Settings.StoreName},
                 {"tableName", pThis->Settings.TableName});
             pThis->CloseSession(sessionId);
 
@@ -308,7 +271,6 @@ void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
 
 void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
     YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Check storage and table are exists",
-        {"storeName", Settings.StoreName},
         {"tableName", Settings.TableName});
     Ydb::Table::DescribeTableRequest request;
     request.set_path(GetTablePath());
@@ -318,16 +280,16 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
         std::move(request), Settings.DatabasePath, Nothing(), TActivationContext::ActorSystem(), true);
     future.Subscribe([pThis](const NThreading::TFuture<Ydb::Table::DescribeTableResponse> f) {
         YDB_LOG_CREATE_CONTEXT(
-            {"storeName", pThis->Settings.StoreName},
             {"tableName", pThis->Settings.TableName});
         if (pThis->State.load().Kind == TStateKind::Stop) {
             return ;
         }
 
         const auto response = f.GetValueSync();
-        if (response.operation().status() == Ydb::StatusIds::UNAVAILABLE) {
+        if (response.operation().status() == Ydb::StatusIds::UNAVAILABLE ||
+            response.operation().status() == Ydb::StatusIds::OVERLOADED) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received UNAVAILABLE status, try later");
-            pThis->SetTryCreateAgainState();
+            pThis->SetTryCreateAgainState(response.operation().status() != Ydb::StatusIds::OVERLOADED);
             return ;
         }
 
@@ -377,7 +339,7 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
     });
 }
 
-void TBaseColumnShardLogWriter::SetTryCreateAgainState() {
+void TBaseColumnShardLogWriter::SetTryCreateAgainState(bool nextAttempt /*=true*/) {
     auto state = State.load();
     if (state.Kind == TStateKind::Stop) {
         return ;
@@ -388,7 +350,9 @@ void TBaseColumnShardLogWriter::SetTryCreateAgainState() {
         return ;
     }
 
-    state.CreateAttemptCount--;
+    if (nextAttempt) {
+        state.CreateAttemptCount--;
+    }
     state.Kind = TStateKind::Started;
     State.store(state);
 
@@ -436,7 +400,7 @@ void TBaseColumnShardLogWriter::ProcessWriteBatch(const TWriteBatch& writeBatch)
     Ydb::Table::BulkUpsertRequest request;
     request.mutable_arrow_batch_settings()->set_schema(serializedSchema);
     request.set_data(data);
-    request.set_table(Sprintf("%s/%s/%s", Settings.DatabasePath.c_str(), Settings.StoreName.c_str(), Settings.TableName.c_str()));
+    request.set_table(GetTablePath());
 
     auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
     using TEvBulkUpsertRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;

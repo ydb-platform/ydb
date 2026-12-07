@@ -62,257 +62,57 @@ struct TAppendValueResult {
 
 template <typename T> struct TArrowTypeMapper {};
 
-// Support type Bool
-template <> struct TArrowTypeMapper<bool> {
-    using TArrowBuilderType = arrow::UInt8Builder;
-    using TArrowArrayType = arrow::UInt8Array;
+template <typename TCpp, typename TArrow>
+struct TNumericMapper {
+    using TArrowBuilderType = typename arrow::TypeTraits<TArrow>::BuilderType;
+    using TArrowArrayType = typename arrow::TypeTraits<TArrow>::ArrayType;
+    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
+        return arrow::TypeTraits<TArrow>::type_singleton();
+    }
+    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
+        return std::make_shared<TArrowBuilderType>();
+    }
+    static TAppendValueResult AppendValue(TArrowBuilderType& builder, TCpp value) {
+        return TAppendValueResult::AppendValue(builder, static_cast<typename TArrow::c_type>(value));
+    }
+    static TAppendValueResult AppendNull(TArrowBuilderType& builder) {
+        return TAppendValueResult::AppendNull(builder);
+    }
+};
+
+template <> struct TArrowTypeMapper<bool> : TNumericMapper<bool, arrow::UInt8Type> {
     static constexpr const char* TypeName = "Bool";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::uint8();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::UInt8Builder& builder, bool value) {
-        return TAppendValueResult::AppendValue(builder, value?1:0);
-    }
-
-    static TAppendValueResult AppendNull(arrow::UInt8Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
 
-// Support type Int8
-template <> struct TArrowTypeMapper<i8> {
-    using TArrowBuilderType = arrow::Int8Builder;
-    using TArrowArrayType = arrow::Int8Array;
+template <> struct TArrowTypeMapper<i8> : TNumericMapper<i8, arrow::Int8Type> {
     static constexpr const char* TypeName = "Int8";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::int8();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::Int8Builder& builder, i8 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::Int8Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Uint8
-template <> struct TArrowTypeMapper<ui8> {
-    using TArrowBuilderType = arrow::UInt8Builder;
-    using TArrowArrayType = arrow::UInt8Array;
+template <> struct TArrowTypeMapper<ui8> : TNumericMapper<ui8, arrow::UInt8Type> {
     static constexpr const char* TypeName = "Uint8";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::uint8();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::UInt8Builder& builder, ui8 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::UInt8Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Int16
-template <> struct TArrowTypeMapper<i16> {
-    using TArrowBuilderType = arrow::Int16Builder;
-    using TArrowArrayType = arrow::Int16Array;
+template <> struct TArrowTypeMapper<i16> : TNumericMapper<i16, arrow::Int16Type> {
     static constexpr const char* TypeName = "Int16";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::int16();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::Int16Builder& builder, i16 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::Int16Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Uint16
-template <> struct TArrowTypeMapper<ui16> {
-    using TArrowBuilderType = arrow::UInt16Builder;
-    using TArrowArrayType = arrow::UInt16Array;
+template <> struct TArrowTypeMapper<ui16> : TNumericMapper<ui16, arrow::UInt16Type> {
     static constexpr const char* TypeName = "Uint16";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::uint16();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::UInt16Builder& builder, ui16 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::UInt16Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Int32
-template <> struct TArrowTypeMapper<i32> {
-    using TArrowBuilderType = arrow::Int32Builder;
-    using TArrowArrayType = arrow::Int32Array;
+template <> struct TArrowTypeMapper<i32> : TNumericMapper<i32, arrow::Int32Type> {
     static constexpr const char* TypeName = "Int32";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::int32();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::Int32Builder& builder, i32 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::Int32Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Uint32
-template <> struct TArrowTypeMapper<ui32> {
-    using TArrowBuilderType = arrow::UInt32Builder;
-    using TArrowArrayType = arrow::UInt32Array;
+template <> struct TArrowTypeMapper<ui32> : TNumericMapper<ui32, arrow::UInt32Type> {
     static constexpr const char* TypeName = "Uint32";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::uint32();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::UInt32Builder& builder, ui32 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::UInt32Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Int64
-template <> struct TArrowTypeMapper<i64> {
-    using TArrowBuilderType = arrow::Int64Builder;
-    using TArrowArrayType = arrow::Int64Array;
+template <> struct TArrowTypeMapper<i64> : TNumericMapper<i64, arrow::Int64Type> {
     static constexpr const char* TypeName = "Int64";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::int64();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::Int64Builder& builder, i64 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::Int64Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Uint64
-template <> struct TArrowTypeMapper<ui64> {
-    using TArrowBuilderType = arrow::UInt64Builder;
-    using TArrowArrayType = arrow::UInt64Array;
+template <> struct TArrowTypeMapper<ui64> : TNumericMapper<ui64, arrow::UInt64Type> {
     static constexpr const char* TypeName = "Uint64";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::uint64();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::UInt64Builder& builder, ui64 value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::UInt64Builder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Float
-template <> struct TArrowTypeMapper<float> {
-    using TArrowBuilderType = arrow::FloatBuilder;
-    using TArrowArrayType = arrow::FloatArray;
+template <> struct TArrowTypeMapper<float> : TNumericMapper<float, arrow::FloatType> {
     static constexpr const char* TypeName = "Float";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::float32();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::FloatBuilder& builder, float value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::FloatBuilder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
-
-// Support type Double
-template <> struct TArrowTypeMapper<double> {
-    using TArrowBuilderType = arrow::DoubleBuilder;
-    using TArrowArrayType = arrow::DoubleArray;
+template <> struct TArrowTypeMapper<double> : TNumericMapper<double, arrow::DoubleType> {
     static constexpr const char* TypeName = "Double";
-
-    static std::shared_ptr<arrow::DataType> GetArrowDataType() {
-        return arrow::float64();
-    }
-
-    static std::shared_ptr<TArrowBuilderType> CreateBuilder() {
-        return std::make_shared<TArrowBuilderType>();
-    }
-
-    static TAppendValueResult AppendValue(arrow::DoubleBuilder& builder, double value) {
-        return TAppendValueResult::AppendValue(builder, value);
-    }
-
-    static TAppendValueResult AppendNull(arrow::DoubleBuilder& builder) {
-        return TAppendValueResult::AppendNull(builder);
-    }
 };
 
 // Support type Utf8

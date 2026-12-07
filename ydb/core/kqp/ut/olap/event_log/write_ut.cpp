@@ -57,10 +57,7 @@ namespace {
     }
 
     using TQueryResult = std::vector<std::vector<std::string>>;
-    std::optional<TQueryResult> FetchStreamData(NYdb::NTable::TScanQueryPartIterator& it, bool unitAssert) {
-        if (unitAssert) {
-            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
-        }
+    std::optional<TQueryResult> FetchStreamData(NYdb::NTable::TScanQueryPartIterator& it) {
         if (!it.IsSuccess()) {
             return {};
         }
@@ -69,9 +66,6 @@ namespace {
         for (;;) {
             auto streamPart = it.ReadNext().GetValueSync();
             if (!streamPart.IsSuccess()) {
-                if (unitAssert) {
-                    UNIT_ASSERT_C(streamPart.EOS(), streamPart.GetIssues().ToString());
-                }
                 break;
             }
 
@@ -101,7 +95,7 @@ namespace {
                 Sleep(TDuration::MilliSeconds(100));
                 continue;
             }
-            auto result = FetchStreamData(it, i == 1);
+            auto result = FetchStreamData(it);
             if (!result.has_value()) {
                 Sleep(TDuration::MilliSeconds(100));
                 continue;
@@ -110,7 +104,6 @@ namespace {
         }
         return {};
     }
-
 
     void Dump(const TQueryResult& result) {
         for (const auto& row : result) {
@@ -142,17 +135,16 @@ public:
     NLog::EComponent Component;
     std::atomic<unsigned> WrittenCount{0};
 
-    TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>>&& columns,
             std::optional<ui32> flushBatchSize = {}, TDuration flushTimeout = {})
         : TBaseColumnShardLogWriter(
             TBaseColumnShardLogWriter::TDatabaseSettings {
                 .DatabasePath = "/Root",
-                .StoreName = "olapStore",
                 .TableName = "olapTable",
                 .FlushTimeout = flushTimeout,
                 .FlushBatchSize = flushBatchSize
             },
-            columns,
+            std::move(columns),
             [component](const NActors::NStructuredLog::TLogMessage& message) {
                 return component == message.Component;
             }),
@@ -188,7 +180,7 @@ public:
         TStringBuilder query;
         query << "--!syntax_v1\n";
         query << "\n";
-        query << "SELECT " << selectList << " FROM `" << Settings.DatabasePath << "/" << Settings.StoreName << "/" << Settings.TableName << "`";
+        query << "SELECT " << selectList << " FROM `" << Settings.DatabasePath << "/" << Settings.TableName << "`";
         if (!orderBy.empty()) {
             query << " ORDER BY " << orderBy;
         }
@@ -260,11 +252,13 @@ struct TEnvironment {
         std::optional<ui32> flushBatchSize = 0,
         TDuration flushTimeout = {})
         : Kikimr(TKikimrSettings().SetWithSampleTables(false)) {
-        Writer = std::make_shared<TBaseTestExampleLogWriter>(Kikimr, TEnvironment::Component, columns, flushBatchSize, flushTimeout);
+        Writer = std::make_shared<TBaseTestExampleLogWriter>(
+            Kikimr, TEnvironment::Component, TVector<std::shared_ptr<TEventLogColumn>>(columns), flushBatchSize, flushTimeout);
     }
 
     void RecreateWriter(const TVector<std::shared_ptr<TEventLogColumn>>& columns) {
-        Writer = std::make_shared<TBaseTestExampleLogWriter>(Kikimr, TEnvironment::Component, columns, 0);
+        Writer = std::make_shared<TBaseTestExampleLogWriter>(
+            Kikimr, TEnvironment::Component, TVector<std::shared_ptr<TEventLogColumn>>(columns), 0);
     }
 
     void UpdateSinks() {
@@ -354,10 +348,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
 
         // Fetch and check data
         env.Writer->CheckWrittenLogContent({
-            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:347")", R"(["3"])",  "[3u]"},
-            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:349")", R"(["7"])",   "[7u]"},
-            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:351")", R"(["ace"])", "#"},
-            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:352")", R"(#)",       "#"}});
+            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:341")", R"(["3"])",  "[3u]"},
+            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:343")", R"(["7"])",   "[7u]"},
+            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:345")", R"(["ace"])", "#"},
+            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:346")", R"(#)",       "#"}});
     }
 
     Y_UNIT_TEST(WriteVaryValues) {

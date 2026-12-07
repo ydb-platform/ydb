@@ -82,7 +82,7 @@ struct TFixture {
     explicit TFixture(ETokenManager tokenManager = ETokenManager::Present) {
         Settings.Config.SetTokenServiceEndpoint("localhost:1");
         Settings.Config.SetServiceControlEndpoint("localhost:1");
-        Settings.Config.SetEnableSsl(false);
+        Settings.Config.SetEnableSsl(true);
         Settings.Config.SetServiceId("ydb");
         Settings.Config.SetMicroserviceId("data-plane");
         Settings.Config.SetResourceType("resource-manager.cloud");
@@ -534,6 +534,26 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT_VALUES_EQUAL(deadline - initialStart, TDuration::Seconds(65));
     }
 
+    Y_UNIT_TEST(ShutdownReleasesTheRegisteredServiceNames) {
+        TFixture f;
+        const auto local = MakeIamDelegationServiceId();
+        const auto onNode = MakeIamDelegationServiceId(f.Service.NodeId());
+        f.Runtime.RegisterService(local, f.Service);
+        f.Runtime.RegisterService(onNode, f.Service);
+        f.Poison();
+        UNIT_ASSERT(!f.Runtime.GetLocalServiceId(onNode));
+        UNIT_ASSERT(!f.Runtime.GetLocalServiceId(local));
+    }
+
+    Y_UNIT_TEST(EventOriginUsesTheTransportProvenance) {
+        const TActorId id(1, 1, 1, 1);
+        IEventHandle local(id, id, new TEvents::TEvWakeup());
+        UNIT_ASSERT(IsLocalIamEvent(local));
+        IEventHandle transported(id, TEvents::TEvWakeup::EventType, 0, id, id,
+            TIntrusivePtr<TEventSerializedData>(), 0, TScopeId::LocallyGenerated, {});
+        UNIT_ASSERT(!IsLocalIamEvent(transported));
+    }
+
     Y_UNIT_TEST(PoisonDuringCredentialsWaitDisarmsTheSubscriptionWait) {
         TFixture f;
         f.Setup();
@@ -904,7 +924,9 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         // Provider wire: services[0].service_id = "hidden", is_admin = true, reason = SERVICE_NOT_ENABLED (4:1).
         detail->set_value("\x12\x08\x0a\x06" "hidden" "\x18\x01\x20\x01");
         const auto expectDisabled = [&] {
-            const auto issue = f.Result(Ydb::StatusIds::BAD_REQUEST).Result.Issues.ToOneLineString();
+            const auto result = f.Result(Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Failed);
+            const auto issue = result.Result.Issues.ToOneLineString();
             UNIT_ASSERT_STRING_CONTAINS(issue, "SERVICE_NOT_ENABLED");
             UNIT_ASSERT_STRING_CONTAINS(issue, "YDB service is not enabled in the cloud of the delegation");
             UNIT_ASSERT(!issue.Contains("private-provider-message"));
@@ -1433,8 +1455,8 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
     }
 
     Y_UNIT_TEST(QueuedRepliesAtUnpublishedCallerDeadlineTimeOut) {
-        enum class EReply { Setup, Poll };
-        for (const auto reply : {EReply::Setup, EReply::Poll}) {
+        enum class EReply { Setup, PendingSetup, Poll };
+        for (const auto reply : {EReply::Setup, EReply::PendingSetup, EReply::Poll}) {
             TFixture f;
             TMonotonic deadline;
             if (reply == EReply::Poll) {
@@ -1446,7 +1468,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
                 deadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
                 f.Setup();
                 auto request = f.Take(f.Setups);
-                QueueReply<TControl::TEvSetupDelegationResponse>(f, *request);
+                QueueReply<TControl::TEvSetupDelegationResponse>(f, *request, reply != EReply::PendingSetup);
             }
             auto timers = f.Runtime.CaptureScheduledEvents();
             UNIT_ASSERT(!timers.empty());
@@ -1454,6 +1476,8 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             f.Runtime.AdvanceCurrentTime(deadline - f.Now() - TDuration::MicroSeconds(1));
             f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
             const auto result = f.Result(Ydb::StatusIds::TIMEOUT);
+            UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Accepted);
+            UNIT_ASSERT_VALUES_EQUAL(result.Result.OperationId, "operation");
             UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(),
                 reply == EReply::Poll ? "polling deadline" : "mutation outcome is unknown");
         }
@@ -1509,9 +1533,9 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         UNIT_ASSERT_VALUES_EQUAL(copy.Config.SerializeAsString(), config.SerializeAsString());
     }
 
-    Y_UNIT_TEST(ExplicitPlaintextForControlEndpoint) {
+    Y_UNIT_TEST(ReplicationTlsDoesNotOverrideTheControlPlaneSetting) {
         NKikimrConfig::TIamConfig config;
-        config.SetServiceControlEndpoint("control");
+        config.SetServiceControlEndpoint("unix:/run/iam.sock");
         config.SetEnableSsl(false);
         NKikimrReplication::TReplicationDefaults defaults;
         defaults.MutableIamServiceControl()->SetEndpoint("token");

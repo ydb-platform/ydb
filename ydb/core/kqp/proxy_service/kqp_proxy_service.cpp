@@ -2428,8 +2428,8 @@ private:
         }
         const auto actorId = TActivationContext::Register(
             NIamDelegation::CreateIamDelegationService(settings, AppData()->MonotonicTimeProvider));
-        actorSystem->RegisterLocalService(localAddress, actorId);
         actorSystem->RegisterLocalService(NIamDelegation::MakeIamDelegationServiceId(SelfId().NodeId()), actorId);
+        actorSystem->RegisterLocalService(localAddress, actorId);
     }
 
     void InitAccessServiceService() {

@@ -5,6 +5,7 @@ FORK_SUBTESTS()
 SIZE(MEDIUM)
 
 PEERDIR(
+    library/cpp/testing/common
     library/cpp/testing/unittest
     ydb/core/kqp/common
     ydb/core/testlib/default

@@ -155,7 +155,7 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
         # Every reader now supports IamConfig. Nodes 2 and 3 use the positional
         # protobuf, and node 1 overrides its endpoint with explicit YAML.
         self.positional_config.write_text(
-            'IamConfig { SystemTokenName: "offline-test" ServiceControlEndpoint: "127.0.0.1:1" EnableSsl: false }\n'
+            'IamConfig { SystemTokenName: "offline-test" ServiceControlEndpoint: "127.0.0.1:1" EnableSsl: true }\n'
             'ReplicationConfig { IamServiceControl { ServiceId: "ydb" MicroserviceId: "data-plane" '
             'ResourceType: "resource-manager.cloud" } }\n'
         )
@@ -165,7 +165,7 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
         yaml_iam = {
             "service_control_endpoint": "127.0.0.1:2",
             "system_token_name": "offline-test",
-            "enable_ssl": False,
+            "enable_ssl": True,
         }
         inactive_logs = []
         for phase, enabled in (("staged", False), ("enabled", True), ("disabled", False)):

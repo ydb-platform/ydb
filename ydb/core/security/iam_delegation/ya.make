@@ -9,6 +9,7 @@ SRCS(
 
 PEERDIR(
     contrib/libs/googleapis-common-protos
+    contrib/libs/grpc
     ydb/core/base
     ydb/core/protos
     ydb/core/security/token_manager

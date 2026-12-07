@@ -99,17 +99,28 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
     Y_UNIT_TEST(OnlyTheDisabledServiceReasonIsAllowlisted) {
         google::rpc::Status error;
         error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+        const auto definite = [&] {
+            NYdbGrpc::TGrpcStatus status;
+            status.GRpcStatusCode = grpc::StatusCode::FAILED_PRECONDITION;
+            status.Details = error.SerializeAsString();
+            return IsDefiniteMutationRefusal(status);
+        };
+        UNIT_ASSERT(!definite());
         auto* detail = error.add_details();
         detail->set_type_url("type.googleapis.com/yandex.cloud.priv.iam.v1.ServiceRequiredFailure");
         for (const char* value : {"", "\x20\x02", "\x20\x7f", "\x20"}) {
             detail->set_value(value);
             UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+            UNIT_ASSERT(!definite());
         }
         detail->set_value("\x20\x01");
+        UNIT_ASSERT(definite());
         error.set_code(grpc::StatusCode::NOT_FOUND);
         UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+        UNIT_ASSERT(!definite());
         error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
         detail->set_type_url("type.googleapis.com/other.ServiceRequiredFailure");
+        UNIT_ASSERT(!definite());
         UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
     }
 

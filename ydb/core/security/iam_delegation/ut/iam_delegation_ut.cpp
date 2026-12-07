@@ -16,9 +16,11 @@
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
 #include <ydb/library/testlib/service_mocks/service_control_service_mock.h>
 
+#include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 
+#include <util/folder/tempdir.h>
 #include <util/stream/str.h>
 
 #include <grpcpp/server_builder.h>
@@ -60,10 +62,11 @@ struct TFixture {
     TTestActorRuntime* Runtime = nullptr;
     TActorId Sender;
 
-    ui16 IamPort = 0;
+    TTempDir IamSocketDir = TTempDir::NewTempDir("/tmp"); // sockaddr_un has a short path limit
+    NTesting::TScopedEnvironment NoAddressProxy{"GRPC_ADDRESS_HTTP_PROXY", ""};
     TServiceControlServiceMock ServiceControlMock;
     TOperationServiceMock OperationMock;
-    std::unique_ptr<grpc::Server> IamServer; // hosts the IAM control plane services on one port
+    std::unique_ptr<grpc::Server> IamServer;
 
     TIamDelegationSettings Settings;
 
@@ -77,17 +80,17 @@ struct TFixture {
         Runtime->SetLogPriority(NKikimrServices::IAM_DELEGATION, NLog::PRI_DEBUG);
         Sender = Runtime->AllocateEdgeActor();
 
-        IamPort = PortManager.GetPort(8443);
+        const TString endpoint = "unix:" + (IamSocketDir.Path() / "iam.sock").GetPath();
         {
             grpc::ServerBuilder builder;
-            builder.AddListeningPort("[::]:" + ToString(IamPort), grpc::InsecureServerCredentials());
+            builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
             builder.RegisterService(&ServiceControlMock);
             builder.RegisterService(&OperationMock);
             IamServer = builder.BuildAndStart();
+            UNIT_ASSERT(IamServer);
         }
 
-        Settings.Config.SetTokenServiceEndpoint("localhost:" + ToString(IamPort));
-        Settings.Config.SetServiceControlEndpoint("localhost:" + ToString(IamPort));
+        Settings.Config.SetServiceControlEndpoint(endpoint);
         Settings.Config.SetEnableSsl(false);
         Settings.Config.SetServiceId("ydb");
         Settings.Config.SetMicroserviceId("data-plane");
@@ -394,6 +397,28 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         auto appConfig = FullConfig();
         appConfig.MutableIamConfig()->ClearMicroserviceId();
         UNIT_ASSERT(!TProxyNode(appConfig, true).Started());
+    }
+
+    Y_UNIT_TEST(PlaintextControlPlaneRequiresALocalUnixSocket) {
+        NTesting::TScopedEnvironment noAddressProxy("GRPC_ADDRESS_HTTP_PROXY", "");
+        auto config = FullConfig();
+        auto& iam = *config.MutableIamConfig();
+        iam.SetEnableSsl(false);
+        for (const auto* endpoint : {"iam.example:443", "127.0.0.1:443", "[::1]:443", "dns:///localhost:443",
+                "unix-abstract:iam", "unix:relative.sock", "unix://host/tmp/iam.sock", "unix:/tmp/a,/tmp/b"}) {
+            iam.SetServiceControlEndpoint(endpoint);
+            UNIT_ASSERT_STRING_CONTAINS(TIamDelegationSettings::FromConfig(iam).ValidateForDelegation(), "TLS");
+        }
+        iam.SetServiceControlEndpoint("localhost:443");
+        UNIT_ASSERT(!TProxyNode(config, true).Started());
+
+        iam.SetServiceControlEndpoint("unix:///tmp/iam.sock");
+        UNIT_ASSERT(TIamDelegationSettings::FromConfig(iam).ValidateForDelegation().empty());
+        NTesting::TScopedEnvironment addressProxy("GRPC_ADDRESS_HTTP_PROXY", "127.0.0.1:8080");
+        UNIT_ASSERT_STRING_CONTAINS(TIamDelegationSettings::FromConfig(iam).ValidateForDelegation(), "TLS");
+        iam.SetEnableSsl(true);
+        iam.SetServiceControlEndpoint("iam.example:443");
+        UNIT_ASSERT(TIamDelegationSettings::FromConfig(iam).ValidateForDelegation().empty());
     }
 
     Y_UNIT_TEST(NothingWithoutTheControlPlane) {

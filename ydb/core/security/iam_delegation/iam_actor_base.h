@@ -29,6 +29,10 @@
 
 namespace NKikimr::NIamDelegation {
 
+inline bool IsLocalIamEvent(const NActors::IEventHandle& event) {
+    return !event.InterconnectSession && event.OriginScopeId == NActors::TScopeId::LocallyGenerated;
+}
+
 enum class EIamFailureKind { Permanent, Transient };
 class TIamCallError : public yexception {
 public:

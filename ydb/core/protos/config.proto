@@ -3767,7 +3767,8 @@ message TIamConfig {
     optional string ServiceId = 3;          // "ydb"
     optional string MicroserviceId = 4;     // "data-plane"
     optional string ResourceType = 5;       // "resource-manager.cloud"
-    // TLS for ServiceControlEndpoint, independent of the replication token-service endpoint.
+    // Network control-plane endpoints require TLS. Plaintext is supported for a local Unix
+    // socket with the gRPC address proxy disabled. The token-service TLS setting is independent.
     optional bool EnableSsl = 6 [default = true];
     // Reserved for cloud resolution. The delegation service ignores this endpoint and requires
     // the caller to supply CloudId for both setup and revoke.

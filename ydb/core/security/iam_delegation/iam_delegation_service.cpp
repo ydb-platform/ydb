@@ -33,6 +33,11 @@ public:
     {}
 
     void Bootstrap() {
+        if (const auto issue = Settings.ValidateForDelegation()) {
+            YDB_LOG_ERROR("Invalid IAM delegation settings", {"reason", issue});
+            PassAway();
+            return;
+        }
         Become(&TThis::StateWork);
         // One subscriber for the service lifetime; token manager has no unsubscribe API.
         Send(MakeTokenManagerID(), new TEvTokenManager::TEvSubscribeUpdateToken(Settings.Config.GetSystemTokenName()),
@@ -50,17 +55,22 @@ public:
             {"serviceControlEndpoint", Settings.Config.GetServiceControlEndpoint()});
     }
 
-    STRICT_STFUNC(StateWork,
-        hFunc(TEvIamDelegation::TEvSetupDelegation, HandleSetup);
-        hFunc(TEvIamDelegation::TEvRevokeDelegation, HandleRevoke);
-        // late replies after a timeout
-        IgnoreFunc(TControlEvents::TEvSetupDelegationResponse);
-        IgnoreFunc(TControlEvents::TEvRevokeDelegationResponse);
-        IgnoreFunc(TOperationEvents::TEvGetOperationResponse);
-        hFunc(TEvTokenManager::TEvUpdateToken, HandleToken);
-        hFunc(TEvents::TEvUndelivered, HandleUndelivered);
-        cFunc(TEvents::TEvPoison::EventType, BeginShutdown);
-    )
+    STFUNC(StateWork) {
+        if (!IsLocalIamEvent(*ev)) {
+            return;
+        }
+        STRICT_STFUNC_BODY(
+            hFunc(TEvIamDelegation::TEvSetupDelegation, HandleSetup);
+            hFunc(TEvIamDelegation::TEvRevokeDelegation, HandleRevoke);
+            // late replies after a timeout
+            IgnoreFunc(TControlEvents::TEvSetupDelegationResponse);
+            IgnoreFunc(TControlEvents::TEvRevokeDelegationResponse);
+            IgnoreFunc(TOperationEvents::TEvGetOperationResponse);
+            hFunc(TEvTokenManager::TEvUpdateToken, HandleToken);
+            hFunc(TEvents::TEvUndelivered, HandleUndelivered);
+            cFunc(TEvents::TEvPoison::EventType, BeginShutdown);
+        )
+    }
 
     STFUNC(StateDying) {
         Y_UNUSED(ev); // PassAway may be waiting for coroutine tasks
@@ -90,6 +100,14 @@ private:
 
     void BeginShutdown() {
         Become(&TThis::StateDying);
+        auto* system = TActivationContext::ActorSystem();
+        // KQP uses the unqualified name to decide when it can start a successor.
+        // Release it last, after retiring this actor's node-qualified address.
+        for (const auto address : {MakeIamDelegationServiceId(SelfId().NodeId()), MakeIamDelegationServiceId()}) {
+            if (system->LookupLocalService(address) == SelfId()) {
+                system->RegisterLocalService(address, {});
+            }
+        }
         Send(ServiceControlClient, new TEvents::TEvPoison());
         Send(OperationClient, new TEvents::TEvPoison());
         PassAway();
@@ -145,7 +163,7 @@ private:
     // metadata; IAM does not guarantee idempotency for it.
     template<class TRequest, class TResponse>
     async<std::optional<TOperation>> CallOnce(TActorId client, THolder<TRequest> request,
-            TStringBuf method, ECall call, EDelegationOperationOutcome& outcome,
+            TStringBuf method, ECall call, TDelegationResult& result,
             TString operationId = {}, TMonotonic deadline = TMonotonic::Max()) {
         deadline = Min(deadline, Now() + Settings.RequestRetryTimeout);
         co_await GetIamCallToken(Credentials, *Clock, deadline);
@@ -173,12 +191,25 @@ private:
             request->Deadline = GetIamGrpcDeadline(responseDeadline, actorBefore, grpcNow, Now());
             const auto cookie = AllocateWaitCookie();
             if (operationId.empty()) {
-                outcome = EDelegationOperationOutcome::Unknown;
+                result.Outcome = EDelegationOperationOutcome::Unknown;
             }
             Send(client, request.Release(), IEventHandle::FlagTrackDelivery, cookie);
             stage = operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling;
-            co_return co_await ActorWaitForEvent<IEventHandle>(cookie);
+            for (;;) {
+                auto reply = co_await ActorWaitForEvent<IEventHandle>(cookie);
+                if (IsLocalIamEvent(*reply)) {
+                    co_return reply;
+                }
+            }
         });
+        auto* reply = response && (*response)->GetTypeRewrite() == TResponse::EventType
+            ? (*response)->template Get<TResponse>() : nullptr;
+        // A receipt that won the reply wait still identifies the accepted mutation
+        // when the caller's clock has expired. Keep it without starting another Get.
+        if (operationId.empty() && reply && reply->Status.Ok() && !reply->Response.id().empty()) {
+            result.OperationId = reply->Response.id();
+            result.Outcome = EDelegationOperationOutcome::Accepted;
+        }
         CheckIamCallDeadline(Now(), deadline, stage);
         if (!response) {
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
@@ -188,15 +219,14 @@ private:
             const auto* undelivered = handle.Get<TEvents::TEvUndelivered>();
             if (operationId.empty() && undelivered->SourceType == TRequest::EventType
                     && !undelivered->Unsure && undelivered->Reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
-                outcome = EDelegationOperationOutcome::Failed;
+                result.Outcome = EDelegationOperationOutcome::Failed;
                 throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; request was not delivered";
             }
             throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; outcome is unknown";
         }
-        if (handle.GetTypeRewrite() != TResponse::EventType) {
+        if (!reply) {
             throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "Unexpected IAM response; outcome is unknown";
         }
-        auto* reply = handle.Get<TResponse>();
         const auto& status = reply->Status;
         const auto health = IamServiceHealth(status);
         if (health == EIamServiceHealth::Healthy) {
@@ -211,8 +241,8 @@ private:
             if (operationId.empty() && call == ECall::Revoke && IsDelegationReferenceNotFound(status)) {
                 co_return std::nullopt;
             }
-            if (operationId.empty() && IsDefiniteMutationRefusal(status.GRpcStatusCode)) {
-                outcome = EDelegationOperationOutcome::Failed;
+            if (operationId.empty() && IsDefiniteMutationRefusal(status)) {
+                result.Outcome = EDelegationOperationOutcome::Failed;
             }
             const bool retryWithNewToken = !operationId.empty() && health == EIamServiceHealth::CredentialsRejected
                 && !Credentials.Token.empty() && Credentials.Token != token;
@@ -240,30 +270,30 @@ private:
     }
 
     async<TDelegationResult> Run(const TDelegationSpec& spec, TString subject, ECall call) {
-        auto outcome = EDelegationOperationOutcome::Failed;
-        std::optional<TOperation> operation;
+        TDelegationResult result;
+        result.Outcome = EDelegationOperationOutcome::Failed;
         try {
             if (spec.ServiceAccountId.empty() || spec.CloudId.empty() || spec.ReferrerId.empty()
                     || (call == ECall::Setup && subject.empty())) {
-                co_return TDelegationResult::Error(Ydb::StatusIds::BAD_REQUEST, "Complete IAM binding and setup subject are required", outcome);
+                co_return TDelegationResult::Error(Ydb::StatusIds::BAD_REQUEST, "Complete IAM binding and setup subject are required", result.Outcome);
             }
+            std::optional<TOperation> operation;
             const TStringBuf mutationMethod = call == ECall::Setup ? "ServiceControl.SetupDelegation" : "ServiceControl.RevokeDelegation";
             if (call == ECall::Setup) {
                 auto request = MakeHolder<TControlEvents::TEvSetupDelegationRequest>();
                 FillBinding(request->Request, spec);
                 request->Request.set_on_behalf_of_subject_id(subject);
                 operation = co_await CallOnce<TControlEvents::TEvSetupDelegationRequest,
-                    TControlEvents::TEvSetupDelegationResponse>(ServiceControlClient, std::move(request), mutationMethod, call, outcome);
+                    TControlEvents::TEvSetupDelegationResponse>(ServiceControlClient, std::move(request), mutationMethod, call, result);
             } else {
                 auto request = MakeHolder<TControlEvents::TEvRevokeDelegationRequest>();
                 FillBinding(request->Request, spec);
                 operation = co_await CallOnce<TControlEvents::TEvRevokeDelegationRequest,
-                    TControlEvents::TEvRevokeDelegationResponse>(ServiceControlClient, std::move(request), mutationMethod, call, outcome);
+                    TControlEvents::TEvRevokeDelegationResponse>(ServiceControlClient, std::move(request), mutationMethod, call, result);
             }
             if (!operation) {
                 co_return TDelegationResult::Success();
             }
-            outcome = EDelegationOperationOutcome::Accepted;
             const auto pollDeadline = Now() + Settings.OperationPollTimeout;
             while (!operation->done()) {
                 CheckIamCallDeadline(Now(), pollDeadline, EIamCallStage::Polling);
@@ -274,7 +304,7 @@ private:
                 try {
                     operation = co_await CallOnce<TOperationEvents::TEvGetOperationRequest,
                         TOperationEvents::TEvGetOperationResponse>(OperationClient, std::move(request),
-                            "OperationService.Get", call, outcome, operation->id(), pollDeadline);
+                            "OperationService.Get", call, result, operation->id(), pollDeadline);
                 } catch (const TIamCallError& error) {
                     // Repeating a read of a known operation is safe. Transient
                     // failures share the same gate; no per-operation counter.
@@ -286,12 +316,12 @@ private:
             }
             if (operation->has_error()) {
                 if (call == ECall::Revoke && IsDelegationReferenceNotFound(operation->error())) {
-                    co_return TDelegationResult::Success(operation->id());
+                    co_return TDelegationResult::Success(std::move(result.OperationId));
                 }
                 if (operation->error().code() == grpc::StatusCode::OK) {
                     throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM returned a success-coded operation error; outcome is unknown";
                 }
-                outcome = EDelegationOperationOutcome::Failed;
+                result.Outcome = EDelegationOperationOutcome::Failed;
                 throw TIamCallError(MapGrpcStatus(operation->error().code()))
                     << "IAM operation failed with gRPC status " << operation->error().code()
                     << ExplainIamFailure(operation->error(), mutationMethod);
@@ -299,12 +329,12 @@ private:
             if (!operation->has_response()) {
                 throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM completed the operation without a result; outcome is unknown";
             }
-            co_return TDelegationResult::Success(operation->id());
+            co_return TDelegationResult::Success(std::move(result.OperationId));
         } catch (const TIamCallError& error) {
-            co_return TDelegationResult::Error(error.Status, error.what(), outcome, operation ? operation->id() : TString());
+            co_return TDelegationResult::Error(error.Status, error.what(), result.Outcome, std::move(result.OperationId));
         } catch (const std::exception&) {
             co_return TDelegationResult::Error(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected IAM operation failure",
-                outcome, operation ? operation->id() : TString());
+                result.Outcome, std::move(result.OperationId));
         }
     }
 

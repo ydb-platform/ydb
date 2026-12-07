@@ -31,8 +31,8 @@ struct TIamDelegationSettings {
     static TIamDelegationSettings FromConfig(const NKikimrConfig::TIamConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults);
 
     // Requires the service identity, control-plane endpoint and system token provider ID
-    // needed by ServiceControlService and OperationService. Token minting is owned by
-    // the existing token manager and requires no token-service endpoint here.
+    // needed by ServiceControlService and OperationService. Network endpoints require TLS.
+    // The existing token manager mints tokens, so this check does not require a token-service endpoint.
     TString ValidateForDelegation() const;
 };
 

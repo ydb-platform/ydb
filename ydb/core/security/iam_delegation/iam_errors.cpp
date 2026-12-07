@@ -72,6 +72,11 @@ constexpr TIamFailureType SafeFailureTypes[] = {
     {"SUBJECT_NOT_FOUND", EDelegationFailureReason::SubjectNotDelegatable},
     {"BAD_SUBJECT_TYPE", EDelegationFailureReason::BadSubjectType},
 };
+bool IsServiceNotEnabled(const google::protobuf::Any& detail) {
+    using TFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
+    TFailure failure;
+    return detail.UnpackTo(&failure) && failure.reason() == TFailure::SERVICE_NOT_ENABLED;
+}
 } // namespace
 
 bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status) {
@@ -125,12 +130,8 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const google::rpc::St
         }
     };
     for (const auto& detail : status.details()) {
-        using TServiceRequiredFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
-        if (status.code() == grpc::StatusCode::FAILED_PRECONDITION && detail.Is<TServiceRequiredFailure>()) {
-            TServiceRequiredFailure required;
-            if (detail.UnpackTo(&required) && required.reason() == TServiceRequiredFailure::SERVICE_NOT_ENABLED) {
-                addReason(EDelegationFailureReason::ServiceNotEnabled);
-            }
+        if (status.code() == grpc::StatusCode::FAILED_PRECONDITION && IsServiceNotEnabled(detail)) {
+            addReason(EDelegationFailureReason::ServiceNotEnabled);
             continue;
         }
         google::rpc::PreconditionFailure failure;
@@ -208,8 +209,19 @@ EIamServiceHealth IamServiceHealth(const NYdbGrpc::TGrpcStatus& status) {
     return EIamServiceHealth::Healthy;
 }
 
-bool IsDefiniteMutationRefusal(int code) {
-    switch (static_cast<grpc::StatusCode>(code)) {
+bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status) {
+    if (status.InternalError) {
+        return false;
+    }
+    switch (static_cast<grpc::StatusCode>(status.GRpcStatusCode)) {
+        case grpc::StatusCode::FAILED_PRECONDITION: {
+            google::rpc::Status details;
+            if (status.Details.size() > MaxIamFailureDetailsBytes || !details.ParseFromString(status.Details)
+                    || details.code() != status.GRpcStatusCode) {
+                return false;
+            }
+            return std::any_of(details.details().begin(), details.details().end(), IsServiceNotEnabled);
+        }
         case grpc::StatusCode::UNAUTHENTICATED:
         case grpc::StatusCode::PERMISSION_DENIED:
         case grpc::StatusCode::INVALID_ARGUMENT:

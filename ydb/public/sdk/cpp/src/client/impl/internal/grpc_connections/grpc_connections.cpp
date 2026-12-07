@@ -698,8 +698,9 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
 
 void TGRpcConnectionsImpl::CompleteEmptyPoolRequest(const IQueueClientContextPtr& context, std::function<void(TPlainStatus)> callback) {
     // The caller may be the only worker that can drain the bounded response queue.
-    ScheduleCallback(TDuration::Zero(), [queue = ResponseQueue_, requestContext = context, callback = std::move(callback)](bool ok) mutable {
-        queue->Post([ok, context = std::move(requestContext), callback = std::move(callback)]() mutable {
+    ScheduleCallback(TDuration::Zero(), [this, queue = ResponseQueue_, requestContext = context, callback = std::move(callback)](bool ok) mutable {
+        queue->Post([this, ok, context = std::move(requestContext), callback = std::move(callback)]() mutable {
+            --QueuedRequests_;
             const bool cancelled = !ok || context->IsCancelled();
             context.reset();
             callback(cancelled

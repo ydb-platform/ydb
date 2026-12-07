@@ -871,7 +871,6 @@ private:
                     std::tie(discovery, needUpdateChannels) = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
                 }
                 if (!discovery.Initialized()) {
-                    --QueuedRequests_;
                     dbState->StatCollector.IncReqFailNoEndpoint();
                     CompleteEmptyPoolRequest(context, [callback = std::move(callback), scope = DriverScope_](TPlainStatus status) mutable {
                         RunServiceConnectionCallback<TService>(callback, std::move(status), {}, {}, scope);

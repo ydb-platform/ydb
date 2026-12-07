@@ -1340,10 +1340,6 @@ public:
     void RequestPartitionStreamStatus(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
     void Commit(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, ui64 startOffset, ui64 endOffset);
 
-    const std::shared_ptr<TReaderMetrics>& GetReaderMetrics() const {
-        return ReaderMetrics;
-    }
-
     void OnCreateNewDecompressionTask();
     void OnDecompressionTaskFinished();
     bool WaitAllDecompressionTasks(TInstant deadline) const;

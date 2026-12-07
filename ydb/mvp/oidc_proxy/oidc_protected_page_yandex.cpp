@@ -35,11 +35,7 @@ void THandlerSessionServiceCheckYandex::Handle(TEvPrivate::TEvCheckSessionRespon
 }
 
 void THandlerSessionServiceCheckYandex::Handle(TEvPrivate::TEvErrorResponse::TPtr event) {
-<<<<<<< Updated upstream
-    YDB_LOG_DEBUG("",
-=======
     YDB_LOG_DEBUG("SessionService.Check(): Failed",
->>>>>>> Stashed changes
         {"logPrefix", GetLogPrefix()},
         {"status", event->Get()->Status});
     NHttp::THttpOutgoingResponsePtr httpResponse;

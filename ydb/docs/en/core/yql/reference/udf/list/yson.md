@@ -722,6 +722,8 @@ For `MutDownOrCreate`, use a location that matches the current node type: a key 
 
 In this version, `MutDownOrCreate` does not report a list index outside the allowed range and does not move the current position. If the current node was `Invalid` or `Deleted`, it may still be initialized as an empty list. The `=` modifier selects existing elements only: `=2` in `[1;2]` does not move the position, so a subsequent `MutUpsert` replaces the whole current list. Use `>last` to append an element.
 
+Choose the location based on the known type of the current node. In this version, `MutDownOrCreate` can also silently remain at the parent when the node type does not match the location type. For example, for `[1;2]`, after `MutDown($m, '=0')` and `MutRewind($m)`, calling `MutDownOrCreate($m, 'a')` does not move the position, and a subsequent `MutUpsert($m, '3'y)` replaces the whole list with `3`. In other states, such a mismatch may raise an error, so the absence of an error does not confirm a successful descent.
+
 ### Examples
 
 ```yql

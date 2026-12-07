@@ -801,7 +801,8 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {
-        TTopicMirroringFixture test("[::1]");
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
         test.CheckSwitchoverClaim(PausedOwner);
     }
 

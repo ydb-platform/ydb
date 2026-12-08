@@ -90,6 +90,9 @@ void AuditContextEnd(IAuditCtx* ctx) {
 //
 template <>
 void AuditContextAppend(IAuditCtx* ctx, const Ydb::Table::ExecuteDataQueryRequest& request) {
+    if (!ctx->NeedsCompletedAuditParts()) {
+        return;
+    }
     // query_text or prepared_query_id
     {
         auto query = request.query();
@@ -105,6 +108,9 @@ void AuditContextAppend(IAuditCtx* ctx, const Ydb::Table::ExecuteDataQueryReques
 }
 template <>
 void AuditContextAppend(IAuditCtx* ctx, const Ydb::Table::ExecuteDataQueryRequest& request, const Ydb::Table::ExecuteQueryResult& result) {
+    if (!ctx->NeedsCompletedAuditParts()) {
+        return;
+    }
     // tx_id, autocreated
     if (request.tx_control().tx_selector_case() == Ydb::Table::TransactionControl::kBeginTx) {
         ctx->AddAuditLogPart("tx_id", result.tx_meta().id());
@@ -170,7 +176,7 @@ void AuditContextAppend(IAuditCtx* ctx, const Ydb::Scripting::ExecuteYqlRequest&
 //
 template <>
 void AuditContextAppend(IAuditCtx* ctx, const Ydb::Query::ExecuteQueryRequest& request) {
-    if (request.exec_mode() != Ydb::Query::EXEC_MODE_EXECUTE) {
+    if (request.exec_mode() != Ydb::Query::EXEC_MODE_EXECUTE || !ctx->NeedsCompletedAuditParts()) {
         return;
     }
     // query_text

@@ -651,6 +651,20 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registrations.at(SessionErrorsMetric), 2);
     }
 
+    Y_UNIT_TEST(SessionCountersOfARetiredStateAreExported) {
+        TReaderState state;
+        state.Metrics->AddReceivedBytes(5);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Stop, EStatus::UNAVAILABLE);
+        state.Metrics.reset();
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.WaitRegistryReleased() != std::this_thread::get_id());
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*state.Registry, ReceivedBytesMetric, {}), 5);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*state.Registry, SessionErrorsMetric,
+            {{"retry_decision", "stop"}, {"status_code", "UNAVAILABLE"}, {"error.type", "ydb_error"}}), 1);
+        state.Exporter->Stop();
+    }
+
     Y_UNIT_TEST(NormalCloseDoesNotCountAsSessionError) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         auto registry = std::make_shared<TRecordingMetricRegistry>();
@@ -680,9 +694,14 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     Y_UNIT_TEST(SessionErrorIsExportedWithoutPolling) {
         const auto port = NTesting::GetFreePort();
         const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
-        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TThreadLog log;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&log](const std::string&, std::shared_ptr<NMetrics::ICounter> counter) {
+            log.Record();
+            return counter;
+        };
         TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root")
-            .SetDiscoveryMode(EDiscoveryMode::Off).SetMetricRegistry(registry));
+            .SetDiscoveryMode(EDiscoveryMode::Off).SetMetricRegistry(registry).SetExecutor(CreateSyncExecutor()));
 
         auto closed = NThreading::NewPromise<EStatus>();
         TReadSessionSettings::TEventHandlers handlers;
@@ -710,6 +729,10 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         };
         UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, labels, 1));
         UNIT_ASSERT_VALUES_EQUAL(registry->GetCounter(SessionErrorsMetric, labels)->Get(), 1);
+        reader.reset();
+        driver.Stop(true);
+        UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
+        UNIT_ASSERT(!log.GetThreads().contains(std::this_thread::get_id()));
     }
 
     Y_UNIT_TEST(ExportDrainsAccumulatedDeltasInOneAdd) {

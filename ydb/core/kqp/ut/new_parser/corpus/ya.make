@@ -1,7 +1,9 @@
 UNITTEST_FOR(ydb/core/kqp)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(32)
+# Each fixture compiles through two independent frontends. Keep cumulative
+# workload-fixture time below the medium shard limit.
+SPLIT_FACTOR(128)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 

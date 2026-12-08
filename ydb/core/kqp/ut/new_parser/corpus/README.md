@@ -3,14 +3,19 @@
 SQL inputs from the new-parser prototype, [PR #59891](https://github.com/ydb-platform/ydb/pull/59891),
 at commit `0ae528d9b7f8fc9c60fffd9aecc109a671b42f76`.
 
-This is the input corpus for the production parser work. It currently uses the
-legacy frontend with New RBO enabled and optimizer fallback allowed, as required
-by the prototype's fallback cases. Each query is explained twice through independent compilations of the current
-pipeline; the second run mocks the future new frontend. The harness compares
-protobuf RBO plans produced by `SerializePlanRoot` at the production cache
-checkpoint, after early logical rewrites and before range and index selection. It also checks
-successful EXPLAIN and the presence of a physical plan. It does not execute query
-data effects, compare result sets, or canonize physical plans.
+The harness compiles every active input with both the legacy frontend and the
+native frontend imported from the prototype. Both use this branch's New RBO and
+its production pre-CBO cache checkpoint, after early logical rewrites and before
+range and index selection. The two independent runners use identical schemas and
+settings, with `EnableNewYqlParser` disabled for the baseline and enabled for the
+candidate. The flag defaults to false outside these tests.
+
+Each query must EXPLAIN successfully and produce a physical plan. The manifest
+fixtures do not execute data effects or compare result sets; focused integration
+tests separately execute regressions for confirmed semantic differences.
+Native frontend selection and
+explicit fallback reasons are captured separately from the plans: successfully
+compiling through fallback never counts as native coverage.
 
 ## Files and execution
 
@@ -65,30 +70,46 @@ columns so these cases remain executable under current schema validation.
 
 ## Protobuf plan comparison and coverage
 
-Captures store `NKikimrKqpRbo::TPlanRoot` messages directly. The comparison checks
-`SerializeAsString()` byte-for-byte, using the same serialization contract as the
-cache snapshot round-trip tests. There is no JSON plan conversion or normalization
-in the comparison path. The serializer determines the representation of unordered
-collections. All serialized fields are preserved, including expression-graph bytes,
-IU IDs, source positions, root/result identity, column order, literals and parameters.
-This is structural equality, not semantic equivalence or comparison modulo ID
-renaming. New frontend integration may need an explicit correspondence for IDs and
-source positions.
+Captures store `NKikimrKqpRbo::TPlanRoot` messages directly. Identical messages
+have a fast path; otherwise the comparator walks the protobuf operator graph and
+deserializes the embedded YQL expression graph into a separate context.
+
+Structural comparison permits source-position differences and a consistent,
+bijective correspondence between IU, operator, expression and hub IDs. Lambda
+arguments are compared by binding identity rather than spelling. Unused registry
+entries, generated-name counters and diagnostic IU aliases/temporary labels do
+not determine equivalence. Physical source columns, public output names/order,
+callables, literals, parameters, argument types, operator properties, result
+identity and effect ordering remain significant. Source-column sets are matched
+by physical column name; ID-keyed maps are matched through their output bindings.
+Dead generated fields retained only in cached lambda argument types are ignored;
+all live argument types are checked. Atom quoting/multiline flags are formatting,
+while binary-content flags remain significant. Other sequence orders are retained.
+
+The comparator does not perform algebraic rewrites or normalize away different
+operator structures. Missing captures and serialization failures remain coverage
+gaps. The observer never modifies the production plan, and diagnostics retain
+both original protobuf messages so differences can be reviewed without losing
+source information.
 
 Each fixture writes `<fixture>.rbo-coverage.json` under its test output directory
 and logs a summary. JSON is only the coverage-report format. Each query reports
-compilation counts, compared-root count, source tests, and one of `matched`,
-`partial`, `gap`, `mismatch`, or `explain_failed`. Missing or failed serialization
-captures are gaps, never matches. Supported roots are still compared when other
-roots cannot be serialized. Root-count and protobuf mismatches fail the test and
-include protobuf field differences and both complete protobuf text dumps in the
-report. EXPLAIN failures also fail the test. The nine prototype-only cases remain
+compilation counts and errors, compared-root count, source tests, and one of `matched`,
+`partial`, `gap`, `mismatch`, `frontend_fallback`, or `explain_failed`. Missing or failed serialization
+captures are non-failing gaps, never matches. Unequal capture counts are reported
+with both counts as a gap; positional root pairing is skipped because it is
+ambiguous. With equal capture counts, supported roots are still compared when
+other roots cannot be serialized. Structural mismatches fail the test and include
+protobuf field differences and both complete protobuf text dumps in the report.
+EXPLAIN failures also fail the test. The nine prototype-only cases remain
 deferred.
 
-Focused regression checks are registered under `KqpPreCboPlanComparison` and
-`KqpPreCboPlanIntegration`. They cover exact expression bytes, ordering, root
-identity, missing captures, serialization failures, and independent compilations
-of reads, writes, windows and parameter sources. The integration test also checks
+Focused regression checks are registered under `KqpPreCboPlanComparison`,
+`KqpPreCboStructuralComparison` and `KqpPreCboPlanIntegration`. They cover allowed
+ID/position changes, changed literals/types/parameters/bindings, ordering, root
+identity, missing captures and serialization failures. Integration checks compile
+reads, sorts and aggregates through both frontends and require native selection;
+additional baseline checks cover writes, windows and parameter sources. The integration test also checks
 that a redundant nested sort is removed before capture while a top-level sort is
 preserved.
 
@@ -114,3 +135,129 @@ included when their SQL explains successfully. Performance-only repetitions and
 optimizer-setting variants of the same schema/query pair do not duplicate inputs.
 No rows are loaded. The original result/plan assertions and benchmark statistics
 are not copied.
+
+## Controlled frontend import
+
+The imported frontend lives in `ydb/core/kqp/host/new_parser`: default and ANSI
+ANTLR parsers, the owning AST (`TScriptAST`, `TypeSyntax`), name resolution,
+YQL scalar lowering/type annotation and direct RBO lowering. Host integration
+loads metadata and explicitly retries unsupported constructs through the legacy
+frontend. Syntax, name-resolution and type errors remain diagnostics.
+
+The import retains this branch's optimizer and snapshot infrastructure. It does
+not bring over the prototype's lazy-provider, physical-optimizer or compilation
+performance refactors. Native execution respects the branch's row-table, DML and multi-statement fallback
+policies, and falls back for virtual generated columns and MIN_BY/MAX_BY traits
+not supported by this branch's RBO.
+
+The imported phase tests are in `ydb/core/kqp/host/ut`. Focused native RBO,
+parameter, write, pragma and fallback tests are in `new_parser/fallback`. POC
+workload-counter tests and physical-optimizer feature tests are not imported;
+their SQL inputs remain in this corpus. This avoids bringing in unrelated
+optimizer changes just to satisfy prototype-specific runtime assertions.
+
+## Initial port validation
+
+The 2026-12-08 run on base commit `d07f621e63070831c16e51688c3adeb192f45362`
+completed all 395 fixtures / 3,257 schema-query pairs with no EXPLAIN failures
+or timeouts. It reported 1,610 native matches, 1,079 mismatches and 568 fallback
+statuses. One mismatch records a native-to-legacy retry with a different capture
+count, so the total number of queries that used fallback is 569. Fallback does
+not establish native equivalence.
+
+All 166 imported phase/fallback tests and all 15 focused comparator/integration
+tests passed, including the native column-table aggregate regression. The full
+corpus target remains failing: 171 tests passed and 239 failed, including those
+15 focused tests in the passing count. No mismatch is suppressed or marked as
+an expected failure.
+
+The differences include scalar expression shape, expression reference/sharing
+patterns, write options, result-column metadata, limit ordering and window
+definitions. They require individual investigation: a mismatch is not by itself
+proof of different query results, and the comparator conservatively preserves
+field presence and computational sharing. The default-off flag keeps this
+initial import separate from production frontend selection while the corpus
+provides regression coverage for subsequent compatibility fixes.
+
+## Compatibility-fix validation
+
+The full runs on 2026-12-08 completed all 395 fixtures / 3,257 schema-query
+pairs with no EXPLAIN failures or timeouts:
+
+| Outcome | Initial import | After native compatibility fixes | After legacy fixes and gap reporting |
+| --- | ---: | ---: | ---: |
+| Native plan matches | 1,610 | 2,673 | 2,676 |
+| Frontend fallback statuses | 568 | 569 | 570 |
+| Capture-gap statuses | 0 | 0 | 11 |
+| Mismatches | 1,079 | 15 | 0 |
+
+The native compatibility run passed all 174 parser phase/fallback tests. The
+latest plan-only run passes **all 408 tests: 395 corpus fixtures and 13 focused
+comparator/integration checks**, including nullable UNION and FULL JOIN.
+The same 12 missing-capture cases remain visible: 11 have `gap` status and one
+has `frontend_fallback` status with the capture gap recorded alongside it.
+There are no structural mismatches. Neither gaps nor fallback count as native
+equivalence. There are no expected-failure annotations or query-specific
+mismatch suppressions.
+
+Reproduce the plan-equivalence validation with:
+
+```bash
+./ya make --build relwithdebinfo -tA ydb/core/kqp/ut/new_parser/corpus -F 'KqpParserCorpus::*' -F 'KqpPreCboPlanComparison::*' -F 'KqpPreCboStructuralComparison::*' -F '*NativeAndLegacyPreCboPlans*' 2>&1 | tail -n 60
+```
+
+The fixes align native scalar expression shapes and sharing, projection and
+aggregate boundaries, window inputs/frames, column ordering, set-operation
+coercions, subquery bindings, and write contracts with the existing pipeline.
+Scalar sharing uses the existing YQL CSEE on typed lambdas, preserving resolved
+input bindings. Validated table descriptors are cached within a compilation.
+
+Relational sharing also stays within a compilation. Its structural key includes
+validated table/schema identities, output names/types, settings represented in
+the typed tree, and scalar expressions with explicit input-slot mappings. Hashes
+only select candidates; full key equality is required. Equivalent deterministic,
+uncorrelated read producers use the existing `TReplicate` hub with fresh consumer
+bindings. Writes, volatile/unknown UDF calls, correlated queries, LIMIT/OFFSET,
+windows, grouping sets, and compound-query roots are excluded from this cache.
+Uncorrelated scalar, EXISTS, and IN subqueries can participate in an enclosing
+query's key; IN includes its lookup expression. Independent sublink producers
+remain local to their expressions. Repeated aliases of an already shared named
+producer preserve the mapping from visible columns to producer slots.
+
+Regression coverage checks identical aggregates, different predicates/types/
+schema versions/settings, self-join and swapped-alias bindings, volatile and
+correlated queries, scalar subqueries, and IN lookup expressions. The comparator
+was not changed during these compatibility fixes.
+
+### Remaining corpus differences
+
+Twelve cases have no legacy pre-CBO capture and one candidate capture. They are
+reported as non-failing coverage gaps because plan equivalence cannot be established:
+
+| Query group (paths under `data/queries`) | Cases |
+| --- | ---: |
+| `fallback/KqpRboYql_QualifiedStarSubqueryFallsBackToYqlOptimizer_001.sql` | 1 |
+| `fallback/KqpRboYql_SemiJoinFallbackWithStats_Profile_001.sql` | 1 |
+| `physical/KqpRboYql_ShuffleEliminationRightJoinAliasReproducer_001.sql` | 1 |
+| `workloads/KqpRboYql_ClickBench_YQL_{006,016,020,026}.sql` | 4 |
+| `native/KqpNewYqlRboLowering_SemiCrossAndOuterJoinKinds_{003,004,005}.sql` | 3 |
+| `native/KqpNewYqlRboLowering_SetProjectionOrderSurvivesTypeRecomputation_{001,004}.sql` | 2 |
+
+### Resolved legacy plan differences
+
+- `effects/KqpRboYql_InsertSelectColumnOrder_Distinct_{002,008}.sql`: the
+  legacy INSERT wrapper moved ORDER BY outside the source SELECT but left its
+  top-level LIMIT/OFFSET inside. Extraction now moves LIMIT/OFFSET with ORDER BY,
+  preserving sort-before-limit order in the pre-CBO plan.
+- `physical/KqpRboYql_PushFilterThroughUnionAll_007.sql`: legacy set-operation
+  conversion widened non-nullable inputs only for immediate Map producers.
+  It now adds the same edge-local nullable conversion for nested UNIONs and
+  other producers, without mutating shared producer bindings.
+
+All three cases now match through the unchanged comparator. The focused run
+passes both affected fixtures (10 schema-query pairs) and the strict
+integration test. The separate FULL JOIN star-projection fix from
+[PR #62267](https://github.com/ydb-platform/ydb/pull/62267) was cherry-picked as
+`8d766081788cc64cbdc1fb5da43e2fdffd5cc669`; its plan comparison also passes.
+Validation for these changes uses plan equivalence; no execution-test additions
+are included. `EnableNewYqlParser` remains disabled by default.

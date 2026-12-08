@@ -32,6 +32,7 @@ class TKqpPhyQuery;
 namespace NKikimr::NKqp {
 
 class IRBOPlanObserver;
+struct TNativeQuery;
 
 struct TKqlTransformContext : TThrRefBase {
     TKqlTransformContext(const TIntrusivePtr<NYql::TKikimrConfiguration>& config, TIntrusivePtr<NYql::TKikimrQueryContext> queryCtx,
@@ -52,6 +53,11 @@ struct TKqlTransformContext : TThrRefBase {
     std::optional<TString> PreCboSnapshot;
     TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
     std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
+
+    // Frontend input survives runner output resets and owns its RBO roots.
+    std::shared_ptr<TNativeQuery> NativeQuery;
+    TMaybe<bool> FrontendKeepInCache;
+    TMaybe<TString> FrontendCommandTag;
 
     void Reset();
 };

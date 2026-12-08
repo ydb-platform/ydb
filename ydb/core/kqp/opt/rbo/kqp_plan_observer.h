@@ -15,6 +15,11 @@ namespace NKikimr::NKqp {
 class IRBOPlanObserver {
 public:
     virtual ~IRBOPlanObserver() = default;
+    // Report frontend selection separately: a successful fallback is not native coverage.
+    virtual void OnFrontendSelected(bool native, TStringBuf fallbackReason = {}) noexcept {
+        (void)native;
+        (void)fallbackReason;
+    }
     virtual void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot& plan) noexcept = 0;
     virtual void OnPlanSerializationFailed(TStringBuf error) noexcept = 0;
 };

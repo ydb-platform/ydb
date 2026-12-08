@@ -1080,7 +1080,9 @@ public:
 
     TMaybe<TNodePtr> ExtractLimit() {
         YQL_ENSURE(!SetItems.empty());
-        if (1 < SetItems.size()) {
+        // FinalizeOnly keeps ORDER BY on the set item, but moves LIMIT to
+        // the SELECT. Extract both when wrapping it as a table expression.
+        if (Limit || 1 < SetItems.size()) {
             return std::exchange(Limit, Nothing());
         }
         return GetSingleSetItem().ExtractLimit();
@@ -1088,7 +1090,7 @@ public:
 
     TMaybe<TNodePtr> ExtractOffset() {
         YQL_ENSURE(!SetItems.empty());
-        if (1 < SetItems.size()) {
+        if (Offset || 1 < SetItems.size()) {
             return std::exchange(Offset, Nothing());
         }
         return GetSingleSetItem().ExtractOffset();

@@ -117,11 +117,6 @@ class TUploadRowsBase : public TActorBootstrapped<TUploadRowsBase<DerivedActivit
     using TBase = TActorBootstrapped<TUploadRowsBase<DerivedActivityType>>;
     using TThis = typename TBase::TThis;
 
-    enum class ETableResolve : ui64 {
-        Initial,
-        AfterPlacement,
-    };
-
     enum class EWakeupTags : ui64 {
         Timeout,
         Retry
@@ -243,7 +238,10 @@ public:
     void Bootstrap(const NActors::TActorContext& ctx) {
         StartTime = TAppData::TimeProvider->Now();
         OnBeforeStart(ctx);
-        ResolveTable(GetTable(), ETableResolve::Initial, ctx);
+        AuditContextStart();
+        TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
+            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+        ResolveTable(GetTable(), ctx);
     }
 
     void Die(const NActors::TActorContext& ctx) override {
@@ -727,15 +725,11 @@ private:
         return res;
     }
 
-    void ResolveTable(const TString& table, ETableResolve phase, const NActors::TActorContext& ctx) {
+    void ResolveTable(const TString& table, const NActors::TActorContext& ctx) {
         // TODO: check all params;
         // Cerr << *Request->GetProtoRequest() << Endl;
 
         Span && Span.Event("ResolveTable", {{"table", table}});
-
-        if (phase == ETableResolve::Initial) {
-            AuditContextStart();
-        }
 
         TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request(new NSchemeCache::TSchemeCacheNavigate());
         request->DatabaseName = GetDatabase();
@@ -750,12 +744,7 @@ private:
         entry.SyncVersion = true;
         entry.ShowPrivatePath = AllowWriteToPrivateTable;
         request->ResultSet.emplace_back(entry);
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, static_cast<ui64>(phase), Span.GetTraceId());
-
-        if (phase == ETableResolve::Initial) {
-            TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
-        }
+        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveTable);
     }
@@ -802,7 +791,7 @@ private:
             return ReplyWithError(entry.Status, ctx);
         }
 
-        if (ev->Cookie == static_cast<ui64>(ETableResolve::AfterPlacement)) {
+        if (WorkloadManager.IsAdmitted()) {
             // Admission resumed. The prepared upload schema belongs to the original table version.
             if (entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
                 return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
@@ -846,17 +835,17 @@ private:
             }
         }
 
-        auto result = WorkloadManager.StartBulkUpsert(ctx, {
+        auto error = WorkloadManager.StartBulkUpsert(ctx, {
             .Database = GetDatabase(),
             .Domain = entry.DomainInfo.Get(),
             .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
             .CheckAccess = [this](TString& error) { return CheckAccess(error); },
             .Span = Span,
         });
-        if (const auto* error = std::get_if<TUploadStatus>(&result)) {
+        if (error) {
             return ReplyWithError(*error, ctx);
         }
-        if (std::get<TUploadWorkloadManager::EAction>(result) == TUploadWorkloadManager::EAction::Wait) {
+        if (WorkloadManager.IsWaiting()) {
             TBase::Become(&TThis::StateWaitWorkloadManagerAdmission);
             return;
         }
@@ -876,18 +865,13 @@ private:
             return ReplyWithResult(response.Status, ctx);
         }
 
-        ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
+        ResolveTable(GetTable(), ctx);
     }
 
     void HandleWorkloadManagerUndelivered(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
-        if (ev->Get()->SourceType != NWorkloadManager::TWorkloadManagerEvents::EvPlaceRequestIntoPool) {
-            return;
+        if (WorkloadManager.OnUndelivered(*ev->Get(), ctx)) {
+            ResolveTable(GetTable(), ctx);
         }
-
-        YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Workload manager admission request was not delivered",
-            {"logPrefix", LogPrefix()}, {"poolId", WorkloadManager.GetContext().PoolId});
-        WorkloadManager.ContinueWithoutPool();
-        ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
     }
 
     void ContinueAfterResolve(const TActorContext& ctx) {

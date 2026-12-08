@@ -29,6 +29,15 @@ void SetLogPriorities(TTestBasicRuntime &runtime) {
 
 Y_UNIT_TEST_SUITE(DSProxyCounters) {
 
+Y_UNIT_TEST(CountThroughputWithLimitedMonitoring) {
+    auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    auto nodeMon = MakeIntrusive<TDsProxyNodeMon>(counters, true);
+    auto mon = MakeIntrusive<TBlobStorageGroupProxyMon>(counters, counters, counters, nullptr, nodeMon, true);
+
+    mon->CountThroughput(NKikimrBlobStorage::TabletLog, 256);
+    UNIT_ASSERT(!counters->FindSubgroup("subsystem", "throughput"));
+}
+
 Y_UNIT_TEST(MultiGetByteCountsAboveFourGiB) {
     constexpr ui32 blobSize = 1 << 20;
     constexpr ui32 count = 4097;

@@ -582,33 +582,34 @@ size_t BuildTableDescribe(
         }
     }
 
+    auto& partitionElems = opts.ReturnRangeKey
+        ? tableInfo.PreserializedTablePartitionsElems
+        : tableInfo.PreserializedTablePartitionsNoKeysElems;
+    auto& partitionCompact = opts.ReturnRangeKey
+        ? tableInfo.PreserializedTablePartitionsCompact
+        : tableInfo.PreserializedTablePartitionsNoKeysCompact;
     if (opts.ReturnPartitioning && partitionsCount) {
         // shard tablet-ids with/without range keys
-        auto& elems = opts.ReturnRangeKey
-            ? tableInfo.PreserializedTablePartitionsElems
-            : tableInfo.PreserializedTablePartitionsNoKeysElems;
-        auto& compact = opts.ReturnRangeKey
-            ? tableInfo.PreserializedTablePartitionsCompact
-            : tableInfo.PreserializedTablePartitionsNoKeysCompact;
         // A valid compact (built since the last mutation, which always clears
         // it) implies every entry is present: pass 1 shrinks to its size
-        if (!compact.empty() && elems.size() == partitionsCount) {
-            partitionsSize = compact.size();
+        if (!partitionCompact.Framed.empty() && partitionElems.size() == partitionsCount) {
+            partitionsSize = partitionCompact.Body().size();
         } else {
-            if (elems.size() != partitionsCount) {
-                elems.clear();
-                elems.resize(partitionsCount);
+            if (partitionElems.size() != partitionsCount) {
+                partitionElems.clear();
+                partitionElems.resize(partitionsCount);
+                partitionCompact.clear();
             }
             // Clear() retains one cleared element, so bulk rebuilds do not allocate per element
             NKikimrSchemeOp::TPathDescription partitionWrap;
             for (size_t i = 0; i < partitionsCount; ++i) {
-                TString& entry = elems[i];
+                TString& entry = partitionElems[i];
                 if (entry.empty()) {
                     BuildTablePartitionElem(
                         *tableInfo.GetPartitions()[i], shardInfos, opts.ReturnRangeKey,
                         !opts.CreateFinished, partitionWrap, entry
                     );
-                    compact.clear();
+                    partitionCompact.clear();
                 }
                 partitionsSize += entry.size();
             }
@@ -657,7 +658,22 @@ size_t BuildTableDescribe(
     // (ascending order asserted by DescribeWireNumbers), byte-exact with one fill.
     const bool hasTableBlock = tableBlockSize > 0;
     const size_t contentSize = tableBlockSize + partitionsSize + statsSize + metricsSize;
-    if (contentSize) {
+    // In-flux tables clear their caches after every describe.
+    const bool useCompact = opts.CreateFinished;
+    if (useCompact && partitionsSize && partitionCompact.Framed.empty()) {
+        const auto& numbers = DescribeWireNumbers();
+        partitionCompact.Framed.reserve(
+            SectionHeaderLen(numbers.ResultPathDescription, partitionsSize) + partitionsSize);
+        AppendSectionHeader(partitionCompact.Framed, numbers.ResultPathDescription, partitionsSize);
+        partitionCompact.HeaderSize = partitionCompact.Framed.size();
+        for (const auto& entry : partitionElems) {
+            partitionCompact.Framed += entry;
+        }
+    }
+
+    if (useCompact && partitionsSize && contentSize == partitionsSize && result.PreSerializedData.empty()) {
+        result.PreSerializedData = partitionCompact.Framed;
+    } else if (contentSize) {
         const auto& numbers = DescribeWireNumbers();
         const size_t tableHeaderLen = hasTableBlock ? SectionHeaderLen(numbers.PdTable, tableBlockSize) : 0;
         const size_t pdContentSize = tableHeaderLen + contentSize;
@@ -667,10 +683,6 @@ size_t BuildTableDescribe(
             + pdContentSize
         );
         AppendSectionHeader(result.PreSerializedData, numbers.ResultPathDescription, pdContentSize);
-        // In-flux tables self-clear their caches after every describe, so a
-        // compact would be built and immediately discarded - append the
-        // entries directly instead
-        const bool useCompact = opts.CreateFinished;
         if (hasTableBlock) {
             AppendSectionHeader(result.PreSerializedData, numbers.PdTable, tableBlockSize);
             auto& elems = tableInfo.PreserializedTableSplitBoundariesElems;
@@ -691,24 +703,12 @@ size_t BuildTableDescribe(
             }
         }
         if (partitionsSize) {
-            auto& elems = opts.ReturnRangeKey
-                ? tableInfo.PreserializedTablePartitionsElems
-                : tableInfo.PreserializedTablePartitionsNoKeysElems;
-            auto& compact = opts.ReturnRangeKey
-                ? tableInfo.PreserializedTablePartitionsCompact
-                : tableInfo.PreserializedTablePartitionsNoKeysCompact;
-            if (useCompact && compact.size() == partitionsSize) {
-                result.PreSerializedData += compact;
-            } else if (useCompact) {
-                compact.clear();
-                compact.reserve(partitionsSize);
-                for (size_t i = 0; i < partitionsCount; ++i) {
-                    compact += elems[i];
-                }
-                result.PreSerializedData += compact;
+            if (useCompact) {
+                const auto partitions = partitionCompact.Body();
+                result.PreSerializedData.append(partitions.data(), partitions.size());
             } else {
-                for (size_t i = 0; i < partitionsCount; ++i) {
-                    result.PreSerializedData += elems[i];
+                for (const auto& entry : partitionElems) {
+                    result.PreSerializedData += entry;
                 }
             }
         }

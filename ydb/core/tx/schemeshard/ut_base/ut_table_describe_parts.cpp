@@ -177,6 +177,50 @@ TTableDescribeOptions AllOptions(bool returnRangeKey) {
 // equal to a message built by a single full fill, and the spliced payload must
 // be byte-equal to that single fill's conventional serialization.
 Y_UNIT_TEST_SUITE(TTableDescribeWireEquivalence) {
+    Y_UNIT_TEST(PartitionOnlyPublicationKeepsPendingDescriptions) {
+        for (const bool returnRangeKey : {true, false}) {
+            auto info = MakeTestTable(3);
+            auto shards = MakeShardInfos(3);
+            const TTableDescribeOptions options{
+                .CreateFinished = true,
+                .ReturnPartitioning = true,
+                .ReturnRangeKey = returnRangeKey,
+            };
+
+            TEvSchemeShard::TEvDescribeSchemeResultBuilder pending("/Root/table", TPathId(1, 10));
+            BuildTableDescribe(pending, *info, shards, options);
+            const auto oldPrefix = MakePreSerializedByteReference(*info, shards, options);
+            UNIT_ASSERT_VALUES_EQUAL(pending.PreSerializedData, oldPrefix);
+            UNIT_ASSERT_VALUES_EQUAL(pending.Record.GetPathDescription().GetTableStats().GetRowCount(), 0);
+
+            TPartitionStats stats;
+            stats.SeqNo = TMessageSeqNo{1, 0};
+            stats.RowCount = 42;
+            TDiskSpaceUsageDelta delta;
+            info->UpdateShardStats(&delta, TShardIdx(1, 0), stats, TInstant::Zero());
+            TEvSchemeShard::TEvDescribeSchemeResultBuilder updated("/Root/table", TPathId(1, 10));
+            BuildTableDescribe(updated, *info, shards, options);
+            UNIT_ASSERT_VALUES_EQUAL(updated.PreSerializedData, oldPrefix);
+            UNIT_ASSERT_VALUES_EQUAL(updated.GetRecord().GetPathDescription().GetTableStats().GetRowCount(), 42);
+            UNIT_ASSERT_VALUES_EQUAL(pending.Record.GetPathDescription().GetTableStats().GetRowCount(), 0);
+
+            TVector<TTableShardInfo> moved;
+            for (const auto* partition : info->GetPartitions()) {
+                moved.push_back(*partition);
+            }
+            DoSwap(moved[0], moved[1]);
+            info->MovePartitioning(std::move(moved));
+
+            const auto newPrefix = MakePreSerializedByteReference(*info, shards, options);
+            UNIT_ASSERT_UNEQUAL(oldPrefix, newPrefix);
+            UNIT_ASSERT_VALUES_EQUAL(DescribePreSerialized(*info, shards, options), newPrefix);
+            UNIT_ASSERT_VALUES_EQUAL(pending.PreSerializedData, oldPrefix);
+            const auto oldPath = ParsePathDescription(oldPrefix);
+            AssertSameRepeated(pending.GetRecord().GetPathDescription().GetTablePartitions(),
+                oldPath.GetTablePartitions());
+        }
+    }
+
     // Counts cover the varint/tag edge cases of the element encoding
     Y_UNIT_TEST(PartitionsBoundariesAndStats) {
         for (const bool returnRangeKey : {true, false}) {

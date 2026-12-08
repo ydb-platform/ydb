@@ -1064,8 +1064,24 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
     // any mutation; lets a warm describe append the whole section in one bulk
     // copy instead of per entry. Cleared by every mutation path, so a stale
     // compact cannot match the section size (the validity token at use).
-    TString PreserializedTablePartitionsCompact;
-    TString PreserializedTablePartitionsNoKeysCompact;
+    struct TPreserializedPartitions {
+        // A complete PathDescription field containing only TablePartitions.
+        // A partition-only result can share these bytes until it is destroyed.
+        TString Framed;
+        size_t HeaderSize = 0;
+
+        TStringBuf Body() const {
+            return TStringBuf(Framed).SubStr(HeaderSize);
+        }
+
+        void clear() {
+            Framed.clear();
+            HeaderSize = 0;
+        }
+    };
+
+    TPreserializedPartitions PreserializedTablePartitionsCompact;
+    TPreserializedPartitions PreserializedTablePartitionsNoKeysCompact;
     TString PreserializedTableSplitBoundariesCompact;
     // Positional twin of the caches above, for TablePartitionStats/Metrics.
     // Renewed eagerly on leader stats reports (RenewShardStatsElems); not on

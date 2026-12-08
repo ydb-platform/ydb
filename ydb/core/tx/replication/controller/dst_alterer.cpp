@@ -44,15 +44,20 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         TxId = ev->Get()->TxId;
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (Kind == TReplication::ETargetKind::Topic) {
-            auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPathId);
-            if (Switchover && DesiredState == TReplication::EState::Ready) {
-                describe->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
-            }
-            Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId));
-            Become(&TThis::StateDescribeTopic);
+            DescribeTopic(false);
         } else {
             AlterDst();
         }
+    }
+
+    void DescribeTopic(bool checkOwnership) {
+        CheckingTopicOwnership = checkOwnership;
+        auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPathId);
+        if (checkOwnership) {
+            describe->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
+        }
+        Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId));
+        Become(&TThis::StateDescribeTopic);
     }
 
     STATEFN(StateDescribeTopic) {
@@ -88,6 +93,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
         if (!owned) {
             if (startMirror) {
+                if (detached && !owner.empty() && !CheckingTopicOwnership) {
+                    return DescribeTopic(true);
+                }
+
                 // Older non-cascade drops left a consumer behind. A paused owner has the
                 // same config, but still has its own destination mapping in SchemeShard.
                 const bool soleTarget = desc.HasSoleTopicReplication()
@@ -382,6 +391,7 @@ private:
 
     ui64 TxId = 0;
     bool WaitingForCompletion = false;
+    bool CheckingTopicOwnership = false;
     TActorId PipeCache;
     TString AlterError;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

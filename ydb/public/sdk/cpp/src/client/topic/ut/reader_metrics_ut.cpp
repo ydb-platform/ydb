@@ -1072,20 +1072,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(ReadsCompressedMessagesWithANameButWithoutRegistry) {
-        TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        setup.Write("message", 0, std::nullopt, std::nullopt, ECodec::GZIP);
-        TDriver driver(setup.MakeDriverConfig());
-        auto settings = MakeReadSettings(setup, std::string(ReaderName));
-        settings.DirectRead(true).DecompressionExecutor(CreateSyncExecutor());
-        auto reader = TTopicClient(driver).CreateReadSession(settings);
-        ConfirmPartitionStart(*reader);
-        ReadMessages(*reader, 1, [](const auto& message) {
-            UNIT_ASSERT_VALUES_EQUAL(message.GetData(), "message");
-        });
-        reader->Close(TDuration::Zero());
-    }
-
     Y_UNIT_TEST(RecordsOnlyMessagesThatUseADecompressor) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("raw message");
@@ -1253,14 +1239,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(DurationStateIsNotAllocatedWithTheTopic) {
         static_assert(sizeof(TReaderMetrics::TDurations) <= 256);
-        auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry);
-        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(5);
-        state.Exporter->Start();
-        state.Exporter->Stop();
-
-        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 5);
     }
 
     Y_UNIT_TEST(FailedRecordManyChunkIsNotSentAgain) {

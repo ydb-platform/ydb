@@ -1364,7 +1364,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         }), 1);
     }
 
-    Y_UNIT_TEST(CodecLookupErrorIsCountedWithLazyTaskState) {
+    Y_UNIT_TEST(CodecLookupErrorIsCounted) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 0);

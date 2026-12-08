@@ -1557,8 +1557,12 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         const auto decompression = CreateSyncManagedExecutor();
         TMockedTopicReader reader({}, [&](NTopic::TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
         reader.StartPartition(1, "TestTopic", 0);
-        // The header announces 10 records, but the records are cut off: the batch fails to decompress.
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10).substr(0, 65)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        // The header announces 10 records and a length that ends with the blob, but the records are cut off after
+        // their count: the batch fails to decompress.
+        auto corrupt = KafkaBatch(10).substr(0, 65);
+        corrupt[8] = corrupt[9] = corrupt[10] = 0;
+        corrupt[11] = 65 - 12; // BatchLength
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, corrupt}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
         UNIT_ASSERT(WaitBuffered(reader, 11));
         decompression->RunAllTasks();
         UNIT_ASSERT(WaitBuffered(reader, 2));

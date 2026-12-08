@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -37,9 +38,8 @@ public:
     // Once per handled event or GetEvent(s) call, outside every SDK lock.
     template <class TAccumulator>
     void ReleaseDelivered(const TAccumulator& accumulator) noexcept;
-    // Decompression thread: a blob whose Kafka header announced `announced` records failed to decompress and is
-    // delivered as one message.
-    void DropUndecoded(const void* response, std::uint64_t announced) noexcept;
+    // Decompression thread: a blob of `codec` failed to decompress and is delivered as one message.
+    void DropUndecoded(const void* response, int codec, const std::string& blob) noexcept;
     // Any thread: the response object is destroyed.
     void Release(const void* response) noexcept;
     void Clear() noexcept;
@@ -64,6 +64,9 @@ private:
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
 
+    // The records the receipt counted for one blob, as GetReadMessageCount does, but without the copy of the blob
+    // that NKafka::ReadKafkaBatchHeader makes. A legacy Kafka batch (magic 0 or 1) counts as 1 here.
+    static std::uint64_t AnnouncedRecords(int codec, const std::string& blob) noexcept;
     bool TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept;
     void Erase(TReceiptsByResponse::iterator receipt) noexcept;
     bool Export(size_t& budget, bool final) override;
@@ -100,10 +103,9 @@ void TReaderBufferMetrics::Receive(const TInfo& info, TClock::time_point receive
         if (kafka) {
             try {
                 blobEnds.push_back(0);
-                for (int batch = 0; batch < batches.size(); ++batch) {
-                    for (int message = 0; message < batches[batch].message_data_size(); ++message) {
-                        blobEnds.push_back(blobEnds.back() + info.GetPreparedMessageCount(
-                            static_cast<std::size_t>(batch), static_cast<std::size_t>(message)));
+                for (const auto& batch : batches) {
+                    for (const auto& message : batch.message_data()) {
+                        blobEnds.push_back(blobEnds.back() + AnnouncedRecords(batch.codec(), message.data()));
                     }
                 }
             } catch (...) {

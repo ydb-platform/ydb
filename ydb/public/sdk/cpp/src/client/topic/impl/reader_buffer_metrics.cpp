@@ -63,7 +63,27 @@ bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std
     return taken != 0;
 }
 
-void TReaderBufferMetrics::DropUndecoded(const void* response, std::uint64_t announced) noexcept {
+std::uint64_t TReaderBufferMetrics::AnnouncedRecords(int codec, const std::string& blob) noexcept {
+    // A v2 batch starts with BaseOffset (8 bytes) and BatchLength (4); the 49 bytes from PartitionLeaderEpoch to
+    // RecordsCount follow, with Magic at 16 and RecordsCount at 57. The terms are those of ReadKafkaBatchHeader.
+    if (codec != Ydb::Topic::CODEC_KAFKA_BATCH || blob.size() < 61 || static_cast<std::uint8_t>(blob[16]) < 2) {
+        return 1;
+    }
+    const auto int32 = [&blob](std::size_t at) {
+        std::uint32_t value = 0;
+        for (std::size_t i = at; i < at + 4; ++i) {
+            value = value << 8 | std::uint32_t{static_cast<std::uint8_t>(blob[i])};
+        }
+        return static_cast<std::int32_t>(value);
+    };
+    const auto length = int32(8);
+    const auto records = int32(57);
+    return length >= 49 && static_cast<std::size_t>(length) <= blob.size() - 12 && records >= 0
+        ? static_cast<std::uint64_t>(records) : 1;
+}
+
+void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const std::string& blob) noexcept {
+    const auto announced = AnnouncedRecords(codec, blob);
     if (announced <= 1) {
         return; // not a Kafka batch, or its header was unreadable and the receipt counted 1
     }

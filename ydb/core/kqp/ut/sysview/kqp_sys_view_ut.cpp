@@ -116,6 +116,7 @@ std::unordered_map<std::string, std::unordered_set<std::string>> ParseCompileCac
     TCompileCacheAggregateResult RunCompileCacheWarmupAggregate(TTestActorRuntime& runtime, const TString& predicate) {
         // Use the same internal ScanQuery entry point and system token as TFetchTruncatedCountActor.
         const TString query = TStringBuilder()
+            << "PRAGMA AnsiInForEmptyOrNullableItemsCollections; "
             << "SELECT SUM(CASE WHEN IsTruncated = true THEN 1 ELSE 0 END) AS TruncatedCount,"
             << " SUM(CASE WHEN QueryType IS NULL OR QueryType = '' THEN 1 ELSE 0 END) AS EmptyQueryTypeCount"
             << " FROM `/Root/.sys/compile_cache_queries` WHERE AccessCount > 0 AND " << predicate;
@@ -1515,10 +1516,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     << (empty ? TString("__missing_peer_warning_probe__") : probe) << "'";
                 auto checkResult = [&](const auto& result) {
                     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                    const auto issues = IssuesWithoutRboFallback(result.GetIssues());
                     if (failPeer) {
-                        AssertCompileCacheScanWarning(result.GetIssues(), deadNodeId);
+                        AssertCompileCacheScanWarning(issues, deadNodeId);
                     } else {
-                        UNIT_ASSERT_C(result.GetIssues().Empty(), result.GetIssues().ToString());
+                        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
                     }
                     TResultSetParser parser(result.GetResultSet(0));
                     if (!empty) {
@@ -1559,8 +1561,9 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     return count;
                 }
                 UNIT_ASSERT_C(part.IsSuccess(), part.GetIssues().ToString());
-                if (!part.GetIssues().Empty()) {
-                    AssertCompileCacheScanWarning(part.GetIssues(), deadNodeId);
+                const auto issues = IssuesWithoutRboFallback(part.GetIssues());
+                if (!issues.Empty()) {
+                    AssertCompileCacheScanWarning(issues, deadNodeId);
                     ++count;
                 }
                 if (part.HasResultSet()) {
@@ -1636,9 +1639,9 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 const auto result = RunCompileCacheWarmupAggregate(runtime,
                     TStringBuilder() << nodePredicate << " AND Query = '"
                         << (empty ? TString("__missing_compile_cache_aggregate_probe__") : probe) << "'");
-                UNIT_ASSERT_C(failedRequests > requestsBefore, "One of the selected peers must fail after discovery");
                 AssertCompileCacheAggregate(result, empty ? std::nullopt : std::optional<i64>(0));
-                AssertCompileCacheScanWarning(result.Issues, deadNodeId);
+                UNIT_ASSERT_C(failedRequests > requestsBefore, "One of the selected peers must fail after discovery");
+                AssertCompileCacheScanWarning(IssuesWithoutRboFallback(result.Issues), deadNodeId);
                 UNIT_ASSERT_C(deliveredWarnings > warningsBefore,
                     "The compute actor must receive a partial scan warning");
             }
@@ -1667,6 +1670,10 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const TString probe = "composite_range_probe";
+        const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+            [&](TEvKqp::TEvListProxyNodesResponse::TPtr& ev) {
+                ev->Get()->ProxyNodes = {runtime.GetNodeId(0), runtime.GetNodeId(1), runtime.GetNodeId(2)};
+            });
 
         // Fill every node's cache deterministically, bypassing SDK session balancing.
         for (ui32 nodeIndex = 0; nodeIndex < 3; ++nodeIndex) {

@@ -1352,6 +1352,9 @@ public:
                 result.StoragePoolId = rowset.template GetValue<T::StoragePoolId>();
                 if (rowset.template HaveValue<T::TypeCol>()) {
                     result.Type = rowset.template GetValue<T::TypeCol>();
+                    // A newer version may have stored a device type this binary does not know: the branch matches
+                    // no disk, but its row is kept and can still be deleted by its key.
+                    result.IsUnsupported = !NKikimrBlobStorage::EPDiskType_IsValid(*result.Type);
                 }
                 if (rowset.template HaveValue<T::SharedWithOs>()) {
                     result.SharedWithOs = rowset.template GetValue<T::SharedWithOs>();

@@ -18,17 +18,34 @@ static bool HasUnknownFieldsRecursive(const NProtoBuf::Message& msg) {
     std::vector<const NProtoBuf::FieldDescriptor*> fields;
     reflection->ListFields(msg, &fields);
     for (const auto* field : fields) {
-        if (field->cpp_type() != NProtoBuf::FieldDescriptor::CPPTYPE_MESSAGE) {
-            continue;
-        }
-        if (field->is_repeated()) {
-            for (int i = 0; i < reflection->FieldSize(msg, field); ++i) {
-                if (HasUnknownFieldsRecursive(reflection->GetRepeatedMessage(msg, field, i))) {
+        switch (field->cpp_type()) {
+            case NProtoBuf::FieldDescriptor::CPPTYPE_MESSAGE:
+                if (field->is_repeated()) {
+                    for (int i = 0; i < reflection->FieldSize(msg, field); ++i) {
+                        if (HasUnknownFieldsRecursive(reflection->GetRepeatedMessage(msg, field, i))) {
+                            return true;
+                        }
+                    }
+                } else if (HasUnknownFieldsRecursive(reflection->GetMessage(msg, field))) {
                     return true;
                 }
+                break;
+            case NProtoBuf::FieldDescriptor::CPPTYPE_ENUM: {
+                // proto3 keeps an enum value this binary does not know in the field itself, not in the unknown set.
+                const auto* type = field->enum_type();
+                if (field->is_repeated()) {
+                    for (int i = 0; i < reflection->FieldSize(msg, field); ++i) {
+                        if (!type->FindValueByNumber(reflection->GetRepeatedEnumValue(msg, field, i))) {
+                            return true;
+                        }
+                    }
+                } else if (!type->FindValueByNumber(reflection->GetEnumValue(msg, field))) {
+                    return true;
+                }
+                break;
             }
-        } else if (HasUnknownFieldsRecursive(reflection->GetMessage(msg, field))) {
-            return true;
+            default:
+                break;
         }
     }
     return false;

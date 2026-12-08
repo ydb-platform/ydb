@@ -393,6 +393,10 @@ message StoragePool {
     // Configuration item generation, used for optimistic concurrency control
     // in configuration updates.
     uint64 config_generation = 12;
+    // Set when the controller also stores PDisk filter branches that this API cannot
+    // represent; those branches are omitted from pdisk_filters. Such a branch matches
+    // no disk, so the listed filters still describe the disks the pool can use.
+    bool has_unsupported_pdisk_filters = 13;
 }
 
 // A cluster node as known to the storage controller.

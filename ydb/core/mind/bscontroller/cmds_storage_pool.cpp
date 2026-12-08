@@ -91,6 +91,10 @@ namespace NKikimr::NBsController {
         if (auto error = NKikimr::ValidateStoragePoolPileOverrides(config.GetBlobStorageConfig())) {
             return error;
         }
+        if (auto error = NKikimr::ValidateProposedStoragePoolPileOverrides(config.GetBlobStorageConfig(),
+                StorageConfig ? &StorageConfig->GetBlobStorageConfig() : nullptr)) {
+            return error;
+        }
         // this is a preflight check only: groups may change before the config gets committed, so the overrides are
         // checked again when BSC adopts them
         return CheckGroupsAgainstPileOverrides(config.GetBlobStorageConfig().GetStoragePoolPileOverrides());

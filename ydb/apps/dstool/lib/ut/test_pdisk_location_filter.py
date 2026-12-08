@@ -73,13 +73,16 @@ class TestPDiskLocationFilter(unittest.TestCase):
                 self.assertTrue(self.matches())
 
     def test_invalid_branches_do_not_match_or_hide_alternatives(self):
-        for variant in ('missing_type', 'duplicate_property', 'legacy_location'):
+        for variant in ('missing_type', 'duplicate_property', 'legacy_location', 'unknown_type'):
             with self.subTest(variant=variant):
                 self.setUp()
                 del self.pool.PDiskFilter[:]
                 invalid = self.pool.PDiskFilter.add()
                 if variant == 'missing_type':
                     invalid.Property.add(Kind=self.pdisk.Kind)
+                elif variant == 'unknown_type':
+                    invalid.Property.add(Type=100)  # A newer version's device type, reported for the disk as well.
+                    self.pdisk.Type = 100
                 elif variant == 'duplicate_property':
                     invalid.Property.add(Type=common.EPDiskType.ROT)
                     invalid.Property.add(Type=common.EPDiskType.ROT)
@@ -88,5 +91,7 @@ class TestPDiskLocationFilter(unittest.TestCase):
                     invalid.Property.add().Location.DataCenterNum = 1
                     self.location.DataCenterNum = 1
                 self.assertFalse(self.matches())  # The controller keeps this branch inactive.
+                if variant == 'unknown_type':
+                    self.pdisk.Type = common.EPDiskType.ROT  # A valid sibling can only match a known type.
                 self.pool.PDiskFilter.add().Property.add(Type=common.EPDiskType.ROT)
                 self.assertTrue(self.matches())

@@ -22,6 +22,13 @@ bool HasStoragePoolPileOverrides(const NKikimrConfig::TBlobStorageConfig& config
 
 std::optional<TString> ValidateStoragePoolPileOverrides(const NKikimrConfig::TBlobStorageConfig& config);
 
+// Proposal-time check only. An override filter with a constraint this binary cannot evaluate would match no disk,
+// and a dynamic pool filter without Type fails in the controller, so a new rule with either is rejected. A rule
+// carried over verbatim from the current config is accepted: a newer version may have committed it, and a committed
+// config is checked by ValidateStoragePoolPileOverrides alone so that it stays usable after a rollback.
+std::optional<TString> ValidateProposedStoragePoolPileOverrides(const NKikimrConfig::TBlobStorageConfig& proposed,
+    const NKikimrConfig::TBlobStorageConfig* current);
+
 void ApplyStoragePoolPileOverride(NKikimrBlobStorage::TDefineStoragePool& pool,
     const NKikimrBlobStorage::TStoragePoolPileOverride& rule);
 

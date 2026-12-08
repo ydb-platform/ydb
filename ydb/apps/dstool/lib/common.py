@@ -1091,6 +1091,8 @@ def pdisk_filter_is_supported(pdisk_filter):
         if name not in PDISK_FILTER_PROPERTIES or name in seen:
             return False
         seen.add(name)
+        if name == 'Type' and prop.Type not in EPDiskType.values():
+            return False  # A device type from a newer version; proto3 keeps it in the field, not in unknown fields.
         if name == 'Location' and any(prop.Location.HasField(field) for field in PDISK_FILTER_LEGACY_LOCATION_FIELDS):
             return False
     return 'Type' in seen

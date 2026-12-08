@@ -258,6 +258,65 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
         UNIT_ASSERT(f.V2Keys().empty());
     }
 
+    Y_UNIT_TEST(IdenticalSupportedEncodingsCollapseToTheLegacyRow) {
+        TFixture f;
+        f.Transaction([&] { f.Db.Materialize<Schema>(); });
+        NKikimrBlobStorage::TPDiskFilter proto;
+        proto.AddProperty()->SetType(NKikimrBlobStorage::ROT);
+        proto.AddProperty()->SetKind(7);
+        f.Update({}, {TFilter::Parse(7, 11, proto)}); // Legacy table.
+        f.InsertV2(proto.SerializeAsString()); // The same bytes in V2: the two rows read back as identical entries.
+        const auto loaded = f.Load(7, 11);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 2);
+        // Sending the entry back once or twice keeps a single row, the legacy one that pre-V2 builds can read.
+        for (const ui32 copies : {1u, 2u}) {
+            NKikimrBlobStorage::TDefineStoragePool command;
+            for (ui32 i = 0; i < copies; ++i) {
+                *command.AddPDiskFilter() = proto;
+            }
+            const auto edited = TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), &loaded);
+            UNIT_ASSERT_VALUES_EQUAL(edited.size(), 1);
+            UNIT_ASSERT(!edited.begin()->SerializedFilter);
+            UNIT_ASSERT(edited.begin()->MatchPDisk(TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 7).GetRaw(), {}, {}, {}));
+            f.Update(loaded, edited);
+            UNIT_ASSERT_VALUES_EQUAL(f.Count<TLegacyTable>(7, 11), 1);
+            UNIT_ASSERT(f.V2Keys().empty());
+            CheckFilters(f.Load(7, 11), edited);
+        }
+    }
+
+    Y_UNIT_TEST(UnknownDeviceTypesRemainInactive) {
+        TFixture f;
+        NKikimrBlobStorage::TPDiskFilter future;
+        future.AddProperty()->SetType(static_cast<NKikimrBlobStorage::EPDiskType>(101));
+        f.Transaction([&] {
+            f.Db.Materialize<Schema>();
+            // A newer version wrote a device type this binary does not know, into either table.
+            f.Db.Table<Schema::BoxStoragePoolPDiskFilter>().Key(7, 11, static_cast<NKikimrBlobStorage::EPDiskType>(100),
+                false, false, ui64(0)).Update();
+        });
+        f.InsertV2(future.SerializeAsString());
+        const auto loaded = f.Load(7, 11);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 2);
+        TPool pool;
+        pool.PDiskFilters = loaded;
+        UNIT_ASSERT(pool.GetMatchingFilters().empty());
+        NKikimrBlobStorage::TDefineStoragePool command;
+        for (const auto& filter : loaded) {
+            UNIT_ASSERT(filter.IsUnsupported);
+            UNIT_ASSERT(!filter.MatchPDisk(TPDiskCategory(NPDisk::DEVICE_TYPE_SSD, 0).GetRaw(), {}, {}, {}));
+            TBlobStorageController::Serialize(command.AddPDiskFilter(), filter);
+        }
+        // Stored rows survive an edit by their keys, but a request cannot introduce such a branch.
+        CheckFilters(TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), &loaded), loaded);
+        NKikimrBlobStorage::TDefineStoragePool fresh;
+        *fresh.AddPDiskFilter() = future;
+        UNIT_ASSERT_EXCEPTION(TPool::ParsePDiskFilters(7, 11, fresh.GetPDiskFilter(), nullptr), yexception);
+        f.Update(loaded, {});
+        UNIT_ASSERT_VALUES_EQUAL(f.Count<Schema::BoxStoragePoolPDiskFilter>(7, 11), 0);
+        UNIT_ASSERT(f.V2Keys().empty());
+    }
+
     Y_UNIT_TEST(LegacyReadAndWriteAfterUpgrade) {
         TFixture f;
         f.Transaction([&] {

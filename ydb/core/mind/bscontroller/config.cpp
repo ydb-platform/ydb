@@ -1546,14 +1546,22 @@ namespace NKikimr::NBsController {
             TPDiskFilters result;
             for (const auto& [bytes, request] : requested) {
                 if (const auto it = stored.find(bytes); it != stored.end()) {
-                    // A wire round trip can reorder unknown oneof alternatives. Reuse the original keys.
-                    // Several distinct keys may have the same wire response; never guess which one was removed.
-                    if (request.Count < it->second.size() && std::any_of(it->second.begin(), it->second.end(),
+                    const auto& encodings = it->second;
+                    if (std::any_of(encodings.begin(), encodings.end(),
                             [](const auto* filter) { return filter->IsUnsupported; })) {
-                        throw TExError() << "Ambiguous PDisk filter edit; preserve or remove all identical branches";
-                    }
-                    for (const auto* filter : it->second) {
-                        result.insert(*filter);
+                        // A wire round trip can reorder unknown oneof alternatives, so distinct opaque keys with the
+                        // same wire response may still differ in meaning. Reuse the original keys and never guess
+                        // which one was removed.
+                        if (request.Count < encodings.size()) {
+                            throw TExError() << "Ambiguous PDisk filter edit; preserve or remove all identical branches";
+                        }
+                        for (const auto* filter : encodings) {
+                            result.insert(*filter);
+                        }
+                    } else {
+                        // Identical supported encodings mean the same thing, so a single row is kept. The set order
+                        // puts the legacy row first, and that one stays readable by pre-V2 builds.
+                        result.insert(*encodings.front());
                     }
                 } else {
                     auto filter = TPDiskFilter::Parse(boxId, storagePoolId, *request.Proto);

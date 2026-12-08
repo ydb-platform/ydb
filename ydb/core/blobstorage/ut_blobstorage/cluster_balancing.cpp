@@ -247,7 +247,7 @@ struct TTestEnv {
             }
             Env.Sim(TDuration::Seconds(1));
         }
-        return false;
+        return condition(); // The last Sim may have satisfied the condition.
     }
 
     TEnvironmentSetup* operator->() {

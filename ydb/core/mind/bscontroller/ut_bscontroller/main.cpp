@@ -4364,6 +4364,32 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         }
     }
 
+    Y_UNIT_TEST(StorageStatsTolerateUnknownDeviceTypes) {
+        using TPool = TBlobStorageController::TStoragePoolInfo;
+        TEnvironmentSetup env(1, 1);
+        env.SetupRuntime(1, 1);
+        auto& runtime = *env.Runtime;
+        TControllerSystemViewsState state;
+        // Two pools whose only filters name device types this binary does not know. Both would print as "Type:"
+        // while serializing differently, so they must be kept out of the statistics as inactive branches.
+        for (const ui64 type : {100u, 101u}) {
+            NKikimrBlobStorage::TPDiskFilter future;
+            future.AddProperty()->SetType(static_cast<NKikimrBlobStorage::EPDiskType>(type));
+            const TString bytes = future.SerializeAsString();
+            TPool pool{};
+            pool.ErasureSpecies = TBlobStorageGroupType::ErasureNone;
+            pool.PDiskFilters.insert(TPool::TPDiskFilter::Parse(1, type, future, &bytes));
+            UNIT_ASSERT(pool.PDiskFilters.begin()->IsUnsupported);
+            CopyInfo(&state.StoragePools[{1, type}], pool, {}, nullptr);
+        }
+        NKikimrBlobStorage::TStorageConfig config;
+        const auto hosts = std::make_shared<THostRecordMapImpl>(config);
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateStorageStatsCoroCalculator(state, hosts, 0, 500000).release(),
+            0, 0, TMailboxType::Simple, 0, edge);
+        UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvCalculateStorageStatsResponse>(edge));
+    }
+
     Y_UNIT_TEST(StorageStatsCombineEquivalentFilters) {
         using TPool = TBlobStorageController::TStoragePoolInfo;
         TEnvironmentSetup env(1, 1);

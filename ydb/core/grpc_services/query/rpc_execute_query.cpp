@@ -451,7 +451,7 @@ private:
             return;
         }
 
-        Ydb::Query::ExecuteQueryResponsePart response;
+        auto& response = *ev->Get()->Arena->Allocate<Ydb::Query::ExecuteQueryResponsePart>();
 
         if (NeedReportStats(*Request_->GetProtoRequest())) {
             hasTrailingMessage = true;

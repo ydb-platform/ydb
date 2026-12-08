@@ -88,7 +88,15 @@ SELECT value, id FROM as_table($sample) FLATTEN BY (value);
 
    Чтобы фильтровать `NULL`-значения без размножения, необходимо уточнить операцию до `FLATTEN OPTIONAL BY`.
 
-   Начиная с YQL [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md), данное выражение также принимает любой не-Optional тип (в частности, применение на типе `NullType` вернёт `EmptyList`, Postgres-типы будут отфильтрованы по не-`NULL`, а другие типы данных будут отображены как есть).
+   Начиная с YQL [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md), данное выражение также принимает любой не-Optional тип (в частности, Postgres-типы будут отфильтрованы по не-`NULL`, а другие типы данных будут отображены как есть).
+
+   В YDB разворачивание нетипизированного `NULL` (`NullType`) может дать нетипизированный `EmptyList`, который недопустим в качестве результата запроса. Для получения пустого результата используйте типизированную optional-колонку:
+
+```yql
+SELECT x
+FROM (SELECT 1 AS x, CAST(NULL AS String?) AS missing)
+FLATTEN OPTIONAL BY missing;
+```
 
 #### Примеры
 

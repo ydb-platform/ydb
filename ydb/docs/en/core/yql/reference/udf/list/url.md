@@ -171,13 +171,13 @@ SELECT Url::PunycodeToHostName("xn--80aniges7g.xn--j1aef"); -- "example.com"
 ```yql
 Url::QueryStringToList(String{Flag:AutoMap}, [
   KeepBlankValues:Bool?,  -- Empty values in percent-encoded queries are interpreted as empty strings, defaults to false.
-  Strict:Bool?,           -- If false, parsing errors are ignored and incorrect fields are skipped, defaults to true.
+  Strict:Bool?,           -- If false, nonempty keys without '=' follow KeepBlankValues and empty segments are skipped; defaults to true.
   MaxFields:Uint32?,      -- The maximum number of fields. If exceeded, an exception is thrown. Defaults to Max<Uint32>.
   Separator:String?       -- A key-value pair separator, defaults to '&'.
 ]) -> List<Tuple<String, String>>
 Url::QueryStringToDict(String{Flag:AutoMap}, [
   KeepBlankValues:Bool?,  -- Empty values in percent-encoded queries are interpreted as empty strings, defaults to false.
-  Strict:Bool?,           -- If false, parsing errors are ignored and incorrect fields are skipped, defaults to true.
+  Strict:Bool?,           -- If false, nonempty keys without '=' follow KeepBlankValues and empty segments are skipped; defaults to true.
   MaxFields:Uint32?,      -- The maximum number of fields. If exceeded, an exception is thrown. Defaults to Max<Uint32>.
   Separator:String?       -- A key-value pair separator, defaults to '&'.
 ]) -> Dict<String, List<String>>

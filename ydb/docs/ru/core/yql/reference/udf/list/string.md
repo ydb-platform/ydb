@@ -59,16 +59,16 @@ SELECT String::Strip("YQL ");       -- "YQL"
 * `String::StartsWith(string:String?, prefix:String) -> Bool` - Устаревшая: используйте встроенную функцию [StartsWith](../../builtins/basic.md#starts_ends_with)
 * `String::HasSuffix(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
 * `String::EndsWith(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
-* `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module). Используйте [Unicode::Reverse](unicode.md).
+* `String::Reverse(string:String?) -> String?` - доступна только при выбранной версии языка YQL 2025.01; удалена начиная с [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module). Используйте [Unicode::Reverse](unicode.md).
 
   Устаревшие функции, к использованию не рекомендуются.
 
 * `String::AsciiStartsWithIgnoreCase(string:String?, prefix:String) -> Bool`
 * `String::AsciiEndsWithIgnoreCase(string:String?, suffix:String) -> Bool`
-* `String::HasPrefixIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
-* `String::StartsWithIgnoreCase(string:String?, prefix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
-* `String::HasSuffixIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
-* `String::EndsWithIgnoreCase(string:String?, suffix:String) -> Bool` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::HasPrefixIgnoreCase(string:String?, prefix:String) -> Bool` - доступна только при выбранной версии языка YQL 2025.01; удалена начиная с [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::StartsWithIgnoreCase(string:String?, prefix:String) -> Bool` - доступна только при выбранной версии языка YQL 2025.01; удалена начиная с [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::HasSuffixIgnoreCase(string:String?, suffix:String) -> Bool` - доступна только при выбранной версии языка YQL 2025.01; удалена начиная с [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
+* `String::EndsWithIgnoreCase(string:String?, suffix:String) -> Bool` - доступна только при выбранной версии языка YQL 2025.01; удалена начиная с [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#изменения-в-модуле-string-string-module)
 
   Проверяют наличие префикса или суффикса в строке без учёта региста символов.
 

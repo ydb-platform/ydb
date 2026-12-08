@@ -239,6 +239,8 @@ Yson::LookupList(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> List<Resource
 {% endnote %}
 
 
+При настройках преобразования по умолчанию, заменяя `Lookup` на `ConvertTo`, объявляйте отсутствующие поля структуры как optional: для `'{a=1}'y` преобразование в `Struct<a:Int64,b:Int64?>` вернёт `NULL` в поле `b`, а обязательное `b:Int64` приведёт к ошибке.
+
 ## Yson::YPath {#ysonypath}
 
 ```yql

@@ -319,8 +319,10 @@ You can also specify additional settings as named arguments; their type must be 
 ### Signatures
 
 ```yql
-Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig][, dependency as Depends])->Callable
+Udf(Module::Function[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig][, dependency as Depends])
 ```
+
+The first argument must name a function as `Module::Function`. The result is a UDF descriptor used to call that function, rather than a first-class `Callable` value. To pass it to a higher-order function, wrap the call in a lambda, for example `ListMap(["aaa"], ($s) -> ($match($s)))`, where `$match = Udf(Re2::Match, AsTuple("a+", NULL) AS RunConfig)`.
 
 Where `T1`, `T2`, etc. are additional (`external`) user types.
 
@@ -1071,7 +1073,9 @@ SELECT WithSideEffects(MyModule::Func(...)) FROM table
 Block(lambda((dependsOnArgument)->T))->T
 ```
 
-This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+This function was introduced upstream in [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+In this {{ backend_name }} branch, `Block` also works with the default selected language version.
+
 The `Block` function evaluates a lambda with one argument (whose type is unspecified, as it should only be used as a dependent node) and returns its output value.
 Dependent nodes are those used to control the evaluation of nondeterministic functions such as [Random](#random) or functions that produce values ​​of linear types.
 
@@ -1094,6 +1098,8 @@ SELECT Block(($arg) -> { RETURN Random($arg); });
 The only argument must be evaluable during compilation: it cannot depend on column values of the current row or parameters declared with `DECLARE`. Supplying the parameter at execution time does not make its value available during compilation. This restriction applies to both APIs.
 
 `EvaluateAtom` evaluates names, such as a table name in a [named expression](../syntax/expressions.md#named-nodes). Dynamic name support depends on the API: use Query Service; Table Service does not support `EvaluateAtom`.
+
+For a table name in Query Service, SQL adds `EvaluateAtom` implicitly: use `$t = "review" || "_table"; SELECT * FROM $t;` for an existing table `review_table`. Do not wrap `$t` in an explicit `EvaluateAtom` call in this position. Parameters declared with `DECLARE` are unavailable during this compilation step.
 
 ### Examples
 
@@ -1246,6 +1252,8 @@ Arguments:
 
 1. For the second argument (the number of the bit) the corresponding byte **from the beginning of the string** is chosen.
 2. Next, the bit within that byte is selected. Bytes and bits are numbered from 0; bits are counted from the least significant bit.
+
+For string input, validate that the bit index is less than `2^35`: the byte offset `index >> 3` is converted to `Uint32`, so larger indexes wrap around instead of reliably identifying a bit outside the string.
 
 ### Examples
 

@@ -272,9 +272,6 @@ SELECT FormatType(CallableType(
 GenericType()->тип
 UnitType()->тип
 VoidType()->тип
-NullType()->тип
-EmptyListType()->тип
-EmptyDictType()->тип
 ```
 
 Возвращают одноименные [специальные типы данных](../types/special.md). Аргументов нет, так как они не параметризуются.
@@ -284,6 +281,8 @@ EmptyDictType()->тип
 ```yql
 SELECT FormatType(VoidType()); -- Void
 ```
+
+Для специальных типов `Null`, `EmptyList` и `EmptyDict` используйте соответственно `ParseType("Null")`, `EmptyList` и `EmptyDict`. Например, `SELECT FormatType(ParseType("Null")), FormatType(EmptyList), FormatType(EmptyDict);` возвращает `Null`, `EmptyList` и `EmptyDict`.
 
 ## LinearType, DynamicLinearType {#lineartype}
 
@@ -383,7 +382,7 @@ SELECT FormatType(LinearItemType(
 
 ```yql
 SELECT FormatType(LinearItemType(
-  ParseTypeHandle("Linear<Int32>")
+  TypeHandle(LinearType(Int32))
 )); -- Int32
 ```
 

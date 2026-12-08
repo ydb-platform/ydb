@@ -165,6 +165,8 @@ Return the same-name [special data types](../types/special.md). They have no arg
 SELECT FormatType(VoidType()); -- Void
 ```
 
+For the special types `Null`, `EmptyList`, and `EmptyDict`, use `ParseType("Null")`, `EmptyList`, and `EmptyDict`, respectively. For example, `SELECT FormatType(ParseType("Null")), FormatType(EmptyList), FormatType(EmptyDict);` returns `Null`, `EmptyList`, and `EmptyDict`.
+
 ## LinearType, DynamicLinearType {#lineartype}
 
 
@@ -254,7 +256,7 @@ SELECT FormatType(LinearItemType(
 
 ```yql
 SELECT FormatType(LinearItemType(
-    ParseTypeHandle("Linear<Int32>")
+    TypeHandle(LinearType(Int32))
 )); -- Int32
 ```
 

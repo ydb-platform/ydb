@@ -7912,19 +7912,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Exec("ALTER TABLE TestTable DROP COLUMN a;");
         }
 
-        Y_UNIT_TEST(AlterAddVirtualColumnOnTtlDependencyIsRejected) {
+        Y_UNIT_TEST(AlterAddVirtualColumnOnTtlDependency) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     ts Timestamp,
                     PRIMARY KEY (k)
                 ) WITH (TTL = Interval("PT1H") ON ts);
-            )");
-            fixture.Rejects(R"(
-                ALTER TABLE TestTable ADD COLUMN v Timestamp AS (ts);
-            )", "used by generated column 'v'");
-            fixture.Exec("ALTER TABLE TestTable RESET (TTL);");
+            )", R"(INSERT INTO TestTable (k, ts) VALUES (1, Timestamp("2099-01-01T00:00:00Z"));)");
+
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Timestamp AS (ts);");
+            fixture.Check(R"(SELECT k FROM TestTable WHERE v = Timestamp("2099-01-01T00:00:00Z");)", "[[1]]");
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnToColumnTableIsRejected) {

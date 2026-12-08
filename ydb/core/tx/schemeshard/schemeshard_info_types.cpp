@@ -608,9 +608,6 @@ bool ValidateGeneratedColumnDependencies(
     const THashMap<TString, ui32>& colName2Id,
     TString& errStr)
 {
-    const auto* unchangedTtl = source && !op.HasTTLSettings() && source->TTLSettings().HasEnabled()
-        ? &source->TTLSettings().GetEnabled()
-        : nullptr;
     const auto& referenceColumns = source ? source->Columns : alteredColumns;
 
     // KQP infers dependencies from SQL. Other producers must supply names matching ExprText.
@@ -640,10 +637,6 @@ bool ValidateGeneratedColumnDependencies(
             if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
                 errStr = TStringBuilder() << "Cannot add generated column '" << columnName
                     << "': dependency '" << dependency << "' has a pending change";
-                return false;
-            }
-            if (unchangedTtl && dependency == unchangedTtl->GetColumnName()) {
-                errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'", dependency.data(), columnName.data());
                 return false;
             }
         }

@@ -1258,7 +1258,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "added"));
     }
 
-    Y_UNIT_TEST(AlterAddVirtualColumnRechecksExistingTtl) {
+    Y_UNIT_TEST_FLAG(AlterAddVirtualColumnOnTtlDependency, DisableTtl) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
@@ -1273,7 +1273,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        const TString virtualColumn = R"(
+        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+              Name: "Table"
               Columns {
                   Name: "v"
                   Type: "Timestamp"
@@ -1283,17 +1284,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                       DependencyColumnNames: ["ts"]
                   }
               }
-        )";
-        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << "Name: \"Table\"\n" << virtualColumn,
-            {{NKikimrScheme::StatusInvalidParameter, "used by generated column 'v'"}});
-        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
-              Name: "Table"
-              TTLSettings { Disabled {} }
-        )" << virtualColumn);
+        )" << (DisableTtl ? "TTLSettings { Disabled {} }" : ""));
         env.TestWaitNotification(runtime, txId);
-        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "ts", false, {"ts"});
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        CheckGeneratedColumn(describe, "v", "ts", false, {"ts"});
+        const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings();
+        if (DisableTtl) {
+            UNIT_ASSERT(ttl.HasDisabled());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetColumnName(), "ts");
+            UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetExpireAfterSeconds(), 3600u);
+        }
     }
 
     Y_UNIT_TEST(AlterAddVirtualColumnChecksMigratedTableVersion) {

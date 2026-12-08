@@ -14,7 +14,7 @@ namespace {
 
 constexpr ui64 TableId = 1;
 constexpr ui64 TxId = 100;
-constexpr ui64 SecondTxId = TxId + 1;
+constexpr ui64 SecondTxId = TxId + 2;
 constexpr auto Timeout = TDuration::Seconds(10);
 
 class TTestShard {
@@ -85,11 +85,11 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
-    Y_UNIT_TEST(ScanWaitsForLastTxAtStep) {
+    Y_UNIT_TEST(ScanBeforeRunningTxReadsEarlierCommit) {
         TTestShard shard;
         const auto step = shard.PrepareTwoWrites();
-        const NOlap::TSnapshot firstCommit(step.Val(), TxId);
-        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, firstCommit);
+        const NOlap::TSnapshot readSnapshot(step.Val(), SecondTxId - 1);
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, readSnapshot);
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.StartScanner();
         shard.WaitForScanQueuedBySnapshot();
@@ -97,8 +97,10 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         auto commits = shard.BlockCommitCompletion();
         shard.Plan(step, { TxId, SecondTxId });
         shard.WaitForBlockedCommit(commits);
-        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), firstCommit);
-        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT), 1);
+        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), NOlap::TSnapshot(step, TxId));
+        shard.Runtime.WaitFor("scan admitted before second commit completes", [&] {
+            return shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCAN_IN_FLY) == 1;
+        }, Timeout);
 
         commits.Stop().Unblock();
         UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
@@ -140,19 +142,17 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(reader.IsError());
     }
 
-    Y_UNIT_TEST(WriteReadUsesLastCompletedTxAtPendingStep) {
+    Y_UNIT_TEST(WriteReadUsesSnapshotJustBeforeRunningTx) {
         TTestShard shard;
         const auto& tablet = shard.Tablet();
         const auto step = shard.PrepareTwoWrites();
+        auto commits = shard.BlockCommitCompletion();
         shard.Plan(step, { TxId, SecondTxId });
-        const NOlap::TSnapshot firstCommit(step.Val(), TxId);
-        const auto& ordering = tablet.GetSnapshotOrdering();
-        shard.Runtime.WaitFor("first transaction completed", [&] {
-            return ordering.GetLastCompletedTx() == firstCommit;
-        }, Timeout);
+        shard.WaitForBlockedCommit(commits);
         const auto& versions = tablet.GetIndexVerified().GetVersionedIndex();
-        UNIT_ASSERT_VALUES_EQUAL(
-            ordering.GetReadSnapshotForSchema(*versions.GetLastSchema(), versions, tablet.GetProgressTxController()), firstCommit);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetSnapshotOrdering().GetReadSnapshotForSchema(*versions.GetLastSchema(), versions,
+                                     tablet.GetProgressTxController()), NOlap::TSnapshot(step, SecondTxId - 1));
+        commits.Stop().Unblock();
     }
 
     Y_UNIT_TEST(WriteUsingNewSchemaWaitsForSchemaCommit) {

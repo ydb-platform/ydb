@@ -1,6 +1,8 @@
 items:
   - name: Обзор
     href: index.md
+  - name: Метрика закрытия сессий
+    href: observability/metrics/session-closure.md
   - name: Установка SDK
     href: install.md
   - name: Аутентификация в SDK

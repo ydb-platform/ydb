@@ -111,6 +111,10 @@ void TWriteSession::Write(TContinuationToken&& token, TWriteMessage&& message,
     TryGetImpl()->WriteInternal(std::move(token), std::move(message));
 }
 
+TWriterMetrics::TClock::time_point TWriteSession::GetInitSeqNoReceivedAt() const {
+    return TryGetImpl()->InitSeqNoReceivedAt.load(std::memory_order_relaxed);
+}
+
 void TWriteSession::WriteFromProducer(TContinuationToken&& token, TWriteMessage&& message,
                                       TWriterMessageMetricsPtr messageMetrics) {
     TryGetImpl()->WriteInternal(std::move(token), std::move(message), std::move(messageMetrics));

@@ -13,6 +13,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 
@@ -26,8 +27,17 @@ class TWriterMetricsProgress;
 
 // Shared between a Producer message and the streams it passes through during recovery.
 struct TWriterMessageMetrics final : TAtomicRefCount<TWriterMessageMetrics> {
-    std::atomic<bool> Sent = false;
-    std::atomic<bool> Written = false;
+    std::chrono::steady_clock::time_point AcceptedAt;
+    std::atomic<std::chrono::steady_clock::time_point> FirstSentAt{};
+    std::atomic<bool> Completed = false;
+    // Intrusive links protected by the owning Writer's outstanding-message lock.
+    TWriterMessageMetrics* PreviousOutstanding = nullptr;
+    TIntrusivePtr<TWriterMessageMetrics> NextOutstanding;
+
+    // Owned by the ACK batch or export queue after completion.
+    TIntrusivePtr<TWriterMessageMetrics> NextCompleted;
+    double AckSeconds = 0;
+    std::uint64_t AckCount = 0;
 };
 using TWriterMessageMetricsPtr = TIntrusivePtr<TWriterMessageMetrics>;
 
@@ -49,6 +59,25 @@ private:
 };
 
 class TWriterMetrics : public std::enable_shared_from_this<TWriterMetrics> {
+    struct TOutstandingMessages;
+
+    // Owns message records without allocating new queue nodes. A completed
+    // record with AckCount > 1 represents consecutive identical durations.
+    struct TAckSamples {
+        TAckSamples() = default;
+        TAckSamples(const TAckSamples&) = delete;
+        TAckSamples& operator=(const TAckSamples&) = delete;
+        ~TAckSamples();
+        bool Empty() const noexcept { return !Head; }
+        void Push(TWriterMessageMetricsPtr message) noexcept;
+        TWriterMessageMetricsPtr Pop() noexcept;
+        void Append(TAckSamples& other) noexcept;
+        size_t Take(std::span<double> samples) noexcept;
+
+        TWriterMessageMetricsPtr Head;
+        TWriterMessageMetrics* Tail = nullptr;
+    };
+
 public:
     using TClock = std::chrono::steady_clock;
     using TTimePoint = TClock::time_point;
@@ -77,9 +106,6 @@ public:
         const TWriteSessionSettings& settings, std::shared_ptr<NMetrics::IMetricRegistry> registry,
         std::shared_ptr<TWriterMetricsExecutor> executor) noexcept;
 
-    const std::shared_ptr<NMetrics::IMetricRegistry>& GetRegistry() const { return Registry; }
-    const NMetrics::TLabels& GetBaseLabels() const { return BaseLabels; }
-
     static std::uint64_t GetUncompressedSize(const TWriteMessage& message) noexcept;
     static TWriterMessageMetricsPtr MakeMessageMetrics() noexcept;
 
@@ -88,9 +114,51 @@ public:
         std::string_view name, NMetrics::IObservableGaugeRegistry::TObservableGaugeCallback callback,
         std::string_view description, std::string_view unit) noexcept;
 
-    void RecordAccepted(std::uint64_t bytes, TTimePoint acceptedAt, TWaitStart waitStart = {}) noexcept;
-    void RecordWritten(std::uint64_t count) noexcept;
-    void RecordWritten(const TWriterMessageMetricsPtr& message) noexcept;
+    // A scrape and an ACK cannot see a half-completed enqueue. Commit only
+    // after insertion succeeds, before invoking SDK work or event handlers.
+    class TAdmission {
+    public:
+        TAdmission(const TWriterMetrics* metrics, TWriterMessageMetricsPtr message) noexcept;
+        void Commit() noexcept;
+        TClock::time_point GetAcceptedAt() const noexcept { return AcceptedAt; }
+
+    private:
+        const bool Enabled;
+        TOutstandingMessages* const Outstanding;
+        TWriterMessageMetricsPtr Message;
+        std::unique_lock<std::mutex> Lock;
+        TClock::time_point AcceptedAt{};
+    };
+
+    void StartOldestAgeGauge() noexcept;
+    // The terminal event suppresses scrapes while ACKs already received can finish.
+    void DeactivateOldestAgeGauge() noexcept;
+    void StopOldestAgeGauge() noexcept;
+
+    void RecordAccepted(std::uint64_t bytes, TClock::time_point acceptedAt, TWaitStart waitStart = {}) noexcept;
+
+    struct TAckBatch {
+        TAckSamples Completed;
+        std::uint64_t Written = 0;
+        std::uint64_t Untracked = 0;
+    };
+
+    // The Producer can dequeue a request while its Write is finishing admission.
+    // Wait before processing that request so completion cannot race admission.
+    void WaitForAdmission() const noexcept;
+    void RetireUntrackedMessage() noexcept;
+
+    // Sample once when receiving a response or beginning split recovery.
+    // A response received before close can publish its entire batch afterward.
+    bool IsDeliveryOpen() const noexcept {
+        return !DeliveryClosed.load(std::memory_order_acquire);
+    }
+
+    // The caller has already checked delivery state for the whole batch. An
+    // empty timestamp retires a write without observing an acknowledgement duration.
+    void CollectAcknowledgement(TAckBatch& batch, const TWriterMessageMetricsPtr& message,
+        TWaitStart acknowledgedAt, bool countWritten) noexcept;
+    void RecordAckBatch(TAckBatch&& batch) noexcept;
     void RecordError(EStatus status, ERetryDecision decision, std::optional<EErrorType> type = std::nullopt) noexcept;
 
 private:
@@ -100,9 +168,15 @@ private:
 
     struct THistogramExport {
         std::shared_ptr<NMetrics::IHistogram> Handle;
-        std::deque<double> Samples;
         TTimePoint RetryAt{};
         TClock::duration RegistrationRetryDelay = PublishRetryDelay;
+    };
+
+    struct TWaitSamples {
+        bool Empty() const noexcept { return Values.empty(); }
+        size_t Take(std::span<double> samples) noexcept;
+
+        std::deque<double> Values;
     };
 
     using TErrorKey = std::tuple<EStatus, ERetryDecision, EErrorType>;
@@ -139,8 +213,9 @@ private:
     void RequestGaugeRetirement() noexcept;
     void RetireGauges(bool draining) noexcept;
     void PublishGauges() noexcept;
-    void ExportDuration(THistogramExport& histogram, std::string_view name,
-        const NMetrics::TLabels& labels, std::string_view description, TTimePoint& nextPublish) noexcept;
+    template <class TSamples>
+    void ExportDuration(THistogramExport& histogram, TSamples& samples, std::string_view name,
+        std::string_view description, bool samplesDeferred, TTimePoint& nextPublish) noexcept;
 
     const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::IObservableGaugeRegistry* const ObservableRegistry;
@@ -148,13 +223,16 @@ private:
     const std::shared_ptr<TWriterMetricsDispatch> Dispatch;
     const std::shared_ptr<TWriterMetricsProgress> Progress;
 
+    std::shared_ptr<TOutstandingMessages> Outstanding;
+    std::atomic_bool DeliveryClosed = false;
+    TWriterGaugeRegistration OldestAgeGauge;
     std::mutex Mutex;
     std::condition_variable Wakeup;
     TUpdates Pending;
     std::list<std::shared_ptr<TWriterGaugeRegistration::TState>> PendingGauges;
-    // Retaining the raw values preserves any provider's histogram Views. The
-    // queue uses one double per pending admission and grows if export lags.
-    std::deque<double> PendingBufferWait;
+    // Keep the original values so the provider can apply the configured Views.
+    TWaitSamples PendingBufferWait;
+    TAckSamples PendingAck;
     std::optional<TClock::time_point> PublishAt;
     bool DrainScheduled = false;
     bool OwnerReleased = false;
@@ -172,6 +250,9 @@ private:
     std::map<TErrorKey, TCounter> SessionErrors;
     std::list<std::shared_ptr<TWriterGaugeRegistration::TState>> Gauges;
     THistogramExport BufferWait;
+    TWaitSamples BufferWaitSamples;
+    THistogramExport AckDuration;
+    TAckSamples AckSamples;
 };
 
 // Holds the gauges for a single public Writer. The callbacks own only numeric

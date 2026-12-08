@@ -132,6 +132,8 @@ inline constexpr std::string_view kSessionLeafMax             = "max";
 inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
+inline constexpr std::string_view kTopicWriterMessageAckDuration = "ydb.topic.writer.message.ack.duration";
+inline constexpr std::string_view kTopicWriterSendingOldestAge = "ydb.topic.writer.sending.oldest_age";
 inline constexpr std::string_view kTopicWriterBufferUsedBytes = "ydb.topic.writer.buffer.used.bytes";
 inline constexpr std::string_view kTopicWriterBufferLimitBytes = "ydb.topic.writer.buffer.limit.bytes";
 inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";

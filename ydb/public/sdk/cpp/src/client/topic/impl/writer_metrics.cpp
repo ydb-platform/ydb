@@ -83,6 +83,116 @@ thread_local const TWriterMetricsDispatch* CurrentExportDispatch = nullptr;
 
 } // namespace
 
+struct TWriterMetrics::TOutstandingMessages {
+    ~TOutstandingMessages() {
+        Clear();
+    }
+
+    std::optional<double> Observe() const noexcept {
+        if (!Active.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        const auto oldest = Oldest.load(std::memory_order_acquire);
+        if (oldest == TTimePoint::min()) {
+            return std::nullopt;
+        }
+        if (oldest == TTimePoint::max()) {
+            return 0;
+        }
+        return std::chrono::duration<double>(TClock::now() - oldest).count();
+    }
+
+    void PublishHead() noexcept {
+        const auto oldest = Untracked != 0 ? TTimePoint::min()
+            : Head ? Head->AcceptedAt : TTimePoint::max();
+        Oldest.store(oldest, std::memory_order_release);
+    }
+
+    void Insert(TWriterMessageMetricsPtr message) noexcept {
+        message->PreviousOutstanding = Tail;
+        auto& next = Tail ? Tail->NextOutstanding : Head;
+        Tail = message.Get();
+        next = std::move(message);
+    }
+
+    void Erase(TWriterMessageMetrics& message) noexcept {
+        auto* previous = message.PreviousOutstanding;
+        if (!previous && Head.Get() != &message) {
+            return;
+        }
+        auto& link = previous ? previous->NextOutstanding : Head;
+        auto current = std::move(link);
+        current->PreviousOutstanding = nullptr;
+        link = std::move(current->NextOutstanding);
+        if (link) {
+            link->PreviousOutstanding = previous;
+        } else {
+            Tail = previous;
+        }
+    }
+
+    void Clear() noexcept {
+        while (Head) {
+            Erase(*Head);
+        }
+    }
+
+    std::atomic_bool Active = true;
+    std::atomic<TTimePoint> Oldest = TTimePoint::max();
+    std::mutex Mutex;
+    TWriterMessageMetricsPtr Head;
+    TWriterMessageMetrics* Tail = nullptr;
+    std::uint64_t Untracked = 0;
+    bool Closed = false;
+};
+
+TWriterMetrics::TAdmission::TAdmission(const TWriterMetrics* metrics, TWriterMessageMetricsPtr message) noexcept
+    : Enabled(metrics != nullptr)
+    , Outstanding(metrics ? metrics->Outstanding.get() : nullptr)
+    , Message(std::move(message))
+{
+    if (Outstanding) {
+        Lock = std::unique_lock(Outstanding->Mutex);
+    }
+}
+
+void TWriterMetrics::TAdmission::Commit() noexcept {
+    if (!Enabled) {
+        return;
+    }
+    // Stamp only after the SDK's insertion succeeds. The lock keeps this
+    // boundary in insertion order across concurrent Producer calls.
+    AcceptedAt = TClock::now();
+    if (Message) {
+        Message->AcceptedAt = AcceptedAt;
+    }
+    if (!Lock.owns_lock()) {
+        return;
+    }
+    if (!Outstanding->Closed) {
+        if (Message) {
+            Outstanding->Insert(std::move(Message));
+        } else {
+            // The write was admitted even though its metric state could not be allocated.
+            ++Outstanding->Untracked;
+        }
+        Outstanding->PublishHead();
+    }
+    Lock.unlock();
+}
+
+void TWriterMetrics::WaitForAdmission() const noexcept {
+    if (Outstanding) {
+        const std::lock_guard lock(Outstanding->Mutex);
+    }
+}
+
+void TWriterMetrics::RetireUntrackedMessage() noexcept {
+    TAckBatch batch;
+    batch.Untracked = 1;
+    RecordAckBatch(std::move(batch));
+}
+
 // Waiters share progress only, so the final release of a waiter cannot destroy a backend handle.
 class TWriterMetricsProgress {
 public:
@@ -420,11 +530,60 @@ void TWriterMetrics::PublishGauges() noexcept {
     }
 }
 
-void TWriterMetrics::ExportDuration(THistogramExport& histogram, std::string_view name,
-    const NMetrics::TLabels& labels, std::string_view description, TTimePoint& nextPublish) noexcept
+void TWriterMetrics::StartOldestAgeGauge() noexcept {
+    if (!HasObservableGauges()) {
+        return;
+    }
+    try {
+        auto outstanding = std::make_shared<TOutstandingMessages>();
+        if (RegisterObservableGauge(OldestAgeGauge, MetricName::kTopicWriterSendingOldestAge,
+                [outstanding] { return outstanding->Observe(); },
+                "Age of the oldest accepted unfinished Topic Writer message.", MetricUnit::kSeconds))
+        {
+            // Queueing registration succeeds independently of the backend. Track
+            // admissions immediately so scrapes have the right age after a retry.
+            Outstanding = std::move(outstanding);
+        }
+    } catch (...) {
+        // Failure allocating the gauge state leaves ACK timing enabled.
+        return;
+    }
+}
+
+void TWriterMetrics::DeactivateOldestAgeGauge() noexcept {
+    if (Outstanding) {
+        Outstanding->Active.store(false, std::memory_order_release);
+    }
+}
+
+void TWriterMetrics::StopOldestAgeGauge() noexcept {
+    DeliveryClosed.store(true, std::memory_order_release);
+    DeactivateOldestAgeGauge();
+    if (Outstanding) {
+        const std::lock_guard lock(Outstanding->Mutex);
+        Outstanding->Closed = true;
+        Outstanding->Clear();
+    }
+    OldestAgeGauge.Retire();
+}
+
+size_t TWriterMetrics::TWaitSamples::Take(std::span<double> samples) noexcept {
+    const auto count = std::min(samples.size(), Values.size());
+    if (count == 1) {
+        samples.front() = Values.front();
+        Values.pop_front();
+    } else {
+        std::copy_n(Values.begin(), count, samples.begin());
+        Values.erase(Values.begin(), Values.begin() + count);
+    }
+    return count;
+}
+
+template <class TSamples>
+void TWriterMetrics::ExportDuration(THistogramExport& histogram, TSamples& samples, std::string_view name,
+    std::string_view description, bool samplesDeferred, TTimePoint& nextPublish) noexcept
 {
-    auto& samples = histogram.Samples;
-    if (samples.empty()) {
+    if (samples.Empty()) {
         return;
     }
     if (const auto now = TClock::now(); now < histogram.RetryAt) {
@@ -432,7 +591,7 @@ void TWriterMetrics::ExportDuration(THistogramExport& histogram, std::string_vie
         return;
     }
     if (!histogram.Handle) {
-        histogram.Handle = TryRegisterDurationHistogram(*Registry, name, labels, description);
+        histogram.Handle = TryRegisterDurationHistogram(*Registry, name, BaseLabels, description);
         if (!histogram.Handle) {
             constexpr auto maxRetryDelay = std::chrono::milliseconds(400);
             histogram.RetryAt = TClock::now() + histogram.RegistrationRetryDelay;
@@ -443,18 +602,15 @@ void TWriterMetrics::ExportDuration(THistogramExport& histogram, std::string_vie
     }
 
     constexpr size_t exportBatchSize = 1024;
-    const size_t count = std::min(samples.size(), exportBatchSize);
     histogram.RetryAt = {};
     if (auto* bulk = dynamic_cast<IWriterHistogram*>(histogram.Handle.get())) {
         std::array<double, exportBatchSize> batch;
-        std::copy_n(samples.begin(), count, batch.begin());
+        const auto count = samples.Take(batch);
         bulk->RecordBatch(std::span(batch.data(), count));
-        samples.erase(samples.begin(), samples.begin() + count);
     } else {
         try {
-            for (size_t i = 0; i < count; ++i) {
-                const double sample = samples.front();
-                samples.pop_front();
+            double sample;
+            for (size_t i = 0; i < exportBatchSize && samples.Take(std::span(&sample, 1)); ++i) {
                 // A throwing Record may already have applied this point. Only
                 // this invocation is ambiguous. Every later point stays queued.
                 histogram.Handle->Record(sample);
@@ -463,7 +619,7 @@ void TWriterMetrics::ExportDuration(THistogramExport& histogram, std::string_vie
             histogram.RetryAt = TClock::now() + PublishRetryDelay;
         }
     }
-    if (!samples.empty()) {
+    if (!samples.Empty() || samplesDeferred) {
         nextPublish = std::min(nextPublish, std::max(histogram.RetryAt, TClock::now()));
     }
 }
@@ -479,29 +635,108 @@ void TWriterMetrics::RecordAccepted(std::uint64_t bytes, TTimePoint acceptedAt, 
         Pending.ReportAcceptedBytes = true;
         RequestPublish();
         if (waitStart) {
-            PendingBufferWait.push_back(waitSeconds);
+            PendingBufferWait.Values.push_back(waitSeconds);
         }
     } catch (...) {
         return;
     }
 }
 
-void TWriterMetrics::RecordWritten(std::uint64_t count) noexcept {
-    if (count == 0) {
-        return;
-    }
-    try {
-        const std::lock_guard lock(Mutex);
-        Pending.Written += count;
-        RequestPublish();
-    } catch (...) {
-        return;
+TWriterMetrics::TAckSamples::~TAckSamples() {
+    // Large batches and a stalled exporter can build long chains.
+    while (Pop()) {
     }
 }
 
-void TWriterMetrics::RecordWritten(const TWriterMessageMetricsPtr& message) noexcept {
-    if (message && !message->Written.exchange(true, std::memory_order_relaxed)) {
-        RecordWritten(1);
+void TWriterMetrics::TAckSamples::Push(TWriterMessageMetricsPtr message) noexcept {
+    auto& link = Tail ? Tail->NextCompleted : Head;
+    Tail = message.Get();
+    link = std::move(message);
+}
+
+TWriterMessageMetricsPtr TWriterMetrics::TAckSamples::Pop() noexcept {
+    auto message = std::move(Head);
+    if (message) {
+        Head = std::move(message->NextCompleted);
+        if (!Head) {
+            Tail = nullptr;
+        }
+    }
+    return message;
+}
+
+void TWriterMetrics::TAckSamples::Append(TAckSamples& other) noexcept {
+    if (Tail && !other.Empty() && Tail->AckSeconds == other.Head->AckSeconds) {
+        Tail->AckCount += other.Pop()->AckCount;
+    }
+    if (!other.Empty()) {
+        auto& link = Tail ? Tail->NextCompleted : Head;
+        link = std::move(other.Head);
+        Tail = std::exchange(other.Tail, nullptr);
+    }
+}
+
+size_t TWriterMetrics::TAckSamples::Take(std::span<double> samples) noexcept {
+    size_t written = 0;
+    while (Head && written < samples.size()) {
+        const auto count = std::min<std::uint64_t>(samples.size() - written, Head->AckCount);
+        std::fill_n(samples.begin() + written, count, Head->AckSeconds);
+        written += count;
+        Head->AckCount -= count;
+        if (Head->AckCount == 0) {
+            Pop();
+        }
+    }
+    return written;
+}
+
+void TWriterMetrics::CollectAcknowledgement(TAckBatch& batch,
+    const TWriterMessageMetricsPtr& message, TWaitStart acknowledgedAt, bool countWritten) noexcept
+{
+    if (!message || message->Completed.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    if (countWritten) {
+        ++batch.Written;
+    }
+
+    const auto firstSentAt = message->FirstSentAt.load(std::memory_order_acquire);
+    if (acknowledgedAt && firstSentAt != TClock::time_point{} && *acknowledgedAt >= firstSentAt) {
+        message->AckSeconds = std::chrono::duration<double>(*acknowledgedAt - firstSentAt).count();
+        message->AckCount = 1;
+    }
+    if (Outstanding || message->AckCount != 0) {
+        batch.Completed.Push(message);
+    }
+}
+
+void TWriterMetrics::RecordAckBatch(TAckBatch&& batch) noexcept {
+    if (Outstanding && (!batch.Completed.Empty() || batch.Untracked != 0)) {
+        const std::lock_guard lock(Outstanding->Mutex);
+        if (!Outstanding->Closed) {
+            for (auto* message = batch.Completed.Head.Get(); message; message = message->NextCompleted.Get()) {
+                Outstanding->Erase(*message);
+            }
+            Outstanding->Untracked -= batch.Untracked;
+            Outstanding->PublishHead();
+        }
+    }
+    TAckSamples runs;
+    while (auto message = batch.Completed.Pop()) {
+        if (message->AckCount == 0) {
+            continue;
+        }
+        if (runs.Tail && runs.Tail->AckSeconds == message->AckSeconds) {
+            runs.Tail->AckCount += message->AckCount;
+        } else {
+            runs.Push(std::move(message));
+        }
+    }
+    if (batch.Written != 0 || !runs.Empty()) {
+        const std::lock_guard lock(Mutex);
+        Pending.Written += batch.Written;
+        PendingAck.Append(runs);
+        RequestPublish();
     }
 }
 
@@ -632,13 +867,18 @@ void TWriterMetrics::Publish() noexcept {
     std::uint64_t through;
     bool draining;
     bool waitSamplesDeferred;
+    bool ackSamplesDeferred;
     {
         const std::lock_guard lock(Mutex);
         updates = std::exchange(Pending, {});
-        if (BufferWait.Samples.empty()) {
-            BufferWait.Samples.swap(PendingBufferWait);
+        if (BufferWaitSamples.Empty()) {
+            BufferWaitSamples.Values.swap(PendingBufferWait.Values);
         }
-        waitSamplesDeferred = !PendingBufferWait.empty();
+        waitSamplesDeferred = !PendingBufferWait.Empty();
+        if (AckSamples.Empty()) {
+            AckSamples.Append(PendingAck);
+        }
+        ackSamplesDeferred = !PendingAck.Empty();
         Gauges.splice(Gauges.end(), PendingGauges);
         draining = OwnerReleased;
         through = Progress->GetSubmitted();
@@ -665,13 +905,14 @@ void TWriterMetrics::Publish() noexcept {
         }
     }
 
-    ExportDuration(BufferWait, MetricName::kTopicWriterBufferWaitDuration, BaseLabels,
-        "Time spent waiting for buffer space before a message was accepted by the Topic Writer.", nextPublish);
-    if (waitSamplesDeferred) {
-        nextPublish = std::min(nextPublish, std::max(BufferWait.RetryAt, TClock::now()));
-    }
-    RetireGauges(draining);
+    ExportDuration(BufferWait, BufferWaitSamples, MetricName::kTopicWriterBufferWaitDuration,
+        "Time spent waiting for buffer space before a message was accepted by the Topic Writer.",
+        waitSamplesDeferred, nextPublish);
+    ExportDuration(AckDuration, AckSamples, MetricName::kTopicWriterMessageAckDuration,
+        "Time from first transmission to server acknowledgement for a Topic Writer message.",
+        ackSamplesDeferred, nextPublish);
 
+    RetireGauges(draining);
     if (nextPublish != TClock::time_point::max()) {
         const std::lock_guard lock(Mutex);
         Pending.Accepted += updates.Accepted;

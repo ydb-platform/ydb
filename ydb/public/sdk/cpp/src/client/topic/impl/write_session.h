@@ -51,6 +51,7 @@ public:
     void WriteEncoded(TContinuationToken&& continuationToken, TWriteMessage&& message,
                       TTransactionBase* tx = nullptr) override;
 
+    TWriterMetrics::TClock::time_point GetInitSeqNoReceivedAt() const;
     void WriteFromProducer(TContinuationToken&& continuationToken, TWriteMessage&& message,
                            TWriterMessageMetricsPtr messageMetrics);
 

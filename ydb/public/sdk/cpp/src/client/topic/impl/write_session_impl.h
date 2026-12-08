@@ -290,6 +290,7 @@ private:
         TWriterMessageMetricsPtr Metrics;
         NThreading::TPromise<bool> FlushPromise;
         std::shared_ptr<TGRpcConnectionsImpl> FlushPromiseConnections;
+        bool ConfirmableOnTransport = true;
 
         TOriginalMessage(const uint64_t id, const TInstant createdAt, const size_t size,
                          TWriteContext&& writeContext = std::monostate{})
@@ -485,13 +486,16 @@ private:
     void Connect(const TDuration& delay);
     void InitImpl();
     void ReadFromProcessor(); // Assumes that we're under lock.
-    void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
+    // Assumes that we're under lock. firstNewMessage indexes the first
+    // original record appended to the sent queue for this request.
+    void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0,
+        std::optional<size_t> firstNewMessage = {});
     void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
     void FinishRead(TPlainStatus&& errorStatus, TProcessSrvMessageResult& result, size_t connectionGeneration);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();
-    TProcessSrvMessageResult ProcessServerMessageImpl();
+    TProcessSrvMessageResult ProcessServerMessageImpl(TWriterMetrics::TWaitStart receivedAt);
     TMemoryUsageChange OnMemoryUsageChangedImpl(i64 diff);
     TBuffer CompressBufferImpl(std::vector<std::string_view>& data, ECodec codec, i32 level);
     void CompressImpl(TBlock&& block);
@@ -500,7 +504,8 @@ private:
 
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();
-    bool CleanupOnAcknowledgedImpl(uint64_t id);
+    bool CleanupOnAcknowledgedImpl(uint64_t id, TWriterMetrics::TWaitStart receivedAt,
+        TWriterMetrics::TAckBatch& ackBatch);
     bool IsReadyToSendNextImpl() const;
     uint64_t GetNextIdImpl(const std::optional<uint64_t>& seqNo);
     uint64_t GetSeqNoImpl(uint64_t id);
@@ -510,6 +515,7 @@ private:
     void SendImpl();
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
+    void CloseWriterGauges() noexcept;
     [[nodiscard]] TPendingWrites AbortImpl();
     void DeactivateWriterGauges() noexcept;
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
@@ -593,7 +599,7 @@ private:
     std::deque<TOriginalMessage> OriginalMessagesToSend;
     std::priority_queue<TBlock, std::vector<TBlock>, Greater> PackedMessagesToSend;
     //! Messages that are sent but yet not acknowledged
-    std::queue<TOriginalMessage> SentOriginalMessages;
+    std::deque<TOriginalMessage> SentOriginalMessages;
     std::queue<TBlock> SentPackedMessage;
 
     const size_t MaxBlockSize = std::numeric_limits<size_t>::max();
@@ -612,6 +618,7 @@ private:
     std::optional<bool> AutoSeqNoMode;
 
     NThreading::TPromise<uint64_t> InitSeqNoPromise;
+    std::atomic<TWriterMetrics::TClock::time_point> InitSeqNoReceivedAt{};
     bool InitSeqNoSetDone = false;
     TInstant SessionStartedTs;
     TInstant LastCountersUpdateTs = TInstant::Zero();

@@ -12,10 +12,12 @@
 #include <grpcpp/support/async_stream.h>
 #include <grpcpp/support/async_unary_call.h>
 
+#include <chrono>
 #include <deque>
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <typeinfo>
 #include <variant>
 #include <vector>
@@ -544,6 +546,20 @@ public:
     }
 };
 
+// Optional transport capability for callers that track accepted writes. It
+// leaves the stream processor interface unchanged for existing implementations.
+template<class TRequest>
+class IStreamWriteAcceptance {
+public:
+    using TWriteCallback = std::function<void(TGrpcStatus&&)>;
+    using TWriteAcceptanceTime = std::optional<std::chrono::steady_clock::time_point>;
+
+    virtual ~IStreamWriteAcceptance() = default;
+
+    // This includes requests accepted into the write queue.
+    virtual TWriteAcceptanceTime WriteWithAcceptanceTime(TRequest&& request, TWriteCallback callback) = 0;
+};
+
 class TGRpcSocketMutator;
 
 namespace NImpl {
@@ -972,7 +988,8 @@ using TStreamConnectedCallback = std::function<void(TGrpcStatus&&, typename IStr
 template<class TStub, class TRequest, class TResponse>
 class TStreamRequestReadWriteProcessor
     : public IStreamRequestReadWriteProcessor<TRequest, TResponse>
-    , public TGRpcRequestProcessorCommon {
+    , public TGRpcRequestProcessorCommon
+    , public IStreamWriteAcceptance<TRequest> {
 public:
     using TSelf = TStreamRequestReadWriteProcessor;
     using TBase = IStreamRequestReadWriteProcessor<TRequest, TResponse>;
@@ -980,6 +997,7 @@ public:
     using TConnectedCallback = TStreamConnectedCallback<TRequest, TResponse>;
     using TReadCallback = typename TBase::TReadCallback;
     using TWriteCallback = typename TBase::TWriteCallback;
+    using TWriteAcceptanceTime = typename IStreamWriteAcceptance<TRequest>::TWriteAcceptanceTime;
     using TAsyncReaderWriter = grpc::ClientAsyncReaderWriter<TRequest, TResponse>;
     using TAsyncReaderWriterPtr = std::unique_ptr<grpc::ClientAsyncReaderWriterInterface<TRequest, TResponse>>;
     using TAsyncRequest = std::unique_ptr<TAsyncReaderWriter> (TStub::*)(grpc::ClientContext*, grpc::CompletionQueue*, void*);
@@ -1011,7 +1029,17 @@ public:
     }
 
     void Write(TRequest&& request, TWriteCallback callback) override {
+        WriteImpl(request, callback, false);
+    }
+
+    TWriteAcceptanceTime WriteWithAcceptanceTime(TRequest&& request, TWriteCallback callback) override {
+        return WriteImpl(request, callback, true);
+    }
+
+private:
+    TWriteAcceptanceTime WriteImpl(TRequest& request, TWriteCallback& callback, bool measureAcceptance) {
         TGrpcStatus status;
+        TWriteAcceptanceTime acceptedAt;
 
         {
             std::unique_lock<std::mutex> guard(Mutex);
@@ -1021,14 +1049,19 @@ public:
                 status = TGrpcStatus(grpc::StatusCode::FAILED_PRECONDITION, "Client write side is already half-closed");
             } else if (ReadFinished || WriteFinished) {
                 status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Write request dropped");
-            } else if (WriteActive) {
-                auto& item = WriteQueue.emplace_back();
-                item.Callback.swap(callback);
-                item.Request.Swap(&request);
             } else {
-                WriteActive = true;
-                WriteCallback.swap(callback);
-                Stream->Write(request, OnWriteDoneTag.Prepare());
+                if (measureAcceptance) {
+                    acceptedAt = std::chrono::steady_clock::now();
+                }
+                if (WriteActive) {
+                    auto& item = WriteQueue.emplace_back();
+                    item.Callback.swap(callback);
+                    item.Request.Swap(&request);
+                } else {
+                    WriteActive = true;
+                    WriteCallback.swap(callback);
+                    Stream->Write(request, OnWriteDoneTag.Prepare());
+                }
             }
         }
 
@@ -1037,8 +1070,10 @@ public:
                 callback(std::move(status));
             });
         }
+        return acceptedAt;
     }
 
+public:
     void WritesDone(TWriteCallback callback) override {
         TGrpcStatus status;
         bool startWritesDone = false;

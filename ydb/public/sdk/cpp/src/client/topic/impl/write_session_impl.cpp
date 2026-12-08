@@ -242,8 +242,9 @@ TWriteSessionImpl::TWriteSessionImpl(
     } else {
         Counters = MakeIntrusive<TWriterCounters>(new ::NMonitoring::TDynamicCounters());
     }
-    if (!ProducerSubsession) {
+    if (WriterMetrics && !ProducerSubsession) {
         BufferMetrics.Register(WriterMetrics);
+        WriterMetrics->StartOldestAgeGauge();
     }
 }
 
@@ -1000,16 +1001,19 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
                                      << ", UnackedCount=" << inFlight.UnackedCount);
         }
 
-        const bool recordAccepted = WriterMetrics && !ProducerSubsession && !Aborting;
-        const auto acceptedAt = recordAccepted && bufferWaitStart
-            ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
+        const bool trackAdmission = WriterMetrics && !ProducerSubsession && !Aborting;
+        if (trackAdmission) {
+            messageMetrics = WriterMetrics->MakeMessageMetrics();
+        }
+        TWriterMetrics::TAdmission admission(trackAdmission ? WriterMetrics.get() : nullptr, messageMetrics);
         CurrentBatch.Add(
                 seqNo, createdAtValue, message.Data, message.Codec, message.OriginalSize,
                 message.MessageMeta_,
                 std::move(writeContext), std::move(messageMetrics)
         );
-        if (recordAccepted) {
-            WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message), acceptedAt, bufferWaitStart);
+        admission.Commit();
+        if (trackAdmission) {
+            WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message), admission.GetAcceptedAt(), bufferWaitStart);
         }
 
         ContinuationTokenIssued = false;
@@ -1305,7 +1309,7 @@ void TWriteSessionImpl::InitImpl() {
 
 // Called under lock. Invokes Processor->Write, which is assumed to be deadlock-safe
 void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&& req,
-                                             size_t requestMemoryUsage) {
+                                             size_t requestMemoryUsage, std::optional<size_t> firstNewMessage) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     Y_ASSERT(Processor);
@@ -1338,7 +1342,26 @@ void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&&
     };
 
     OnMemoryUsageChangedImpl(static_cast<i64>(requestMemoryUsage));
-    Processor->Write(std::move(req), callback);
+    auto* transport = WriterMetrics
+        ? dynamic_cast<NYdbGrpc::IStreamWriteAcceptance<TClientMessage>*>(Processor.Get())
+        : nullptr;
+    if (!transport || !firstNewMessage) {
+        Processor->Write(std::move(req), std::move(callback));
+        return;
+    }
+    const auto acceptedAt = transport->WriteWithAcceptanceTime(std::move(req), std::move(callback));
+    if (!acceptedAt) {
+        return;
+    }
+    // Read completion may already have the response timestamp, but it cannot
+    // consume these messages until it acquires the session lock.
+    for (size_t i = *firstNewMessage; i < SentOriginalMessages.size(); ++i) {
+        const auto& original = SentOriginalMessages[i];
+        if (original.ConfirmableOnTransport && original.Metrics) {
+            TWriterMetrics::TClock::time_point notSent;
+            original.Metrics->FirstSentAt.compare_exchange_strong(notSent, *acceptedAt, std::memory_order_release);
+        }
+    }
 }
 
 void TWriteSessionImpl::ReadFromProcessor() {
@@ -1406,6 +1429,9 @@ bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
 }
 
 void TWriteSessionImpl::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration) {
+    const auto receivedAt = WriterMetrics && grpcStatus.Ok() && WriterMetrics->IsDeliveryOpen()
+        ? TWriterMetrics::TWaitStart(TWriterMetrics::TClock::now())
+        : std::nullopt;
     TPlainStatus errorStatus;
     TProcessSrvMessageResult processResult;
     bool needSetValue = false;
@@ -1424,8 +1450,11 @@ void TWriteSessionImpl::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t co
             if (IsErrorMessage(*ServerMessage)) {
                 errorStatus = MakeErrorFromProto(*ServerMessage);
             } else {
-                processResult = ProcessServerMessageImpl();
+                processResult = ProcessServerMessageImpl(receivedAt);
                 needSetValue = !InitSeqNoSetDone && processResult.InitSeqNo.has_value() && (InitSeqNoSetDone = true);
+                if (needSetValue && receivedAt) {
+                    InitSeqNoReceivedAt.store(*receivedAt, std::memory_order_relaxed);
+                }
                 if (errorStatus.Ok() && processResult.Ok) {
                     doRead = true;
                 }
@@ -1541,7 +1570,9 @@ void TPrintable<TWriteSessionEvent::TReadyToAcceptEvent>::DebugString(TStringBui
     res << "ReadyToAcceptEvent";
 }
 
-TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMessageImpl() {
+TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMessageImpl(
+    TWriterMetrics::TWaitStart receivedAt)
+{
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     TProcessSrvMessageResult result;
@@ -1625,6 +1656,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
             writeStat->PartitionQuotedTime = durationConv(stat.partition_quota_wait_time());
             writeStat->TopicQuotedTime = durationConv(stat.topic_quota_wait_time());
 
+            TWriterMetrics::TAckBatch ackBatch;
             for (const auto& ack : batchWriteResponse.acks()) {
                 const uint64_t firstMsgId = GetIdImpl(ack.seq_no());
 
@@ -1664,9 +1696,12 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                     });
                 }
 
-                if (CleanupOnAcknowledgedImpl(firstMsgId)) {
+                if (CleanupOnAcknowledgedImpl(firstMsgId, receivedAt, ackBatch)) {
                     result.Events.emplace_back(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
                 }
+            }
+            if (receivedAt) {
+                WriterMetrics->RecordAckBatch(std::move(ackBatch));
             }
             if (KeepRetryStateUntilAck && !acksEvent.Acks.empty()) {
                 OnErrorResolved();
@@ -1685,7 +1720,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
     return result;
 }
 
-bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
+bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(
+    uint64_t id, TWriterMetrics::TWaitStart receivedAt, TWriterMetrics::TAckBatch& ackBatch)
+{
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     bool result = false;
@@ -1729,19 +1766,23 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     Y_ABORT_UNLESS(Counters->BytesInflightCompressed->Val() >= 0);
     Y_ABORT_UNLESS(Counters->BytesInflightUncompressed->Val() >= 0);
 
-    const bool recordWritten = WriterMetrics && confirmsLogicalRecords && !Aborting;
     for (size_t i = 0; i < packedMessageCount; ++i) {
         Y_ABORT_UNLESS(!SentOriginalMessages.empty());
         const auto& message = SentOriginalMessages.front();
         Y_ABORT_UNLESS(message.Id == id + i);
         WrittenInTx.erase(message.Id);
-        if (recordWritten && ProducerSubsession) {
-            WriterMetrics->RecordWritten(message.Metrics);
+        if (receivedAt && !Aborting) {
+            if (!ProducerSubsession && !message.Metrics) {
+                ++ackBatch.Untracked;
+            }
+            const auto observedAt = confirmsLogicalRecords ? receivedAt : std::nullopt;
+            WriterMetrics->CollectAcknowledgement(ackBatch, message.Metrics, observedAt,
+                confirmsLogicalRecords && ProducerSubsession);
         }
-        SentOriginalMessages.pop();
+        SentOriginalMessages.pop_front();
     }
-    if (recordWritten && !ProducerSubsession) {
-        WriterMetrics->RecordWritten(packedMessageCount);
+    if (receivedAt && confirmsLogicalRecords && !Aborting && !ProducerSubsession) {
+        ackBatch.Written += packedMessageCount;
     }
 
     return result;
@@ -1937,7 +1978,7 @@ void TWriteSessionImpl::ResetForRetryImpl() {
     OriginalMessagesToSend.swap(freshOriginalMessagesToSend);
     while (!SentOriginalMessages.empty()) {
         OriginalMessagesToSend.emplace_back(std::move(SentOriginalMessages.front()));
-        SentOriginalMessages.pop();
+        SentOriginalMessages.pop_front();
     }
     while (!freshOriginalMessagesToSend.empty()) {
         OriginalMessagesToSend.emplace_back(std::move(freshOriginalMessagesToSend.front()));
@@ -2272,10 +2313,8 @@ void TWriteSessionImpl::SendBatchBlock(
 
     const bool tracksLogicalRecords = block.CodecID == static_cast<ui32>(ECodec::KAFKA_BATCH);
     for (auto& message : batchMessages) {
-        if (tracksLogicalRecords && message.Metrics) {
-            message.Metrics->Sent.store(true, std::memory_order_relaxed);
-        }
-        SentOriginalMessages.emplace(std::move(message));
+        message.ConfirmableOnTransport = tracksLogicalRecords;
+        SentOriginalMessages.emplace_back(std::move(message));
     }
 }
 
@@ -2305,10 +2344,7 @@ void TWriteSessionImpl::SendStandardBlock(
             pair->set_key(TStringType{k});
             pair->set_value(TStringType{v});
         }
-        if (message.Metrics) {
-            message.Metrics->Sent.store(true, std::memory_order_relaxed);
-        }
-        SentOriginalMessages.emplace(std::move(message));
+        SentOriginalMessages.emplace_back(std::move(message));
         OriginalMessagesToSend.pop_front();
 
         msgData->set_uncompressed_size(block.OriginalSize);
@@ -2355,6 +2391,7 @@ void TWriteSessionImpl::SendImpl() {
 
     // Split ready blocks into requests bounded by the driver's outbound limit.
     while (IsReadyToSendNextImpl()) {
+        const size_t firstNewMessage = SentOriginalMessages.size();
         TClientMessage clientMessage;
         auto* writeRequest = clientMessage.mutable_write_request();
 
@@ -2406,14 +2443,14 @@ void TWriteSessionImpl::SendImpl() {
                 << writeRequest->messages(0).seq_no()
         );
         const size_t requestMemoryUsage = clientMessage.SpaceUsedLong();
-        WriteToProcessorImpl(std::move(clientMessage), requestMemoryUsage);
+        WriteToProcessorImpl(std::move(clientMessage), requestMemoryUsage, firstNewMessage);
     }
 }
 
 // Client method, no Lock
 bool TWriteSessionImpl::Close(TDuration closeTimeout) {
     if (Aborting || EventsQueue->IsClosed()) {
-        BufferMetrics.Close();
+        CloseWriterGauges();
         return false;
     }
     {
@@ -2456,7 +2493,7 @@ bool TWriteSessionImpl::Close(TDuration closeTimeout) {
             LOG_LAZY(DbDriverState->Log, TLOG_WARNING, LogPrefixImpl() << "Write session: could not confirm all writes in time or session aborted, perform hard shutdown");
         }
     }
-    BufferMetrics.Close();
+    CloseWriterGauges();
     if (needSetSeqNoValue) {
         InitSeqNoPromise.SetException("session closed");
     }
@@ -2534,6 +2571,13 @@ void TWriteSessionImpl::UpdateTimedCountersImpl() {
     }
 }
 
+void TWriteSessionImpl::CloseWriterGauges() noexcept {
+    BufferMetrics.Close();
+    if (WriterMetrics && !ProducerSubsession) {
+        WriterMetrics->StopOldestAgeGauge();
+    }
+}
+
 auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
@@ -2542,7 +2586,7 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
     }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
     PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
-    BufferMetrics.Close();
+    CloseWriterGauges();
     ++ConnectionGeneration;
     Cancel(DescribePartitionContext);
     Cancel(ConnectContext);
@@ -2584,12 +2628,15 @@ void TWriteSessionImpl::TPendingWrites::Cancel() {
     }
     while (!Sent.empty()) {
         Sent.front().CompleteFlush(false);
-        Sent.pop();
+        Sent.pop_front();
     }
 }
 
 void TWriteSessionImpl::DeactivateWriterGauges() noexcept {
     BufferMetrics.Deactivate();
+    if (WriterMetrics && !ProducerSubsession) {
+        WriterMetrics->DeactivateOldestAgeGauge();
+    }
 }
 
 void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
@@ -2622,7 +2669,7 @@ TWriteSessionImpl::~TWriteSessionImpl() {
             needClose = !InitSeqNoSetDone && (InitSeqNoSetDone = true);
         }
     }
-    BufferMetrics.Close();
+    CloseWriterGauges();
     if (needClose) {
         InitSeqNoPromise.SetException("session closed");
     }

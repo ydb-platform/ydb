@@ -253,7 +253,8 @@ void TProducer::TSplittedPartitionWorker::DoWork() {
     std::vector<std::uint32_t> writeSessionPartitionsToDestroy;
     bool handleGotMaxSeqNo = false;
     std::uint64_t maxSeqNo = 0;
-    std::unordered_map<std::uint32_t, std::uint64_t> cachedMaxSeqNos;
+    std::unordered_map<std::uint32_t, TWatermarkObservation> cachedMaxSeqNos;
+    std::vector<TWatermarkObservation> observations;
 
     std::unique_lock lock(Lock);
     std::weak_ptr<TProducer> producer = Producer->shared_from_this();
@@ -313,6 +314,7 @@ void TProducer::TSplittedPartitionWorker::DoWork() {
             handleGotMaxSeqNo = true;
             maxSeqNo = MaxSeqNo;
             cachedMaxSeqNos = CachedMaxSeqNos;
+            observations.swap(WatermarkObservations);
             writeSessionPartitionsToDestroy.swap(WriteSessionPartitionsToDestroy);
             MoveTo(EState::Done);
             break;
@@ -329,7 +331,7 @@ void TProducer::TSplittedPartitionWorker::DoWork() {
 
     if (handleGotMaxSeqNo) {
         Producer->MessagesWorker->RebuildPendingMessagesIndex(PartitionId);
-        Producer->MessagesWorker->ScheduleResendMessages(PartitionId, maxSeqNo);
+        Producer->MessagesWorker->ScheduleResendMessages(PartitionId, maxSeqNo, observations);
         auto partitionIt = Producer->Partitions.find(PartitionId);
         Y_ABORT_UNLESS(partitionIt != Producer->Partitions.end(), "Partition %u not found", PartitionId);
         for (const auto& child : partitionIt->second.Children_) {
@@ -359,9 +361,19 @@ void TProducer::TSplittedPartitionWorker::MoveTo(EState state) {
     LOG_LAZY(Producer->DbDriverState->Log, TLOG_INFO, Producer->LogPrefix() << "Moving splitted partition worker for partition " << PartitionId << " to state " << GetStateName());
 }
 
-void TProducer::TSplittedPartitionWorker::UpdateMaxSeqNo(std::uint32_t partitionId, std::uint64_t maxSeqNo) {
-    CachedMaxSeqNos[partitionId] = maxSeqNo;
+void TProducer::TSplittedPartitionWorker::UpdateMaxSeqNo(std::uint32_t partitionId, std::uint64_t maxSeqNo,
+    TWriterMetrics::TClock::time_point receivedAt)
+{
+    CachedMaxSeqNos[partitionId] = {maxSeqNo, receivedAt};
     MaxSeqNo = std::max(MaxSeqNo, maxSeqNo);
+    if (receivedAt != TWriterMetrics::TClock::time_point{}) {
+        try {
+            WatermarkObservations.push_back({maxSeqNo, receivedAt});
+        } catch (...) {
+            // Metrics must not interfere with split recovery.
+            return;
+        }
+    }
 }
 
 bool TProducer::TSplittedPartitionWorker::IsDone() const {
@@ -534,7 +546,9 @@ void TProducer::TSplittedPartitionWorker::LaunchGetMaxSeqNoFutures(std::unique_l
         Y_ABORT_UNLESS(ancestorIt != Producer->Partitions.end(), "Ancestor partition %u not found", ancestor);
         if (ancestorIt->second.CachedMaxSeqNo.has_value()) {
             --NotReadyFutures;
-            UpdateMaxSeqNo(ancestor, ancestorIt->second.CachedMaxSeqNo.value());
+            const auto& cached = *ancestorIt->second.CachedMaxSeqNo;
+            // Reusing a cached sequence number does not create new timing evidence.
+            UpdateMaxSeqNo(ancestor, cached.SeqNo, cached.ReceivedAt);
             continue;
         }
         auto wrappedSession = Producer->SessionsWorker->GetOrCreateWriteSession(ancestor, false);
@@ -569,7 +583,10 @@ void TProducer::TSplittedPartitionWorker::LaunchGetMaxSeqNoFutures(std::unique_l
                     selfPtr->MoveTo(EState::Failed);
                     needRunMainWorker = true;
                 } else {
-                    selfPtr->UpdateMaxSeqNo(ancestor, result.GetValue());
+                    const auto receivedAt = producerPtr->WriterMetrics
+                        ? wrappedSession->Session->GetInitSeqNoReceivedAt()
+                        : TWriterMetrics::TClock::time_point{};
+                    selfPtr->UpdateMaxSeqNo(ancestor, result.GetValue(), receivedAt);
                     selfPtr->WriteSessionPartitionsToDestroy.push_back(ancestor);
                     if (--selfPtr->NotReadyFutures == 0) {
                         selfPtr->MoveTo(EState::GotMaxSeqNo);
@@ -796,6 +813,9 @@ bool TProducer::TEventsWorker::AddSessionClosedIfNeeded() {
     if (EventsOutputQueue.empty() && (Producer->MessagesWorker->IsQueueEmpty() || Producer->Done.load())) {
         // The terminal handler can run inline before Close retires the gauges.
         Producer->BufferMetrics.Deactivate();
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->DeactivateOldestAgeGauge();
+        }
         EventsOutputQueue.push_back(*CloseEvent);
         return true;
     }
@@ -1216,7 +1236,7 @@ void TProducer::TMessagesWorker::RechoosePartitionIfNeeded(MessageIter message) 
 
 void TProducer::TMessagesWorker::HandleReadyInitSeqNoFutures() {
     std::unique_lock lock(InitLock);
-    for (const auto& partition : GotInitSeqNoPartitions) {
+    for (const auto& [partition, receivedAt] : GotInitSeqNoPartitions) {
         auto it = InitGetMaxSeqNoFutures.find(partition);
         Y_ABORT_UNLESS(it != InitGetMaxSeqNoFutures.end(), "Init get max seq no future not found");
         Y_ABORT_UNLESS(it->second.IsReady(), "Init get max seq no future is not ready");
@@ -1225,7 +1245,7 @@ void TProducer::TMessagesWorker::HandleReadyInitSeqNoFutures() {
         CurrentSeqNo = std::max(CurrentSeqNo, gotMaxSeqNo);
         auto partitionIt = Producer->Partitions.find(partition);
         Y_ABORT_UNLESS(partitionIt != Producer->Partitions.end(), "Partition %u not found", partition);
-        partitionIt->second.CachedMaxSeqNo = gotMaxSeqNo;
+        partitionIt->second.CachedMaxSeqNo = TWatermarkObservation{gotMaxSeqNo, receivedAt};
         InitGetMaxSeqNoFutures.erase(it);
     }
 
@@ -1282,7 +1302,8 @@ bool TProducer::TMessagesWorker::LazyInit() {
         InitWriteSessions.push_back(wrappedSession);
         auto initGetMaxSeqNoFuture = wrappedSession->Session->GetInitSeqNo();
 
-        initGetMaxSeqNoFuture.Subscribe([self, producer, partitionId](NThreading::TFuture<uint64_t> future) {
+        const std::weak_ptr<TWriteSession> session = wrappedSession->Session;
+        initGetMaxSeqNoFuture.Subscribe([self, producer, partitionId, session](NThreading::TFuture<uint64_t> future) {
             auto selfPtr = self.lock();
             if (!selfPtr) {
                 return;
@@ -1297,9 +1318,15 @@ bool TProducer::TMessagesWorker::LazyInit() {
                 return;
             }
 
+            TWriterMetrics::TClock::time_point receivedAt;
+            if (producerPtr->WriterMetrics && !future.HasException()) {
+                if (auto opened = session.lock()) {
+                    receivedAt = opened->GetInitSeqNoReceivedAt();
+                }
+            }
             {
                 std::lock_guard lock(selfPtr->InitLock);
-                selfPtr->GotInitSeqNoPartitions.push_back(partitionId);
+                selfPtr->GotInitSeqNoPartitions.emplace_back(partitionId, receivedAt);
             }
             producerPtr->RunMainWorker(partitionId);
         });
@@ -1431,6 +1458,11 @@ void TProducer::TMessagesWorker::PopInFlightMessage() {
     }
 
     Producer->ReleaseReservedMemory(it->Data.size());
+    if (Producer->WriterMetrics && !it->WriterMessageMetrics) {
+        // With no shared metric record the ordered queue is the authority for
+        // retiring this logical write exactly once, including split recovery.
+        Producer->WriterMetrics->RetireUntrackedMessage();
+    }
 
     auto flushResult = TFlushResult{
         .Status = EFlushStatus::Success,
@@ -1496,7 +1528,9 @@ void TProducer::TMessagesWorker::SetClosedStatusToFlushPromises(std::optional<TC
     }
 }
 
-void TProducer::TMessagesWorker::ScheduleResendMessages(std::uint32_t partition, std::uint64_t afterSeqNo) {
+void TProducer::TMessagesWorker::ScheduleResendMessages(std::uint32_t partition, std::uint64_t afterSeqNo,
+    const std::vector<TWatermarkObservation>& observations)
+{
     auto it = InFlightMessagesIndex.find(partition);
     if (it == InFlightMessagesIndex.end()) {
         return;
@@ -1508,6 +1542,8 @@ void TProducer::TMessagesWorker::ScheduleResendMessages(std::uint32_t partition,
     size_t ackIdx = 0;
     auto ackQueueEnd = Producer->EventsWorker->AckQueueEnd(partition);
     std::vector<TWriteSessionEvent::TWriteAck> acksToSend;
+    TWriterMetrics::TAckBatch ackBatch;
+    const bool observeAcknowledgements = Producer->WriterMetrics && Producer->WriterMetrics->IsDeliveryOpen();
 
     while (resendIt != list.end()) {
         if (!(*resendIt)->SeqNo.has_value() || (*resendIt)->SeqNo.value() > afterSeqNo) {
@@ -1537,12 +1573,30 @@ void TProducer::TMessagesWorker::ScheduleResendMessages(std::uint32_t partition,
             ++ackIdx;
         }
         const auto& metrics = (*resendIt)->WriterMessageMetrics;
-        if (metrics && metrics->Sent.load(std::memory_order_relaxed)) {
-            Producer->WriterMetrics->RecordWritten(metrics);
+        if (observeAcknowledgements && metrics) {
+            const auto firstSentAt = metrics->FirstSentAt.load(std::memory_order_acquire);
+            if (firstSentAt != TWriterMetrics::TClock::time_point{}) {
+                TWriterMetrics::TWaitStart confirmedAt;
+                for (const auto& observation : observations) {
+                    if (observation.SeqNo >= seqNo && observation.ReceivedAt >= firstSentAt
+                        && (!confirmedAt || observation.ReceivedAt < *confirmedAt))
+                    {
+                        confirmedAt = observation.ReceivedAt;
+                    }
+                }
+                Producer->WriterMetrics->CollectAcknowledgement(ackBatch, metrics, confirmedAt, true);
+            } else {
+                // The recovered watermark ends delivery even when this particular
+                // local write had not yet reached a transport.
+                Producer->WriterMetrics->CollectAcknowledgement(ackBatch, metrics, std::nullopt, false);
+            }
         }
         ++resendIt;
     }
 
+    if (observeAcknowledgements) {
+        Producer->WriterMetrics->RecordAckBatch(std::move(ackBatch));
+    }
     if (!acksToSend.empty()) {
         TWriteSessionEvent::TAcksEvent event;
         event.Acks = std::move(acksToSend);
@@ -1814,7 +1868,10 @@ TProducer::TProducer(
     SessionsWorker = std::make_shared<TSessionsWorker>(this);
     MessagesWorker = std::make_shared<TMessagesWorker>(this);
     EventsWorker = std::make_shared<TEventsWorker>(this);
-    BufferMetrics.Register(WriterMetrics);
+    if (WriterMetrics) {
+        BufferMetrics.Register(WriterMetrics);
+        WriterMetrics->StartOldestAgeGauge();
+    }
 
     if (Settings.AsyncExecutionMode_) {
         MainWorkerThread = SystemThreadFactory()->Run([this] {
@@ -1872,7 +1929,7 @@ size_t TProducer::GetIdleSessionsCount() {
 TCloseResult TProducer::Close(TDuration closeTimeout) {
     if (Closed.exchange(true)) {
         if (Done.load()) {
-            BufferMetrics.Close();
+            CloseWriterGauges();
         }
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TCloseResult{
@@ -1889,7 +1946,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     RunUserEventLoop();
     Done.store(true);
     WakeMainWorkerThread();
-    BufferMetrics.Close();
+    CloseWriterGauges();
 
     {
         std::lock_guard lock(GlobalLock);
@@ -1909,10 +1966,17 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     return TCloseResult{ .Status = ECloseStatus::Timeout };
 }
 
+void TProducer::CloseWriterGauges() noexcept {
+    BufferMetrics.Close();
+    if (WriterMetrics) {
+        WriterMetrics->StopOldestAgeGauge();
+    }
+}
+
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     if (!Done.exchange(true)) {
-        BufferMetrics.Close();
+        CloseWriterGauges();
     }
     WakeMainWorkerThread();
 }
@@ -2231,15 +2295,16 @@ TWriteResult TProducer::WriteToExplicitPartition(
         }
 
         const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
-        const auto acceptedAt = bufferWaitStart ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
         TMessageInfo messageInfo(std::string{}, std::string{}, std::move(message), partition);
         if (WriterMetrics) {
             messageInfo.WriterMessageMetrics = WriterMetrics->MakeMessageMetrics();
         }
         Metrics.IncIncomingMessages();
+        TWriterMetrics::TAdmission admission(WriterMetrics.get(), messageInfo.WriterMessageMetrics);
         MessagesWorker->AddMessage(std::move(messageInfo));
+        admission.Commit();
         if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize, acceptedAt, bufferWaitStart);
+            WriterMetrics->RecordAccepted(uncompressedSize, admission.GetAcceptedAt(), bufferWaitStart);
         }
         RunUserEventLoop();
     }
@@ -2254,6 +2319,9 @@ TWriteResult TProducer::WriteToExplicitPartition(
 void TProducer::DrainClientRequests() {
     std::vector<TClientRequest> clientRequests;
     ClientRequests.DequeueAll(&clientRequests);
+    if (!clientRequests.empty() && WriterMetrics) {
+        WriterMetrics->WaitForAdmission();
+    }
 
     for (auto& request : clientRequests) {
         switch (request.Kind) {
@@ -2469,21 +2537,22 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory, 
         }
 
         const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
-        const auto acceptedAt = bufferWaitStart ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
         try {
             TMessageInfo messageInfo(std::move(message));
             if (WriterMetrics) {
                 messageInfo.WriterMessageMetrics = WriterMetrics->MakeMessageMetrics();
             }
+            TWriterMetrics::TAdmission admission(WriterMetrics.get(), messageInfo.WriterMessageMetrics);
             ClientRequests.Enqueue(TClientRequest(std::move(messageInfo)));
+            admission.Commit();
+            if (WriterMetrics) {
+                WriterMetrics->RecordAccepted(uncompressedSize, admission.GetAcceptedAt(), bufferWaitStart);
+            }
         } catch (...) {
             ReleaseReservedMemory(memoryUsage);
             throw;
         }
 
-        if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize, acceptedAt, bufferWaitStart);
-        }
         Metrics.IncIncomingMessages();
         RequestMainWorkerRun(-1);
 

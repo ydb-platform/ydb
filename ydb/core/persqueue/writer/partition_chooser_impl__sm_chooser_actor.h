@@ -23,7 +23,8 @@ public:
                            NWilson::TTraceId traceId)
         : TAbstractPartitionChooserActor<TSMPartitionChooserActor<TPipeCreator>, TPipeCreator>(
                 parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
-                config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr)
+                config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr,
+                config.GetPQTabletConfig().GetYdbDatabasePath())
         , Graph(graph) {
     }
 
@@ -33,7 +34,9 @@ public:
         }
         BoundaryPartition = ChoosePartitionSync();
 
-        if (TThis::SourceId) {
+        if (TThis::MigrationEnabled) {
+            TThis::InitTable(ctx);
+        } else if (TThis::SourceId) {
             GetOwnershipFast(ctx);
         } else {
             TThis::Partition = BoundaryPartition;

@@ -45,20 +45,20 @@ public:
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
                                                                    : ESourceIdTableGeneration::SrcIdMeta2;
 
-        const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
+        MappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
         // The composite key must be unique across all schemeshards.
         const TString topicUniqueId = ToString(OwnerId) + "+" + ToString(TopicId);
-        TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
+        TopicKey = MappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
         // back-filled by an alter on a pre-existing topic (IdTxStep != 0, the sentinel 0
         // means the Id was set at create) and only during the transition window.
-        LegacyKeySelectEnabled = mappingByIdEnabled && IdTxStep != 0
+        LegacyKeySelectEnabled = MappingByIdEnabled && IdTxStep != 0
             && TAppData::TimeProvider->Now() - TInstant::MilliSeconds(IdTxStep) < NPQ::SourceIdMappingTtl;
 
         try {
             EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
-                        mappingByIdEnabled ? TopicKey : TopicHashName, sourceId, TableGeneration
+                        MappingByIdEnabled ? TopicKey : TopicHashName, sourceId, TableGeneration
                 );
             if (LegacyKeySelectEnabled) {
                 FallbackEncodedSourceId = NSourceIdEncoding::EncodeSrcId(
@@ -69,9 +69,10 @@ public:
             return false;
         }
 
-        SelectQuery = GetSelectSourceIdQueryFromPath(pqConfig.GetSourceIdTablePath(), TableGeneration);
-        UpdateQuery = GetUpdateSourceIdQueryFromPath(pqConfig.GetSourceIdTablePath(), TableGeneration);
-        UpdateAccessTimeQuery = GetUpdateAccessTimeQueryFromPath(pqConfig.GetSourceIdTablePath(), TableGeneration);
+        const TString path = TableGeneration == ESourceIdTableGeneration::PartitionMapping
+            ? NGRpcProxy::V1::TSrcIdMetaInitManager::GetInstant()->GetStorageTablePath()
+            : pqConfig.GetSourceIdTablePath();
+        SetQueries(path);
 
         YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "TTableHelper",
             {"selectQuery", SelectQuery});
@@ -83,7 +84,37 @@ public:
         return true;
     }
 
+    void UseLocalTable(const TString& database) {
+        DatabaseOverride = database;
+        LegacyKeySelectEnabled = false;
+        SetQueries(database + "/.metadata/SourceIdMeta2");
+    }
+
+    void ImportRow(const TTableHelper& source) {
+        PartitionId_ = source.PartitionId_;
+        SeqNo_ = source.SeqNo_;
+        CreateTime = source.CreateTime;
+        AccessTime = source.AccessTime;
+    }
+
+    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeCommitRequest(const TActorContext& ctx) {
+        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto* request = ev->Record.MutableRequest();
+        request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+        request->SetQuery("SELECT 1;");
+        request->SetDatabase(GetDatabaseName(ctx));
+        request->SetSessionId(KqpSessionId);
+        request->MutableTxControl()->set_tx_id(TxId);
+        request->MutableTxControl()->set_commit_tx(true);
+        TxId.clear();
+        return ev;
+    }
+
     TString GetDatabaseName(const TActorContext& ctx) {
+        if (DatabaseOverride) {
+            return DatabaseOverride;
+        }
         const auto& pqConfig = AppData(ctx)->PQConfig;
         switch (TableGeneration) {
             case ESourceIdTableGeneration::SrcIdMeta2:
@@ -131,6 +162,7 @@ public:
 
             KqpSessionId = "";
         }
+        TxId.clear();
     }
 
     THolder<NKqp::TEvKqp::TEvCloseSessionRequest> MakeCloseSessionRequest() {
@@ -145,6 +177,10 @@ public:
     }
 
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSelectQueryRequest(const NActors::TActorContext& ctx) {
+        PartitionId_.reset();
+        SeqNo_.reset();
+        CreateTime = 0;
+        AccessTime = 0;
         SelectPhase = ESelectPhase::Primary;
         return MakeSelectQueryRequestImpl(TopicKey, EncodedSourceId, ctx);
     }
@@ -153,6 +189,10 @@ public:
     // the legacy name-based key, continuing the same open transaction.
     bool NeedLegacyKeySelect() const {
         return SelectPhase == ESelectPhase::Primary && LegacyKeySelectEnabled && !PartitionId_;
+    }
+
+    bool HasLegacyKeyRow() const {
+        return MappingByIdEnabled && SelectPhase == ESelectPhase::LegacyKey && PartitionId_.has_value();
     }
 
     void SendLegacyKeySelectRequest(const TActorContext& ctx) {
@@ -207,7 +247,7 @@ public:
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 
-    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx) {
+    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx, std::optional<ui64> accessTime = std::nullopt) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -247,7 +287,7 @@ public:
                 .Uint64(CreateTime)
                 .Build()
             .AddParam("$AccessTime")
-                .Uint64(TAppData::TimeProvider->Now().MilliSeconds())
+                .Uint64(accessTime.value_or(TAppData::TimeProvider->Now().MilliSeconds()))
                 .Build()
             .AddParam("$SeqNo")
                 .Uint64(seqNo.value_or(0))
@@ -264,6 +304,14 @@ public:
     }
 
 private:
+    void SetQueries(const TString& path) {
+        SelectQuery = GetSelectSourceIdQueryFromPath(path, TableGeneration);
+        UpdateQuery = GetUpdateSourceIdQueryFromPath(path, TableGeneration);
+        UpdateAccessTimeQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration);
+    }
+
+    TString DatabaseOverride;
+
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSelectQueryRequestImpl(const TString& topicKey,
                                                                       const NPQ::NSourceIdEncoding::TEncodedSourceId& encodedSourceId,
                                                                       const NActors::TActorContext& ctx) {
@@ -320,6 +368,7 @@ private:
 
     // The key the mapping rows are written with: TopicId when set, TopicName otherwise.
     TString TopicKey;
+    bool MappingByIdEnabled = false;
     bool LegacyKeySelectEnabled = false;
     ESelectPhase SelectPhase = ESelectPhase::Primary;
 

@@ -1,5 +1,8 @@
 #include "metadata_initializers.h"
 
+#include <util/string/builder.h>
+#include <util/string/subst.h>
+
 namespace NKikimr::NGRpcProxy::V1 {
 
 using namespace NMetadata;
@@ -90,3 +93,27 @@ void TSrcIdMetaInitializer::DoPrepare(NInitializer::IInitializerInput::TPtr cont
 }
 
 } // namespace NKikimr::NGRpcProxy::V1
+
+namespace NKikimr::NPQ {
+
+TString GetCreateLocalSourceIdMetaQuery(const TString& database) {
+    TString path = database + "/.metadata/SourceIdMeta2";
+    SubstGlobal(path, "`", "``");
+    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << path << R"(` (
+        Hash Uint32,
+        Topic Utf8,
+        SourceId Utf8,
+        Partition Uint32,
+        CreateTime Uint64,
+        AccessTime Uint64,
+        SeqNo Uint64,
+        PRIMARY KEY (Hash, SourceId, Topic)
+    ) WITH (
+        TTL = Interval("P16D") ON AccessTime AS MILLISECONDS,
+        AUTO_PARTITIONING_BY_SIZE = ENABLED,
+        AUTO_PARTITIONING_BY_LOAD = ENABLED,
+        AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 1000
+    );)";
+}
+
+} // namespace NKikimr::NPQ

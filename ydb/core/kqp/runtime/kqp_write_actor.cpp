@@ -3215,14 +3215,16 @@ public:
 
         if (AppData()->FeatureFlags.GetEnableStreamingQueriesCounters()) {
             if (const auto it = args.TaskParams.find("query_path"); it != args.TaskParams.end() && !it->second.empty()) {
-                const auto queryCounters = Counters->GetKqpCounters()
+                QueryPath = it->second;
+                SinkCounters = Counters->GetKqpCounters()
                     ->GetSubgroup("subsystem", "DqSinkTracker")
-                    ->GetSubgroup("sink", "TableSink")
-                    ->GetSubgroup("path", it->second);
-                InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
-                EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
+                    ->GetSubgroup("sink", "TableSink");
             }
         }
+
+        const auto queryCounters = QueryPath.empty() ? SinkCounters : SinkCounters->GetSubgroup("path", QueryPath);
+        InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
+        EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
 
         TVector<NKikimrKqp::TKqpColumnMetadataProto> columnsMetadata(
             Settings.GetColumns().begin(),
@@ -3317,6 +3319,7 @@ public:
 
 private:
     virtual ~TKqpDirectWriteActor() {
+        SinkCounters->RemoveSubgroup("path", QueryPath);
     }
 
     void CommitState(const NYql::NDqProto::TCheckpoint& checkpoint) final {
@@ -3416,9 +3419,7 @@ private:
                     WriteTableActor->Write(WriteToken, std::move(data));
                 } else if (std::holds_alternative<NYql::NDqProto::TCheckpoint>(variant)) {
                     CheckpointInProgress = std::get<NYql::NDqProto::TCheckpoint>(std::move(variant));
-                    if (InFlyCheckpoints) {
-                        InFlyCheckpoints->Inc();
-                    }
+                    InFlyCheckpoints->Inc();
                     WriteTableActor->FlushBuffers();
                     if (WriteTableActor->IsEmpty()) {
                         DoCheckpoint();
@@ -3510,9 +3511,7 @@ private:
 
     void PassAway() override {
         if (CheckpointInProgress) {
-            if (InFlyCheckpoints) {
-                InFlyCheckpoints->Dec();
-            }
+            InFlyCheckpoints->Dec();
             CheckpointInProgress = std::nullopt;
         }
         if (WriteTableActor) {
@@ -3542,9 +3541,7 @@ private:
 
     void OnMessageAcknowledged(TKqpTableWriteActor&, ui64,
             const IShardedWriteController::TMessageAcknowledgedResult& result) override {
-        if (EgressDataRate) {
-            EgressDataRate->Add(result.DataSize);
-        }
+        EgressDataRate->Add(result.DataSize);
         EgressStats.Bytes += result.DataSize;
         EgressStats.Chunks++;
         EgressStats.Splits++;
@@ -3572,9 +3569,7 @@ private:
         YQL_ENSURE(CheckpointInProgress);
         Callbacks->OnAsyncOutputStateSaved({}, OutputIndex, *CheckpointInProgress);
         CheckpointInProgress = std::nullopt;
-        if (InFlyCheckpoints) {
-            InFlyCheckpoints->Dec();
-        }
+        InFlyCheckpoints->Dec();
     }
 
     TString LogPrefix;
@@ -3587,6 +3582,8 @@ private:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     IDataBatcherPtr Batcher;
 
+    NMonitoring::TDynamicCounterPtr SinkCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    TString QueryPath;
     NMonitoring::TDynamicCounters::TCounterPtr InFlyCheckpoints;
     NMonitoring::TDynamicCounters::TCounterPtr EgressDataRate;
     const TTableId TableId;

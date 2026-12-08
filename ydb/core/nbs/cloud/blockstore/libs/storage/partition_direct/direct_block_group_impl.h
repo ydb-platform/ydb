@@ -316,7 +316,7 @@ private:
     TLogTitle LogTitle;
     ITraceService* TraceService = nullptr;
     IPartitionDirectService* Service = nullptr;
-    IPartitionDirectService::TDelayedScheduler ScheduleAfterDelay;
+    IDelayedSchedulerPtr DelayedScheduler;
 
     TDBGConnections Connections;
     TVector<TVChunkWeakPtr> VChunks;

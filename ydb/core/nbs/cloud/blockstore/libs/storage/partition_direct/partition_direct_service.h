@@ -16,9 +16,22 @@
 #include <util/datetime/base.h>
 #include <util/system/types.h>
 
+#include <memory>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+// Schedules request callbacks independently of the partition service lifetime.
+struct IDelayedScheduler
+{
+    virtual ~IDelayedScheduler() = default;
+
+    virtual void
+    Schedule(TExecutorPtr executor, TDuration delay, TCallback callback) = 0;
+};
+
+using IDelayedSchedulerPtr = std::shared_ptr<IDelayedScheduler>;
 
 struct IPartitionDirectService: public IDiskStateProvider
 {
@@ -26,11 +39,8 @@ struct IPartitionDirectService: public IDiskStateProvider
 
     [[nodiscard]] virtual TVolumeConfigPtr GetVolumeConfig() const = 0;
 
-    using TDelayedScheduler =
-        std::function<void(TExecutorPtr, TDuration, TCallback)>;
-
-    // The returned scheduler can be used after the partition service stops.
-    virtual TDelayedScheduler GetDelayedScheduler() const = 0;
+    // The scheduler remains usable after the partition service is destroyed.
+    virtual IDelayedSchedulerPtr GetDelayedScheduler() const = 0;
 
     // Asynchronously persists the vchunk config and dirty-map state in one
     // partition Local DB transaction. Caller must ensure cfg.IsValid().

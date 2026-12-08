@@ -18,6 +18,11 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/yexception.h>
+
+#include <exception>
+#include <utility>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NKikimr;
@@ -351,7 +356,7 @@ IOraclePtr TDirectBlockGroup::GetOracle()
 
 void TDirectBlockGroup::Schedule(TDuration delay, TCallback callback)
 {
-    ScheduleAfterDelay(Executor, delay, std::move(callback));
+    DelayedScheduler->Schedule(Executor, delay, std::move(callback));
 }
 
 std::shared_ptr<NWilson::TSpan> TDirectBlockGroup::CreateChildSpan(
@@ -375,7 +380,7 @@ NThreading::TFuture<void> TDirectBlockGroup::Run(
 {
     TraceService = traceService;
     Service = service;
-    ScheduleAfterDelay = service->GetDelayedScheduler();
+    DelayedScheduler = service->GetDelayedScheduler();
     Oracle.SetDiskStateProvider(service);
 
     ScheduleOracleThinking();

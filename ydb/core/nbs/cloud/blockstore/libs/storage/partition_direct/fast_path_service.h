@@ -37,8 +37,7 @@ private:
     const NActors::TActorId PartitionActorId;
     const TStorageConfigPtr StorageConfig;
     const TDiskDescription DiskDescription;
-    const ISchedulerPtr Scheduler;
-    const ITimerPtr Timer;
+    const IDelayedSchedulerPtr DelayedScheduler;
     const TVector<IDirectBlockGroupPtr> DirectBlockGroups;
     const IArenaAllocatorPtr ArenaAllocator;
     // Chaos controllers are indexed by DirectBlockGroup index.
@@ -114,7 +113,7 @@ public:
     // IPartitionDirectService implementation
     TVolumeConfigPtr GetVolumeConfig() const override;
 
-    TDelayedScheduler GetDelayedScheduler() const override;
+    IDelayedSchedulerPtr GetDelayedScheduler() const override;
 
     TPersistResultFuture UpdateVChunkState(
         const TVChunkConfig& cfg,
@@ -190,10 +189,6 @@ public:
 private:
     void OnRegionStopped(size_t regionIndex);
     void OnAllRegionsStopped();
-    void ScheduleAfterDelay(
-        TExecutorPtr executor,
-        TDuration delay,
-        TCallback callback);
 
     void ScheduleDirtyMapDebugPrint();
     void QueryDirtyMapDebugDump();

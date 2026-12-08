@@ -15,6 +15,31 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 struct TPartitionDirectServiceMock: public IPartitionDirectService
 {
+private:
+    // Execute delayed work immediately unless the fixture suppresses it.
+    class TScheduler final: public IDelayedScheduler
+    {
+    public:
+        explicit TScheduler(bool dropCallbacks)
+            : DropCallbacks(dropCallbacks)
+        {}
+
+        void Schedule(
+            TExecutorPtr executor,
+            TDuration delay,
+            TCallback callback) override
+        {
+            Y_UNUSED(delay);
+            if (!DropCallbacks) {
+                executor->ExecuteSimple(std::move(callback));
+            }
+        }
+
+    private:
+        const bool DropCallbacks;
+    };
+
+public:
     struct TAddHostRequest
     {
         size_t DirectBlockGroupId = 0;
@@ -75,17 +100,9 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
         return VolumeConfig;
     }
 
-    TDelayedScheduler GetDelayedScheduler() const override
+    IDelayedSchedulerPtr GetDelayedScheduler() const override
     {
-        return [drop = DropScheduledCallbacks](
-                   TExecutorPtr executor,
-                   TDuration,
-                   TCallback callback)
-        {
-            if (!drop) {
-                executor->ExecuteSimple(std::move(callback));
-            }
-        };
+        return std::make_shared<TScheduler>(DropScheduledCallbacks);
     }
 
     TPersistResultFuture UpdateVChunkState(

@@ -127,6 +127,31 @@ TVector<TRegionPtr> CreateRegions(
     return regions;
 }
 
+// Adapts the shared NBS scheduler to partition-relative delays.
+class TDelayedScheduler final: public IDelayedScheduler
+{
+public:
+    TDelayedScheduler(ISchedulerPtr scheduler, ITimerPtr timer)
+        : Scheduler(std::move(scheduler))
+        , Timer(std::move(timer))
+    {}
+
+    void Schedule(
+        TExecutorPtr executor,
+        TDuration delay,
+        TCallback callback) override
+    {
+        Scheduler->Schedule(
+            executor.get(),
+            Timer->Now() + delay,
+            std::move(callback));
+    }
+
+private:
+    const ISchedulerPtr Scheduler;
+    const ITimerPtr Timer;
+};
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -150,8 +175,11 @@ TFastPathService::TFastPathService(
     , PartitionActorId(partitionActorId)
     , StorageConfig(std::move(storageConfig))
     , DiskDescription(diskDescription)
-    , Scheduler(std::move(scheduler))
-    , Timer(std::move(timer))
+    , DelayedScheduler(
+          scheduler ? std::make_shared<TDelayedScheduler>(
+                          std::move(scheduler),
+                          std::move(timer))
+                    : nullptr)
     , DirectBlockGroups(std::move(directBlockGroups))
     , ArenaAllocator(
           DirectBlockGroups.front()->GetArenaAllocatorPool()->GetAllocator())
@@ -440,30 +468,9 @@ NWilson::TSpan TFastPathService::CreateRootSpan(TStringBuf name)
         ActorSystem);
 }
 
-IPartitionDirectService::TDelayedScheduler
-TFastPathService::GetDelayedScheduler() const
+IDelayedSchedulerPtr TFastPathService::GetDelayedScheduler() const
 {
-    return
-        [scheduler = Scheduler,
-         timer =
-             Timer](TExecutorPtr executor, TDuration delay, TCallback callback)
-    {
-        scheduler->Schedule(
-            executor.get(),
-            timer->Now() + delay,
-            std::move(callback));
-    };
-}
-
-void TFastPathService::ScheduleAfterDelay(
-    TExecutorPtr executor,
-    TDuration delay,
-    TCallback callback)
-{
-    Scheduler->Schedule(
-        executor.get(),
-        Timer->Now() + delay,
-        std::move(callback));
+    return DelayedScheduler;
 }
 
 TPersistResultFuture TFastPathService::UpdateVChunkState(
@@ -759,7 +766,7 @@ void TFastPathService::ScheduleDirtyMapDebugPrint()
         return;
     }
 
-    ScheduleAfterDelay(
+    DelayedScheduler->Schedule(
         nullptr,
         delay,
         [weakSelf = weak_from_this()]()
@@ -817,11 +824,11 @@ void TFastPathService::OnDebugDump(size_t dbgIndex, TDBGDumpResponse dump)
 void TFastPathService::ScheduleVChunkCountersUpdate()
 {
     auto delay = StorageConfig->GetVChunkCountersUpdateInterval();
-    if (!delay || !Scheduler) {
+    if (!delay || !DelayedScheduler) {
         return;
     }
 
-    ScheduleAfterDelay(
+    DelayedScheduler->Schedule(
         nullptr,
         delay,
         [weakSelf = weak_from_this()]()

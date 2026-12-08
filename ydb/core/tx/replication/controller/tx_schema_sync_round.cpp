@@ -524,10 +524,12 @@ bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplicat
     return object && (object->State == ESchemaObjectState::Dropping || object->State == ESchemaObjectState::Blocked);
 }
 
-// A failed drop of our destination, with no stream work left; a failed join still cleaning up its stream is not.
+// A failed drop of our destination or of the source stream, with no stream work left;
+// a failed join still cleaning up its stream is not.
 bool TController::IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
     const auto stream = target.GetStreamState();
-    return target.GetDstState() == TReplication::EDstState::Error && target.GetDstPathId()
+    return target.GetDstState() == TReplication::EDstState::Error
+        && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
         && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing
         && IsSchemaSyncRemoval(replication, target);
 }

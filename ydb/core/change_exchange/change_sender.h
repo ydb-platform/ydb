@@ -119,6 +119,7 @@ class TChangeSender {
     void CreateMissingSenders(const TVector<ui64>& partitionIds);
     void RecreateSenders(const TVector<ui64>& partitionIds);
 
+    static ui64 GetRecordMemUsage(ui64 bodySize);
     void RequestRecords();
     void SendRecords();
     void SendPreparedRecords(ui64 partitionId);

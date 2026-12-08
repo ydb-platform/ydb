@@ -2,6 +2,7 @@
 #include "change_sender_monitoring.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/library/aclib/user_context.h>
 
 #include <library/cpp/monlib/service/pages/mon_page.h>
 #include <library/cpp/monlib/service/pages/templates.h>
@@ -10,6 +11,13 @@
 #include <util/generic/size_literals.h>
 
 namespace NKikimr::NChangeExchange {
+
+ui64 TChangeSender::GetRecordMemUsage(ui64 bodySize) {
+    // Use the known fixed overhead as a floor, including for empty heartbeats.
+    // The concrete record type and partition count are not known at admission.
+    constexpr ui64 minUsage = sizeof(TChangeRecordBase) + sizeof(NACLib::TUserContext) + sizeof(TBroadcast);
+    return Max(bodySize, minUsage);
+}
 
 void TChangeSender::LazyCreateSender(THashMap<ui64, TSender>& senders, ui64 partitionId) {
     ++UninitSenders;
@@ -129,7 +137,8 @@ void TChangeSender::RequestRecords() {
 
     bool exceeded = false;
     while (it != Enqueued.end()) {
-        if (MemUsage && (MemUsage + it->BodySize) > MemLimit) {
+        const auto memUsage = GetRecordMemUsage(it->BodySize);
+        if (MemUsage && (MemUsage + memUsage) > MemLimit) {
             if (!it->ReEnqueued || exceeded) {
                 break;
             }
@@ -137,7 +146,7 @@ void TChangeSender::RequestRecords() {
             exceeded = true;
         }
 
-        MemUsage += it->BodySize;
+        MemUsage += memUsage;
 
         records.emplace_back(it->Order, it->BodySize);
         PendingBody.emplace(it->Order, it->BodySize);
@@ -157,8 +166,8 @@ void TChangeSender::ProcessRecords(TVector<IChangeRecord::TPtr>&& records) {
         }
 
         if (it->BodySize != record->GetBodySize()) {
-            MemUsage -= it->BodySize;
-            MemUsage += record->GetBodySize();
+            MemUsage -= GetRecordMemUsage(it->BodySize);
+            MemUsage += GetRecordMemUsage(record->GetBodySize());
         }
 
         PendingSent.emplace(record->GetOrder(), std::move(record));
@@ -251,7 +260,7 @@ void TChangeSender::ForgetRecords(TVector<ui64>&& records) {
             continue;
         }
 
-        MemUsage -= it->BodySize;
+        MemUsage -= GetRecordMemUsage(it->BodySize);
         PendingBody.erase(it);
     }
 
@@ -314,7 +323,7 @@ void TChangeSender::SendPreparedRecords(ui64 partitionId) {
     for (const auto& record : toSend) {
         if (!record->IsBroadcast()) {
             sender.Pending.emplace_back(record->GetOrder(), record->GetBodySize());
-            MemUsage -= record->GetBodySize();
+            MemUsage -= GetRecordMemUsage(record->GetBodySize());
         } else {
             sender.Broadcasting.push_back(record->GetOrder());
         }
@@ -353,7 +362,7 @@ void TChangeSender::ReEnqueueRecords(const TSender& sender) {
     for (const auto& record : sender.Prepared) {
         if (!record->IsBroadcast()) {
             Enqueued.insert(ReEnqueue(record->GetOrder(), record->GetBodySize()));
-            MemUsage -= record->GetBodySize();
+            MemUsage -= GetRecordMemUsage(record->GetBodySize());
         }
     }
     // Keep broadcasts in Broadcasting until the partition is recreated.
@@ -431,7 +440,7 @@ bool TChangeSender::MaybeCompleteBroadcast(ui64 order) {
         return false;
     }
 
-    MemUsage -= broadcast.Record->GetBodySize();
+    MemUsage -= GetRecordMemUsage(broadcast.Record->GetBodySize());
     // A partition may have been removed while its replay was waiting for an earlier record.
     PendingSent.erase(order);
     Broadcasting.erase(it);

@@ -6253,6 +6253,85 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_VALUES_EQUAL(removed, (TVector<ui64>{ 1, 2, 3 }));
     }
 
+    Y_UNIT_TEST(EmptyBroadcastsCountUntilLastPartitionIsReady) {
+        using TExchange = NChangeExchange::TEvChangeExchange;
+        using TReady = NChangeExchange::TEvChangeExchangePrivate::TEvReady;
+        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+        stream.TopicPartitions = 2;
+        TTestPqEnv env(SimpleTable(), stream, false);
+        auto& runtime = *env.GetServer()->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const auto streamId = Ls(runtime, edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId;
+        const auto shard = GetTableShards(env.GetServer(), edge, "/Root/Table").at(0);
+        const auto sender = runtime.Register(CreateCdcStreamChangeSender({ shard, 1, edge }, streamId, {}, {}));
+
+        TActorId stalled;
+        size_t fastReady = 0;
+        auto ready = runtime.AddObserver<TReady>([&](auto& ev) {
+            if (ev->Recipient != sender) {
+                return;
+            }
+            if (ev->Get()->PartitionId == 0) {
+                ++fastReady;
+            } else if (!stalled) {
+                stalled = ev->Sender;
+                ev.Reset();
+            }
+        });
+
+        // Empty heartbeats still retain records and delivery state. Enqueue enough
+        // to exceed the budget even though their total body size is zero.
+        constexpr ui64 heartbeatCount = 4096;
+        TVector<TExchange::TEvEnqueueRecords::TRecordInfo> enqueued;
+        for (ui64 order = 1; order <= heartbeatCount; ++order) {
+            enqueued.emplace_back(order, streamId, 0);
+        }
+        runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords(std::move(enqueued))), 0, true);
+
+        ui64 supplied = 0;
+        auto supplyBodies = [&] {
+            auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(request);
+            UNIT_ASSERT(!request->Get()->Records.empty());
+            TVector<NChangeExchange::IChangeRecord::TPtr> records;
+            for (const auto& info : request->Get()->Records) {
+                // Reconnected partitions must replay retained records without refetching.
+                UNIT_ASSERT_VALUES_EQUAL(info.Order, ++supplied);
+                UNIT_ASSERT_VALUES_EQUAL(info.BodySize, 0);
+                records.push_back(TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat)
+                    .WithOrder(info.Order).WithStep(info.Order).Build());
+            }
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords(std::move(records))), 0, true);
+        };
+
+        supplyBodies();
+        UNIT_ASSERT_LT(supplied, heartbeatCount);
+        runtime.WaitFor("empty heartbeats acknowledged by the fast partition", [&] {
+            return stalled && fastReady == 2;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(1)));
+
+        using TWriter = NPQ::TEvPartitionWriter;
+        runtime.Send(new IEventHandle(stalled, edge, new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)),
+            0, true);
+        // Completion must release the minimum charge so every remaining batch can proceed.
+        while (supplied < heartbeatCount) {
+            supplyBodies();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(supplied, heartbeatCount);
+
+        ui64 removed = 0;
+        while (removed < heartbeatCount) {
+            auto ack = runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(ack);
+            for (const auto order : ack->Get()->Records) {
+                UNIT_ASSERT_VALUES_EQUAL(order, ++removed);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(removed, heartbeatCount);
+    }
+
     Y_UNIT_TEST(AwsRegion) {
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())

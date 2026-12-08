@@ -7,6 +7,7 @@
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -103,7 +104,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(ids.contains(1));
         const auto& strategy = topic.GetPQTabletConfig().GetPartitionStrategy();
         UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
 
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint(env.GetEndpoint());
@@ -126,7 +127,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto& activatedConfig = activatedTopic.GetPQTabletConfig();
         UNIT_ASSERT(activatedConfig.GetPartitionConfig().HasMirrorFrom());
         UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMinPartitionCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
     }
 
     Y_UNIT_TEST(TopicSwitchoverChecksStrategyAndGraph) {

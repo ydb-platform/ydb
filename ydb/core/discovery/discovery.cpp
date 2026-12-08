@@ -297,7 +297,7 @@ bool IsDiscoveryLongPollingEnabled() {
     return flags.GetEnableDiscoveryLongPolling() && flags.GetEnableSubscriptionsInDiscovery();
 }
 
-struct NDiscovery::TDiscoveryPoll::TStart {
+struct NDiscovery::TDiscoveryPollStart {
     std::shared_ptr<const ui64> Generation;
 };
 
@@ -313,7 +313,7 @@ namespace NDiscoveryPrivate {
         };
 
         struct TEvBeginPoll : TEventLocal<TEvBeginPoll, EvBeginPoll> {
-            std::shared_ptr<NDiscovery::TDiscoveryPoll::TStart> Start = std::make_shared<NDiscovery::TDiscoveryPoll::TStart>();
+            std::shared_ptr<NDiscovery::TDiscoveryPollStart> Start = std::make_shared<NDiscovery::TDiscoveryPollStart>();
         };
 
         struct TEvRequest: public TEventLocal<TEvRequest, EvRequest> {
@@ -742,10 +742,11 @@ namespace NDiscoveryPrivate {
     };
 }
 
-void NDiscovery::TDiscoveryPoll::Begin(const TActorId& cacheId) {
+std::shared_ptr<NDiscovery::TDiscoveryPollStart> NDiscovery::BeginDiscoveryPoll(const TActorId& cacheId) {
     auto ev = std::make_unique<NDiscoveryPrivate::TEvPrivate::TEvBeginPoll>();
-    Start = ev->Start;
+    auto start = ev->Start;
     TActivationContext::Send(cacheId, std::move(ev));
+    return start;
 }
 
 class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
@@ -792,7 +793,7 @@ public:
 
     void Bootstrap() {
         if (IsLongPoll() && !Poll.Start) {
-            Poll.Begin(CacheId);
+            Poll.Start = NDiscovery::BeginDiscoveryPoll(CacheId);
         }
         Lookup(Database);
         Navigate(Database);

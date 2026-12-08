@@ -25,6 +25,10 @@
 #include <util/generic/maybe.h>
 
 namespace NKikimr {
+namespace NDiscovery {
+    struct TDiscoveryPollStart;
+}
+
 namespace NGRpcService {
 
 template <>
@@ -52,6 +56,7 @@ struct TEvListEndpointsRequest
     using TGRpcRequestWrapper::TGRpcRequestWrapper;
     using TPtr = TEventHandle<TEvListEndpointsRequest>::TPtr;
     bool AllowLongPolling = true;
+    std::shared_ptr<NDiscovery::TDiscoveryPollStart> PollStart;
 };
 
 using TEvBiStreamPingRequest = TGRpcRequestBiStreamWrapper<TRpcServices::EvBiStreamPing, Draft::Dummy::PingRequest, Draft::Dummy::PingResponse>;

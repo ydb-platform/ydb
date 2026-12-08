@@ -444,10 +444,10 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         assert result.snapshot_hash
         return result
 
-    def poll(stub, database, expected_port=slot.grpc_port):
+    def poll(stub, database, expected_port=slot.grpc_port, metadata=()):
         current = retry_assertions(lambda: snapshot(stub, database, expected_port))
         query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
-        return stub.ListEndpoints.future(query, timeout=30)
+        return stub.ListEndpoints.future(query, timeout=30, metadata=metadata)
 
     def trigger(channel, database, user=admin, **operation_params):
         metadata = [("x-ydb-database", database)]
@@ -460,7 +460,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
     with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
         local = DiscoveryServiceStub(static)
         remote = DiscoveryServiceStub(dynamic)
-        local_polls = [poll(local, target) for _ in range(2)]
+        local_polls = [poll(local, target), poll(local, target, metadata=(("x-ydb-auth-ticket", admin),))]
         other_db = poll(local, other)
         other_node = poll(remote, target)
         root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)
@@ -472,7 +472,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
             with pytest.raises(grpc.FutureTimeoutError):
                 pending.result(timeout=0.25)
 
-        completed = trigger(static, target)
+        completed = trigger(static, target, operation_timeout={"seconds": 10})
         assert completed.status == StatusIds.SUCCESS, completed
         result = TriggerRediscoveryResult()
         assert completed.result.Unpack(result)

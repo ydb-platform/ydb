@@ -24,10 +24,19 @@ class TTriggerRediscoveryRPC : public TRpcOperationRequestActor<TTriggerRediscov
     using TBase = TRpcOperationRequestActor<TTriggerRediscoveryRPC, TTriggerRediscoveryRequest>;
 
 public:
-    using TBase::TBase;
+    TTriggerRediscoveryRPC(IRequestOpCtx* request, TMonotonic receivedAt)
+        : TBase(request)
+        , Deadline(OperationTimeout_ ? receivedAt + OperationTimeout_ : TMonotonic::Max())
+    {}
 
     void Bootstrap(const TActorContext& ctx) {
-        StartedAt = ctx.Monotonic();
+        if (OperationTimeout_) {
+            const auto now = TMonotonic::Now();
+            if (now >= Deadline) {
+                return Reply(StatusIds::TIMEOUT);
+            }
+            OperationTimeout_ = Deadline - now;
+        }
         TBase::Bootstrap(ctx);
         const auto& token = Request_->GetInternalToken();
         // DefaultUserSIDs may have supplied a token for an anonymous request.
@@ -88,9 +97,7 @@ private:
         if (!clusterAdmin && !IsDatabaseAdministrator(token, desc.GetSelf().GetOwner())) {
             return Reply(StatusIds::UNAUTHORIZED);
         }
-        const auto elapsed = TActivationContext::Monotonic() - StartedAt;
-        if (Request_->IsClientLost() || Request_->GetDeadline() <= TActivationContext::Now()
-                || (GetOperationTimeout() && elapsed >= GetOperationTimeout())) {
+        if (Request_->IsClientLost() || Request_->GetDeadline() <= TActivationContext::Now() || TMonotonic::Now() >= Deadline) {
             return Reply(StatusIds::TIMEOUT);
         }
 
@@ -114,12 +121,14 @@ private:
         Reply(TriggerSent ? StatusIds::UNDETERMINED : StatusIds::UNAVAILABLE);
     }
 
-    TMonotonic StartedAt;
+    const TMonotonic Deadline;
     bool TriggerSent = false;
 };
 
-void DoTriggerRediscovery(std::unique_ptr<IRequestOpCtx> request, const IFacilityProvider& facility) {
-    facility.RegisterActor(new TTriggerRediscoveryRPC(request.release()));
+auto DoTriggerRediscovery(TMonotonic receivedAt) {
+    return [receivedAt](std::unique_ptr<IRequestOpCtx> request, const IFacilityProvider& facility) {
+        facility.RegisterActor(new TTriggerRediscoveryRPC(request.release(), receivedAt));
+    };
 }
 
 } // namespace
@@ -128,7 +137,7 @@ void TGRpcDatabaseManagementService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr 
     using namespace Ydb::DatabaseManagement;
     auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
     SETUP_RUNTIME_EVENT_METHOD(TriggerRediscovery, TriggerRediscoveryRequest, TriggerRediscoveryResponse,
-        DoTriggerRediscovery, RLSWITCH(Rps), UNSPECIFIED, YDB_API_DEFAULT_COUNTER_BLOCK(database_management, TriggerRediscovery),
+        DoTriggerRediscovery(TMonotonic::Now()), RLSWITCH(Rps), UNSPECIFIED, YDB_API_DEFAULT_COUNTER_BLOCK(database_management, TriggerRediscovery),
         TAuditMode::Modifying(TAuditMode::TLogClassConfig::DatabaseAdmin), EEmptyDatabaseMode::EmptyDatabaseForbidden,
         TRIGGER_REDISCOVERY, TGrpcRequestOperationCall, GRpcRequestProxyId_, CQ_, nullptr, nullptr);
 }

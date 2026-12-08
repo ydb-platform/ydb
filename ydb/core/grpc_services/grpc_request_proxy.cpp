@@ -143,6 +143,21 @@ private:
     template<typename TEvent>
     static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
+    void PreHandleListEndpoints(TEvListEndpointsRequest::TPtr& event, const TActorContext& ctx) {
+        if (!DiscoveryCacheActorID) {
+            DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache());
+        }
+        auto& request = *event->Get();
+        const auto& proto = *request.GetProtoRequest();
+        if (request.AllowLongPolling && !request.PollStart && !proto.snapshot_hash().empty()) {
+            request.AllowLongPolling = IsDiscoveryLongPollingEnabled() && request.GetEndpointId().empty() && proto.service().empty();
+            if (request.AllowLongPolling) {
+                request.PollStart = NDiscovery::BeginDiscoveryPoll(DiscoveryCacheActorID);
+            }
+        }
+        PreHandle(event, ctx);
+    }
+
     template<class TEvent>
     void PreHandle(TAutoPtr<TEventHandle<TEvent>>& event, const TActorContext& ctx) {
         IRequestProxyCtx* requestBaseCtx = event->Get();
@@ -683,7 +698,7 @@ void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {
     switch (ev->GetTypeRewrite()) {
         HFunc(TRefreshTokenGenericRequest, PreHandle);
         HFunc(TRefreshTokenStreamWriteSpecificRequest, PreHandle);
-        HFunc(TEvListEndpointsRequest, PreHandle);
+        HFunc(TEvListEndpointsRequest, PreHandleListEndpoints);
         HFunc(TEvBiStreamPingRequest, PreHandle);
         HFunc(TEvStreamPQWriteRequest, PreHandle);
         HFunc(TEvStreamPQMigrationReadRequest, PreHandle);

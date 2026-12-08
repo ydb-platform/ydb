@@ -36,7 +36,7 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
                 --position;
             }
             try {
-                receipt->second = Receipts_.insert(position, TReceipt{count, receivedAt, std::move(blobEnds)});
+                receipt->second = Receipts_.insert(position, TReceipt{count, receivedAt, std::move(blobEnds), 0});
             } catch (...) {
                 ByResponse_.erase(receipt);
                 throw;

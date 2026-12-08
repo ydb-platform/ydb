@@ -350,7 +350,8 @@ bool TReaderMetrics::TTopic::ExportGauge(std::shared_ptr<NMetrics::IObservableGa
                 return static_cast<double>(lag ? snapshot->Lag.load(std::memory_order_relaxed) : count);
             }, Labels, std::string(description), std::string(unit));
     } catch (...) {
-        return false; // transient: retried next cycle
+        MarkDirty(); // transient: the node is visited next cycle
+        return false;
     }
     Owner.GaugesRefused.store(!gauge, std::memory_order_relaxed); // null: the registry cannot observe gauges
     return true;

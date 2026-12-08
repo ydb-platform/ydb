@@ -34,6 +34,8 @@ namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
 
 using NYdb::NObservability::TMetricExporter;
+using NYdb::NTests::CommitOffsetLagMaxName;
+using NYdb::NTests::PartitionSessionCountName;
 using NYdb::NTests::TFakeMetricRegistry;
 using NYdb::NTests::TFakeObservableGaugeRegistry;
 
@@ -52,9 +54,6 @@ const std::vector<std::string> TopicCounterMetrics{
 
 const std::string UnitTopic = "/Root/topic";
 const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
-
-constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.count";
-constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
 
 class TRecordingMetricRegistry : public TFakeObservableGaugeRegistry {
 public:
@@ -721,6 +720,30 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
         // The throw spent the only unit: the cycle neither repeats it nor registers DeliveredMessages.
         UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
+    }
+
+    Y_UNIT_TEST(ThrownGaugeRegistrationIsNotRepeatedInTheSameCycle) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto& node = state.AddNode({EVisit::LeaveOne});
+        auto thrown = NThreading::NewPromise();
+        int requests = 0;
+        registry->OnGauge = [&](const std::string&) {
+            if (++requests == 1) {
+                thrown.SetValue();
+                throw std::runtime_error("registration failed");
+            }
+        };
+        topic->StartPartitionAssignment(1, 0);
+        node.MarkDirty(); // marked last: visited first, it leaves the topic one unit
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        // The throw spent the only unit: the cycle neither repeats it nor registers the lag gauge.
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
     }
 
     Y_UNIT_TEST(FailedAddDropsTheDeltaInFlight) {

@@ -1928,7 +1928,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     }
 
     // As in the old optimizer, a limit over a row table read goes to the read stage, so that each task stops at it.
-    // An unsorted read takes a literal limit right over it as its own limit, and then reads one shard at a time.
+    // An unsorted read takes a literal or parameter limit and reads one shard at a time.
     Y_UNIT_TEST(RowReadTakesLimit) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -2006,6 +2006,19 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), testCase.Rows, query);
+        }
+
+        const TString paramQuery = "PRAGMA YqlSelect = 'force'; DECLARE $n AS Uint64; SELECT a, b FROM `/Root/t` LIMIT $n;";
+        auto explained = querySession.ExecuteQuery(paramQuery, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const TString ast{*explained.GetStats()->GetAst()};
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "ItemsLimit"), 1, ast);
+        for (ui64 n : {0u, 2u, 8u}) {
+            const auto params = NYdb::TParamsBuilder().AddParam("$n").Uint64(n).Build().Build();
+            auto result = querySession.ExecuteQuery(paramQuery, NYdb::NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), std::min<ui64>(n, 5), n);
         }
 
         // A system view source ignores the limit of the read, so the read takes none.

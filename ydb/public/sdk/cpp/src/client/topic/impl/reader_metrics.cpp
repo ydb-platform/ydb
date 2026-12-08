@@ -96,7 +96,7 @@ void TReaderMetrics::TDurations::TTask::HandOver(std::optional<TClock::time_poin
 }
 
 bool TReaderMetrics::TDurations::Export(size_t& budget, bool final) {
-    if (Next == Backlog.size() && !TakePending()) {
+    if ((Next == Backlog.size() || !Spare.empty()) && !TakePending()) {
         return true;
     }
     if (!Drain(budget, final)) {
@@ -124,15 +124,19 @@ bool TReaderMetrics::TDurations::TakePending() {
         Backlog.end());
     Next = 0;
     Failed.reset();
-    {
+    if (Spare.empty()) { // else it holds the batch of a merge that threw, older than Pending and still Busy
         std::lock_guard guard(Lock);
         Pending.swap(Spare); // the merge below copies outside the lock that every hand-over takes
         Busy = !Spare.empty() || !Backlog.empty();
     }
-    const auto kept = std::min(Backlog.size(), MaxPendingSamples - Spare.size());
-    Backlog.erase(Backlog.begin(), Backlog.end() - kept);
-    Backlog.insert(Backlog.end(), Spare.begin(), Spare.end()); // after the deferred pairs: hand-over order
-    Spare.clear(); // keeps the capacity
+    if (Backlog.empty()) {
+        Backlog.swap(Spare);
+    } else {
+        const auto kept = std::min(Backlog.size(), MaxPendingSamples - Spare.size());
+        Backlog.erase(Backlog.begin(), Backlog.end() - kept);
+        Backlog.insert(Backlog.end(), Spare.begin(), Spare.end()); // after the deferred pairs: hand-over order
+        Spare.clear(); // keeps the capacity
+    }
     return !Backlog.empty();
 }
 

@@ -221,7 +221,7 @@ public:
 
         // Export thread only.
         std::vector<TSample> Backlog;
-        std::vector<TSample> Spare; // empty between passes: TakePending() swaps it with Pending
+        std::vector<TSample> Spare; // TakePending() swaps it with Pending; non-empty only after its merge threw
         size_t Next = 0; // first pair of Backlog not visited yet
         std::vector<double> Values; // RecordMany argument, at most MaxRecordManyValues
         std::unique_ptr<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>> Instruments;

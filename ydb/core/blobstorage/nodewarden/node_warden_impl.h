@@ -1134,7 +1134,7 @@ namespace NKikimr::NStorage {
     };
 
     bool DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig, NKikimrBlobStorage::TStorageConfig *config,
-        TString *errorReason);
+        TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains = nullptr);
 
     void EscapeHtmlString(IOutputStream& out, const TString& s);
     void OutputPrettyMessage(IOutputStream& out, const NProtoBuf::Message& message);

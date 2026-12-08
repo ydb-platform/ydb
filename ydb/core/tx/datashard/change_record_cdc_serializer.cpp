@@ -263,7 +263,7 @@ protected:
 
     static void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
-        NJson::TJsonValue* ysonValues = nullptr)
+        NJson::TJsonValue* ysonValues = nullptr, NJson::TJsonValue* jsonTexts = nullptr)
     {
         TSerializedCellVec cells;
         Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
@@ -285,6 +285,8 @@ protected:
                 if (!HasValidJsonStrings(projection)) {
                     projection.SetType(NJson::JSON_NULL);
                 }
+            } else if (jsonTexts && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
+                (*jsonTexts)[column.Name] = cell.AsBuf();
             }
             value.InsertValue(column.Name, std::move(projection));
         }
@@ -401,11 +403,16 @@ protected:
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
-    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
-        const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
+    void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
+        const NKikimrChangeExchange::TDataChange::TSerializedCells& in) const
     {
         NJson::TJsonValue ysonValues;
-        SerializeJsonValue(schema, json[section], in, &ysonValues);
+        NJson::TJsonValue jsonTexts;
+        SerializeJsonValue(schema, json[section], in, &ysonValues, Opts.PreserveJsonText ? &jsonTexts : nullptr);
+        if (jsonTexts.IsDefined()) {
+            // A JSON null document has an entry containing "null". A SQL NULL has no entry.
+            json["jsonText"][section] = std::move(jsonTexts);
+        }
         if (ysonValues.IsDefined()) {
             // Keep the legacy JSON representation for existing CDC consumers.
             // Its projection loses YSON attributes and types; replication uses

@@ -219,6 +219,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             NJson::TJsonValue json;
             UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
             const auto& update = Debezium ? json["payload"]["after"] : json[Reset ? "reset" : "update"];
+            UNIT_ASSERT(!json.Has("jsonText"));
             if (Debezium) {
                 UNIT_ASSERT_VALUES_EQUAL(chunk.MessageMetaSize(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(chunk.GetMessageMeta(0).key(), "__key");
@@ -240,7 +241,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(YsonRoundTrip, Reset, VirtualTimestamps) {
+    Y_UNIT_TEST_QUAD(YsonAndJsonRoundTrip, Reset, VirtualTimestamps) {
         constexpr ui32 KeyTag = 1;
         constexpr ui32 YsonTag = 2;
         constexpr ui32 JsonTag = 3;
@@ -260,6 +261,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
             .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
             .VirtualTimestamps = VirtualTimestamps,
+            .PreserveJsonText = true,
         }));
 
         // Include binary YSON: uint64 marker followed by varint 1.
@@ -283,9 +285,13 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             allBytes.push_back(static_cast<char>(byte));
         }
         values.push_back(allBytes);
-        const TString jsonValue = R"("1u")";
+        constexpr TStringBuf jsonDocuments[] = {
+            R"( { "z":1, "a":[93.829127966695111,9007199254740993.0,9007199254740993e0,-0.0], "z":2 } )",
+            "18446744073709551617", "-9223372036854775809", "null", {}, R"("a\u0062")", R"("1u")",
+        };
         for (size_t index = 0; index < values.size(); ++index) {
             const auto& expected = values[index];
+            const auto jsonValue = jsonDocuments[index % std::size(jsonDocuments)];
             NKikimrChangeExchange::TDataChange body;
             body.MutableKey()->AddTags(KeyTag);
             body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
@@ -294,7 +300,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             value->AddTags(JsonTag);
             value->SetData(TSerializedCellVec::Serialize(TVector<TCell>{
                 expected.empty() ? TCell() : TCell(expected.data(), expected.size()),
-                TCell(jsonValue.data(), jsonValue.size()),
+                jsonValue.empty() ? TCell() : TCell(jsonValue.data(), jsonValue.size()),
             }));
             auto source = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
                 .WithOrder(1).WithStep(10).WithTxId(20).WithSchema(sourceSchema)
@@ -306,6 +312,11 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             NJson::TJsonValue json;
             UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
             const TString section = Reset ? "reset" : "update";
+            if (jsonValue.empty()) {
+                UNIT_ASSERT(!json.Has("jsonText"));
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(json["jsonText"][section]["json"].GetString(), jsonValue);
+            }
 
             // Valid UTF-8 projections remain compatible; arbitrary bytes use metadata.
             NJson::TJsonValue legacy;
@@ -327,7 +338,9 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             } else {
                 UNIT_ASSERT(json[section]["value"].IsNull());
             }
-            UNIT_ASSERT_VALUES_EQUAL(json[section]["json"].GetString(), "1u");
+            if (jsonValue == R"("1u")") {
+                UNIT_ASSERT_VALUES_EQUAL(json[section]["json"].GetString(), "1u");
+            }
             auto destination = TChangeRecordBuilder().WithSchema(destinationSchema).WithBody(chunk.GetData()).Build();
             TString error;
             UNIT_ASSERT_C(destination->IsValidJson(error), error);
@@ -348,7 +361,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                         UNIT_ASSERT_VALUES_EQUAL_C(cell.AsBuf(), expected, chunk.GetData());
                     }
                 } else {
-                    UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), jsonValue);
+                    UNIT_ASSERT_VALUES_EQUAL(cell.IsNull(), jsonValue.empty());
+                    if (!cell.IsNull()) {
+                        UNIT_ASSERT_VALUES_EQUAL_C(cell.AsBuf(), jsonValue, chunk.GetData());
+                    }
                 }
             }
         }
@@ -444,6 +460,34 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_C(!record->IsValidJson(error), metadata);
             UNIT_ASSERT_STRING_CONTAINS(error, "invalid YSON metadata");
         }
+    }
+
+    Y_UNIT_TEST(MalformedJsonTextMetadata) {
+        for (const auto* metadata : {
+            "null", R"({"reset":{"doc":"null"}})", R"({"update":{"missing":"null"}})",
+            R"({"update":{"doc":null}})", R"({"update":{"doc":""}})", R"({"update":{"doc":"{"}})",
+        }) {
+            auto record = TChangeRecordBuilder().WithBody(TStringBuilder()
+                << R"({"key":[1],"update":{"doc":null},"jsonText":)" << metadata << "}").Build();
+            TString error;
+            UNIT_ASSERT_C(!record->IsValidJson(error), metadata);
+            UNIT_ASSERT_STRING_CONTAINS(error, "invalid JSON text metadata");
+        }
+    }
+
+    Y_UNIT_TEST(LegacyJsonRecord) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint32);
+        schema->ValueColumns["doc"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+        auto record = TChangeRecordBuilder().WithSchema(schema)
+            .WithBody(R"({"key":[1],"update":{"doc":{"jsonText":{"update":42}}}})").Build();
+        TString error;
+        UNIT_ASSERT_C(record->IsValidJson(error), error);
+        TMemoryPool pool(256);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+        record->Serialize(change, pool);
+        const TSerializedCellVec cells(change.GetUpsert().GetData());
+        UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().at(0).AsBuf(), R"({"jsonText":{"update":42}})");
     }
 
     Y_UNIT_TEST(DataChange) {

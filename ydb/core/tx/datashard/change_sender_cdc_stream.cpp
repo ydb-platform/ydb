@@ -6,6 +6,7 @@
 #include "change_record_cdc_serializer.h"
 #include "datashard_user_table.h"
 
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
@@ -33,7 +34,7 @@ namespace NKikimr::NDataShard {
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
-static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
+static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId, bool isAsyncReplication) {
     return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
         .StreamFormat = stream.Format,
         .StreamMode = stream.Mode,
@@ -45,6 +46,7 @@ static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTab
         .Compression = stream.Compression,
         .CompressionLevel = stream.CompressionLevel,
         .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+        .PreserveJsonText = isAsyncReplication,
     }));
 }
 
@@ -309,13 +311,13 @@ public:
             const TDataShardId& dataShard,
             ui32 partitionId,
             ui64 shardId,
-            const TUserTable::TCdcStream& stream)
+            THolder<IChangeRecordSerializer> serializer)
         : Parent(parent)
         , DataShard(dataShard)
         , PartitionId(partitionId)
         , ShardId(shardId)
         , SourceId(ToString(DataShard.TabletId))
-        , Serializer(CreateCdcStreamSerializer(stream, DataShard.TabletId))
+        , Serializer(std::move(serializer))
     {
     }
 
@@ -544,6 +546,7 @@ class TCdcChangeSenderMain
         }
 
         Stream = TUserTable::TCdcStream(entry.CdcStreamInfo->Description);
+        IsAsyncReplication = entry.Attributes.contains(NBackup::ASYNC_REPLICATION_ATTRIBUTE);
         if (AggregatedHeartbeats) {
             AggregatedHeartbeats->SetAggregator(Stream.AggregatorTabletId);
         }
@@ -680,7 +683,8 @@ class TCdcChangeSenderMain
     IActor* CreateSender(ui64 partitionId) const override {
         Y_ENSURE(PartitionToShard.contains(partitionId));
         const auto shardId = PartitionToShard.at(partitionId);
-        return new TCdcChangeSenderPartition(SelfId(), DataShard, partitionId, shardId, Stream);
+        return new TCdcChangeSenderPartition(SelfId(), DataShard, partitionId, shardId,
+            CreateCdcStreamSerializer(Stream, DataShard.TabletId, IsAsyncReplication));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
@@ -826,6 +830,7 @@ private:
     const TSerializedTableRange ShardKeyRange;
 
     TUserTable::TCdcStream Stream;
+    bool IsAsyncReplication = false;
     TPathId TopicPathId;
     ui64 TopicVersion;
     THolder<NKikimr::TKeyDesc> KeyDesc;

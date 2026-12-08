@@ -155,17 +155,18 @@ private:
 
 } // namespace
 
-static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) {
-    if (!json.Has("yson")) {
+static bool ValidateCellMetadata(const NJson::TJsonValue& json, TStringBuf field, NScheme::TTypeId type, TString& error) {
+    if (!json.Has(field)) {
         return true;
     }
 
-    error = "invalid YSON metadata";
-    if (!json["yson"].IsMap()) {
+    error = type == NScheme::NTypeIds::Json ? "invalid JSON text metadata" : "invalid YSON metadata";
+    const auto& metadata = json[field];
+    if (!metadata.IsMap()) {
         return false;
     }
 
-    for (const auto& [section, columns] : json["yson"].GetMap()) {
+    for (const auto& [section, columns] : metadata.GetMap()) {
         const bool knownSection = section == "update" || section == "reset"
             || section == "oldImage" || section == "newImage";
         if (!knownSection || !columns.IsMap() || !json[section].IsMap()) {
@@ -178,9 +179,10 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
             }
 
             try {
-                const auto bytes = Base64StrictDecode(value.GetString());
+                const auto& text = value.GetString();
+                const auto bytes = type == NScheme::NTypeIds::Json ? text : Base64StrictDecode(text);
                 const TCell cell(bytes.data(), bytes.size());
-                if (bytes.empty() || !NFormats::CheckCellValue(cell, NScheme::TTypeInfo(NScheme::NTypeIds::Yson))) {
+                if (bytes.empty() || !NFormats::CheckCellValue(cell, NScheme::TTypeInfo(type))) {
                     return false;
                 }
             } catch (const yexception&) {
@@ -201,7 +203,8 @@ bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& jso
     // CDC emits enough digits to recover the original double exactly.
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
     if (reader.Parse<flags>(input, callbacks) && parser.OnEnd()) {
-        return ValidateYsonMetadata(json, error);
+        return ValidateCellMetadata(json, "yson", NScheme::NTypeIds::Yson, error)
+            && ValidateCellMetadata(json, "jsonText", NScheme::NTypeIds::Json, error);
     }
 
     if (parser.DuplicateName) {
@@ -315,9 +318,12 @@ static bool TransformKey(T& to,
 }
 
 static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
-        const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
+        const NJson::TJsonValue& body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
+    const auto& value = body[section].GetMap();
+    const auto& ysonValues = body["yson"][section];
+    const auto& jsonTexts = body["jsonText"][section];
     tags.reserve(value.size());
     cells.reserve(value.size());
 
@@ -326,6 +332,11 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
         Y_ABORT_UNLESS(it != schema->ValueColumns.end());
 
         tags.push_back(it->second.Tag);
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && jsonTexts.Has(column)) {
+            const auto& text = jsonTexts[column].GetString();
+            cells.emplace_back(text.data(), text.size());
+            continue;
+        }
         if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Yson && ysonValues.Has(column)) {
             // ParseJsonBody validated the base64 and YSON before the writer
             // accepted this record. An absent entry uses the legacy format.
@@ -343,12 +354,12 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
 }
 
 static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
-        const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
+        const NJson::TJsonValue& body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     TVector<NTable::TTag> tags;
     TVector<TCell> cells;
-    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
+    if (!ParseValue(tags, cells, body, section, schema, pool, error)) {
         return false;
     }
 
@@ -375,10 +386,10 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
     }
 
     if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableUpsert(), JsonBody, "update", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableReset(), JsonBody, "reset", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("erase")) {
         record.MutableErase();

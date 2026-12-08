@@ -82,20 +82,23 @@ Y_UNIT_TEST_SUITE(Replication)
                     v01 Uuid,
                     v02 Uuid NOT NULL,
                     v03 Double,
+                    v04 Json,
                     PRIMARY KEY (Key, Key2)
                 );
         )");
 
-        testCase.ExecuteSourceTableQuery(R"(
-            UPSERT INTO `%s` (Key,Key2,v01,v02,v03) VALUES
+        const TString document = R"( { "z":1, "a":[9007199254740993.0, -0.0], "z":2 } )";
+        testCase.ExecuteQuery(Sprintf(R"(
+            UPSERT INTO `%s` (Key,Key2,v01,v02,v03,v04) VALUES
             (
                 1,
                 CAST("00078af5-0000-0000-6c0b-040000000000" as Uuid),
                 CAST("00078af5-0000-0000-6c0b-040000000001" as Uuid),
                 UNWRAP(CAST("00078af5-0000-0000-6c0b-040000000002" as Uuid)),
-                CAST("311111111113.222222223" as Double)
+                CAST("311111111113.222222223" as Double),
+                Json(@@%s@@)
             );
-        )");
+        )", testCase.SourceTableName.data(), document.data()));
 
         testCase.CreateReplication();
 
@@ -105,6 +108,11 @@ Y_UNIT_TEST_SUITE(Replication)
             _C("v02", TUuidValue("00078af5-0000-0000-6c0b-040000000002")),
             _C("v03", 311111111113.222222223)
         }});
+
+        auto result = testCase.ExecuteQuery(Sprintf("SELECT v04 FROM `%s`", testCase.TableName.data()));
+        auto rows = result.GetResultSetParser(0);
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("v04").GetOptionalJson().value(), document);
 
         testCase.DropReplication();
         testCase.DropSourceTable();

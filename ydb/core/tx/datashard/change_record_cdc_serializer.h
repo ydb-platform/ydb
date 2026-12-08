@@ -38,6 +38,7 @@ struct TChangeRecordSerializerOpts {
     TUserTable::TCdcStream::ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
     i32 CompressionLevel = 0;
     bool WriteRowKeys = false;
+    bool PreserveJsonText = false;
 
     static TChangeRecordSerializerOpts DebugOpts();
 };

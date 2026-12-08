@@ -318,7 +318,10 @@ jobs:
           fi
 
           repo_url=https://github.com/ydb-platform/ydb.git
+          # Start the 15s speed sample after this much pack has arrived.
           min_pack=1000000
+          # Use proxy when direct GitHub is slower than this (bytes/s).
+          min_speed=1000000
 
           # Depth-1 clone like checkout. Log real pack size; MB/s is growth over 15s after pack > 1 MB.
           pack_size() {
@@ -380,7 +383,7 @@ jobs:
             awk -v bytes="${1:-0}" 'BEGIN { printf "%.2f", (bytes + 0) / 1000000 }'
           }
 
-          # Probe proxy only when direct GitHub failed the 1 MB gate.
+          # Prefer GitHub; probe/use proxy only when direct speed is below 1 MB/s (incl. no sample).
           direct_out=$(mktemp)
           measure "" >"$direct_out" || true
           read -r direct_bytes direct_tail <"$direct_out" || true
@@ -391,7 +394,7 @@ jobs:
           proxy_bytes=0
           proxy_tail=0
           use_proxy=false
-          if [ "$direct_bytes" -lt "$min_pack" ]; then
+          if [ "$direct_tail" -lt "$min_speed" ]; then
             proxy_out=$(mktemp)
             measure "url.${proxy_url}/https://github.com/.insteadOf=https://github.com/" >"$proxy_out" || true
             read -r proxy_bytes proxy_tail <"$proxy_out" || true

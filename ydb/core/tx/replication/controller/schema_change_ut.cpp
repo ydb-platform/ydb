@@ -6526,14 +6526,18 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     };
 
     TStartedWorkers GrabStartedWorkers(TTestEnv& env) {
+        TVector<NKikimrReplication::TEvRunWorker> runs;
+        while (runs.size() < 4) {
+            runs.push_back(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record);
+        }
+
         std::optional<TWorkerId> altered;
         std::optional<TWorkerId> building;
         TVector<TWorkerId> indexes;
         const auto replica1 = env.GetPathId("/Root/replica1");
-        for (ui32 i = 0; i < 4; ++i) {
-            const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
-            const auto& command = run->Get()->Record.GetCommand();
-            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        for (const auto& run : runs) {
+            const auto& command = run.GetCommand();
+            const auto worker = TWorkerId::Parse(run.GetWorker());
             if (command.GetRemoteTopicReader().GetRetryOnSchemeError()) {
                 indexes.push_back(worker);
             } else if (TPathId::FromProto(command.GetLocalTableWriter().GetPathId()) == replica1) {
@@ -6587,16 +6591,11 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             return TRowVersion(Join.Step + 10000, 0);
         }
 
-        void StopWorkersUntil(const std::function<bool(const NKikimrReplication::TReplicationState&)>& reached) {
-            const bool success = WaitFor([&] {
-                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender(),
-                    TDuration::MilliSeconds(100));
-                if (stop) {
-                    SendWorkerStopped(*this, Info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
-                }
-                return reached(DescribeReplication(*this, Info)->Get()->Record.GetState());
-            }, 300);
-            UNIT_ASSERT_C(success, DescribeReplication(*this, Info)->Get()->Record.GetState().DebugString());
+        void StopWorkers(ui32 count) {
+            for (ui32 stopped = 0; stopped < count; ++stopped) {
+                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender());
+                SendWorkerStopped(*this, Info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+            }
         }
 
     private:
@@ -6666,9 +6665,8 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         RequestPause(env, env.Info, 1101);
 
         // then
-        env.StopWorkersUntil([](const NKikimrReplication::TReplicationState& state) {
-            return state.HasPaused();
-        });
+        env.StopWorkers(4);
+        WaitForPaused(env, env.Info);
     }
 
     Y_UNIT_TEST(ShouldFinishDoneWhenUnrelatedIndexJoinStallsAfterIndexOnlyBarrier) {
@@ -6682,9 +6680,8 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        env.StopWorkersUntil([](const NKikimrReplication::TReplicationState& state) {
-            return state.HasDone();
-        });
+        env.StopWorkers(4);
+        AssertEventuallyDone(env, env.Info);
     }
 
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {

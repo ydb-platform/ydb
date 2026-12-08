@@ -930,9 +930,10 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, ""));
         ReadAndCommit(*reader, 1);
+        reader->Close(TDuration::Zero());
+        driver.Stop(true); // the last pass: any state of this reader has been exported by now
 
         UNIT_ASSERT(!registered);
-        reader->Close(TDuration::Zero());
     }
 
     Y_UNIT_TEST(DuplicateNameOnSharedRegistryIsRejectedAcrossDrivers) {

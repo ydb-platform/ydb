@@ -2,6 +2,8 @@
 
 #include "datashard_user_table.h"
 
+#include <ydb/core/change_exchange/cdc_compression.h>
+
 namespace NKikimrClient {
     class TPersQueuePartitionRequest_TCmdWrite;
 }
@@ -13,7 +15,7 @@ namespace NKikimr::NChangeExchange {
 namespace NKikimr::NDataShard {
 
 // Fast zstd strategy used when a stream does not set a level. 0 means unset.
-inline constexpr int DefaultCdcZstdCompressionLevel = -1;
+using NChangeExchange::DefaultCdcZstdCompressionLevel;
 
 // Same value as TDataShardConfig::CdcZstdMinPayloadBytes. Used when the
 // process has no actor app data, such as a serializer unit test.

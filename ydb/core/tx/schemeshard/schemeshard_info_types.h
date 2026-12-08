@@ -26,6 +26,7 @@
 #include <ydb/core/base/storage_pools.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tx_processing.h>
+#include <ydb/core/change_exchange/cdc_compression.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
@@ -3768,7 +3769,9 @@ struct TCdcStreamInfo
             .WithCompressionLevel(desc.HasCompressionLevel()
                 ? desc.GetCompressionLevel()
                 // -1 is the fast zstd default and must be stored: 0 means unset.
-                : (desc.GetCompression() == NKikimrSchemeOp::ECdcStreamCompressionZstd ? -1 : 0))
+                : (desc.GetCompression() == NKikimrSchemeOp::ECdcStreamCompressionZstd
+                    ? NChangeExchange::DefaultCdcZstdCompressionLevel
+                    : 0))
             .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
         );
         TPtr alterData = result->CreateNextVersion();

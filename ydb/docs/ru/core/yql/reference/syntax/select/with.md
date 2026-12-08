@@ -2,7 +2,7 @@
 
 {% if backend_name == "YDB" %}
 
-В {{ backend_name }} набор параметров `WITH` зависит от типа источника данных. Параметры формата и схемы используются при чтении внешних файлов и сообщений топика. Они не изменяют схему строковой или колоночной таблицы: для этого используется [ALTER TABLE](../alter_table/index.md).
+В {{ backend_name }} набор параметров `WITH` зависит от типа источника данных. Параметры формата и схемы используются при чтении внешних источников данных. Они не изменяют схему строковой или колоночной таблицы: для этого используется [ALTER TABLE](../alter_table/index.md).
 
 {% if feature_federated_queries %}
 
@@ -76,6 +76,8 @@ SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:Lis
 {% endif %}
 
 {% if backend_name == "YDB" and feature_federated_queries %}
+
+## Примеры
 
 ```yql
 SELECT key, value

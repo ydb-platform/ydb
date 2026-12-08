@@ -216,6 +216,8 @@ Yson::Contains(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> Bool?
 Checks for a key in the dictionary. If the object type is a map, then it searches among the keys.
 If the object type is a list, then the key must be a decimal number, i.e., an index in the list.
 
+For `ConvertToList`, `ConvertToDict`, and their typed variants, an absent optional node produces an empty collection. A node of an incompatible type also produces an empty collection with `Strict=false`.
+
 ## Yson::Lookup... {#ysonlookup}
 
 ```yql
@@ -234,9 +236,11 @@ The above functions are short notations for a typical use case: `Yson::YPath`: g
 {% note warning %}
 
 
-In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
+In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the [`Yson::ConvertTo`](../../recipes/accessing-json.md) function to a set of dictionaries, lists, and primitive types.
 
 {% endnote %}
+
+With the default conversion options, when replacing `Lookup` with `ConvertTo`, declare potentially missing struct fields as optional: converting `'{a=1}'y` to `Struct<a:Int64,b:Int64?>` produces `NULL` for `b`, whereas required `b:Int64` causes an error.
 
 ## Yson::YPath {#ysonypath}
 
@@ -256,7 +260,7 @@ Lets you get a part of the resource based on the source resource and the part's 
 {% note warning %}
 
 
-In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
+In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the [`Yson::ConvertTo`](../../recipes/accessing-json.md) function to a set of dictionaries, lists, and primitive types.
 
 {% endnote %}
 

@@ -1135,11 +1135,10 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'key'"}});
     }
 
-    NKikimrSetColumnConstraint::TSetColumnConstraint DoGetRequest(
+    NKikimrSetColumnConstraint::TEvGetResponse DoGetResponse(
         ui64 setConstraintTxId,
         TTestActorRuntime& runtime,
-        const TString& root,
-        Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS)
+        const TString& root)
     {
         auto sender = runtime.AllocateEdgeActor();
         ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
@@ -1148,12 +1147,23 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TAutoPtr<IEventHandle> handle;
         auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvGetResponse>(handle);
         UNIT_ASSERT(event);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            event->Record.GetStatus(),
-            status,
-            event->Record.ShortDebugString());
 
-        return event->Record.GetSetColumnConstraint();
+        return event->Record;
+    }
+
+    NKikimrSetColumnConstraint::TSetColumnConstraint DoGetRequest(
+        ui64 setConstraintTxId,
+        TTestActorRuntime& runtime,
+        const TString& root,
+        Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS)
+    {
+        const auto response = DoGetResponse(setConstraintTxId, runtime, root);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            response.GetStatus(),
+            status,
+            response.ShortDebugString());
+
+        return response.GetSetColumnConstraint();
     }
 
     Y_UNIT_TEST_TWIN(GetRequestSimple, isShouldBeFailed) {
@@ -3069,22 +3079,6 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         env.TestWaitNotification(runtime, truncateTxId);
     }
 
-    NKikimrSetColumnConstraint::TEvGetResponse DoGetResponse(
-        ui64 setConstraintTxId,
-        TTestActorRuntime& runtime,
-        const TString& root)
-    {
-        auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
-            new TEvSetColumnConstraint::TEvGetRequest(root, setConstraintTxId));
-
-        TAutoPtr<IEventHandle> handle;
-        auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvGetResponse>(handle);
-        UNIT_ASSERT(event);
-
-        return event->Record;
-    }
-
     Y_UNIT_TEST(ShouldCancelSetNotNullWhenTableHasSchemaReplicationStream) {
         // given
         TTestBasicRuntime runtime;
@@ -3113,11 +3107,12 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
 
         // when
         const ui64 setConstraintTxId = ++txId;
-        TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+        const auto createResponse = TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
             "/MyRoot", "/MyRoot/Table", {"value"});
         env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
 
         // then
+        UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
         const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(
             static_cast<int>(response.GetSetColumnConstraint().GetState()),
@@ -3127,6 +3122,22 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(),
             "Cannot alter column defaults or NOT NULL on replicated table");
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
+
+        {
+            const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+            const auto& columns = describeResult.GetPathDescription().GetTable().GetColumns();
+            for (const auto& column : columns) {
+                if (column.GetName() == "value") {
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSetNotNullInProgress(), false);
+                }
+            }
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST(ShouldCancelSetNotNullWhenColumnIsSerial) {
@@ -3150,11 +3161,12 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
 
         // when
         const ui64 setConstraintTxId = ++txId;
-        TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+        const auto createResponse = TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
             "/MyRoot", "/MyRoot/Table", {"key"});
         env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
 
         // then
+        UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
         const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(
             static_cast<int>(response.GetSetColumnConstraint().GetState()),
@@ -3163,6 +3175,22 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(), "Cannot alter serial column 'key'");
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"key", false}});
+
+        {
+            const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+            const auto& columns = describeResult.GetPathDescription().GetTable().GetColumns();
+            for (const auto& column : columns) {
+                if (column.GetName() == "key") {
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSetNotNullInProgress(), false);
+                }
+            }
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
     }
 } // Y_UNIT_TEST_SUITE(SetNotNullTest)
 

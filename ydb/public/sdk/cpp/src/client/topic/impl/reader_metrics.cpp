@@ -305,7 +305,7 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         return false;
     }
     // An IDeltaCounter takes the whole delta for one unit. Any other counter takes one unit per item, because
-    // its Add() may call Inc() for each; the rest waits for the next turn.
+    // ICounter's default Add() may call Inc() for each; the rest waits for the next turn.
     const auto delta = counter.Delta ? pending : std::min<std::uint64_t>(pending, budget);
     counter.Pending.fetch_sub(delta); // hooks only add, so Pending still holds at least `pending`
     budget -= counter.Delta ? 1u : delta;

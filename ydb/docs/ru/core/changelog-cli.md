@@ -7,13 +7,13 @@
 ### Функциональность
 
 * Расширена функциональность [команд `{{ ydb-cli }} admin cluster bridge`](./reference/ydb-cli/commands/bridge/index.md).
-  * Новая команда [`rollback`](./reference/ydb-cli/commands/bridge/rollback.md) запускает откат преобразования обычного кластера в кластер в режиме bridge. Ход отката показывает `list piles`.
-  * В команду [`list`](./reference/ydb-cli/commands/bridge/list.md#views) добавлены представления `piles`, `databases` и `groups` для отслеживания синхронизации.
-  * Новая команда [`set-database-mode`](./reference/ydb-cli/commands/bridge/set-database-mode.md) переключает хранилище базы данных между режимом bridge и обычным режимом. В случае serverless-базы изменение применяется ко всей коммунальной базе.
-  * Новая команда [`provision-pile`](./reference/ydb-cli/commands/bridge/provision-pile.md) подготавливает хранилище для нового pile в работающем кластере.
-  * Новая команда [`destroy-pile`](./reference/ydb-cli/commands/bridge/destroy-pile.md) удаляет хранилище и данные отключённого pile.
+  * Новая команда [`rollback`](https://ydb.tech/docs/ru/reference/ydb-cli/commands/bridge/rollback?version=main) запускает откат преобразования обычного кластера в кластер в режиме bridge. Ход отката показывает `list piles`.
+  * В команду [`list`](https://ydb.tech/docs/ru/reference/ydb-cli/commands/bridge/list?version=main#views) добавлены представления `piles`, `databases` и `groups` для отслеживания синхронизации.
+  * Новая команда [`set-database-mode`](https://ydb.tech/docs/ru/reference/ydb-cli/commands/bridge/set-database-mode?version=main) переключает хранилище базы данных между режимом bridge и обычным режимом. В случае serverless-базы изменение применяется ко всей коммунальной базе.
+  * Новая команда [`provision-pile`](https://ydb.tech/docs/ru/reference/ydb-cli/commands/bridge/provision-pile?version=main) подготавливает хранилище для нового pile в работающем кластере.
+  * Новая команда [`destroy-pile`](https://ydb.tech/docs/ru/reference/ydb-cli/commands/bridge/destroy-pile?version=main) удаляет хранилище и данные отключённого pile.
 * **_(Требуется сервер v26.3.1.25+)_** [Команды `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) теперь пропускают объекты с атрибутом `__omit_backup = "true"`. [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) учитывает этот атрибут для таблиц и потоков изменений.
-* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. На исходном сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration), который по умолчанию выключен. Восстановление копии в формате Parquet [командой `import s3`](./reference/ydb-cli/export-import/import-s3.md) требует сервера назначения v26.4+ с включённым флагом `enable_import_in_parquet`. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
+* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. На исходном сервере должен быть включён [флаг `enable_export_in_parquet`](https://ydb.tech/docs/ru/reference/configuration/feature_flags?version=main#configuration), который по умолчанию выключен. Восстановление копии в формате Parquet [командой `import s3`](./reference/ydb-cli/export-import/import-s3.md) требует сервера назначения v26.4+ с включённым флагом `enable_import_in_parquet`. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
 
 ### Улучшения
 

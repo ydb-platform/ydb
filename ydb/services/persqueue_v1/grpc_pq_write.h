@@ -68,6 +68,7 @@ private:
     TAtomic LastCookie = 0;
 
     THashMap<ui64, TActorId> Sessions;
+    THashSet<TString> NotifiedDisabledAccounts;
     // Created at by session cookie map by remote preferred cluster name
     THashMap<TString, THashMap<ui64, TInstant>> SessionsByRemotePreferredCluster;
     THashMap<ui64, TString> RemotePreferredClusterBySessionCookie;

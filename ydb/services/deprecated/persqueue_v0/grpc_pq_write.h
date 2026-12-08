@@ -101,6 +101,7 @@ private:
     }
     void CheckClusterChange(const TString& localCluster, const bool enabled) override;
     void CheckAccountChange(const TString& account, const bool enabled) override;
+    void ClustersListUpdated(NPQ::NClusterTracker::TClustersList::TConstPtr list) override;
     void NetClassifierUpdated(NAddressClassifier::TLabeledAddressClassifier::TConstPtr classifier) override;
 
 private:
@@ -114,6 +115,7 @@ private:
 
     TMutex Lock;
     THashMap<ui64, TSessionRef> Sessions;
+    THashSet<TString> NotifiedDisabledAccounts;
 
     TIntrusivePtr<NMonitoring::TDynamicCounters> Counters;
 

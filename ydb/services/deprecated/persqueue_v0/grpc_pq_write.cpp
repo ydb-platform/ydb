@@ -241,11 +241,15 @@ void TPQWriteServiceImpl::CheckClusterChange(const TString &localCluster, const 
 }
 
 void TPQWriteServiceImpl::CheckAccountChange(const TString& account, const bool enabled) {
-    if (enabled) {
-        return;
-    }
     TVector<TSessionRef> sessions;
     with_lock (Lock) {
+        if (enabled) {
+            NotifiedDisabledAccounts.erase(account);
+            return;
+        }
+        if (!NotifiedDisabledAccounts.insert(account).second) {
+            return;
+        }
         sessions.reserve(Sessions.size());
         for (const auto& [cookie, session] : Sessions) {
             Y_UNUSED(cookie);
@@ -256,6 +260,29 @@ void TPQWriteServiceImpl::CheckAccountChange(const TString& account, const bool 
     // holding the service lock; intrusive references keep the sessions alive.
     for (const auto& session : sessions) {
         session->NotifyAccountDisabled(account);
+    }
+}
+
+void TPQWriteServiceImpl::ClustersListUpdated(NPQ::NClusterTracker::TClustersList::TConstPtr list) {
+    TString localCluster;
+    for (const auto& cluster : list->Clusters) {
+        if (cluster.IsLocal) {
+            localCluster = cluster.Name;
+            break;
+        }
+    }
+    with_lock (Lock) {
+        for (auto it = NotifiedDisabledAccounts.begin(); it != NotifiedDisabledAccounts.end();) {
+            const auto account = list->Accounts.find(*it);
+            if (account != list->Accounts.end()) {
+                const auto weight = account->second.WriteWeights.find(localCluster);
+                if (weight != account->second.WriteWeights.end() && weight->second == 0) {
+                    ++it;
+                    continue;
+                }
+            }
+            NotifiedDisabledAccounts.erase(it++);
+        }
     }
 }
 

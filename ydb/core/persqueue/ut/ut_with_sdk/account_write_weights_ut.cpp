@@ -236,6 +236,12 @@ void CheckAccountWriteWeights(const TString& disabledWeight,
     TAccountWriteSession<Protocol> recovered(env, topicAccount, "recovered-producer");
     recovered.Write();
     missing.Write();
+
+    // Re-enabling clears the notification cache, so a later disabling must
+    // notify the account's sessions again.
+    env.SetWeights(tableAccount, "dc1:" + disabledWeight, 4);
+    recovered.ExpectDisabled();
+    missing.Write();
 }
 
 } // namespace

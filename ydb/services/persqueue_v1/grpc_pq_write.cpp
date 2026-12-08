@@ -148,6 +148,9 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
     }
 
     for (const auto& disabledAccount : disabledAccounts) {
+        if (NotifiedDisabledAccounts.contains(disabledAccount)) {
+            continue;
+        }
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
             if (sessionsToDie.contains(it->second)) {
                 continue;
@@ -155,6 +158,7 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             Send(it->second, new TEvPQProxy::TEvDieIfAccountDisabled(disabledAccount, "account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
         }
     }
+    NotifiedDisabledAccounts = std::move(disabledAccounts);
 }
 
 void TPQWriteService::Handle(TEvPQProxy::TEvSessionSetPreferredCluster::TPtr& ev, const TActorContext&) {

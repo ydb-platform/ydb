@@ -71,14 +71,6 @@ Writer пишет в один топик, поэтому все его метр�
 
 {% list tabs %}
 
-- C++
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
-
-- Go
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
-
 - Java
 
   Добавьте зависимости Maven:
@@ -167,10 +159,6 @@ Writer пишет в один топик, поэтому все его метр�
 
   Reader и Writer без `withMeter(...)` метрики не публикуют. Метод `withMeter(...)` есть и у билдеров асинхронных клиентов: настройки передаются в `createAsyncReader` и `createAsyncWriter` так же.
 
-- Python
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
-
 - C#
 
   Метрики топиков доступны в `Ydb.Sdk` начиная с версии 0.36.0 и публикуются в отдельный `Meter` с именем `Ydb.Sdk.Topic`. Установите пакеты `Ydb.Sdk` версии 0.36.0 или новее, `Ydb.Sdk.OpenTelemetry`, `OpenTelemetry.Extensions.Hosting` и `OpenTelemetry.Exporter.OpenTelemetryProtocol`. Добавьте Meter в конвейер OpenTelemetry-метрик приложения. В следующем фрагменте `services` означает коллекцию сервисов приложения:
@@ -208,18 +196,6 @@ Writer пишет в один топик, поэтому все его метр�
   ```
 
   Если имя не задано, SDK сгенерирует его в формате `reader-N` или `writer-N`; такое имя меняется при перезапуске приложения, поэтому для дашбордов задавайте имя явно. `WriterName` должно быть уникальным среди активных Writer процесса: создание второго Writer с тем же именем завершается исключением `ArgumentException`.
-
-- JavaScript
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
-
-- Rust
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
-
-- PHP
-
-  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
 

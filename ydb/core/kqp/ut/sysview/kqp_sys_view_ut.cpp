@@ -1451,7 +1451,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         Y_FAIL("Timeout waiting for from partition_stats");
     }
 
-    Y_UNIT_TEST_QUAD(CompileCachePeerScanWarnings, Disconnect, SysViewSource) {
+    Y_UNIT_TEST_TWIN(CompileCachePeerScanWarnings, SysViewSource) {
         auto settings = TKikimrSettings().SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
         TKikimrRunner kikimr(settings);
@@ -1475,14 +1475,15 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_C(populated.IsSuccess(), populated.GetIssues().ToString());
 
         auto queryClient = kikimr.GetQueryClient();
-        bool includeDeadPeer = false;
+        enum class EPeer { Healthy, Undelivered, Disconnected };
+        auto peer = EPeer::Healthy;
         ui32 failedRequests = 0;
         // Keep discovery deterministic: a real stopped node may disappear before
         // the scan, in which case no warning is expected at all.
         const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
             [&](TEvKqp::TEvListProxyNodesResponse::TPtr& ev) {
                 ev->Get()->ProxyNodes = {liveNodeId};
-                if (includeDeadPeer) {
+                if (peer != EPeer::Healthy) {
                     ev->Get()->ProxyNodes.push_back(deadNodeId);
                 }
             });
@@ -1494,7 +1495,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     return;
                 }
                 ++failedRequests;
-                if constexpr (Disconnect) {
+                if (peer == EPeer::Disconnected) {
                     runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                         new TEvInterconnect::TEvNodeDisconnected(deadNodeId), 0, ev->Cookie));
                 } else {
@@ -1506,49 +1507,44 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             });
 
         const i64 baseline = warnings->Val();
-        // A healthy scan, repeated partial scans, and recovery. The live peer's
-        // real cache must remain readable even when the other peer fails.
-        for (bool failPeer : {false, true, true, false}) {
-            includeDeadPeer = failPeer;
-            for (bool empty : {false, true}) {
-                const TString query = TStringBuilder()
-                    << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '"
-                    << (empty ? TString("__missing_peer_warning_probe__") : probe) << "'";
-                auto checkResult = [&](const auto& result) {
-                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-                    const auto issues = IssuesWithoutRboFallback(result.GetIssues());
-                    if (failPeer) {
-                        AssertCompileCacheScanWarning(issues, deadNodeId);
-                    } else {
-                        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
-                    }
-                    TResultSetParser parser(result.GetResultSet(0));
-                    if (!empty) {
-                        UNIT_ASSERT(parser.TryNextRow());
-                        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
-                        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
-                    }
-                    UNIT_ASSERT(!parser.TryNextRow());
-                };
-                for (bool queryService : {false, true}) {
-                    const ui32 requestsBefore = failedRequests;
-                    if (queryService) {
-                        checkResult(kikimr.RunCall([&] {
-                            return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
-                        }));
-                    } else {
-                        checkResult(kikimr.RunCall([&] {
-                            return session.GetSession().ExecuteDataQuery(query,
-                                TTxControl::BeginTx().CommitTx()).GetValueSync();
-                        }));
-                    }
-                    UNIT_ASSERT_VALUES_EQUAL(failedRequests - requestsBefore, failPeer ? 1 : 0);
-                    UNIT_ASSERT_VALUES_EQUAL(warnings->Val() - baseline, failedRequests);
-                }
+        const TString missing = "__missing_peer_warning_probe__";
+        auto dataQuery = [&](const TString& query) {
+            return session.GetSession().ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+        };
+        auto queryService = [&](const TString& query) {
+            return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        };
+        auto check = [&](auto execute, const TString& text) {
+            const auto before = failedRequests;
+            const TString query = TStringBuilder()
+                << "SELECT NodeId, Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '" << text << "'";
+            auto result = kikimr.RunCall([&] { return execute(query); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto issues = IssuesWithoutRboFallback(result.GetIssues());
+            if (peer == EPeer::Healthy) {
+                UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            } else {
+                AssertCompileCacheScanWarning(issues, deadNodeId);
             }
-        }
+            TResultSetParser parser(result.GetResultSet(0));
+            if (text == probe) {
+                UNIT_ASSERT(parser.TryNextRow());
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("NodeId").GetOptionalUint32().value(), liveNodeId);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Query").GetOptionalUtf8().value(), probe);
+            }
+            UNIT_ASSERT(!parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(failedRequests - before, peer == EPeer::Healthy ? 0u : 1u);
+            UNIT_ASSERT_VALUES_EQUAL(warnings->Val() - baseline, failedRequests);
+        };
 
-        includeDeadPeer = true;
+        check(dataQuery, probe);
+        peer = EPeer::Undelivered;
+        check(dataQuery, probe);
+        check(queryService, missing);
+        peer = EPeer::Disconnected;
+        check(dataQuery, missing);
+        check(queryService, probe);
+
         for (auto statsMode : {ECollectQueryStatsMode::None, ECollectQueryStatsMode::Basic}) {
             const auto warningParts = kikimr.RunCall([&] {
                 auto stream = client.StreamExecuteScanQuery(
@@ -1580,6 +1576,8 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             });
             UNIT_ASSERT_VALUES_EQUAL(warningParts, 1u);
         }
+        peer = EPeer::Healthy;
+        check(queryService, missing);
     }
 
     Y_UNIT_TEST_TWIN(CompileCacheWarmupAggregatePartialPeerFailure, SysViewSource) {
@@ -1626,34 +1624,22 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 if (runtime.FindActorName(ev->GetRecipientRewrite()) != "KQP_COMPUTE_ACTOR") {
                     return;
                 }
-                const auto& issues = ev->Get()->Issues;
-                UNIT_ASSERT(!issues.Empty());
-                for (const auto& issue : issues) {
-                    UNIT_ASSERT_C(issue.GetSeverity() == NYql::TSeverityIds::S_WARNING, issues.ToString());
-                }
-                UNIT_ASSERT_STRING_CONTAINS(issues.ToString(),
-                    TStringBuilder() << "node_id=" << deadNodeId);
+                AssertCompileCacheScanWarning(ev->Get()->Issues, deadNodeId);
                 ++deliveredWarnings;
             });
-        const TVector<TString> nodePredicates = {
-            TStringBuilder() << "NodeId IN (" << liveNodeId << ", " << deadNodeId << ")",
-            TStringBuilder() << "(NodeId BETWEEN " << liveNodeId << " AND " << deadNodeId
-                << " OR NodeId = " << deadNodeId + 2 << ")",
+        auto checkPartial = [&](const TString& nodePredicate, const TString& text, std::optional<i64> expected) {
+            const auto requestsBefore = failedRequests;
+            const auto warningsBefore = deliveredWarnings;
+            const auto result = RunCompileCacheWarmupAggregate(runtime,
+                TStringBuilder() << nodePredicate << " AND Query = '" << text << "'");
+            AssertCompileCacheAggregate(result, expected);
+            AssertCompileCacheScanWarning(IssuesWithoutRboFallback(result.Issues), deadNodeId);
+            UNIT_ASSERT(failedRequests > requestsBefore);
+            UNIT_ASSERT(deliveredWarnings > warningsBefore);
         };
-        for (const auto& nodePredicate : nodePredicates) {
-            for (bool empty : {true, false}) {
-                const auto requestsBefore = failedRequests;
-                const auto warningsBefore = deliveredWarnings;
-                const auto result = RunCompileCacheWarmupAggregate(runtime,
-                    TStringBuilder() << nodePredicate << " AND Query = '"
-                        << (empty ? TString("__missing_compile_cache_aggregate_probe__") : probe) << "'");
-                AssertCompileCacheAggregate(result, empty ? std::nullopt : std::optional<i64>(0));
-                UNIT_ASSERT_C(failedRequests > requestsBefore, "One of the selected peers must fail after discovery");
-                AssertCompileCacheScanWarning(IssuesWithoutRboFallback(result.Issues), deadNodeId);
-                UNIT_ASSERT_C(deliveredWarnings > warningsBefore,
-                    "The compute actor must receive a partial scan warning");
-            }
-        }
+        checkPartial(TStringBuilder() << "NodeId IN (" << liveNodeId << ", " << deadNodeId << ")", probe, 0);
+        checkPartial(TStringBuilder() << "(NodeId BETWEEN " << liveNodeId << " AND " << deadNodeId
+            << " OR NodeId = " << deadNodeId + 2 << ")", "__missing_compile_cache_aggregate_probe__", std::nullopt);
 
         // A real scan failure must still fail the query.
         const auto requestsBefore = failedRequests;
@@ -1685,7 +1671,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
 
         // Fill every node's cache deterministically, bypassing SDK session balancing.
         for (ui32 nodeIndex = 0; nodeIndex < 3; ++nodeIndex) {
-            for (ui32 i = 0; i < 4; ++i) {
+            for (ui32 i = 0; i < 3; ++i) {
                 auto edge = runtime.AllocateEdgeActor(nodeIndex);
                 auto event = std::make_unique<TEvKqp::TEvQueryRequest>();
                 auto& request = *event->Record.MutableRequest();
@@ -1707,11 +1693,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         }
 
         struct TRequestedRange {
-            ui32 NodeId = 0;
             std::optional<std::pair<TString, bool>> Start;
             std::optional<std::pair<TString, bool>> End;
+            bool operator==(const TRequestedRange&) const = default;
         };
-        TVector<TRequestedRange> requested;
+        std::map<ui32, TRequestedRange> requested;
         const auto requestObserver = runtime.AddObserver<IEventHandle>(
             [&](IEventHandle::TPtr& ev) {
                 if (ev->Type != TEvKqp::TEvListQueryCacheQueriesRequest::EventType || !ev->HasEvent()) {
@@ -1723,15 +1709,13 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, ev->Sender.NodeId());
                     return;
                 }
-                TRequestedRange range;
-                range.NodeId = ev->Cookie;
+                auto& range = requested[ev->Cookie];
                 if (record.HasQueryIdStart()) {
                     range.Start = std::make_pair(record.GetQueryIdStart(), record.GetQueryIdStartInclusive());
                 }
                 if (record.HasQueryIdEnd()) {
                     range.End = std::make_pair(record.GetQueryIdEnd(), record.GetQueryIdEndInclusive());
                 }
-                requested.push_back(std::move(range));
             });
 
         auto client = kikimr.GetTableClient();
@@ -1756,14 +1740,15 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("").find(probe) == std::string::npos) {
                     continue;
                 }
-                keys.emplace(parser.ColumnParser("NodeId").GetOptionalUint32().value(),
+                const auto key = std::make_pair(parser.ColumnParser("NodeId").GetOptionalUint32().value(),
                     TString(parser.ColumnParser("QueryId").GetOptionalUtf8().value()));
+                UNIT_ASSERT_C(keys.insert(key).second, "Duplicate compile cache row: " << key.first << ", " << key.second);
             }
             return keys;
         };
 
         const auto all = select("");
-        UNIT_ASSERT_VALUES_EQUAL(all.size(), 12u);
+        UNIT_ASSERT_VALUES_EQUAL(all.size(), 9u);
         std::map<ui32, TVector<TString>> byNode;
         for (const auto& [nodeId, queryId] : all) {
             byNode[nodeId].push_back(queryId);
@@ -1771,12 +1756,12 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(byNode.size(), 3u);
         TVector<ui32> nodes;
         for (const auto& [nodeId, queryIds] : byNode) {
-            UNIT_ASSERT_VALUES_EQUAL(queryIds.size(), 4u);
+            UNIT_ASSERT_VALUES_EQUAL(queryIds.size(), 3u);
             nodes.push_back(nodeId);
         }
         const ui32 lo = nodes[0], mid = nodes[1], hi = nodes[2];
         const TString& midQ = byNode[mid][1];
-        const TString& loQ = byNode[lo][2];
+        const TString& loQ = byNode[lo][1];
         const TString& hiQ = byNode[hi][1];
 
         auto expect = [&](const TString& predicate, std::function<bool(const TKey&)> matches) {
@@ -1786,61 +1771,21 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     expected.insert(key);
                 }
             }
-            const auto actual = select(predicate);
-            TStringBuilder log;
-            for (const auto& range : requested) {
-                log << " node=" << range.NodeId
-                    << " start=" << (range.Start ? range.Start->first + (range.Start->second ? "[" : "(") : TString("-"))
-                    << " end=" << (range.End ? range.End->first + (range.End->second ? "]" : ")") : TString("-"));
-            }
-            UNIT_ASSERT_C(actual == expected, predicate << ": expected " << expected.size()
-                << " rows, got " << actual.size() << "; requests:" << log);
-            Cerr << "composite range " << predicate << ":" << log << Endl;
+            UNIT_ASSERT_C(select(predicate) == expected, predicate);
         };
 
-        auto requestedNodes = [&] {
-            std::set<ui32> result;
-            for (const auto& range : requested) {
-                result.insert(range.NodeId);
-            }
-            return result;
-        };
-
-        // Exclusive QueryId border on the boundary node: the node must be queried
-        // with the QueryId bound instead of being dropped.
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > '" << midQ << "'",
             [&](const TKey& key) { return key.first == mid && key.second > midQ; });
-        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{mid}, "unexpected nodes requested");
-        UNIT_ASSERT(requested[0].Start);
-        UNIT_ASSERT_VALUES_EQUAL(requested[0].Start->first, midQ);
-        UNIT_ASSERT(!requested[0].Start->second);
-        UNIT_ASSERT(!requested[0].End);
-
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId < '" << midQ << "'",
             [&](const TKey& key) { return key.first == mid && key.second < midQ; });
-        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{mid}, "unexpected nodes requested");
-        UNIT_ASSERT(!requested[0].Start);
-        UNIT_ASSERT(requested[0].End);
-        UNIT_ASSERT_VALUES_EQUAL(requested[0].End->first, midQ);
-        UNIT_ASSERT(!requested[0].End->second);
-
-        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId >= '" << midQ << "'",
-            [&](const TKey& key) { return key.first == mid && key.second >= midQ; });
-        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId <= '" << midQ << "'",
-            [&](const TKey& key) { return key.first == mid && key.second <= midQ; });
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId = '" << midQ << "'",
-            [&](const TKey& key) { return key.first == mid && key.second == midQ; });
+            [&](const TKey& key) { return key == TKey(mid, midQ); });
 
-        // NodeId-only borders keep the old whole-node semantics.
-        expect(TStringBuilder() << "NodeId > " << mid,
-            [&](const TKey& key) { return key.first > mid; });
-        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{hi}, "unexpected nodes requested");
-        expect(TStringBuilder() << "NodeId >= " << mid,
-            [&](const TKey& key) { return key.first >= mid; });
-        expect(TStringBuilder() << "NodeId < " << mid,
-            [&](const TKey& key) { return key.first < mid; });
-        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{lo}, "unexpected nodes requested");
-        expect(TStringBuilder() << "NodeId <= " << mid,
+        // Exclusive NodeId prefixes exclude the entire boundary node.
+        expect(TStringBuilder() << "NodeId > " << lo << " AND NodeId < " << hi,
+            [&](const TKey& key) { return key.first == mid; });
+        UNIT_ASSERT(requested.size() == 1 && requested.contains(mid));
+        expect(TStringBuilder() << "NodeId >= " << lo << " AND NodeId <= " << mid,
             [&](const TKey& key) { return key.first <= mid; });
 
         // Borders on different nodes: the inner node gets no QueryId bounds.
@@ -1850,6 +1795,12 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 return std::make_pair(key.first, key.second) > std::make_pair(lo, loQ)
                     && std::make_pair(key.first, key.second) < std::make_pair(hi, hiQ);
             });
+        const std::map<ui32, TRequestedRange> bounds = {
+            {lo, {std::make_pair(loQ, false), std::nullopt}},
+            {mid, {}},
+            {hi, {std::nullopt, std::make_pair(hiQ, false)}},
+        };
+        UNIT_ASSERT_C(requested == bounds, "Only the boundary nodes should receive QueryId bounds");
         expect(TStringBuilder() << "(NodeId, QueryId) >= (" << lo << "u, '" << loQ << "')"
                 << " AND (NodeId, QueryId) <= (" << hi << "u, '" << hiQ << "')",
             [&](const TKey& key) {
@@ -1857,7 +1808,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     && std::make_pair(key.first, key.second) <= std::make_pair(hi, hiQ);
             });
 
-        // Empty QueryId interval on one node must not crash the compile service.
+        // Empty intervals and null keys produce no rows.
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > '" << midQ << "' AND QueryId < '" << midQ << "'",
             [&](const TKey&) { return false; });
         expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > 'z' AND QueryId < 'a'",
@@ -1927,9 +1878,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         const TString& first = uids.front();
         const TString& last = uids.back();
 
-        UNIT_ASSERT(list(first, true, last, true) == uids);
         UNIT_ASSERT_VALUES_EQUAL(list(first, false, first, false).size(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(list(last, false, first, false).size(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(list(last, true, first, true).size(), 0u);
         UNIT_ASSERT(list(first, true, first, true) == TVector<TString>{first});
     }

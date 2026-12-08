@@ -552,6 +552,8 @@ namespace {
             TKikimrRunner kikimr(MakeWarmupTestSettings(params));
             TWarmupTestEnv env = PrepareWarmupTest(kikimr, params);
 
+            NKqp::TKqpCounters counters(env.Runtime.GetAppData().Counters);
+            const auto warningsBefore = counters.CompileCacheViewPeerScanWarnings->Val();
             TKqpWarmupConfig warmupActorConfig;
             auto warmupComplete = RunWarmup(env, warmupActorConfig, warmupActorConfig.HardDeadline);
 
@@ -562,6 +564,7 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL_C(warmupComplete->Get()->EntriesLoaded, env.ExpectedUniqueCount,
                 "Should load deduplicated entries. Loaded: " << warmupComplete->Get()->EntriesLoaded
                 << ", expected unique: " << env.ExpectedUniqueCount);
+            UNIT_ASSERT_VALUES_EQUAL(counters.CompileCacheViewPeerScanWarnings->Val(), warningsBefore);
             VerifyLocalCacheContainsUsers(env.Runtime, env.NodeId, "/Root", env.UserSids);
             VerifyQueriesServedFromCache(kikimr, env.UserSids, env.IsThreadLocked);
         }
@@ -969,6 +972,23 @@ namespace {
                 "Message should indicate empty cache: " << warmupComplete->Get()->Message);
             UNIT_ASSERT_VALUES_EQUAL_C(warmupComplete->Get()->EntriesLoaded, 0,
                 "No entries should be loaded from empty cache");
+            NKqp::TKqpCounters counters(env.Runtime.GetAppData().Counters);
+            const i64 hitsBefore = counters.WarmupHitsInWindow->Val();
+            const i64 missesBefore = counters.WarmupMissesInWindow->Val();
+            const i64 savedMsBefore = counters.WarmupSavedCompileMs->Val();
+
+            const TString anyQuery =
+                "SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = 7";
+            auto result = ExecuteQueryWithCache(kikimr, "user0", anyQuery, env.IsThreadLocked);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS,
+                result.GetIssues().ToString());
+
+            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupHitsInWindow->Val(), hitsBefore,
+                "WarmupHitsInWindow must not change when window is not open");
+            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupMissesInWindow->Val(), missesBefore,
+                "WarmupMissesInWindow must not change when window is not open");
+            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupSavedCompileMs->Val(), savedMsBefore,
+                "WarmupSavedCompileMs must not change when window is not open");
         }
 
         Y_UNIT_TEST(WarmupRespectsMaxQueriesToLoad) {
@@ -1800,65 +1820,6 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(counters.WarmupMissesInWindow->Val(), before + 1);
             UNIT_ASSERT_VALUES_EQUAL(ExecuteQueryWithToken(env.Runtime, env.NodeId, token, freshQuery), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(counters.WarmupMissesInWindow->Val(), before + 1);
-        }
-
-        Y_UNIT_TEST(ObservationWindowDoesNotOpenWithoutWarmupInserts) {
-            TWarmupTestParams params;
-            params.UserSids = {"user0"};
-            params.FillCache = false;
-            params.FillImplicitParams = false;
-
-            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
-            TWarmupTestEnv env = PrepareWarmupTest(kikimr, params);
-
-            NKqp::TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
-
-            TKqpWarmupConfig warmupActorConfig;
-            auto warmupComplete = RunWarmup(env, warmupActorConfig, warmupActorConfig.HardDeadline);
-            UNIT_ASSERT_C(warmupComplete, "Warmup must complete");
-            UNIT_ASSERT_VALUES_EQUAL_C(warmupComplete->Get()->EntriesLoaded, 0,
-                "No entries expected in empty-cache scenario");
-
-            const i64 hitsBefore = counters.WarmupHitsInWindow->Val();
-            const i64 missesBefore = counters.WarmupMissesInWindow->Val();
-            const i64 savedMsBefore = counters.WarmupSavedCompileMs->Val();
-
-            const TString anyQuery =
-                "SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = 7";
-            auto result = ExecuteQueryWithCache(kikimr, "user0", anyQuery, env.IsThreadLocked);
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS,
-                result.GetIssues().ToString());
-
-            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupHitsInWindow->Val(), hitsBefore,
-                "WarmupHitsInWindow must not change when window is not open");
-            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupMissesInWindow->Val(), missesBefore,
-                "WarmupMissesInWindow must not change when window is not open");
-            UNIT_ASSERT_VALUES_EQUAL_C(counters.WarmupSavedCompileMs->Val(), savedMsBefore,
-                "WarmupSavedCompileMs must not change when window is not open");
-        }
-
-        Y_UNIT_TEST(CompileCacheViewPeerScanWarningsCounterClean) {
-            // Sanity check: when every peer responds cleanly, the counter must NOT move.
-            TWarmupTestParams params;
-            params.UserSids = {"user0"};
-
-            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
-            TWarmupTestEnv env = PrepareWarmupTest(kikimr, params);
-
-            NKqp::TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
-            const i64 warningsBefore = counters.CompileCacheViewPeerScanWarnings->Val();
-
-            TKqpWarmupConfig warmupActorConfig;
-            auto warmupComplete = RunWarmup(env, warmupActorConfig, warmupActorConfig.HardDeadline);
-
-            UNIT_ASSERT_C(warmupComplete, "Warmup actor must complete");
-            UNIT_ASSERT_C(warmupComplete->Get()->Success,
-                "Warmup must succeed: " << warmupComplete->Get()->Message);
-
-            const i64 warningsAfter = counters.CompileCacheViewPeerScanWarnings->Val();
-            UNIT_ASSERT_VALUES_EQUAL_C(warningsAfter, warningsBefore,
-                "CompileCacheView/PeerScanWarnings must stay flat on clean scan"
-                << " (before=" << warningsBefore << ", after=" << warningsAfter << ")");
         }
 
     } // Y_UNIT_TEST_SUITE(KqpWarmup)

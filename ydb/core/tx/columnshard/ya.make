@@ -26,6 +26,7 @@ SRCS(
     columnshard_schema.cpp
     columnshard_subdomain_path_id.cpp
     columnshard_view.cpp
+    portion_dump_http.cpp
     counters.cpp
     defs.cpp
     inflight_request_tracker.cpp
@@ -72,6 +73,7 @@ PEERDIR(
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
+    ydb/core/tx/columnshard/portion_dump
     ydb/core/tx/columnshard/resource_subscriber
     ydb/core/tx/columnshard/splitter
     ydb/core/tx/columnshard/subscriber
@@ -111,6 +113,8 @@ RECURSE(
     splitter
     tools/visualize_portions
     tools/memory_tests
+    tools/portion_dump
+    portion_dump
 )
 
 RECURSE_FOR_TESTS(

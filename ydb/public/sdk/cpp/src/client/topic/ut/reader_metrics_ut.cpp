@@ -768,6 +768,32 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 2);
     }
 
+    Y_UNIT_TEST(LargeDeltaIsOfferedOneTurnAtATime) {
+        constexpr std::int64_t turn = TMetricExporter::WorkPerTurn;
+        std::vector<std::int64_t> totals; // the exported value after each Add; read after Stop()
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&registry, &totals](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&registry, &totals] {
+                totals.push_back(ExportedValue(*registry, ReceivedMessagesMetric));
+            });
+        };
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(3 * turn);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 3 * turn));
+        state.Exporter->Stop();
+
+        // The registration takes the first unit of the first turn.
+        const std::vector<std::int64_t> expected{turn - 1, 2 * turn - 1, 3 * turn - 1, 3 * turn};
+        UNIT_ASSERT(totals == expected);
+    }
+
     Y_UNIT_TEST(FinalPassDropsDeltaOfAnUnregisteredCounter) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         registry->OnCounter = [](const std::string&, std::shared_ptr<NMetrics::ICounter>)

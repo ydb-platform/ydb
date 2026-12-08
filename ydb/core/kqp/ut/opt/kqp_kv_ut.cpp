@@ -523,7 +523,9 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_VALUES_EQUAL(readWithErrors(5, false, 5).GetStatus(), EStatus::INTERNAL_ERROR);
         auto dropping = readWithErrors(1, true, 1);
         UNIT_ASSERT_VALUES_EQUAL(dropping.GetStatus(), EStatus::INTERNAL_ERROR);
-        UNIT_ASSERT_STRING_CONTAINS(dropping.GetIssues().ToString(), "Table is being dropped");
+        UNIT_ASSERT_C(HasIssue(dropping.GetIssues(), NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED,
+            [](const auto& issue) { return issue.GetMessage() == "Table is being dropped"; }),
+            dropping.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(ReadRows_RetryAfterPartialResults) {

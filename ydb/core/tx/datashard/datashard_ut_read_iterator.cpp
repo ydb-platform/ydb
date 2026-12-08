@@ -4130,7 +4130,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
             const auto& status = result->Record.GetStatus();
             UNIT_ASSERT_VALUES_EQUAL(status.GetCode(), Ydb::StatusIds::INTERNAL_ERROR);
             UNIT_ASSERT_VALUES_EQUAL(status.IssuesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
+            UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED));
         };
 
         // Block immediate writes at BlockFailPoint

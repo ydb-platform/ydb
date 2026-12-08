@@ -5,9 +5,9 @@
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/change_exchange/cdc_compression.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
-#include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -295,9 +295,9 @@ public:
                 const i32 level = streamDesc.GetCompressionLevel();
                 // -1 is the fast CDC default and must round-trip. Other explicit levels stay in [1, ZSTD_maxCLevel()].
                 const int maxLevel = ZSTD_maxCLevel();
-                if (level != NDataShard::DefaultCdcZstdCompressionLevel && (level < 1 || level > maxLevel)) {
+                if (level != NChangeExchange::DefaultCdcZstdCompressionLevel && (level < 1 || level > maxLevel)) {
                     result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
-                        << "ZSTD compression level must be " << NDataShard::DefaultCdcZstdCompressionLevel
+                        << "ZSTD compression level must be " << NChangeExchange::DefaultCdcZstdCompressionLevel
                         << " or in range [1, " << maxLevel << "]");
                     return result;
                 }

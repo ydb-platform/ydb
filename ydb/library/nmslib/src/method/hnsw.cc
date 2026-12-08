@@ -167,10 +167,14 @@ namespace similarity {
         return LInfNormSIMD(pVect1, pVect2, qty);
     }
 
+    static DistFuncType L2SquaredDistFuncType(size_t dimension) {
+        return dimension % 16 == 0 ? kL2Sqr16Ext : kL2SqrExt;
+    }
+
     EfficientDistFunc getDistFunc(DistFuncType funcType) {
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-        if ((funcType == kL2Sqr16Ext || funcType == kL2SqrExt)
-                && NX86::HaveAVX2() && NX86::HaveFMA()) {
+        static const bool haveAvx2Fma = NX86::HaveAVX2() && NX86::HaveFMA();
+        if ((funcType == kL2Sqr16Ext || funcType == kL2SqrExt) && haveAvx2Fma) {
             return L2SqrAvx2;
         }
 #endif
@@ -186,6 +190,14 @@ namespace similarity {
         return nullptr;
     }
 
+    float HnswFloatL2SquaredDistance(const Object& target, const Object& vector) {
+        CHECK(target.datalength() > 0);
+        CHECK(target.datalength() == vector.datalength());
+        size_t dimension = target.datalength() / sizeof(float);
+        TMP_RES_ARRAY(tmp);
+        return getDistFunc(L2SquaredDistFuncType(dimension))(
+            reinterpret_cast<const float*>(target.data()), reinterpret_cast<const float*>(vector.data()), dimension, tmp);
+    }
 
 
 // This is the counter to keep the size of neighborhood information (for one node)
@@ -536,12 +548,11 @@ namespace similarity {
                 LOG(LIB_INFO) << "\nThe space is Euclidean";
                 vectorlength_ = ((dataSectionSize - 16) >> 2);
                 LOG(LIB_INFO) << "Vector length=" << vectorlength_;
-                if (vectorlength_ % 16 == 0) {
+                dist_func_type_ = L2SquaredDistFuncType(vectorlength_);
+                if (dist_func_type_ == kL2Sqr16Ext) {
                     LOG(LIB_INFO) << "Thus using an optimised function for base 16";
-                    dist_func_type_ = kL2Sqr16Ext;
                 } else {
                     LOG(LIB_INFO) << "Thus using function with any base";
-                    dist_func_type_ = kL2SqrExt;
                 }
             } else if (pLpSpace->getP() == 1) {
                 dist_func_type_ = kL1Norm;

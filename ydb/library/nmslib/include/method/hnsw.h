@@ -50,6 +50,9 @@ namespace similarity {
 
     typedef float (*EfficientDistFunc)(const float *pVect1, const float *pVect2, size_t &qty, float * TmpRes);
 
+    // Score external float vectors with the same L2 kernel as the HNSW graph.
+    float HnswFloatL2SquaredDistance(const Object& target, const Object& vector);
+
     enum DistFuncType {
       kDistTypeUnknown = -1,
       kL2Sqr16Ext = 1,

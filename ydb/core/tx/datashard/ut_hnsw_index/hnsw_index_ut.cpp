@@ -12,6 +12,7 @@
 #include <library/cpp/dot_product/dot_product_avx2.h>
 #include <library/cpp/dot_product/dot_product_simple.h>
 #include <library/cpp/dot_product/dot_product_sse.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/scope.h>
 #include <util/system/cpu_id.h>
 
@@ -43,7 +44,7 @@ namespace NKikimr::NDataShard {
 
     namespace {
 
-        TString SerializeFloatVector(std::initializer_list<float> values) {
+        TString SerializeFloatVector(TConstArrayRef<float> values) {
             TString result;
             TStringOutput output(result);
             NKnnVectorSerialization::TSerializer<float> serializer(&output);
@@ -117,29 +118,19 @@ namespace NKikimr::NDataShard {
             NDotProductImpl::DotProductFloatImpl = &DotProductSse;
 #endif
 
-            const auto serialize = [](const std::array<float, 32>& coordinates) {
-                TString wire;
-                TStringOutput output(wire);
-                NKnnVectorSerialization::TSerializer<float> serializer(&output);
-                for (const float value : coordinates) {
-                    serializer.HandleElement(value);
-                }
-                serializer.Finish();
-                return wire;
-            };
             std::array<float, 32> target, cancellation{}, alternative{};
             target.fill(1.0f);
             cancellation[0] = cancellation[8] = 16777216.0f;
             cancellation[4] = cancellation[12] = -16777216.0f;
             cancellation[16] = 1.0f;
             alternative[0] = 0.5f;
-            const auto query = serialize(target);
-            const auto embedding = serialize(cancellation);
+            const auto query = SerializeFloatVector(target);
+            const auto embedding = SerializeFloatVector(cancellation);
             const auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT,
                 Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, target.size());
 
             TString error;
-            auto index = THnswIndex::Build(settings, {{"cancellation", embedding}, {"alternative", serialize(alternative)}},
+            auto index = THnswIndex::Build(settings, {{"cancellation", embedding}, {"alternative", SerializeFloatVector(alternative)}},
                 1_MB, error);
             UNIT_ASSERT_C(index, error);
             const auto before = index->Search(query, 2);
@@ -652,6 +643,52 @@ namespace NKikimr::NDataShard {
                     }
                 }
                 UNIT_ASSERT_C(hits >= k - 1, "metric=" << static_cast<int>(metric) << " hits=" << hits << " of " << k);
+            }
+        }
+
+        Y_UNIT_TEST(FloatEuclideanRankingSurvivesUnchangedUpsert) {
+            for (const ui32 dimension : {256u, 257u}) {
+                const auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+                    Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, dimension);
+                const auto query = SerializeFloatVector(std::vector<float>(dimension, 0.0f));
+                std::vector<float> withSmallTerms(dimension, 0.0f);
+                std::vector<float> alternative(dimension, 0.0f);
+                withSmallTerms[0] = alternative[0] = 4096.0f;
+                // The old SSE journal kernel loses these unit squares when
+                // accumulating them into the same lane as 4096 squared.
+                for (size_t i = 4; i < dimension; i += 4) {
+                    withSmallTerms[i] = 1.0f;
+                }
+                alternative[1] = 3.0f;
+                const auto embedding = SerializeFloatVector(withSmallTerms);
+                const auto otherEmbedding = SerializeFloatVector(alternative);
+
+                TString error;
+                auto index = THnswIndex::Build(settings, {{"a", embedding}, {"b", otherEmbedding}}, 1_MB, error);
+                UNIT_ASSERT_C(index, error);
+                UNIT_ASSERT_VALUES_EQUAL(index->EstimatedMemoryBytes(), index->EstimatedMemoryBytes(false));
+                const auto before = index->Search(query, 2);
+                UNIT_ASSERT(before.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(before.Results.size(), 2u);
+                const auto bestBefore = index->Search(query, 1);
+                UNIT_ASSERT(bestBefore.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(bestBefore.Results.size(), 1u);
+
+                UNIT_ASSERT(index->Upsert("a", embedding, {10, 0}));
+                const auto after = index->Search(query, 2, {10, 0});
+                UNIT_ASSERT(after.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(after.Results, before.Results);
+                const auto bestAfter = index->Search(query, 1, {10, 0});
+                UNIT_ASSERT(bestAfter.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(bestAfter.Results, bestBefore.Results);
+
+                auto emptyGraph = THnswIndex::Build(settings, {}, 1_MB, error, /*allowEmpty=*/true);
+                UNIT_ASSERT_C(emptyGraph, error);
+                UNIT_ASSERT(emptyGraph->Upsert("a", embedding, {10, 0}));
+                UNIT_ASSERT(emptyGraph->Upsert("b", otherEmbedding, {10, 0}));
+                const auto journalOnly = emptyGraph->Search(query, 2, {10, 0});
+                UNIT_ASSERT(journalOnly.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(journalOnly.Results, before.Results);
             }
         }
 

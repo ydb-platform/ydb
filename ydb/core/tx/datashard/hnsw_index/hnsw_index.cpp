@@ -544,7 +544,6 @@ namespace NKikimr::NDataShard {
                 while (!candidates->Empty()) {
                     const float distance = candidates->TopDistance();
                     const auto* object = candidates->Pop();
-                    // The float graph uses squared L2 and the journal ordinary L2.
                     addGraph(object->id(), Graph->SquaredGraphDistances ? std::sqrt(distance) : distance);
                 }
             }
@@ -561,7 +560,10 @@ namespace NKikimr::NDataShard {
                     add(key, view.SquaredL2(deltaView));
                 } else {
                     similarity::Object deltaObj(-1, -1, Graph->Dimension * sizeof(float), deltaView.Data);
-                    add(key, query.DistanceObjLeft(&deltaObj));
+                    const float distance = Graph->SquaredGraphDistances
+                        ? std::sqrt(similarity::HnswFloatL2SquaredDistance(*queryObj, deltaObj))
+                        : query.DistanceObjLeft(&deltaObj);
+                    add(key, distance);
                 }
             }
             result.Results.reserve(nearest.size());

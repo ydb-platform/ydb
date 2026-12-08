@@ -12,13 +12,13 @@
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/async_instruments.h>
 
-#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev::NMetrics {
@@ -127,50 +127,147 @@ private:
     TLabels Labels_;
 };
 
-struct TObservableGaugeState {
-    TObservableGaugeState(nostd::shared_ptr<metrics::ObservableInstrument> instrument, std::string key,
-        IObservableGaugeRegistry::TObservableGaugeCallback callback, TLabels labels)
-        : Instrument(std::move(instrument))
-        , Key(std::move(key))
-        , Callback(std::move(callback))
+// One registration of an observable gauge: the generation of its series that one handle owns.
+struct TGaugeRegistration {
+    TGaugeRegistration(std::string key, std::shared_ptr<const TLabels> labels,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback)
+        : Key(std::move(key))
         , Labels(std::move(labels))
+        , Callback(std::move(callback))
     {}
 
-    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument;
     const std::string Key;
-    const IObservableGaugeRegistry::TObservableGaugeCallback Callback;
-    const TLabels Labels;
-
-    std::mutex Mutex;
-    std::optional<double> LastObserved;
-    bool Retired = false;
+    const std::shared_ptr<const TLabels> Labels;
+    std::mutex CallLock; // held while a collection calls Callback and while a release takes it away
+    IObservableGaugeRegistry::TObservableGaugeCallback Callback; // empty once the handle is released
 };
 
-// A cumulative OTel reader keeps exporting the last value of a series that is no longer observed,
-// so a series that stops after a non-zero value is observed as 0 once.
-void ObserveGauge(metrics::ObserverResult result, void* opaque) noexcept {
-    auto& state = *static_cast<TObservableGaugeState*>(opaque);
-    std::lock_guard lock(state.Mutex);
-    std::optional<double> value;
-    if (!state.Retired) {
+// The series of one gauge descriptor. Its single OTel callback observes all of them.
+class TObservableSeries {
+public:
+    explicit TObservableSeries(nostd::shared_ptr<metrics::ObservableInstrument> instrument)
+        : Instrument(std::move(instrument))
+    {}
+
+    // Throws only when out of memory, and then leaves the table unchanged.
+    void Add(const std::shared_ptr<TGaugeRegistration>& registration) {
+        std::lock_guard guard(Lock);
+        auto [it, inserted] = Series.try_emplace(registration->Key);
         try {
-            value = state.Callback();
+            it->second.Live.push_back(registration);
         } catch (...) {
-            // A failed callback omits the point.
+            if (inserted) {
+                Series.erase(it);
+            }
+            throw;
+        }
+        if (inserted) {
+            it->second.Labels = registration->Labels;
         }
     }
-    if (!value && state.LastObserved.value_or(0.0) != 0.0) {
-        value = 0.0;
+
+    void Remove(const TGaugeRegistration& registration) noexcept {
+        std::lock_guard guard(Lock);
+        const auto it = Series.find(registration.Key);
+        if (it == Series.end()) {
+            return;
+        }
+        std::erase_if(it->second.Live, [&](const auto& live) { return live.get() == &registration; });
+        if (it->second.Live.empty() && !it->second.LastNonZero) {
+            Series.erase(it);
+        }
     }
-    auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
-    if (value && observer && *observer) {
-        (*observer)->Observe(*value, MakeAttributes(state.Labels));
-        state.LastObserved = value;
+
+    void Observe(metrics::ObserverResultT<double>& observer) noexcept;
+
+    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument;
+
+private:
+    struct TSeries {
+        std::shared_ptr<const TLabels> Labels;
+        // Generations in registration order. Only the newest is observed; an older one that is still
+        // live (a reader name reused before the old state released its gauge) does not report.
+        std::vector<std::shared_ptr<TGaugeRegistration>> Live;
+        // The last point of this key, of any generation, was not 0. Cumulative OTel readers keep the
+        // last value of a key that is no longer observed, so a key that stops owes one 0.
+        bool LastNonZero = false;
+    };
+
+    std::mutex Lock; // never held while a user callback runs or is destroyed
+    std::unordered_map<std::string, TSeries> Series; // an entry with no live generation owes a 0
+};
+
+void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noexcept {
+    struct TCall {
+        std::shared_ptr<TGaugeRegistration> Registration;
+        std::optional<double> Value;
+        bool Failed = false;
+    };
+    std::vector<TCall> calls;
+    std::vector<std::pair<double, std::shared_ptr<const TLabels>>> points;
+    try {
+        std::lock_guard guard(Lock);
+        calls.reserve(Series.size());
+        points.reserve(Series.size()); // at most one point per key
+        for (auto it = Series.begin(); it != Series.end();) {
+            if (!it->second.Live.empty()) {
+                calls.push_back(TCall{it->second.Live.back()});
+                ++it;
+            } else {
+                points.emplace_back(0.0, std::move(it->second.Labels));
+                it = Series.erase(it);
+            }
+        }
+    } catch (...) {
+        return; // out of memory before anything changed: this collection reports nothing
+    }
+    for (auto& call : calls) {
+        std::lock_guard guard(call.Registration->CallLock);
+        if (!call.Registration->Callback) {
+            continue; // released after the snapshot: the release decides what is owed
+        }
+        try {
+            call.Value = call.Registration->Callback();
+        } catch (...) {
+            call.Failed = true;
+        }
+    }
+    {
+        std::lock_guard guard(Lock);
+        for (const auto& call : calls) {
+            const auto it = Series.find(call.Registration->Key);
+            if (call.Failed || it == Series.end() || it->second.Live.empty()
+                || it->second.Live.back() != call.Registration)
+            {
+                // Failed: no point, and what is owed does not change. Released or superseded since the
+                // snapshot: the next collection observes the series as it is then.
+                continue;
+            }
+            auto& series = it->second;
+            if (call.Value) {
+                points.emplace_back(*call.Value, series.Labels);
+                series.LastNonZero = *call.Value != 0.0;
+            } else if (series.LastNonZero) {
+                points.emplace_back(0.0, series.Labels);
+                series.LastNonZero = false;
+            }
+        }
+    }
+    for (const auto& [value, labels] : points) {
+        observer.Observe(value, MakeAttributes(*labels));
     }
 }
 
-// Observable gauge bookkeeping, shared by the registry and its handles so that a handle may outlive the registry.
-// Lock order: Lock_, then OTel, then a state's Mutex.
+void ObserveSeries(metrics::ObserverResult result, void* opaque) noexcept {
+    auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
+    if (observer && *observer) {
+        static_cast<TObservableSeries*>(opaque)->Observe(**observer);
+    }
+}
+
+// Shared by the registry and its handles so that a handle may outlive the registry.
+// Lock order: Lock_, then OTel's collection mutex. A collection takes a TObservableSeries::Lock and
+// a TGaugeRegistration::CallLock, never Lock_.
 class TOtelObservableGauges : public std::enable_shared_from_this<TOtelObservableGauges> {
 public:
     explicit TOtelObservableGauges(nostd::shared_ptr<metrics::Meter> meter)
@@ -178,8 +275,9 @@ public:
     {}
 
     ~TOtelObservableGauges() {
-        for (const auto& state : Retiring_) {
-            state->Instrument->RemoveCallback(&ObserveGauge, state.get());
+        // Waits for a running collection; afterwards no collection touches the tables.
+        for (const auto& [_, series] : Descriptors_) {
+            series->Instrument->RemoveCallback(&ObserveSeries, series.get());
         }
     }
 
@@ -187,117 +285,64 @@ public:
         IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
         const std::string& description, const std::string& unit);
 
-    // The user callback is not called after this returns. A series whose last observed value is not 0
-    // stays registered until a collection has observed its 0.
-    void Release(const std::shared_ptr<TObservableGaugeState>& state) noexcept {
-        bool zeroPending = false;
-        {
-            std::lock_guard lock(state->Mutex);
-            state->Retired = true;
-            zeroPending = state->LastObserved.value_or(0.0) != 0.0;
-        }
-        {
-            std::lock_guard lock(Lock_);
-            try {
-                if (zeroPending) {
-                    Retiring_.push_back(state);
-                }
-            } catch (...) {
-                zeroPending = false;
-            }
-            if (!zeroPending) {
-                state->Instrument->RemoveCallback(&ObserveGauge, state.get());
-            }
-        }
-        Sweep();
-    }
-
 private:
-    // Removes the callbacks of retiring series whose 0 has been observed.
-    void Sweep() noexcept {
-        std::vector<std::shared_ptr<TObservableGaugeState>> observed;
-        {
-            std::lock_guard lock(Lock_);
-            try {
-                observed = Retiring_;
-            } catch (...) {
-                return; // the next sweep retries
-            }
-        }
-        std::erase_if(observed, [](const auto& state) {
-            std::lock_guard lock(state->Mutex);
-            return state->LastObserved != 0.0;
-        });
-        // `observed` outlives the lock, so no state (and no user callback) is destroyed under it.
-        std::lock_guard lock(Lock_);
-        for (const auto& state : observed) {
-            if (std::erase(Retiring_, state)) {
-                state->Instrument->RemoveCallback(&ObserveGauge, state.get());
-            }
-        }
-    }
-
     const nostd::shared_ptr<metrics::Meter> Meter_;
     std::mutex Lock_;
-    // One instrument per descriptor: series differ only by the labels each callback observes.
-    std::unordered_map<std::string, nostd::shared_ptr<metrics::ObservableInstrument>> Instruments_;
-    std::vector<std::shared_ptr<TObservableGaugeState>> Retiring_;
+    // One OTel instrument and one OTel callback per descriptor (name, description, unit).
+    std::unordered_map<std::string, std::unique_ptr<TObservableSeries>> Descriptors_;
 };
 
 class TOtelObservableGauge final : public IObservableGauge {
 public:
-    TOtelObservableGauge(std::shared_ptr<TOtelObservableGauges> gauges, std::shared_ptr<TObservableGaugeState> state)
+    TOtelObservableGauge(std::shared_ptr<TOtelObservableGauges> gauges, TObservableSeries& series,
+        std::shared_ptr<TGaugeRegistration> registration)
         : Gauges_(std::move(gauges))
-        , State_(std::move(state))
+        , Series_(series)
+        , Registration_(std::move(registration))
     {}
 
+    // The user callback is not called after this returns, and it is destroyed here, outside every lock.
     ~TOtelObservableGauge() override {
-        Gauges_->Release(State_);
+        IObservableGaugeRegistry::TObservableGaugeCallback callback;
+        {
+            std::lock_guard guard(Registration_->CallLock); // waits only for a call of this series in progress
+            callback = std::move(Registration_->Callback);
+            Registration_->Callback = nullptr;
+        }
+        Series_.Remove(*Registration_);
     }
 
 private:
-    const std::shared_ptr<TOtelObservableGauges> Gauges_;
-    const std::shared_ptr<TObservableGaugeState> State_;
+    const std::shared_ptr<TOtelObservableGauges> Gauges_; // keeps Series_ and its OTel callback alive
+    TObservableSeries& Series_;
+    const std::shared_ptr<TGaugeRegistration> Registration_;
 };
 
 std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::string& name,
     IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
     const std::string& description, const std::string& unit)
 {
-    Sweep();
-    nostd::shared_ptr<metrics::ObservableInstrument> instrument;
+    TObservableSeries* series = nullptr;
     {
+        const auto descriptor = name + '\x1f' + description + '\x1f' + unit;
         std::lock_guard lock(Lock_);
-        auto& cached = Instruments_[name + '\x1f' + description + '\x1f' + unit];
-        if (!cached) {
-            cached = Meter_->CreateDoubleObservableGauge(name, description, unit);
+        auto it = Descriptors_.find(descriptor);
+        if (it == Descriptors_.end()) {
+            auto instrument = Meter_->CreateDoubleObservableGauge(name, description, unit);
+            // Only the SDK instrument's RemoveCallback waits for a running collection.
+            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
+                return {};
+            }
+            it = Descriptors_.emplace(descriptor, std::make_unique<TObservableSeries>(std::move(instrument))).first;
+            it->second->Instrument->AddCallback(&ObserveSeries, it->second.get());
         }
-        instrument = cached;
+        series = it->second.get();
     }
-    // Only the SDK instrument guarantees that RemoveCallback waits for collection.
-    if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
-        return {};
-    }
-    // A user callback may own the last handle of another gauge, whose release takes Lock_,
-    // so gauge states are created and destroyed outside it.
-    auto state = std::make_shared<TObservableGaugeState>(instrument, MakeKey(name, labels), std::move(callback), labels);
-    auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), state);
-    std::shared_ptr<TObservableGaugeState> superseded;
-    {
-        std::lock_guard lock(Lock_);
-        // The new callback supersedes a retiring series with the same name and labels.
-        const auto retiring = std::find_if(Retiring_.begin(), Retiring_.end(),
-            [&](const auto& candidate) { return candidate->Key == state->Key; });
-        if (retiring != Retiring_.end()) {
-            superseded = std::move(*retiring);
-            Retiring_.erase(retiring);
-            superseded->Instrument->RemoveCallback(&ObserveGauge, superseded.get());
-            // The replacement owes the 0 that the superseded series has not reported yet.
-            std::lock_guard supersededLock(superseded->Mutex);
-            state->LastObserved = superseded->LastObserved;
-        }
-        instrument->AddCallback(&ObserveGauge, state.get());
-    }
+    auto registration = std::make_shared<TGaugeRegistration>(
+        MakeKey(name, labels), std::make_shared<const TLabels>(labels), std::move(callback));
+    // Created first: if Add throws, its destructor releases a registration that was never published.
+    auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), *series, registration);
+    series->Add(registration);
     return gauge;
 }
 
@@ -361,17 +406,12 @@ public:
         TObservableGaugeCallback callback,
         const TLabels& labels,
         const std::string& description,
-        const std::string& unit) noexcept override
+        const std::string& unit) override
     {
         if (!callback) {
             return {};
         }
-
-        try {
-            return ObservableGauges_->Register(name, std::move(callback), labels, description, unit);
-        } catch (...) {
-            return {};
-        }
+        return ObservableGauges_->Register(name, std::move(callback), labels, description, unit);
     }
 
 private:

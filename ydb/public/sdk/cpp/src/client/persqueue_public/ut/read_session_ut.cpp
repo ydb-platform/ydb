@@ -12,6 +12,7 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/testing/gmock_in_unittest/gmock.h>
@@ -24,9 +25,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 using namespace NYdb;
 using namespace NYdb::NPersQueue;
@@ -112,11 +118,14 @@ struct TMockProcessorFactory : public ISessionConnectionProcessorFactory<TReques
     MOCK_METHOD(void, OnCreateProcessor, (size_t callNumber)); // 1-based
 
     // Actions to use in OnCreateProcessor handler:
-    void CreateProcessor(typename IFactory::IProcessor::TPtr processor) { // Success.
+    void CreateProcessor(typename IFactory::IProcessor::TPtr processor, bool sync = false) { // Success.
         UNIT_ASSERT(ConnectedCallback);
         auto cb = std::move(ConnectedCallback);
         ConnectedCallback = nullptr;
         ConnectTimeoutCallback = nullptr;
+        if (sync) {
+            return cb(TPlainStatus(), std::move(processor));
+        }
         with_lock (Lock) {
             CallbackFutures.push(std::async(std::launch::async, std::move(cb), TPlainStatus(), processor));
         }
@@ -213,6 +222,54 @@ private:
     typename IFactory::TConnectedCallback ConnectedCallback;
     typename IFactory::TConnectTimeoutCallback ConnectTimeoutCallback;
     std::queue<std::future<void>> CallbackFutures;
+};
+
+// A stream whose responses the test hands to the pending read, on the test's thread. Records what the
+// client writes.
+template <class TRequest, class TResponse>
+class TManualReadProcessor : public TMockProcessorFactory<TRequest, TResponse>::IProcessor {
+    using TReadCallback = typename NYdbGrpc::IStreamRequestReadProcessor<TResponse>::TReadCallback;
+    using TWriteCallback = typename NYdbGrpc::IStreamRequestReadWriteProcessor<TRequest, TResponse>::TWriteCallback;
+
+public:
+    void Read(TResponse* dst, TReadCallback callback) override {
+        UNIT_ASSERT(!Callback);
+        Dst = dst;
+        Callback = std::move(callback);
+    }
+
+    void Respond(TResponse response, NYdbGrpc::TGrpcStatus status = {}) {
+        UNIT_ASSERT(Callback);
+        *Dst = std::move(response);
+        std::exchange(Callback, {})(std::move(status));
+    }
+
+    void Cancel() override {
+        Callback = {};
+    }
+
+    void ReadInitialMetadata(std::unordered_multimap<std::string, std::string>*, TReadCallback) override {
+        UNIT_FAIL("Unexpected metadata read");
+    }
+
+    void Finish(TReadCallback) override {
+        UNIT_FAIL("Unexpected finish");
+    }
+
+    void AddFinishedCallback(TReadCallback) override {
+        UNIT_FAIL("Unexpected finished callback");
+    }
+
+    void Write(TRequest&& request, TWriteCallback callback) override {
+        UNIT_ASSERT(!callback);
+        Requests.push_back(std::move(request));
+    }
+
+    std::vector<TRequest> Requests;
+
+private:
+    TResponse* Dst = nullptr;
+    TReadCallback Callback;
 };
 
 struct TMockReadSessionProcessor : public TMockProcessorFactory<Ydb::PersQueue::V1::MigrationStreamingReadClientMessage, Ydb::PersQueue::V1::MigrationStreamingReadServerMessage>::IProcessor {
@@ -956,6 +1013,126 @@ void CheckClosedReadSessions(const TReadSettings& baseSettings) {
 }
 
 namespace NYdb::inline Dev::NTopic::NTests {
+
+const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
+const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string PartitionSessionCountMetric = "ydb.topic.reader.partition_session.count";
+const std::string CommitOffsetLagMaxMetric = "ydb.topic.reader.commit_offset.lag.max";
+const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
+
+// A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
+// hand every setting that TReadSession and the Topic client install before they build the session,
+// has reader metrics on an exporter of its own, and keeps handler tasks until RunHandlers().
+class TMockedTopicReader {
+    using TFactory = ::TMockProcessorFactory<Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>;
+    using TProcessor = ::TManualReadProcessor<Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>;
+
+public:
+    explicit TMockedTopicReader(std::function<void(TReadSessionEvent::TDataReceivedEvent&)> dataHandler = {}) {
+        Settings
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy())
+            .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()))
+            .DecompressionExecutor(CreateSyncExecutor())
+            .ConsumerName("TestConsumer")
+            .AppendTopics(TTopicReadSettings("TestTopic"));
+        Settings.EventHandlers_.HandlersExecutor(Executor);
+        if (dataHandler) {
+            Settings.EventHandlers_.DataReceivedHandler(std::move(dataHandler));
+        }
+        Events = std::make_shared<TReadSessionEventsQueue<false>>(Settings);
+        Exporter->Start();
+        Metrics = TReaderMetrics::Create(Exporter,
+            std::shared_ptr<NMetrics::IMetricRegistry>(Registry.get(), [released = RegistryReleased](NMetrics::IMetricRegistry*) mutable {
+                released.SetValue(std::this_thread::get_id());
+            }),
+            {});
+        Context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            Settings, "db", "session", "", TLog{}, Factory, Events,
+            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1,
+            TSingleClusterReadSessionImpl<false>::TScheduleCallbackFunc{}, nullptr, Metrics);
+
+        EXPECT_CALL(*Factory, OnCreateProcessor(1)).WillOnce([this] { Factory->CreateProcessor(Processor, true); });
+        Context->TryGet()->Start();
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        response.mutable_init_response()->set_session_id("session");
+        Respond(std::move(response));
+    }
+
+    ~TMockedTopicReader() {
+        Destroy();
+        StopExport();
+    }
+
+    // A read response for partition session 1 with RAW batches of the given sizes, at offsets from 0.
+    static Ydb::Topic::StreamReadMessage::FromServer MakeReadResponse(const std::vector<int>& batchSizes) {
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* data = response.mutable_read_response()->add_partition_data();
+        data->set_partition_session_id(1);
+        int offset = 0;
+        for (const int size : batchSizes) {
+            auto* batch = data->add_batches();
+            batch->set_codec(Ydb::Topic::CODEC_RAW);
+            for (int i = 0; i < size; ++i) {
+                auto* message = batch->add_message_data();
+                message->set_offset(offset++);
+                message->set_data("message");
+            }
+        }
+        return response;
+    }
+
+    void Respond(Ydb::Topic::StreamReadMessage::FromServer response) {
+        response.set_status(Ydb::StatusIds::SUCCESS);
+        Processor->Respond(std::move(response));
+    }
+
+    // Starts the partition session and confirms its start event, with `commitOffset` when given.
+    void StartPartition(i64 id, const std::string& path, i64 committedOffset, std::optional<uint64_t> commitOffset = std::nullopt) {
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* start = response.mutable_start_partition_session_request();
+        start->mutable_partition_session()->set_partition_session_id(id);
+        start->mutable_partition_session()->set_path(path);
+        start->set_committed_offset(committedOffset);
+        Respond(std::move(response));
+        auto event = Events->GetEvent(false);
+        UNIT_ASSERT(event);
+        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, commitOffset);
+    }
+
+    void RunHandlers() {
+        Executor->RunAllTasks();
+    }
+
+    // Cancels the session's context and drops the session and the test's reference to the metrics.
+    void Destroy() {
+        Context->Cancel();
+        Metrics.reset();
+    }
+
+    // When it returns, every value recorded before is in the registry and nothing changes any more.
+    void StopExport() {
+        Exporter->Stop();
+    }
+
+    // The thread on which the metrics let go of the registry; fails when that does not happen within 30 s.
+    std::thread::id WaitRegistryReleased() const {
+        UNIT_ASSERT(RegistryReleased.GetFuture().Wait(TDuration::Seconds(30)));
+        return RegistryReleased.GetFuture().GetValue();
+    }
+
+    TReadSessionSettings Settings;
+    const std::shared_ptr<TManagedExecutor> Executor = CreateSyncManagedExecutor();
+    const std::shared_ptr<NYdb::NTests::TFakeObservableGaugeRegistry> Registry = std::make_shared<NYdb::NTests::TFakeObservableGaugeRegistry>();
+    const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
+    const std::shared_ptr<NObservability::TMetricExporter> Exporter = std::make_shared<NObservability::TMetricExporter>(
+        NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+    const std::shared_ptr<TFactory> Factory = std::make_shared<TFactory>();
+    const TIntrusivePtr<TProcessor> Processor = MakeIntrusive<TProcessor>();
+    std::shared_ptr<TReadSessionEventsQueue<false>> Events;
+    std::shared_ptr<TReaderMetrics> Metrics;
+    std::shared_ptr<TCallbackContext<TSingleClusterReadSessionImpl<false>>> Context;
+};
+
 class TDirectReadSessionImplTestSetup {
 public:
     enum class EFailure { Connect, Read, Start, Reconnect };
@@ -963,14 +1140,21 @@ public:
     static void CheckDirectReadCredit() {
         const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "direct-reader"}};
-        const auto metrics = std::make_shared<TReaderMetrics>(registry, labels);
+        const auto exporter = std::make_shared<NObservability::TMetricExporter>(
+            NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+        exporter->Start();
+        Y_DEFER { exporter->Stop(); };
+        const auto metrics = TReaderMetrics::Create(exporter, registry, labels);
         auto& buffer = metrics->GetBufferMetrics();
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
-        metrics->Export();
-        const auto credit = registry->GetGauge("ydb.topic.reader.credit_balance_bytes", labels);
-        UNIT_ASSERT(credit);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 120);
+        const auto credit = [&](double value) {
+            return registry->WaitUntil([&] {
+                const auto gauge = registry->GetGauge("ydb.topic.reader.credit_balance_bytes", labels);
+                return gauge && gauge->Get() == value;
+            });
+        };
+        UNIT_ASSERT(credit(120));
 
         TReadSessionSettings settings;
         settings.Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
@@ -999,24 +1183,28 @@ public:
                 session.OnReadDoneImpl(std::move(response), deferred);
             }
             callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
-            metrics->Export();
         };
         receiveEmpty(1, 20);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);
+        UNIT_ASSERT(credit(100));
         receiveEmpty(1, 20);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 100);
+        UNIT_ASSERT(credit(100));
         receiveEmpty(2, 30);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 70);
+        UNIT_ASSERT(credit(70));
     }
 
     static void CheckBufferAcrossGracefulStopAndReconnect() {
         const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "buffer-reader"}};
-        const auto metrics = std::make_shared<TReaderMetrics>(registry, labels);
-        const auto buffered = [&] {
-            metrics->Export();
-            const auto gauge = registry->GetGauge("ydb.topic.reader.local_buffer.messages", labels);
-            return gauge ? gauge->Get() : 0.0;
+        const auto exporter = std::make_shared<NObservability::TMetricExporter>(
+            NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+        exporter->Start();
+        Y_DEFER { exporter->Stop(); };
+        const auto metrics = TReaderMetrics::Create(exporter, registry, labels);
+        const auto buffered = [&](double value) {
+            return registry->WaitUntil([&] {
+                const auto gauge = registry->GetGauge("ydb.topic.reader.local_buffer.messages", labels);
+                return gauge && gauge->Get() == value;
+            });
         };
 
         TReadSessionSettings settings;
@@ -1051,7 +1239,7 @@ public:
                 parent->OnReadDoneImpl(std::move(response), deferred);
             }
         }
-        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+        UNIT_ASSERT(buffered(3));
 
         {
             TDeferredActions<false> deferred;
@@ -1059,7 +1247,7 @@ public:
                 parent->StopPartitionSessionImpl(stream, true, deferred);
             }
         }
-        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+        UNIT_ASSERT(buffered(3));
 
         {
             TDeferredActions<false> deferred;
@@ -1067,12 +1255,12 @@ public:
                 parent->DestroyAllPartitionStreamsImpl(deferred);
             }
         }
-        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+        UNIT_ASSERT(buffered(3));
 
         const auto event = parent->GetEventsQueue()->GetEvent(false);
         UNIT_ASSERT(event);
         UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
-        UNIT_ASSERT_VALUES_EQUAL(buffered(), 0);
+        UNIT_ASSERT(buffered(0));
     }
 
     static void CheckTerminalCallback(EFailure failure) {
@@ -1149,118 +1337,6 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(), failure == EFailure::Read ? EStatus::TRANSPORT_UNAVAILABLE : EStatus::UNAVAILABLE);
     }
 };
-
-// Topic protocol stream: hands each server message to the pending read on the caller's thread
-// and records the client messages.
-class TMockTopicReadProcessor : public ::TMockProcessorFactory<
-    Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>::IProcessor
-{
-public:
-    void Cancel() override {
-    }
-
-    void ReadInitialMetadata(std::unordered_multimap<std::string, std::string>*, TReadCallback) override {
-        UNIT_FAIL("This method is not expected to be called");
-    }
-
-    void Finish(TReadCallback) override {
-        UNIT_FAIL("This method is not expected to be called");
-    }
-
-    void AddFinishedCallback(TReadCallback) override {
-        UNIT_FAIL("This method is not expected to be called");
-    }
-
-    void Read(Ydb::Topic::StreamReadMessage::FromServer* response, TReadCallback callback) override {
-        UNIT_ASSERT(!PendingRead);
-        PendingRead = response;
-        ReadCallback = std::move(callback);
-    }
-
-    void Write(Ydb::Topic::StreamReadMessage::FromClient&& request, TWriteCallback callback) override {
-        UNIT_ASSERT(!callback);
-        Requests.push_back(std::move(request));
-    }
-
-    void Respond(Ydb::Topic::StreamReadMessage::FromServer response) {
-        UNIT_ASSERT(PendingRead);
-        response.set_status(Ydb::StatusIds::SUCCESS);
-        *std::exchange(PendingRead, nullptr) = std::move(response);
-        auto callback = std::move(ReadCallback);
-        ReadCallback = nullptr;
-        callback(NYdbGrpc::TGrpcStatus());
-    }
-
-    std::vector<Ydb::Topic::StreamReadMessage::FromClient> Requests;
-
-private:
-    Ydb::Topic::StreamReadMessage::FromServer* PendingRead = nullptr;
-    TReadCallback ReadCallback;
-};
-
-// Confirm(readOffset, commitOffset) on a real start event publishes the requested commit offset
-// before the server acknowledges it.
-void CheckConfirmPublishesRequestedCommitOffsetLag() {
-    const std::string lagName = "ydb.topic.reader.commit_offset.lag.max";
-    const NMetrics::TLabels labels{{"topic", "TestTopic"}};
-    auto registry = std::make_shared<NYdb::NTests::TFakeObservableGaugeRegistry>();
-    auto metrics = std::make_shared<TReaderMetrics>(registry, NMetrics::TLabels{});
-
-    TReadSessionSettings settings;
-    settings
-        .ConsumerName("TestConsumer")
-        .AppendTopics(TTopicReadSettings("TestTopic"))
-        .DecompressionExecutor(CreateSyncExecutor())
-        .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
-    settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
-    auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
-    auto factory = std::make_shared<::TMockProcessorFactory<
-        Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>>();
-    auto processor = MakeIntrusive<TMockTopicReadProcessor>();
-    auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
-        settings, "db", "sessionid", "", TLog{}, factory, events,
-        std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1,
-        TSingleClusterReadSessionImpl<false>::TScheduleCallbackFunc{}, nullptr, metrics);
-    Y_DEFER { context->Cancel(); };
-
-    EXPECT_CALL(*factory, OnCreateProcessor(1)).WillOnce([&] { factory->CreateProcessor(processor); });
-    context->TryGet()->Start();
-    factory->Wait();
-    factory->Validate();
-
-    Ydb::Topic::StreamReadMessage::FromServer response;
-    response.mutable_init_response()->set_session_id("sessionid");
-    processor->Respond(response);
-
-    response.Clear();
-    auto* start = response.mutable_start_partition_session_request();
-    start->mutable_partition_session()->set_partition_session_id(1);
-    start->mutable_partition_session()->set_path("TestTopic");
-    start->set_committed_offset(10);
-    start->mutable_partition_offsets()->set_end(20);
-    processor->Respond(response);
-    metrics->Export();
-    UNIT_ASSERT(registry->Observe(lagName, labels) == 0.0);
-
-    auto event = events->GetEvent(false);
-    UNIT_ASSERT(event);
-    auto* startEvent = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
-    UNIT_ASSERT_C(startEvent, DebugString(*event));
-    startEvent->Confirm(15, 15);
-
-    const auto confirmed = std::find_if(processor->Requests.begin(), processor->Requests.end(),
-        [](const auto& request) { return request.has_start_partition_session_response(); });
-    UNIT_ASSERT(confirmed != processor->Requests.end());
-    UNIT_ASSERT_VALUES_EQUAL(confirmed->start_partition_session_response().commit_offset(), 15);
-    UNIT_ASSERT(registry->Observe(lagName, labels) == 5.0);
-
-    response.Clear();
-    auto* committed = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
-    committed->set_partition_session_id(1);
-    committed->set_committed_offset(15);
-    processor->Respond(response);
-    UNIT_ASSERT(registry->Observe(lagName, labels) == 0.0);
-}
 } // namespace NYdb::NTopic::NTests
 
 Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
@@ -1292,7 +1368,97 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
     }
 
     Y_UNIT_TEST(ConfirmPublishesRequestedCommitOffsetLag) {
-        NTopic::NTests::CheckConfirmPublishesRequestedCommitOffsetLag();
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        const auto& requests = reader.Processor->Requests;
+        const auto confirmed = std::find_if(requests.begin(), requests.end(),
+            [](const auto& request) { return request.has_start_partition_session_response(); });
+        UNIT_ASSERT(confirmed != requests.end());
+        UNIT_ASSERT_VALUES_EQUAL(confirmed->start_partition_session_response().commit_offset(), 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels); }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* committed = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
+        committed->set_partition_session_id(1);
+        committed->set_committed_offset(15);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+    }
+
+    Y_UNIT_TEST(ReplacedPartitionSessionIsCountedOnce) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] {
+            return reader.Registry->HasGauge(PartitionSessionCountMetric, MockedTopicLabels)
+                && reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels);
+        }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        // The server starts partition session 1 again without stopping it.
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* start = response.mutable_start_partition_session_request();
+        start->mutable_partition_session()->set_partition_session_id(1);
+        start->mutable_partition_session()->set_path("TestTopic");
+        start->set_committed_offset(20);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels) == 1.0);
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+
+        response.Clear();
+        auto* stop = response.mutable_stop_partition_session_request();
+        stop->set_partition_session_id(1);
+        stop->set_graceful(false);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(!reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels));
+        UNIT_ASSERT(!reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels));
+    }
+
+    Y_UNIT_TEST(ReceivedMessagesComeFromThePartitionData) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({2, 3}));
+        reader.StopExport();
+
+        const auto received = reader.Registry->GetCounter(ReceivedMessagesMetric, MockedTopicLabels);
+        UNIT_ASSERT(received);
+        UNIT_ASSERT_VALUES_EQUAL(received->Get(), 5);
+    }
+
+    Y_UNIT_TEST(DeliveredFromAHandlerThatRunsAfterTheSessionIsGone) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader([](NTopic::TReadSessionEvent::TDataReceivedEvent&) {});
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
+        reader.Destroy();
+        reader.RunHandlers();
+
+        UNIT_ASSERT(reader.Registry->WaitCounter(DeliveredMessagesMetric, MockedTopicLabels, 3));
+        UNIT_ASSERT(reader.WaitRegistryReleased() != std::this_thread::get_id());
+        reader.StopExport();
+
+        const auto received = reader.Registry->GetCounter(ReceivedMessagesMetric, MockedTopicLabels);
+        UNIT_ASSERT(received);
+        UNIT_ASSERT_VALUES_EQUAL(received->Get(), 3);
+    }
+
+    Y_UNIT_TEST(HandlerPathAndPollPathCountTheSameEventOnce) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
+        const auto event = reader.Events->GetEvent(false);
+        UNIT_ASSERT(event);
+        NTopic::CountDeliveredMessages(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event));
+        reader.StopExport();
+
+        const auto delivered = reader.Registry->GetCounter(DeliveredMessagesMetric, MockedTopicLabels);
+        UNIT_ASSERT(delivered);
+        UNIT_ASSERT_VALUES_EQUAL(delivered->Get(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(delivered->AddCalls(), 1u);
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {

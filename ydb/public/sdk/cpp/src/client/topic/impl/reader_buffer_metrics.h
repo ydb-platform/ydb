@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
+#include "reader_metrics.h"
 
 #include <atomic>
 #include <chrono>
@@ -14,11 +14,12 @@
 
 namespace NYdb::inline Dev::NTopic {
 
-class TReaderBufferMetrics {
+// local_buffer.messages, local_buffer.message_age.max and credit_balance_bytes of one reader.
+class TReaderBufferMetrics final : public TReaderMetrics::TNode {
 public:
     using TClock = std::chrono::steady_clock;
 
-    TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+    explicit TReaderBufferMetrics(TReaderMetrics& owner);
 
     // Reader threads. A response is the object that owns one partition's data of a read response;
     // its address is only an identity.
@@ -30,10 +31,6 @@ public:
     void FinishCreditStream(size_t generation) noexcept;
     void AdjustCredit(size_t generation, std::int64_t delta) noexcept;
 
-    // Export thread only (TReaderMetrics::Export and TReaderMetrics::Release).
-    void Export() noexcept;
-    void Unregister() noexcept;
-
 private:
     struct TReceipt {
         std::uint64_t Remaining;
@@ -43,14 +40,12 @@ private:
     using TReceiptsByResponse = std::unordered_map<const void*, TReceipts::iterator>;
 
     void Erase(TReceiptsByResponse::iterator receipt) noexcept;
+    bool Export(size_t& budget, bool final) override;
+    void Release() noexcept override;
     void ExportCount(std::int64_t value) noexcept;
     void ExportCredit(std::int64_t value) noexcept;
     void ExportUpDownCounter(std::shared_ptr<NMetrics::IGauge>& gauge, std::int64_t value, std::int64_t& published,
         std::string_view name, std::string_view description, std::string_view unit) noexcept;
-
-    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
-    NMetrics::IObservableGaugeRegistry* const GaugeRegistry_; // owned by Registry_; null without observable gauges
-    const NMetrics::TLabels Labels_;
 
     std::mutex Lock_; // never held across a registry call
     TReceipts Receipts_; // arrival order: Receive runs under the session lock, so the front is the oldest

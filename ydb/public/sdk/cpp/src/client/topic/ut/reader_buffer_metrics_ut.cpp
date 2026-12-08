@@ -7,12 +7,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
-#include <map>
-#include <mutex>
 
 namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
@@ -22,30 +19,8 @@ constexpr auto AgeName = "ydb.topic.reader.local_buffer.message_age.max";
 constexpr auto CreditName = "ydb.topic.reader.credit_balance_bytes";
 constexpr auto Wait = TDuration::Seconds(10);
 using TClock = std::chrono::steady_clock;
-using NYdb::NTests::TMetricKey;
 
-class TBufferGaugeRegistry final : public NYdb::NTests::TFakeMetricRegistry,
-                                   public NMetrics::IObservableGaugeRegistry {
-    struct TState {
-        std::mutex Lock;
-        std::map<TMetricKey, TObservableGaugeCallback> Observables;
-    };
-
-    struct TRegistration : NMetrics::IObservableGauge {
-        TRegistration(std::shared_ptr<TState> state, TMetricKey key)
-            : State(std::move(state))
-            , Key(std::move(key))
-        {}
-
-        ~TRegistration() override {
-            std::lock_guard guard(State->Lock);
-            State->Observables.erase(Key);
-        }
-
-        std::shared_ptr<TState> State;
-        TMetricKey Key;
-    };
-
+class TBufferGaugeRegistry final : public NYdb::NTests::TFakeObservableGaugeRegistry {
     // The SDK publishes up-down counters by Add only; the test hook runs before the fake gauge changes.
     class TUpDownCounter : public NMetrics::IGauge {
     public:
@@ -83,39 +58,23 @@ public:
             TFakeMetricRegistry::Gauge(name, labels, description, unit), std::move(onAdd));
     }
 
-    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
-        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
-        const std::string&, const std::string&) override
-    {
-        const TMetricKey key{name, labels};
-        std::lock_guard guard(State->Lock);
-        const auto [it, inserted] = State->Observables.emplace(key, std::move(callback));
-        if (!inserted) {
-            ++DuplicateRegistrations;
-            return {};
-        }
-        return std::make_shared<TRegistration>(State, it->first);
-    }
-
-    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
-        TObservableGaugeCallback callback;
-        {
-            std::lock_guard guard(State->Lock);
-            const auto it = State->Observables.find({name, labels});
-            if (it == State->Observables.end()) {
-                return std::nullopt;
-            }
-            callback = it->second;
-        }
-        return callback();
-    }
-
     // Set before the registry is shared with a driver.
     std::function<void(const std::string&, double)> OnAdd;
-    std::atomic<unsigned> DuplicateRegistrations{0};
+};
 
-private:
-    const std::shared_ptr<TState> State = std::make_shared<TState>();
+// A reader state on an exporter of its own, without a driver. The test starts the exporter.
+struct TReaderState {
+    TReaderState(std::shared_ptr<TBufferGaugeRegistry> registry, NMetrics::TLabels labels)
+        : Metrics(TReaderMetrics::Create(Exporter, std::move(registry), std::move(labels)))
+    {}
+
+    ~TReaderState() {
+        Exporter->Stop();
+    }
+
+    const std::shared_ptr<NObservability::TMetricExporter> Exporter = std::make_shared<NObservability::TMetricExporter>(
+        NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+    std::shared_ptr<TReaderMetrics> Metrics;
 };
 
 // Holds decompression tasks until the test runs them and signals the first one.
@@ -138,6 +97,13 @@ double GaugeValue(const TBufferGaugeRegistry& registry, const std::string& name,
     return gauge ? gauge->Get() : 0;
 }
 
+// Waits until the export thread has published `count` and registered the age gauge.
+bool WaitCount(TBufferGaugeRegistry& registry, const NMetrics::TLabels& labels, double count) {
+    return registry.WaitUntil([&] {
+        return GaugeValue(registry, CountName, labels) == count && registry.HasGauge(AgeName, labels);
+    });
+}
+
 void CheckAge(const std::shared_ptr<TBufferGaugeRegistry>& registry, const NMetrics::TLabels& labels,
     TClock::time_point earliest, TClock::time_point latest)
 {
@@ -155,8 +121,8 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     Y_UNIT_TEST(ReadyBufferSurvivesCreditStreamRolloverUntilReleased) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        auto& buffer = metrics.GetBufferMetrics();
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int first = 0;
         const int second = 0;
         const auto now = TClock::now();
@@ -165,33 +131,29 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
         UNIT_ASSERT(!registry->Observe(AgeName, labels));
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 4);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), 120);
+        UNIT_ASSERT(!registry->GetGauge(CountName, labels));
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 4));
+        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == 120; }));
 
         buffer.StartCreditStream(2);
         buffer.Receive(&second, 2, now);
         buffer.AdjustCredit(1, -100);
         buffer.AdjustCredit(2, -30);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 6);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), -30);
+        UNIT_ASSERT(WaitCount(*registry, labels, 6));
+        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == -30; }));
         CheckAge(registry, labels, oldestAt, oldestAt);
 
         buffer.Take(&first, 3);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 3);
+        UNIT_ASSERT(WaitCount(*registry, labels, 3));
         CheckAge(registry, labels, oldestAt, oldestAt);
         buffer.Take(&first, 1);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
+        UNIT_ASSERT(WaitCount(*registry, labels, 2));
         CheckAge(registry, labels, now, now);
         buffer.Take(&second, 2);
         buffer.FinishCreditStream(2);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), 0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
+        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == 0; }));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
@@ -203,49 +165,54 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const int secondResponse = 0;
         const auto now = TClock::now();
         const auto oldest = now - std::chrono::seconds(10);
-        TReaderMetrics second(registry, b);
-        second.GetBufferMetrics().Receive(&secondResponse, 4, now);
-        second.Export();
+        TReaderState second(registry, b);
+        second.Metrics->GetBufferMetrics().Receive(&secondResponse, 4, now);
+        second.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, b, 4));
         {
-            TReaderMetrics first(registry, a);
-            first.GetBufferMetrics().Receive(&firstResponse, 2, oldest);
+            TReaderState first(registry, a);
+            first.Metrics->GetBufferMetrics().Receive(&firstResponse, 2, oldest);
             UNIT_ASSERT(!registry->Observe(AgeName, a));
-            first.Export();
+            first.Exporter->Start();
+            UNIT_ASSERT(WaitCount(*registry, a, 2));
             CheckAge(registry, a, oldest, oldest);
             CheckAge(registry, b, now, now);
-            UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, a), 2);
-            first.GetBufferMetrics().Unregister(); // the final export pass of a released reader
+            // The session's abort clears the buffer before the reader state is released.
+            first.Metrics->GetBufferMetrics().Clear();
+            first.Metrics.reset();
+            UNIT_ASSERT(registry->WaitUntil([&] {
+                return GaugeValue(*registry, CountName, a) == 0 && !registry->HasGauge(AgeName, a);
+            }));
         }
         UNIT_ASSERT(!registry->Observe(AgeName, a));
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, a), 0);
         CheckAge(registry, b, now, now);
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, b), 4);
-        TReaderMetrics reopened(registry, a);
-        reopened.Export();
+        TReaderState reopened(registry, a);
+        reopened.Metrics->GetBufferMetrics().Clear();
+        reopened.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, a, 0));
         UNIT_ASSERT(registry->Observe(AgeName, a) == 0.0);
-        UNIT_ASSERT_VALUES_EQUAL(registry->DuplicateRegistrations.load(), 0);
     }
 
     Y_UNIT_TEST(TakeReleasesResponseInOneCall) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        auto& buffer = metrics.GetBufferMetrics();
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int response = 0;
         buffer.Receive(&response, 1000);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1000);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 1000));
         buffer.Take(&response, 1000);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(FullyTakenResponsesAreReleasedOutOfOrder) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        auto& buffer = metrics.GetBufferMetrics();
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int a = 0;
         const int b = 0;
         const int c = 0;
@@ -257,20 +224,19 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&c, 1, t2);
         buffer.Take(&c, 1);
         buffer.Take(&b, 1);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 1));
         CheckAge(registry, labels, t0, t0);
         buffer.Take(&a, 1);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(TakeConsumesOnlyItsOwnResponse) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        auto& buffer = metrics.GetBufferMetrics();
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int old = 0;
         const int service = 0;
         const auto t1 = TClock::now();
@@ -278,41 +244,38 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&old, 2, t0);
         buffer.Receive(&service, 1, t1);
         buffer.Take(&service, 1); // a service message with offset 0, taken before older data
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 2));
         CheckAge(registry, labels, t0, t0);
         buffer.Take(&old, 2);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(BufferReleasesUndecodedAndSkippedKafkaRecords) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        const auto topic = metrics.GetTopic("orders");
-        auto& buffer = metrics.GetBufferMetrics();
+        TReaderState state(registry, labels);
+        const auto topic = state.Metrics->GetTopic("orders");
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int corrupt = 0;
         const int replayed = 0;
         buffer.Receive(&corrupt, 10); // Kafka header record counts
         buffer.Receive(&replayed, 10);
         topic->OnMessagesTaken(&corrupt, {}, 1); // one message carries the decompression error
         topic->OnMessagesTaken(&replayed, {}, 10); // 5 delivered and 5 skipped as already committed
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 9);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 9));
         buffer.Release(&corrupt); // its last event was taken, so the response object is destroyed
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(AgeFollowsOldestResponseWithoutExport) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
-        TReaderMetrics metrics(registry, labels);
-        auto& buffer = metrics.GetBufferMetrics();
-        metrics.Export();
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
         const int a = 0;
         const int b = 0;
         const int c = 0;
@@ -322,6 +285,8 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&a, 1, t0);
         buffer.Receive(&b, 1, t1);
         buffer.Receive(&c, 1, t2);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 3));
         CheckAge(registry, labels, t0, t0);
         buffer.Take(&a, 1);
         CheckAge(registry, labels, t1, t1);
@@ -357,7 +322,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto beforeWrite = TClock::now();
         setup.Write("message");
         // Nothing takes the data before GetEvent, so the export pass sees it in the buffer.
-        UNIT_ASSERT(registry->WaitGauge(CountName, labels, 1));
+        UNIT_ASSERT(WaitCount(*registry, labels, 1));
         // The read request granted credit before the data arrived; one message cannot use all of it.
         UNIT_ASSERT(GaugeValue(*registry, CreditName, labels) > 0);
         CheckAge(registry, labels, beforeWrite, TClock::now());
@@ -366,7 +331,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto data = reader->GetEvent(false);
         UNIT_ASSERT(data);
         UNIT_ASSERT(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(*data));
-        UNIT_ASSERT(registry->WaitGauge(CountName, labels, 0));
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
         reader->Close(TDuration::Zero());
     }

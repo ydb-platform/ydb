@@ -36,6 +36,7 @@ SRCS(
     producer_retry_policy_ut.cpp
     read_session_accounting_ut.cpp
     read_session_credentials_ut.cpp
+    read_session_event_ut.cpp
     read_session_kafka_timestamps_ut.cpp
     reader_buffer_metrics_ut.cpp
     reader_metrics_ut.cpp

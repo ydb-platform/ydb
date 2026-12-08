@@ -80,8 +80,11 @@ public:
 
     virtual ~IObservableGaugeRegistry() = default;
 
-    // An empty result omits the point. Callbacks must not add or remove
+    // An empty result omits the point. The callback is not called after the handle is destroyed, and it
+    // is destroyed by the thread that destroys the handle. Callbacks must not add or remove
     // registrations on the same provider during collection.
+    // Returns null when the registry cannot observe gauges; the SDK does not ask it again. Throws on a
+    // failure that a later call may not repeat; the SDK retries it.
     virtual std::shared_ptr<IObservableGauge> ObservableGauge(
         const std::string& name,
         TObservableGaugeCallback callback,

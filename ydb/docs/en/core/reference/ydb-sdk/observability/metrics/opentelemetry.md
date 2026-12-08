@@ -50,7 +50,7 @@ Metrics with the `topic` attribute are published separately for each topic being
 | `ydb.topic.reader.credit_balance_bytes` | Gauge | `By` | No | Remaining amount of data the server can send to the Reader without a new request from the SDK. |
 | `ydb.topic.reader.session.errors` | Counter | `{error}` | No | Number of read streaming session errors — with subsequent reconnection or with the Reader stopping permanently. |
 | `ydb.topic.reader.commit.queued` | Counter | `{message}` | Yes | Number of messages in commit requests accepted by the SDK. |
-| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Yes | Number of messages whose commit was confirmed by the server. |
+| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Yes | Number of messages whose commit was confirmed by the server. In the Java SDK, the counter grows by the advance of the acknowledged offset, so a repeated commit of an already acknowledged range does not increase it. |
 | `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Yes | Maximum gap across partitions between the requested and server-confirmed commit offset. |
 | `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Yes | Current number of partition sessions open on the Reader. |
 
@@ -68,7 +68,7 @@ A Writer writes to a single topic, so all of its metrics are published with the 
 | `ydb.topic.writer.session.errors` | Counter | `{error}` | Number of write streaming session errors — with subsequent reconnection or with the Writer stopping permanently. |
 | `ydb.topic.writer.buffer.used.bytes` | Gauge | `By` | Occupied volume of the Writer buffer. |
 | `ydb.topic.writer.buffer.limit.bytes` | Gauge | `By` | Configured Writer buffer limit. |
-| `ydb.topic.writer.buffer.wait.duration` | Histogram | `s` | Time spent waiting for free space in the buffer before a message is accepted. |
+| `ydb.topic.writer.buffer.wait.duration` | Histogram | `s` | Time spent waiting for free space in the buffer before a message is accepted. The measurement is recorded only for accepted messages. In the Java SDK, asynchronous writing (`AsyncWriter.send`) does not wait: when there is no space, it immediately throws `QueueOverflowException`, so this metric is not published for it. |
 | `ydb.topic.writer.message.processing.duration` | Histogram | `s` | Time to prepare a message from acceptance until it is ready to be sent, including queues and compression. |
 | `ydb.topic.writer.compression.duration` | Histogram | `s` | Compression duration without waiting in queues. |
 | `ydb.topic.writer.message.ack.duration` | Histogram | `s` | Time from the first send of a message until the server confirms it. Retries and reconnections do not reset the measurement. |

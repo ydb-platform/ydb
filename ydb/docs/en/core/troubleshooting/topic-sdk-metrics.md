@@ -36,7 +36,7 @@ The SDK does not measure the time it takes to process a message in the applicati
 Compare the growth rate of the counters in the chain `delivered.messages` → `commit.queued` → `commit.acknowledged`:
 
 - `delivered.messages` is growing, but `commit.queued` is not — the application is not calling commit or is calling it less often than expected;
-- `commit.queued` is growing faster than `commit.acknowledged` — the commit is waiting to be sent or acknowledged by the server;
+- `commit.queued` is growing faster than `commit.acknowledged` — the commit may be waiting to be sent or acknowledged by the server. The gap alone does not prove a delay: in the Java SDK, a repeated commit of an already acknowledged range increases `commit.queued` but not `commit.acknowledged`. If `commit_offset.lag.max` is `0` at the same time, the requested offsets are already acknowledged and there is no delay;
 - `commit_offset.lag.max` is growing — the requested partition offset has not yet been acknowledged by the server.
 
 On the server side, the number of uncommitted messages is shown by the [`topic.partition.committed_lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions) metric.
@@ -67,6 +67,6 @@ The overall stream can hide the stoppage of a single Writer, so for diagnostics 
 ## Writer Buffer Is Filling Up {#writer-buffer}
 
 1. Compare `buffer.used.bytes` with `buffer.limit.bytes`. If there is not enough space for the next message, the write waits for the buffer to be freed or fails — depending on the SDK and the write method.
-1. Check `buffer.wait.duration` — the time spent waiting for space in the buffer. A short overflow between metric collections is visible here, not in `buffer.used.bytes`.
+1. Check `buffer.wait.duration` — the time spent waiting for space in the buffer. The metric records the wait after which the message was accepted. If a write does not wait but fails immediately, there is no measurement. This is how asynchronous writing in the Java SDK (`AsyncWriter.send`) works: when there is no space, the method immediately throws `QueueOverflowException`, so a short overflow between metric collections is reliably visible only from that exception in the application.
 1. Look for the cause of the filling in `message.ack.duration`, `message.processing.duration`, and `session.errors`.
 1. Compare `rate(sending.messages)` and `rate(sending.bytes)`: growth of both means a load increase, growth of bytes only means an increase in the average message size.

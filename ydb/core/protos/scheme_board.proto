@@ -19,6 +19,17 @@ message TEvHandshake {
 // Owner is the tablet id of schemeshard which holds the records.
 // (PathOwnerId, LocalPathId) constitute TPathId of the object.
 
+message TPathDescriptionDelta {
+    message TPart {
+        optional uint32 BaseOffset = 1;
+        optional uint32 BaseLength = 2;
+        optional bytes Literal = 3;
+    }
+    repeated TPart Parts = 1;
+    optional fixed64 ResultHash = 2;
+    optional uint32 ResultSize = 3;
+}
+
 // TEvUpdate.DescribeSchemeResultSerialized is a NKikimrScheme.TEvDescribeSchemeResult
 // in the form of opaque payload.
 // Originally, that field existed as a properly typed TEvDescribeSchemeResult message.

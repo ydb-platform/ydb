@@ -1,5 +1,6 @@
 #include "events_internal.h"
 #include "events_schemeshard.h"
+#include "helpers.h"
 #include "opaque_path_description.h"
 #include "populator.h"
 #include "mon_events.h"
@@ -23,6 +24,74 @@ namespace NKikimr {
 namespace NSchemeBoard {
 
 using namespace NSchemeShardUT_Private;
+
+Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
+    TString MakeDescription(bool split, bool includeBoundaries) {
+        NKikimrScheme::TEvDescribeSchemeResult partitions;
+        auto* path = partitions.MutablePathDescription();
+        for (ui32 i = 1; i <= 1024; ++i) {
+            const bool changed = split && i == 500;
+            if (includeBoundaries) {
+                auto* boundary = path->MutableTable()->AddSplitBoundary();
+                boundary->SetSerializedKeyPrefix(TString(changed ? 160 : 120, static_cast<char>(i)));
+                if (changed) {
+                    path->MutableTable()->AddSplitBoundary()->SetSerializedKeyPrefix(TString(150, 'k'));
+                }
+            }
+            path->AddTablePartitions()->SetDatashardId(changed ? 9999 : i);
+            if (changed) {
+                path->AddTablePartitions()->SetDatashardId(10000);
+            }
+        }
+        NKikimrScheme::TEvDescribeSchemeResult metadata;
+        metadata.SetPath("/Root/Table");
+        metadata.MutablePathDescription()->MutableSelf()->SetPathVersion(split ? 31 : 30);
+        return SerializeDescribeSchemeResult(partitions.SerializeAsString(), metadata);
+    }
+
+    Y_UNIT_TEST(SplitAndMergePreserveBothWireSectionsAndMetadata) {
+        for (bool includeBoundaries : {false, true}) {
+            const auto before = MakeDescription(false, includeBoundaries);
+            const auto after = MakeDescription(true, includeBoundaries);
+            for (bool split : {false, true}) {
+                const auto& from = split ? before : after;
+                const auto& to = split ? after : before;
+                NKikimrSchemeBoard::TPathDescriptionDelta delta;
+                UNIT_ASSERT(TryBuildPathDescriptionDelta(from, to, delta));
+                UNIT_ASSERT(delta.ByteSizeLong() < to.size() / 10);
+                NKikimrSchemeBoard::TPathDescriptionDelta received;
+                UNIT_ASSERT(received.ParseFromString(delta.SerializeAsString()));
+                TString output;
+                UNIT_ASSERT(TryApplyPathDescriptionDelta(from, received, output));
+                UNIT_ASSERT_VALUES_EQUAL(output, to);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(RejectsDivergentBaseAndInvalidCopyRange) {
+        const auto before = MakeDescription(false, true);
+        const auto after = MakeDescription(true, true);
+        NKikimrSchemeBoard::TPathDescriptionDelta delta;
+        UNIT_ASSERT(TryBuildPathDescriptionDelta(before, after, delta));
+        auto wrongBase = before;
+        auto* copy = delta.MutableParts(1);
+        UNIT_ASSERT(copy->HasBaseOffset());
+        wrongBase[copy->GetBaseOffset()] = wrongBase[copy->GetBaseOffset()] ^ 1;
+        TString output = "unchanged";
+        UNIT_ASSERT(!TryApplyPathDescriptionDelta(wrongBase, delta, output));
+        UNIT_ASSERT_VALUES_EQUAL(output, "unchanged");
+        copy->SetBaseOffset(before.size());
+        UNIT_ASSERT(!TryApplyPathDescriptionDelta(before, delta, output));
+        UNIT_ASSERT_VALUES_EQUAL(output, "unchanged");
+    }
+
+    Y_UNIT_TEST(SkipsUnframedAndSmallDescriptions) {
+        NKikimrSchemeBoard::TPathDescriptionDelta delta;
+        UNIT_ASSERT(!TryBuildPathDescriptionDelta("small", "tiny", delta));
+        const TString unframed(4096, 'x');
+        UNIT_ASSERT(!TryBuildPathDescriptionDelta(unframed, unframed, delta));
+    }
+}
 
 Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
     Y_UNIT_TEST(CompressedPayloadSurvivesWireRoundTrip) {

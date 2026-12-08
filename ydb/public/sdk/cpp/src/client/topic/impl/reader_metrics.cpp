@@ -197,7 +197,8 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         if (!budget) {
             return false;
         }
-        --budget;
+        // No unit of its own: the Add below pays for both calls, so a throw leaves the budget to the
+        // caller, which then retries this node next cycle, not in this one.
         try {
             counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));

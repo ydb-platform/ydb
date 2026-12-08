@@ -175,6 +175,7 @@ enum class EVisit {
     Done,
     Refuse,  // returns false with budget left, as when the registry refused
     Exhaust, // spends the whole budget and returns false
+    LeaveOne, // spends all of the budget but one unit and returns true
     Throw,
 };
 
@@ -216,8 +217,10 @@ private:
         }
         if (visit == EVisit::Exhaust) {
             budget = 0;
+        } else if (visit == EVisit::LeaveOne) {
+            budget = 1;
         }
-        return visit == EVisit::Done;
+        return visit == EVisit::Done || visit == EVisit::LeaveOne;
     }
 
     void Release() noexcept override {
@@ -602,6 +605,35 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
         UNIT_ASSERT_VALUES_EQUAL(requests.at(DeliveredMessagesMetric), 1);
         UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, DeliveredMessagesMetric), 0);
+    }
+
+    Y_UNIT_TEST(RegistrationThrownOnTheLastUnitIsRepeatedNextCycle) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto thrown = NThreading::NewPromise();
+        int requests = 0;
+        size_t finalVisitsAtRetry = 0;
+        registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (++requests == 1) {
+                thrown.SetValue();
+                throw std::runtime_error("registration failed");
+            }
+            finalVisitsAtRetry = node.Final;
+            return counter;
+        };
+        topic->DeliveredMessages.Add(1);
+        node.MarkDirty(); // marked last: visited first, it leaves the topic one unit
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        UNIT_ASSERT_VALUES_EQUAL(finalVisitsAtRetry, 1u); // repeated by the last pass, not later in the first cycle
     }
 
     Y_UNIT_TEST(FailedAddDropsTheDeltaInFlight) {

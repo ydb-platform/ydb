@@ -942,7 +942,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
 
         const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
-        UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::EvDescribeScheme);
+        UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvDescribeScheme::EventType);
         const auto& request = static_cast<NSchemeShard::TEvSchemeShard::TEvDescribeScheme&>(*describe->Get()->Ev);
         UNIT_ASSERT(!request.Record.GetOptions().GetReturnSoleTopicReplication());
 
@@ -955,7 +955,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
 
         const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
-        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::EvModifySchemeTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

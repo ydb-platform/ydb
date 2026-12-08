@@ -158,6 +158,20 @@ private:
     std::function<void(size_t)> OnRecord;
 };
 
+// Runs `onRecord` with the series labels and the number of values of every processing histogram record.
+void OnProcessingRecord(TRecordingMetricRegistry& registry, std::function<void(const NMetrics::TLabels&, size_t)> onRecord) {
+    registry.OnHistogram = [onRecord = std::move(onRecord)](const std::string& name, const NMetrics::TLabels& labels,
+        std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+    {
+        if (name != ProcessingDurationMetric) {
+            return histogram;
+        }
+        return std::make_shared<TCallbackHistogram>(std::move(histogram), [onRecord, labels](size_t values) {
+            onRecord(labels, values);
+        });
+    };
+}
+
 // Records a chunk with the default RecordMany, a loop of Record(), and logs the chunk's size. The 513th
 // Record() throws once, after 512 values of its chunk were recorded, and sets `failed` to that chunk's size.
 class TPartlyFailingHistogram final : public NMetrics::IHistogram {
@@ -377,6 +391,8 @@ void RunTask(TReaderMetrics::TTopic& topic, ECodec codec, size_t messages) {
     task->Prepared(static_cast<int>(codec), messages);
     task->Ready();
 }
+
+static_assert(sizeof(TReaderMetrics::TDurations) <= 256, "DurationStateIsNotAllocatedWithTheTopic");
 
 // Waits until each of `names` holds `value` on the unit topic.
 bool WaitValues(const TFakeMetricRegistry& registry, const std::vector<std::string>& names, std::int64_t value) {
@@ -1207,16 +1223,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     Y_UNIT_TEST(RecordManyChunksStayWithinTheTurnBudget) {
         std::vector<std::pair<std::string, size_t>> chunks; // (reader.name, values) per processing record; export thread
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnHistogram = [&chunks](const std::string& name, const NMetrics::TLabels& labels,
-            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
-        {
-            if (name != ProcessingDurationMetric) {
-                return histogram;
-            }
-            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, reader = labels.at("reader.name")](size_t values) {
-                chunks.emplace_back(reader, values);
-            });
-        };
+        OnProcessingRecord(*registry, [&chunks](const NMetrics::TLabels& labels, size_t values) {
+            chunks.emplace_back(labels.at("reader.name"), values);
+        });
         TReaderState state(registry);
         const auto a = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "a"}});
         const auto b = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "b"}});
@@ -1245,8 +1254,61 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(indexB < lastA);
     }
 
-    Y_UNIT_TEST(DurationStateIsNotAllocatedWithTheTopic) {
-        static_assert(sizeof(TReaderMetrics::TDurations) <= 256);
+    Y_UNIT_TEST(FailedRecordManyIsChargedToTheTurn) {
+        std::vector<std::pair<std::string, size_t>> chunks; // (reader.name, values) per processing record; export thread
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        OnProcessingRecord(*registry, [&chunks](const NMetrics::TLabels& labels, size_t values) {
+            chunks.emplace_back(labels.at("reader.name"), values);
+            if (chunks.back().first == "a") {
+                throw std::runtime_error("update failed before recording");
+            }
+        });
+        TReaderState state(registry, std::chrono::hours(1));
+        const auto a = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "a"}});
+        const auto b = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "b"}});
+        for (const char* path : {"/Root/a", "/Root/b", "/Root/c"}) {
+            RunTask(*a->GetTopic(path), ECodec::KAFKA_BATCH, 1'024);
+        }
+        RunTask(*b->GetTopic(UnitTopic), ECodec::GZIP, 1);
+        state.Exporter->Start();
+
+        auto labels = UnitHistogramLabels("gzip");
+        labels.emplace("reader.name", "b");
+        UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, ProcessingDurationMetric, labels) == 1; }));
+        state.Exporter->Stop();
+
+        size_t offeredByA = 0;
+        for (const auto& [reader, values] : chunks) {
+            if (reader == "b") {
+                break;
+            }
+            offeredByA += values;
+        }
+        UNIT_ASSERT(offeredByA <= 1'024);
+    }
+
+    Y_UNIT_TEST(ThrownHistogramRegistrationIsNotRepeatedInTheSameCycle) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto thrown = NThreading::NewPromise();
+        int cycleRequests = 0;
+        registry->BeforeHistogram = [&] {
+            if (!node.Final && ++cycleRequests == 1) {
+                thrown.SetValue();
+            }
+            throw std::runtime_error("registration failed");
+        };
+        RunTask(*topic, ECodec::GZIP, 1);
+        node.MarkDirty(); // marked last: visited first, it leaves the durations one unit
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        // The throw spent the only unit: the cycle does not ask again.
+        UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
     }
 
     Y_UNIT_TEST(FailedRecordManyChunkIsNotSentAgain) {
@@ -1279,20 +1341,13 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         std::vector<size_t> chunks; // export thread; read after the exporter stopped
         auto firstChunk = NThreading::NewPromise<size_t>();
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnHistogram = [&chunks, firstChunk](const std::string& name, const NMetrics::TLabels&,
-            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
-        {
-            if (name != ProcessingDurationMetric) {
-                return histogram;
+        OnProcessingRecord(*registry, [&chunks, firstChunk](const NMetrics::TLabels&, size_t values) mutable {
+            chunks.push_back(values);
+            if (!firstChunk.HasValue()) {
+                firstChunk.SetValue(values);
+                throw std::runtime_error("update failed before recording");
             }
-            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, firstChunk](size_t values) mutable {
-                chunks.push_back(values);
-                if (!firstChunk.HasValue()) {
-                    firstChunk.SetValue(values);
-                    throw std::runtime_error("update failed before recording");
-                }
-            });
-        };
+        });
         TReaderState state(registry);
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
         state.Exporter->Start();
@@ -1312,18 +1367,11 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         std::vector<size_t> chunks; // export thread; read after the exporter stopped
         auto failed = NThreading::NewPromise();
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        registry->OnHistogram = [&chunks, failed](const std::string& name, const NMetrics::TLabels&,
-            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
-        {
-            if (name != ProcessingDurationMetric) {
-                return histogram;
-            }
-            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, failed](size_t values) mutable {
-                chunks.push_back(values);
-                failed.TrySetValue();
-                throw std::runtime_error("update failed before recording");
-            });
-        };
+        OnProcessingRecord(*registry, [&chunks, failed](const NMetrics::TLabels&, size_t values) mutable {
+            chunks.push_back(values);
+            failed.TrySetValue();
+            throw std::runtime_error("update failed before recording");
+        });
         TReaderState state(registry, std::chrono::hours(1));
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
         state.Exporter->Start();

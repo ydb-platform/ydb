@@ -135,10 +135,11 @@ bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
         NMetrics::IHistogram* const histogram = Instrument(sample.Series, budget);
         if (!histogram) {
             if (!final && !Refused[sample.Series]) {
-                return false; // registration failed: the backlog stays for the next cycle
+                MarkDirty(); // registration failed: the backlog stays for the next cycle
+                return false;
             }
-            Refused[sample.Series] = true; // a final pass asks a failing registry once per series
-            ++Next; // refused, or a final pass that nobody is left to retry for: never published
+            Refused[sample.Series] = true; // refused, or a throw in a final pass: never published, never asked again
+            ++Next;
             continue;
         }
         if (!budget) {
@@ -146,6 +147,7 @@ bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
         }
         const auto chunk = static_cast<size_t>(std::min<std::uint64_t>(sample.Count, std::min(budget, MaxRecordManyValues)));
         Values.assign(chunk, sample.Elapsed);
+        budget -= chunk;
         sample.Count -= chunk; // before the call: a chunk is offered once
         if (!sample.Count) {
             ++Next;
@@ -153,9 +155,9 @@ bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
         try {
             histogram->RecordMany(Values);
         } catch (...) {
-            return false; // the registry may have applied a part of the chunk, so it is not sent again
+            MarkDirty(); // the chunk may be partly applied, so it is not sent again; the rest waits for the next cycle
+            return false;
         }
-        budget -= chunk; // after the call: a failure keeps budget, so the base defers the backlog to the next cycle
     }
     return true;
 }
@@ -171,7 +173,7 @@ NMetrics::IHistogram* TReaderMetrics::TDurations::Instrument(std::uint8_t series
             instrument = MakeHistogram(series);
             Refused[series] = !instrument; // null: the registry does not provide this histogram
         } catch (...) {
-            // Transient: the pairs stay for the next cycle.
+            // Transient: kept for the next cycle unless the pass is final.
         }
     }
     return instrument.get();

@@ -5041,7 +5041,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         const auto& indexes = TProtoAccessor::GetProto(table).indexes();
         UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(indexes[0].name(), "by_embedding");
-        UNIT_ASSERT_VALUES_EQUAL(indexes[0].status(), Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        UNIT_ASSERT(indexes[0].status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING);
         const auto& vector = indexes[0].global_vector_kmeans_tree_index();
         UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
         UNIT_ASSERT(!vector.has_level_table_settings());

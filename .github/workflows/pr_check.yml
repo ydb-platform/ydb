@@ -257,30 +257,23 @@ jobs:
         fi
 
         repo_url=https://github.com/ydb-platform/ydb.git
-        # Start the 15s speed sample after this much pack has arrived.
-        min_pack=1000000
-        # Use proxy when direct GitHub is slower than this (bytes/s).
         min_speed=1000000
+        probe_secs=15
 
-        # Depth-1 clone like checkout. Log real pack size; MB/s is growth over 15s after pack > 1 MB.
         pack_size() {
           local f sz
           f=$(ls "$1"/.git/objects/pack/tmp_pack_* 2>/dev/null | head -1 || true)
           if [ -z "$f" ]; then
             f=$(ls "$1"/.git/objects/pack/pack-*.pack 2>/dev/null | head -1 || true)
           fi
-          if [ -z "$f" ] || [ ! -e "$f" ]; then
-            echo 0
-            return 0
-          fi
-          # Self-hosted runners are Linux (GNU stat).
+          [ -n "$f" ] && [ -e "$f" ] || { echo 0; return 0; }
           sz=$(stat -c %s "$f" 2>/dev/null || true)
           echo "${sz:-0}"
-          return 0
         }
 
+        # One 15s depth-1 clone. Speed = pack bytes / elapsed. Git error or no data => 0.
         measure() {
-          local git_config=$1 dest log pid sz max_sz=0 sample0=0 git_exit=""
+          local git_config=$1 dest log pid elapsed=0 git_exit="" sz
           dest=$(mktemp -d /tmp/gh-probe.XXXXXX)
           log=$(mktemp)
           if [ -n "$git_config" ]; then
@@ -289,43 +282,25 @@ jobs:
             git clone --depth 1 --single-branch --no-tags --progress "$repo_url" "$dest" >"$log" 2>&1 &
           fi
           pid=$!
-
-          for _ in $(seq 1 45); do
+          for elapsed in $(seq 1 "$probe_secs"); do
             if ! kill -0 "$pid" 2>/dev/null; then
               wait "$pid" && git_exit=0 || git_exit=$?
               break
             fi
             sleep 1
-            sz=$(pack_size "$dest")
-            if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
-            if [ "$max_sz" -gt "$min_pack" ]; then
-              sample0=$max_sz
-              sleep 15
-              sz=$(pack_size "$dest")
-              if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
-              if [ -z "$git_exit" ] && ! kill -0 "$pid" 2>/dev/null; then
-                wait "$pid" && git_exit=0 || git_exit=$?
-              fi
-              break
-            fi
           done
-
+          sz=$(pack_size "$dest")
           if [ -z "$git_exit" ]; then
             kill "$pid" 2>/dev/null || true
             pkill -P "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           fi
-
           if [ -n "$git_exit" ] && [ "$git_exit" -ne 0 ]; then
             echo "git clone failed (exit ${git_exit}):" >&2
             tr '\r' '\n' < "$log" | grep -E 'Receiving objects|Compressing objects|fatal:' | tail -5 >&2 || true
-            echo "$max_sz 0"
-          elif [ "$sample0" -eq 0 ]; then
-            echo "git clone pack stayed under 1 MB:" >&2
-            tr '\r' '\n' < "$log" | grep -E 'Receiving objects|Compressing objects|fatal:' | tail -5 >&2 || true
-            echo "$max_sz 0"
+            echo "$sz 0"
           else
-            echo "$max_sz $(( (max_sz - sample0) / 15 ))"
+            echo "$sz $(( sz / elapsed ))"
           fi
           rm -rf "$dest"
           rm -f "$log"
@@ -335,36 +310,35 @@ jobs:
           awk -v bytes="${1:-0}" 'BEGIN { printf "%.2f", (bytes + 0) / 1000000 }'
         }
 
-        # Prefer GitHub. Probe/use proxy when direct is < 1 MB/s, timed out, or git failed.
         direct_out=$(mktemp)
         measure "" >"$direct_out" || true
-        read -r direct_bytes direct_tail <"$direct_out" || true
+        read -r direct_bytes direct_bps <"$direct_out" || true
         rm -f "$direct_out"
         direct_bytes=${direct_bytes:-0}
-        direct_tail=${direct_tail:-0}
+        direct_bps=${direct_bps:-0}
 
         proxy_bytes=0
-        proxy_tail=0
+        proxy_bps=0
         use_proxy=false
-        if [ "$direct_tail" -lt "$min_speed" ]; then
+        # Direct is unusable if slower than 1 MB/s, timed out with little data, or git failed (0 bps).
+        if [ "$direct_bps" -lt "$min_speed" ]; then
           proxy_out=$(mktemp)
           measure "url.${proxy_url}/https://github.com/.insteadOf=https://github.com/" >"$proxy_out" || true
-          read -r proxy_bytes proxy_tail <"$proxy_out" || true
+          read -r proxy_bytes proxy_bps <"$proxy_out" || true
           rm -f "$proxy_out"
           proxy_bytes=${proxy_bytes:-0}
-          proxy_tail=${proxy_tail:-0}
-          # Require a real pack sample from the proxy (same 1 MB gate as the speed window).
-          if [ "$proxy_bytes" -gt "$min_pack" ]; then
+          proxy_bps=${proxy_bps:-0}
+          if [ "$proxy_bps" -gt 0 ]; then
             use_proxy=true
           fi
         fi
 
-        echo "git pack GitHub $(megabytes "$direct_bytes") MB, 15s $(megabytes "$direct_tail") MB/s; ${proxy_url} $(megabytes "$proxy_bytes") MB, 15s $(megabytes "$proxy_tail") MB/s; use_proxy=${use_proxy}"
+        echo "git pack GitHub $(megabytes "$direct_bytes") MB, ${probe_secs}s $(megabytes "$direct_bps") MB/s; ${proxy_url} $(megabytes "$proxy_bytes") MB, ${probe_secs}s $(megabytes "$proxy_bps") MB/s; use_proxy=${use_proxy}"
         {
           echo "GH_PROXY_MEASURED=1"
           echo "GH_PROXY_USED=$use_proxy"
-          echo "GH_PROXY_DIRECT_MBPS=$(megabytes "$direct_tail")"
-          echo "GH_PROXY_PROXY_MBPS=$(megabytes "$proxy_tail")"
+          echo "GH_PROXY_DIRECT_MBPS=$(megabytes "$direct_bps")"
+          echo "GH_PROXY_PROXY_MBPS=$(megabytes "$proxy_bps")"
         } >> "$GITHUB_ENV"
 
         if [ "$use_proxy" = true ]; then
@@ -453,30 +427,23 @@ jobs:
         fi
 
         repo_url=https://github.com/ydb-platform/ydb.git
-        # Start the 15s speed sample after this much pack has arrived.
-        min_pack=1000000
-        # Use proxy when direct GitHub is slower than this (bytes/s).
         min_speed=1000000
+        probe_secs=15
 
-        # Depth-1 clone like checkout. Log real pack size; MB/s is growth over 15s after pack > 1 MB.
         pack_size() {
           local f sz
           f=$(ls "$1"/.git/objects/pack/tmp_pack_* 2>/dev/null | head -1 || true)
           if [ -z "$f" ]; then
             f=$(ls "$1"/.git/objects/pack/pack-*.pack 2>/dev/null | head -1 || true)
           fi
-          if [ -z "$f" ] || [ ! -e "$f" ]; then
-            echo 0
-            return 0
-          fi
-          # Self-hosted runners are Linux (GNU stat).
+          [ -n "$f" ] && [ -e "$f" ] || { echo 0; return 0; }
           sz=$(stat -c %s "$f" 2>/dev/null || true)
           echo "${sz:-0}"
-          return 0
         }
 
+        # One 15s depth-1 clone. Speed = pack bytes / elapsed. Git error or no data => 0.
         measure() {
-          local git_config=$1 dest log pid sz max_sz=0 sample0=0 git_exit=""
+          local git_config=$1 dest log pid elapsed=0 git_exit="" sz
           dest=$(mktemp -d /tmp/gh-probe.XXXXXX)
           log=$(mktemp)
           if [ -n "$git_config" ]; then
@@ -485,43 +452,25 @@ jobs:
             git clone --depth 1 --single-branch --no-tags --progress "$repo_url" "$dest" >"$log" 2>&1 &
           fi
           pid=$!
-
-          for _ in $(seq 1 45); do
+          for elapsed in $(seq 1 "$probe_secs"); do
             if ! kill -0 "$pid" 2>/dev/null; then
               wait "$pid" && git_exit=0 || git_exit=$?
               break
             fi
             sleep 1
-            sz=$(pack_size "$dest")
-            if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
-            if [ "$max_sz" -gt "$min_pack" ]; then
-              sample0=$max_sz
-              sleep 15
-              sz=$(pack_size "$dest")
-              if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
-              if [ -z "$git_exit" ] && ! kill -0 "$pid" 2>/dev/null; then
-                wait "$pid" && git_exit=0 || git_exit=$?
-              fi
-              break
-            fi
           done
-
+          sz=$(pack_size "$dest")
           if [ -z "$git_exit" ]; then
             kill "$pid" 2>/dev/null || true
             pkill -P "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           fi
-
           if [ -n "$git_exit" ] && [ "$git_exit" -ne 0 ]; then
             echo "git clone failed (exit ${git_exit}):" >&2
             tr '\r' '\n' < "$log" | grep -E 'Receiving objects|Compressing objects|fatal:' | tail -5 >&2 || true
-            echo "$max_sz 0"
-          elif [ "$sample0" -eq 0 ]; then
-            echo "git clone pack stayed under 1 MB:" >&2
-            tr '\r' '\n' < "$log" | grep -E 'Receiving objects|Compressing objects|fatal:' | tail -5 >&2 || true
-            echo "$max_sz 0"
+            echo "$sz 0"
           else
-            echo "$max_sz $(( (max_sz - sample0) / 15 ))"
+            echo "$sz $(( sz / elapsed ))"
           fi
           rm -rf "$dest"
           rm -f "$log"
@@ -531,36 +480,35 @@ jobs:
           awk -v bytes="${1:-0}" 'BEGIN { printf "%.2f", (bytes + 0) / 1000000 }'
         }
 
-        # Prefer GitHub. Probe/use proxy when direct is < 1 MB/s, timed out, or git failed.
         direct_out=$(mktemp)
         measure "" >"$direct_out" || true
-        read -r direct_bytes direct_tail <"$direct_out" || true
+        read -r direct_bytes direct_bps <"$direct_out" || true
         rm -f "$direct_out"
         direct_bytes=${direct_bytes:-0}
-        direct_tail=${direct_tail:-0}
+        direct_bps=${direct_bps:-0}
 
         proxy_bytes=0
-        proxy_tail=0
+        proxy_bps=0
         use_proxy=false
-        if [ "$direct_tail" -lt "$min_speed" ]; then
+        # Direct is unusable if slower than 1 MB/s, timed out with little data, or git failed (0 bps).
+        if [ "$direct_bps" -lt "$min_speed" ]; then
           proxy_out=$(mktemp)
           measure "url.${proxy_url}/https://github.com/.insteadOf=https://github.com/" >"$proxy_out" || true
-          read -r proxy_bytes proxy_tail <"$proxy_out" || true
+          read -r proxy_bytes proxy_bps <"$proxy_out" || true
           rm -f "$proxy_out"
           proxy_bytes=${proxy_bytes:-0}
-          proxy_tail=${proxy_tail:-0}
-          # Require a real pack sample from the proxy (same 1 MB gate as the speed window).
-          if [ "$proxy_bytes" -gt "$min_pack" ]; then
+          proxy_bps=${proxy_bps:-0}
+          if [ "$proxy_bps" -gt 0 ]; then
             use_proxy=true
           fi
         fi
 
-        echo "git pack GitHub $(megabytes "$direct_bytes") MB, 15s $(megabytes "$direct_tail") MB/s; ${proxy_url} $(megabytes "$proxy_bytes") MB, 15s $(megabytes "$proxy_tail") MB/s; use_proxy=${use_proxy}"
+        echo "git pack GitHub $(megabytes "$direct_bytes") MB, ${probe_secs}s $(megabytes "$direct_bps") MB/s; ${proxy_url} $(megabytes "$proxy_bytes") MB, ${probe_secs}s $(megabytes "$proxy_bps") MB/s; use_proxy=${use_proxy}"
         {
           echo "GH_PROXY_MEASURED=1"
           echo "GH_PROXY_USED=$use_proxy"
-          echo "GH_PROXY_DIRECT_MBPS=$(megabytes "$direct_tail")"
-          echo "GH_PROXY_PROXY_MBPS=$(megabytes "$proxy_tail")"
+          echo "GH_PROXY_DIRECT_MBPS=$(megabytes "$direct_bps")"
+          echo "GH_PROXY_PROXY_MBPS=$(megabytes "$proxy_bps")"
         } >> "$GITHUB_ENV"
 
         if [ "$use_proxy" = true ]; then

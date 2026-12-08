@@ -252,8 +252,8 @@ public:
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
 
-    // Set before tasks are planned; absent when decompression timings are disabled.
-    std::optional<std::chrono::steady_clock::time_point> ReceivedAt;
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
 
     struct TDecompressedData {
         std::vector<TMessage> Messages;

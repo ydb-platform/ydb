@@ -153,11 +153,9 @@ public:
             // Creates the task state at the first message that needs a codec. A template because
             // TTopic is incomplete here.
             template <class TTopicPtr>
-            static void Start(std::optional<TTask>& task, const TTopicPtr& topic,
-                const std::optional<TClock::time_point>& receivedAt)
-            {
-                if (!task && topic && receivedAt) {
-                    task.emplace(topic->Durations, *receivedAt);
+            static void Start(std::optional<TTask>& task, const TTopicPtr& topic, TClock::time_point receivedAt) {
+                if (!task && topic) {
+                    task.emplace(topic->Durations, receivedAt);
                 }
             }
 

@@ -12,7 +12,6 @@
 #include <array>
 #include <limits>
 #include <utility>
-#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -53,7 +52,9 @@ void TReaderMetrics::TDurations::TTask::Ready() noexcept {
 
 void TReaderMetrics::TDurations::TTask::AddCompression(int codec, double elapsed) noexcept {
     try {
-        Compression.emplace_back(SeriesIndex(*ClassifyCodec(codec), Outcome), elapsed);
+        if (const auto kind = ClassifyCodec(codec)) {
+            Compression.emplace_back(SeriesIndex(*kind, Outcome), elapsed);
+        }
     } catch (...) {
         // A telemetry allocation failure must not interrupt delivery.
     }

@@ -1966,6 +1966,74 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
     Y_UNIT_TEST_TWIN(CancelledReadOnlyPrepareUnblocksCdcFinalization, restart) {
         CheckModeCdcSerialization(true, restart, true);
     }
+
+    Y_UNIT_TEST_QUAD(AppliedModeAttachProofWaitsForPersistence, readOnly, beforeStorageWrite) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        if (!readOnly) {
+            env.Freeze();
+        }
+        const ui64 version = readOnly ? 1 : 2;
+        constexpr ui64 txId = 900200;
+        const auto prepared = PrepareReadOnlyMode(env, txId, version, readOnly ? TStage::FENCE_WRITES : TStage::OPEN);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED);
+        const auto actor = ResolveTablet(env.Runtime, env.Shards.front());
+        auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+        UNIT_ASSERT(tablet);
+        TBlockEvents<TEvBlobStorage::TEvPut> writes(env.Runtime, [&](const auto& event) {
+            return beforeStorageWrite && event->Get()->Id.TabletID() == env.Shards.front()
+                && tablet->GetDatabaseReadOnlyState().GetVersion() == version;
+        });
+        TBlockEvents<TEvBlobStorage::TEvPutResult> commits(env.Runtime, [&](const auto& event) {
+            return !beforeStorageWrite && event->Get()->Id.TabletID() == env.Shards.front()
+                && tablet->GetDatabaseReadOnlyState().GetVersion() == version;
+        });
+        auto attach = [&](ui64 requestedVersion, ui64 requestedTxId) {
+            const auto sender = env.Runtime.AllocateEdgeActor();
+            auto request = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
+            request->Record.SetTabletId(env.Shards.front());
+            request->Record.SetTxId(requestedTxId);
+            request->Record.SetDatabaseReadOnlyVersion(requestedVersion);
+            env.Runtime.SendToPipe(env.Shards.front(), sender, request.Release(), 0, GetPipeConfigWithRetries());
+            return env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionAttachResult>(sender)->Get()->Record;
+        };
+        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(prepared.GetMinStep(), 0, env.Shards.front());
+        auto* transaction = plan->Record.AddTransactions();
+        transaction->SetTxId(txId);
+        ActorIdToProto(env.Sender, transaction->MutableAckTo());
+        env.Runtime.SendToPipe(env.Shards.front(), env.Sender, plan.Release(), 0, GetPipeConfigWithRetries());
+        env.Runtime.WaitFor("mode log persistence blocked", [&] { return !writes.empty() || !commits.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyState().GetVersion(), version);
+        const auto early = attach(version, txId);
+        // Execute/OnCommit can expose the new admission state, but cannot prove
+        // that this transition survives a crash while its log is unconfirmed.
+        UNIT_ASSERT(!early.HasDatabaseReadOnlyAppliedVersion());
+        UNIT_ASSERT(!early.HasDatabaseReadOnlyAppliedStep());
+        writes.Stop().Unblock();
+        commits.Stop().Unblock();
+        const auto completed = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(completed->Get()->Record.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
+        auto checkApplied = [&] {
+            const auto result = attach(version, txId);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::NODATA);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedVersion(), version);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedStep(), prepared.GetMinStep());
+        };
+        checkApplied();
+        const std::pair<ui64, ui64> unrelatedRequests[] = {
+            {0, txId}, {version + 1, txId}, {version, txId + 1}};
+        for (const auto& [requestedVersion, requestedTxId] : unrelatedRequests) {
+            const auto unrelated = attach(requestedVersion, requestedTxId);
+            UNIT_ASSERT(!unrelated.HasDatabaseReadOnlyAppliedVersion());
+            UNIT_ASSERT(!unrelated.HasDatabaseReadOnlyAppliedStep());
+        }
+        RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+        checkApplied();
+        if (readOnly) {
+            FinishFreezeTestDrain(env);
+            env.Thaw();
+        }
+    }
 }
 
 } // namespace NKikimr

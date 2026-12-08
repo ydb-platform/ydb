@@ -3448,6 +3448,15 @@ void TDataShard::Handle(TEvDataShard::TEvProposeTransactionAttach::TPtr &ev, con
 
     auto result = MakeHolder<TEvDataShard::TEvProposeTransactionAttachResult>(TabletID(), txId, status);
     result->Record.SetDatabaseReadOnlyCancelledVersion(DatabaseReadOnly.GetCancelledVersion());
+    if (!IsFollower() && record.GetTabletId() == TabletID() && record.GetDatabaseReadOnlyVersion()
+        && record.GetDatabaseReadOnlyVersion() == DatabaseReadOnlyAppliedVersion
+        && txId == DatabaseReadOnlyAppliedTx.TxId && DatabaseReadOnlyAppliedTx.Step)
+    {
+        // A later CDC finalization may have auto-acked the mode's schema record.
+        // NODATA then describes the operation history, not whether the mode applied.
+        result->Record.SetDatabaseReadOnlyAppliedVersion(DatabaseReadOnlyAppliedVersion);
+        result->Record.SetDatabaseReadOnlyAppliedStep(DatabaseReadOnlyAppliedTx.Step);
+    }
     ctx.Send(ev->Sender, result.Release(), 0, ev->Cookie);
 }
 

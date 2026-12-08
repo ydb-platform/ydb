@@ -43,6 +43,16 @@ public:
                     DataShard.DatabaseReadOnlyAcceptedTxIds.insert(txId);
                 }
             }
+            const ui64 appliedVersion = state.GetVersion();
+            const TRowVersion appliedTx(op->GetStep(), op->GetTxId());
+            txc.DB.OnPersistent([self = &DataShard, appliedVersion, appliedTx] {
+                // OnCommit precedes log persistence. Keep the externally visible
+                // proof separate from the mode used for conservative admission.
+                if (appliedVersion > self->DatabaseReadOnlyAppliedVersion) {
+                    self->DatabaseReadOnlyAppliedVersion = appliedVersion;
+                    self->DatabaseReadOnlyAppliedTx = appliedTx;
+                }
+            });
             // Opening and all externally visible acknowledgements follow commit.
             txc.DB.OnCommit([self = &DataShard, state = std::move(state)]() mutable {
                 self->DatabaseReadOnly = std::move(state);

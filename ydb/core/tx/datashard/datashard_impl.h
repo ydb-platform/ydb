@@ -3299,6 +3299,10 @@ private:
     // Local write transactions from construction through Complete(), including
     // queued requests and requests that finish with an error.
     ui64 DatabaseReadOnlyLocalWrites = 0;
+    // Admission may close before persistence. Only this durable watermark may
+    // confirm mode application after its schema-operation record is auto-acked.
+    ui64 DatabaseReadOnlyAppliedVersion = 0;
+    TRowVersion DatabaseReadOnlyAppliedTx = TRowVersion::Min();
 
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.

@@ -942,6 +942,10 @@ message TEvProposeTransactionAttachResult {
     optional uint64 TabletId = 1;
     optional uint64 TxId = 2;
     optional NKikimrProto.EReplyStatus Status = 3;
+    // Durable proof that TxId installed this version at this plan step,
+    // independent of the lifetime of its ordinary schema-operation record.
+    optional uint64 DatabaseReadOnlyAppliedVersion = 5;
+    optional uint64 DatabaseReadOnlyAppliedStep = 6;
 }
 
 message TAddSnapshotPolicyTransaction {

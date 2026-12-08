@@ -66,6 +66,8 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         Self->DatabaseReadOnlyAcceptedTxIds.clear();
         Self->DatabaseReadOnlyCancellationPending = 0;
         Self->DatabaseReadOnlyLocalWrites = 0;
+        Self->DatabaseReadOnlyAppliedVersion = 0;
+        Self->DatabaseReadOnlyAppliedTx = TRowVersion::Min();
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -382,6 +384,9 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
             for (const auto txId : Self->DatabaseReadOnly.GetAcceptedTxIds()) {
                 Self->DatabaseReadOnlyAcceptedTxIds.insert(txId);
             }
+            Self->DatabaseReadOnlyAppliedVersion = Self->DatabaseReadOnly.GetVersion();
+            Self->DatabaseReadOnlyAppliedTx = TRowVersion(Self->DatabaseReadOnly.GetModeStep(),
+                Self->DatabaseReadOnly.GetModeTxId());
         }
     }
     LOAD_SYS_UI64(db, Schema::Sys_LastLocalTid, Self->LastLocalTid);

@@ -401,6 +401,7 @@ public:
                     auto attach = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
                     attach->Record.SetTxId(ui64(Id.GetTxId()));
                     attach->Record.SetTabletId(ui64(tablet));
+                    attach->Record.SetDatabaseReadOnlyVersion(mode.GetVersion());
                     context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, attach.Release());
                 }
             }
@@ -503,7 +504,13 @@ public:
         const auto& result = ev->Get()->Record;
         const auto& tx = *context.SS->FindTx(Id);
         const auto& mode = context.SS->DatabaseReadOnlyStates.at(tx.TargetPathId);
-        if (tx.State == TTxState::Aborting && result.GetTxId() == ui64(Id.GetTxId())
+        if (tx.State == TTxState::ProposedWaitParts && result.GetTxId() == ui64(Id.GetTxId())
+            && (result.GetStatus() == NKikimrProto::OK || result.GetStatus() == NKikimrProto::NODATA)
+            && result.GetDatabaseReadOnlyAppliedVersion() == mode.GetVersion()
+            && tx.PlanStep && result.GetDatabaseReadOnlyAppliedStep() == ui64(tx.PlanStep))
+        {
+            Acknowledge(result.GetTabletId(), TTxState::Done, context);
+        } else if (tx.State == TTxState::Aborting && result.GetTxId() == ui64(Id.GetTxId())
             && result.GetStatus() == NKikimrProto::NODATA
             && result.GetDatabaseReadOnlyCancelledVersion() >= mode.GetVersion())
         {
@@ -515,7 +522,7 @@ public:
                 }
             }
         } else {
-            Retry(context); // DataShard retains SchemaChanged until our durable ACK.
+            Retry(context); // Wait for SchemaChanged or a matching durable mode proof.
         }
         return false;
     }

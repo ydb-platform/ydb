@@ -470,10 +470,12 @@ void CheckFreezePausesAutomaticSplit(bool byLoad, ui32 followerId) {
     sendStats();
 
     TBlockEvents<TEvDataShard::TEvSchemaChanged> open(env.Runtime);
+    TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openProofs(env.Runtime);
     env.CheckPending(2, false);
     env.Runtime.WaitFor("pending thaw acknowledgement", [&] { return !open.empty(); });
     sendStats();
     open.Stop().Unblock();
+    openProofs.Stop().Unblock();
     env.Wait(2, false);
 
     env.SendStats(byLoad ? 100 : 2048, byLoad ? 1000000 : 0, followerId);
@@ -512,10 +514,12 @@ void CheckFreezePausesDeferredPartitioning(bool wantsSplit) {
 
     // Only successful thaw may wake the queue. No new periodic stats are sent.
     TBlockEvents<TEvDataShard::TEvSchemaChanged> open(env.Runtime);
+    TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openProofs(env.Runtime);
     env.CheckPending(2, false);
     env.Runtime.WaitFor("pending thaw with a deferred candidate", [&] { return !open.empty(); });
     UNIT_ASSERT(revisit.empty());
     open.Stop().Unblock();
+    openProofs.Stop().Unblock();
     env.Wait(2, false);
     env.Runtime.WaitFor("deferred partitioning woken by successful thaw", [&] { return !revisit.empty(); });
     revisit.Stop().Unblock();
@@ -1801,6 +1805,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
             return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
         });
         TBlockEvents<TEvDataShard::TEvSchemaChanged> applied(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> appliedProofs(env.Runtime);
         THashMap<ui64, ui64> planSteps;
         auto plans = env.Runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](auto& event) {
             for (const auto& transaction : event->Get()->Record.GetTransactions()) {
@@ -1823,6 +1828,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
             UNIT_ASSERT_VALUES_EQUAL(step, commonStep);
         }
         applied.Stop().Unblock();
+        appliedProofs.Stop().Unblock();
         env.Wait(1, true);
         env.Wait(2, false);
     }
@@ -1859,6 +1865,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         held.Stop().Unblock();
         env.Wait(1, true);
         TBlockEvents<TEvDataShard::TEvSchemaChanged> opened(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openedProofs(env.Runtime);
         env.CheckPending(2, false);
         env.Runtime.WaitFor("all OPEN commits", [&] { return opened.size() == 2; });
         opened.Unblock(1);
@@ -1868,6 +1875,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
         env.CheckPending(2, false);
         opened.Stop().Unblock();
+        openedProofs.Stop().Unblock();
         env.Wait(2, false);
         env.CheckSchemaAvailable();
         env.AdvancePlanStep();
@@ -2137,6 +2145,123 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Wait(3, true); // The registered service tablet is excluded on repeat.
         env.Write(".metadata/kafka_consumer_groups", true, 2);
         env.Wait(4, false);
+    }
+
+    Y_UNIT_TEST_TWIN(ModeApplicationProofSurvivesCdcFinalizationAndDataShardRestart, restartSchemeShard) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData().FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        env.CreateTable();
+        env.Write();
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scans(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
+        });
+        env.CreateStream(true);
+        env.Runtime.WaitFor("initial scan finished before finalization", [&] { return !scans.empty(); });
+        const auto shard = env.Shards().front();
+        const auto modeTxId = env.TxId + 1;
+        ui64 modeStep = 0;
+        auto plans = env.Runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](auto& event) {
+            for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                if (transaction.GetTxId() == modeTxId && event->Get()->Record.GetTabletID() == shard) {
+                    modeStep = event->Get()->Record.GetStep();
+                }
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> lostNotifications(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> replies(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        env.CheckPending();
+        UNIT_ASSERT_VALUES_EQUAL(env.ModeTxIds.at(1), modeTxId);
+        env.Runtime.WaitFor("READ_ONLY applied with its notification withheld", [&] { return !lostNotifications.empty(); });
+        UNIT_ASSERT(modeStep);
+        env.Write("Table", false, 2);
+
+        ui64 cdcTxId = 0;
+        auto finalization = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& event) {
+            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(event->Get()->Record.GetTxBody()));
+            if (body.HasAlterCdcStreamNotice()
+                && body.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady)
+            {
+                cdcTxId = event->Get()->Record.GetTxId();
+            }
+        });
+        scans.Stop().Unblock();
+        env.Runtime.WaitFor("CDC finalization replacing the completed mode schema record", [&] { return cdcTxId != 0; });
+        env.Env.TestWaitNotification(env.Runtime, cdcTxId, env.Owner);
+        env.CheckPending();
+        const auto thawWhilePending = env.Request(2, false);
+        UNIT_ASSERT_VALUES_EQUAL(thawWhilePending.GetStatus(), ui32(Ydb::StatusIds::UNAVAILABLE));
+        // Discard the original notification. CDC prepare has auto-acked its
+        // schema record, so recovery must use the separately persisted mode.
+        lostNotifications.clear();
+        replies.clear();
+        RebootTablet(env.Runtime, shard, env.Runtime.AllocateEdgeActor());
+        if (restartSchemeShard) {
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        }
+        // Drop held replies from either generation and admit only future ones.
+        replies.clear();
+        replies.Stop();
+        bool recovered = false;
+        auto proof = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttachResult>([&](auto& event) {
+            const auto& result = event->Get()->Record;
+            if (result.GetTabletId() == shard && result.GetTxId() == modeTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::NODATA);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedVersion(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedStep(), modeStep);
+                recovered = true;
+            }
+        });
+        env.Wait(1, true);
+        UNIT_ASSERT(recovered);
+        env.Wait(2, false);
+        env.AdvancePlanStep();
+        env.Write("Table", true, 3);
+    }
+
+    Y_UNIT_TEST_TWIN(InvalidAppliedModeAttachProofDoesNotCompleteTransition, wrongVersion) {
+        TFreezeEnv env;
+        env.CreateTable();
+        const auto modeTxId = env.TxId + 1;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> notices(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId
+                && event->Get()->Record.HasDatabaseReadOnlyAppliedVersion();
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("durable applied-mode proof", [&] { return !proofs.empty(); });
+        auto& missing = proofs.front()->Get()->Record;
+        missing.SetStatus(NKikimrProto::NODATA);
+        missing.ClearDatabaseReadOnlyAppliedVersion();
+        missing.ClearDatabaseReadOnlyAppliedStep();
+        proofs.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        env.CheckPending(); // Bare NODATA is not proof of mode application.
+        env.Runtime.WaitFor("retried applied-mode proof", [&] { return !proofs.empty(); });
+        auto& invalid = proofs.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(invalid.GetDatabaseReadOnlyAppliedVersion(), 1);
+        UNIT_ASSERT(invalid.GetDatabaseReadOnlyAppliedStep());
+        if (wrongVersion) {
+            invalid.SetDatabaseReadOnlyAppliedVersion(2);
+        } else {
+            invalid.SetDatabaseReadOnlyAppliedStep(invalid.GetDatabaseReadOnlyAppliedStep() + 1);
+        }
+        proofs.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        env.CheckPending();
+        // All ordinary notifications stay lost: only a valid proof may finish.
+        proofs.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
     }
 
 }

@@ -993,6 +993,8 @@ public:
             }
             return true;
         });
+        // Provider-wide configuration does not identify a cluster for the result table.
+        usedClusters.erase(NCommon::ALL_CLUSTERS);
 
         auto ytState = State_.lock();
         YQL_ENSURE(ytState);
@@ -1015,6 +1017,10 @@ public:
                 .Config(ytState->Configuration->GetSettingsForNode(resOrPull.Origin().Ref()))
                 .OutTable(outTableInfo)
         );
+        if (!res.Success()) {
+            YQL_CLOG(WARN, ProviderYt) << "Failed to prepare full result table: " << res.Issues().ToString();
+            return false;
+        }
 
         auto param = NYT::TNode()("cluster", cluster)("server", res.Server)("path", res.Path)("refName", res.RefName)("codecSpec", res.CodecSpec)("tableAttrs", res.TableAttrs);
         if (res.RootTransactionId) {

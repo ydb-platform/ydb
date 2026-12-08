@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -12,7 +13,6 @@ namespace NObs = NObservability;
 
 TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     : TNode(owner)
-    , SeriesClaim(owner.GetExporter().ClaimSeries(owner.Labels))
 {
     Enlist();
 }
@@ -24,41 +24,42 @@ TReaderBufferMetrics::~TReaderBufferMetrics() {
 void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
     std::vector<const void*> kafkaBatches) noexcept
 {
-    if (!count) {
-        return;
-    }
     {
         std::lock_guard guard(Lock_);
         try {
-            const auto [receipt, inserted] = ByResponse_.try_emplace(response, Receipts_.end());
+            const auto [receipt, inserted] = Receipts_.try_emplace(response,
+                TReceipt{receivedAt, count, std::move(kafkaBatches), {}});
             if (!inserted) {
                 return;
             }
             try {
-                // Direct Read responses of different subsessions can be handed over out of their receipt order.
-                receipt->second = Receipts_.emplace(receivedAt, TReceipt{count, std::move(kafkaBatches)});
+                for (const void* meta : receipt->second.KafkaBatches) {
+                    KafkaBatches_.emplace(meta, &receipt->second);
+                }
+                if (count) {
+                    // Direct Read responses of different subsessions can be handed over out of their receipt order.
+                    receipt->second.Age = Ages_.insert(receivedAt);
+                }
             } catch (...) {
-                ByResponse_.erase(receipt);
+                EraseLocked(receipt);
                 throw;
-            }
-            if (receipt->second == Receipts_.begin()) {
-                Oldest_->store(receivedAt);
             }
         } catch (...) {
             return; // out of memory: the response stays out of the metric
         }
         Count_ += count;
+        StoreOldestLocked();
     }
     MarkDirty();
 }
 
-bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept {
-    auto& remaining = receipt->second->second.Remaining;
-    const auto taken = std::min(records, remaining);
-    remaining -= taken;
+bool TReaderBufferMetrics::TakeLocked(TReceipt& receipt, std::uint64_t records) noexcept {
+    const auto taken = std::min(records, receipt.Remaining);
+    receipt.Remaining -= taken;
     Count_ -= taken;
-    if (!remaining) {
-        Erase(receipt); // a fully taken response leaves no key behind that a new response at its address would hit
+    if (taken && !receipt.Remaining) {
+        Ages_.erase(receipt.Age);
+        StoreOldestLocked();
     }
     return taken != 0;
 }
@@ -68,11 +69,11 @@ void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const 
     std::uint64_t announced = 1;
     if (codec == Ydb::Topic::CODEC_KAFKA_BATCH) {
         try {
-            if (const auto records = NKafka::ReadKafkaBatchRecordsCount(blob)) {
-                announced = static_cast<std::uint64_t>(*records);
+            if (const auto header = NKafka::ReadKafkaBatchHeader(blob)) {
+                announced = static_cast<std::uint64_t>(header->RecordsCount);
             }
         } catch (...) {
-            return; // out of memory reading a legacy batch: the rest leaves with the response object
+            return; // out of memory: the rest leaves with the response object
         }
     }
     if (announced == 1) {
@@ -81,12 +82,21 @@ void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const 
     bool changed = false;
     {
         std::lock_guard guard(Lock_);
-        if (const auto receipt = ByResponse_.find(response); receipt != ByResponse_.end()) {
+        if (const auto found = Receipts_.find(response); found != Receipts_.end()) {
+            auto& receipt = found->second;
             if (announced) {
                 changed = TakeLocked(receipt, announced - 1);
             } else {
                 // The message that carries the error was not counted; its delivery takes it, not a sibling's count.
-                ++receipt->second->second.Remaining;
+                if (!receipt.Remaining) {
+                    try {
+                        receipt.Age = Ages_.insert(receipt.ReceivedAt);
+                    } catch (...) {
+                        return; // out of memory: the message stays out of the metric
+                    }
+                    StoreOldestLocked();
+                }
+                ++receipt.Remaining;
                 ++Count_;
                 changed = true;
             }
@@ -98,37 +108,42 @@ void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const 
 }
 
 void TReaderBufferMetrics::Release(const void* response) noexcept {
+    bool changed = false;
     {
         std::lock_guard guard(Lock_);
-        const auto receipt = ByResponse_.find(response);
-        if (receipt == ByResponse_.end()) {
+        const auto receipt = Receipts_.find(response);
+        if (receipt == Receipts_.end()) {
             return;
         }
-        Count_ -= receipt->second->second.Remaining;
-        Erase(receipt);
+        changed = TakeLocked(receipt->second, receipt->second.Remaining);
+        EraseLocked(receipt);
     }
-    MarkDirty();
+    if (changed) {
+        MarkDirty();
+    }
 }
 
-void TReaderBufferMetrics::Erase(TReceiptsByResponse::iterator receipt) noexcept {
-    const bool oldest = receipt->second == Receipts_.begin();
-    Receipts_.erase(receipt->second);
-    ByResponse_.erase(receipt);
-    if (oldest) {
-        Oldest_->store(Receipts_.empty() ? TClock::time_point::max() : Receipts_.begin()->first);
+void TReaderBufferMetrics::EraseLocked(TReceipts::iterator receipt) noexcept {
+    for (const void* meta : receipt->second.KafkaBatches) {
+        KafkaBatches_.erase(meta);
     }
+    Receipts_.erase(receipt);
+}
+
+void TReaderBufferMetrics::StoreOldestLocked() noexcept {
+    Oldest_->store(Ages_.empty() ? TClock::time_point::max() : *Ages_.begin());
 }
 
 void TReaderBufferMetrics::Clear() noexcept {
     {
         std::lock_guard guard(Lock_);
-        if (!Count_) {
+        Receipts_.clear();
+        Ages_.clear();
+        KafkaBatches_.clear();
+        Oldest_->store(TClock::time_point::max());
+        if (!std::exchange(Count_, 0)) {
             return;
         }
-        ByResponse_.clear();
-        Receipts_.clear();
-        Count_ = 0;
-        Oldest_->store(TClock::time_point::max());
     }
     MarkDirty();
 }
@@ -190,9 +205,9 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
     std::string_view description, std::string_view unit, size_t& budget, bool final)
 {
     // A final pass brings a series back to zero; one that was never sent stays absent. Once a successor with the
-    // same labels exists, it publishes these series, and what is left here would only write over its values.
+    // same labels has published, what is left here would only write over its values.
     if (gauge.Refused || gauge.Published == value || (final && !gauge.Sent)
-        || !Owner.GetExporter().OwnsSeries(Owner.Labels, SeriesClaim))
+        || (SeriesClaim && !Owner.GetExporter().OwnsSeries(Owner.Labels, SeriesClaim)))
     {
         return true;
     }
@@ -216,6 +231,10 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
         return false;
     }
     --budget;
+    // Claimed by the first Set, not before: a successor that never writes leaves the series to its predecessor's zero.
+    if (!SeriesClaim) {
+        SeriesClaim = Owner.GetExporter().ClaimSeries(Owner.Labels);
+    }
     // A Set that throws may have written: until one returns, the next pass sends the current value again.
     gauge.Sent = true;
     gauge.Published.reset();

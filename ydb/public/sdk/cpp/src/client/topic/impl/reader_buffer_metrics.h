@@ -4,19 +4,18 @@
 
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -35,7 +34,7 @@ public:
     template <class TInfo>
     void Receive(const TInfo& info, TClock::time_point receivedAt) noexcept;
     // `response` identifies one partition's data of a response by its address. `kafkaBatches` identifies the Kafka
-    // batches of data delivered compressed by the addresses of their message meta, sorted.
+    // batches of data delivered compressed by the addresses of their message meta.
     void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
         std::vector<const void*> kafkaBatches = {}) noexcept;
     // Once per handled event or GetEvent(s) call; under at most the partition lock (inline handlers executor).
@@ -52,12 +51,14 @@ public:
     void AdjustCredit(size_t generation, std::int64_t delta) noexcept;
 
 private:
+    using TAges = std::multiset<TClock::time_point>;
     struct TReceipt {
+        TClock::time_point ReceivedAt;
         std::uint64_t Remaining;
         std::vector<const void*> KafkaBatches;
+        TAges::iterator Age; // in Ages_ while Remaining is not zero
     };
-    using TReceipts = std::multimap<TClock::time_point, TReceipt>; // by receipt time, so the first is the oldest
-    using TReceiptsByResponse = std::unordered_map<const void*, TReceipts::iterator>;
+    using TReceipts = std::unordered_map<const void*, TReceipt>;
 
     // An up-down series, published with absolute values. Export thread only.
     struct TGauge {
@@ -67,19 +68,20 @@ private:
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
 
-    bool TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept;
-    void Erase(TReceiptsByResponse::iterator receipt) noexcept;
+    bool TakeLocked(TReceipt& receipt, std::uint64_t records) noexcept;
+    void EraseLocked(TReceipts::iterator receipt) noexcept; // a receipt that is not in Ages_
+    void StoreOldestLocked() noexcept;
     bool Export(size_t& budget, bool final) override;
     void Release() noexcept override;
     bool PublishGauge(TGauge& gauge, std::int64_t value, std::string_view name, std::string_view description,
         std::string_view unit, size_t& budget, bool final);
     bool ExportAgeGauge(size_t& budget, bool final);
 
-    const std::uint64_t SeriesClaim;
-
     std::mutex Lock_; // never held across a registry call or MarkDirty()
+    // Per response until its object is destroyed: a fully taken response can still get a message that carries an error.
     TReceipts Receipts_;
-    TReceiptsByResponse ByResponse_;
+    TAges Ages_; // receipt times of the responses with messages left, so the first is the oldest
+    std::unordered_map<const void*, TReceipt*> KafkaBatches_; // by message meta
     std::uint64_t Count_ = 0;
     std::optional<size_t> Generation_;
     std::int64_t Credit_ = 0;
@@ -89,6 +91,7 @@ private:
     const std::shared_ptr<TOldest> Oldest_ = std::make_shared<TOldest>(TClock::time_point::max());
 
     // Export thread only.
+    std::uint64_t SeriesClaim = 0; // taken by the first Set
     TGauge CountGauge_;
     TGauge CreditGauge_;
     std::shared_ptr<NMetrics::IObservableGauge> AgeGauge_;
@@ -112,38 +115,50 @@ void TReaderBufferMetrics::Receive(const TInfo& info, TClock::time_point receive
         } catch (...) {
             return; // out of memory: this response stays out of the metric
         }
-        std::sort(kafkaBatches.begin(), kafkaBatches.end(), std::less<>());
     }
     Receive(&info, static_cast<std::uint64_t>(info.GetMessagesInflight()), receivedAt, std::move(kafkaBatches));
 }
 
 template <class TAccumulator, class TForEachEvent>
 void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator, const TForEachEvent& forEachEvent) noexcept {
+    // MessagesCount counts a Kafka batch delivered compressed as one message. Each batch this delivery took weighs its
+    // own logical count, whatever the order in which deliveries of one response are released. The events are walked
+    // outside the lock, so the lock is held for one lookup per such batch and one per response.
+    std::vector<std::pair<const void*, std::uint64_t>> batches;
+    try {
+        forEachEvent([&batches](const TReadSessionEvent::TDataReceivedEvent& event) {
+            if (event.HasCompressedMessages()) {
+                for (const auto& message : event.GetCompressedMessages()) {
+                    if (const auto records = message.GetLogicalMessageCount(); records != 1) {
+                        batches.emplace_back(message.GetMessageMeta().Get(), records);
+                    }
+                }
+            }
+        });
+    } catch (...) {
+        return; // out of memory: the delivered messages leave with their response objects
+    }
     bool changed = false;
     {
         std::lock_guard guard(Lock_);
-        for (const auto& [response, counter] : accumulator.GetCounters()) {
-            const auto receipt = ByResponse_.find(response.get());
-            if (receipt == ByResponse_.end()) {
+        for (const auto& [meta, records] : batches) {
+            const auto batch = KafkaBatches_.find(meta);
+            if (batch == KafkaBatches_.end()) {
                 continue; // cleared by an abort, or never counted
             }
-            // MessagesCount counts a Kafka batch delivered compressed as one message. Each batch this delivery took
-            // weighs its own logical count, whatever the order in which deliveries of one response are released.
-            std::uint64_t records = counter.MessagesCount;
-            if (const auto& batches = receipt->second->second.KafkaBatches; !batches.empty()) {
-                forEachEvent([&](const TReadSessionEvent::TDataReceivedEvent& event) {
-                    if (!event.HasCompressedMessages()) {
-                        return;
-                    }
-                    for (const auto& message : event.GetCompressedMessages()) {
-                        const void* const meta = message.GetMessageMeta().Get();
-                        if (std::binary_search(batches.begin(), batches.end(), meta, std::less<>())) {
-                            records = records + message.GetLogicalMessageCount() - 1;
-                        }
-                    }
-                });
+            TReceipt& receipt = *batch->second;
+            if (records) {
+                changed = TakeLocked(receipt, records - 1) || changed;
+            } else if (receipt.Remaining) {
+                // A batch of no records, which its receipt did not count: MessagesCount takes it back below.
+                ++receipt.Remaining;
+                ++Count_;
             }
-            changed = TakeLocked(receipt, records) || changed;
+        }
+        for (const auto& [response, counter] : accumulator.GetCounters()) {
+            if (const auto receipt = Receipts_.find(response.get()); receipt != Receipts_.end()) {
+                changed = TakeLocked(receipt->second, counter.MessagesCount) || changed;
+            }
         }
     }
     if (changed) {

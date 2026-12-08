@@ -1613,6 +1613,20 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(batch, 0);
     }
 
+    Y_UNIT_TEST(CompressedKafkaBatchOfNoRecordsKeepsTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(0)}, {Ydb::Topic::CODEC_RAW, 0, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        // A byte budget of 1 takes the Kafka blob alone. The age reads the oldest receipt at once, so a release of the
+        // RAW message would show here without a pass.
+        UNIT_ASSERT(reader.Events->GetEvent(false, 1));
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
     Y_UNIT_TEST(CompressedBlobsLeaveTheBufferByTheirOwnWeightInEitherOrder) {
         NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(false);
         NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(true);

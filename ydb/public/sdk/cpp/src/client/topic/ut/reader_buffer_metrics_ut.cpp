@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
-    Y_UNIT_TEST(FullyTakenResponseKeyCanBeReceivedAgain) {
+    Y_UNIT_TEST(ReleasedResponseKeyCanBeReceivedAgain) {
         const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
@@ -354,7 +354,8 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&a, 2, t0);
         buffer.Receive(&b, 3, t1);
         buffer.ReleaseDelivered(TDelivered().Add(b, 3), NoEvents);
-        buffer.Receive(&b, 4, t2); // a new response object at the address of the one fully taken
+        buffer.Release(&b);
+        buffer.Receive(&b, 4, t2); // a new response object at the address of the one destroyed
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 6));
         CheckAge(registry, labels, t0, t0);
@@ -488,9 +489,79 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
 
         UNIT_ASSERT(Published(*registry, CountName, labels) == 5);
         const auto sets = registry->Sets(CountName);
-        UNIT_ASSERT_VALUES_EQUAL(sets.size(), 3u);
-        UNIT_ASSERT(sets[0].Value == 3 && sets[1].Value == 5 && sets[0].Registration != sets[1].Registration);
+        UNIT_ASSERT_VALUES_EQUAL(sets.size(), 4u);
+        UNIT_ASSERT(sets[0].Value == 3 && sets[1].Value == 0 && sets[1].Failed && sets[2].Value == 5);
+        UNIT_ASSERT(sets[0].Registration != sets[2].Registration);
         state.Exporter->Stop();
+    }
+
+    Y_UNIT_TEST(OldStateZeroLandsWhenItsSuccessorNeverPublished) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto release = NThreading::NewPromise();
+        registry->OnSet = HoldCountSet(entered, release.GetFuture());
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        const int response = 0;
+        state.Metrics->GetBufferMetrics().Receive(&response, 3, TClock::now());
+        state.Exporter->Start();
+        UNIT_ASSERT(entered.GetFuture().Wait(Wait));
+        // The old state retires with a zero that the registry fails, and a successor with the same labels is created
+        // and retired before its first pass, so it never publishes.
+        registry->FailNextSets(CountName, 0, 1);
+        state.Metrics->GetBufferMetrics().Clear();
+        state.Metrics.reset();
+        TReaderMetrics::Create(state.Exporter, registry, labels);
+        release.SetValue();
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 0; }));
+    }
+
+    Y_UNIT_TEST(GaugeRegistrationAndItsSetAreChargedSeparately) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels first{{"reader.name", "first"}};
+        const NMetrics::TLabels second{{"reader.name", "second"}};
+        TReaderState state(registry, first);
+        // The topic of the first reader takes its counter registration and all but one unit of the turn. That unit
+        // registers the count gauge, whose Set waits for the reader's next turn, after the second reader's turn.
+        state.Metrics->GetTopic("topic")->ReceivedMessages.Add(NObservability::TMetricExporter::WorkPerTurn - 2);
+        const auto other = TReaderMetrics::Create(state.Exporter, registry, second);
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return Published(*registry, CountName, first) == 0 && Published(*registry, CountName, second) == 0;
+        }));
+
+        const auto sets = registry->Sets(CountName);
+        UNIT_ASSERT_VALUES_EQUAL(sets.size(), 2u);
+        UNIT_ASSERT(sets[0].Labels == second && sets[1].Labels == first);
+        UNIT_ASSERT(sets[1].Registration < sets[0].Registration);
+    }
+
+    Y_UNIT_TEST(ErrorOfABatchThatAnnouncesNoRecordsIsBufferedAfterItsResponseWasTaken) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
+        // A Kafka batch header that announces no records: magic 2 and a BatchLength of 49 that ends with RecordsCount.
+        std::string batch(61, '\0');
+        batch[11] = 49;
+        batch[16] = 2;
+        const int taken = 0;
+        const int empty = 0;
+        const auto t1 = TClock::now();
+        const auto t0 = t1 - std::chrono::seconds(10);
+        buffer.Receive(&taken, 1, t0);
+        buffer.Receive(&empty, 0, t1); // a response whose only message is such a batch
+        buffer.ReleaseDelivered(TDelivered().Add(taken, 1), NoEvents);
+        state.Exporter->Start();
+        // Each batch fails to decompress and is delivered as one message that carries the error.
+        buffer.DropUndecoded(&taken, Ydb::Topic::CODEC_KAFKA_BATCH, batch);
+        UNIT_ASSERT(WaitCount(*registry, labels, 1));
+        CheckAge(registry, labels, t0, t0);
+        buffer.DropUndecoded(&empty, Ydb::Topic::CODEC_KAFKA_BATCH, batch);
+        UNIT_ASSERT(WaitCount(*registry, labels, 2));
+        buffer.ReleaseDelivered(TDelivered().Add(taken, 1).Add(empty, 1), NoEvents);
+        UNIT_ASSERT(WaitCount(*registry, labels, 0));
+        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(SetThatWroteAndThrewIsSentAgainWithTheCurrentValue) {

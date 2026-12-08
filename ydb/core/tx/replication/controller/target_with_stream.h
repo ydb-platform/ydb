@@ -96,13 +96,15 @@ public:
     void SetLocation();
 
 protected:
+    TString GetCanonicalSourceTopicPath() const;
+    virtual bool CanDetachWithoutStream() const;
+    virtual IActor* MakeStreamRemover(const TActorContext& ctx) const;
     virtual TString BuildStreamPath() const = 0;
     THolder<NKikimrReplication::TReplicationLocationConfig> Location;
     virtual TTargetWithStreamStats* GetStatsImpl();
     virtual TTargetWithStreamCounters* GetCountersImpl();
 
 private:
-    bool CanDetachWithoutStream() const;
     bool ProgressRemoving(const TActorContext& ctx);
 
     std::unique_ptr<TTargetWithStreamStats> Stats;

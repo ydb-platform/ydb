@@ -2,7 +2,6 @@
 #include "private_events.h"
 #include "replication.h"
 #include "resource_id_resolver.h"
-#include "schema.h"
 #include "secret_resolver.h"
 #include "target_discoverer.h"
 #include "target_table.h"
@@ -92,7 +91,7 @@ class TReplication::TImpl: public TLagProvider {
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
         case ETargetKind::CdcTopic:
-            return new TTargetCdc(self, id, std::forward<Args>(args)...);
+            return new TTargetCdcTopic(self, id, std::forward<Args>(args)...);
         case ETargetKind::Topic:
             return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
@@ -143,6 +142,10 @@ public:
         const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
+        if (auto* child = TTargetCdcTopic::Cast(res.first->second.Ptr.Get())) {
+            CdcChildren[child->GetCdc().GetParentTargetId()].push_back(child);
+        }
+
         if (!IsTopicTarget(kind)) {
             TLagProvider::AddPendingLag(id);
         }
@@ -169,7 +172,7 @@ public:
         }
 
         const auto previousLag = GetLag();
-        if (auto* cdc = TTargetCdc::Cast(it->second.Ptr.Get())) {
+        if (auto* cdc = TTargetCdcTopic::Cast(it->second.Ptr.Get())) {
             const auto parent = CdcChildren.find(cdc->GetCdc().GetParentTargetId());
             Y_ABORT_UNLESS(parent != CdcChildren.end());
             Erase(parent->second, cdc);
@@ -396,7 +399,7 @@ private:
     EState DesiredState = EState::Ready;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
-    THashMap<ui64, TVector<TTargetCdc*>> CdcChildren;
+    THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
     THashSet<ui64> PendingAlterTargets;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
@@ -473,46 +476,15 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
-TVector<TString> TReplication::GetTargetTablePaths() const {
-    return Impl->GetTargetTablePaths();
-}
-
-void TReplication::RegisterCdcChild(ui64 parentId, TTargetCdc& child) {
-    Impl->CdcChildren[parentId].push_back(&child);
-}
-
-TConstArrayRef<TTargetCdc*> TReplication::GetCdcChildren(ui64 parentId) const {
+TConstArrayRef<TTargetCdcTopic*> TReplication::GetCdcChildren(ui64 parentId) const {
     if (const auto* children = Impl->CdcChildren.FindPtr(parentId)) {
         return *children;
     }
     return {};
 }
 
-bool TReplication::AreCdcChildrenPrepared(ui64 parentId) const {
-    for (const auto* child : GetCdcChildren(parentId)) {
-        switch (child->GetCdc().GetPhase()) {
-        case NKikimrReplicationController::TCdcTarget::PREPARED:
-        case NKikimrReplicationController::TCdcTarget::FINISHED:
-            break;
-        default:
-            return false;
-        }
-    }
-    return true;
-}
-
-void TReplication::FinishCdcChildren(ui64 parentId, NIceDb::TNiceDb& db) {
-    for (auto* child : GetCdcChildren(parentId)) {
-        if (child->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::FINISHED) {
-            continue;
-        }
-        Y_ABORT_UNLESS(child->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::PREPARED);
-        child->GetCdc().SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-        child->SetDstState(TReplication::EDstState::Done);
-        db.Table<TControllerSchema::Targets>().Key(GetId(), child->GetId()).Update(
-            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(child->GetDstState()),
-            NIceDb::TUpdate<TControllerSchema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
-    }
+TVector<TString> TReplication::GetTargetTablePaths() const {
+    return Impl->GetTargetTablePaths();
 }
 
 bool IsTopicTarget(TReplication::ETargetKind kind) {

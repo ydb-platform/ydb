@@ -1,12 +1,14 @@
 #include "dst_alterer.h"
-#include "dst_creator.h"
 #include "dst_remover.h"
 #include "private_events.h"
 #include "target_base.h"
+#include "target_cdc.h"
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -256,7 +258,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             break;
         }
         if (!DstCreator) {
-            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+            DstCreator = ctx.Register(MakeDstCreator(ctx));
         }
         break;
     case EDstState::PreparingCdc:
@@ -284,13 +286,14 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         } else if (!DstCreator) {
             if ((Replication->GetDesiredState() == TReplication::EState::Done
                     || Replication->GetState() == TReplication::EState::Removing)
-                && !Replication->AreCdcChildrenPrepared(Id))
+                && Kind == ETargetKind::Table
+                && !AllOf(Replication->GetCdcChildren(Id), [](const auto* child) { return child->IsPrepared(); }))
             {
                 break;
             }
             const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
             if (canAttach) {
-                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+                DstCreator = ctx.Register(MakeDstCreator(ctx));
             } else if (!DstAlterer) {
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }

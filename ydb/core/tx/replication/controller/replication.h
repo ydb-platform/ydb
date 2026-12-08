@@ -21,13 +21,9 @@ namespace NKikimrReplication {
     class TEvDescribeReplicationResult;
 }
 
-namespace NKikimr::NIceDb {
-class TNiceDb;
-}
-
 namespace NKikimr::NReplication::NController {
 
-class TTargetCdc;
+class TTargetCdcTopic;
 
 class TReplication: public TSimpleRefCount<TReplication> {
 public:
@@ -171,9 +167,7 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
-    TConstArrayRef<TTargetCdc*> GetCdcChildren(ui64 parentId) const;
-    bool AreCdcChildrenPrepared(ui64 parentId) const;
-    void FinishCdcChildren(ui64 parentId, NIceDb::TNiceDb& db);
+    TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
@@ -219,9 +213,6 @@ public:
     const std::optional<TDropOp>& GetDropOp() const;
 
 private:
-    friend class TTargetCdc;
-    void RegisterCdcChild(ui64 parentId, TTargetCdc& child);
-
     class TImpl;
     std::shared_ptr<TImpl> Impl;
     std::optional<TDropOp> DropOp;

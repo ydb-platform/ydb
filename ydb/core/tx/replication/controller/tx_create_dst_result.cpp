@@ -65,7 +65,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        auto* cdc = TTargetCdc::Cast(target);
+        auto* cdc = TTargetCdcTopic::Cast(target);
         if (Ev->Get()->IsSuccess() && cdc) {
             if (dstState != TReplication::EDstState::Creating) {
                 Replication.Reset();
@@ -73,39 +73,10 @@ public:
             }
 
             Y_ABORT_UNLESS(Ev->Get()->CdcState);
-            const auto& created = *Ev->Get()->CdcState;
-            auto& state = cdc->GetCdc();
-            if (Ev->Get()->DstPathId) {
-                target->SetDstPathId(Ev->Get()->DstPathId);
-                target->SetDstState(TReplication::EDstState::Alter);
-                *state.MutableStreamPathId() = created.GetStreamPathId();
-                state.ClearInitialCreateTxId();
-                state.ClearSourceStream();
-                state.ClearDefinition();
-                state.ClearTopicSetup();
-
-                if (Replication->GetState() == TReplication::EState::Removing) {
-                    // Initial setup leaves the disabled stream without a mirrorer.
-                    state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-                    target->SetDstState(TReplication::EDstState::Done);
-                } else if (Replication->GetDesiredState() == TReplication::EState::Done
-                    && state.GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING)
-                {
-                    // This Disabled topic has never mirrored any data.
-                    state.SetPhase(NKikimrReplicationController::TCdcTarget::PREPARED);
-                }
-            } else {
-                // Persist the reserved CREATE before starting destination DDL.
-                *state.MutableTablePathId() = created.GetTablePathId();
-                state.SetActivateOnDetach(created.GetActivateOnDetach());
-                state.SetInitialCreateTxId(created.GetInitialCreateTxId());
-                *state.MutableDefinition() = created.GetDefinition();
-                *state.MutableTopicSetup() = created.GetTopicSetup();
-            }
-
+            cdc->ApplyDstCreateResult(Ev->Get()->DstPathId, *Ev->Get()->CdcState);
             cdc->Shutdown(ctx);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
-                NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
         } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);

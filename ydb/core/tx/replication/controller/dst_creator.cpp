@@ -1347,7 +1347,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
         if (Cdc) {
-            auto& state = result->CdcState.emplace();
+            result->CdcState = std::make_unique<NKikimrReplicationController::TCdcTarget>();
+            auto& state = *result->CdcState;
             if (!Cdc->InitialCreateTxId) {
                 Cdc->Settings.TablePathId.ToProto(state.MutableTablePathId());
                 state.SetActivateOnDetach(Cdc->ActivateOnDetach);
@@ -1732,44 +1733,45 @@ IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TA
     return new TDstCreator(parent, schemeShardId, proxy, database, replicationPathId, rid, tid, srcPath, std::move(settings));
 }
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
-    const auto* target = replication->FindTarget(targetId);
-    Y_ABORT_UNLESS(target);
-
-    if (const auto* cdc = TTargetCdc::Cast(target)) {
-        if (cdc->GetCdc().HasInitialCreateTxId()) {
-            return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-                replication->GetPathId(), replication->GetId(), targetId, cdc->GetCdc(), target->GetStreamConsumerName());
-        }
-        const auto* table = replication->FindTarget(cdc->GetCdc().GetParentTargetId());
-        Y_ABORT_UNLESS(table && table->GetDstPathId());
-        TDstCdcSettings settings{
-            .TablePathId = table->GetDstPathId(),
-            .SourceStream = cdc->GetCdc().GetSourceStream(),
-            .Consumer = target->GetStreamConsumerName(),
-        };
-        return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-            replication->GetDatabase(), replication->GetPathId(), replication->GetId(), targetId,
-            target->GetSrcPath(), std::move(settings));
+IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx) const {
+    auto* replication = GetReplication();
+    if (Cdc.HasInitialCreateTxId()) {
+        return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
+            replication->GetPathId(), replication->GetId(), GetId(), Cdc, GetStreamConsumerName());
     }
+    const auto* table = replication->FindTarget(Cdc.GetParentTargetId());
+    Y_ABORT_UNLESS(table && table->GetDstPathId());
+    TDstCdcSettings settings{
+        .TablePathId = table->GetDstPathId(),
+        .SourceStream = Cdc.GetSourceStream(),
+        .Consumer = GetStreamConsumerName(),
+    };
+    return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
+        replication->GetDatabase(), replication->GetPathId(), replication->GetId(), GetId(),
+        GetSrcPath(), std::move(settings));
+}
 
-    if (target->GetKind() == TReplication::ETargetKind::Topic) {
+IActor* TTargetBase::MakeDstCreator(const TActorContext& ctx) const {
+    auto* replication = GetReplication();
+    if (GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
-            target->GetSrcPath(), target->GetStreamConsumerName());
+            GetSrcPath(), GetStreamConsumerName());
         return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
+            replication->GetId(), GetId(), GetSrcPath(), GetDstPath(),
             std::move(topicMirror), IsSwitchover(replication->GetConfig()));
     }
 
     auto* creator = new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetPathId(), replication->GetId(), target->GetId(), target->GetKind(),
-        target->GetSrcPath(), target->GetDstPath(), EReplicationMode::ReadOnly,
+        replication->GetPathId(), replication->GetId(), GetId(), GetKind(),
+        GetSrcPath(), GetDstPath(), EReplicationMode::ReadOnly,
         ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()), replication->GetDatabase(),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()), {},
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString());
-    if (replication->GetConfig().GetInitialScan() && !replication->GetCdcChildren(targetId).empty()) {
+        GetStreamName(), GetStreamName() ? GetStreamPath() : TString());
+    if (GetKind() == ETargetKind::Table && replication->GetConfig().GetInitialScan()
+        && !replication->GetCdcChildren(GetId()).empty())
+    {
         creator->PrepareCdcChildren();
     }
     return creator;

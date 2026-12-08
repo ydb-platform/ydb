@@ -135,7 +135,7 @@ class TController::TTxInit: public TTxBase {
             case TReplication::ETargetKind::CdcTopic: {
                 NKikimrReplicationController::TCdcTarget cdc;
                 Y_ABORT_UNLESS(cdc.ParseFromString(rowset.GetValue<Schema::Targets::Cdc>()));
-                config = std::make_shared<TTargetCdc::TConfig>(srcPath, dstPath, cdc);
+                config = std::make_shared<TTargetCdcTopic::TConfig>(srcPath, dstPath, cdc);
                 break;
             }
             case TReplication::ETargetKind::Topic:

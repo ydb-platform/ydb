@@ -153,7 +153,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 std::make_shared<TTargetTable::TTableConfig>(path.first, path.second));
             target.CdcStreams = result.GetTableDescription().GetChangefeedDescriptions();
             EraseIf(target.CdcStreams, [](const auto& stream) {
-                return !TTargetCdc::IsUserStream(stream);
+                return !TTargetCdcTopic::IsUserStream(stream);
             });
 
             YDB_LOG_INFO("Add target",

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "replication.h"
-#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
@@ -13,9 +12,14 @@
 
 #include <util/generic/hash.h>
 
+#include <memory>
 #include <optional>
 #include <variant>
 #include <vector>
+
+namespace NKikimrReplicationController {
+    class TCdcTarget;
+}
 
 namespace NKikimr::NReplication::NController {
 
@@ -166,7 +170,9 @@ struct TEvPrivate {
         bool PreparingCdc = false;
         // An invalid DstPathId carries prepared CDC creation; persist it before local CREATE.
         // A completed creation carries the identities and reset definition to persist before START.
-        std::optional<NKikimrReplicationController::TCdcTarget> CdcState;
+        std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcState;
+
+        ~TEvCreateDstResult() override;
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);

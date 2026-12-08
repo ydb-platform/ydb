@@ -1,6 +1,7 @@
 #include "dst_cdc_creator.h"
 #include "dst_creator.h"
 #include "private_events.h"
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include "topic_mirror.h"
 
 

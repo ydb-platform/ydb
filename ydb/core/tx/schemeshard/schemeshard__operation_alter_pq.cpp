@@ -1501,9 +1501,15 @@ bool IsReplicationConsumerOnlyAlter(
         }
         auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
         for (int i = quotas->size() - 1; i >= 0; --i) {
-            const auto& clientId = quotas->Get(i).GetClientId();
+            const auto& quota = quotas->Get(i);
+            const auto& clientId = quota.GetClientId();
+            // Empty or zero limits use the defaults, just like an absent quota entry.
+            const bool usesDefaultLimits = !quota.GetSpeedInBytesPerSecond() && !quota.GetBurstSize()
+                && !quota.GetSpeedInMessagesPerSecond() && !quota.GetBurstSizeInMessages();
             // This ID protects a topic setting, even if a replication consumer has the same name.
-            if (clientId != NPQ::CLIENTID_WITHOUT_CONSUMER && replicationConsumers.contains(clientId)) {
+            if (usesDefaultLimits
+                || (clientId != NPQ::CLIENTID_WITHOUT_CONSUMER && replicationConsumers.contains(clientId)))
+            {
                 quotas->DeleteSubrange(i, 1);
             }
         }

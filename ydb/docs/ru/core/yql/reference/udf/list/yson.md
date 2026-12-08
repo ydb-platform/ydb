@@ -216,6 +216,8 @@ Yson::Contains(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> Bool?
 Если тип объекта список, то ключ должен быть десятичным числом - индексом в списке.
 
 
+Для функций `ConvertToList`, `ConvertToDict` и их типизированных вариантов отсутствующий optional-узел даёт пустую коллекцию. Узел неподходящего типа также даёт пустую коллекцию при `Strict=false`.
+
 ## Yson::Lookup... {#ysonlookup}
 
 ```yql
@@ -238,6 +240,8 @@ Yson::LookupList(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> List<Resource
 
 {% endnote %}
 
+
+При настройках преобразования по умолчанию, заменяя `Lookup` на `ConvertTo`, объявляйте отсутствующие поля структуры как optional: для `'{a=1}'y` преобразование в `Struct<a:Int64,b:Int64?>` вернёт `NULL` в поле `b`, а обязательное `b:Int64` приведёт к ошибке.
 
 ## Yson::YPath {#ysonypath}
 

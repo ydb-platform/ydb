@@ -318,8 +318,10 @@ You can also specify additional settings as named arguments; their values must b
 ### Signatures
 
 ```yql
-Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])->Callable
+Udf(Module::Function[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])
 ```
+
+The first argument must name a function as `Module::Function`. The result is a UDF descriptor used to call that function, rather than a first-class `Callable` value. To pass it to a higher-order function, wrap the call in a lambda, for example `ListMap(["aaa"], ($s) -> ($match($s)))`, where `$match = Udf(Re2::Match, AsTuple("a+", NULL) AS RunConfig)`.
 
 Where `T1`, `T2`, etc. are additional (`external`) user types.
 
@@ -946,6 +948,8 @@ The only argument must be evaluable during compilation: it cannot depend on colu
 
 `EvaluateAtom` evaluates names, such as a table name in a [named expression](../syntax/expressions.md#named-nodes). Dynamic name support depends on the API: use Query Service; Table Service does not support `EvaluateAtom`.
 
+For a table name in Query Service, SQL adds `EvaluateAtom` implicitly: use `$t = "review" || "_table"; SELECT * FROM $t;` for an existing table `review_table`. Do not wrap `$t` in an explicit `EvaluateAtom` call in this position. Parameters declared with `DECLARE` are unavailable during this compilation step.
+
 ### Examples
 
 ```yql
@@ -1092,6 +1096,8 @@ Arguments:
 2. Number of the bit.
 
 `TestBit` returns `true/false`. The other functions return a copy of their first argument with the corresponding conversion.
+
+In this release, the string overload has a limitation: it selects byte `Uint32(index >> 8)` and bit `index & 7`, rather than the byte at `index >> 3`. For example, `TestBit("\x00\x01", 8ul)` returns `false`, while index `256ul` tests bit 0 of the second byte. Do not use this overload to test a conventional bit position. The byte offset is truncated to `Uint32`; indexes of `2^40` or greater wrap around. An absent byte or absent optional input produces `NULL`.
 
 ### Examples
 

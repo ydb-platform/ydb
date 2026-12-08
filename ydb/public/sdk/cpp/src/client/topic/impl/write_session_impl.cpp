@@ -193,11 +193,16 @@ struct TWriteSessionImpl::TCloseNotification {
     TPendingWrites Pending;
     bool FailInitSeqNo;
 
-    void Deliver() {
+    void Deliver(bool notifyFirst = false) {
+        if (notifyFirst) {
+            Session->EventsQueue->NotifyClosed(Event);
+        }
         // Cancellation subscribers can wait on this very waiter or destroy the session.
         Waiter.Signal();
         Pending.Cancel();
-        Session->EventsQueue->NotifyClosed(Event);
+        if (!notifyFirst) {
+            Session->EventsQueue->NotifyClosed(Event);
+        }
         if (FailInitSeqNo) {
             Session->InitSeqNoPromise.SetException("session closed");
         }
@@ -1009,8 +1014,12 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
 
         connectCallback = [cbContext = SelfContext,
                            connectContext = connectContext](TPlainStatus&& st, typename IProcessor::TPtr&& processor) {
+            std::optional<uint64_t> readGeneration;
             if (auto self = cbContext->LockShared()) {
-                self->OnConnect(std::move(st), std::move(processor), connectContext);
+                readGeneration = self->OnConnect(std::move(st), std::move(processor), connectContext);
+            }
+            if (readGeneration) {
+                ReadFromProcessor(cbContext, *readGeneration);
             }
         };
 
@@ -1063,7 +1072,7 @@ void TWriteSessionImpl::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr&
 }
 
 // RPC callback.
-void TWriteSessionImpl::OnConnect(
+std::optional<uint64_t> TWriteSessionImpl::OnConnect(
         TPlainStatus&& st, typename IProcessor::TPtr&& processor, const NYdbGrpc::IQueueClientContextPtr& connectContext
 ) {
     THandleResult handleResult;
@@ -1078,10 +1087,10 @@ void TWriteSessionImpl::OnConnect(
             if (st.Ok()) {
                 Processor = std::move(processor);
                 InitImpl();
-                // Still should call ReadFromProcessor();
+                return ConnectionGeneration;
             }
         } else {
-            return;
+            return std::nullopt;
         }
         if (!st.Ok()) {
             handleResult = RestartImpl(st);
@@ -1097,9 +1106,8 @@ void TWriteSessionImpl::OnConnect(
             }
         }
     }
-    if (st.Ok())
-        ReadFromProcessor(); // Out of Init
     ProcessHandleResult(handleResult);
+    return std::nullopt;
 }
 
 // Produce init request for session.
@@ -1179,33 +1187,35 @@ void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&&
     Processor->Write(std::move(req), callback);
 }
 
-void TWriteSessionImpl::ReadFromProcessor() {
-    Y_ASSERT(Processor);
+void TWriteSessionImpl::ReadFromProcessor(
+    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation)
+{
     IProcessor::TPtr prc;
-    uint64_t generation;
-    std::function<void(NYdbGrpc::TGrpcStatus&&)> callback;
-    {
-        std::lock_guard guard(Lock);
-        if (Aborting) {
+    std::shared_ptr<TServerMessage> serverMessage;
+    if (auto self = cbContext->LockShared()) {
+        std::lock_guard guard(self->Lock);
+        if (self->Aborting || generation != self->ConnectionGeneration) {
             return;
         }
-        prc = Processor;
-        generation = ConnectionGeneration;
-        callback = [cbContext = SelfContext,
-                    connectionGeneration = generation,
-                    processor = prc,
-                    serverMessage = ServerMessage]
-                    (NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            std::optional<TCloseNotification> notification;
-            if (auto self = cbContext->LockShared()) {
-                notification = self->OnReadDone(std::move(grpcStatus), connectionGeneration);
-            }
-            if (notification) {
-                notification->Deliver();
-            }
-        };
+        prc = self->Processor;
+        serverMessage = self->ServerMessage;
+    } else {
+        return;
     }
-    prc->Read(ServerMessage.get(), std::move(callback));
+
+    // A finished processor can call back inline.
+    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+        std::optional<TCloseNotification> notification;
+        bool doRead = false;
+        if (auto self = cbContext->LockShared()) {
+            notification = self->OnReadDone(std::move(grpcStatus), generation, doRead);
+        }
+        if (notification) {
+            notification->Deliver(/*notifyFirst=*/true);
+        } else if (doRead) {
+            ReadFromProcessor(cbContext, generation);
+        }
+    });
 }
 
 void TWriteSessionImpl::OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration) {
@@ -1248,14 +1258,13 @@ bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
 }
 
 std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDone(
-    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration) {
+    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, bool& doRead) {
     TPlainStatus errorStatus;
     TProcessSrvMessageResult processResult;
     bool needSetValue = false;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(grpcStatus);
     }
-    bool doRead = false;
     {
         std::lock_guard guard(Lock);
         LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: OnReadDone " << grpcStatus.ToDebugString());
@@ -1285,9 +1294,6 @@ std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDo
     for (auto& event : processResult.Events) {
         EventsQueue->PushEvent(std::move(event));
     }
-
-    if (doRead)
-        ReadFromProcessor();
 
     if (needSetValue) {
         InitSeqNoPromise.SetValue(*processResult.InitSeqNo);

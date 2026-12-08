@@ -160,6 +160,7 @@ private:
     friend class TWriteSession;
     friend class TSimpleBlockingWriteSession;
     friend struct TProducerRetryPolicyTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 private:
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -444,16 +445,17 @@ private:
     void Start(const TDuration& delay);
     void InitWriter();
 
-    void OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
+    std::optional<uint64_t> OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
                 const NYdbGrpc::IQueueClientContextPtr& connectContext);
     void OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext);
     void ResetForRetryImpl();
     THandleResult RestartImpl(const TPlainStatus& status);
     void Connect(const TDuration& delay);
     void InitImpl();
-    void ReadFromProcessor(); // Assumes that we're under lock.
+    static void ReadFromProcessor(const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext,
+                                  uint64_t generation);
     void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
-    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
+    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, bool& doRead);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();

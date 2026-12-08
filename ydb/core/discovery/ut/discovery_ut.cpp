@@ -18,6 +18,7 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
         const auto scheme = runtime.AllocateEdgeActor();
         runtime.RegisterService(MakeSchemeCacheID(), scheme);
         const auto cache = runtime.Register(CreateDiscoveryCache({}, edge));
+        runtime.EnableScheduleForActor(cache);
         runtime.GrabEdgeEvent<TEvInterconnect::TEvGetNode>(edge);
 
         auto node = MakeHolder<TEvInterconnect::TEvNodeInfo>(runtime.GetNodeId(0));

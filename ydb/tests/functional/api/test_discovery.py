@@ -474,7 +474,10 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
     with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
         local = DiscoveryServiceStub(static)
         remote = DiscoveryServiceStub(dynamic)
-        local_polls = [poll(local, target), poll(local, target, metadata=(("x-ydb-auth-ticket", admin),))]
+        local_polls = [
+            poll(local, target),
+            poll(local, target, metadata=(("x-ydb-database", target), ("x-ydb-auth-ticket", admin))),
+        ]
         other_db = poll(local, other)
         other_node = poll(remote, target)
         root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)

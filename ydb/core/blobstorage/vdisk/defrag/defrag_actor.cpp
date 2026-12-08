@@ -31,7 +31,7 @@ namespace NKikimr {
         , PDiskCtx(pdiskCtx)
         , SkeletonId(skeletonId)
         , HugeKeeperId(hugeKeeperId)
-        , DefragMonGroup(VCtx->VDiskCounters, "subsystem", "defrag")
+        , DefragMonGroup(VCtx->VDiskExtendedCounters, "subsystem", "defrag")
         , RunDefragBySchedule(runDefrageBySchedule)
         , Throttler(std::make_shared<TEventsQuoter>())
     {}

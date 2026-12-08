@@ -26,8 +26,8 @@ namespace NKikimr {
         TQueryCtx(TIntrusivePtr<THullCtx> hullCtx, TPDiskCtxPtr pdiskCtx, TActorId skeletonId)
             : HullCtx(std::move(hullCtx))
             , PDiskCtx(std::move(pdiskCtx))
-            , MonGroup(HullCtx->VCtx->VDiskCounters, "subsystem", "interface")
-            , ReplMonGroup(HullCtx->VCtx->VDiskCounters, "subsystem", "repl")
+            , MonGroup(HullCtx->VCtx->VDiskExtendedCounters, "subsystem", "interface")
+            , ReplMonGroup(HullCtx->VCtx->GetCounterGroups(), "subsystem", "repl")
             , PDiskReadBytes(0)
             , SkeletonId(skeletonId)
         {}

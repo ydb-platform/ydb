@@ -18,7 +18,7 @@ namespace NKikimr {
         , LogPrefix(VCtx->VDiskLogPrefix)
         , Counters(VCtx->VDiskCounters->GetSubgroup("subsystem", "scrub"))
         , MonGroup(Counters)
-        , DeepScrubbingSubgroups(VCtx->VDiskCounters, Info->Type.GetErasure())
+        , DeepScrubbingSubgroups(VCtx->GetCounterGroups(), Info->Type.GetErasure())
         , Arena(&TScrubCoroImpl::AllocateRopeArenaChunk)
         , ScrubEntrypoint(std::move(scrubEntrypoint))
         , ScrubEntrypointLsn(scrubEntrypointLsn)

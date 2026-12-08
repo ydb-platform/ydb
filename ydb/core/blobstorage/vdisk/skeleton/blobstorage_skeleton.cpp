@@ -2637,7 +2637,7 @@ namespace NKikimr {
             // run logger forwarder
             auto logWriter = CreateRecoveryLogWriter(PDiskCtx->PDiskId, Db->SkeletonID,
                     PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, Db->LsnMngr->GetStartLsn(),
-                    VCtx->VDiskCounters);
+                    VCtx->GetCounterGroups());
             Db->LoggerID.Set(ctx.Register(logWriter));
             ActiveActors.Insert(Db->LoggerID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 

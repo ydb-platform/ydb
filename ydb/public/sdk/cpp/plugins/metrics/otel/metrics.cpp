@@ -233,8 +233,8 @@ void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noex
         std::lock_guard guard(Lock);
         for (const auto& call : calls) {
             const auto it = Series.find(call.Registration->Key);
-            if (call.Failed || it == Series.end()) {
-                continue; // failed: no point, and what is owed does not change
+            if (it == Series.end()) {
+                continue; // released after the snapshot, owing nothing
             }
             auto& series = it->second;
             if (series.Live.empty()) {
@@ -244,8 +244,8 @@ void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noex
                 Series.erase(it);
                 continue;
             }
-            if (series.Live.back() != call.Registration) {
-                continue; // superseded since the snapshot: the next collection observes the new generation
+            if (call.Failed || series.Live.back() != call.Registration) {
+                continue; // failed, or superseded since the snapshot: the next collection observes the key again
             }
             if (call.Value) {
                 points.emplace_back(*call.Value, series.Labels);

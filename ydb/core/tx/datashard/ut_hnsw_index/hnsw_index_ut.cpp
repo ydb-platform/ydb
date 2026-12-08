@@ -262,7 +262,7 @@ namespace NKikimr::NDataShard {
                 serializer.Finish();
                 return result;
             };
-            for (const ui32 dimension : {1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 191, 192, 193, 255, 256, 257}) {
+            for (const ui32 dimension : {1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 191, 192, 193, 255, 256, 257, 513}) {
                 for (const bool fractionalGraph : {false, true}) {
                     auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
                         Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, dimension);
@@ -312,6 +312,79 @@ namespace NKikimr::NDataShard {
                     }
                 }
             }
+        }
+
+        Y_UNIT_TEST(LongByteL2KeepsPrecisionThroughTraversalAndJournalMerge) {
+            constexpr ui32 dimension = 65536;
+            auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
+                Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, dimension);
+            const auto vector = [](ui32 count, float fill, float last) {
+                TString serialized;
+                TStringOutput output(serialized);
+                NKnnVectorSerialization::TSerializer<float> serializer(&output);
+                for (ui32 i = 0; i + 1 < count; ++i) {
+                    serializer.HandleElement(fill);
+                }
+                serializer.HandleElement(last);
+                serializer.Finish();
+                return serialized;
+            };
+            const auto target = vector(dimension, 0, 0);
+            const auto near = vector(dimension, 254, 0);
+            const auto far = vector(dimension, 254, 1);
+            const auto maxDistance = vector(dimension, 255, 255);
+            const std::vector<std::pair<TString, TString>> rows{
+                {"a-far", far}, {"b-max", maxDistance}, {"z-near", near}};
+
+            TString error;
+            auto graph = THnswIndex::Build(settings, rows, 8_MB, error);
+            UNIT_ASSERT_C(graph, error);
+            std::ostringstream snapshot(std::ios::binary);
+            graph->SaveGraph(snapshot);
+            std::istringstream input(snapshot.str(), std::ios::binary);
+            auto restored = THnswIndex::LoadGraph(input, settings, 8_MB, error);
+            UNIT_ASSERT_C(restored, error);
+            UNIT_ASSERT_VALUES_EQUAL(restored->EstimatedMemoryBytes(), graph->EstimatedMemoryBytes());
+            const size_t keyBytes = rows[0].first.size() + rows[1].first.size() + rows[2].first.size();
+            const size_t base = THnswIndex::EstimateMemoryBytes(rows.size(), dimension, 16, keyBytes);
+            UNIT_ASSERT_VALUES_EQUAL(graph->EstimatedMemoryBytes(),
+                base + (NX86::HaveAVX2() ? rows.size() * dimension : 0));
+            for (auto* index : {graph.get(), restored.get()}) {
+                const auto all = index->Search(target, rows.size());
+                UNIT_ASSERT(all.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(all.Results.size(), rows.size());
+                UNIT_ASSERT_VALUES_EQUAL(all.Results.back().first, "b-max");
+                if (NX86::HaveAVX2()) {
+                    UNIT_ASSERT_VALUES_EQUAL(all.Results.back().second, 65280.0f);
+                    UNIT_ASSERT_VALUES_EQUAL(all.Results[0].first, "z-near");
+                    UNIT_ASSERT_VALUES_EQUAL(all.Results[1].first, "a-far");
+                    // These two distances round to the same public float score.
+                    UNIT_ASSERT_VALUES_EQUAL(all.Results[0].second, all.Results[1].second);
+                    for (const ui32 ef : {32, 1000}) {
+                        const auto top = index->Search(target, 1, TRowVersion::Max(), ef);
+                        UNIT_ASSERT(top.Covered);
+                        UNIT_ASSERT_VALUES_EQUAL(top.Results.size(), 1u);
+                        UNIT_ASSERT_VALUES_EQUAL(top.Results.front().first, "z-near");
+                    }
+                    UNIT_ASSERT(index->Upsert("z-near", near, {10, 0}));
+                    const auto afterNoOp = index->Search(target, 1, {10, 0});
+                    UNIT_ASSERT(afterNoOp.Covered);
+                    UNIT_ASSERT_VALUES_EQUAL(afterNoOp.Results.size(), 1u);
+                    UNIT_ASSERT_VALUES_EQUAL(afterNoOp.Results.front().first, "z-near");
+                    UNIT_ASSERT(index->Upsert("a-far", vector(dimension, 254, 0.5f), {20, 0}));
+                    const auto afterFractional = index->Search(target, 1, {20, 0});
+                    UNIT_ASSERT(afterFractional.Covered);
+                    UNIT_ASSERT_VALUES_EQUAL(afterFractional.Results.size(), 1u);
+                    UNIT_ASSERT_VALUES_EQUAL(afterFractional.Results.front().first, "z-near");
+                }
+            }
+
+            settings.set_vector_dimension(dimension + 1);
+            UNIT_ASSERT(!THnswIndex::Build(settings, rows, 8_MB, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "vector_dimension");
+            settings.clear_vector_dimension();
+            UNIT_ASSERT(!THnswIndex::Build(settings, {{"key", vector(dimension + 1, 0, 0)}}, 8_MB, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "vector_dimension");
         }
 
         Y_UNIT_TEST(LosslessByteL2ConcurrentQueries) {
@@ -393,8 +466,8 @@ namespace NKikimr::NDataShard {
             const size_t base = THnswIndex::EstimateMemoryBytes(2, 4, 16, 2);
             const size_t withBytes = THnswIndex::EstimateMemoryBytes(2, 4, 16, 2, true);
             UNIT_ASSERT_VALUES_EQUAL(withBytes, base + 2 * 4);
-            UNIT_ASSERT_VALUES_EQUAL(THnswIndex::EstimateMemoryBytes(2, 257, 16, 2, true),
-                THnswIndex::EstimateMemoryBytes(2, 257, 16, 2));
+            UNIT_ASSERT_VALUES_EQUAL(THnswIndex::EstimateMemoryBytes(2, 65537, 16, 2, true),
+                THnswIndex::EstimateMemoryBytes(2, 65537, 16, 2));
             auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN,
                 Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 4);
             std::vector<std::pair<TString, TString>> rows{{"a", SerializeFloatVector({0, 0, 0, 0})},

@@ -33,6 +33,9 @@
 #include "space.h"
 
 #include "sort_arr_bi.h"
+
+#include <new>
+
 #define MERGE_BUFFER_ALGO_SWITCH_THRESHOLD 100
 
 #include <algorithm> // std::min
@@ -158,7 +161,7 @@ namespace similarity {
 
     template <typename dist_t>
     void
-    Hnsw<dist_t>::SearchV1Merge(KNNQuery<dist_t> *query, bool normalize, size_t ef)
+    Hnsw<dist_t>::SearchV1Merge(KNNQuery<dist_t>* query, bool normalize, size_t ef) const
     {
         // A filtered caller may request more candidates than the configured
         // efSearch. Widen this query only; the index is shared by readers.
@@ -175,28 +178,83 @@ namespace similarity {
             NormalizeVect(pVectq, qty);
         }
 
-        alignas(32) uint8_t byteQuery[MaxLosslessL2Dimension];
-        const bool useBytes = !normalize && byteL2DistFunc_ && qty == byteL2Dimension_
-            && EncodeLosslessL2Bytes(pVectq, byteQuery, qty);
-        const auto vectorFor = [&](int node) -> const char* {
-            return useBytes
-                ? reinterpret_cast<const char*>(byteL2Data_.data() + size_t(node) * qty)
-                : data_level0_memory_ + size_t(node) * memoryPerObject_ + offsetData_ + 16;
+        const auto vectorFor = [&](int node) {
+            return data_level0_memory_ + size_t(node) * memoryPerObject_ + offsetData_ + 16;
+        };
+        const auto distance = [&](int node) -> dist_t {
+            return fstdistfunc_(pVectq, reinterpret_cast<const float*>(vectorFor(node)), qty, TmpRes);
+        };
+        [[maybe_unused]] const auto computed = SearchV1MergeImpl(query->GetK(), ef, qty, qty * sizeof(float),
+            vectorFor, distance, [&](int node, dist_t score) {
+                query->CheckAndAddToResult(score, data_rearranged_[node]);
+            });
+#ifdef DIST_CALC
+        query->distance_computations_ += computed;
+#endif
+    }
+
+    template <typename dist_t>
+    bool Hnsw<dist_t>::SearchByteL2(KNNQuery<dist_t>* query, size_t ef, std::vector<ByteL2Result>* byteResults) const {
+        const auto* object = query->QueryObject();
+        const auto qty = byteL2Dimension_;
+        if (object->datalength() != qty * sizeof(float)) {
+            return false;
+        }
+
+        alignas(32) uint8_t smallQuery[256];
+        std::vector<uint8_t> largeQuery;
+        uint8_t* packed = smallQuery;
+        if (qty > sizeof(smallQuery)) {
+            try {
+                largeQuery.resize(qty);
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+            packed = largeQuery.data();
+        }
+        if (!EncodeLosslessL2Bytes(reinterpret_cast<const float*>(object->data()), packed, qty)) {
+            return false;
+        }
+
+        const auto vectorFor = [&](int node) {
+            return byteL2Data_.data() + size_t(node) * qty;
         };
         const auto distance = [&](int node) {
-            const auto* data = vectorFor(node);
-            return useBytes
-                ? byteL2DistFunc_(byteQuery, reinterpret_cast<const uint8_t*>(data), qty)
-                : fstdistfunc_(pVectq, reinterpret_cast<const float*>(data), qty, TmpRes);
+            return byteL2DistFunc_(packed, vectorFor(node), qty);
         };
+        [[maybe_unused]] const auto computed = SearchV1MergeImpl(query->GetK(), ef, qty, qty,
+            vectorFor, distance, [&](int node, uint32_t score) {
+                const auto* candidate = data_rearranged_[node];
+                if (byteResults) {
+                    byteResults->emplace_back(candidate->id(), score);
+                } else {
+                    query->CheckAndAddToResult(static_cast<dist_t>(score), candidate);
+                }
+            });
+#ifdef DIST_CALC
+        query->distance_computations_ += computed;
+#endif
+        return true;
+    }
 
-        VisitedList *vl = visitedlistpool->getFreeVisitedList();
+    template <typename dist_t>
+    template <typename TVectorFor, typename TDistance, typename TAddResult>
+    size_t Hnsw<dist_t>::SearchV1MergeImpl(size_t k, size_t ef, size_t dimension, size_t vectorBytes,
+                                         TVectorFor vectorFor, TDistance distance, TAddResult addResult) const {
+        using TDistanceValue = decltype(distance(0));
+        size_t computed = 0;
+
+        const auto releaseVisitedList = [this](VisitedList* list) {
+            visitedlistpool->releaseVisitedList(list);
+        };
+        const std::unique_ptr<VisitedList, decltype(releaseVisitedList)> vl(
+            visitedlistpool->getFreeVisitedList(), releaseVisitedList);
         vl_type *massVisited = vl->mass;
         vl_type currentV = vl->curV;
 
         int maxlevel1 = maxlevel_;
         int curNodeNum = enterpointId_;
-        dist_t curdist = distance(enterpointId_);
+        auto curdist = distance(enterpointId_);
 
         for (int i = maxlevel1; i > 0; i--) {
             bool changed = true;
@@ -205,16 +263,16 @@ namespace similarity {
                 int *data = (int *)(linkLists_[curNodeNum] + (maxM_ + 1) * (i - 1) * sizeof(int));
                 int size = *data;
                 for (int j = 1; j <= size; j++) {
-                    PREFETCH(vectorFor(data[j]), _MM_HINT_T0);
+                    PREFETCH(reinterpret_cast<const char*>(vectorFor(data[j])), _MM_HINT_T0);
                 }
 #ifdef DIST_CALC
-                query->distance_computations_ += size;
+                computed += size;
 #endif
 
                 for (int j = 1; j <= size; j++) {
                     int tnum = *(data + j);
 
-                    dist_t d = distance(tnum);
+                    const auto d = distance(tnum);
                     if (d < curdist) {
                         curdist = d;
                         curNodeNum = tnum;
@@ -224,29 +282,29 @@ namespace similarity {
             }
         }
 
-        SortArrBI<dist_t, int> sortedArr(ef);
+        SortArrBI<TDistanceValue, int> sortedArr(ef);
         sortedArr.push_unsorted_grow(curdist, curNodeNum);
 
         int_fast32_t currElem = 0;
 
-        typedef typename SortArrBI<dist_t, int>::Item QueueItem;
+        typedef typename SortArrBI<TDistanceValue, int>::Item QueueItem;
         vector<QueueItem> &queueData = sortedArr.get_data();
         vector<QueueItem> itemBuff(1 + max(maxM_, maxM0_));
 
         // Wide vectors span many cache lines. Fetch a bounded number of future
         // neighbors before calculating their distances, without warming vectors
         // that this search has already visited.
-        const bool prefetchWideVectors = qty >= 128;
+        const bool prefetchWideVectors = dimension >= 128;
         constexpr int PrefetchAhead = 4;
-        const size_t vectorBytes = qty * (useBytes ? sizeof(uint8_t) : sizeof(float));
+        const size_t prefetchBytes = std::min(vectorBytes, size_t{256});
         const auto prefetchVector = [&](int node) {
-            const char* vector = vectorFor(node);
-            for (size_t offset = 0; offset < vectorBytes; offset += 64) {
+            const auto* vector = reinterpret_cast<const char*>(vectorFor(node));
+            for (size_t offset = 0; offset < prefetchBytes; offset += 64) {
                 PREFETCH(vector + offset, _MM_HINT_T0);
             }
-            // The first element need not be aligned to a cache-line boundary.
-            if (vectorBytes) {
-                PREFETCH(vector + vectorBytes - 1, _MM_HINT_T0);
+            // Cover the end of the bounded prefix even for unaligned vectors.
+            if (prefetchBytes) {
+                PREFETCH(vector + prefetchBytes - 1, _MM_HINT_T0);
             }
         };
 
@@ -260,7 +318,7 @@ namespace similarity {
             ++currElem;
 
             size_t itemQty = 0;
-            dist_t topKey = sortedArr.top_key();
+            const auto topKey = sortedArr.top_key();
 
             int *data = (int *)(data_level0_memory_ + curNodeNum * memoryPerObject_ + offsetLevel0_);
             int size = *data;
@@ -275,7 +333,7 @@ namespace similarity {
                 }
             } else if (size) {
                 PREFETCH(reinterpret_cast<const char*>(massVisited + data[1]), _MM_HINT_T0);
-                PREFETCH(vectorFor(data[1]), _MM_HINT_T0);
+                PREFETCH(reinterpret_cast<const char*>(vectorFor(data[1])), _MM_HINT_T0);
             }
 
             for (int j = 1; j <= size; j++) {
@@ -289,15 +347,15 @@ namespace similarity {
                         }
                     } else {
                         PREFETCH(reinterpret_cast<const char*>(massVisited + nextNode), _MM_HINT_T0);
-                        PREFETCH(vectorFor(nextNode), _MM_HINT_T0);
+                        PREFETCH(reinterpret_cast<const char*>(vectorFor(nextNode)), _MM_HINT_T0);
                     }
                 }
                 if (!(massVisited[tnum] == currentV)) {
 #ifdef DIST_CALC
-                    query->distance_computations_++;
+                    ++computed;
 #endif
                     massVisited[tnum] = currentV;
-                    dist_t d = distance(tnum);
+                    const auto d = distance(tnum);
 
                     if (d < topKey || sortedArr.size() < ef) {
                         CHECK_MSG(itemBuff.size() > itemQty,
@@ -335,13 +393,10 @@ namespace similarity {
                 ++currElem;
         }
 
-        for (int_fast32_t i = 0; i < query->GetK() && i < sortedArr.size(); ++i) {
-            int tnum = queueData[i].data;
-            // char *currObj = (data_level0_memory_ + tnum*memoryPerObject_ + offsetData_);
-            // query->CheckAndAddToResult(queueData[i].key, new Object(currObj));
-            query->CheckAndAddToResult(queueData[i].key, data_rearranged_[tnum]);
+        for (size_t i = 0; i < k && i < sortedArr.size(); ++i) {
+            addResult(queueData[i].data, queueData[i].key);
         }
-        visitedlistpool->releaseVisitedList(vl);
+        return computed;
     }
 
     template class Hnsw<float>;

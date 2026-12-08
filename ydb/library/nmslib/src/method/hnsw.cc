@@ -78,7 +78,9 @@ namespace similarity {
 
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
     __attribute__((target("avx2")))
-    static float L2SqrBytesAvx2(const uint8_t* lhs, const uint8_t* rhs, size_t qty) {
+    static uint32_t L2SqrBytesAvx2(const uint8_t* lhs, const uint8_t* rhs, size_t qty) {
+        static_assert(Hnsw<float>::MaxLosslessL2Dimension * uint64_t{255} * 255
+            <= std::numeric_limits<uint32_t>::max());
         __m256i sums[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(),
             _mm256_setzero_si256(), _mm256_setzero_si256()};
         size_t offset = 0;
@@ -109,8 +111,7 @@ namespace similarity {
             const int delta = int(lhs[offset]) - int(rhs[offset]);
             result += delta * delta;
         }
-        // At dimension <=256 even the largest sum is below 2^24.
-        return static_cast<float>(result);
+        return result;
     }
 
     // Keep the rest of the library portable. Four independent accumulators
@@ -207,7 +208,7 @@ namespace similarity {
     }
 
     template <typename dist_t>
-    bool Hnsw<dist_t>::EnableLosslessL2Bytes() {
+    bool Hnsw<dist_t>::EnableLosslessL2Bytes(const std::atomic<bool>* cancelled) {
         if constexpr (!std::is_same_v<dist_t, float>) {
             return false;
         }
@@ -230,9 +231,10 @@ namespace similarity {
         }
         // Most float-only graphs can be rejected without allocating a byte copy.
         const auto* firstObject = data_rearranged_.front();
-        uint8_t first[MaxLosslessL2Dimension];
+        const auto* first = reinterpret_cast<const float*>(firstObject->data());
         if (firstObject->datalength() != dimension * sizeof(float)
-                || !EncodeLosslessL2Bytes(reinterpret_cast<const float*>(firstObject->data()), first, dimension)) {
+                || (cancelled && cancelled->load(std::memory_order_relaxed))
+                || !std::all_of(first, first + dimension, IsLosslessL2Byte)) {
             return false;
         }
         std::vector<uint8_t> bytes;
@@ -241,8 +243,10 @@ namespace similarity {
         } catch (const std::bad_alloc&) {
             return false;
         }
-        std::copy_n(first, dimension, bytes.data());
-        for (size_t i = 1; i < data_rearranged_.size(); ++i) {
+        for (size_t i = 0; i < data_rearranged_.size(); ++i) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                return false;
+            }
             const auto* object = data_rearranged_[i];
             if (object->datalength() != dimension * sizeof(float)
                     || !EncodeLosslessL2Bytes(reinterpret_cast<const float*>(object->data()),
@@ -891,12 +895,13 @@ namespace similarity {
     }
 
     template <typename dist_t>
-    void
-    Hnsw<dist_t>::SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const
+    bool
+    Hnsw<dist_t>::SearchWithEf(KNNQuery<dist_t>* query, size_t efSearch,
+                             std::vector<ByteL2Result>* byteResults) const
     {
         const size_t ef = max<size_t>(efSearch, query->GetK());
         if (this->data_.empty() && this->data_rearranged_.empty()) {
-          return;
+          return false;
         }
         bool useOld = searchAlgoType_ == kOld || (searchAlgoType_ == kHybrid && ef >= 1000);
         switch (searchMethod_) {
@@ -910,15 +915,19 @@ namespace similarity {
         case 3:
         case 4:
             /// Basic search using optimized index for l2, cosine, negative dot product
+            if (byteL2DistFunc_ && (byteResults || !useOld) && SearchByteL2(query, ef, byteResults)) {
+                return true;
+            }
             if (useOld)
                 const_cast<Hnsw *>(this)->SearchOld(query, iscosine_, ef);
             else
-                const_cast<Hnsw *>(this)->SearchV1Merge(query, iscosine_, ef);
+                SearchV1Merge(query, iscosine_, ef);
             break;
         default:
                 throw runtime_error("Invalid searchMethod: " + ConvertToString(searchMethod_));
             break;
         };
+        return false;
     }
 
     namespace {

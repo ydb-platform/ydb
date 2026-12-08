@@ -111,7 +111,7 @@ namespace NKikimr::NDataShard {
                         const ui64 withBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes, true);
                         const ui64 extra = withBytes - result.ReservedBytes;
                         if (extra && extra <= Max<ui64>() - Reservation->Bytes
-                                && Reservation->Tracker->TryAcquire(extra, Reservation->Owner, false)) {
+                                && Reservation->Tracker->TryAcquireOptional(extra, Reservation->Owner)) {
                             Reservation->Bytes += extra;
                             result.ReservedBytes = withBytes;
                         }

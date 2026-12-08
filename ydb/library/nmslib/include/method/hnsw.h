@@ -474,16 +474,19 @@ namespace similarity {
         const std::string StrDesc() const override;
         void Search(RangeQuery<dist_t> *query, IdType) const override;
         void Search(KNNQuery<dist_t> *query, IdType) const override;
-        // Query-local search breadth for concurrent readers of the same graph.
-        void SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const;
+        using ByteL2Result = std::pair<IdType, uint32_t>;
+        // Query-local breadth. If a byte search succeeds and byteResults is
+        // supplied, append exact squared distances there instead of to query.
+        // Returns whether the byte path was used.
+        bool SearchWithEf(KNNQuery<dist_t>* query, size_t efSearch,
+                          std::vector<ByteL2Result>* byteResults = nullptr) const;
 
-        // The largest squared byte distance at this dimension fits in 24 bits.
-        static constexpr size_t MaxLosslessL2Dimension = 256;
+        static constexpr size_t MaxLosslessL2Dimension = 65536;
 
         // Call before publishing the immutable index. The caller must budget
         // up to data_.size() * dimension additional bytes. Other graphs and
         // queries retain float distances; this representation is lossless.
-        bool EnableLosslessL2Bytes();
+        bool EnableLosslessL2Bytes(const std::atomic<bool>* cancelled = nullptr);
 
         void SetQueryTimeParams(const AnyParams &) override;
 
@@ -499,7 +502,11 @@ namespace similarity {
         void baseSearchAlgorithmOld(KNNQuery<dist_t> *query, size_t ef);
         void baseSearchAlgorithmV1Merge(KNNQuery<dist_t> *query, size_t ef);
         void SearchOld(KNNQuery<dist_t> *query, bool normalize, size_t ef);
-        void SearchV1Merge(KNNQuery<dist_t> *query, bool normalize, size_t ef);
+        void SearchV1Merge(KNNQuery<dist_t>* query, bool normalize, size_t ef) const;
+        bool SearchByteL2(KNNQuery<dist_t>* query, size_t ef, std::vector<ByteL2Result>* byteResults) const;
+        template <typename TVectorFor, typename TDistance, typename TAddResult>
+        size_t SearchV1MergeImpl(size_t k, size_t ef, size_t dimension, size_t vectorBytes,
+                                 TVectorFor vectorFor, TDistance distance, TAddResult addResult) const;
 
         int getRandomLevel(double revSize)
         {
@@ -509,7 +516,7 @@ namespace similarity {
         }
 
 
-        void NormalizeVect(float *v, size_t qty) {
+        static void NormalizeVect(float *v, size_t qty) {
             float sum = 0;
             for (int i = 0; i < qty; i++) {
                 sum += v[i] * v[i];
@@ -584,7 +591,7 @@ namespace similarity {
         char **linkLists_;
         size_t memoryPerObject_;
         EfficientDistFunc fstdistfunc_;
-        using ByteL2DistFunc = float (*)(const uint8_t*, const uint8_t*, size_t);
+        using ByteL2DistFunc = uint32_t (*)(const uint8_t*, const uint8_t*, size_t);
         ByteL2DistFunc byteL2DistFunc_ = nullptr;
         std::vector<uint8_t> byteL2Data_;
         size_t byteL2Dimension_ = 0;
@@ -595,11 +602,15 @@ namespace similarity {
             byteL2Dimension_ = 0;
         }
 
+        static bool IsLosslessL2Byte(float value) {
+            // The range check also rejects NaNs and infinities before the cast.
+            return value >= 0 && value <= 255 && value == static_cast<uint8_t>(value);
+        }
+
         static bool EncodeLosslessL2Bytes(const float* values, uint8_t* bytes, size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 const float value = values[i];
-                // This also rejects NaNs and infinities before the cast.
-                if (!(value >= 0 && value <= 255) || value != static_cast<uint8_t>(value)) {
+                if (!IsLosslessL2Byte(value)) {
                     return false;
                 }
                 bytes[i] = static_cast<uint8_t>(value);

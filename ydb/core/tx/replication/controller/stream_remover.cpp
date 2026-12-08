@@ -11,6 +11,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
 #include <util/generic/algorithm.h>
+#include <util/string/cast.h>
 
 #include <optional>
 
@@ -49,10 +50,15 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 0,
                 ProxyGeneration);
             break;
-        case TReplication::ETargetKind::Topic:
-            Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath,
-                NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(StreamName)), 0, ProxyGeneration);
+        case TReplication::ETargetKind::Topic: {
+            NYdb::NTopic::TAlterTopicSettings settings;
+            settings.AppendDropConsumers(StreamName);
+            if (!ConsumerReplicationId.empty()) {
+                settings.BeginAlterAttributes().Add("_ydb_replication_consumer_id", ConsumerReplicationId);
+            }
+            Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath, settings), 0, ProxyGeneration);
             break;
+        }
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("Unreachable");
         }
@@ -230,7 +236,7 @@ public:
             ui64 tid,
             TReplication::ETargetKind kind,
             const TString& srcPath,
-            const TString& streamName)
+            const TString& streamName, const TString& consumerReplicationId)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -238,6 +244,7 @@ public:
         , Kind(kind)
         , SrcPath(srcPath)
         , StreamName(streamName)
+        , ConsumerReplicationId(consumerReplicationId)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -272,6 +279,7 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
+    const TString ConsumerReplicationId;
     TString ChildPath;
     std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
@@ -283,19 +291,23 @@ private:
 IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
+    // Use the persisted replication path and target ids; no separately stored id is needed.
+    const TString consumerReplicationId = target->GetKind() == TReplication::ETargetKind::Topic
+        ? replication->GetPathId().ToString() + ":" + ToString(target->GetId())
+        : TString();
     auto srcPath = target->GetSrcPath();
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
+        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), consumerReplicationId);
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName)
+        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& consumerReplicationId)
 {
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName);
+    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, consumerReplicationId);
 }
 
 }

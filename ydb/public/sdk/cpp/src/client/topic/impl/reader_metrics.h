@@ -86,6 +86,7 @@ public:
         virtual void Release() noexcept = 0;
 
         std::atomic<bool> Dirty = false;
+        bool RegistrationFailed = false; // export thread: a registration threw during the current visit
         TNode* NextDirty = nullptr; // link in Owner's stack of marked nodes
         TNode* NextNode = nullptr; // link in Owner's list of all nodes; fixed once the node is listed
     };

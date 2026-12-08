@@ -547,24 +547,23 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(requests.at(DeliveredMessagesMetric), 1);
     }
 
-    Y_UNIT_TEST(RegistrationThrownOnTheLastUnitIsRepeatedNextCycle) {
+    Y_UNIT_TEST(ThrownRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderState state(registry, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
         auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
-        int requests = 0;
-        size_t finalVisitsAtRetry = 0;
+        int cycleRequests = 0;
         registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
             -> std::shared_ptr<NMetrics::ICounter>
         {
-            if (++requests == 1) {
+            if (!node.Final && ++cycleRequests == 1) {
                 thrown.SetValue();
                 throw std::runtime_error("registration failed");
             }
-            finalVisitsAtRetry = node.Final;
             return counter;
         };
+        topic->ReceivedMessages.Add(1);
         topic->DeliveredMessages.Add(1);
         node.MarkDirty(); // marked last: visited first, it leaves the topic one unit
         state.Exporter->Start();
@@ -572,8 +571,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
         state.Exporter->Stop();
 
-        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
-        UNIT_ASSERT_VALUES_EQUAL(finalVisitsAtRetry, 1u); // repeated by the last pass, not later in the first cycle
+        // The throw spent the only unit: the cycle neither repeats it nor registers DeliveredMessages.
+        UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
     }
 
     Y_UNIT_TEST(FailedAddDropsTheDeltaInFlight) {

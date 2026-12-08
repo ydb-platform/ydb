@@ -132,6 +132,7 @@ TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
         TNode& node = *Taken;
         Taken = node.NextDirty; // before Dirty is cleared: a hook may link the node again at once
         node.Dirty.store(false);
+        node.RegistrationFailed = false;
         bool done = false;
         try {
             done = node.Export(budget, final);
@@ -139,7 +140,7 @@ TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
             // The node keeps what it has not published.
         }
         if (!done && !node.Dirty.exchange(true)) {
-            if (budget) {
+            if (node.RegistrationFailed || budget) {
                 PushDirty(node); // the registry refused: next cycle
             } else {
                 node.NextDirty = Taken; // out of budget: next turn of this cycle
@@ -197,8 +198,7 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         if (!budget) {
             return false;
         }
-        // No unit of its own: the Add below pays for both calls, so a throw leaves the budget to the
-        // caller, which then retries this node next cycle, not in this one.
+        --budget;
         try {
             counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));
@@ -206,8 +206,10 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         } catch (...) {
             if (final) {
                 counter.Pending.store(0); // never published, and no later pass will retry
+            } else {
+                RegistrationFailed = true; // transient: the delta stays pending, the node waits for the next cycle
             }
-            return final; // transient: the delta stays pending for the next cycle
+            return final;
         }
     }
     if (counter.Refused) {

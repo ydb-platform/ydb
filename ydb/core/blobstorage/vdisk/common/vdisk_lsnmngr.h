@@ -51,6 +51,12 @@ namespace NKikimr {
             AtomicSet(ConfirmedLsn, lsn);
         }
 
+        // Called on the allocation mailbox. Include records still waiting for the logger.
+        ui64 GetLastAllocated() {
+            TGuard<TSerializableAccessChecker> guard(WriteLock);
+            return InFly.Empty() ? GetConfirmed() : InFly.Back().Last;
+        }
+
         // returned confirmed, i.e. already committed lsn
         ui64 GetConfirmed() const {
             return static_cast<ui64>(AtomicGet(ConfirmedLsn));
@@ -221,6 +227,10 @@ namespace NKikimr {
         // hull confirmed lsn
         ui64 GetConfirmedLsnForHull() const {
             return AllocForHull->GetConfirmed();
+        }
+
+        ui64 GetLastAllocatedLsnForSyncLog() const {
+            return AllocForSyncLog->GetLastAllocated();
         }
 
         // synclog confirmed lsn

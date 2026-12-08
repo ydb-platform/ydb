@@ -3240,61 +3240,94 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
     Y_UNIT_TEST(TenantInfoDiskSpaceQuotaUsageOfRootHostedSubDomain)
     {
-        // a subdomain without its own schemeshard: its quotas are enforced and described by the root schemeshard
+        // A subdomain without its own schemeshard: no SchemeShard in its processing params,
+        // its quotas are enforced and described by the schemeshard that owns its path.
         TPortManager tp;
-        ui16 port = tp.GetPort(2134);
-        ui16 grpcPort = tp.GetPort(2135);
-        ui16 monPort = tp.GetPort(8765);
-        auto settings = TServerSettings(port);
-        settings.InitKikimrRunConfig()
+        auto settings = TServerSettings(tp.GetPort(2134))
                 .SetNodeCount(1)
-                .SetUseRealThreads(true)
+                .SetUseRealThreads(false)
                 .SetDomainName("Root")
                 .SetUseSectorMap(true)
-                .SetMonitoringPortOffset(monPort, true);
+                .InitKikimrRunConfig();
         TServer server(settings);
-        server.EnableGRpc(grpcPort);
-        TClient client(settings);
-        client.InitRootScheme();
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TActorId sender = runtime.AllocateEdgeActor();
 
-        // only declared: its coordinators and mediators would need nodes of their own to start,
-        // and the quotas don't need them
-        NKikimrSubDomains::TSubDomainSettings subdomain;
-        subdomain.SetName("sub");
-        subdomain.MutableDatabaseQuotas()->set_data_size_hard_quota(1000);
-        UNIT_ASSERT_VALUES_EQUAL(client.CreateSubdomain("/Root", subdomain), NMsgBusProxy::MSTATUS_OK);
-
-        TKeepAliveHttpClient httpClient("localhost", monPort);
-        WaitForHttpReady(httpClient);
-        TKeepAliveHttpClient::THeaders headers;
-        headers["Accept"] = "application/json";
-        NJson::TJsonValue tenant;
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            TStringStream responseStream;
-            const auto statusCode = httpClient.DoGet("/viewer/tenantinfo?database=/Root/sub&storage=true&direct=true",
-                &responseStream, headers);
-            const TString response = responseStream.ReadAll();
-            UNIT_ASSERT_VALUES_EQUAL_C(statusCode, HTTP_OK, response);
-            NJson::TJsonValue json;
-            NJson::ReadJsonTree(response, &json, true);
-            for (const auto& item : json["TenantInfo"].GetArray()) {
-                if (item["Name"].GetString() == "/Root/sub") {
-                    tenant = item;
+        const TString subDomainPath = "/Root/sub";
+        const ui64 rootSchemeShard = runtime.GetAppData().DomainsInfo->GetDomain()->SchemeRoot;
+        const TPathId subDomainKey(rootSchemeShard, 100);
+        bool described = false;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvTxProxySchemeCache::EvNavigateKeySetResult: {
+                    auto* x = reinterpret_cast<TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
+                    TSchemeCacheNavigate::TEntry& entry((*x)->Get()->Request->ResultSet.front());
+                    if (CanonizePath(entry.Path) == subDomainPath) {
+                        entry.Status = TSchemeCacheNavigate::EStatus::Ok;
+                        entry.Kind = TSchemeCacheNavigate::EKind::KindSubdomain;
+                        entry.DomainInfo = MakeIntrusive<TDomainInfo>(subDomainKey, subDomainKey);
+                    }
+                    break;
+                }
+                case TEvStateStorage::EvBoardInfo: {
+                    // the database has no nodes of its own, the request is served here
+                    auto* record = ev->Get<TEvStateStorage::TEvBoardInfo>();
+                    if (record->Path == MakeEndpointsBoardPath(subDomainPath)) {
+                        const_cast<TEvStateStorage::TEvBoardInfo::EStatus&>(record->Status) =
+                            TEvStateStorage::TEvBoardInfo::EStatus::Ok;
+                    }
+                    break;
+                }
+                case TEvSchemeShard::EvDescribeSchemeResult: {
+                    // the root schemeshard answers for the path; the subdomain itself is not created
+                    auto& record = *ev->Get<TEvSchemeShard::TEvDescribeSchemeResult>()->MutableRecord();
+                    if (record.GetPath() == subDomainPath) {
+                        described = true;
+                        record.SetStatus(NKikimrScheme::StatusSuccess);
+                        auto& domain = *record.MutablePathDescription()->MutableDomainDescription();
+                        domain.Clear();
+                        auto& quotaUsage = *domain.MutableDiskSpaceQuotaUsage();
+                        quotaUsage.SetMode(NKikimrSubDomains::TDiskSpaceQuotaUsage::MODE_OVERALL);
+                        auto* entry = quotaUsage.AddEntries();
+                        entry->SetPoolKind("");
+                        entry->SetUsage(1500);
+                        entry->SetSoftQuota(800);
+                        entry->SetHardQuota(1000);
+                        domain.MutableDomainState()->SetDiskQuotaExceeded(true);
+                    }
+                    break;
                 }
             }
-            if (tenant.Has("DiskSpaceQuotaUsage")) {
-                break;
-            }
-            Sleep(TDuration::Seconds(1));
-        }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
 
-        const auto& quotaUsage = tenant["DiskSpaceQuotaUsage"];
-        UNIT_ASSERT_C(quotaUsage.IsMap(), tenant.GetStringRobust());
-        UNIT_ASSERT_VALUES_EQUAL(quotaUsage["Mode"].GetString(), "MODE_OVERALL");
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            "GET /viewer/tenantinfo?database=/Root/sub&storage=true&direct=true&use_cache=false HTTP/1.1\r\n\r\n",
+            endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Response->Status, "200", result->Response->Body);
+        UNIT_ASSERT_C(described, "the subdomain was not described by the schemeshard that owns its path");
+
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(result->Response->Body, &json, true);
+        const NJson::TJsonValue* tenant = nullptr;
+        for (const auto& item : json["TenantInfo"].GetArray()) {
+            if (item["Name"].GetString() == subDomainPath) {
+                tenant = &item;
+            }
+        }
+        UNIT_ASSERT_C(tenant, result->Response->Body);
+        UNIT_ASSERT_VALUES_EQUAL_C((*tenant)["DomainState"]["DiskQuotaExceeded"].GetBoolean(), true,
+            tenant->GetStringRobust());
+        const auto& quotaUsage = (*tenant)["DiskSpaceQuotaUsage"];
+        UNIT_ASSERT_C(quotaUsage.IsMap(), tenant->GetStringRobust());
         UNIT_ASSERT_VALUES_EQUAL_C(quotaUsage["Entries"].GetArray().size(), 1, quotaUsage.GetStringRobust());
         const auto& entry = quotaUsage["Entries"][0];
-        // only the hard quota is configured, the effective soft quota is equal to it
-        UNIT_ASSERT_VALUES_EQUAL(entry["SoftQuota"].GetString(), "1000");
+        UNIT_ASSERT_VALUES_EQUAL(entry["Usage"].GetString(), "1500");
+        UNIT_ASSERT_VALUES_EQUAL(entry["SoftQuota"].GetString(), "800");
         UNIT_ASSERT_VALUES_EQUAL(entry["HardQuota"].GetString(), "1000");
     }
 

@@ -60,7 +60,7 @@ namespace {
             Table.Rooms[ColdTier].Main = 5;
             Table.Rooms[ColdTier].Outer = 6;
             Table.Rooms[ColdTier].Blobs = {7, 8};
-            auto& cold = Table.Families[ColdTier];
+            auto& cold = Table.Families[ColdTier] = TScheme::TFamily(true);
             cold.Room = ColdTier;
             cold.Codec = NPage::ECodec::LZ4;
             cold.Small = 64;
@@ -69,7 +69,8 @@ namespace {
             Table.Rooms[ArchiveTier].Main = 9;
             Table.Rooms[ArchiveTier].Outer = 10;
             Table.Rooms[ArchiveTier].Blobs = {11};
-            Table.Families[ArchiveTier].Room = ArchiveTier;
+            auto& archive = Table.Families[ArchiveTier] = TScheme::TFamily(true);
+            archive.Room = ArchiveTier;
 
             auto policy = NLocalDb::CreateDefaultUserTablePolicy();
             policy->Generations[1].TierId = ColdTier;
@@ -832,18 +833,19 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
 
             const auto& output = conf.Outputs[1];
             UNIT_ASSERT_VALUES_EQUAL(output.TierId, TOutputConfigFixture::ColdTier);
-            UNIT_ASSERT(output.Layout.Layout.SeparateDescriptorCollection);
+            UNIT_ASSERT(!output.Layout.Layout.SeparateDescriptorCollection);
             UNIT_ASSERT(!output.Layout.Layout.KeyIndexInDescriptor);
             UNIT_ASSERT(!output.Layout.Layout.GroupIndexesInDescriptor);
             const TPartSlots slots(output.Layout.Groups.size(), output.Layout.Layout);
             UNIT_ASSERT_VALUES_EQUAL(output.Writer.Groups.size(), slots.SlotsCount());
+            const auto leadingDataSlot = slots.DataSlot(NPage::TGroupId(0));
+            UNIT_ASSERT_VALUES_EQUAL(leadingDataSlot, slots.DescriptorSlot());
             const auto channel = env.Table.Rooms.at(TScheme::DefaultRoom).Main;
             UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[slots.DescriptorSlot()].Channel), ui32(channel));
             for (ui32 group = 0; group < output.Layout.Groups.size(); ++group) {
                 const NPage::TGroupId groupId(group);
                 const auto dataSlot = slots.DataSlot(groupId);
-                UNIT_ASSERT_UNEQUAL(dataSlot, slots.DescriptorSlot());
-                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), dataSlot);
+                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), leadingDataSlot);
                 UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[dataSlot].Channel), ui32(channel));
             }
 

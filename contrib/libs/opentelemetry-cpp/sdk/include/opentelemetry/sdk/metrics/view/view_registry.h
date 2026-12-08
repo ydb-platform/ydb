@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "opentelemetry/nostd/function_ref.h"
@@ -34,6 +35,9 @@ struct RegisteredView
 class ViewRegistry
 {
 public:
+  // FindViews uses a stable snapshot and does not hold a lock while invoking callbacks.
+  static constexpr bool kSupportsConcurrentAddView = true;
+
   ViewRegistry() = default;
 
   ViewRegistry(const ViewRegistry &)            = delete;
@@ -53,7 +57,9 @@ public:
       nostd::function_ref<bool(const View &)> callback) const;
 
 private:
-  std::vector<std::unique_ptr<RegisteredView>> registered_views_;
+  using RegisteredViews = std::vector<std::shared_ptr<const RegisteredView>>;
+  mutable std::mutex views_lock_;
+  std::shared_ptr<RegisteredViews> registered_views_ = std::make_shared<RegisteredViews>();
 
   static bool MatchMeter(
       opentelemetry::sdk::metrics::MeterSelector *selector,

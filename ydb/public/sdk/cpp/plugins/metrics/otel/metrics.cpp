@@ -1,16 +1,21 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/open_telemetry/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_buffer.h>
 
 #include <opentelemetry/common/key_value_iterable_view.h>
 #include <opentelemetry/context/runtime_context.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
 #include <opentelemetry/metrics/sync_instruments.h>
+#include <opentelemetry/sdk/metrics/instrument_metadata_validator.h>
 #include <opentelemetry/sdk/metrics/meter_context.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
+#include <opentelemetry/sdk/metrics/view/view_registry.h>
 
+#include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -24,7 +29,7 @@ common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) {
     return common::KeyValueIterableView<TLabels>(labels);
 }
 
-class TOtelCounter : public ICounter {
+class TOtelCounter : public IBulkCounter, public NObservability::IWriterCounter {
 public:
     TOtelCounter(nostd::shared_ptr<metrics::Counter<uint64_t>> counter, const TLabels& labels)
         : Counter_(std::move(counter))
@@ -32,17 +37,24 @@ public:
     {}
 
     void Inc() override {
-        Counter_->Add(1, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+        Record(1);
     }
 
     void Add(std::uint64_t delta) override {
-        if (delta == 0) {
-            return;
+        if (delta != 0) {
+            Record(delta);
         }
-        Counter_->Add(delta, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+    }
+
+    void ObserveInitialZero() override {
+        Record(0);
     }
 
 private:
+    void Record(std::uint64_t delta) {
+        Counter_->Add(delta, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+    }
+
     nostd::shared_ptr<metrics::Counter<uint64_t>> Counter_;
     TLabels Labels_;
 };
@@ -106,10 +118,85 @@ private:
     TLabels Labels_;
 };
 
-class TOtelMetricRegistry : public IMetricRegistry {
+template <typename T>
+concept CSupportsConcurrentAddView = requires {
+    requires T::kSupportsConcurrentAddView;
+};
+
+// Stock SDKs without ViewRegistry snapshots must exclude AddView while
+// creating instruments. A waiting AddView must not block a nested Create
+// from a callback of an admitted reader.
+class TLegacyMeterRegistration {
+public:
+    void lock_shared() {
+        std::unique_lock lock(Mutex);
+        Changed.wait(lock, [&] { return !AddingView; });
+        ++Readers;
+    }
+
+    void unlock_shared() {
+        const std::lock_guard lock(Mutex);
+        if (--Readers == 0) {
+            Changed.notify_all();
+        }
+    }
+
+    void lock() {
+        std::unique_lock lock(Mutex);
+        Changed.wait(lock, [&] { return Readers == 0 && !AddingView; });
+        AddingView = true;
+    }
+
+    void unlock() {
+        const std::lock_guard lock(Mutex);
+        AddingView = false;
+        Changed.notify_all();
+    }
+
+private:
+    std::mutex Mutex;
+    std::condition_variable Changed;
+    std::size_t Readers = 0;
+    bool AddingView = false;
+};
+
+std::shared_ptr<TLegacyMeterRegistration> GetLegacyMeterRegistration(metrics::MeterProvider* provider) {
+    if constexpr (CSupportsConcurrentAddView<sdk::metrics::ViewRegistry>) {
+        return {};
+    }
+    auto* sdkProvider = dynamic_cast<sdk::metrics::MeterProvider*>(provider);
+    if (!sdkProvider) {
+        return {};
+    }
+
+    struct TRegistrationLocks {
+        std::mutex Mutex;
+        std::unordered_map<sdk::metrics::MeterProvider*, std::weak_ptr<TLegacyMeterRegistration>> ByProvider;
+    };
+    // Detached export lanes can still create adapters during static teardown.
+    static auto* const locks = new TRegistrationLocks;
+    const std::lock_guard lock(locks->Mutex);
+    if (const auto it = locks->ByProvider.find(sdkProvider); it != locks->ByProvider.end()) {
+        if (auto existing = it->second.lock()) {
+            return existing;
+        }
+    }
+    std::erase_if(locks->ByProvider, [](const auto& entry) { return entry.second.expired(); });
+    auto registration = std::make_shared<TLegacyMeterRegistration>();
+    locks->ByProvider.emplace(sdkProvider, registration);
+    return registration;
+}
+
+bool HasValidInstrumentMetadata(const std::string& name, const std::string& description, const std::string& unit) {
+    const sdk::metrics::InstrumentMetaDataValidator validator;
+    return validator.ValidateName(name) && validator.ValidateUnit(unit) && validator.ValidateDescription(description);
+}
+
+class TOtelMetricRegistry : public IMetricRegistry, public NObservability::IWriterCounterRegistry {
 public:
     TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider)
         : MeterProvider_(std::move(meterProvider))
+        , LegacyRegistration_(GetLegacyMeterRegistration(MeterProvider_.get()))
         , Meter_(MeterProvider_->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver()))
     {}
 
@@ -122,10 +209,16 @@ public:
         std::lock_guard lock(WrappersLock_);
         auto& cached = Counters_[key];
         if (!cached) {
-            auto counter = Meter_->CreateUInt64Counter(name, description, unit);
-            cached = std::make_shared<TOtelCounter>(std::move(counter), labels);
+            cached = CreateCounter(name, labels, description, unit);
         }
         return cached;
+    }
+
+    std::shared_ptr<ICounter> WriterCounter(
+        const std::string& name, const TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return CreateCounter(name, labels, description, unit);
     }
 
     std::shared_ptr<IGauge> Gauge(const std::string& name
@@ -137,6 +230,7 @@ public:
         std::lock_guard lock(WrappersLock_);
         auto& cached = Gauges_[key];
         if (!cached) {
+            const auto registration = LockLegacyMeterRegistration(name, description, unit);
             auto counter = Meter_->CreateDoubleUpDownCounter(name, description, unit);
             cached = std::make_shared<TOtelUpDownCounterGauge>(std::move(counter), labels);
         }
@@ -149,18 +243,42 @@ public:
         , const std::string& description
         , const std::string& unit
     ) override {
-        ConfigureHistogramBuckets(name, unit, buckets);
+        if (!buckets.empty() && HasValidInstrumentMetadata(name, description, unit)) {
+            // A cache hit can supply the first View for future instruments.
+            // A stock AddView can wait for active registrations, so configure it outside the cache lock.
+            ConfigureHistogramBuckets(name, unit, buckets);
+        }
         auto key = MakeKey(name, labels);
         std::lock_guard lock(WrappersLock_);
         auto& cached = Histograms_[key];
         if (!cached) {
+            const auto registration = LockLegacyMeterRegistration(name, description, unit);
             auto histogram = Meter_->CreateDoubleHistogram(name, description, unit);
             cached = std::make_shared<TOtelHistogram>(std::move(histogram), labels);
         }
         return cached;
     }
 
+protected:
+    std::shared_lock<TLegacyMeterRegistration> LockLegacyMeterRegistration(
+        const std::string& name, const std::string& description, const std::string& unit) const
+    {
+        // Invalid metadata is diagnosed before accessing the ViewRegistry.
+        if (!LegacyRegistration_ || !HasValidInstrumentMetadata(name, description, unit)) {
+            return {};
+        }
+        return std::shared_lock(*LegacyRegistration_);
+    }
+
 private:
+    std::shared_ptr<ICounter> CreateCounter(
+        const std::string& name, const TLabels& labels, const std::string& description, const std::string& unit)
+    {
+        const auto registration = LockLegacyMeterRegistration(name, description, unit);
+        auto counter = Meter_->CreateUInt64Counter(name, description, unit);
+        return std::make_shared<TOtelCounter>(std::move(counter), labels);
+    }
+
     static std::string MakeKey(const std::string& name, const TLabels& labels) {
         std::string key;
         key.reserve(name.size() + labels.size() * 24);
@@ -176,18 +294,14 @@ private:
     }
 
     void ConfigureHistogramBuckets(const std::string& name, const std::string& unit, const std::vector<double>& buckets) {
-        if (buckets.empty()) {
-            return;
-        }
-
         auto* sdkProvider = dynamic_cast<sdk::metrics::MeterProvider*>(MeterProvider_.get());
         if (!sdkProvider) {
             return;
         }
 
         {
-            std::lock_guard lock(HistogramViewsLock_);
-            if (!HistogramViews_.insert(name).second) {
+            const std::lock_guard lock(HistogramViewsLock_);
+            if (HistogramViews_.contains(name)) {
                 return;
             }
         }
@@ -213,13 +327,19 @@ private:
             histogramConfig
         );
 
-        sdkProvider->AddView(std::move(selector), std::move(meterSelector), std::move(view));
+        const auto registration = LegacyRegistration_ ? std::unique_lock(*LegacyRegistration_)
+                                                       : std::unique_lock<TLegacyMeterRegistration>{};
+        const std::lock_guard lock(HistogramViewsLock_);
+        if (HistogramViews_.insert(name).second) {
+            sdkProvider->AddView(std::move(selector), std::move(meterSelector), std::move(view));
+        }
     }
 
     nostd::shared_ptr<metrics::MeterProvider> MeterProvider_;
+    const std::shared_ptr<TLegacyMeterRegistration> LegacyRegistration_;
     nostd::shared_ptr<metrics::Meter> Meter_;
-    std::mutex HistogramViewsLock_;
     std::unordered_set<std::string> HistogramViews_;
+    std::mutex HistogramViewsLock_;
     std::mutex WrappersLock_;
     std::unordered_map<std::string, std::shared_ptr<ICounter>> Counters_;
     std::unordered_map<std::string, std::shared_ptr<IGauge>> Gauges_;

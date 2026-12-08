@@ -15,6 +15,7 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    library/cpp/logger
     library/cpp/testing/common
     ydb/library/persqueue
     ydb/public/api/grpc
@@ -45,6 +46,7 @@ SRCS(
     write_session_connect_ut.cpp
     write_session_flush_ut.cpp
     write_session_size_ut.cpp
+    writer_metrics_ut.cpp
 )
 
 RESOURCE(

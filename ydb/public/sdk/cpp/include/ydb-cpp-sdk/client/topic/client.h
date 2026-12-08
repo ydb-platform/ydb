@@ -62,6 +62,19 @@ public:
     //! Create write session.
     std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings);
 
+    //! Wait up to timeout for SDK export attempts for Writer updates already queued by this client.
+    //! Call after closing Writers and before flushing or shutting down the metric provider. The SDK
+    //! retries failed registrations while this client is alive. Client destruction allows a bounded
+    //! best-effort drain. The metric provider controls collection and delivery.
+    //! A throwing backend update may have applied some or all of that call; the SDK skips replay
+    //! of that call and continues sending updates it has yet to attempt. A true result means the
+    //! export attempts finished. False means work was still pending at the deadline. Zero timeout
+    //! and calls from this client's Writer export callbacks check without waiting. Concurrent
+    //! submissions can be coalesced with the updates being flushed. A closed Producer can still have
+    //! an unresolved partition recovery attempt. If its recovery worker is destroyed before the next
+    //! attempt starts, the resulting stop is queued at destruction and can arrive after an earlier flush.
+    [[nodiscard]] bool FlushWriterMetrics(TDuration timeout) const;
+
     // Commit offset
     TAsyncStatus CommitOffset(const std::string& path, uint64_t partitionId, const std::string& consumerName, uint64_t offset,
         const TCommitOffsetSettings& settings = {});

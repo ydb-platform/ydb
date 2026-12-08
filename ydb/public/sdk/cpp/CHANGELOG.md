@@ -1,3 +1,7 @@
+* Added `TWriteSessionSettings::WriterName` to enable admission, acknowledgement and session error counters for write sessions and producers created through `NTopic::TTopicClient` when a driver metric registry is configured. Writer counters are exported asynchronously. Metric backends can implement the optional `NMetrics::IBulkCounter` interface to apply a counter delta in one operation.
+
+* Added `TTopicClient::FlushWriterMetrics(timeout)` to wait for queued Writer metric export after closing writers and before flushing or shutting down the metric provider. It returns false when export work is still pending at the deadline, including during metric registration retries. A true result means the SDK has finished the export attempts. The provider controls collection and delivery.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.

@@ -76,6 +76,11 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Path of topic to write.
     FLUENT_SETTING(std::string, Path);
 
+    //! Stable user-defined name for this writer in metrics. Give concurrently active writers distinct names.
+    //! A nonempty name and a driver metric registry enable metrics for write sessions and producers
+    //! created through NTopic::TTopicClient. This setting has no effect on federated write sessions.
+    FLUENT_SETTING(std::string, WriterName);
+
     //! ProducerId (aka SourceId) to use.
     FLUENT_SETTING(std::string, ProducerId);
 

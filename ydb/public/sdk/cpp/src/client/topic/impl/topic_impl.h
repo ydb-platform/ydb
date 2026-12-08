@@ -15,7 +15,14 @@
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <google/protobuf/util/time_util.h>
 
+#include <atomic>
+#include <mutex>
+
 namespace NYdb::inline Dev::NTopic {
+class TWriteSession;
+class TWriterMetrics;
+class TWriterMetricsExecutor;
+
 struct TOffsetsRange {
     ui64 Start;
     ui64 End;
@@ -361,8 +368,17 @@ public:
         return std::make_shared<TTypedProducer<T>>(producer);
     }
 
-    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings, bool closeOnInactivePartition = false);
+    std::shared_ptr<IWriteSession> CreateWriteSession(const TWriteSessionSettings& settings);
+    std::shared_ptr<TWriterMetrics> CreateWriterMetrics(const TWriteSessionSettings& settings) noexcept;
+    bool FlushWriterMetrics(TDuration timeout) const;
+    std::shared_ptr<TWriteSession> CreateProducerWriteSession(const TWriteSessionSettings& settings,
+        bool closeOnInactivePartition, std::shared_ptr<TWriterMetrics> writerMetrics);
 
+private:
+    std::shared_ptr<TWriteSession> CreateWriteSessionImpl(const TWriteSessionSettings& settings,
+        bool closeOnInactivePartition, std::shared_ptr<TWriterMetrics> writerMetrics, bool producerSubsession);
+
+public:
     using IReadSessionConnectionProcessorFactory =
         ISessionConnectionProcessorFactory<Ydb::Topic::StreamReadMessage::FromClient,
                                            Ydb::Topic::StreamReadMessage::FromServer>;
@@ -388,6 +404,8 @@ public:
 private:
     const TTopicClientSettings Settings;
     TAdaptiveLock Lock;
+    std::once_flag WriterMetricsExecutorInit;
+    std::shared_ptr<TWriterMetricsExecutor> WriterMetricsExecutor;
 };
 
 } // namespace NYdb::NTopic

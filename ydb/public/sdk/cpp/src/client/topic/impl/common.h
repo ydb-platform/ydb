@@ -325,6 +325,22 @@ struct ISessionConnectionProcessorFactory {
         // Params for delay before reconnect and its cancellation.
         TDuration connectDelay = TDuration::Zero(),
         NYdbGrpc::IQueueClientContextPtr connectDelayOperationContext = nullptr) = 0;
+
+    virtual void CreateTrackedProcessor(
+        TConnectedCallback callback,
+        const TRpcRequestSettings& requestSettings,
+        NYdbGrpc::IQueueClientContextPtr connectContext,
+        TDuration connectTimeout,
+        NYdbGrpc::IQueueClientContextPtr connectTimeoutContext,
+        TConnectTimeoutCallback connectTimeoutCallback,
+        TDuration connectDelay,
+        NYdbGrpc::IQueueClientContextPtr connectDelayOperationContext,
+        std::shared_ptr<NYdbGrpc::TRequestStart>)
+    {
+        CreateProcessor(std::move(callback), requestSettings, std::move(connectContext), connectTimeout,
+            std::move(connectTimeoutContext), std::move(connectTimeoutCallback), connectDelay,
+            std::move(connectDelayOperationContext));
+    }
 };
 
 template <class TService, class TRequest, class TResponse>
@@ -355,6 +371,22 @@ public:
         TDuration connectDelay,
         NYdbGrpc::IQueueClientContextPtr connectDelayOperationContext) override
     {
+        CreateTrackedProcessor(std::move(callback), requestSettings, std::move(connectContext), connectTimeout,
+            std::move(connectTimeoutContext), std::move(connectTimeoutCallback), connectDelay,
+            std::move(connectDelayOperationContext), {});
+    }
+
+    void CreateTrackedProcessor(
+        TConnectedCallback callback,
+        const TRpcRequestSettings& requestSettings,
+        NYdbGrpc::IQueueClientContextPtr connectContext,
+        TDuration connectTimeout,
+        NYdbGrpc::IQueueClientContextPtr connectTimeoutContext,
+        TConnectTimeoutCallback connectTimeoutCallback,
+        TDuration connectDelay,
+        NYdbGrpc::IQueueClientContextPtr connectDelayOperationContext,
+        std::shared_ptr<NYdbGrpc::TRequestStart> start) override
+    {
         Y_ASSERT(connectContext);
         Y_ASSERT(connectTimeoutContext);
         Y_ASSERT((connectDelay == TDuration::Zero()) == !connectDelayOperationContext);
@@ -364,7 +396,8 @@ public:
                     std::move(connectContext),
                     connectTimeout,
                     std::move(connectTimeoutContext),
-                    std::move(connectTimeoutCallback));
+                    std::move(connectTimeoutCallback),
+                    std::move(start));
         } else {
             auto connect = [
                 weakThis = this->weak_from_this(),
@@ -391,15 +424,16 @@ public:
                         std::move(connectContext),
                         connectTimeout,
                         std::move(connectTimeoutContext),
-                        std::move(connectTimeoutCallback)
-                    );
+                        std::move(connectTimeoutCallback),
+                        {});
                 }
             };
 
             Connections->ScheduleCallback(
                 connectDelay,
                 std::move(connect),
-                std::move(connectDelayOperationContext)
+                std::move(connectDelayOperationContext),
+                start
             );
         }
     }
@@ -411,14 +445,17 @@ private:
         NYdbGrpc::IQueueClientContextPtr connectContext,
         TDuration connectTimeout,
         NYdbGrpc::IQueueClientContextPtr connectTimeoutContext,
-        TConnectTimeoutCallback connectTimeoutCallback)
+        TConnectTimeoutCallback connectTimeoutCallback,
+        std::shared_ptr<NYdbGrpc::TRequestStart> start)
     {
         Connections->StartBidirectionalStream<TService, TRequest, TResponse>(
             std::move(callback),
             Rpc,
             DbDriverState,
             requestSettings,
-            std::move(connectContext)
+            std::move(connectContext),
+            {},
+            std::move(start)
         );
 
         Connections->ScheduleCallback(

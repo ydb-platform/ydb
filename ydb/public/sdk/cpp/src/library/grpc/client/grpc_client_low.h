@@ -148,6 +148,15 @@ public:
     //! Returns true if context has been cancelled
     virtual bool IsCancelled() const = 0;
 
+    //! Submits an internal transport operation while the context is live.
+    virtual bool TrySubmit(const std::function<void()>& operation) {
+        if (IsCancelled()) {
+            return false;
+        }
+        operation();
+        return true;
+    }
+
     //! Tries to cancel context, calling all registered callbacks
     virtual bool Cancel() = 0;
 
@@ -164,6 +173,38 @@ public:
     void SubscribeStop(std::function<void()> callback) {
         SubscribeCancel(std::move(callback));
     }
+};
+
+// Optional acknowledgement that a transport operation was actually submitted.
+// Set Accepted before its completion callback can run. Notify outside transport locks.
+class TRequestStart {
+public:
+    bool TrySubmit(IQueueClientContext& context, const std::function<void()>& operation) {
+        const std::lock_guard lock(Mutex);
+        if (Accepted || Finalized) {
+            return Accepted;
+        }
+        Accepted = context.TrySubmit(operation);
+        return Accepted;
+    }
+
+    bool IsAccepted() const {
+        const std::lock_guard lock(Mutex);
+        return Accepted;
+    }
+
+    bool Finalize() {
+        const std::lock_guard lock(Mutex);
+        Finalized = true;
+        return Accepted;
+    }
+
+    std::function<void()> Notify;
+
+private:
+    mutable std::mutex Mutex;
+    bool Accepted = false;
+    bool Finalized = false;
 };
 
 // Represents grpc status and error message string
@@ -1157,7 +1198,8 @@ private:
     template<typename> friend class TServiceConnection;
     friend struct TStreamRequestReadWriteProcessorTestAccess;
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
+    void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider,
+               const std::shared_ptr<TRequestStart>& start = {}) {
         InitCallbackGuard(provider);
         auto context = provider->CreateContext();
         if (!context) {
@@ -1169,15 +1211,25 @@ private:
             return;
         }
 
+        bool accepted;
         {
             std::unique_lock<std::mutex> guard(Mutex);
             LocalContext = context;
-            Stream = (stub.*asyncRequest)(&Context, context->CompletionQueue(), OnConnectedTag.Prepare());
+            const auto submit = [&] {
+                Stream = (stub.*asyncRequest)(&Context, context->CompletionQueue(), OnConnectedTag.Prepare());
+            };
+            accepted = start && start->TrySubmit(*context, submit);
+            if (!accepted) {
+                submit();
+            }
         }
 
         context->SubscribeStop([self = TPtr(this)] {
             self->Cancel();
         });
+        if (accepted) {
+            start->Notify();
+        }
     }
 
 private:
@@ -1476,11 +1528,12 @@ public:
     void DoStreamRequest(TStreamConnectedCallback<TRequest, TResponse> callback,
                          typename TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>::TAsyncRequest asyncRequest,
                          const TCallMeta& metas = { },
-                         IQueueClientContextProvider* provider = nullptr)
+                         IQueueClientContextProvider* provider = nullptr,
+                         const std::shared_ptr<TRequestStart>& start = {})
     {
         auto processor = MakeIntrusive<TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, std::move(asyncRequest), provider ? provider : Provider_);
+        processor->Start(*Stub_, std::move(asyncRequest), provider ? provider : Provider_, start);
     }
 
     /*

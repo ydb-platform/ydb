@@ -31,8 +31,11 @@ TWriteSession::TWriteSession(
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
     TDbDriverStatePtr dbDriverState,
-    bool closeOnInactivePartition)
-    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition)
+    bool closeOnInactivePartition,
+    std::shared_ptr<TWriterMetrics> writerMetrics,
+    bool producerSubsession)
+    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition,
+          std::move(writerMetrics), producerSubsession)
 {
 }
 
@@ -50,6 +53,13 @@ std::optional<TWriteSessionEvent::TEvent> TWriteSession::GetEvent(bool block) {
 
 std::vector<TWriteSessionEvent::TEvent> TWriteSession::GetEvents(bool block, std::optional<size_t> maxEventsCount) {
     return TryGetImpl()->EventsQueue->GetEvents(block, maxEventsCount);
+}
+
+bool TWriteSession::IsDeferredPublicationRejected() {
+    if (auto impl = TryGetImpl()) {
+        return impl->IsDeferredPublicationRejected();
+    }
+    return false;
 }
 
 NThreading::TFuture<void> TWriteSession::WaitEvent() {
@@ -101,6 +111,11 @@ void TWriteSession::Write(TContinuationToken&& token, TWriteMessage&& message,
     TryGetImpl()->WriteInternal(std::move(token), std::move(message));
 }
 
+void TWriteSession::WriteFromProducer(TContinuationToken&& token, TWriteMessage&& message,
+                                      TWriterMessageMetricsPtr messageMetrics) {
+    TryGetImpl()->WriteInternal(std::move(token), std::move(message), std::move(messageMetrics));
+}
+
 bool TWriteSession::Close(TDuration closeTimeout) {
     return TryGetImpl()->Close(closeTimeout);
 }
@@ -134,7 +149,8 @@ TSimpleBlockingWriteSession::TSimpleBlockingWriteSession(
         LOG_LAZY(dbDriverState->Log, TLOG_WARNING, "TSimpleBlockingWriteSession: Cannot use CommonHandler, resetting.");
         subSettings.EventHandlers_.CommonHandler({});
     }
-    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState);
+    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState, false,
+        client->CreateWriterMetrics(settings), false);
     Writer->Start(TDuration::Zero());
 }
 

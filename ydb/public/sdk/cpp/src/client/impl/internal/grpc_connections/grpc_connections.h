@@ -72,6 +72,8 @@ public:
 
     void ScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline);
     void ScheduleDelayedTask(TSimpleCb&& fn, TDeadline::Duration delay);
+    // Returns true only after the task is admitted to the response queue or its alarm is armed.
+    bool TryScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline, IQueueClientContextPtr context = {});
 
     NThreading::TFuture<bool> ScheduleFuture(
         TDuration timeout,
@@ -80,7 +82,8 @@ public:
     void ScheduleCallback(
         TDuration timeout,
         std::function<void(bool)> callback,
-        IQueueClientContextPtr token = nullptr
+        IQueueClientContextPtr token = nullptr,
+        const std::shared_ptr<NYdbGrpc::TRequestStart>& start = {}
     );
     // The idea is: sometimes we need to work with multiple databases simultaneously
     // This method returns DbDriverState (or just db state) for given database credentials pair
@@ -658,7 +661,8 @@ public:
         TDbDriverStatePtr dbState,
         const TRpcRequestSettings& requestSettings,
         std::shared_ptr<IQueueClientContext> context = nullptr,
-        NThreading::TFuture<std::string> authInfo = {})
+        NThreading::TFuture<std::string> authInfo = {},
+        std::shared_ptr<NYdbGrpc::TRequestStart> start = {})
     {
         using NYdbGrpc::TGrpcStatus;
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
@@ -666,7 +670,7 @@ public:
 
         if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context, authInfo); ready.Initialized()) {
             DeferUntilCredentialsReady(requestSettings, context, std::move(ready),
-                [this, connectedCallback = std::move(connectedCallback), rpc, dbState, requestSettings, context, authInfo]
+                [this, connectedCallback = std::move(connectedCallback), rpc, dbState, requestSettings, context, authInfo, start = std::move(start)]
                 (std::optional<TPlainStatus> status) YDB_ASAN_SIZE_ATTRIBUTES mutable {
                     if (status) {
                         connectedCallback(std::move(*status), nullptr);
@@ -678,7 +682,8 @@ public:
                         std::move(dbState),
                         requestSettings,
                         std::move(context),
-                        std::move(authInfo));
+                        std::move(authInfo),
+                        std::move(start));
                 });
             return;
         }
@@ -694,7 +699,7 @@ public:
         }
 
         WithServiceConnection<TService>(
-            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)]
+            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo), start = std::move(start)]
                 (TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
                     if (!status.Ok()) {
                         context.reset();
@@ -754,7 +759,8 @@ public:
                         std::move(lowCallback),
                         std::move(rpc),
                         std::move(meta),
-                        context.get());
+                        context.get(),
+                        start);
             }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
     }
 
@@ -907,6 +913,7 @@ private:
             DriverScope_);
     }
 
+    bool ScheduleDelayedTaskImpl(TSimpleCb&& fn, TDeadline deadline, IQueueClientContextPtr context, bool trackAdmission);
     void EnqueueResponse(IObjectInQueue* action);
     void StopResponseQueue();
 

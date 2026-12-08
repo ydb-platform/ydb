@@ -22,6 +22,17 @@ public:
     }
 };
 
+// Optional capability for counters that can apply an arbitrary delta in O(1).
+// Writer metrics submit the whole delta in one Add call. If Add throws, the
+// effect of the call is unknown and the SDK does not replay it. For ICounter
+// implementations without this capability, Writer metrics use individual Inc
+// calls for positive updates and retain increments that have yet to be called.
+class IBulkCounter : public ICounter {
+public:
+    void Inc() override { Add(1); }
+    void Add(std::uint64_t delta) override = 0;
+};
+
 class IGauge {
 public:
     virtual ~IGauge() = default;

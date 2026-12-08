@@ -22,13 +22,16 @@ private:
     friend class TSimpleBlockingWriteSession;
     friend class TTopicClient;
     friend struct TProducerRetryPolicyTestHelper;
+    friend struct TWriteSessionMetricsTestHelper;
 
 public:
     TWriteSession(const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
             TDbDriverStatePtr dbDriverState,
-            bool closeOnInactivePartition = false);
+            bool closeOnInactivePartition,
+            std::shared_ptr<TWriterMetrics> writerMetrics,
+            bool producerSubsession);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false) override;
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -46,6 +49,11 @@ public:
 
     void WriteEncoded(TContinuationToken&& continuationToken, TWriteMessage&& message,
                       TTransactionBase* tx = nullptr) override;
+
+    void WriteFromProducer(TContinuationToken&& continuationToken, TWriteMessage&& message,
+                           TWriterMessageMetricsPtr messageMetrics);
+
+    bool IsDeferredPublicationRejected();
 
     NThreading::TFuture<void> WaitEvent() override;
     NThreading::TFuture<bool> Flush() override;

@@ -23,9 +23,40 @@ std::shared_ptr<IReadSession> TTopicClient::TImpl::CreateReadSession(const TRead
     return std::move(session);
 }
 
-std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
-        const TWriteSessionSettings& settings, bool closeOnInactivePartition
-) {
+std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(const TWriteSessionSettings& settings) {
+    return CreateWriteSessionImpl(settings, false, CreateWriterMetrics(settings), false);
+}
+
+std::shared_ptr<TWriterMetrics> TTopicClient::TImpl::CreateWriterMetrics(const TWriteSessionSettings& settings) noexcept {
+    auto registry = Connections_->GetExternalMetricRegistry();
+    if (!registry || settings.WriterName_.empty()) {
+        return {};
+    }
+    try {
+        std::call_once(WriterMetricsExecutorInit, [this] {
+            std::atomic_store(&WriterMetricsExecutor, TWriterMetrics::CreateExecutor());
+        });
+        return TWriterMetrics::Create(settings, std::move(registry), std::atomic_load(&WriterMetricsExecutor));
+    } catch (...) {
+        // An unavailable export executor must not prevent the writer from opening.
+        return {};
+    }
+}
+
+bool TTopicClient::TImpl::FlushWriterMetrics(TDuration timeout) const {
+    return TWriterMetrics::Flush(std::atomic_load(&WriterMetricsExecutor), timeout);
+}
+
+std::shared_ptr<TWriteSession> TTopicClient::TImpl::CreateProducerWriteSession(
+    const TWriteSessionSettings& settings, bool closeOnInactivePartition, std::shared_ptr<TWriterMetrics> writerMetrics)
+{
+    return CreateWriteSessionImpl(settings, closeOnInactivePartition, std::move(writerMetrics), true);
+}
+
+std::shared_ptr<TWriteSession> TTopicClient::TImpl::CreateWriteSessionImpl(
+    const TWriteSessionSettings& settings, bool closeOnInactivePartition,
+    std::shared_ptr<TWriterMetrics> writerMetrics, bool producerSubsession)
+{
     std::optional<TWriteSessionSettings> maybeSettings;
     if (!settings.CompressionExecutor_ || !settings.EventHandlers_.HandlersExecutor_) {
         maybeSettings = settings;
@@ -38,10 +69,11 @@ std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
         }
     }
     auto session = std::make_shared<TWriteSession>(
-            maybeSettings.value_or(settings), shared_from_this(), Connections_, DbDriverState_, closeOnInactivePartition
+            maybeSettings.value_or(settings), shared_from_this(), Connections_, DbDriverState_, closeOnInactivePartition,
+            std::move(writerMetrics), producerSubsession
     );
     session->Start(TDuration::Zero());
-    return std::move(session);
+    return session;
 }
 
 std::shared_ptr<ISimpleBlockingWriteSession> TTopicClient::TImpl::CreateSimpleWriteSession(

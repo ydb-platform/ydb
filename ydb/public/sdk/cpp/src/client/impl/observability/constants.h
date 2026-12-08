@@ -131,6 +131,11 @@ inline constexpr std::string_view kSessionLeafMax             = "max";
 inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
+inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
+inline constexpr std::string_view kTopicWriterSendingBytes = "ydb.topic.writer.sending.bytes";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
+inline constexpr std::string_view kTopicWriterSessionErrors = "ydb.topic.writer.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -143,6 +148,10 @@ inline constexpr std::string_view kOperation = "{operation}";
 inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
+
+inline constexpr std::string_view kMessage = "{message}";
+inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -158,6 +167,13 @@ using AttrKey::kDbResponseStatusCode;
 using AttrKey::kServerAddress;
 using AttrKey::kServerPort;
 
+using SpanAttr::kErrorType;
+
+inline constexpr std::string_view kTopic = "topic";
+inline constexpr std::string_view kWriterName = "writer.name";
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
+
 } // namespace MetricLabel
 
 // ---------------------------------------------------------------------------
@@ -171,6 +187,11 @@ inline constexpr std::string_view kDbSystemYdb = "ydb";
 // Possible values for the `<prefix>.state` label on `<prefix>.count`.
 inline constexpr std::string_view kSessionStateIdle = "idle";
 inline constexpr std::string_view kSessionStateUsed = "used";
+
+inline constexpr std::string_view kSessionErrorRetryDecisionRetry = "retry";
+inline constexpr std::string_view kSessionErrorRetryDecisionStop = "stop";
+inline constexpr std::string_view kUnknownStatus = "unknown";
+inline constexpr std::string_view kException = "exception";
 
 } // namespace MetricValue
 

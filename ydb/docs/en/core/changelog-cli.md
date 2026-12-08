@@ -7,11 +7,11 @@ Released on November 26, 2026. To update to version **2.36.0**, select the [Down
 ### Features
 
 * Extended the [`{{ ydb-cli }} admin cluster bridge` commands](./reference/ydb-cli/commands/bridge/index.md).
-  * The new [`rollback` command](./reference/ydb-cli/commands/bridge/rollback.md) starts rolling back the conversion of an ordinary cluster to bridge mode. Track progress in the `list piles` view.
-  * The [`list` command](./reference/ydb-cli/commands/bridge/list.md#views) now has `piles`, `databases`, and `groups` views for monitoring synchronization.
-  * The new [`set-database-mode` command](./reference/ydb-cli/commands/bridge/set-database-mode.md) switches a database between bridged and ordinary storage. For serverless databases, the change applies to the entire shared database.
-  * The new [`provision-pile` command](./reference/ydb-cli/commands/bridge/provision-pile.md) prepares storage for a new pile in a running cluster.
-  * The new [`destroy-pile` command](./reference/ydb-cli/commands/bridge/destroy-pile.md) deletes a disconnected pile's storage and data.
+  * The new [`rollback` command](https://ydb.tech/docs/en/reference/ydb-cli/commands/bridge/rollback?version=main) starts rolling back the conversion of an ordinary cluster to bridge mode. Track progress in the `list piles` view.
+  * The [`list` command](https://ydb.tech/docs/en/reference/ydb-cli/commands/bridge/list?version=main#views) now has `piles`, `databases`, and `groups` views for monitoring synchronization.
+  * The new [`set-database-mode` command](https://ydb.tech/docs/en/reference/ydb-cli/commands/bridge/set-database-mode?version=main) switches a database between bridged and ordinary storage. For serverless databases, the change applies to the entire shared database.
+  * The new [`provision-pile` command](https://ydb.tech/docs/en/reference/ydb-cli/commands/bridge/provision-pile?version=main) prepares storage for a new pile in a running cluster.
+  * The new [`destroy-pile` command](https://ydb.tech/docs/en/reference/ydb-cli/commands/bridge/destroy-pile?version=main) deletes a disconnected pile's storage and data.
 * **_(Requires server v26.3.1.25+)_** The [`{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) and [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) commands now skip objects marked with `__omit_backup = "true"`. The [`{{ ydb-cli }} tools dump` command](./reference/ydb-cli/export-import/tools-dump.md) honors the attribute for tables and changefeeds.
 * **_(Requires server v26.3+)_** **_(Experimental)_** Added Apache Parquet table exports with `--file-format parquet` to the [`{{ ydb-cli }} export s3` command](./reference/ydb-cli/export-import/export-s3.md). The [`enable_export_in_parquet` feature flag](./reference/configuration/feature_flags.md#configuration) must be enabled on the source server. The flag is disabled by default. Restoring a Parquet backup with the [`import s3` command](./reference/ydb-cli/export-import/import-s3.md) requires v26.4+ with `enable_import_in_parquet` enabled on the destination server. This format is incompatible with {{ ydb-short-name }} backup encryption.
 
@@ -20,7 +20,7 @@ Released on November 26, 2026. To update to version **2.36.0**, select the [Down
 * The [`{{ ydb-cli }} scheme rmdir --recursive` command](./reference/ydb-cli/commands/dir.md#rmdir) now removes objects in parallel by default. Use the `--in-flight` option to limit the number of concurrent removals.
 * The [`{{ ydb-cli }} tools dump` command](./reference/ydb-cli/export-import/tools-dump.md) now dumps column-oriented tables faster. It also uses less server memory on compatible servers.
 * The [`{{ ydb-cli }} operation get` command](./reference/ydb-cli/operation-get.md) now displays available details for failed operations and still exits with a nonzero status.
-* Cluster administration commands that allow omitting the [connection database](./reference/ydb-cli/connect.md#connection) now reject tenant paths. Use a root domain such as `/Root` for `--database`, or connect without a database.
+* Cluster administration commands that allow omitting the [connection database](https://ydb.tech/docs/en/reference/ydb-cli/connect?version=main#connection) now reject tenant paths. Use a root domain such as `/Root` for `--database`, or connect without a database.
 
 ### Bug fixes
 

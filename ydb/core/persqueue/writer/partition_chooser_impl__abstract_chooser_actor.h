@@ -197,7 +197,7 @@ protected:
             return ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ50 : " <<  ev->Get()->Record.DebugString(), ctx);
         }
 
-        if (TableHelper.NeedLegacyKeySelect()) { // это не для T1, у T1 LegacyKeySelect=false
+        if (TableHelper.NeedLegacyKeySelect()) { // for SharedTable LegacyKeySelect=false
             // No row for the id key: within the transition window look up the legacy
             // name-based key, continuing the same transaction. Stay in StateSelect.
             LOG_D(
@@ -258,7 +258,7 @@ protected:
             return ReplyError(ErrorCode::INITIALIZING,
                 TStringBuilder() << "Cannot read shared partition mapping: " << ev->Get()->Record.DebugString(), ctx);
         }
-        if (SharedTableHelper->NeedLegacyKeySelect()) { // мы проверяем, заполнен ли PartitionId по PathId внутри NeedLegacyKeySelect()
+        if (SharedTableHelper->NeedLegacyKeySelect()) { // we check if PathId is filled inside of ->NeedLegacyKeySelect()
             SharedTableHelper->SendLegacyKeySelectRequest(ctx);
             return;
         }

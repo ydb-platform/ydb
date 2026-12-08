@@ -29,6 +29,12 @@ TResult ProcessAlterConsumer(Ydb::Topic::Consumer& consumer, const Ydb::Topic::A
         consumer.mutable_supported_codecs()->CopyFrom(alter.set_supported_codecs());
     }
     for (const auto& [attrName, attrValue] : alter.alter_attributes()) {
+        if (attrName == "_replication_id") {
+            const auto it = consumer.attributes().find(attrName);
+            if (it == consumer.attributes().end() || it->second != attrValue) {
+                return {Ydb::StatusIds::BAD_REQUEST, "Consumer replication id is immutable"};
+            }
+        }
         (*consumer.mutable_attributes())[attrName] = attrValue;
     }
     if (alter.has_set_availability_period()) {
@@ -231,6 +237,33 @@ TResult ApplyChangesInt(
     }
 
     const auto& attributes = request.alter_attributes();
+    const auto expectedId = attributes.find("_ydb_replication_consumer_id");
+    if (expectedId != attributes.end()) {
+        if (expectedId->second.empty() || request.drop_consumers_size() != 1
+            || request.add_consumers_size() != 0 || request.alter_consumers_size() != 0) {
+            return {Ydb::StatusIds::BAD_REQUEST, "Replication consumer id requires a single consumer deletion"};
+        }
+        const auto name = NPersQueue::ConvertNewConsumerName(request.drop_consumers(0), pqConfig);
+        const auto* consumer = NPQ::GetConsumer(*pqTabletConfig, name);
+        if (!consumer || consumer->GetReplicationId() != expectedId->second) {
+            // The requested (name, replication id) no longer exists. Leave any new owner intact.
+            return {Ydb::StatusIds::NOT_FOUND, "Consumer with the requested replication id does not exist"};
+        }
+    }
+    for (const auto& added : request.add_consumers()) {
+        const auto name = NPersQueue::ConvertNewConsumerName(added.name(), pqConfig);
+        const auto* existing = NPQ::GetConsumer(*pqTabletConfig, name);
+        const auto id = added.attributes().find("_replication_id");
+        if (!existing || (id == added.attributes().end() && !existing->HasReplicationId())) {
+            continue;
+        }
+        const bool replacing = AnyOf(request.drop_consumers(), [&](const auto& dropped) {
+            return NPersQueue::ConvertNewConsumerName(dropped, pqConfig) == name;
+        });
+        if (!replacing && (id == added.attributes().end() || existing->GetReplicationId() != id->second)) {
+            return {Ydb::StatusIds::PRECONDITION_FAILED, "Consumer is owned by another replication or has no replication id"};
+        }
+    }
     const auto replicationConsumer = attributes.find("_ydb_replication_consumer");
     if (!isCdcStream && replicationConsumer != attributes.end() && !replicationConsumer->second.empty()) {
         const auto name = NPersQueue::ConvertNewConsumerName(replicationConsumer->second, pqConfig);

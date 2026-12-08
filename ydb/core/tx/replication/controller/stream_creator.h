@@ -28,6 +28,7 @@ struct TStreamCreatorSettings {
     bool ConsumerImportant = false;
     bool EnableOmitBackupAttribute = false;
     bool SupportsKeyRangeAutopartitioning = false;
+    TString ConsumerReplicationId;
 };
 
 // Topic autopartitioning is used only for streams without resolved timestamps.

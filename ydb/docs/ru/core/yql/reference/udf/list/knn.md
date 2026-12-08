@@ -482,7 +482,7 @@ SELECT Knn::ApplyRemoteEmbedder(
 ) AS result;
 ```
 
-### Пакетный рассчет векторов
+### Пакетный расчёт векторов
 
 Следующий запрос читает колонку `fact` типа `Utf8?` из [таблицы `Facts`](#exact-vector-search-examples-create) и пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST` даёт значение типа `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
 

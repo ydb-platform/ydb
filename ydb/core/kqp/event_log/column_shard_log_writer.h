@@ -75,6 +75,14 @@ protected:
     static TDatabaseSettings ValidateSettings(TDatabaseSettings settings);
 
     const TDatabaseSettings Settings;
+private:
+    struct TValidatedSettingsTag {};
+
+    TBaseColumnShardLogWriter(
+        TDatabaseSettings settings,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+        TFilterFunction filter,
+        TValidatedSettingsTag);
 };
 
 template <typename TLogClass>

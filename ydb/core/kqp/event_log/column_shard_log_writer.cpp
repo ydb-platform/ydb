@@ -10,6 +10,8 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <ydb/library/actors/core/log.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT KQP_COLUMNSHARD_LOG
 
 namespace NKikimr::NKqp::NEventLog {
@@ -88,6 +90,19 @@ TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
     TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     TFilterFunction filter)
+    : TBaseColumnShardLogWriter(
+        ValidateSettings(std::move(settings)),
+        std::move(columns),
+        std::move(filter),
+        TValidatedSettingsTag{})
+{
+}
+
+TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
+    TDatabaseSettings settings,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+    TFilterFunction filter,
+    TValidatedSettingsTag)
     : TBaseEventLogWriter(std::move(columns), settings.MaxBatchSize, settings.FlushTimeout, std::move(filter))
     , Settings(ValidateSettings(settings))
 {

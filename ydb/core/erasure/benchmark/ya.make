@@ -10,11 +10,3 @@ PEERDIR(
 )
 
 END()
-
-RECURSE_FOR_TESTS(
-    generic
-    scalar
-    scalar_kernel
-    avx2
-    avx512
-)

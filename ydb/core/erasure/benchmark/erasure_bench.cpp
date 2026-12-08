@@ -216,11 +216,8 @@ void RestoreCases(benchmark::Benchmark* bench) {
 }
 
 // B42/B82 identify the scheme; R is Restore, with arguments
-// blob bytes / missing mask / restore mask / whole. The standalone binary has
-// all cases; ya tests build one suite per implementation to keep the runner's
-// combined --benchmark_filter argument below Linux's 128 KiB limit.
+// blob bytes / missing mask / restore mask / whole.
 
-#if !defined(ERASURE_BENCHMARK_IMPLEMENTATION) || ERASURE_BENCHMARK_IMPLEMENTATION == 0
 BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Generic)
     ->Name("B42/Generic/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Generic)
@@ -229,9 +226,7 @@ BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Gen
     ->Name("B82/Generic/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Generic)
     ->Name("B82/Generic/R")->Apply(RestoreCases<10>);
-#endif
 
-#if !defined(ERASURE_BENCHMARK_IMPLEMENTATION) || ERASURE_BENCHMARK_IMPLEMENTATION == 1
 BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Scalar)
     ->Name("B42/Scalar/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Scalar)
@@ -240,9 +235,7 @@ BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Sca
     ->Name("B82/Scalar/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Scalar)
     ->Name("B82/Scalar/R")->Apply(RestoreCases<10>);
-#endif
 
-#if !defined(ERASURE_BENCHMARK_IMPLEMENTATION) || ERASURE_BENCHMARK_IMPLEMENTATION == 2
 BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Avx2)
     ->Name("B42/Avx2/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Avx2)
@@ -251,9 +244,7 @@ BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Avx
     ->Name("B82/Avx2/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Avx2)
     ->Name("B82/Avx2/R")->Apply(RestoreCases<10>);
-#endif
 
-#if !defined(ERASURE_BENCHMARK_IMPLEMENTATION) || ERASURE_BENCHMARK_IMPLEMENTATION == 3
 BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::Avx512)
     ->Name("B42/Avx512/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::Avx512)
@@ -262,15 +253,12 @@ BENCHMARK_TEMPLATE(Split, TErasureType::Erasure8Plus2Block, EImplementation::Avx
     ->Name("B82/Avx512/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure8Plus2Block, EImplementation::Avx512)
     ->Name("B82/Avx512/R")->Apply(RestoreCases<10>);
-#endif
 
-#if !defined(ERASURE_BENCHMARK_IMPLEMENTATION) || ERASURE_BENCHMARK_IMPLEMENTATION == 4
 // B82/Scalar already uses the templated kernel through the common block API.
 BENCHMARK_TEMPLATE(Split, TErasureType::Erasure4Plus2Block, EImplementation::ScalarKernel)
     ->Name("B42/ScalarKernel/Split")->Apply(SplitSizes);
 BENCHMARK_TEMPLATE(Restore, TErasureType::Erasure4Plus2Block, EImplementation::ScalarKernel)
     ->Name("B42/ScalarKernel/R")->Apply(RestoreCases<6>);
-#endif
 
 } // namespace
 } // namespace NKikimr

@@ -51,7 +51,7 @@ Metrics with the `topic` attribute are published separately for each topic being
 | `ydb.topic.reader.session.errors` | Counter | `{error}` | No | Number of read streaming session errors — with subsequent reconnection or with the Reader stopping permanently. |
 | `ydb.topic.reader.commit.queued` | Counter | `{message}` | Yes | Number of messages in commit requests accepted by the SDK. |
 | `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Yes | Number of messages whose commit was confirmed by the server. |
-| `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Yes | Maximum across partitions gap between the requested and server-confirmed commit offset. |
+| `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Yes | Maximum gap across partitions between the requested and server-confirmed commit offset. |
 | `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Yes | Current number of partition sessions open on the Reader. |
 
 The `message.processing.duration` and `compression.duration` metrics are published only for messages compressed with a codec (`codec` is not `RAW`). The C# SDK does not publish these metrics.

@@ -19,16 +19,9 @@ void TMemoryLimiterActor::Bootstrap() {
     }
 
     NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(YDB_GROUPED_MEMORY_PROVIDER));
-<<<<<<< HEAD
-    for (ui64 i = 0; i < Config.GetCountBuckets(); i++) {
-        LoadQueue.Add(i);
-        Counters.push_back(std::make_shared<TCounters>(Signals, Name + "_" + ToString(i)));
-        DefaultStages.push_back(std::make_shared<TStageFeatures>("GLOBAL", Config.GetMemoryLimit(), Config.GetHardMemoryLimit(), nullptr, Counters.back()->BuildStageCounters("general")));
-=======
     const auto addManager = [&]() {
         Counters.push_back(std::make_shared<TCounters>(Signals, Name + "_" + ToString(Managers.size())));
-        DefaultStages.push_back(std::make_shared<TStageFeatures>("GLOBAL", Config.GetMemoryLimit(), Config.GetHardMemoryLimit(), nullptr, Counters.back()->BuildStageCounters("general"), Config.MakeUnrestrictedSoftBytes(Config.GetHardMemoryLimit())));
->>>>>>> 9333293b0a8 (split memory between background and other processes (#62159))
+        DefaultStages.push_back(std::make_shared<TStageFeatures>("GLOBAL", Config.GetMemoryLimit(), Config.GetHardMemoryLimit(), nullptr, Counters.back()->BuildStageCounters("general")));
         Managers.push_back(std::make_shared<TManager>(SelfId(), Config, Name, Counters.back(), DefaultStages.back()));
     };
     for (ui64 i = 0; i < Config.GetCountBuckets(); i++) {

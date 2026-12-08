@@ -195,7 +195,7 @@ jobs:
             stat -c %s "$f" 2>/dev/null || stat -f %z "$f"
           }
           measure() {
-            local git_config=$1 dest log pid i sz s1 s2
+            local git_config=$1 dest log pid i sz s1 s2 max_sz
             dest=$(mktemp -d /tmp/gh-probe.XXXXXX)
             log=$(mktemp)
             if [ -n "$git_config" ]; then
@@ -205,9 +205,11 @@ jobs:
             fi
             pid=$!
             s1=0
+            max_sz=0
             for i in $(seq 1 45); do
               sleep 1
               sz=$(pack_size "$dest")
+              if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
               if [ "$sz" -gt 1000000 ]; then s1=$sz; break; fi
             done
             s2=$s1
@@ -222,8 +224,11 @@ jobs:
                   grown=$sz
                   elapsed=$j
                 fi
+                if [ "$sz" -gt "$max_sz" ]; then max_sz=$sz; fi
               done
               s2=$grown
+            else
+              s2=$max_sz
             fi
             if [ "$elapsed" -lt 1 ]; then elapsed=1; fi
             kill "$pid" 2>/dev/null || true
@@ -235,7 +240,12 @@ jobs:
             fi
             rm -rf "$dest"
             rm -f "$log"
-            echo "$s2 $(( (s2 - s1) / elapsed ))"
+            if [ "$s1" -eq 0 ]; then
+              # Real pack size below the 1 MB gate; no stable 15s speed sample.
+              echo "$s2 0"
+            else
+              echo "$s2 $(( (s2 - s1) / elapsed ))"
+            fi
           }
 
           megabytes() {
@@ -254,9 +264,9 @@ jobs:
           read -r proxy_bytes proxy_tail <"$proxy_out" || true
           rm -f "$direct_out" "$proxy_out"
 
-          # Prefer GitHub; use proxy only when direct download never received pack data.
+          # Prefer GitHub; use proxy only when direct pack stayed below the 1 MB gate.
           use_proxy=false
-          if [ "${direct_bytes:-0}" -eq 0 ] && [ "${proxy_bytes:-0}" -gt 0 ]; then
+          if [ "${direct_bytes:-0}" -lt 1000000 ] && [ "${proxy_bytes:-0}" -gt 0 ]; then
             use_proxy=true
           fi
 

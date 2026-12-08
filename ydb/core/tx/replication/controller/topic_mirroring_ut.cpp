@@ -28,6 +28,7 @@
 #include <util/string/printf.h>
 #include <util/system/mutex.h>
 
+#include <atomic>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -436,6 +437,18 @@ public:
         ReadBack(Destination, DestinationTopic, payloads, firstOffset, Consumer, partitionId);
     }
 
+    static auto ObserveOwnershipLookup(TEnv<>& env, TPathId pathId, std::atomic<bool>& requested) {
+        return env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>(
+            [pathId, &requested](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.GetSchemeshardId() == pathId.OwnerId && record.GetPathId() == pathId.LocalPathId
+                    && record.GetOptions().GetReturnSoleTopicReplication())
+                {
+                    requested.store(true);
+                }
+            });
+    }
+
     void CheckSwitchoverClaim(bool pausedOwner) {
         UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *MakeTopicDescription({.Name = "candidate"})),
             NMsgBusProxy::MSTATUS_OK);
@@ -453,6 +466,9 @@ public:
         const auto pathId = Destination.GetPathId(path);
         const auto oldConsumer = Config(path).GetReplicationSourceConsumer();
         UNIT_ASSERT(!oldConsumer.empty());
+
+        std::atomic<bool> ownershipLookupRequested = false;
+        auto observer = ObserveOwnershipLookup(Destination, pathId, ownershipLookupRequested);
 
         const auto endpoint = "[::1]" + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
         AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/switchover` FOR `/Root/src/candidate` AS `%s`
@@ -481,6 +497,8 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), config.GetPartitionConfig().GetMirrorFrom().GetConsumer());
         }
 
+        UNIT_ASSERT(ownershipLookupRequested.load());
+
         AdminExec(Destination, "DROP ASYNC REPLICATION `/Root/switchover` CASCADE;");
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(path), pathId);
         const auto config = Config(path);
@@ -500,6 +518,9 @@ public:
         const auto commit = CommitDestinationConsumerOffset(1);
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
 
+        std::atomic<bool> ownershipLookupRequested = false;
+        auto observer = ObserveOwnershipLookup(Source, pathId, ownershipLookupRequested);
+
         const auto endpoint = "[::1]" + Destination.GetEndpoint().substr(Destination.GetEndpoint().rfind(':'));
         AdminExec(Source, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/topic` AS `/Root/src/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -508,6 +529,7 @@ public:
             const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
             return offsets.End == 2 && offsets.Committed == 1;
         }, "reverse topic replication and consumer offset");
+        UNIT_ASSERT(!ownershipLookupRequested.load());
 
         AdminExec(Source, "DROP ASYNC REPLICATION `/Root/reverse` CASCADE;");
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceTopic), pathId);

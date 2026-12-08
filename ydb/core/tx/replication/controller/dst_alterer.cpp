@@ -56,7 +56,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         if (checkOwnership) {
             describe->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
         }
-        Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId));
+        Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId), 0, ++DescribeCookie);
         Become(&TThis::StateDescribeTopic);
     }
 
@@ -69,6 +69,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (ev->Cookie != DescribeCookie) {
+            return;
+        }
+
         const auto& record = ev->Get()->GetRecord();
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
             return DestinationMissing();
@@ -309,6 +313,13 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         }
     }
 
+    void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+        }
+        TActorBootstrapped<TDstAlterer>::PassAway();
+    }
+
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
@@ -391,6 +402,7 @@ private:
 
     ui64 TxId = 0;
     bool WaitingForCompletion = false;
+    ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;
     TActorId PipeCache;
     TString AlterError;

@@ -198,9 +198,28 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
     Y_UNIT_TEST_F(ShouldCancelPersistentBufferRecoveryOnStop, TDBGFixture)
     {
+        // Signal when startup has issued every list whose connection is ready.
+        class TStartupTransport final: public TStorageTransportMock
+        {
+        public:
+            TPromise<void> ListsStarted = NewPromise<void>();
+
+            TFuture<TListPersistentBufferResult> ListPBufferEntries(
+                const NTransport::THostConnection& connection) override
+            {
+                auto result =
+                    TStorageTransportMock::ListPBufferEntries(connection);
+                if (RequestedPBufferIds.size() == GetPBufferIds().size() - 1) {
+                    ListsStarted.SetValue();
+                }
+                return result;
+            }
+        };
+
         auto executor = MakeExecutor();
-        auto transport = std::make_shared<TStorageTransportMock>();
+        auto transport = std::make_shared<TStartupTransport>();
         const auto buffers = transport->GetPBufferIds();
+        auto listsStarted = transport->ListsStarted.GetFuture();
 
         auto pendingList = NewPromise<TListPersistentBufferResult>();
         transport->ListResponsesByPBufferId[buffers.front()] =
@@ -211,16 +230,20 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto dbg = MakeDirectBlockGroup(executor, transport);
         RunAndGetInitialReady(dbg, true /* dropScheduledCallbacks */);
-        DrainExecutor(executor);
+        listsStarted.GetValue(WaitTimeout);
 
         auto restored = RunOnExecutor(
                             executor,
                             [dbg] { return dbg->RestoreDBGPBuffers(0); })
                             .GetValue(WaitTimeout);
         UNIT_ASSERT(!restored.IsReady());
-        UNIT_ASSERT_VALUES_EQUAL(
-            buffers.size() - 1,
-            transport->RequestedPBufferIds.size());
+        const auto requestedBeforeStop =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        const TVector<TDDiskId> expected(buffers.begin(), buffers.end() - 1);
+        UNIT_ASSERT(requestedBeforeStop == expected);
 
         dbg->Stop().GetValue(WaitTimeout);
         dbg->Stop().GetValue(WaitTimeout);
@@ -236,9 +259,12 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         pendingList.SetValue(TStorageTransportMock::MakeListing({}));
         pendingConnect.SetValue(TStorageTransportMock::MakeConnectResult());
         DrainExecutor(executor);
-        UNIT_ASSERT_VALUES_EQUAL(
-            buffers.size() - 1,
-            transport->RequestedPBufferIds.size());
+        const auto requestedAfterStop =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT(requestedAfterStop == expected);
     }
 
     Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)

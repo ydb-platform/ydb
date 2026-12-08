@@ -16,6 +16,8 @@
 #include <ydb/core/wrappers/fake_storage.h>
 #include <ydb/library/aws_init/aws.h>
 
+#include <functional>
+
 #include <contrib/libs/apache/arrow/cpp/src/arrow/builder.h>
 
 #include <library/cpp/testing/hook/hook.h>
@@ -57,7 +59,7 @@ private:
     YDB_ACCESSOR(TString, TablePath, DEFAULT_TABLE_PATH);
 
 public:
-    TTieringTestHelper(bool enableLocalIndexAsSchemeObject = true) {
+    TTieringTestHelper(bool enableLocalIndexAsSchemeObject = true, std::function<void(TKikimrSettings&)> patchSettings = {}) {
         CsController.emplace(NYDBTest::TControllers::RegisterCSControllerGuard<TCtrl>());
         (*CsController)->SetSkipSpecialCheckForEvict(true);
 
@@ -67,7 +69,10 @@ public:
         runnerSettings.FeatureFlags.SetEnableColumnshardBool(true);
         runnerSettings.FeatureFlags.SetEnableColumnStore(true);
         runnerSettings.FeatureFlags.SetEnableLocalIndexAsSchemeObject(enableLocalIndexAsSchemeObject);
-        
+        if (patchSettings) {
+            patchSettings(runnerSettings);
+        }
+
         TestHelper.emplace(runnerSettings);
         // Shorten LongTx delays directly on AppData so MinSnapshotForNewReads advances quickly
         // for tier blob GC to run within the test's WaitCondition window.
@@ -680,67 +685,12 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
     
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
-        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
-            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
-        }};
-        auto& helper = tieringHelper.GetTestHelper();
-        auto& controller = tieringHelper.GetCsController();
-        auto tableClient = helper.GetKikimr().GetTableClient();
-        for (const TString type : {"DyNumber", "Date32", "Datetime64", "Timestamp64"}) {
-            for (const bool expired : {true, false}) {
-                const TString path = "/Root/ttl_" + type + (expired ? "_expired" : "_future");
-                const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
-                    << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, ts " << type << " NOT NULL, PRIMARY KEY("
-                    << (UseIndex ? "id" : "ts, id") << ")) "
-                    << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);"
-                    << (UseIndex ? TStringBuilder() << "ALTER TABLE `" << path << "` ADD INDEX ttl_max LOCAL USING min_max ON(ts);" : TString()))
-                    .GetValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
-                const TString value = expired ? (type == "DyNumber" ? TString("DyNumber(\"-1\")") : TStringBuilder() << "Unwrap(CAST(-1 AS " << type << "))")
-                    : type == "DyNumber" ? TString("DyNumber(\"1e125\")")
-                    : TStringBuilder() << type << "(\"2100-01-01" << (type == "Date32" ? "" : "T00:00:00Z") << "\")";
-                const auto planner = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
-                    << "ALTER OBJECT `" << path << "` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, "
-                    << R"sql(`COMPACTION_PLANNER.CLASS_NAME`=`lc-buckets`, `COMPACTION_PLANNER.FEATURES`=`{"levels":[
-                        {"class_name":"Zero","portions_live_duration":"1s","expected_blobs_size":1572864,"portions_count_available":2},
-                        {"class_name":"Zero"}]}`);)sql"
-                    ).GetValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(planner.GetStatus(), NYdb::EStatus::SUCCESS, planner.GetIssues().ToString());
-                const auto compactionsBefore = controller->GetCompactionFinishedCounter().Val();
-                for (ui32 i = 0; i < 2; ++i) {
-                    helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, ts) VALUES (1ul, " << value << ");");
-                }
-                controller->WaitCondition(TDuration::Seconds(60), [&]() {
-                    return controller->GetCompactionFinishedCounter().Val() > compactionsBefore;
-                });
-                const auto before = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
-                UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(GetUint64(before[0].at("id")), 1);
-                const auto alter = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
-                    << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT1S\") ON ts"
-                    << (type == "DyNumber" ? " AS SECONDS" : "") << ";").GetValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
-                controller->WaitTtl(TDuration::Seconds(5));
-                controller->WaitCondition(TDuration::Seconds(60), [&]() {
-                    const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;");
-                    if (expired) {
-                        return rows.empty();
-                    }
-                    UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
-                    UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("id")), 1);
-                    return true;
-                });
-            }
-        }
-    }
-
     // Portions written before `ts` existed are compacted after `ts` and a min_max index on it were added:
     // the index is built without the column data. TTL on `ts` then reads that index for every portion.
     Y_UNIT_TEST(TtlOnMinMaxIndexColumnAddedAfterData) {
-        TTieringTestHelper tieringHelper{true};
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableForcedColumnCompactions(true);
+        }};
         auto& helper = tieringHelper.GetTestHelper();
         auto& controller = tieringHelper.GetCsController();
         auto tableClient = helper.GetKikimr().GetTableClient();
@@ -765,7 +715,9 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
 
         controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        CompactColumnTable(helper.GetKikimr(), path);
+        const auto compact = helper.GetSession().ExecuteSchemeQuery(
+            TStringBuilder() << "ALTER TABLE `" << path << "` COMPACT;").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(compact.GetStatus(), NYdb::EStatus::SUCCESS, compact.GetIssues().ToString());
 
         const TString indexChunksQuery = TStringBuilder()
             << "SELECT Rows, BlobRangeSize FROM `" << path << "/.sys/primary_index_stats` "
@@ -802,7 +754,6 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         UNIT_ASSERT_VALUES_EQUAL(GetUtf8(details[0].at("ChunkDetails")), R"({"min":"null","max":"null"})");
     }
 
->>>>>>> 51d03be2cd2 (min/max layout has been fixed (#62263))
     Y_UNIT_TEST(TieringViaIndex, ELocalIndexAsSchemeObject) {
         const bool localIndexAsSchemeObject = (Arg<0>() == ELocalIndexAsSchemeObject::SchemeObjectEnabled);
         TTieringTestHelper tieringHelper{localIndexAsSchemeObject};

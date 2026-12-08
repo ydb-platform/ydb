@@ -68,9 +68,8 @@ THashMap<ui32, std::vector<std::shared_ptr<NOlap::IPortionDataChunk>>> MakePkOnl
     const auto loadContext = loader->BuildAccessorContext(RecordsCount);
     auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
     UNIT_ASSERT(arrToWrite.IsSuccess());
-    auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
-    auto chunk = std::make_shared<NOlap::NChunks::TChunkPreparation>(std::move(blobAndMeta.Blob), *arrToWrite,
-        NOlap::TChunkAddress(PkColumnId, 0), schema.GetIndexInfo().GetColumnFeaturesVerified(PkColumnId), std::move(blobAndMeta.Meta));
+    auto chunk = std::make_shared<NOlap::NChunks::TChunkPreparation>(accessorConstructor->SerializeToString(*arrToWrite, loadContext),
+        *arrToWrite, NOlap::TChunkAddress(PkColumnId, 0), schema.GetIndexInfo().GetColumnFeaturesVerified(PkColumnId));
 
     THashMap<ui32, std::vector<std::shared_ptr<NOlap::IPortionDataChunk>>> result;
     result.emplace(PkColumnId, std::vector<std::shared_ptr<NOlap::IPortionDataChunk>>{ chunk });

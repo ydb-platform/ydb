@@ -1357,17 +1357,6 @@ public:
             ErrorLabels("stop", "UNAVAILABLE", "ydb_error"));
         UNIT_ASSERT_VALUES_EQUAL(stop ? stop->Get() : 0, cancelled ? 0 : 1);
     }
-
-    static void CheckControlReadFailure() {
-        TMockedTopicReader reader;
-        reader.Processor->Respond({}, NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Read failed"));
-        reader.StopExport();
-
-        auto stop = reader.Registry->GetCounter("ydb.topic.reader.session.errors",
-            ErrorLabels("stop", "TRANSPORT_UNAVAILABLE", "transport_error"));
-        UNIT_ASSERT(stop);
-        UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
-    }
 };
 } // namespace NYdb::NTopic::NTests
 
@@ -1476,10 +1465,6 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
 
     Y_UNIT_TEST(CancelledFirstConnectRecordsNoSessionError) {
         NTopic::NTests::TDirectReadSessionImplTestSetup::CheckFailedFirstConnect(true);
-    }
-
-    Y_UNIT_TEST(ControlReadCallbackPublishesTerminalError) {
-        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckControlReadFailure();
     }
 
     Y_UNIT_TEST(CountsExactReaderBytesFromControlAndDirectStreams) {

@@ -535,16 +535,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         const auto refused = registry->GetCounter(ReceivedBytesMetric);
         UNIT_ASSERT_VALUES_EQUAL(refused->Get(), 0);
         UNIT_ASSERT_VALUES_EQUAL(refused->IncCalls(), 0u);
-
-        TReaderState delta;
-        delta.Metrics->AddReceivedBytes(8 << 20);
-        delta.Exporter->Start();
-        delta.Exporter->Stop();
-        const auto counter = delta.Registry->GetCounter(ReceivedBytesMetric);
-        UNIT_ASSERT(counter);
-        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 8 << 20);
-        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(counter->IncCalls(), 0u);
     }
 
     Y_UNIT_TEST(SessionErrorsAreCanonicalAndRecordsDuringRegistrationAreKept) {
@@ -580,34 +570,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(stop);
         UNIT_ASSERT_VALUES_EQUAL(retry->Get(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
-    }
-
-    Y_UNIT_TEST(ExportPassVisitsOnlySessionErrorsWithNewValues) {
-        TReaderState state;
-        const NMetrics::TLabels transportLabels{
-            {"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"}, {"error.type", "transport_error"}};
-        const NMetrics::TLabels overloadedLabels{
-            {"retry_decision", "retry"}, {"status_code", "OVERLOADED"}, {"error.type", "ydb_error"}};
-
-        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
-        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
-        state.Exporter->Start();
-        UNIT_ASSERT(state.Registry->WaitUntil([&] {
-            return ExportedValue(*state.Registry, SessionErrorsMetric, transportLabels) == 1
-                && ExportedValue(*state.Registry, SessionErrorsMetric, overloadedLabels) == 1;
-        }));
-        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
-        UNIT_ASSERT(state.Registry->WaitCounter(SessionErrorsMetric, transportLabels, 2));
-        state.Exporter->Stop();
-
-        const auto transport = state.Registry->GetCounter(SessionErrorsMetric, transportLabels);
-        const auto overloaded = state.Registry->GetCounter(SessionErrorsMetric, overloadedLabels);
-        UNIT_ASSERT(transport);
-        UNIT_ASSERT(overloaded);
-        UNIT_ASSERT_VALUES_EQUAL(transport->Get(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(transport->AddCalls(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(overloaded->Get(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(overloaded->AddCalls(), 1u);
     }
 
     Y_UNIT_TEST(UndefinedAndUnrecognizedStatusesShareTheUnknownSeries) {

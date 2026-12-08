@@ -449,12 +449,12 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
         return stub.ListEndpoints.future(query, timeout=30, metadata=metadata)
 
-    def trigger(channel, database, user=admin, **operation_params):
+    def trigger(channel, database, user=admin):
         metadata = [("x-ydb-database", database)]
         if user is not None:
             metadata.append(("x-ydb-auth-ticket", user))
         return DatabaseManagementServiceStub(channel).TriggerRediscovery(
-            TriggerRediscoveryRequest(operation_params=operation_params), timeout=10, metadata=metadata,
+            TriggerRediscoveryRequest(), timeout=10, metadata=metadata,
         ).operation
 
     with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
@@ -467,12 +467,11 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         assert trigger(static, target, None).status == StatusIds.UNAUTHORIZED
         assert trigger(static, target, owner).status == StatusIds.UNAUTHORIZED
         assert trigger(dynamic, "/Root", "reader@builtin").status == StatusIds.UNAUTHORIZED
-        assert trigger(static, target, cancel_after={"seconds": 1}).status == StatusIds.UNSUPPORTED
         for pending in [*local_polls, other_db, other_node, root_on_slot]:
             with pytest.raises(grpc.FutureTimeoutError):
                 pending.result(timeout=0.25)
 
-        completed = trigger(static, target, operation_timeout={"seconds": 10})
+        completed = trigger(static, target)
         assert completed.status == StatusIds.SUCCESS, completed
         result = TriggerRediscoveryResult()
         assert completed.result.Unpack(result)

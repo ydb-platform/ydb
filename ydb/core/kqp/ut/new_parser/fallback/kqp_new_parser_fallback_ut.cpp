@@ -206,6 +206,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             config->SetEnableNewRBO(true);
             config->SetEnableFallbackOnRowTables(false);
             config->SetEnableFallbackOnDML(false);
+            config->SetEnableFallbackOnMultipleStatements(false);
             config->SetEnableNewRBOPhysicalStagePeephole(false);
             config->SetEnableFallbackToYqlOptimizer(false);
             config->SetEnableIndexStreamWrite(true);
@@ -385,6 +386,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableNewRBO(NewRbo);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         TCapturedLog logs(true);
         auto settings = TKikimrSettings(appConfig).SetWithSampleTables(false).SetLogCapture(logs);
@@ -454,6 +456,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             config->SetEnableNewRBO(NewRbo);
             config->SetEnableFallbackOnRowTables(false);
             config->SetEnableFallbackOnDML(false);
+            config->SetEnableFallbackOnMultipleStatements(false);
             config->SetEnableFallbackToYqlOptimizer(false);
             TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
             auto tableClient = kikimr.GetTableClient();

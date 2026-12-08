@@ -26,6 +26,7 @@ struct TParameterTableFixture {
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableIndexStreamWrite(true);
         config->SetEnableNewRBOPhysicalStagePeephole(false);

@@ -385,26 +385,25 @@ void ExpectDuplicateName(IReadSession& reader) {
     UNIT_ASSERT_STRING_CONTAINS(issues, readerName);
 }
 
+// Polls with GetEvents, so the tests that use it check the delivery counted there.
 std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
     const TInstant deadline = TDuration::Seconds(60).ToDeadLine();
     std::string topicPath;
     for (;;) {
         UNIT_ASSERT_C(reader.WaitEvent().Wait(deadline), "Timed out reading and committing messages");
-        auto event = reader.GetEvent(false);
-        if (!event) {
-            continue;
-        }
-        if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
-            topicPath = start->GetPartitionSession()->GetTopicPath();
-            start->Confirm();
-        } else if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
-            data->Commit();
-        } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&*event)) {
-            if (ack->GetCommittedOffset() == messageCount) {
-                return topicPath;
+        for (auto& event : reader.GetEvents(false)) {
+            if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
+                topicPath = start->GetPartitionSession()->GetTopicPath();
+                start->Confirm();
+            } else if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                data->Commit();
+            } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&event)) {
+                if (ack->GetCommittedOffset() == messageCount) {
+                    return topicPath;
+                }
+            } else {
+                UNIT_FAIL("Unexpected event: " << DebugString(event));
             }
-        } else {
-            UNIT_FAIL("Unexpected event: " << DebugString(*event));
         }
     }
 }

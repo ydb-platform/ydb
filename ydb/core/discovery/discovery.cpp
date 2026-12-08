@@ -360,7 +360,8 @@ namespace NDiscoveryPrivate {
                 , ReturnSerializedMessage(ev->Get()->ReturnSerializedMessage)
                 , Poll(std::move(ev->Get()->Poll))
             {
-                if (const auto poll = ReturnSerializedMessage && Poll ? Poll->lock() : nullptr) {
+                const auto poll = Poll ? Poll->lock() : nullptr;
+                if (ReturnSerializedMessage && poll && poll->DatabaseId) {
                     DatabasePolls = cache.GetDatabasePolls(poll->DatabaseId);
                     StartGeneration = *poll->Start->Generation;
                     poll->Start->Generation.reset();
@@ -955,7 +956,7 @@ public:
         const auto reqPath = MakeLookupPath(database);
 
         NDiscoveryPrivate::TPendingPoll pending;
-        if (!Poll.SnapshotHash.empty() && (!IsLongPoll() || SchemeCacheResponse)) {
+        if (!Poll.SnapshotHash.empty()) {
             ActivePoll = std::make_shared<const NDiscovery::TDiscoveryPoll>(Poll);
             pending = ActivePoll;
         }

@@ -103,9 +103,10 @@ private:
     }
 
     void Cancel() {
-        Request->ReplyWithRpcStatus(Request->GetDeadline() <= TActivationContext::Now()
-            ? grpc::StatusCode::DEADLINE_EXCEEDED : grpc::StatusCode::CANCELLED);
-        PassAway();
+        // A dispatched reset still needs its completion audit record.
+        if (!TriggerSent) {
+            Reply(Request->GetDeadline() <= TActivationContext::Now() ? StatusIds::TIMEOUT : StatusIds::CANCELLED);
+        }
     }
 
     void Reply(StatusIds::StatusCode status) {

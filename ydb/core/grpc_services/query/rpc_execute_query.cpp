@@ -503,8 +503,6 @@ private:
             Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
             ReplySerializedAndFinishStream(record.GetYdbStatus(), std::move(out));
         } else {
-            NYql::TIssues issues;
-            NYql::IssuesFromMessage(issueMessage, issues);
             ReplyFinishStream(record.GetYdbStatus(), issueMessage);
         }
     }

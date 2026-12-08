@@ -634,7 +634,7 @@ public:
                 S::Targets::SchemaBarrierChange, S::Targets::DstAlterTxId, S::Targets::SchemaBarrierFlushTxIds,
                 S::Targets::IndexBuild>(db, {"Replication", "Target", "Kind", "Source", "Destination", "Destination state",
                     "Path owner", "Path local ID", "Pending path owner", "Pending path local ID", "Issue", "Worker set complete",
-                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 5 legacy flushing, 6 verifying)", "Schema change",
+                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 6 verifying)", "Schema change",
                     "Destination alter tx", "Write txs before schema change", "Index build"});
         } else if (TableName == "Workers") {
             return ReadTable<S::Workers, S::Workers::ReplicationId, S::Workers::TargetId, S::Workers::WorkerId,

@@ -22,6 +22,7 @@
 #include <util/generic/scope.h>
 #include <util/stream/zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -1014,6 +1015,7 @@ namespace NYdb::inline Dev::NTopic::NTests {
 
 const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string ProcessingDurationMetric = "ydb.topic.reader.message.processing.duration";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
 // A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
@@ -1330,6 +1332,36 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
 
         UNIT_ASSERT(stamped.ReceivedAt >= before);
         UNIT_ASSERT(unstamped.ReceivedAt == std::chrono::steady_clock::time_point{});
+    }
+
+    Y_UNIT_TEST(DirectReadReceiptTimeIsTheEnqueueTime) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        auto* data = response.mutable_partition_data();
+        data->set_partition_session_id(1);
+        auto* batch = data->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_GZIP);
+        batch->add_message_data()->set_data(Compress("message"));
+        auto responses = std::make_shared<TLockFreeQueue<NTopic::TDirectReadResponse>>();
+        responses->Enqueue(NTopic::TDirectReadResponse{std::move(response), std::chrono::steady_clock::now() - std::chrono::hours(1)});
+        NTopic::TDirectReadSessionControlCallbacks(reader.Context).OnDirectReadDone(responses);
+        reader.StopExport();
+
+        auto labels = MockedTopicLabels;
+        labels.insert({{"codec", "gzip"}, {"outcome", "ok"}});
+        const auto processing = reader.Registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(processing);
+        const auto values = processing->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), 1u);
+        UNIT_ASSERT(values.front() >= 3600);
+        const auto& requests = reader.Processor->Requests;
+        UNIT_ASSERT_VALUES_EQUAL(std::count_if(requests.begin(), requests.end(), [](const auto& request) {
+            return request.has_direct_read_ack();
+        }), 1);
     }
 
     void SuccessfulInitImpl(bool thenTimeout) {

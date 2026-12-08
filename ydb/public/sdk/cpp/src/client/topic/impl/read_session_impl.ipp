@@ -1496,7 +1496,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                                                                                  Settings.Decompress_,
                                                                                  serverBytesSize,
                                                                                  committedOffset);
-        decompressionInfo->ReceivedAt = receivedAt;
+        if (ReaderMetrics) {
+            decompressionInfo->ReceivedAt = receivedAt;
+        }
         // TODO (ildar-khisam@): share serverBytesSize between partitions data according to their actual sizes;
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;

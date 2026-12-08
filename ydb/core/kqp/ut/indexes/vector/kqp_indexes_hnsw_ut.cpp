@@ -1376,6 +1376,17 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         )");
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), R"([[2u;["kept"]]])");
+        const TString coveredQuery = R"(
+            PRAGMA ydb.EnableOrderPreservingLookupJoin = "true";
+            SELECT id FROM Frozen VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([0.0f, 0.0f])) LIMIT 1;
+        )";
+        const auto explain = session.ExplainDataQuery(coveredQuery).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(explain.GetAst(), "KqpCnVectorSearch");
+        const auto covered = ExecuteDataQuery(session, coveredQuery);
+        UNIT_ASSERT_C(covered.IsSuccess(), covered.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(covered.GetResultSet(0)), "[[2u]]");
         const auto partitions = ExecuteDataQuery(session, R"(
             PRAGMA kikimr.EnableSystemColumns = "true";
             SELECT _yql_partition_id FROM Frozen VIEW idx

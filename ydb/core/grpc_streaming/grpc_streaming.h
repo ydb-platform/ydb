@@ -75,6 +75,8 @@ public:
 
     virtual NYdbGrpc::TAuthState& GetAuthState() const = 0;
     virtual TString GetPeerName() const = 0;
+    // HTTP/2 :authority of the stream. Empty for contexts without an incoming RPC.
+    virtual TString GetAuthority() const { return {}; }
     virtual TVector<TStringBuf> GetPeerMetaValues(TStringBuf key) const = 0;
     virtual grpc_compression_level GetCompressionLevel() const = 0;
     virtual void UseDatabase(const TString& database) = 0;
@@ -737,6 +739,10 @@ private:
 
         TString GetPeerName() const override {
             return Self->GetPeer();
+        }
+
+        TString GetAuthority() const override {
+            return Self->GetAuthority();
         }
 
         TVector<TStringBuf> GetPeerMetaValues(TStringBuf key) const override {

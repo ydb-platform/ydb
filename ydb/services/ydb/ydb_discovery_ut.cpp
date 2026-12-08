@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <limits>
+#include <map>
 #include <set>
 
 namespace NKikimr::NGRpcService {
@@ -66,10 +67,27 @@ void WaitForEndpoints(TDiscovery::Stub& stub, const char* authority, const std::
     }
 }
 
+NKikimrClient::TResponse ChooseProxy(NKikimrClient::TGRpcServer::Stub& stub, const char* authority, bool preferLocal) {
+    grpc::ClientContext context;
+    if (authority) {
+        context.set_authority(authority);
+    }
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
+    NKikimrClient::TChooseProxyRequest request;
+    request.SetPreferLocalProxy(preferLocal);
+    NKikimrClient::TResponse response;
+    const auto status = stub.ChooseProxy(&context, request, &response);
+    UNIT_ASSERT_C(status.ok(), status.error_message());
+    UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NMsgBusProxy::MSTATUS_OK, response.DebugString());
+    UNIT_ASSERT_C(!response.GetProxyName().empty(), response.DebugString());
+    UNIT_ASSERT_C(response.HasProxyCookie(), response.DebugString());
+    return response;
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(YdbDiscovery) {
-    Y_UNIT_TEST_TWIN(BalancerNodeSplit, enabled) {
+    Y_UNIT_TEST_TWIN(BalancerHostnamePrefix, enabled) {
         constexpr ui32 nodeCount = 4;
         constexpr const char* goodBalancer = "good-balancer.test";
         constexpr const char* otherBalancer = "other-balancer.test";
@@ -82,42 +100,52 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
         NYdb::TKikimrWithGrpcAndRootSchema server(config, {}, {}, false, nullptr, nullptr, 0, nodeCount);
 
         std::set<ui32> allIds;
-        std::set<ui32> evenIds;
-        std::set<ui32> oddIds;
         for (ui32 node = 0; node < nodeCount; ++node) {
             if (node != 0) {
                 server.GetServer().EnableGRpc(server.GetPortManager().GetPort(), node);
             }
             const ui32 nodeId = server.GetRuntime()->GetNodeId(node);
             allIds.insert(nodeId);
-            (nodeId % 2 == 0 ? evenIds : oddIds).insert(nodeId);
         }
-        UNIT_ASSERT_VALUES_EQUAL(evenIds.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(oddIds.size(), 2);
 
         auto channel = grpc::CreateChannel(
             TStringBuilder() << "localhost:" << server.GetPort(), grpc::InsecureChannelCredentials());
         auto stub = TDiscovery::NewStub(channel);
-        const auto& expectedGood = enabled ? evenIds : allIds;
-        const auto& expectedOther = enabled ? oddIds : allIds;
+        WaitForEndpoints(*stub, goodBalancer, allIds);
+        WaitForEndpoints(*stub, otherBalancer, allIds);
 
-        WaitForEndpoints(*stub, goodBalancer, expectedGood);
-        WaitForEndpoints(*stub, otherBalancer, expectedOther);
-
-        auto check = [&](const char* authority, const std::set<ui32>& expected) {
+        Ydb::Discovery::ListEndpointsResult baseline;
+        UNIT_ASSERT(ListEndpoints(*stub, goodBalancer).operation().result().UnpackTo(&baseline));
+        std::map<ui32, Ydb::Discovery::EndpointInfo> originalEndpoints;
+        for (const auto& endpoint : baseline.endpoints()) {
+            originalEndpoints.emplace(endpoint.node_id(), endpoint);
+        }
+        auto check = [&](const char* authority, bool prefixed) {
             const auto response = ListEndpoints(*stub, authority);
-            const auto actual = EndpointNodeIds(response);
-            UNIT_ASSERT_C(!actual.empty(), response.DebugString());
-            UNIT_ASSERT_C(actual == expected, response.DebugString());
+            // Every partition host must stay discoverable, including nodes of both parities.
+            UNIT_ASSERT_C(EndpointNodeIds(response) == allIds, response.DebugString());
+            Ydb::Discovery::ListEndpointsResult result;
+            UNIT_ASSERT(response.operation().result().UnpackTo(&result));
+            for (const auto& endpoint : result.endpoints()) {
+                const auto& original = originalEndpoints.at(endpoint.node_id());
+                const TString expectedAddress = prefixed
+                    ? TStringBuilder() << "new-" << original.address()
+                    : TString(original.address());
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.address(), expectedAddress);
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.port(), original.port());
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.ssl(), original.ssl());
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.ssl_target_name_override(), original.ssl_target_name_override());
+            }
         };
-        // Alternating clients must not reuse the other group's response.
-        check(goodBalancer, expectedGood);
-        check(otherBalancer, expectedOther);
-        check(goodBalancer, expectedGood);
-        check(nullptr, expectedOther);
+        // Alternating clients must not reuse the other group's response or accumulate prefixes.
+        check(goodBalancer, false);
+        check(otherBalancer, enabled);
+        check(goodBalancer, false);
+        check(otherBalancer, enabled);
+        check(nullptr, enabled);
     }
 
-    Y_UNIT_TEST_TWIN(ChooseProxyBalancerNodeSplit, enabled) {
+    Y_UNIT_TEST_TWIN(ChooseProxyBalancerHostnamePrefix, enabled) {
         constexpr ui32 nodeCount = 4;
         constexpr const char* goodBalancer = "good-balancer.test";
         constexpr const char* otherBalancer = "other-balancer.test";
@@ -132,8 +160,6 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
         std::array<ui16, nodeCount> ports;
         ports[0] = server.GetPort();
         std::set<ui32> allIds;
-        std::set<ui32> evenIds;
-        std::set<ui32> oddIds;
         for (ui32 node = 0; node < nodeCount; ++node) {
             if (node != 0) {
                 ports[node] = server.GetPortManager().GetPort();
@@ -141,42 +167,38 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
             }
             const ui32 nodeId = server.GetRuntime()->GetNodeId(node);
             allIds.insert(nodeId);
-            (nodeId % 2 == 0 ? evenIds : oddIds).insert(nodeId);
         }
-        UNIT_ASSERT_VALUES_EQUAL(evenIds.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(oddIds.size(), 2);
 
-        const auto& expectedGood = enabled ? evenIds : allIds;
-        const auto& expectedOther = enabled ? oddIds : allIds;
+        std::map<ui32, TString> originalNames;
+        for (ui32 node = 0; node < nodeCount; ++node) {
+            auto channel = grpc::CreateChannel(
+                TStringBuilder() << "localhost:" << ports[node], grpc::InsecureChannelCredentials());
+            auto stub = NKikimrClient::TGRpcServer::NewStub(channel);
+            const auto response = ChooseProxy(*stub, goodBalancer, true);
+            const ui32 localNodeId = server.GetRuntime()->GetNodeId(node);
+            UNIT_ASSERT_VALUES_EQUAL(response.GetProxyCookie(), localNodeId);
+            originalNames.emplace(localNodeId, response.GetProxyName());
+        }
         for (ui32 node = 0; node < nodeCount; ++node) {
             auto channel = grpc::CreateChannel(
                 TStringBuilder() << "localhost:" << ports[node], grpc::InsecureChannelCredentials());
             auto stub = NKikimrClient::TGRpcServer::NewStub(channel);
             const ui32 localNodeId = server.GetRuntime()->GetNodeId(node);
-            auto check = [&](const char* authority, const std::set<ui32>& expected, bool preferLocal) {
-                grpc::ClientContext context;
-                if (authority) {
-                    context.set_authority(authority);
-                }
-                context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
-                NKikimrClient::TChooseProxyRequest request;
-                request.SetPreferLocalProxy(preferLocal);
-                NKikimrClient::TResponse response;
-                const auto status = stub->ChooseProxy(&context, request, &response);
-                UNIT_ASSERT_C(status.ok(), status.error_message());
-                UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NMsgBusProxy::MSTATUS_OK, response.DebugString());
-                UNIT_ASSERT_C(!response.GetProxyName().empty(), response.DebugString());
-                UNIT_ASSERT_C(response.HasProxyCookie(), response.DebugString());
-                UNIT_ASSERT_C(expected.contains(response.GetProxyCookie()), response.DebugString());
-                if (preferLocal && expected.contains(localNodeId)) {
+            auto check = [&](const char* authority, bool prefixed, bool preferLocal) {
+                const auto response = ChooseProxy(*stub, authority, preferLocal);
+                UNIT_ASSERT_C(allIds.contains(response.GetProxyCookie()), response.DebugString());
+                if (preferLocal) {
                     UNIT_ASSERT_VALUES_EQUAL_C(response.GetProxyCookie(), localNodeId, response.DebugString());
                 }
+                const auto& original = originalNames.at(response.GetProxyCookie());
+                const TString expectedName = prefixed ? TStringBuilder() << "new-" << original : original;
+                UNIT_ASSERT_VALUES_EQUAL_C(response.GetProxyName(), expectedName, response.DebugString());
             };
             for (const bool preferLocal : {false, true}) {
-                check(goodBalancer, expectedGood, preferLocal);
-                check(otherBalancer, expectedOther, preferLocal);
-                check(goodBalancer, expectedGood, preferLocal);
-                check(nullptr, expectedOther, preferLocal);
+                check(goodBalancer, false, preferLocal);
+                check(otherBalancer, enabled, preferLocal);
+                check(goodBalancer, false, preferLocal);
+                check(nullptr, enabled, preferLocal);
             }
         }
     }

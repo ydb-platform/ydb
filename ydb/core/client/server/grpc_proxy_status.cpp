@@ -382,12 +382,11 @@ public:
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
 
-        const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
+        const bool prefixHostnamesEnabled = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
         const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
         const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
             return balancer == Authority;
         });
-        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {
@@ -396,9 +395,6 @@ public:
             s << " " << NodeNames[resp.first] << "[" << resp.first << "], " << resp.second->Record.GetWeight() << " ";
             if (filterDataCenter && filterDataCenter != NodeDataCenter[resp.first])
                 continue;
-            if (splitClientsByBalancer && resp.first % 2 != nodeIdParity) {
-                continue;
-            }
 
             ui64 weight = resp.second->Record.GetWeight();
             ui64 rand = TAppData::RandomProvider->GenRand64();
@@ -408,6 +404,10 @@ public:
                 cookie = resp.first;
             }
             totalWeight += weight;
+        }
+
+        if (!name.empty() && prefixHostnamesEnabled && !usedGoodBalancer) {
+            name = TStringBuilder() << "new-" << name;
         }
 
         YDB_LOG_DEBUG_CTX(ctx, "ChooseProxyResponses",

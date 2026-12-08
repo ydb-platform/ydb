@@ -10,6 +10,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
@@ -1031,7 +1033,10 @@ class TMockedTopicReader {
     using TProcessor = ::TManualReadProcessor<Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>;
 
 public:
-    explicit TMockedTopicReader(std::function<void(TReadSessionEvent::TDataReceivedEvent&)> dataHandler = {}) {
+    // `adjust` changes the settings before the session is built from them.
+    explicit TMockedTopicReader(std::function<void(TReadSessionEvent::TDataReceivedEvent&)> dataHandler = {},
+        std::function<void(TReadSessionSettings&)> adjust = {})
+    {
         Settings
             .RetryPolicy(IRetryPolicy::GetNoRetryPolicy())
             .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()))
@@ -1041,6 +1046,9 @@ public:
         Settings.EventHandlers_.HandlersExecutor(Executor);
         if (dataHandler) {
             Settings.EventHandlers_.DataReceivedHandler(std::move(dataHandler));
+        }
+        if (adjust) {
+            adjust(Settings);
         }
         Events = std::make_shared<TReadSessionEventsQueue<false>>(Settings);
         Exporter->Start();
@@ -1136,6 +1144,29 @@ public:
     std::shared_ptr<TCallbackContext<TSingleClusterReadSessionImpl<false>>> Context;
 };
 
+// True once the registry got `value` for the local buffer of the reader and the age gauge is registered.
+bool WaitBuffered(TMockedTopicReader& reader, double value) {
+    return reader.Registry->WaitUntil([&] {
+        const auto gauge = reader.Registry->GetGauge(LocalBufferMessagesMetric, {});
+        return gauge && gauge->Get() == value && reader.Registry->HasGauge(LocalBufferMessageAgeMaxMetric, {});
+    });
+}
+
+// A Kafka record batch of `records` one-byte records.
+std::string KafkaBatch(int records) {
+    NKafka::TKafkaRecordBatch batch;
+    batch.LastOffsetDelta = records - 1;
+    for (int i = 0; i < records; ++i) {
+        NKafka::TKafkaRecord record;
+        record.OffsetDelta = i;
+        record.SetValue("x");
+        record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(0);
+        batch.Records.push_back(std::move(record));
+    }
+    const TString bytes = NKafka::WriteKafkaRecordBatch(batch);
+    return std::string(bytes.data(), bytes.size());
+}
+
 class TDirectReadSessionImplTestSetup {
 public:
     enum class EFailure { Connect, Read, Start, Reconnect };
@@ -1181,17 +1212,11 @@ public:
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 0);
         reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
-        const auto buffered = [&](double value) {
-            return reader.Registry->WaitUntil([&] {
-                const auto gauge = reader.Registry->GetGauge(LocalBufferMessagesMetric, {});
-                return gauge && gauge->Get() == value && reader.Registry->HasGauge(LocalBufferMessageAgeMaxMetric, {});
-            });
-        };
         // The age reads the oldest receipt at once, so a release by the steps below would show here without a pass.
         const auto stillBuffered = [&] {
             return reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0;
         };
-        UNIT_ASSERT(buffered(3));
+        UNIT_ASSERT(WaitBuffered(reader, 3));
 
         const auto parent = reader.Context->TryGet();
         const auto stream = parent->PartitionStreams[1];
@@ -1210,12 +1235,12 @@ public:
             }
         }
         UNIT_ASSERT(stillBuffered());
-        UNIT_ASSERT(buffered(3));
+        UNIT_ASSERT(WaitBuffered(reader, 3));
 
         const auto event = reader.Events->GetEvent(false);
         UNIT_ASSERT(event);
         UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
-        UNIT_ASSERT(buffered(0));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
     }
 
     static void CheckTerminalCallback(EFailure failure) {
@@ -1432,6 +1457,65 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(delivered);
         UNIT_ASSERT_VALUES_EQUAL(delivered->Get(), 3);
         UNIT_ASSERT_VALUES_EQUAL(delivered->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(HandlerReleasesTheBufferWhenItStarts) {
+        using namespace NTopic::NTests;
+        bool releasedAtStart = false;
+        TMockedTopicReader* self = nullptr;
+        TMockedTopicReader reader([&](NTopic::TReadSessionEvent::TDataReceivedEvent&) {
+            releasedAtStart = WaitBuffered(*self, 0);
+        });
+        self = &reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({1000}));
+        UNIT_ASSERT(WaitBuffered(reader, 1000));
+        // The handler action waits in the executor: its messages and their age are still buffered.
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+        reader.RunHandlers();
+        UNIT_ASSERT(releasedAtStart);
+    }
+
+    Y_UNIT_TEST(GetEventsReleasesEveryResponseOfTheCall) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.StartPartition(2, "TestTopic", 0);
+        auto response = TMockedTopicReader::MakeReadResponse({2});
+        auto data = response.read_response().partition_data(0);
+        data.set_partition_session_id(2);
+        *response.mutable_read_response()->add_partition_data() = std::move(data);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(WaitBuffered(reader, 4));
+        UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false).size(), 2u);
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
+    Y_UNIT_TEST(CompressedKafkaBatchLeavesTheBufferByItsRecordCount) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
+        reader.StartPartition(1, "TestTopic", 0);
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* data = response.mutable_read_response()->add_partition_data();
+        data->set_partition_session_id(1);
+        auto* kafka = data->add_batches();
+        kafka->set_codec(Ydb::Topic::CODEC_KAFKA_BATCH);
+        auto* records = kafka->add_message_data();
+        records->set_offset(0);
+        records->set_data(KafkaBatch(10));
+        auto* raw = data->add_batches();
+        raw->set_codec(Ydb::Topic::CODEC_RAW);
+        auto* message = raw->add_message_data();
+        message->set_offset(10);
+        message->set_data("message");
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(WaitBuffered(reader, 11));
+
+        // A byte budget of 1 takes the Kafka blob alone.
+        const auto event = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetCompressedMessages().size(), 1u);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {

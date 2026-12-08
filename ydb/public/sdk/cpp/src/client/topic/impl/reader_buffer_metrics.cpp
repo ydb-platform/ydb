@@ -15,7 +15,9 @@ TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     Enlist();
 }
 
-void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt) noexcept {
+void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
+    std::vector<std::uint64_t> blobEnds) noexcept
+{
     if (!count) {
         return;
     }
@@ -27,7 +29,7 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
                 return;
             }
             try {
-                receipt->second = Receipts_.insert(Receipts_.end(), TReceipt{count, receivedAt});
+                receipt->second = Receipts_.insert(Receipts_.end(), TReceipt{count, receivedAt, std::move(blobEnds)});
             } catch (...) {
                 ByResponse_.erase(receipt);
                 throw;
@@ -43,22 +45,15 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
     MarkDirty();
 }
 
-void TReaderBufferMetrics::Take(const void* response, std::uint64_t count) noexcept {
-    {
-        std::lock_guard guard(Lock_);
-        const auto receipt = ByResponse_.find(response);
-        if (receipt == ByResponse_.end() || !count) {
-            return;
-        }
-        auto& remaining = receipt->second->Remaining;
-        const auto taken = std::min(count, remaining);
-        remaining -= taken;
-        Count_ -= taken;
-        if (!remaining) {
-            Erase(receipt);
-        }
+bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept {
+    auto& remaining = receipt->second->Remaining;
+    const auto taken = std::min(records, remaining);
+    remaining -= taken;
+    Count_ -= taken;
+    if (!remaining) {
+        Erase(receipt); // a fully taken response leaves no key behind that a new response at its address would hit
     }
-    MarkDirty();
+    return taken != 0;
 }
 
 void TReaderBufferMetrics::Release(const void* response) noexcept {

@@ -16,7 +16,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace NYdb::inline Dev {
 
@@ -127,10 +126,10 @@ public:
         TCounter CommitQueued{*this};
         TCounter CommitAcknowledged{*this};
 
-        // Reader threads, when data leaves a partition queue. `response` is the data's TDataDecompressionInfo.
-        void OnMessagesTaken(const void* response,
-            const std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>& compressedMessages,
-            std::uint64_t messagesTaken) noexcept;
+        // Delivery points reach the reader's buffer through a partition stream's topic.
+        TReaderBufferMetrics& GetBufferMetrics() const noexcept {
+            return Owner.GetBufferMetrics();
+        }
 
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         // `replacedTopic` and `replacedId` name the stream this one replaces when the server starts a

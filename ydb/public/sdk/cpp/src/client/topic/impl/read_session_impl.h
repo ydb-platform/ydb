@@ -140,6 +140,10 @@ public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
 
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
 private:
     struct TCounter {
         i64 DecompressedSize = 0;

@@ -42,21 +42,6 @@ TReaderMetrics::TTopic::TTopic(TReaderMetrics& owner, NMetrics::TLabels labels)
     Enlist();
 }
 
-void TReaderMetrics::TTopic::OnMessagesTaken(const void* response,
-    const std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>& compressedMessages,
-    std::uint64_t messagesTaken) noexcept
-{
-    // A compressed message carries its logical count. In decompress mode MessagesTaken also counts
-    // the replayed Kafka records skipped as already committed.
-    if (!compressedMessages.empty()) {
-        messagesTaken = 0;
-        for (const auto& message : compressedMessages) {
-            messagesTaken += message.GetLogicalMessageCount();
-        }
-    }
-    Owner.GetBufferMetrics().Take(response, messagesTaken);
-}
-
 std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
     return Acknowledged && RequestedEnd > *Acknowledged ? RequestedEnd - *Acknowledged : 0;
 }

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <functional>
 #include <iterator>
@@ -136,6 +137,26 @@ private:
     const std::shared_ptr<TLog> Log_ = std::make_shared<TLog>();
 };
 
+// What the read session's accumulator holds after an event: the messages it took per response.
+class TDelivered {
+public:
+    struct TCounter {
+        std::size_t MessagesCount = 0;
+    };
+
+    TDelivered& Add(const int& response, std::size_t count) {
+        Counters[std::shared_ptr<const int>(std::shared_ptr<const int>(), &response)].MessagesCount += count;
+        return *this;
+    }
+
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
+private:
+    std::map<std::shared_ptr<const int>, TCounter> Counters;
+};
+
 // A reader state on an exporter of its own, without a driver. The test starts the exporter.
 struct TReaderState {
     TReaderState(std::shared_ptr<TSetLogRegistry> registry, NMetrics::TLabels labels)
@@ -224,13 +245,13 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == -30; }));
         CheckAge(registry, labels, oldestAt, oldestAt);
 
-        buffer.Take(&first, 3);
+        buffer.ReleaseDelivered(TDelivered().Add(first, 3));
         UNIT_ASSERT(WaitCount(*registry, labels, 3));
         CheckAge(registry, labels, oldestAt, oldestAt);
-        buffer.Take(&first, 1);
+        buffer.ReleaseDelivered(TDelivered().Add(first, 1));
         UNIT_ASSERT(WaitCount(*registry, labels, 2));
         CheckAge(registry, labels, now, now);
-        buffer.Take(&second, 2);
+        buffer.ReleaseDelivered(TDelivered().Add(second, 2));
         buffer.FinishCreditStream(2);
         UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == 0; }));
@@ -282,7 +303,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&response, 1000, TClock::now());
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 1000));
-        buffer.Take(&response, 1000);
+        buffer.ReleaseDelivered(TDelivered().Add(response, 1000));
         UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
@@ -301,12 +322,12 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Receive(&a, 1, t0);
         buffer.Receive(&b, 1, t1);
         buffer.Receive(&c, 1, t2);
-        buffer.Take(&c, 1);
-        buffer.Take(&b, 1);
+        buffer.ReleaseDelivered(TDelivered().Add(c, 1));
+        buffer.ReleaseDelivered(TDelivered().Add(b, 1));
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 1));
         CheckAge(registry, labels, t0, t0);
-        buffer.Take(&a, 1);
+        buffer.ReleaseDelivered(TDelivered().Add(a, 1));
         UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
@@ -322,32 +343,35 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto t0 = t1 - std::chrono::seconds(10);
         buffer.Receive(&old, 2, t0);
         buffer.Receive(&service, 1, t1);
-        buffer.Take(&service, 1); // a service message with offset 0, taken before older data
+        buffer.ReleaseDelivered(TDelivered().Add(service, 1)); // a service message with offset 0, taken before older data
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 2));
         CheckAge(registry, labels, t0, t0);
-        buffer.Take(&old, 2);
+        buffer.ReleaseDelivered(TDelivered().Add(old, 2));
         UNIT_ASSERT(WaitCount(*registry, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
-    Y_UNIT_TEST(BufferReleasesUndecodedAndSkippedKafkaRecords) {
+    Y_UNIT_TEST(FullyTakenResponseKeyCanBeReceivedAgain) {
         const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
-        const auto topic = state.Metrics->GetTopic("orders");
         auto& buffer = state.Metrics->GetBufferMetrics();
-        const int corrupt = 0;
-        const int replayed = 0;
-        buffer.Receive(&corrupt, 10, TClock::now()); // Kafka header record counts
-        buffer.Receive(&replayed, 10, TClock::now());
-        topic->OnMessagesTaken(&corrupt, {}, 1); // one message carries the decompression error
-        topic->OnMessagesTaken(&replayed, {}, 10); // 5 delivered and 5 skipped as already committed
+        const int a = 0;
+        const int b = 0;
+        const auto t2 = TClock::now();
+        const auto t1 = t2 - std::chrono::seconds(10);
+        const auto t0 = t2 - std::chrono::seconds(20);
+        buffer.Receive(&a, 2, t0);
+        buffer.Receive(&b, 3, t1);
+        buffer.ReleaseDelivered(TDelivered().Add(b, 3));
+        buffer.Receive(&b, 4, t2); // a new response object at the address of the one fully taken
         state.Exporter->Start();
-        UNIT_ASSERT(WaitCount(*registry, labels, 9));
-        buffer.Release(&corrupt); // its last event was taken, so the response object is destroyed
-        UNIT_ASSERT(WaitCount(*registry, labels, 0));
-        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
+        UNIT_ASSERT(WaitCount(*registry, labels, 6));
+        CheckAge(registry, labels, t0, t0);
+        buffer.ReleaseDelivered(TDelivered().Add(a, 2));
+        UNIT_ASSERT(WaitCount(*registry, labels, 4));
+        CheckAge(registry, labels, t2, t2);
     }
 
     Y_UNIT_TEST(AgeFollowsOldestResponseWithoutExport) {
@@ -367,7 +391,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 3));
         CheckAge(registry, labels, t0, t0);
-        buffer.Take(&a, 1);
+        buffer.ReleaseDelivered(TDelivered().Add(a, 1));
         CheckAge(registry, labels, t1, t1);
         buffer.Release(&b);
         CheckAge(registry, labels, t2, t2);

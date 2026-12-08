@@ -1530,7 +1530,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             metricsTopic->ReceivedMessages.Add(static_cast<ui64>(decompressionInfo->GetMessagesInflight()));
         }
         if (ReaderMetrics) {
-            ReaderMetrics->GetBufferMetrics().Receive(decompressionInfo.get(), static_cast<ui64>(decompressionInfo->GetMessagesInflight()), receivedAt);
+            ReaderMetrics->GetBufferMetrics().Receive(*decompressionInfo, receivedAt);
         }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
@@ -2864,11 +2864,6 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
         TDataDecompressionInfoPtr<UseMigrationProtocol> parent = event.GetParent();
 
         auto decompressedData = event.TakeData(partitionStream, maxByteSize);
-        if constexpr (!UseMigrationProtocol) {
-            if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
-                metricsTopic->OnMessagesTaken(parent.get(), decompressedData.CompressedMessages, decompressedData.MessagesTaken);
-            }
-        }
         messages.insert(messages.end(),
                         std::make_move_iterator(decompressedData.Messages.begin()),
                         std::make_move_iterator(decompressedData.Messages.end()));
@@ -3002,6 +2997,9 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvents(bool block, std::option
         } while (block && eventInfos.empty());
     }
 
+    if constexpr (!UseMigrationProtocol) {
+        ReleaseLocalBuffer(eventInfos, accumulator);
+    }
     accumulator.OnUserRetrievedEvent();
 
     std::vector<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent> result;
@@ -3037,6 +3035,9 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvent(bool block, size_t maxBy
         } while (block && !eventInfo);
     }
 
+    if constexpr (!UseMigrationProtocol) {
+        ReleaseLocalBuffer(eventInfo, accumulator);
+    }
     accumulator.OnUserRetrievedEvent();
 
     if (eventInfo) {
@@ -3105,6 +3106,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
                 CountDeliveredMessages(data);
+                ReleaseLocalBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
@@ -3117,6 +3119,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
                 CountDeliveredMessages(data);
+                ReleaseLocalBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             typename TParent::TEvent event(std::move(data));
 

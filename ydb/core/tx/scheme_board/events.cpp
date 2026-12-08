@@ -133,6 +133,48 @@ bool NInternalEvents::TEvUpdate::TryDecompressPathDescription() {
     return true;
 }
 
+void NInternalEvents::TEvUpdate::PreferPathDescriptionDelta(
+        const NKikimrSchemeBoard::TPathDescriptionDelta& delta, size_t fullWireSize)
+{
+    if (fullWireSize > NActors::EventMaxByteSize - NotifyMetadataAllowance) {
+        return;
+    }
+    const size_t payloadSize = Record.HasDescribeSchemeResultLz4()
+        ? Record.GetDescribeSchemeResultLz4().size()
+        : Record.GetDescribeSchemeResultSerialized(0).size();
+    // Account for the extra tag and length of the delta envelope.
+    constexpr size_t EnvelopeAllowance = 8;
+    if (delta.ByteSizeLong() + EnvelopeAllowance >= payloadSize) {
+        return;
+    }
+    if (Record.HasDescribeSchemeResultLz4()) {
+        TString compressed;
+        compressed.swap(*Record.MutableDescribeSchemeResultLz4());
+        Record.ClearDescribeSchemeResultLz4();
+    } else {
+        Record.MutableDescribeSchemeResultSerialized()->DeleteSubrange(0, 1);
+    }
+    *Record.MutablePathDescriptionDelta() = delta;
+    InvalidateCachedByteSize();
+}
+
+bool NInternalEvents::TEvUpdate::TryRestorePathDescription(TStringBuf base) {
+    if (Record.HasDescribeSchemeResultLz4() || Record.DescribeSchemeResultSerializedSize()
+        || !Record.GetNeedAck() || Record.GetIsDeletion() || Record.HasDeletedLocalPathIds()
+        || Record.HasMigratedLocalPathIds() || !Record.HasPathSubdomainPathId())
+    {
+        return false;
+    }
+    TString restored;
+    if (!TryApplyPathDescriptionDelta(base, Record.GetPathDescriptionDelta(), restored)) {
+        return false;
+    }
+    Record.ClearPathDescriptionDelta();
+    Record.AddDescribeSchemeResultSerialized(std::move(restored));
+    InvalidateCachedByteSize();
+    return CalculateSerializedSize() <= NActors::EventMaxByteSize - NotifyMetadataAllowance;
+}
+
 TOpaquePathDescription NInternalEvents::TEvUpdate::ExtractPathDescription() {
     return MakeOpaquePathDescription(Record);
 }

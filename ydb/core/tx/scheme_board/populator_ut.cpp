@@ -26,7 +26,7 @@ namespace NSchemeBoard {
 using namespace NSchemeShardUT_Private;
 
 Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
-    TString MakeDescription(bool split, bool includeBoundaries) {
+    TString MakePartitionData(bool split, bool includeBoundaries) {
         NKikimrScheme::TEvDescribeSchemeResult partitions;
         auto* path = partitions.MutablePathDescription();
         for (ui32 i = 1; i <= 1024; ++i) {
@@ -43,10 +43,14 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
                 path->AddTablePartitions()->SetDatashardId(10000);
             }
         }
+        return partitions.SerializeAsString();
+    }
+
+    TString MakeDescription(bool split, bool includeBoundaries) {
         NKikimrScheme::TEvDescribeSchemeResult metadata;
         metadata.SetPath("/Root/Table");
         metadata.MutablePathDescription()->MutableSelf()->SetPathVersion(split ? 31 : 30);
-        return SerializeDescribeSchemeResult(partitions.SerializeAsString(), metadata);
+        return SerializeDescribeSchemeResult(MakePartitionData(split, includeBoundaries), metadata);
     }
 
     Y_UNIT_TEST(SplitAndMergePreserveBothWireSectionsAndMetadata) {
@@ -83,6 +87,121 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         copy->SetBaseOffset(before.size());
         UNIT_ASSERT(!TryApplyPathDescriptionDelta(before, delta, output));
         UNIT_ASSERT_VALUES_EQUAL(output, "unchanged");
+    }
+
+    void CheckRemoteReplicaDelta(bool rejectDelta) {
+        TTestBasicRuntime runtime(2);
+        const THashMap<ui32, TVector<ui32>> replicaNodes{{0, {1}}};
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaNodes));
+
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 1);
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto info = GetStateStorageInfo(runtime);
+        const auto replicaService = info->RingGroups.front().Rings.front().Replicas.front();
+        const auto replica = runtime.GetLocalServiceId(replicaService, 1);
+        UNIT_ASSERT(replica);
+
+        TActorId child;
+        size_t handshakes = 0;
+        auto handshakeObserver = runtime.AddObserver<NInternalEvents::TEvHandshakeResponse>([&](auto& ev) {
+            if (ev->Sender == replica) {
+                child = ev->Recipient;
+                if (++handshakes > 1 && !rejectDelta) {
+                    // A replica with LZ4 support but no delta support.
+                    ev->Get()->Record.ClearSupportsPathDescriptionDelta();
+                }
+            }
+        });
+
+        size_t deltas = 0;
+        size_t rejected = 0;
+        bool sawFullReplay = false;
+        auto ackObserver = runtime.AddObserver<NSchemeshardEvents::TEvUpdateAck>([&](auto& ev) {
+            if (ev->Sender == replica && ev->Recipient == child
+                && ev->Get()->Record.GetRejectedPathDescriptionDelta())
+            {
+                UNIT_ASSERT(rejectDelta);
+                UNIT_ASSERT_VALUES_EQUAL(deltas, 1);
+                UNIT_ASSERT(!sawFullReplay);
+                ++rejected;
+            }
+        });
+
+        auto updateObserver = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
+            if (!child || ev->Sender != child || !ev->Cookie || ev->Get()->GetPathId() != pathId) {
+                return;
+            }
+            auto& record = *ev->Get()->MutableRecord();
+            const auto version = record.GetPathDirEntryPathVersion();
+            if (handshakes == 1 && version == 2) {
+                UNIT_ASSERT(record.HasPathDescriptionDelta());
+                UNIT_ASSERT(!record.HasDescribeSchemeResultLz4());
+                UNIT_ASSERT_VALUES_EQUAL(record.DescribeSchemeResultSerializedSize(), 0);
+                auto& delta = *record.MutablePathDescriptionDelta();
+                UNIT_ASSERT_VALUES_EQUAL(delta.GetBaseVersion(), 1);
+                ++deltas;
+                if (rejectDelta) {
+                    delta.SetBaseVersion(0);
+                }
+            } else {
+                UNIT_ASSERT(!record.HasPathDescriptionDelta());
+                UNIT_ASSERT(record.HasDescribeSchemeResultLz4());
+                if (rejectDelta && version == 2) {
+                    UNIT_ASSERT_VALUES_EQUAL(rejected, 1);
+                    sawFullReplay = true;
+                }
+            }
+        });
+
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        runtime.WaitFor("remote replica handshake", [&] { return handshakes == 1; }, TDuration::Seconds(10));
+        runtime.EnableScheduleForActor(child, true);
+
+        auto publishAndRead = [&](ui64 version, bool split) {
+            auto msg = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            msg->Record = GenerateDescribe("/Root/Table", pathId, version);
+            msg->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            msg->PreSerializedData = MakePartitionData(split, true);
+            const TString serialized = SerializeDescribeSchemeResult(msg->PreSerializedData, msg->Record);
+
+            runtime.Send(new IEventHandle(populator, edge, msg.Release(), 0, version));
+            auto ack = runtime.GrabEdgeEvent<NSchemeshardEvents::TEvUpdateAck>(edge, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, version);
+            UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetVersion(), version);
+            if (rejectDelta && version == 2) {
+                UNIT_ASSERT(sawFullReplay);
+            }
+
+            const auto subscriber = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)), 0, true);
+            auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, TDuration::Seconds(10));
+            const auto& record = notify->Get()->GetRecord();
+            UNIT_ASSERT_VALUES_EQUAL(record.GetVersion(), version);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetDescribeSchemeResultSerialized(), serialized);
+        };
+
+        publishAndRead(1, false);
+        publishAndRead(2, true);
+        UNIT_ASSERT_VALUES_EQUAL(deltas, 1);
+        if (rejectDelta) {
+            UNIT_ASSERT_VALUES_EQUAL(rejected, 1);
+            UNIT_ASSERT_VALUES_EQUAL(handshakes, 2);
+        } else {
+            runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.WaitFor("handshake without delta capability", [&] { return handshakes == 2; }, TDuration::Seconds(10));
+            publishAndRead(3, false);
+            publishAndRead(4, true);
+            UNIT_ASSERT_VALUES_EQUAL(deltas, 1);
+        }
+    }
+
+    Y_UNIT_TEST(RemoteReplicaAppliesDeltaAndRenegotiatesOnReconnect) {
+        CheckRemoteReplicaDelta(false);
+    }
+
+    Y_UNIT_TEST(RemoteReplicaRequestsFullReplayForWrongDeltaBase) {
+        CheckRemoteReplicaDelta(true);
     }
 
     Y_UNIT_TEST(SkipsUnframedAndSmallDescriptions) {

@@ -794,6 +794,7 @@ private:
 
         auto response = MakeHolder<NInternalEvents::TEvHandshakeResponse>(owner, info.Generation);
         response->Record.SetSupportsLz4Update(true);
+        response->Record.SetSupportsPathDescriptionDelta(true);
         Send(ev->Sender, std::move(response), 0, ev->Cookie);
     }
 
@@ -835,11 +836,26 @@ private:
             if (populatorIt->second.AwaitingUpdateReplay) {
                 return;
             }
-            if (!ev->Get()->TryDecompressPathDescription()) {
+            const bool hasDelta = record.HasPathDescriptionDelta();
+            if (hasDelta && ev->Sender != populatorIt->second.PopulatorActor) {
+                return;
+            }
+            bool decoded = false;
+            if (hasDelta) {
+                const auto& delta = record.GetPathDescriptionDelta();
+                const auto* base = Descriptions.FindPtr(pathId);
+                decoded = pathId && base && !base->IsEmpty() && base->GetPath() == path && delta.HasBaseVersion()
+                    && delta.GetBaseVersion() == base->GetVersion()
+                    && delta.GetBaseVersion() < record.GetPathDirEntryPathVersion()
+                    && ev->Get()->TryRestorePathDescription(base->GetDescribeSchemeResultSerialized());
+            } else {
+                decoded = ev->Get()->TryDecompressPathDescription();
+            }
+            if (!decoded) {
                 // Updates ahead of the failed one must not advance the replay
                 // cursor or commit the generation before the next handshake.
                 populatorIt->second.AwaitingUpdateReplay = true;
-                YDB_LOG_ERROR("Reject invalid compressed description",
+                YDB_LOG_ERROR("Reject invalid encoded description",
                     {"selfId", SelfId()},
                     {"sender", ev->Sender},
                     {"owner", owner},
@@ -848,7 +864,11 @@ private:
                 auto rejected = MakeHolder<NSchemeshardEvents::TEvUpdateAck>();
                 rejected->Record.SetOwner(owner);
                 rejected->Record.SetGeneration(generation);
-                rejected->Record.SetRejectedLz4(true);
+                if (hasDelta) {
+                    rejected->Record.SetRejectedPathDescriptionDelta(true);
+                } else {
+                    rejected->Record.SetRejectedLz4(true);
+                }
                 Send(ev->Sender, std::move(rejected), 0, ev->Cookie);
                 return;
             }

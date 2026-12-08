@@ -124,13 +124,16 @@ bool TReaderMetrics::TDurations::TakePending() {
         Backlog.end());
     Next = 0;
     Failed.reset();
-    std::lock_guard guard(Lock);
-    Pending.swap(Backlog);
-    const auto kept = std::min(Pending.size(), MaxPendingSamples - Backlog.size());
-    Backlog.insert(Backlog.end(), Pending.end() - kept, Pending.end());
-    Pending.clear(); // keeps the capacity
-    Busy = !Backlog.empty();
-    return Busy;
+    {
+        std::lock_guard guard(Lock);
+        Pending.swap(Spare); // the merge below copies outside the lock that every hand-over takes
+        Busy = !Spare.empty() || !Backlog.empty();
+    }
+    const auto kept = std::min(Backlog.size(), MaxPendingSamples - Spare.size());
+    Backlog.erase(Backlog.begin(), Backlog.end() - kept);
+    Backlog.insert(Backlog.end(), Spare.begin(), Spare.end()); // after the deferred pairs: hand-over order
+    Spare.clear(); // keeps the capacity
+    return !Backlog.empty();
 }
 
 bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {

@@ -1381,6 +1381,47 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, ProcessingDurationMetric, labels), 0u);
     }
 
+    Y_UNIT_TEST(RepeatedDeferralDropsTheOldestDeferredPairs) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto thirdThrow = NThreading::NewPromise();
+        int throws = 0; // export thread
+        // The processing registration throws in three cycles. During a cycle's pass the tasks handed over
+        // join the next cycle, and only the processing pairs are deferred.
+        registry->OnHistogram = [&](const std::string& name, const NMetrics::TLabels&,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDurationMetric || throws == 3) {
+                return histogram;
+            }
+            if (++throws == 1) {
+                for (int i = 0; i < 100; ++i) {
+                    RunTask(*topic, ECodec::GZIP, 3);
+                }
+            } else if (throws == 2) {
+                for (int i = 0; i < 8'142; ++i) { // 16,284 pairs: room for 100 of the 200 deferred ones
+                    RunTask(*topic, ECodec::GZIP, 1);
+                }
+            } else {
+                thirdThrow.SetValue();
+            }
+            throw std::runtime_error("registration failed");
+        };
+        for (int i = 0; i < 100; ++i) {
+            RunTask(*topic, ECodec::GZIP, 1);
+        }
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thirdThrow.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        const auto labels = UnitHistogramLabels("gzip");
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 100u + 100 + 8'142);
+        // The newer deferred pairs, of weight 3, survive the third cycle; the oldest, of weight 1, are dropped.
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, ProcessingDurationMetric, labels), 3u * 100 + 8'142);
+    }
+
     Y_UNIT_TEST(FailedRecordManyChunkIsNotSentAgain) {
         std::vector<size_t> chunks; // export thread; read after the exporter stopped
         auto failed = NThreading::NewPromise<size_t>();

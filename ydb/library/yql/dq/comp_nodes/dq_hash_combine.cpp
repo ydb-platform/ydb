@@ -1,4 +1,5 @@
 #include "dq_hash_combine.h"
+#include "dq_hash_combine_block_hash.h"
 #include "dq_hash_combine_layout.h"
 #include "dq_hash_operator_common.h"
 #include "dq_hash_operator_serdes.h"
@@ -1214,11 +1215,11 @@ protected:
         }
     }
 
-    EFillState ProcessFetchedRow(TUnboxedValue* const* input) {
+    EFillState ProcessFetchedRow(TUnboxedValue* const* input, const ui64* hash = nullptr) {
         TArrayRef<TUnboxedValuePod> keyBuf(TempKeyBuffer);
         LoadItemAndKey(input, keyBuf.data());
         Y_DEFER { DiscardComputedKey(keyBuf); };
-        return ProcessFetchedRow(input, keyBuf, Hasher(keyBuf.data()));
+        return ProcessFetchedRow(input, keyBuf, hash ? *hash : Hasher(keyBuf.data()));
     }
 
     EFillState ProcessPrefetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash) {
@@ -1350,7 +1351,7 @@ protected:
         return PassthroughKeys && SpillingStack.empty() && !BypassActivated;
     }
 
-    void CollectPrefetchRow(TUnboxedValue* const* input) {
+    void CollectPrefetchRow(TUnboxedValue* const* input, const ui64* hash) {
         const size_t slot = PrefetchCount;
         TUnboxedValue* rowSlot = PrefetchRows.data() + slot * InputUnpackedWidth;
         for (size_t i = 0; i < InputUnpackedWidth; ++i) {
@@ -1362,7 +1363,7 @@ protected:
             keySlot[i] = *input[PassthroughKeysSourceItems[i]];
         }
 
-        PrefetchHashes[slot] = Hasher(keySlot);
+        PrefetchHashes[slot] = hash ? *hash : Hasher(keySlot);
         ++PrefetchCount;
     }
 
@@ -1408,13 +1409,13 @@ protected:
         return PrefetchPos;
     }
 
-    EFillState ProcessInputRow(TUnboxedValue* const* input) {
+    EFillState ProcessInputRow(TUnboxedValue* const* input, const ui64* hash = nullptr) {
         ++InputRows;
         if (CanPrefetch()) {
-            CollectPrefetchRow(input);
+            CollectPrefetchRow(input, hash);
             return PrefetchCount == DqAggregationPrefetchBatchSize ? ProcessPrefetchBatch() : EFillState::ContinueFilling;
         }
-        return ProcessFetchedRow(input);
+        return ProcessFetchedRow(input, hash);
     }
 
     EFillState ProcessInputFinished() {
@@ -1456,7 +1457,8 @@ public:
         , WideFieldsIndex(wideFieldsIndex)
         , KeyTypes(keyTypes)
         , RecordLayout(keyItemTypes, stateItemTypes)
-        , Hasher(THashFunc(KeyTypes, GetInstanceSeed(this)))
+        , HashSeed(GetInstanceSeed(this))
+        , Hasher(THashFunc(KeyTypes, HashSeed))
         , Equals(TEqualsFunc(&RecordLayout.GetKeyLayout()))
         , Draining(false)
         , SourceEmpty(false)
@@ -1796,6 +1798,7 @@ protected:
     TMultiType* KeysAndStatesType;
     TDqHashCombineLayout RecordLayout;
     std::unique_ptr<TFastFinalize> FastFinalizer;
+    const ui64 HashSeed;
     THashFunc const Hasher;
     TEqualsFunc const Equals;
     using TStore = TSegmentedArena;
@@ -1973,6 +1976,7 @@ class TBlockAggregationState: public TBaseAggregationState
 {
 private:
     bool OpenBlock() {
+        InputHashEnd = 0;
         const auto batchLength = TArrowBlock::From(InputBuffer.back()).GetDatum().scalar_as<arrow::UInt64Scalar>().value;
         if (!batchLength) {
             CurrentInputBatchSize = 0;
@@ -1984,6 +1988,33 @@ private:
         CurrentInputBatchPtr = 0;
 
         return true;
+    }
+
+    void HashInputBatch() {
+        InputHashBegin = CurrentInputBatchPtr;
+        const size_t count = std::min(InputHashes.size(), CurrentInputBatchSize - InputHashBegin);
+        std::fill_n(InputHashes.data(), count, HashSeed);
+        const bool singleKey = KeyTypes.size() == 1;
+
+        for (size_t key = 0; key < KeyHashUpdaters.size(); ++key) {
+            const auto column = PassthroughKeysSourceItems[key];
+            const auto& datum = TArrowBlock::From(InputBuffer[column]).GetDatum();
+            if (datum.is_scalar()) {
+                const auto item = InputReaders[column]->GetScalarItem(*datum.scalar());
+                const TUnboxedValue value = InputItemConverters[column]->MakeValue(item, Ctx.HolderFactory);
+                const ui64 hash = value ? NUdf::GetValueHash(KeyTypes[key].first, value) : HashOfNull;
+                for (size_t i = 0; i < count; ++i) {
+                    InputHashes[i] = singleKey && !value ? HashOfNull : CombineHashes(InputHashes[i], hash);
+                }
+            } else {
+                KeyHashUpdaters[key](*datum.array(), InputHashBegin, count, InputHashes.data(), singleKey);
+            }
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            InputHashes[i] *= 11400714819323198485ull;
+        }
+        InputHashEnd = InputHashBegin + count;
     }
 
 public:
@@ -2055,6 +2086,20 @@ public:
 
         BlockArrays.resize(OutputColumns);
         BlockDatums.resize(OutputColumns);
+
+        if (PassthroughKeys) {
+            for (const auto& key : KeyTypes) {
+                const auto updater = GetAggregationBlockHashUpdater(key.first);
+                if (!updater) {
+                    KeyHashUpdaters.clear();
+                    break;
+                }
+                KeyHashUpdaters.push_back(updater);
+            }
+            if (!KeyHashUpdaters.empty()) {
+                InputHashes.resize(4096);
+            }
+        }
     }
 
     void UnpackNextRowFromCurrentInputBlock() {
@@ -2206,8 +2251,15 @@ public:
             MKQL_ENSURE(!Draining && !SourceEmpty, "Can't fill while draining or when the source is exhausted");
 
             while (CurrentInputBatchPtr < CurrentInputBatchSize) {
+                const ui64* hash = nullptr;
+                if (!KeyHashUpdaters.empty()) {
+                    if (CurrentInputBatchPtr == InputHashEnd) {
+                        HashInputBatch();
+                    }
+                    hash = &InputHashes[CurrentInputBatchPtr - InputHashBegin];
+                }
                 UnpackNextRowFromCurrentInputBlock();
-                const EFillState result = ProcessInputRow(RowBufferPointers.data());
+                const EFillState result = ProcessInputRow(RowBufferPointers.data(), hash);
                 if (result != EFillState::ContinueFilling) {
                     return result;
                 }
@@ -2356,6 +2408,10 @@ private:
 
     size_t CurrentInputBatchSize = 0;
     size_t CurrentInputBatchPtr = 0;
+    std::vector<TAggregationBlockHashUpdater> KeyHashUpdaters;
+    std::vector<ui64, TMKQLAllocator<ui64>> InputHashes;
+    size_t InputHashBegin = 0;
+    size_t InputHashEnd = 0;
 };
 
 class TDqHashCombine;

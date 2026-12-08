@@ -9,6 +9,7 @@
 
 #include <util/generic/serialized_enum.h>
 
+#include <limits>
 #include <utility>
 
 namespace NYdb::inline Dev::NTopic {
@@ -36,13 +37,15 @@ constexpr TTopicCounter TopicCounters[] = {
 
 } // namespace
 
-TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels)
-    : Labels(std::move(labels))
+TReaderMetrics::TTopic::TTopic(TReaderMetrics& owner, NMetrics::TLabels labels)
+    : TNode(owner)
+    , Labels(std::move(labels))
 {
+    Enlist();
 }
 
 std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
-    std::shared_ptr<TGRpcConnectionsImpl> connections,
+    const std::shared_ptr<TGRpcConnectionsImpl>& connections,
     const std::string& endpoint,
     const std::string& database,
     const TReadSessionSettings& settings)
@@ -60,32 +63,53 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     if (!settings.WithoutConsumer_) {
         labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
     }
-    auto metrics = std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels));
-    metrics->Connections = std::move(connections);
-    metrics->Arm();
-    return metrics;
+    return Create(connections->GetMetricExporter(), std::move(registry), std::move(labels));
 }
 
-TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
-    : Registry(std::move(registry))
+std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
+    std::shared_ptr<NObs::TMetricExporter> exporter,
+    std::shared_ptr<NMetrics::IMetricRegistry> registry,
+    NMetrics::TLabels labels)
+{
+    auto* const state = new TReaderMetrics(std::move(exporter), std::move(registry), std::move(labels));
+    if (!state->Attach()) {
+        delete state; // the driver is stopping: this reader has no metrics
+        return nullptr;
+    }
+    // If the control block cannot be allocated, shared_ptr calls the deleter, which retires the state.
+    return std::shared_ptr<TReaderMetrics>(state, [](TReaderMetrics* self) {
+        if (!self->Retire()) {
+            delete self; // detached when the driver stopped: plain memory
+        }
+    });
+}
+
+TReaderMetrics::TReaderMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
+    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
+    : TSource(std::move(exporter))
+    , Registry(std::move(registry))
     , Labels(std::move(labels))
 {
 }
 
-std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) {
-    std::lock_guard guard(Lock);
-    auto& topic = Topics[path];
-    if (!topic) {
-        auto labels = Labels;
-        labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(std::move(labels)));
+std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) noexcept {
+    try {
+        std::lock_guard guard(TopicsLock);
+        auto& topic = Topics[path];
+        if (!topic) {
+            auto labels = Labels;
+            labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
+            topic.reset(new TTopic(*this, std::move(labels)));
+        }
+        return std::shared_ptr<TTopic>(shared_from_this(), topic.get());
+    } catch (...) {
+        return nullptr; // out of memory: this partition session is not counted
     }
-    return topic;
 }
 
 void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {
     if (bytes > 0) {
-        ReceivedBytes.Add(static_cast<std::uint64_t>(bytes));
+        ReceivedBytes.Bytes.Add(static_cast<std::uint64_t>(bytes));
     }
 }
 
@@ -102,124 +126,127 @@ void TReaderMetrics::RecordSessionError(ESessionErrorRetryDecision decision, ESt
         if (names.find(status) == names.end()) {
             status = EStatus::STATUS_UNDEFINED;
         }
-        std::lock_guard guard(SessionErrorsLock);
-        if (decision == ESessionErrorRetryDecision::Stop
-                ? !SessionErrorsTerminal.exchange(true) : !SessionErrorsTerminal.load()) {
-            SessionErrors.try_emplace({decision, status}).first->second.Add(1);
+        TSessionError* error = nullptr;
+        {
+            std::lock_guard guard(SessionErrorsLock);
+            if (decision == ESessionErrorRetryDecision::Stop
+                    ? SessionErrorsTerminal.exchange(true) : SessionErrorsTerminal.load()) {
+                return;
+            }
+            auto& slot = SessionErrors[{decision, status}];
+            if (!slot) {
+                slot.reset(new TSessionError(*this, decision, status));
+            }
+            error = slot.get();
         }
+        error->Errors.Add(1); // after the lock: marking may take the exporter mutex
     } catch (...) {
-        // Observability must not change the stream's recovery decision.
+        // Out of memory: this error is not counted; the stream's recovery decision is unchanged.
     }
 }
 
-void TReaderMetrics::Stop() {
-    NYdbGrpc::IQueueClientContextPtr context;
-    {
-        std::lock_guard guard(Lock);
-        Stopped = true;
-        context = std::move(TimerContext);
-    }
-    if (context) {
-        context->Cancel();
+void TReaderMetrics::AddNode(TNode& node) noexcept {
+    node.NextNode = Nodes.load();
+    while (!Nodes.compare_exchange_weak(node.NextNode, &node)) {
     }
 }
 
-void TReaderMetrics::Export() {
-    for (const auto& topic : CopyTopics()) {
-        for (const auto& counter : TopicCounters) {
-            ExportCounter(topic.get()->*counter.Counter, topic->Labels,
-                counter.Name, counter.Description, NObs::MetricUnit::kMessage);
+void TReaderMetrics::Schedule(TNode& node) noexcept {
+    if (!node.Dirty.exchange(true)) {
+        PushDirty(node);
+        RequestExport();
+    }
+}
+
+void TReaderMetrics::PushDirty(TNode& node) noexcept {
+    node.NextDirty = Dirty.load();
+    while (!Dirty.compare_exchange_weak(node.NextDirty, &node)) {
+    }
+}
+
+TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
+    const bool final = IsRetired();
+    if (!Taken) {
+        Taken = Dirty.exchange(nullptr);
+    }
+    while (Taken && budget) {
+        TNode& node = *Taken;
+        Taken = node.NextDirty; // before Dirty is cleared: a hook may link the node again at once
+        node.Dirty.store(false);
+        bool done = false;
+        try {
+            done = node.Export(budget, final);
+        } catch (...) {
+            // The node keeps what it has not published.
         }
-    }
-    ExportCounter(ReceivedBytes, Labels, NObs::MetricName::kTopicReaderReceivedBytes,
-        NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes);
-    for (auto* error : CopySessionErrors(/* pendingOnly */ true)) {
-        const auto& [decision, status] = error->first;
-        ExportCounter(error->second, SessionErrorLabels(decision, status), NObs::MetricName::kTopicReaderSessionErrors,
-            NObs::MetricDescription::kTopicReaderSessionErrors, NObs::MetricUnit::kError);
-    }
-}
-
-bool TReaderMetrics::Arm() {
-    auto context = Connections->CreateContext(); // empty once the driver is stopping
-    NYdbGrpc::IQueueClientContextPtr fired; // the previous timer context is released outside Lock
-    {
-        std::lock_guard guard(Lock);
-        fired = std::exchange(TimerContext, Stopped ? nullptr : context);
-        if (!TimerContext) {
-            return false;
-        }
-    }
-    Connections->ScheduleCallback(ExportPeriod, [self = shared_from_this()](bool) {
-        // gRPC completion thread: only hand the pass over to the response pool.
-        self->Connections->PostToResponseQueue([self] { self->Tick(); });
-    }, std::move(context));
-    return true;
-}
-
-// The response pool does not catch exceptions, so none may leave Tick().
-void TReaderMetrics::Tick() {
-    try {
-        Export();
-    } catch (...) {
-        // Preparing the pass failed: the deltas stay pending for the next pass.
-    }
-    bool armed = false;
-    try {
-        armed = Arm();
-    } catch (...) {
-        // No timer is scheduled: release its context, which would block TDriver::Stop(true).
-        NYdbGrpc::IQueueClientContextPtr context;
-        std::lock_guard guard(Lock);
-        context = std::move(TimerContext);
-    }
-    if (armed) {
-        return;
-    }
-    try {
-        Export(); // values recorded while the pass above was running
-    } catch (...) {
-        // The final pass failed: the deltas still pending are dropped with the reader.
-    }
-    try {
-        Release();
-    } catch (...) {
-        // The instruments are dropped with the topics instead.
-    }
-}
-
-void TReaderMetrics::Release() {
-    // Instruments are dropped on the export thread, so no registry destructor runs elsewhere.
-    for (const auto& topic : CopyTopics()) {
-        for (const auto& counter : TopicCounters) {
-            (topic.get()->*counter.Counter).Instrument.reset();
+        if (!done && !node.Dirty.exchange(true)) {
+            if (budget) {
+                PushDirty(node); // the registry refused: next cycle
+            } else {
+                node.NextDirty = Taken; // out of budget: next turn of this cycle
+                Taken = &node;
+            }
         }
     }
-    ReceivedBytes.Instrument.reset();
-    for (auto* error : CopySessionErrors(/* pendingOnly */ false)) {
-        error->second.Instrument.reset();
+    if (Taken) {
+        return EPass::More;
     }
+    if (Dirty.load()) {
+        RequestExport(); // marked since the stack was taken: next cycle
+        return EPass::Done;
+    }
+    return final ? EPass::Finished : EPass::Done;
 }
 
-std::vector<std::shared_ptr<TReaderMetrics::TTopic>> TReaderMetrics::CopyTopics() {
-    std::vector<std::shared_ptr<TTopic>> topics;
-    std::lock_guard guard(Lock);
-    topics.reserve(Topics.size());
-    for (const auto& [_, topic] : Topics) {
-        topics.push_back(topic);
-    }
-    return topics;
-}
-
-std::vector<TReaderMetrics::TSessionErrors::value_type*> TReaderMetrics::CopySessionErrors(bool pendingOnly) {
-    std::vector<TSessionErrors::value_type*> errors;
-    std::lock_guard guard(SessionErrorsLock);
-    for (auto& error : SessionErrors) {
-        if (!pendingOnly || error.second.Pending.load(std::memory_order_relaxed)) {
-            errors.push_back(&error);
+void TReaderMetrics::Detach() noexcept {
+    // The last pass. It visits every node, marked or not: no later cycle exists, and a published
+    // value of a node that nobody marked still has to come back to zero.
+    for (TNode* node = Nodes.load(); node; node = node->NextNode) {
+        size_t budget = std::numeric_limits<size_t>::max();
+        try {
+            node->Export(budget, true);
+        } catch (...) {
+            // What the node could not publish now is not published.
         }
+        node->Release();
     }
-    return errors;
+    Registry.reset();
+}
+
+bool TReaderMetrics::TTopic::Export(size_t& budget, bool final) {
+    bool done = true;
+    for (const auto& counter : TopicCounters) {
+        done = ExportCounter(this->*counter.Counter, Labels, counter.Name, counter.Description,
+            NObs::MetricUnit::kMessage, budget, final) && done;
+    }
+    return done;
+}
+
+void TReaderMetrics::TTopic::Release() noexcept {
+    for (const auto& counter : TopicCounters) {
+        ReleaseCounter(this->*counter.Counter);
+    }
+}
+
+bool TReaderMetrics::TReceivedBytes::Export(size_t& budget, bool final) {
+    return ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
+        NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes, budget, final);
+}
+
+void TReaderMetrics::TReceivedBytes::Release() noexcept {
+    ReleaseCounter(Bytes);
+}
+
+bool TReaderMetrics::TSessionError::Export(size_t& budget, bool final) {
+    if (Labels.empty()) {
+        Labels = Owner.SessionErrorLabels(Decision, Status);
+    }
+    return ExportCounter(Errors, Labels, NObs::MetricName::kTopicReaderSessionErrors,
+        NObs::MetricDescription::kTopicReaderSessionErrors, NObs::MetricUnit::kError, budget, final);
+}
+
+void TReaderMetrics::TSessionError::Release() noexcept {
+    ReleaseCounter(Errors);
 }
 
 NMetrics::TLabels TReaderMetrics::SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const {
@@ -232,29 +259,47 @@ NMetrics::TLabels TReaderMetrics::SessionErrorLabels(ESessionErrorRetryDecision 
     return labels;
 }
 
-void TReaderMetrics::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
-    std::string_view name, std::string_view description, std::string_view unit)
+bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
+    std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final)
 {
-    if (!counter.Pending.load(std::memory_order_relaxed)) {
-        return;
+    if (!counter.Pending.load()) {
+        return true;
     }
-    std::uint64_t delta = 0;
-    try {
-        if (!counter.Instrument) {
-            counter.Instrument = Registry->Counter(
+    if (!counter.Refused && !counter.Instrument) {
+        if (!budget) {
+            return false;
+        }
+        --budget;
+        try {
+            counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));
+            counter.Refused = !counter.Instrument; // null: the registry does not provide this counter
+        } catch (...) {
+            if (final) {
+                counter.Pending.store(0); // never published, and no later pass will retry
+            }
+            return final; // transient: the delta stays pending for the next cycle
         }
-        if (counter.Instrument) {
-            delta = counter.Pending.exchange(0, std::memory_order_relaxed);
-            counter.Instrument->Add(delta);
-            delta = 0;
-        }
+    }
+    if (counter.Refused) {
+        counter.Pending.store(0);
+        return true;
+    }
+    if (!budget) {
+        return false;
+    }
+    --budget;
+    const auto delta = counter.Pending.exchange(0);
+    try {
+        counter.Instrument->Add(delta);
     } catch (...) {
-        // The registry failed: the delta stays pending for the next pass.
+        // The registry may have applied a part of the delta, so it is not sent again.
     }
-    if (delta) {
-        counter.Pending.fetch_add(delta, std::memory_order_relaxed);
-    }
+    return true;
+}
+
+void TReaderMetrics::TNode::ReleaseCounter(TCounter& counter) noexcept {
+    counter.Instrument.reset();
 }
 
 } // namespace NYdb::NTopic

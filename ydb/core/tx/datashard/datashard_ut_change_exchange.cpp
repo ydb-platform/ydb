@@ -6047,6 +6047,62 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(!childRegisteredWithoutKeyRange);
     }
 
+    Y_UNIT_TEST(RepeatedWriterFailureBacksOffOnUnchangedLayout) {
+        TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const auto shard = ResolveTablet(runtime, GetTableShards(server, edge, "/Root/Table").at(0));
+        TActorId sender;
+        TVector<TMonotonic> failures;
+        TVector<TMonotonic> refreshes;
+
+        auto deliveries = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRecords>([&](auto& ev) {
+            if (ev->Sender == shard) {
+                sender = ev->Recipient;
+            } else if (ev->Sender == sender && failures.size() < 2) {
+                // Disconnect two consecutive writers before they can send the same record.
+                failures.push_back(runtime.GetCurrentMonotonicTime());
+                using TWriter = NPQ::TEvPartitionWriter;
+                runtime.Send(new IEventHandle(ev->Recipient, edge,
+                    new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+                ev.Reset();
+            }
+        });
+        auto lookups = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            if (ev->Sender == sender && ev->Get()->Request->ResultSet.at(0).Operation == NSchemeCache::TSchemeCacheNavigate::OpList) {
+                refreshes.push_back(runtime.GetCurrentMonotonicTime());
+            }
+        });
+        using TTopicReply = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
+        TBlockEvents<TTopicReply> topicReply(runtime, [&](const auto& ev) {
+            return failures.size() == 1 && ev->GetRecipientRewrite() == sender
+                && ev->Get()->Request->ResultSet.at(0).Operation == NSchemeCache::TSchemeCacheNavigate::OpTopic;
+        });
+
+        ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+        runtime.WaitFor("topic reply after the first disconnect", [&] { return !topicReply.empty(); }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 1);
+        UNIT_ASSERT_LT(refreshes.front() - failures.front(), TDuration::Seconds(1));
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        const auto replyAt = runtime.GetCurrentMonotonicTime();
+        topicReply.Stop().Unblock();
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(999));
+        UNIT_ASSERT_VALUES_EQUAL(failures.size(), 2);
+        UNIT_ASSERT_GE(failures[1], replyAt);
+        UNIT_ASSERT_LT(failures[1] - replyAt, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 1);
+        runtime.WaitFor("layout lookup when the cooldown expires", [&] { return refreshes.size() >= 2; }, TDuration::MilliSeconds(20));
+        const auto retryDelay = refreshes[1] - replyAt;
+        UNIT_ASSERT_GE(retryDelay, TDuration::Seconds(1));
+        UNIT_ASSERT_LE(retryDelay, TDuration::MilliSeconds(1020));
+
+        WaitForContent(server, edge, "/Root/Table/Stream", { R"({"update":{"value":10},"key":[1]})" });
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 2);
+    }
+
     Y_UNIT_TEST(ShouldDeliverChangesAfterPartitionWriterFailsWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;

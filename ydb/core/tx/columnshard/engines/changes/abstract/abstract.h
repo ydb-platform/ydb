@@ -27,7 +27,6 @@
 #include <util/stream/str.h>
 
 #include <compare>
-
 #include <functional>
 
 namespace NKikimr::NTabletFlatExecutor {

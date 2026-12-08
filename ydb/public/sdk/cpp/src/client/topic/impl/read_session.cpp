@@ -7,7 +7,10 @@
 
 #include <util/generic/guid.h>
 
+#include <initializer_list>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -15,37 +18,41 @@ static const std::string DRIVER_IS_STOPPING_DESCRIPTION = "Driver is stopping";
 
 namespace {
 
-// Guards TReaderNameLease::Acquired. Constant-initialized and never destroyed: sessions owned by
-// static objects can release leases during process shutdown.
-TAdaptiveLock AcquiredReaderNamesLock;
+struct TActiveReaderNames {
+    std::mutex Lock;
+    std::unordered_map<const NMetrics::IMetricRegistry*, std::unordered_set<std::string_view>> Names;
+};
+
+TActiveReaderNames& ActiveReaderNames() {
+    // Sessions owned by static objects can release leases during process shutdown.
+    static auto* const names = new TActiveReaderNames;
+    return *names;
+}
 
 } // namespace
 
-TReadSession::TReaderNameLease* TReadSession::TReaderNameLease::Acquired = nullptr;
-
 bool TReadSession::TReaderNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
-    std::lock_guard guard(AcquiredReaderNamesLock);
-    for (const auto* lease = Acquired; lease; lease = lease->Next) {
-        if (lease->Registry == registry && lease->Name == name) {
-            return false;
-        }
+    auto& active = ActiveReaderNames();
+    std::lock_guard guard(active.Lock);
+    auto [it, inserted] = active.Names.try_emplace(registry, std::initializer_list<std::string_view>{name});
+    if (!inserted && !it->second.insert(name).second) {
+        return false;
     }
 
     Registry = registry;
     Name = name;
-    Next = Acquired;
-    Acquired = this;
     return true;
 }
 
 TReadSession::TReaderNameLease::~TReaderNameLease() {
     if (Registry) {
-        std::lock_guard guard(AcquiredReaderNamesLock);
-        auto* link = &Acquired;
-        while (*link != this) {
-            link = &(*link)->Next;
+        auto& active = ActiveReaderNames();
+        std::lock_guard guard(active.Lock);
+        auto it = active.Names.find(Registry);
+        it->second.erase(Name);
+        if (it->second.empty()) {
+            active.Names.erase(it);
         }
-        *link = Next;
     }
 }
 

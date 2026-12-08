@@ -75,13 +75,8 @@ private:
         bool TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name);
 
     private:
-        // The leases taken in the process, linked through Next: taking a lease allocates nothing, so it
-        // fails only when the name is in use.
-        static TReaderNameLease* Acquired;
-
         const NMetrics::IMetricRegistry* Registry = nullptr;
         std::string_view Name;
-        TReaderNameLease* Next = nullptr;
     };
 
     TReadSessionSettings Settings;

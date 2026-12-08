@@ -102,9 +102,22 @@ namespace NKikimr::NDataShard {
                 result.BelowMinRows = result.Success && !Rebuilding && (Rows.empty() || Rows.size() < GetHnswMinRows(Settings));
                 result.Success &= !result.BelowMinRows;
                 if (result.Success) {
+                    const auto connectivity = Settings.has_m() ? Settings.m() : DefaultHnswM;
+                    const auto dimension = Settings.vector_dimension();
+                    // Set aside the graph budget separately from the scan inputs,
+                    // which are still live when the worker enables byte L2.
+                    result.ReservedBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes);
+                    if (Settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+                        const ui64 withBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes, true);
+                        const ui64 extra = withBytes - result.ReservedBytes;
+                        if (extra && extra <= Max<ui64>() - Reservation->Bytes
+                                && Reservation->Tracker->TryAcquire(extra, Reservation->Owner, false)) {
+                            Reservation->Bytes += extra;
+                            result.ReservedBytes = withBytes;
+                        }
+                    }
                     result.Rows = std::move(Rows);
                     result.MemoryReservation = Reservation;
-                    result.ReservedBytes = Reservation->Bytes;
                     result.AllowEmpty = Rebuilding;
                     result.ReduceReservation = [reservation = Reservation](ui64 bytes) { reservation->ReduceTo(bytes); };
                 }

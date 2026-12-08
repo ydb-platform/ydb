@@ -477,13 +477,22 @@ namespace similarity {
         // Query-local search breadth for concurrent readers of the same graph.
         void SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const;
 
+        // The largest squared byte distance at this dimension fits in 24 bits.
+        static constexpr size_t MaxLosslessL2Dimension = 256;
+
+        // Call before publishing the immutable index. The caller must budget
+        // up to data_.size() * dimension additional bytes. Other graphs and
+        // queries retain float distances; this representation is lossless.
+        bool EnableLosslessL2Bytes();
+
         void SetQueryTimeParams(const AnyParams &) override;
 
         // Portable links over caller-owned data, restored without construction.
         size_t GetMaxM() const { return maxM_; }
         size_t GetMaxM0() const { return maxM0_; }
         void SaveTopology(std::ostream& output) const;
-        void LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes);
+        // Returns the unused portion of the budget after building the topology.
+        uint64_t LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes);
 
     private:
         typedef std::vector<HnswNode *> ElementList;
@@ -575,6 +584,28 @@ namespace similarity {
         char **linkLists_;
         size_t memoryPerObject_;
         EfficientDistFunc fstdistfunc_;
+        using ByteL2DistFunc = float (*)(const uint8_t*, const uint8_t*, size_t);
+        ByteL2DistFunc byteL2DistFunc_ = nullptr;
+        std::vector<uint8_t> byteL2Data_;
+        size_t byteL2Dimension_ = 0;
+
+        void ResetLosslessL2Bytes() {
+            byteL2Data_ = std::vector<uint8_t>{};
+            byteL2DistFunc_ = nullptr;
+            byteL2Dimension_ = 0;
+        }
+
+        static bool EncodeLosslessL2Bytes(const float* values, uint8_t* bytes, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                const float value = values[i];
+                // This also rejects NaNs and infinities before the cast.
+                if (!(value >= 0 && value <= 255) || value != static_cast<uint8_t>(value)) {
+                    return false;
+                }
+                bytes[i] = static_cast<uint8_t>(value);
+            }
+            return true;
+        }
 
         enum AlgoType { kOld, kV1Merge, kHybrid };
 

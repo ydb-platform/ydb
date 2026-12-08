@@ -434,6 +434,15 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
+        void EnableLosslessL2Bytes(ui64 budget, ui64 spareBytes = Max<ui64>()) {
+            if (Index && SquaredGraphDistances
+                    && Dimension <= similarity::Hnsw<float>::MaxLosslessL2Dimension
+                    && Keys.size() <= spareBytes / Dimension
+                    && (!budget || EstimateMemoryBytes(Keys.size(), Dimension, Connectivity, KeyBytes, true) <= budget)) {
+                LosslessL2Bytes = Index->EnableLosslessL2Bytes();
+            }
+        }
+
         std::shared_ptr<void> Reservation;
         bool DeferDeletion = false;
         VectorIndexSettings Settings;
@@ -443,6 +452,7 @@ namespace NKikimr::NDataShard {
         bool SquaredGraphDistances = false;
         bool CosineDistances = false;
         bool HasZeroVector = false;
+        bool LosslessL2Bytes = false;
         size_t KeyBytes = 0;
         std::vector<const similarity::Object*> Objects;
         std::vector<std::unique_ptr<similarity::Object>> OwnedObjects;
@@ -748,14 +758,16 @@ namespace NKikimr::NDataShard {
                 }
                 graph->AddVector(std::move(key), data, allZero);
             }
+            ui64 spareBytes = 0;
             if (rows) {
                 const ui64 inputs = rows * (ui64(dimension) * sizeof(float) + 128) + graph->KeyBytes;
                 if (inputs >= maxMemoryBytes)
                     ythrow yexception() << "HNSW snapshot exceeds memory budget";
                 graph->Index = std::make_unique<similarity::Hnsw<float>>(false, *graph->Space, graph->Objects);
-                graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
+                spareBytes = graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
             }
             CheckChecksum(input, buffer.Checksum());
+            graph->EnableLosslessL2Bytes(maxMemoryBytes, spareBytes);
             return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
         } catch (const std::exception& ex) {
             error = ex.what();
@@ -764,7 +776,7 @@ namespace NKikimr::NDataShard {
     }
 
     size_t THnswIndex::EstimateMemoryBytes(size_t rowCount, size_t dimension, ui32 connectivity,
-                                           size_t serializedKeyBytes) {
+                                           size_t serializedKeyBytes, bool losslessL2) {
         // NMSLIB retains the pointer-based graph alongside the optimized graph.
         // Level zero reserves 2*M+1 neighbor pointers in each HnswNode and
         // 2*M+1 ids in the optimized representation. Higher levels and container
@@ -775,9 +787,10 @@ namespace NKikimr::NDataShard {
         // NMSLIB retains the source Object and copies its raw vector into the
         // contiguous optimized-search index. We no longer retain a third copy in
         // YDB wire format; GetVector() reconstructs its trailing format byte.
-        const size_t bytesPerRow = SaturatingAdd(
+        const size_t losslessBytes = losslessL2 && dimension <= similarity::Hnsw<float>::MaxLosslessL2Dimension ? dimension : 0;
+        const size_t bytesPerRow = SaturatingAdd(SaturatingAdd(
             SaturatingAdd(SaturatingMultiply(dimension, 2 * sizeof(float)), EstimatedBytesPerNodeOverhead),
-            friendBytes);
+            friendBytes), losslessBytes);
         return SaturatingAdd(SaturatingMultiply(rowCount, bytesPerRow), serializedKeyBytes);
     }
 
@@ -867,6 +880,7 @@ namespace NKikimr::NDataShard {
             error = "Failed to build HNSW index";
             return nullptr;
         }
+        graph->EnableLosslessL2Bytes(maxMemoryBytes);
 
         return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
     }
@@ -937,7 +951,7 @@ namespace NKikimr::NDataShard {
 
     size_t THnswIndex::EstimatedMemoryBytes() const {
         return EstimateMemoryBytes(
-            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes());
+            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes(), Impl->Graph->LosslessL2Bytes);
     }
 
 } // namespace NKikimr::NDataShard

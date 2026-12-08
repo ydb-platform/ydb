@@ -173,8 +173,9 @@ namespace NKikimr::NDataShard {
         // Estimates the memory required to hold an HNSW index over `rowCount`
         // vectors of `dimension` float elements, without building anything.
         // Used to decide up front whether a build should even be attempted.
+        // losslessL2 includes an optional byte copy for supported dimensions.
         static size_t EstimateMemoryBytes(size_t rowCount, size_t dimension, ui32 connectivity = DefaultHnswM,
-                                          size_t serializedKeyBytes = 0);
+                                          size_t serializedKeyBytes = 0, bool losslessL2 = false);
 
     private:
         class TGraph;

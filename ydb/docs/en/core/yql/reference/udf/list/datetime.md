@@ -432,6 +432,8 @@ SELECT
 
 Parse a string into an internal representation using an arbitrary formatting string. Default values are used for empty fields. If errors are raised, NULL is returned.
 
+In this release, reusing a `Parse` or `Parse64` parser can make `Z` retain the offset from a previous input. Before parsing, normalize the UTC designator `Z` to the numeric offset `+00:00`.
+
 ### List of functions
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
@@ -454,6 +456,7 @@ Implemented specifiers:
 * `%B`: A full case-insensitive English name of the month (January)
 
 The `%z` and `%Z` specifiers cannot be combined in one parsing format string. Combining them causes an error when the parser is constructed, rather than a `NULL` result when parsing input.
+
 
 ### Examples
 

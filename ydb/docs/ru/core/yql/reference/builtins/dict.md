@@ -475,10 +475,13 @@ SELECT SetSymmetricDifference(
 
 Для функций `DictInsert`, `DictUpsert`, `DictUpdate` и `DictRemove` сервер должен выбрать версию языка YQL 2025.04 или новее. Перед запуском примеров проверьте [настройку языка на сервере](../types/linear.md).
 
+Эти операции также принимают опциональный словарь. Непустое опциональное значение изменяется и остаётся опциональным; отсутствующий словарь даёт отсутствующий опциональный словарь.
+
 ### Сигнатура
 
 ```yql
 DictInsert(Dict<K,V>,K,V)->Dict<K,V>
+DictInsert(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
@@ -499,6 +502,7 @@ SELECT ListSort(DictKeys(DictInsert({'foo'}, 'bar', Void()))); -- ['bar','foo']
 
 ```yql
 DictUpsert(Dict<K,V>,K,V)->Dict<K,V>
+DictUpsert(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
@@ -517,6 +521,7 @@ SELECT DictUpsert({'foo':1}, 'foo', 2); -- {'foo':2}
 
 ```yql
 DictUpdate(Dict<K,V>,K,V)->Dict<K,V>
+DictUpdate(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
@@ -535,6 +540,7 @@ SELECT DictUpdate({'foo':1}, 'foo', 2); -- {'foo':2}
 
 ```yql
 DictRemove(Dict<K,V>,K)->Dict<K,V>
+DictRemove(Dict<K,V>?,K)->Dict<K,V>?
 ```
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).

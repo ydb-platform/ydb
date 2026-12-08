@@ -493,10 +493,6 @@ namespace NKikimr {
             // batched along with other VDisk log entries on the PDisk
         }
 
-        template<typename TEvResult> struct TLoggedRecType {};
-        template<> struct TLoggedRecType<TEvBlobStorage::TEvVPutResult> { using T = TLoggedRecVPut; };
-        template<> struct TLoggedRecType<TEvVMultiPutItemResult> { using T = TLoggedRecVMultiPutItem; };
-
         ////////////////////////////////////////////////////////////////////////
         // FRESH ADMISSION
         // A write is admitted to Fresh only against chunks already reserved for
@@ -609,10 +605,10 @@ namespace NKikimr {
             FreshGate->Handle(ev, ctx);
         }
 
-        template <typename TEvResult>
+        template <typename TLoggedRec, typename TResult>
         std::pair<std::unique_ptr<NPDisk::TEvLog>, NWilson::TTraceId> CreatePutLogEvent(const TActorContext &ctx, TStringBuf evPrefix,
                 NActors::TActorId sender, ui64 cookie, NLWTrace::TOrbit &&orbit, NKikimrBlobStorage::EPutHandleClass handleClass,
-                TVPutInfo &info, std::unique_ptr<TEvResult> result)
+                TVPutInfo &info, TResult result)
         {
             Y_VERIFY_DEBUG_S(info.HullStatus.Status == NKikimrProto::OK, VCtx->VDiskLogPrefix);
             const TLogoBlobID &id = info.BlobId;
@@ -646,7 +642,7 @@ namespace NKikimr {
 
             bool confirmSyncLogAlso = static_cast<bool>(syncLogMsg);
             const ui64 partBytes = buffer.GetSize();
-            auto loggedRec = new typename TLoggedRecType<TEvResult>::T(seg, confirmSyncLogAlso, id, ingress,
+            auto loggedRec = new TLoggedRec(seg, confirmSyncLogAlso, id, ingress,
                 std::move(buffer), info.Checksum, std::move(result), sender, cookie, std::move(info.TraceId), handleClass,
                 SelfVDiskId, Config, VCtx);
             loggedRec->FreshAdmission = TakeFreshAdmission(FreshAdmissionForPut(partBytes));
@@ -936,15 +932,11 @@ namespace NKikimr {
                 lsnCount += info.HullStatus.Status == NKikimrProto::OK;
             }
 
-            TBatchedVec<NKikimrProto::EReplyStatus> statuses;
-            for (auto &info : putsInfo) {
-                if (info.HullStatus.Postponed) {
-                    statuses.push_back(NKikimrProto::OK);
-                } else {
+            if (!lsnCount && !hasPostponed) {
+                TBatchedVec<NKikimrProto::EReplyStatus> statuses;
+                for (const auto& info : putsInfo) {
                     statuses.push_back(info.HullStatus.Status);
                 }
-            }
-            if (!lsnCount && !hasPostponed) {
                 YDB_LOG_INFO_CTX_COMP(ctx, BS_VDISK_PUT, "TEvVMultiPut: all items have errors",
                     {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
                     {"marker", "BSVS09"});
@@ -958,10 +950,18 @@ namespace NKikimr {
             std::unique_ptr<NPDisk::TEvMultiLog> evLogs = std::make_unique<NPDisk::TEvMultiLog>();
             ui64 cookie = ev->Cookie;
 
-            IActor* vMultiPutActor = CreateSkeletonVMultiPutActor(SelfId(), statuses, oosStatus, ev,
-                    SkeletonFrontIDPtr, IFaceMonGroup->MultiPutResMsgsPtr(), Db->GetVDiskIncarnationGuid(), VCtx);
-            NActors::TActorId vMultiPutActorId = ctx.Register(vMultiPutActor);
-            ActiveActors.Insert(vMultiPutActorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
+            auto reply = std::make_unique<TMultiPutReply>(ev, oosStatus, SkeletonFrontIDPtr,
+                IFaceMonGroup->MultiPutResMsgsPtr(), Db->GetVDiskIncarnationGuid());
+            const bool directReply = !hasPostponed && lsnCount == putsInfo.size();
+            TActorId vMultiPutActorId;
+            if (!directReply) {
+                for (size_t i = 0; i < putsInfo.size(); ++i) {
+                    const auto& status = putsInfo[i].HullStatus;
+                    reply->Items[i].Status = status.Postponed ? NKikimrProto::OK : status.Status;
+                }
+                vMultiPutActorId = ctx.Register(CreateSkeletonVMultiPutActor(SelfId(), std::move(reply), VCtx));
+                ActiveActors.Insert(vMultiPutActorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
+            }
 
             TLsnSeg lsnBatch;
             if (lsnCount) {
@@ -976,25 +976,33 @@ namespace NKikimr {
                 TVPutInfo &info = putsInfo[itemIdx];
                 NKikimrProto::EReplyStatus status = info.HullStatus.Status;
 
-                auto result = std::make_unique<TEvVMultiPutItemResult>(info.BlobId, itemIdx, status,
-                    info.HullStatus.ErrorReason, info.WrittenBeyondBarrier);
-
-                if (info.HullStatus.Postponed) {
-                    Hull->PostponeReplyUntilCommitted(result.release(), vMultiPutActorId, itemIdx, std::move(info.TraceId),
-                        info.HullStatus.Lsn);
-                    continue;
-                }
-
-                if (status != NKikimrProto::OK) {
-                    continue;
+                TLoggedRecVMultiPutItem::TReply result;
+                if (directReply) {
+                    reply->Items[itemIdx].WrittenBeyondBarrier = info.WrittenBeyondBarrier;
+                    // LoggedRecsVault extracts in insertion order, even across PDisk replies.
+                    // Replaying the last item therefore finishes all writes in this request.
+                    if (itemIdx + 1 == putsInfo.size()) {
+                        result.Batch = std::move(reply);
+                    }
+                } else {
+                    if (!info.HullStatus.Postponed && status != NKikimrProto::OK) {
+                        continue;
+                    }
+                    result.Item = std::make_unique<TEvVMultiPutItemResult>(info.BlobId, itemIdx, status,
+                        info.HullStatus.ErrorReason, info.WrittenBeyondBarrier);
+                    if (info.HullStatus.Postponed) {
+                        Hull->PostponeReplyUntilCommitted(result.Item.release(), vMultiPutActorId, itemIdx,
+                            std::move(info.TraceId), info.HullStatus.Lsn);
+                        continue;
+                    }
                 }
 
                 Y_VERIFY_S(lsnBatch.First <= lsnBatch.Last, VCtx->VDiskLogPrefix);
 
                 info.Lsn = TLsnSeg(lsnBatch.First, lsnBatch.First);
                 lsnBatch.First++;
-                auto [logMsg, traceId] = CreatePutLogEvent(ctx, "TEvVMultiPut", vMultiPutActorId, cookie,
-                    (itemIdx ? NLWTrace::TOrbit{} : std::move(orbit)), record.GetHandleClass(), info, std::move(result));
+                auto [logMsg, traceId] = CreatePutLogEvent<TLoggedRecVMultiPutItem>(ctx, "TEvVMultiPut", vMultiPutActorId,
+                    cookie, (itemIdx ? NLWTrace::TOrbit{} : std::move(orbit)), record.GetHandleClass(), info, std::move(result));
                 evLogs->AddLog(THolder<NPDisk::TEvLog>(logMsg.release()), std::move(traceId));
             }
 
@@ -1162,7 +1170,7 @@ namespace NKikimr {
             OverloadHandler->ActualizeWeights(ctx, Mask(EHullDbType::LogoBlobs));
 
             if (!info.IsHugeBlob) {
-                auto [logMsg, traceId] = CreatePutLogEvent(ctx, "TEvVPut", ev->Sender, ev->Cookie,
+                auto [logMsg, traceId] = CreatePutLogEvent<TLoggedRecVPut>(ctx, "TEvVPut", ev->Sender, ev->Cookie,
                     std::move(ev->Get()->Orbit), handleClass, info, std::move(result));
                 ctx.Send(Db->LoggerID, logMsg.release(), 0, 0, std::move(traceId));
             } else if (info.Buffer) {

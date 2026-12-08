@@ -23,6 +23,7 @@ ui64 TSnapshotOrdering::GetMinStepForTxProposal() const {
 
 NOlap::TSnapshot TSnapshotOrdering::GetMaxAllowedScanSnapshot(const TTxController& txController) const {
     if (const auto first = txController.GetFirstPlannedTx()) {
+        // why not just the previous?
         return NOlap::TSnapshot::MaxForPlanStep(first->Step - 1);
     }
     return NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
@@ -54,6 +55,8 @@ NOlap::TSnapshot TSnapshotOrdering::GetDefaultReadSnapshot(const TTxController& 
 
 NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSchema(
     const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const TTxController& txController) const {
+    // SchemeShard publishes the new schema as soon as it receives the schema transaction's plan step.
+    // KQP can use it for a write before ColumnShard even executes the transaction. LastCompletedTx advances only in Complete().
     const auto readSnapshot = std::max(GetDefaultReadSnapshot(txController), schema.GetSnapshot());
     const auto nextSchema = versionedIndex.GetNextSchemaSnapshot(schema.GetVersion());
     return nextSchema ? std::min(readSnapshot, nextSchema->GetPreviousSnapshot()) : readSnapshot;

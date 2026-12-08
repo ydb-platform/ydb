@@ -26,11 +26,14 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     const auto& kqpSnapshot = record.GetSnapshot();
     const NOlap::TSnapshot requestedSnapshot(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
     auto readVersion = requestedSnapshot;
-    if (const auto readOnlyCopySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
+    if (const auto copySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
         // Every backup scan of the copy must see the snapshot at which it was created.
-        readVersion = *readOnlyCopySnapshot;
-    } else if (readVersion.IsZero()) {
-        readVersion = SnapshotOrdering.GetDefaultReadSnapshot(*ProgressTxController);
+        readVersion = *copySnapshot;
+    }
+    if (!readVersion.Valid()) {
+        NOlap::NReader::SendScanError(
+            TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "invalid scan snapshot", readVersion.DebugString(), ctx);
+        return;
     }
     const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
 

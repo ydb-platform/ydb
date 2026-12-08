@@ -391,9 +391,8 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TActor::BuildRequestInitiator
         TSerializedTableRange(TSerializedCellVec::Serialize(*cursor.GetLastKey()), {}, false, false).Serialize(*newRange);
     }
 
-    // Snapshot will be supported after the implementation of the copy column table
-    // ev->Record.MutableSnapshot()->SetStep(backupTask.GetSnapshotStep());
-    // ev->Record.MutableSnapshot()->SetTxId(backupTask.GetSnapshotTxId());
+    ev->Record.MutableSnapshot()->SetStep(backupTask.GetSnapshotStep());
+    ev->Record.MutableSnapshot()->SetTxId(backupTask.GetSnapshotTxId());
     ev->Record.SetScanId(tablePathId.GetRawValue());
     const auto txId = ExportSession->GetTxId();
     YDB_LOG_VERIFY(txId,

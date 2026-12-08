@@ -327,29 +327,6 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*oldest), 11);
     }
 
-    Y_UNIT_TEST(SnapshotlessScanReadsLatestAfterLoading) {
-        TShardWithPortions shard;
-        shard.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
-        shard.Controller->SetOverrideMaxReadStaleness(TDuration::Seconds(5));
-        shard.AllowBatches(1);
-        shard.Reboot();
-        shard.WaitBatchesLoaded(1);
-
-        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::Zero());
-        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
-        reader.StartScanner();
-        shard.Runtime.WaitFor("scan waiting for portions", [&] {
-            return shard.Controller->GetTheOnlyShard()->GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_LOADED_PORTIONS) == 1;
-        }, TDuration::Seconds(10));
-
-        shard.Runtime.AdvanceCurrentTime(TDuration::Seconds(10));
-        shard.WriteAndCommit(TableId, { 500, 501 });
-        shard.AllowBatches(std::nullopt);
-        UNIT_ASSERT(reader.WaitScannerAnswer(TDuration::Seconds(10)));
-        UNIT_ASSERT(!reader.IsError());
-        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(reader), 301);
-    }
-
     Y_UNIT_TEST(WriteOfOldestKeysWaitsForLastBatch) {
         TShardWithPortions shard;
         shard.AllowBatches(2);

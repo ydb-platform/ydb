@@ -286,12 +286,13 @@ Y_UNIT_TEST_SUITE(Restore) {
     }
 
     template <class TCounter>
-    void RunCountedTx(TTestBasicRuntime & runtime, TActorId & sender, NKikimrTxColumnShard::ETransactionKind txKind, const TString& txBody,
-        ui64& txId, const TCounter& counter, std::optional<TMessageSeqNo> seqNo = std::nullopt) {
+    NOlap::TSnapshot RunCountedTx(TTestBasicRuntime & runtime, TActorId & sender, NKikimrTxColumnShard::ETransactionKind txKind,
+        const TString& txBody, ui64& txId, const TCounter& counter, std::optional<TMessageSeqNo> seqNo = std::nullopt) {
         YDB_LOG_VERIFY(counter() == 0);
         const auto planStep = ProposeTx(runtime, sender, txKind, txBody, ++txId, seqNo);
         YDB_LOG_VERIFY(counter() == 1);
         PlanAndWait(runtime, sender, txKind, planStep, txId);
+        return NOlap::TSnapshot(planStep, txId);
     }
 
     void CommitBlob(TTestBasicRuntime & runtime, TActorId & sender, const ui64 writeId, ui64& txId, TPlanStep& planStep, const ui64 tableId,
@@ -351,7 +352,7 @@ Y_UNIT_TEST_SUITE(Restore) {
 
             const TString restoreTxBody = MakeRestoreTxBody(tableId, bucketName).SerializeAsString();
             const TMessageSeqNo seqNo(1, 1);
-            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_RESTORE, restoreTxBody, txId, [&]() {
+            const auto restoreSnapshot = RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_RESTORE, restoreTxBody, txId, [&]() {
                 return csControllerGuard->GetFinishedImportsCount();
             }, seqNo);
             TestWaitCondition(runtime, "import", [&]() {
@@ -388,7 +389,7 @@ Y_UNIT_TEST_SUITE(Restore) {
 
             YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD,
                 {"TESTSTEP", 8});
-            TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, NOlap::TSnapshot(0, 0));
+            TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, restoreSnapshot);
             reader.SetReplyColumnIds(TTestSchema::ExtractIds(schema));
             auto rb = reader.ReadAll();
             UNIT_ASSERT(rb);
@@ -565,7 +566,7 @@ Y_UNIT_TEST_SUITE(Restore) {
         });
 
         ui64 txId = 111;
-        RunCountedTx(
+        const auto restoreSnapshot = RunCountedTx(
             runtime, sender, NKikimrTxColumnShard::TX_KIND_RESTORE, MakeRestoreTxBody(tableId, bucket).SerializeAsString(), txId, [&]() {
                 return csControllerGuard->GetFinishedImportsCount();
             });
@@ -582,7 +583,7 @@ Y_UNIT_TEST_SUITE(Restore) {
         UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Value/Import/Write/Inflight", false)->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Deriviative/Import/Batches/Written", true)->Val(), 1);
 
-        TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, NOlap::TSnapshot(0, 0));
+        TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, restoreSnapshot);
         reader.SetReplyColumnIds(TTestSchema::ExtractIds(schema));
         const auto batch = reader.ReadAll();
         UNIT_ASSERT(batch);
@@ -669,13 +670,13 @@ Y_UNIT_TEST_SUITE(Restore) {
             ui64 txId = 111;
             TActorId sender = runtime.AllocateEdgeActor();
 
-            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_RESTORE,
+            const auto restoreSnapshot = RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_RESTORE,
                 MakeRestoreTxBody(tableId, bucket, kWholeFileBytes).SerializeAsString(), txId, [&]() {
                     return csControllerGuard->GetFinishedImportsCount();
                 });
             VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
 
-            TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, NOlap::TSnapshot(0, 0));
+            TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, restoreSnapshot);
             reader.SetReplyColumnIds(TTestSchema::ExtractIds(schema));
             auto rb = reader.ReadAll();
             UNIT_ASSERT(rb);

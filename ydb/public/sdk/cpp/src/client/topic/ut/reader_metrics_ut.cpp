@@ -507,6 +507,46 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
     }
 
+    Y_UNIT_TEST(ReceivedBytesNeedDeltaCounter) {
+        std::map<std::string, int> requests;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&requests](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            ++requests[name];
+            if (name == ReceivedBytesMetric) {
+                return std::make_shared<TIncOnlyCounter>(std::move(counter));
+            }
+            return counter;
+        };
+        const NMetrics::TLabels errorLabels{
+            {"retry_decision", "retry"}, {"status_code", "OVERLOADED"}, {"error.type", "ydb_error"}};
+        TReaderState state(registry);
+        state.Metrics->AddReceivedBytes(8 << 20);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, errorLabels, 1));
+        state.Metrics->AddReceivedBytes(8 << 20);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, errorLabels, 2));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(requests.at(ReceivedBytesMetric), 1);
+        const auto refused = registry->GetCounter(ReceivedBytesMetric);
+        UNIT_ASSERT_VALUES_EQUAL(refused->Get(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(refused->IncCalls(), 0u);
+
+        TReaderState delta;
+        delta.Metrics->AddReceivedBytes(8 << 20);
+        delta.Exporter->Start();
+        delta.Exporter->Stop();
+        const auto counter = delta.Registry->GetCounter(ReceivedBytesMetric);
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 8 << 20);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(counter->IncCalls(), 0u);
+    }
+
     Y_UNIT_TEST(SessionErrorsAreCanonicalAndRecordsDuringRegistrationAreKept) {
         using EDecision = ESessionErrorRetryDecision;
         auto registry = std::make_shared<TRecordingMetricRegistry>();

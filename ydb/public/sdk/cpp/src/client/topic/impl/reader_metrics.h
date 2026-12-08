@@ -65,8 +65,10 @@ public:
         }
 
         // Export thread. False while the counter holds a delta that is not published.
+        // `deltaOnly`: a counter that is not an IDeltaCounter is refused.
         bool ExportCounter(TCounter& counter, const NMetrics::TLabels& labels, std::string_view name,
-            std::string_view description, std::string_view unit, size_t& budget, bool final);
+            std::string_view description, std::string_view unit, size_t& budget, bool final,
+            bool deltaOnly = false);
 
         // Export thread. Drops the counter's instrument handle.
         void ReleaseCounter(TCounter& counter) noexcept;
@@ -105,6 +107,11 @@ public:
                 Pending.fetch_add(count);
                 Node.MarkDirty();
             }
+        }
+
+        // Export thread. The registry does not provide this counter.
+        bool IsRefused() const noexcept {
+            return Refused;
         }
 
     private:
@@ -166,6 +173,7 @@ private:
         }
 
         TCounter Bytes{*this};
+        std::atomic<bool> Disabled = false; // set by the export thread when Bytes is refused
 
     private:
         bool Export(size_t& budget, bool final) override;

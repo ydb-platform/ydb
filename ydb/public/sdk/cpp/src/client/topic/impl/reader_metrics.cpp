@@ -108,7 +108,7 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
 }
 
 void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {
-    if (bytes > 0) {
+    if (bytes > 0 && !ReceivedBytes.Disabled.load(std::memory_order_relaxed)) {
         ReceivedBytes.Bytes.Add(static_cast<std::uint64_t>(bytes));
     }
 }
@@ -229,8 +229,13 @@ void TReaderMetrics::TTopic::Release() noexcept {
 }
 
 bool TReaderMetrics::TReceivedBytes::Export(size_t& budget, bool final) {
-    return ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
-        NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes, budget, final);
+    const bool done = ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
+        NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes, budget, final,
+        /* deltaOnly */ true);
+    if (Bytes.IsRefused()) {
+        Disabled.store(true, std::memory_order_relaxed); // the hook stops recording and marking
+    }
+    return done;
 }
 
 void TReaderMetrics::TReceivedBytes::Release() noexcept {
@@ -260,7 +265,8 @@ NMetrics::TLabels TReaderMetrics::SessionErrorLabels(ESessionErrorRetryDecision 
 }
 
 bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
-    std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final)
+    std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final,
+    bool deltaOnly)
 {
     if (!counter.Pending.load()) {
         return true;
@@ -273,6 +279,9 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         try {
             counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));
+            if (deltaOnly && !dynamic_cast<NMetrics::IDeltaCounter*>(counter.Instrument.get())) {
+                counter.Instrument.reset(); // its Add() may be one Inc() per unit
+            }
             counter.Refused = !counter.Instrument; // null: the registry does not provide this counter
         } catch (...) {
             if (final) {

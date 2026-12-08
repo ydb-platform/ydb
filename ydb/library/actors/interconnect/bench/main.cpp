@@ -85,9 +85,9 @@ namespace {
 
     const char *CompressionName(ECompression compression) {
         switch (compression) {
-            case ECompression::Off: return "off";
-            case ECompression::Main: return "main";
-            case ECompression::MainXdc: return "main+xdc";
+            case ECompression::Off: return "none";
+            case ECompression::Main: return "zstd main";
+            case ECompression::MainXdc: return "zstd main+xdc";
         }
         Y_ABORT("unexpected compression mode");
     }
@@ -794,17 +794,6 @@ namespace {
         return ParseWireSnapshot(GetSessionPage(cluster, me, peer));
     }
 
-    // The mode the client's session actually negotiated, from its Params rows.
-    std::optional<ECompression> GetNegotiatedCompression(TTestICCluster& cluster) {
-        const TString page = GetSessionPage(cluster, ClientNode, ServerNode);
-        const auto main = GetSessionRow(page, "Params.UseCompressionZstd");
-        const auto xdc = GetSessionRow(page, "Params.UseXdcCompression");
-        if (!main || !xdc) {
-            return std::nullopt;
-        }
-        return !*main ? ECompression::Off : *xdc ? ECompression::MainXdc : ECompression::Main;
-    }
-
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     // reporting
     ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -821,7 +810,7 @@ namespace {
         return duration.MicroSeconds() / 1e6;
     }
 
-    void ReportConfig(const TConfig& cfg, bool v2Negotiated, std::optional<ECompression> compression) {
+    void ReportConfig(const TConfig& cfg, bool v2Negotiated, const std::optional<TString>& compression) {
         Cout << "=== configuration ===" << Endl;
         Line("session:", Sprintf("%s requested, %s negotiated",
             cfg.UseV2 ? "v2" : "v1", v2Negotiated ? "v2" : "v1"));
@@ -851,7 +840,7 @@ namespace {
                 cfg.UringShards, cfg.RingsPerShard, cfg.SqPoll ? "on" : "off",
                 cfg.Checksum ? "on" : "off", cfg.Preserialize ? "on" : "off"));
             Line("compression:", Sprintf("%s requested, %s negotiated, level %d, min savings %u per mille",
-                CompressionName(cfg.Compression), compression ? CompressionName(*compression) : "unknown",
+                CompressionName(cfg.Compression), compression ? compression->c_str() : "unknown",
                 cfg.CompressionLevel, cfg.CompressionMinSavingsPerMille));
         }
     }
@@ -862,9 +851,9 @@ namespace {
         Cout << Endl << "=== bulk traffic ===" << Endl;
         Line("measurement window:", Sprintf("%.3f s", seconds));
         Line("payload bytes:", Sprintf("%" PRIu64 " (requests answered within the window)", bytes));
-        Line("throughput:", Sprintf("%.2f MB/s", bytes / seconds / 1e6));
+        Line("throughput:", seconds ? Sprintf("%.2f MB/s", bytes / seconds / 1e6) : TString("n/a"));
         Line("messages:", Sprintf("%" PRIu64, messages));
-        Line("message rate:", Sprintf("%.0f msg/s", messages / seconds));
+        Line("message rate:", seconds ? Sprintf("%.0f msg/s", messages / seconds) : TString("n/a"));
         Line("dropped:", Sprintf("%" PRIu64, dropped));
     }
 
@@ -965,7 +954,7 @@ namespace {
 
         const ui64 compressedLogical = delta.Get("CompressedLogicalBytes");
         const ui64 compressedWire = delta.Get("CompressedWireBytes");
-        if (compressedLogical || delta.Get("CompressionMisses") || delta.Get("RawStages")) {
+        if (compressedLogical || delta.Get("CompressionMisses") || delta.Get("XdcCompressionMisses") || delta.Get("RawStages")) {
             Line("compressed main batches:", Sprintf("%" PRIu64 " (%" PRIu64 " missed the savings threshold)",
                 delta.Get("CompressedBatches"), delta.Get("CompressionMisses")));
             Line("compressed xdc blocks:", Sprintf("%" PRIu64 " (%" PRIu64 " sent raw)",
@@ -1070,12 +1059,12 @@ namespace {
             Cerr << "session v2 was requested but v1 was negotiated; refusing to report misleading numbers" << Endl;
             return 1;
         }
-        std::optional<ECompression> compression;
+        std::optional<TString> compression;
         if (v2Negotiated) {
-            compression = GetNegotiatedCompression(cluster);
-            if (compression != cfg.Compression) {
+            compression = GetSessionRowValue(GetSessionPage(cluster, ClientNode, ServerNode), "Compression");
+            if (compression != CompressionName(cfg.Compression)) {
                 Cerr << "compression " << CompressionName(cfg.Compression) << " was requested but "
-                    << (compression ? CompressionName(*compression) : "unknown") << " was negotiated; "
+                    << (compression ? compression->c_str() : "unknown") << " was negotiated; "
                     "refusing to report misleading numbers" << Endl;
                 return 1;
             }

@@ -83,6 +83,11 @@ namespace NActors {
 
     size_t TEventSerializer::ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
             TRcBuf *xdcBuffer, std::vector<TContiguousSpan> *xdcOut, size_t maxMainBytes, size_t maxXdcBytes) {
+        // The system queue is served first. Give its next indivisible chunk enough main credit
+        // to send a ping even when payload fills the window.
+        if (HasOutOfBandTraffic()) {
+            maxMainBytes = Max(maxMainBytes, sizeof(TChunkHeader) + SystemChannelQueue.SystemRequests.front().size());
+        }
         const size_t maxTotalBytes = maxMainBytes > Max<size_t>() - maxXdcBytes
             ? Max<size_t>() : maxMainBytes + maxXdcBytes;
         return ProduceOutputStream(buffer, out, xdcBuffer, xdcOut, maxMainBytes, maxXdcBytes, maxTotalBytes);
@@ -952,7 +957,6 @@ namespace NActors {
                 return; // the descriptor occupies no serializer bytes
 
             default:
-                // Includes kCompressedChunk nested inside an expanded block.
                 throw TExEventFormatError();
         }
         LogicalBytesMain += header.GetMainChannelLength();

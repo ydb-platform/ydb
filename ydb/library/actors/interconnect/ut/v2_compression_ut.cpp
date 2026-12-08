@@ -3,6 +3,7 @@
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/interconnect/v2_compression.h>
 #include <ydb/library/actors/interconnect/v2_event_serializer.h>
+#include <ydb/library/actors/interconnect/v2_serialize_window.h>
 #include <ydb/library/actors/protos/interconnect.pb.h>
 #include <ydb/library/actors/protos/unittests.pb.h>
 
@@ -252,7 +253,7 @@ namespace {
         }
 
         bool CompressStep(size_t mainWireRoom = Max<size_t>()) {
-            return Output.CompressStep(MainLogical, XdcLogical, Codec, mainWireRoom);
+            return Output.CompressStep(MainLogical, XdcLogical, Codec, mainWireRoom).LogicalBytes != 0;
         }
 
         // Engine-like loop: one compression step, then whatever both sockets accept (in `piece`-sized writes).
@@ -782,7 +783,9 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         for (ui32 threshold : {savings, savings + 1}) {
             std::vector<TContiguousSpan> main{push}, xdc{payload};
             TV2CompressedOutput output(ModeMainXdc, {.MinSavingsPerMille = threshold});
-            UNIT_ASSERT(output.CompressStep(main, xdc, codec, Max<size_t>()));
+            const auto step = output.CompressStep(main, xdc, codec, Max<size_t>());
+            UNIT_ASSERT(step.Xdc);
+            UNIT_ASSERT_VALUES_EQUAL(step.LogicalBytes, payload.size());
             UNIT_ASSERT_VALUES_EQUAL(output.GetStats().XdcBlocksCompressed, threshold == savings);
             UNIT_ASSERT_VALUES_EQUAL(output.GetStats().XdcBlocksMissed, threshold > savings);
         }
@@ -854,6 +857,65 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         TReceiver receiver(ModeMainXdc);
         receiver.Receive(sender.MainWire, sender.XdcWire, 512, 512);
         CheckDelivery(receiver, {.NumEvents = 4, .DataLen = 2000, .PayloadLen = 8000});
+    }
+
+    Y_UNIT_TEST(MixedBatchLeavesMainCreditForXdc) {
+        constexpr size_t window = 4096;
+        TSender sender(ModeMainXdc, true);
+        sender.Push(MakeEvent(1, 0, EData::Repetitive, 4 * window, window));
+        TRcBuf main = TRcBuf::Uninitialized(2 * window), xdc = TRcBuf::Uninitialized(window);
+        auto produce = [&](size_t mainBudget, size_t xdcBudget) {
+            UNIT_ASSERT(sender.Serializer.ProduceOutputStream(main, &sender.MainLogical, &xdc, &sender.XdcLogical,
+                mainBudget, xdcBudget));
+        };
+        // The idle write takes half of the rope. Its completion is still pending when the inline data fills main.
+        produce(window / 2, window / 2);
+        UNIT_ASSERT(sender.Output.StageRaw(sender.MainLogical, sender.XdcLogical, window));
+        UNIT_ASSERT(sender.IssueMainWrite());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeProducedXdc(), window / 2);
+        produce(window - sender.Output.GetMainWindowUsage(sender.Serializer.GetCumulativeProducedMain()), window / 2);
+
+        const ui64 produced = sender.Serializer.GetCumulativeProducedMain();
+        const size_t room = window - sender.Output.GetPendingMainWireBytes(produced);
+        UNIT_ASSERT_VALUES_EQUAL(room, TV2Compression::XdcDescriptorSize);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetMainWindowUsage(produced), window);
+        UNIT_ASSERT(sender.CompressStep(room));
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksMissed, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetPendingMainWireBytes(produced), window);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetMainWindowUsage(produced), window);
+        sender.Produce();
+        sender.Drain();
+    }
+
+    Y_UNIT_TEST(InlineCompressionRecoversMainWindowWithXdc) {
+        constexpr size_t minWindow = 4096;
+        TSerializeWindow window(minWindow, 2 * minWindow, /*hasXdc=*/true);
+        window.CompleteWrite(minWindow, 2 * minWindow, /*xdc=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(window.GetMainSize(), minWindow);
+
+        TSender sender(ModeMainXdc, true);
+        sender.Push(MakeEvent(1, 0, EData::Repetitive, 5 * minWindow / 4, 0));
+        TRcBuf main = TRcBuf::Uninitialized(2 * minWindow), xdc = TRcBuf::Uninitialized(minWindow);
+        auto usage = [&] { return sender.Output.GetMainWindowUsage(sender.Serializer.GetCumulativeProducedMain()); };
+        auto produce = [&](size_t budget) {
+            UNIT_ASSERT(sender.Serializer.ProduceOutputStream(main, &sender.MainLogical, &xdc, &sender.XdcLogical,
+                budget, minWindow));
+        };
+        produce(minWindow / 2);
+        sender.Output.StageRaw(sender.MainLogical, sender.XdcLogical, minWindow);
+        const size_t requested = sender.IssueMainWrite();
+        UNIT_ASSERT_VALUES_EQUAL(requested, minWindow / 2);
+
+        produce(window.RemainingMain(usage()));
+        UNIT_ASSERT(sender.CompressStep());
+        UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().MainBatchesCompressed, 1u);
+        const size_t beforeCompletion = usage();
+        const size_t written = sender.WriteMain(requested);
+        window.CompleteWrite(written, requested, /*xdc=*/false, beforeCompletion);
+        UNIT_ASSERT_VALUES_EQUAL(window.GetMainSize(), 2 * minWindow);
+        sender.Produce();
+        sender.Drain();
     }
 
     Y_UNIT_TEST(ReserveMainWireSpaceForXdcDescriptor) {

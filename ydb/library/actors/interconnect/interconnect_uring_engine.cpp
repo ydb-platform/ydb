@@ -100,14 +100,6 @@ namespace NActors {
                 .MinSavingsPerMille = v2.CompressionMinSavingsPerMille,
             };
         }
-
-        size_t TotalSpanBytes(const std::vector<TContiguousSpan>& spans) {
-            size_t res = 0;
-            for (const TContiguousSpan& span : spans) {
-                res += span.size();
-            }
-            return res;
-        }
     }
 
     struct TEvUringMonRequest : TEventLocal<TEvUringMonRequest, static_cast<ui32>(ENetwork::EvUringMonRequest)> {
@@ -344,14 +336,13 @@ namespace NActors {
                     Serializer.GetCumulativeProducedMain()));
             }
 
-            size_t MainSerializeRoom() const {
-                const size_t logicalRoom = SerializeWindow.RemainingMain(UnsentBytes);
-                return Compressor ? Min(logicalRoom, MainWireRoom()) : logicalRoom;
+            size_t MainWindowUsage() const {
+                return Compressor ? Compressor->GetMainWindowUsage(Serializer.GetCumulativeProducedMain()) : UnsentBytes;
             }
 
             bool CanSerialize() const {
-                return Serializer.IsTrafficPending() && (MainSerializeRoom() ||
-                    SerializeWindow.RemainingXdc(XdcUnsentBytes) || Serializer.HasOutOfBandTraffic());
+                return Serializer.IsTrafficPending() &&
+                    (SerializeWindow.RemainingMain(MainWindowUsage()) || Serializer.HasOutOfBandTraffic());
             }
 
             void Serialize(size_t minWriteBufferSize, size_t maxWriteBufferSize, size_t mainLimit, size_t xdcLimit) {
@@ -361,7 +352,7 @@ namespace NActors {
                 // A produce cut short by the window says nothing about how much scratch the stream
                 // needs, so only a call that was free to copy a whole target may shrink it. A short
                 // leftover tail is not such a limit: the loop below allocates again when it runs out.
-                size_t mainBudget = Min(MainSerializeRoom(), mainLimit);
+                size_t mainBudget = Min(SerializeWindow.RemainingMain(MainWindowUsage()), mainLimit);
                 size_t xdcBudget = Min(SerializeWindow.RemainingXdc(XdcUnsentBytes), xdcLimit);
                 const bool mainUnthrottled = mainBudget >= MainScratch.GetSize();
                 const bool xdcUnthrottled = xdcBudget >= XdcScratch.GetSize();
@@ -378,17 +369,8 @@ namespace NActors {
                     if (XdcSocket && XdcOutgoingSpans.size() >= MaxSpansPerWrite) {
                         break;
                     }
-                    const bool outOfBand = !mainBudget && !xdcBudget;
-                    if (outOfBand) {
-                        // Both per-socket caps are exhausted. Liveness must not depend on payload
-                        // progress: the peer declares us dead if it stops seeing pings, so out-of-band
-                        // system traffic gets a small extra main-socket budget. It is emitted first
-                        // (the system channel sits at the head of the quota heap), and the loop ends
-                        // as soon as it drains, so the overshoot is bounded by one grant.
-                        if (!Serializer.HasOutOfBandTraffic()) {
-                            break;
-                        }
-                        mainBudget = minWriteBufferSize;
+                    if (!mainBudget && !Serializer.HasOutOfBandTraffic()) {
+                        break;
                     }
                     if (WriteBuffer.size() < minWriteBufferSize) {
                         WriteBuffer = TRcBuf::Uninitialized(MainScratch.AllocSize(mainBudget));
@@ -402,10 +384,9 @@ namespace NActors {
                     const ui64 xdcBefore = Serializer.GetCumulativeProducedXdc();
                     size_t numBytesProduced = 0;
                     if (!TryProtocol([&] {
-                            numBytesProduced = XdcSocket
-                                ? Serializer.ProduceOutputStream(WriteBuffer, &OutgoingSpans,
-                                    &XdcWriteBuffer, &XdcOutgoingSpans, mainBudget, xdcBudget)
-                                : Serializer.ProduceOutputStream(WriteBuffer, &OutgoingSpans, mainBudget);
+                            numBytesProduced = Serializer.ProduceOutputStream(WriteBuffer, &OutgoingSpans,
+                                XdcSocket ? &XdcWriteBuffer : nullptr, XdcSocket ? &XdcOutgoingSpans : nullptr,
+                                mainBudget, xdcBudget);
                         })) {
                         return;
                     }
@@ -424,7 +405,10 @@ namespace NActors {
                     const size_t xdcProduced = Serializer.GetCumulativeProducedXdc() - xdcBefore;
                     UnsentBytes += mainProduced;
                     XdcUnsentBytes += xdcProduced;
-                    mainBudget = outOfBand ? 0 : mainBudget - mainProduced;
+                    if (mainProduced > mainBudget) {
+                        break; // one out-of-band system chunk used the rest of this pass
+                    }
+                    mainBudget -= mainProduced;
                     xdcBudget -= xdcProduced;
                 }
 
@@ -500,7 +484,7 @@ namespace NActors {
 
                 size_t& unsent = xdc ? XdcUnsentBytes : UnsentBytes;
                 const size_t bytesToWrite = xdc ? XdcBytesToWriteLastTime : BytesToWriteLastTime;
-                const size_t logicalInFlight = Compressor ? unsent : 0;
+                const size_t windowUsage = Compressor ? (xdc ? unsent : MainWindowUsage()) : 0;
 
                 size_t logical = num;
                 if (Compressor) {
@@ -515,7 +499,7 @@ namespace NActors {
                     bytes = Serializer.CommitProducedBytes(xdc ? 0 : logical, xdc ? logical : 0, eventToWireTime,
                         &Client);
                 }
-                SerializeWindow.CompleteWrite(num, bytesToWrite, xdc, logicalInFlight);
+                SerializeWindow.CompleteWrite(num, bytesToWrite, xdc, windowUsage);
                 TotalOutputQueueSize.fetch_sub(bytes, std::memory_order_relaxed);
             }
 
@@ -673,8 +657,6 @@ namespace NActors {
                                     PARAM2("BytesReceived", Deserializer.GetWireBytesMain())
                                     PARAM(BytesSentXdc)
                                     PARAM2("BytesReceivedXdc", Deserializer.GetWireBytesXdc())
-                                    PARAM2("Compression", !Compressor ? "none"
-                                        : Compressor->GetMode().Xdc ? "main+xdc" : "main")
                                     {
                                         // Logical equals wire for plain sessions.
                                         const TV2CompressedOutput::TStats *stats = Compressor ? &Compressor->GetStats() : nullptr;
@@ -1526,30 +1508,18 @@ namespace NActors {
                     }
                     TV2CompressedOutput& compressor = *session.Compressor;
                     const TV2CompressedOutput::TStats before = compressor.GetStats();
-                    // Spans are summed only for tracing; the step itself does not need the totals.
-                    const bool tracing = LWPROBE_ENABLED(IO);
-                    const size_t mainBefore = tracing ? TotalSpanBytes(session.OutgoingSpans) : 0;
-                    const size_t xdcBefore = tracing ? TotalSpanBytes(session.XdcOutgoingSpans) : 0;
-
-                    if (!compressor.CompressStep(session.OutgoingSpans, session.XdcOutgoingSpans, Codec,
-                            session.MainWireRoom())) {
+                    const auto step = compressor.CompressStep(session.OutgoingSpans, session.XdcOutgoingSpans,
+                        Codec, session.MainWireRoom());
+                    if (!step.LogicalBytes) {
                         // Nothing could be consumed; the session gets linked again by the write path when it has
                         // something new, so it must not keep the loop busy here.
                         continue;
                     }
                     progress = true; // also keeps the loop from waiting while the session sits in TouchedSessions
 
-                    const TV2CompressedOutput::TStats& after = compressor.GetStats();
-                    AccountCompressionStats(before, after);
-                    if (tracing) {
-                        [[maybe_unused]] const bool xdcStep = after.XdcBlocksCompressed + after.XdcBlocksMissed
-                            != before.XdcBlocksCompressed + before.XdcBlocksMissed;
-                        [[maybe_unused]] const size_t consumed = xdcStep
-                            ? xdcBefore - TotalSpanBytes(session.XdcOutgoingSpans)
-                            : mainBefore - TotalSpanBytes(session.OutgoingSpans);
-                        LWPROBE(IO, reinterpret_cast<ui64>(&session), xdcStep ? "compress-xdc" : "compress-main",
-                            xdcStep, consumed, xdcStep ? session.XdcUnsentBytes : session.UnsentBytes);
-                    }
+                    AccountCompressionStats(before, compressor.GetStats());
+                    LWPROBE(IO, reinterpret_cast<ui64>(&session), step.Xdc ? "compress-xdc" : "compress-main",
+                        step.Xdc, step.LogicalBytes, step.Xdc ? session.XdcUnsentBytes : session.UnsentBytes);
 
                     TouchedSessions.PushBack(&session);
                 }
@@ -2081,34 +2051,20 @@ namespace NActors {
                 SubmitReadyWrites(session);
             }
 
-            void SubmitMainWrite(TSession& session) {
-                io_uring_sqe *sqe = GetSQE(&session, kOpWrite, session.PreferredRingIdx);
+            void SubmitWrite(TSession& session, bool xdc) {
+                io_uring_sqe *sqe = GetSQE(&session, xdc ? kOpXdcWrite : kOpWrite, session.PreferredRingIdx);
                 Y_ABORT_UNLESS(sqe);
-                const int fdOrIndex = session.FixedFileIndex >= 0
-                    ? session.FixedFileIndex
-                    : static_cast<int>(*session.Socket);
-                io_uring_prep_writev(sqe, fdOrIndex, session.Iov, session.IovLen, -1);
-                if (session.FixedFileIndex >= 0) {
+                const int fixed = xdc ? session.XdcFixedFileIndex : session.FixedFileIndex;
+                const auto& socket = xdc ? session.XdcSocket : session.Socket;
+                io_uring_prep_writev(sqe, fixed >= 0 ? fixed : static_cast<int>(*socket),
+                    xdc ? session.XdcIov : session.Iov, xdc ? session.XdcIovLen : session.IovLen, -1);
+                if (fixed >= 0) {
                     sqe->flags |= IOSQE_FIXED_FILE;
                 }
-                session.WritePending = true;
-                LWPROBE(IO, reinterpret_cast<ui64>(&session), "write-submit", false,
-                    session.BytesToWriteLastTime, session.UnsentBytes);
-            }
-
-            void SubmitXdcWrite(TSession& session) {
-                io_uring_sqe *sqe = GetSQE(&session, kOpXdcWrite, session.PreferredRingIdx);
-                Y_ABORT_UNLESS(sqe);
-                const int fdOrIndex = session.XdcFixedFileIndex >= 0
-                    ? session.XdcFixedFileIndex
-                    : static_cast<int>(*session.XdcSocket);
-                io_uring_prep_writev(sqe, fdOrIndex, session.XdcIov, session.XdcIovLen, -1);
-                if (session.XdcFixedFileIndex >= 0) {
-                    sqe->flags |= IOSQE_FIXED_FILE;
-                }
-                session.XdcWritePending = true;
-                LWPROBE(IO, reinterpret_cast<ui64>(&session), "write-submit", true,
-                    session.XdcBytesToWriteLastTime, session.XdcUnsentBytes);
+                (xdc ? session.XdcWritePending : session.WritePending) = true;
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), "write-submit", xdc,
+                    xdc ? session.XdcBytesToWriteLastTime : session.BytesToWriteLastTime,
+                    xdc ? session.XdcUnsentBytes : session.UnsentBytes);
             }
 
             void IssueCompressedWrites(TSession& session) {
@@ -2122,19 +2078,14 @@ namespace NActors {
                         };
                         SerializeOutgoing(session, firstBatch(session.SerializeWindow.GetMainSize()),
                             firstBatch(session.SerializeWindow.GetXdcSize()));
-                        if (!session.Terminated && session.OutgoingSpans.empty() && session.Serializer.HasOutOfBandTraffic()) {
-                            // A system chunk is indivisible. Give it the available main window if the prefix was too small.
-                            SerializeOutgoing(session, Max<size_t>(), 0);
-                        }
                         if (session.Terminated) {
                             return;
                         }
                     }
                     const auto before = compressor.GetStats();
-                    if (compressor.StageRaw(session.OutgoingSpans, session.XdcOutgoingSpans, MinWriteBufferSize)) {
+                    if (const size_t bytes = compressor.StageRaw(session.OutgoingSpans, session.XdcOutgoingSpans, MinWriteBufferSize)) {
                         AccountCompressionStats(before, compressor.GetStats());
-                        LWPROBE(IO, reinterpret_cast<ui64>(&session), "stage-raw", false,
-                            compressor.GetStats().RawStagedMainBytes - before.RawStagedMainBytes, session.UnsentBytes);
+                        LWPROBE(IO, reinterpret_cast<ui64>(&session), "stage-raw", false, bytes, session.UnsentBytes);
                         SubmitReadyWrites(session);
                     }
                 }
@@ -2147,10 +2098,10 @@ namespace NActors {
             void SubmitReadyWrites(TSession& session) {
                 // Preparing main first grants XDC credit through the PUSHes covered by that write.
                 if (!session.WritePending && session.PrepareIovec()) {
-                    SubmitMainWrite(session);
+                    SubmitWrite(session, false);
                 }
                 if (!session.XdcWritePending && session.XdcSocket && session.PrepareXdcIovec()) {
-                    SubmitXdcWrite(session);
+                    SubmitWrite(session, true);
                 }
             }
 

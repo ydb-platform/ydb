@@ -668,12 +668,12 @@ message TInterconnectConfig {
             ZSTD = 1;
         }
 
-        // Stream compression of v2 sessions. ZSTD opts this node in; a session is compressed only when both
-        // peers opted in (and passed their CompressionCrossDataCenterOnly checks), otherwise it stays plain.
+        // The compression settings below take effect at node startup. A v2 session uses ZSTD when both
+        // peers opt in and satisfy their CompressionCrossDataCenterOnly policies.
         optional ECompressionCodec CompressionCodec = 19 [default = NONE];
 
-        // ZSTD level used by this node when sending; negative values select the fast levels. The peer may use
-        // a different level.
+        // ZSTD level used by this node when sending. Zero selects ZSTD's default level (3), and negative
+        // values select fast levels. The peer may use a different level.
         optional sint32 CompressionLevel = 20 [default = 1];
 
         // Also offer compression of the external data channel. It is used only when both peers offer it.

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <util/generic/vector.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
@@ -8,27 +7,24 @@
 
 namespace NActors::NV2SessionTest {
 
-    // Both the proxy and its session can contribute rows to the same page.
-    inline TVector<TString> GetRowValues(const TString& page, TStringBuf name) {
+    inline std::optional<TString> GetSessionRowValue(const TString& page, TStringBuf name) {
         const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
-        TVector<TString> values;
-        size_t pos = page.find(start);
-        while (pos != TString::npos) {
-            pos += start.size();
-            const size_t end = page.find('<', pos);
-            if (end == TString::npos) {
-                break;
-            }
-            values.push_back(page.substr(pos, end - pos));
-            pos = page.find(start, end);
+        const size_t pos = page.find(start);
+        if (pos == TString::npos) {
+            return std::nullopt;
         }
-        return values;
+        const size_t begin = pos + start.size();
+        const size_t end = page.find('<', begin);
+        if (end == TString::npos || page.find(start, end) != TString::npos) {
+            return std::nullopt;
+        }
+        return page.substr(begin, end - begin);
     }
 
     inline std::optional<ui64> GetSessionRow(const TString& page, TStringBuf name) {
-        const auto values = GetRowValues(page, name);
+        const auto row = GetSessionRowValue(page, name);
         ui64 value;
-        if (values.empty() || !TryFromString(values.front(), value)) {
+        if (!row || !TryFromString(*row, value)) {
             return std::nullopt;
         }
         return value;
@@ -43,15 +39,15 @@ namespace NActors::NV2SessionTest {
     };
 
     inline std::optional<TWireSnapshot> ParseWireSnapshot(const TString& page) {
-        const auto ids = GetRowValues(page, "SessionID");
+        const auto id = GetSessionRowValue(page, "SessionID");
         const auto mainLogical = GetSessionRow(page, "MainLogicalSent");
         const auto mainWire = GetSessionRow(page, "MainWireSent");
         const auto xdcLogical = GetSessionRow(page, "XdcLogicalSent");
         const auto xdcWire = GetSessionRow(page, "XdcWireSent");
-        if (ids.size() != 1 || ids.front().empty() || !mainLogical || !mainWire || !xdcLogical || !xdcWire) {
+        if (!id || id->empty() || !mainLogical || !mainWire || !xdcLogical || !xdcWire) {
             return std::nullopt;
         }
-        return TWireSnapshot{ids.front(), *mainLogical, *mainWire, *xdcLogical, *xdcWire};
+        return TWireSnapshot{*id, *mainLogical, *mainWire, *xdcLogical, *xdcWire};
     }
 
     inline std::optional<TWireSnapshot> WireDelta(const std::optional<TWireSnapshot>& end,

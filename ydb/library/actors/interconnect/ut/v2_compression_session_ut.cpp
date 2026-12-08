@@ -16,7 +16,6 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
-#include <util/generic/is_in.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
@@ -51,15 +50,6 @@ namespace {
             case EMode::None: return "none";
             case EMode::Main: return "zstd main";
             case EMode::MainXdc: return "zstd main+xdc";
-        }
-        Y_ABORT("unexpected mode");
-    }
-
-    TString EngineModeText(EMode mode) {
-        switch (mode) {
-            case EMode::None: return "none";
-            case EMode::Main: return "main";
-            case EMode::MainXdc: return "main+xdc";
         }
         Y_ABORT("unexpected mode");
     }
@@ -394,15 +384,15 @@ namespace {
     // session diagnostics
 
     ui64 GetRowCounter(const TString& page, TStringBuf name) {
-        const TVector<TString> values = GetRowValues(page, name);
-        if (values.size() != 1) {
-            ythrow TPatternNotFound() << "expected one row " << name << ", found " << values.size();
+        const auto value = GetSessionRow(page, name);
+        if (!value) {
+            ythrow TPatternNotFound() << "expected one numeric row " << name;
         }
-        return FromString<ui64>(values.front());
+        return *value;
     }
 
     struct TSessionStats {
-        TVector<TString> Compression;
+        TString Compression;
         ui64 UseCompressionZstd = 0;
         ui64 UseXdcCompression = 0;
         ui64 UseExternalDataChannel = 0;
@@ -424,11 +414,7 @@ namespace {
 
         TString Describe() const {
             TStringBuilder s;
-            s << "Compression# [";
-            for (size_t i = 0; i < Compression.size(); ++i) {
-                s << (i ? ", " : "") << Compression[i];
-            }
-            s << "] UseCompressionZstd# " << UseCompressionZstd
+            s << "Compression# " << Compression << " UseCompressionZstd# " << UseCompressionZstd
                 << " UseXdcCompression# " << UseXdcCompression
                 << " UseExternalDataChannel# " << UseExternalDataChannel
                 << " Main sent logical/wire# " << MainLogicalSent << '/' << MainWireSent
@@ -452,7 +438,7 @@ namespace {
             ythrow TPatternNotFound() << "no v2 session";
         }
         TSessionStats s;
-        s.Compression = GetRowValues(page, "Compression");
+        s.Compression = GetSessionRowValue(page, "Compression").value_or(TString{});
         s.UseCompressionZstd = GetRowCounter(page, "Params.UseCompressionZstd");
         s.UseXdcCompression = GetRowCounter(page, "Params.UseXdcCompression");
         s.UseExternalDataChannel = GetRowCounter(page, "Params.UseExternalDataChannel");
@@ -464,9 +450,9 @@ namespace {
         s.MainWireReceived = GetRowCounter(page, "MainWireReceived");
         s.XdcLogicalReceived = GetRowCounter(page, "XdcLogicalReceived");
         s.XdcWireReceived = GetRowCounter(page, "XdcWireReceived");
-        s.HasCompressorStats = !GetRowValues(page, "MainBatchesCompressed").empty();
-        if (s.HasCompressorStats) {
-            s.MainBatchesCompressed = GetRowCounter(page, "MainBatchesCompressed");
+        if (const auto batches = GetSessionRow(page, "MainBatchesCompressed")) {
+            s.HasCompressorStats = true;
+            s.MainBatchesCompressed = *batches;
             s.MainBatchesMissed = GetRowCounter(page, "MainBatchesMissed");
             s.XdcBlocksCompressed = GetRowCounter(page, "XdcBlocksCompressed");
             s.XdcBlocksMissed = GetRowCounter(page, "XdcBlocksMissed");
@@ -504,8 +490,7 @@ namespace {
         WaitStats(cluster, me, peer, [&](const TSessionStats& s) {
             return s.UseCompressionZstd == ui64(mode != EMode::None)
                 && s.UseXdcCompression == ui64(mode == EMode::MainXdc)
-                && IsIn(s.Compression, SessionModeText(mode))
-                && IsIn(s.Compression, EngineModeText(mode))
+                && s.Compression == SessionModeText(mode)
                 && s.HasCompressorStats == (mode != EMode::None);
         }, TStringBuilder() << "negotiated mode is " << SessionModeText(mode));
     }
@@ -659,6 +644,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         UNIT_ASSERT(!ParseWireSnapshot(rows));
         const auto begin = ParseWireSnapshot("<tr><td>SessionID</td><td>first</td></tr>" + rows);
         UNIT_ASSERT(begin);
+        UNIT_ASSERT(!ParseWireSnapshot("<tr><td>SessionID</td><td>first</td></tr>" + rows + rows));
         TWireSnapshot end{"first", 64, 32, 16, 8};
         const auto delta = WireDelta(end, begin);
         UNIT_ASSERT(delta);
@@ -739,7 +725,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             AssertMode(*cluster, 1, peer, EMode::MainXdc);
             const TString page = GetSessionPage(*cluster, 1, peer);
             peers.at(GetRowCounter(page, "OwnerShard")).push_back({
-                peer, GetRowValues(page, "SessionID").at(0), GetRowCounter(page, "EngineHandle"), {}});
+                peer, GetSessionRowValue(page, "SessionID").value(), GetRowCounter(page, "EngineHandle"), {}});
         }
         const ui32 source = peers[0].size() >= 2 ? 0 : 1;
 
@@ -784,7 +770,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         }, "the same connection ran compression on two workers during one transfer");
         trace.Stop("compression-load");
         const TString page = GetSessionPage(*cluster, 1, moved->Node);
-        UNIT_ASSERT_VALUES_EQUAL(GetRowValues(page, "SessionID").at(0), moved->SessionId);
+        UNIT_ASSERT_VALUES_EQUAL(GetSessionRowValue(page, "SessionID").value(), moved->SessionId);
         for (const auto& peer : peers[source]) {
             FinishLoad(peer.Load, TDuration::Seconds(60), "compressed load across shard handoff");
         }
@@ -1002,8 +988,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         const size_t disconnectsBefore = monitor->Disconnects();
 
         const TRequestShape probeShape{.InlineSize = 64, .Kind = EPayloadKind::Repetitive};
-        const TActorId probeEcho = cluster->RegisterActor(new TValidatingEchoActor(probeShape), 2);
-        auto *probe = new TProbeActor(probeEcho, probeShape, /*channel=*/3, TDuration::MilliSeconds(5));
+        auto *probeEcho = new TValidatingEchoActor(probeShape);
+        auto *probe = new TProbeActor(cluster->RegisterActor(probeEcho, 2), probeShape, /*channel=*/3,
+            TDuration::MilliSeconds(5));
         cluster->RegisterActor(probe, 1);
         WaitFor(TDuration::Seconds(10), [&] { return probe->GetReceived() >= 1; }, "first probe reply");
 
@@ -1023,6 +1010,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             "every probe answered");
         Cerr << "probes during bulk# " << probesDuringBulk << " max probe RTT# " << probe->GetMaxRtt() << Endl;
         UNIT_ASSERT_C(probesDuringBulk > 0, "no small request completed during the bulk transfer");
+        UNIT_ASSERT_VALUES_EQUAL(probeEcho->GetMismatches(), 0u);
         UNIT_ASSERT_VALUES_EQUAL_C(monitor->Disconnects(), disconnectsBefore, "session lost during bulk");
         AssertMode(*cluster, 1, 2, EMode::MainXdc);
     }
@@ -1072,6 +1060,23 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         WaitStats(*cluster, 1, 2, [](const TSessionStats& s) {
             return s.MainBatchesCompressed > 0 && s.MainWireSent < s.MainLogicalSent;
         }, "compressed with the window fixed at the minimum write size");
+    }
+
+    Y_UNIT_TEST(CompressXdcWhenInlineTrafficFillsMainWindow) {
+        SKIP_WITHOUT_URING();
+        TClusterOptions opts;
+        opts.Node1 = opts.Node2 = ZstdNode(true);
+        opts.MinWriteBufferSize = opts.MaxSerializeWindowSize = 4096;
+        opts.DeadPeer = TDuration::Seconds(60);
+        auto cluster = MakeCluster(opts);
+        Establish(*cluster, 1, 2);
+        RunLoad(*cluster, 1, 2, {.InlineSize = 16384, .RopeSize = 4096}, 1, 1, 1, "mixed event");
+        const auto stats = WaitStats(*cluster, 1, 2, [](const TSessionStats& s) {
+            return s.XdcLogicalSent == 4096;
+        }, "external payload sent");
+        UNIT_ASSERT_VALUES_EQUAL_C(stats.XdcBlocksCompressed, 1u, stats.Describe());
+        UNIT_ASSERT_VALUES_EQUAL_C(stats.XdcBlocksMissed, 0u, stats.Describe());
+        UNIT_ASSERT_LT_C(stats.XdcWireSent, stats.XdcLogicalSent, stats.Describe());
     }
 
     // A small serialize window bounds how far staging and compression run ahead of the socket.

@@ -259,7 +259,7 @@ namespace NActors {
         // Quota is charged for both media so logical channels stay fair regardless of which socket carries
         // the payload. xdcBuffer/xdcOut may be null when XDC is not in use.
         // The 5-argument form shares one combined byte cap across both streams. The 6-argument form
-        // caps each stream independently (session serialize windows).
+        // applies each session window independently. The next system chunk can exceed the main window.
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
             size_t maxBytesToProduce = Max<size_t>());
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,

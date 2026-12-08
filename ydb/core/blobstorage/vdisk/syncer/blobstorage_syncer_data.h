@@ -29,6 +29,14 @@ namespace NKikimr {
         {}
     };
 
+    struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
+        TVDiskID Peer;
+
+        explicit TEvPeerSyncedForGeneration(TVDiskID peer)
+            : Peer(peer)
+        {}
+    };
+
     namespace NSyncer {
 
         ////////////////////////////////////////////////////////////////////////
@@ -47,6 +55,8 @@ namespace NKikimr {
             TInstant SchTime = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
+            // Local to this Skeleton lifetime. A restart must collect fresh evidence.
+            std::optional<ui32> ReportedGeneration;
 
             TPeerSyncState();
             void Serialize(IOutputStream &s) const;

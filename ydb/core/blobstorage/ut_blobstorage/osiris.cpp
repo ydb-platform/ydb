@@ -744,6 +744,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         ui32 osirisDone = 0;
         ui32 replDone = 0;
         ui32 osirisWrites = 0;
+        bool withholdQuorum = false;
         bool holdOsirisDone = false;
         bool holdReplDone = false;
         std::vector<std::unique_ptr<IEventHandle>> heldOsirisDone;
@@ -767,6 +768,16 @@ Y_UNIT_TEST_SUITE(Osiris) {
                                 group.SetMirror3dcState(states.State);
                             }
                         }
+                    }
+                    break;
+                }
+                case TEvBlobStorage::EvVSyncResult: {
+                    NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    TVDiskID peer = VDiskIDFromVDiskID(reply.GetVDiskID());
+                    if (withholdQuorum && peer.FailRealm == 1) {
+                        reply.ClearGenerationStartLsn();
+                    } else if (withholdQuorum && peer.FailDomain != 0) {
+                        reply.SetGenerationStartLsn(Max<ui64>());
                     }
                     break;
                 }
@@ -848,7 +859,14 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Sim(TDuration::Seconds(30));
         osirisDone = replDone = osirisWrites = 0;
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING;
+        withholdQuorum = true;
         applyStates();
+        UNIT_ASSERT_VALUES_EQUAL(osirisDone, 0);
+        UNIT_ASSERT_VALUES_EQUAL(osirisWrites, 0);
+        UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
+        checkReplicationFlags(false);
+        withholdQuorum = false;
+        env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
         UNIT_ASSERT_C(osirisWrites, "Raising D to 2+2 must resurrect additional copies");
@@ -901,6 +919,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
         checkReplicationFlags(false);
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1;
+        withholdQuorum = true;
         applyStates();
         checkReplicationFlags(false);
         holdOsirisDone = false;
@@ -910,6 +929,11 @@ Y_UNIT_TEST_SUITE(Osiris) {
             env.Runtime->Send(event.release(), node);
         }
         heldOsirisDone.clear();
+        env.Sim(TDuration::Seconds(30));
+        // Releasing the old completions does not authorize a snapshot for the new generation.
+        UNIT_ASSERT_VALUES_EQUAL(osirisDone, 12);
+        UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
+        withholdQuorum = false;
         env.Sim(TDuration::Seconds(30));
         // Held completions are observed by the filter twice, then the newer pass finishes.
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 18);

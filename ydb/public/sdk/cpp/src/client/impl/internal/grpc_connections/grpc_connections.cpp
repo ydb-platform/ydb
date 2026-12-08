@@ -307,8 +307,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , SslCredentials_(params->GetSslCredentials())
     , DefaultDatabase_(params->GetDatabase())
     , DefaultCredentialsProviderFactory_(params->GetCredentialsProviderFactory())
-    , DiscoveryLongPollTimeout_(params->GetDiscoveryLongPollTimeout())
-    , StateTracker_(this, DiscoveryLongPollTimeout_ != TDuration::Zero())
+    , StateTracker_(this)
     , DefaultDiscoveryMode_(params->GetDiscoveryMode())
     , MaxQueuedRequests_(params->GetMaxQueuedRequests())
     , MaxQueuedResponses_(params->GetMaxQueuedResponses())
@@ -555,13 +554,6 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
-    request.set_snapshot_hash(hash.data(), hash.size());
-    IQueueClientContextPtr poll;
-    if (!hash.empty()) {
-        poll = CreateContext();
-        dbState->EndpointPool.SetLongPollContext(poll);
-    }
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
@@ -576,8 +568,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.DiscoveryLongPoll = !hash.empty();
-    rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
+    rpcSettings.Deadline = TDeadline::AfterDuration(GET_ENDPOINTS_TIMEOUT);
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
     RunDeferred<Ydb::Discovery::V1::DiscoveryService, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse>(
@@ -586,32 +577,20 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
         dbState->shared_from_this(),
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings, poll);
+        rpcSettings);
 
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
-        const bool cancelled = poll && poll->IsCancelled();
-        poll.reset();
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope)](NThreading::TFuture<TListEndpointsResult> future){
         auto strong = weakState.lock();
         auto result = future.ExtractValue();
         return driverScope->RunGuarded(
             [&] {
-                if (!hash.empty() && ((!result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
-                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
-                    || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == hash))) {
-                    result.Unchanged = true;
-                    return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
-                }
                 if (strong && result.DiscoveryStatus.IsTransportError()) {
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
-                result = MutateDiscovery(std::move(result), strong.get());
-                if (DiscoveryLongPollTimeout_ == TDuration::Zero()) {
-                    result.Result.clear_snapshot_hash();
-                }
-                return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
+                return NThreading::MakeFuture<TListEndpointsResult>(MutateDiscovery(std::move(result), strong.get()));
             },
             [&] { return NThreading::MakeFuture<TListEndpointsResult>(std::move(result)); });
     });

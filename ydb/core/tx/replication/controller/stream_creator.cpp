@@ -11,11 +11,11 @@
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/json/json_writer.h>
 
 #include <util/generic/size_literals.h>
-#include <util/generic/strbuf.h>
 #include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -284,9 +284,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
-            TStringBuf name(consumer.GetConsumerName());
-            name.SkipPrefix("shared/");
-            return name == SrcConsumerName;
+            return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == SrcConsumerName;
         });
 
         if (consumer != consumers.end() && !ConsumerReplicationId.empty()) {

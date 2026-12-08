@@ -795,10 +795,9 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         }, "nested destination topic creation and mirroring setup");
     }
 
-    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
-        const TString name = dashedName ? "replication-reader" : "replication_reader";
+    void CheckNamedConsumerLifecycle(const TString& requestedName, const TString& name) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
-        test.Start("localhost", false, name);
+        test.Start("localhost", false, requestedName);
 
         const auto config = test.Config();
         UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
@@ -818,7 +817,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
         test.WaitMirror(true);
         UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication")
-            .GetPathDescription().GetReplicationDescription().GetConfig().GetConsumerName(), name);
+            .GetPathDescription().GetReplicationDescription().GetConfig().GetConsumerName(), requestedName);
         UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
         test.WriteAndReadBack("named-consumer", 0);
 
@@ -828,6 +827,17 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(remaining.GetConsumers(0).GetName(), "application");
         UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
+        const TString name = dashedName ? "replication-reader" : "replication_reader";
+        CheckNamedConsumerLifecycle(name, name);
+    }
+
+    Y_UNIT_TEST_TWIN(NormalizedConsumerLifecycle, nestedName) {
+        CheckNamedConsumerLifecycle(
+            nestedName ? "/shared/account/replication-reader/" : "/shared/replication_reader/",
+            nestedName ? "account@replication-reader" : "replication_reader");
     }
 
     Y_UNIT_TEST(NamedConsumerRejectsExistingConsumer) {

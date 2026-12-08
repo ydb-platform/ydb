@@ -39,10 +39,24 @@ jobs:
 
         # Depth-1 clone, same transfer as checkout. Speed is bytes added over the 15s after tmp_pack passes 1 MB, ignoring a flat tail.
         pack_size() {
-          local f
+          local f sz
+          # Prefer in-flight tmp_pack; after clone finishes git renames it to pack-*.pack.
           f=$(ls "$1"/.git/objects/pack/tmp_pack_* 2>/dev/null | head -1 || true)
-          if [ -z "$f" ]; then echo 0; return; fi
-          stat -c %s "$f" 2>/dev/null || stat -f %z "$f"
+          if [ -z "$f" ]; then
+            f=$(ls "$1"/.git/objects/pack/pack-*.pack 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$f" ] || [ ! -e "$f" ]; then
+            echo 0
+            return 0
+          fi
+          # Linux: stat -c %s; macOS: stat -f %z. Never fall through to GNU stat -f
+          # (filesystem mode) — that treats %z as a path and spams the log.
+          sz=$(stat -c %s "$f" 2>/dev/null || true)
+          if [ -z "$sz" ]; then
+            sz=$(stat -f %z "$f" 2>/dev/null || true)
+          fi
+          echo "${sz:-0}"
+          return 0
         }
         measure() {
           local git_config=$1 dest log pid i sz s1 s2 max_sz
@@ -279,10 +293,24 @@ jobs:
 
         # Depth-1 clone, same transfer as checkout. Speed is bytes added over the 15s after tmp_pack passes 1 MB, ignoring a flat tail.
         pack_size() {
-          local f
+          local f sz
+          # Prefer in-flight tmp_pack; after clone finishes git renames it to pack-*.pack.
           f=$(ls "$1"/.git/objects/pack/tmp_pack_* 2>/dev/null | head -1 || true)
-          if [ -z "$f" ]; then echo 0; return; fi
-          stat -c %s "$f" 2>/dev/null || stat -f %z "$f"
+          if [ -z "$f" ]; then
+            f=$(ls "$1"/.git/objects/pack/pack-*.pack 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$f" ] || [ ! -e "$f" ]; then
+            echo 0
+            return 0
+          fi
+          # Linux: stat -c %s; macOS: stat -f %z. Never fall through to GNU stat -f
+          # (filesystem mode) — that treats %z as a path and spams the log.
+          sz=$(stat -c %s "$f" 2>/dev/null || true)
+          if [ -z "$sz" ]; then
+            sz=$(stat -f %z "$f" 2>/dev/null || true)
+          fi
+          echo "${sz:-0}"
+          return 0
         }
         measure() {
           local git_config=$1 dest log pid i sz s1 s2 max_sz

@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 
 #include <ydb/core/tablet_flat/flat_ops_compact.h>
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_scan_feed.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -294,6 +295,34 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TFulltextCompaction) {
+
+    Y_UNIT_TEST(ReplayUncommittedSavepointDeltas) {
+        auto lay = MakeFulltextLayout();
+        const auto older = MakeSegment({1, 3});
+        const auto newer = MakeSegment({2, 3});
+        constexpr ui64 txId = 123;
+        auto part = TPartCook(lay, { false, 4096 })
+            .Delta(txId, 2).AddN(TString("hello"), 100_u64, 3_u64, true, newer)
+            .Delta(txId, 1).AddN(TString("hello"), 100_u64, 3_u64, true, older)
+            .Finish();
+
+        auto result = TFulltextCompaction(true).Do(part, TRowVersion::Min());
+        TTestEnv env;
+        TPartIter it(result.Lone().Get(), {TagSegment}, result.Scheme->Keys, &env);
+        auto checkDelta = [&](ui32 seqNum, const TString& segment) {
+            UNIT_ASSERT(it.IsDelta());
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaTxId(), txId);
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaSavepointSeqNum(), seqNum);
+            TRowState row(1);
+            it.ApplyDelta(row);
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(0).AsBuf(), segment);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(it.Seek(0), EReady::Data);
+        checkDelta(2, newer);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Data);
+        checkDelta(1, older);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Gone);
+    }
 
     Y_UNIT_TEST(NonFinalAddedOnly) {
         auto lay = MakeFulltextLayout();

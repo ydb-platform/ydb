@@ -1172,6 +1172,24 @@ Y_UNIT_TEST_SUITE(DBase) {
         me.To(41).ReadTx(123).Select(table1).HasN(1_u64, 21_u64, 22_u64).HasN(2_u64, 23_u64, 10005_u64);
     }
 
+    Y_UNIT_TEST(CompactColumnResetAcrossSavepointSeqNums) {
+        TDbExec me;
+        const ui32 table = 1;
+        const ui64 txId = 123;
+
+        me.Begin().Apply(*MakeAlter(table).Flush()).Commit();
+        me.Begin();
+        me.WriteTx(txId, 1).PutN(table, "key", 11_u64, "keep");
+        me.WriteTx(txId, 2).PutN(table, "key", ECellOp::Reset);
+        me.Commit();
+
+        me.Snap(table).Compact(table, true /* final */);
+        me.ReadTx(txId).Select(table).HasN("key", ECellOp::Reset, "keep");
+
+        me.Begin().CommitTx(table, txId).Commit();
+        me.Select(table).HasN("key", 77_u64, "keep");
+    }
+
     Y_UNIT_TEST(ReplayNewTable) {
         TDbExec me;
 

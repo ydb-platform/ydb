@@ -5199,6 +5199,47 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
     }
 
+    Y_UNIT_TEST(CompactInterleavedSavepointDeltas) {
+        TMyEnvBase env;
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        });
+        env.WaitForWakeUp();
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+
+        constexpr ui64 txA = 123;
+        constexpr ui64 txB = 234;
+        // Newest first, the first compaction sees A2, B1, A1 for key 1
+        // and B2, A1, B1 for key 2.
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "a2", txA, 2) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "b2", txB, 2) });
+
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(txB, {1, 10}) });
+        env.SendSync(new NFake::TEvCompact(TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        TString data;
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
+        UNIT_ASSERT_VALUES_EQUAL(data,
+            "Key 1 = Upsert value = Empty NULL value2 = Set a2 txId 123 savepointSeqNum 2\n"
+            "Key 1 = Upsert value = Set a1 value2 = Empty NULL txId 123 savepointSeqNum 1\n"
+            "Key 1 = Upsert value = Empty NULL value2 = Set b1\n"
+            "Key 2 = Upsert value = Empty NULL value2 = Set a1 txId 123 savepointSeqNum 1\n"
+            "Key 2 = Upsert value = Set b2 value2 = Empty NULL\n");
+
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(txA, {1, 20}) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
+        UNIT_ASSERT_VALUES_EQUAL(data,
+            "Key 1 = Upsert value = Set a1 value2 = Set a2\n"
+            "Key 2 = Upsert value = Set b2 value2 = Set a1\n");
+    }
+
     Y_UNIT_TEST(CompactSavepointSeqNumAcrossParts) {
         TMyEnvBase env;
 

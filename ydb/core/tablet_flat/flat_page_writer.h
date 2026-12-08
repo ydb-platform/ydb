@@ -507,8 +507,10 @@ namespace NPage {
                 if (info.IsKey() || !row.IsFinalized(pin.To)) {
 
                 } else if (row.GetCellOp(pin.To) == ECellOp::Reset) {
-                    if (!finalRow)
+                    // Even in a final part, a delta may mask an older value for this key.
+                    if (isDelta || !finalRow) {
                         rec.GetItem(info)->Flg = ui8(ECellOp::Reset);
+                    }
                 } else if (auto cell = row.Get(pin.To)) {
                     auto cellOp = row.GetCellOp(pin.To);
 

@@ -6,6 +6,7 @@
 #include "flat_iterator.h"
 #include "flat_table_subset.h"
 #include "util_fmt_abort.h"
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -18,7 +19,13 @@ namespace NTable {
             , SnapshotVersion(snapshot)
             , VersionScan(dynamic_cast<IVersionScan*>(scan))
         {
-
+            if (VersionScan) {
+                // Plain parts and memtables need no separate pass over physical deltas.
+                const bool mayHaveTxData = Subset.ColdParts
+                    || AnyOf(Subset.Frozen, [](const auto& mem) { return mem.HasTxData; })
+                    || AnyOf(Subset.Flatten, [](const auto& part) { return bool(part->TxIdStats); });
+                NextMode = mayHaveTxData ? ENext::ScanVersions : ENext::Uncommitted;
+            }
         }
 
         void Pause() {
@@ -80,7 +87,7 @@ namespace NTable {
 
                 switch (VersionState) {
                     case EVersionState::BeginKey:
-                        ready = Iter->Next(Conf.NoErased ? ENext::Data : VersionScan ? ENext::Uncommitted : ENext::All);
+                        ready = Iter->Next(Conf.NoErased ? ENext::Data : NextMode);
                         Skipped += std::exchange(Iter->Stats.DeletedRowSkips, 0);
                         break;
 
@@ -126,7 +133,6 @@ namespace NTable {
                     case EVersionState::FeedDelta:
                     case EVersionState::EndDeltasThenFeed:
                     case EVersionState::EndDeltasAndKey:
-                    case EVersionState::FeedMaybeLock:
                     case EVersionState::Feed:
                     case EVersionState::EndKey:
                         Y_DEBUG_ABORT_UNLESS(VersionScan);
@@ -151,7 +157,7 @@ namespace NTable {
                                 if (Iter->IsUncommitted()) {
                                     VersionState = EVersionState::BeginDeltas;
                                 } else {
-                                    VersionState = EVersionState::FeedMaybeLock;
+                                    VersionState = EVersionState::Feed;
                                 }
                             }
                             break;
@@ -195,30 +201,13 @@ namespace NTable {
 
                         case EVersionState::EndDeltasThenFeed:
                             op = VersionScan->EndDeltas();
-                            VersionState = EVersionState::FeedMaybeLock;
+                            VersionState = EVersionState::Feed;
                             break;
 
                         case EVersionState::EndDeltasAndKey:
                             op = VersionScan->EndDeltas();
                             VersionState = EVersionState::EndKey;
                             break;
-
-                        case EVersionState::FeedMaybeLock: {
-                            Y_DEBUG_ABORT_UNLESS(!Iter->IsUncommitted());
-                            auto [lockMode, lockTxId] = Iter->GetLockInfo();
-                            if (lockMode != ELockMode::None &&
-                                !Subset.RemovedTransactions.Contains(lockTxId) &&
-                                !Subset.CommittedTransactions.Contains(lockTxId))
-                            {
-                                op = VersionScan->Feed(lockMode, lockTxId);
-                                if (op != EScan::Feed) {
-                                    VersionState = EVersionState::Feed;
-                                    break;
-                                }
-                            }
-                            VersionState = EVersionState::Feed;
-                            [[fallthrough]];
-                        }
 
                         case EVersionState::Feed: {
                             Seen++;
@@ -530,13 +519,13 @@ namespace NTable {
             SkipUncommitted,
             EndDeltasThenFeed,
             EndDeltasAndKey,
-            FeedMaybeLock,
             Feed,
             SkipVersion,
             EndKey,
         };
 
         IVersionScan * const VersionScan;
+        ENext NextMode = ENext::All;
         EVersionState VersionState = EVersionState::BeginKey;
         TRowVersion NextRowVersion;
 

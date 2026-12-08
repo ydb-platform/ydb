@@ -25,6 +25,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 MemoryDemand = 0;
         ui64 LocalMemoryDemand = 0; // registered on the pool itself rather than a query
         ui64 MemoryUsage = 0;
+        bool HasActiveMemoryConsumer = false;
 
         explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});
 

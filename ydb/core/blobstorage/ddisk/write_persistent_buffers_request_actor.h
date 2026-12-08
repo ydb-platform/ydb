@@ -59,7 +59,6 @@ namespace NKikimr::NDDisk {
 
         void PassAway() override;
         void Timeout(TEvents::TEvWakeup::TPtr &ev);
-        void CheckReply(ui64 cookie);
         void Reply(ui64 cookie);
         void ReplyAndFinish(ui64 cookie);
         void CompletePart(

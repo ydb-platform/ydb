@@ -93,15 +93,6 @@ namespace NKikimr::NDDisk {
             TStringBuilder() << "PersistentBuffer write was not delivered: " << reason, -1, -1);
     }
 
-    void TWritePersistentBuffersRequestActor::CheckReply(ui64 cookie) {
-        auto itInflight = Inflights.find(cookie);
-        Y_ABORT_UNLESS(itInflight != Inflights.end());
-        auto& inflight = itInflight->second;
-        if (inflight.Received == inflight.Inflights.size()) {
-            ReplyAndFinish(cookie);
-        }
-    }
-
     void TWritePersistentBuffersRequestActor::CompletePart(
         ui64 partCookie,
         NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
@@ -136,7 +127,9 @@ namespace NKikimr::NDDisk {
         Y_ABORT_UNLESS(!inflight.Received);
         inflight.Received = true;
         i.Received++;
-        CheckReply(cookie);
+        if (i.Received == i.Inflights.size()) {
+            ReplyAndFinish(cookie);
+        }
     }
 
     void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBufferResult::TPtr ev) {

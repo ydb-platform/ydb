@@ -8,6 +8,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -148,6 +149,16 @@ class TTopicMirroringFixture {
         return flags;
     }
 
+    static NKikimrPQ::TPQConfig SourcePqConfig(bool federated) {
+        NKikimrPQ::TPQConfig config;
+        config.SetRequireCredentialsInNewProtocol(false);
+        config.SetTopicsAreFirstClassCitizen(!federated);
+        if (federated) {
+            config.MutablePQDiscoveryConfig()->SetLbUserDatabaseRoot("/Root");
+        }
+        return config;
+    }
+
     std::optional<TEnv<>> RemoteSource;
 
     struct TOffsets {
@@ -179,6 +190,7 @@ public:
     TEnv<> Destination;
     TEnv<>& Source;
     const ui64 SchemeShard = Destination.GetPathId("/Root").OwnerId;
+    TTestActorRuntime::TEventObserverHolder SourceClusterObserver;
 
     enum class EStart {
         Immediate,
@@ -188,16 +200,42 @@ public:
     // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
-            EStart start = EStart::Immediate, ui32 partitionCount = 1)
-        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
+            EStart start = EStart::Immediate, ui32 partitionCount = 1, bool federatedSource = false)
+        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(
+            std::in_place, Flags(), true, ERuntimeMode::RealThreads, SourcePqConfig(federatedSource)))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
     {
+        if (federatedSource) {
+            UNIT_ASSERT(RemoteSource);
+            using namespace NPQ::NClusterTracker;
+            auto* actorSystem = Source.GetRuntime().GetAnyNodeActorSystem();
+            SourceClusterObserver = Source.GetRuntime().AddObserver<TEvClusterTracker::TEvGetClustersList>(
+                [actorSystem](TEvClusterTracker::TEvGetClustersList::TPtr& ev) {
+                    auto clusters = MakeIntrusive<TClustersList>();
+                    clusters->Clusters.push_back({.Name = "source-dc", .IsLocal = true});
+                    clusters->LocalCluster = &clusters->Clusters.back();
+                    auto response = MakeHolder<TEvClusterTracker::TEvGetClustersListResponse>();
+                    response->Success = true;
+                    response->ClustersList = std::move(clusters);
+                    actorSystem->Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                    ev.Reset();
+                });
+        }
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
             auto topic = MakeTopicDescription({.Name = "topic"});
             topic->SetTotalGroupCount(partitionCount);
-            topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
+            if (federatedSource) {
+                auto& config = *topic->MutablePQTabletConfig();
+                config.SetFederationAccount("src");
+                config.SetLocalDC(true);
+                config.SetDC("source-dc");
+                config.SetProducer("src");
+                config.SetTopic("topic");
+            } else {
+                topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
+            }
             UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *topic), NMsgBusProxy::MSTATUS_OK);
         });
 
@@ -838,6 +876,52 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         CheckNamedConsumerLifecycle(
             nestedName ? "/shared/account/replication-reader/" : "/shared/replication_reader/",
             nestedName ? "account@replication-reader" : "replication_reader");
+    }
+
+    Y_UNIT_TEST_TWIN(FederatedConsumerCleanup, nestedName) {
+        // The requested spelling differs from both the stored and public names.
+        // Cover shared consumers and account-scoped consumers (stored with '@').
+        const TString requestedName = nestedName ? "/shared/account/reader/" : "/shared/reader/";
+        const TString storedName = nestedName ? "account@reader" : "reader";
+        const TString publicName = nestedName ? "account/reader" : "shared/reader";
+        TTopicMirroringFixture test("localhost", false, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        UNIT_ASSERT(!test.Source.GetRuntime().GetAppData().PQConfig.GetTopicsAreFirstClassCitizen());
+
+        test.Start("localhost", false, requestedName);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), storedName);
+
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetConsumers(0).GetName(), storedName);
+        UNIT_ASSERT(source.GetConsumers(0).GetImportant());
+        UNIT_ASSERT(source.GetConsumers(0).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+        // Verify the source really exposes federated names through the Topic API.
+        NYdb::NTopic::TTopicClient client(test.Source.GetDriver());
+        const auto described = client.DescribeTopic("/Root/src/topic").GetValueSync();
+        UNIT_ASSERT_C(described.IsSuccess(), described.GetIssues().ToString());
+        const auto& consumers = described.GetTopicDescription().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers[0].GetConsumerName(), publicName);
+
+        // Pausing preserves the source consumer; dropping the replication must remove it.
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        const auto paused = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(NPQ::GetConsumer(paused, storedName));
+
+        // A successful DROP alone is insufficient: cleanup treats NOT_FOUND as success.
+        // Inspect the source config to catch an important consumer left behind.
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto remaining = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
     }
 
     Y_UNIT_TEST(NamedConsumerRejectsExistingConsumer) {

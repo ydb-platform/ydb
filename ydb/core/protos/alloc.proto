@@ -1,8 +1,10 @@
-syntax = "proto3";
+syntax = "proto2";
 package NKikimrConfig;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TAllocatorConfig {
     map<string, string> Param = 1;
-    bool EnableDefaultAllocator = 2;
+    optional bool EnableDefaultAllocator = 2;
+    // Takes precedence over EnableDefaultAllocator for Arrow allocations.
+    optional bool EnableArrowQuotedAllocator = 3 [default = true];
 };

@@ -204,6 +204,11 @@ ITransactionPtr TClient::AttachTransaction(
     auto connection = GetRpcProxyConnection();
     auto client = GetRpcProxyClient();
 
+    if (options.ValidateStickyAddress && options.StickyAddress && !Connection_->IsKnownProxyAddress(*options.StickyAddress)) {
+        THROW_ERROR_EXCEPTION("Sticky transaction address does not belong to this RPC proxy connection")
+            .With(TErrorAttribute("sticky_address", *options.StickyAddress));
+    }
+
     auto channel = options.StickyAddress
         ? WrapStickyChannelIntoRetrying(CreateNonRetryingChannelByAddress(*options.StickyAddress))
         : GetRetryingChannel();
@@ -2607,6 +2612,8 @@ NProto::EMaintenanceComponent ConvertMaintenanceComponentToProto(EMaintenanceCom
             return NProto::EMaintenanceComponent::MC_RPC_PROXY;
         case EMaintenanceComponent::Host:
             return NProto::EMaintenanceComponent::MC_HOST;
+        case EMaintenanceComponent::ChunkLocation:
+            return NProto::EMaintenanceComponent::MC_CHUNK_LOCATION;
         default:
             THROW_ERROR_EXCEPTION("Invalid maintenance component %Qlv", component);
     }
@@ -2956,6 +2963,7 @@ TFuture<TQueryResult> TClient::GetQueryResult(
     auto req = proxy.GetQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_raw_result(options.RawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);
@@ -2983,6 +2991,7 @@ TFuture<IUnversionedRowsetPtr> TClient::ReadQueryResult(
     auto req = proxy.ReadQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_raw_result(options.RawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);

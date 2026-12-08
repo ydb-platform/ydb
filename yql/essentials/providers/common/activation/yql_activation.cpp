@@ -74,7 +74,7 @@ ui32 GetPercentage(const TActivation& activation, const TString& userName, bool 
             return 100;
         }
     }
-    if (const auto currentRev = GetProgramCommitId()) {
+    if (const auto currentRev = GetProgramHash()) {
         if (AnyOf(activation.GetExcludeRevisions(), [&](const auto& rev) { return rev == currentRev; })) {
             return 0;
         }

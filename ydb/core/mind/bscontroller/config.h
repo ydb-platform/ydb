@@ -156,13 +156,13 @@ namespace NKikimr {
             TConfigFitAction Fit;
 
             THashSet<TGroupId> GroupContentChanged;
-            TVector<ui32> GroupStateUpdates;
+            TSet<ui32> GroupStateUpdates;
             THashSet<TGroupId> GroupFailureModelChanged;
             // Pools whose leading-disk override changed. Their VDisk service-set records are resent
             // without touching group generation.
             THashSet<TBoxStoragePoolId> HeapAllocatorNumLeadingDisksChanged;
 
-            std::expected<void, TString> ApplyDataCenterStates(bool suppressFailModelChecking, bool suppressDegradedGroupsChecking);
+            std::expected<void, TString> ValidateMirror3dcGroupStates(const TValidateConfigUpdatesParameters& parameters);
 
             bool PushStaticGroupsToSelfHeal = false;
 
@@ -314,9 +314,10 @@ namespace NKikimr {
 
             void CheckConsistency() const;
 
-            // refuse the change of VDisks of the part of the bridged group that leaves the part unable to restore its
-            // data from its pile, when the pile takes part in data quorum; dataless are VDisks having no full data after
-            // the change
+            void CheckStoragePoolName(const TString& name, bool forBackupPile) const;
+
+            // Protect bridged parts in data quorum and the physical groups backing BlobDepot channels in any pile state.
+            // Dataless includes every VDisk that may lack data after the change.
             void CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const;
 
@@ -344,6 +345,11 @@ namespace NKikimr {
                 PDisks.ForEachInRange(TPDiskId::MinForNode(nodeId), TPDiskId::MaxForNode(nodeId), callback);
                 return res;
             }
+
+            void ValidateBackupPileInfrastructure(const TBridgeInfo::TPile& pile) const;
+
+            TGroupId CreateVirtualGroup(const NKikimrBlobStorage::TAllocateVirtualGroup& cmd,
+                TBoxStoragePoolId poolId, TBridgePileId pileId, std::optional<TGroupId> proxyId, ui32 groupSize);
 
             // delete the group along with its VDisks
             void DeleteExistingGroupWithVSlots(const TGroupInfo& group) {

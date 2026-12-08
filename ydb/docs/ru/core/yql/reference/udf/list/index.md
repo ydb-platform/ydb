@@ -6,6 +6,13 @@
 
 * [DateTime](datetime.md)
 * [Digest](digest.md)
+
+{% if backend_name == "YDB" %}
+
+* [DigestAggregate](digest-aggregate.md)
+
+{% endif %}
+
 * [Histogram](histogram.md)
 * [Hyperscan](hyperscan.md)
 * [Ip](ip.md)
@@ -15,6 +22,7 @@
 * [Pire](pire.md)
 * [Re2](re2.md)
 * [Roaring](roaring.md)
+* [SimplePg](simple_pg.md)
 * [String](string.md)
 * [Unicode](unicode.md)
 * [Url](url.md)

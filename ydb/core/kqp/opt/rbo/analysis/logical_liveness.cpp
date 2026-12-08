@@ -219,8 +219,8 @@ void TOpMap::PropagateLiveness(ILivenessContext& ctx) {
 }
 
 void TOpAddDependencies::PropagateLiveness(ILivenessContext& ctx) {
-    // Captures are never pruned: every captured outer source stays live
-    // while the subplan is evaluated.
+    // Keep captured outer sources live during analysis. An unused IN lookup
+    // capture can be pruned later, with its source still live for the comparison.
     ctx.AddCaptureDeps(Dependencies.MappedIUs());
     IUnaryOperator::PropagateLiveness(ctx);
 }
@@ -235,6 +235,8 @@ void TOpJoin::PropagateLiveness(ILivenessContext& ctx) {
     auto required = ctx.GetLiveOut(this);
     required.UnionWith(JoinKeys.Left());
     required.UnionWith(JoinKeys.Right());
+    required.UnionWith(MarkKeys.Left());
+    required.UnionWith(MarkKeys.Right());
     for (const auto& filter : JoinFilters) {
         ctx.AddExpressionDeps(filter, required);
     }

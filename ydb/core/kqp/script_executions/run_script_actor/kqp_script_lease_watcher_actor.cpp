@@ -1,7 +1,7 @@
 #include "kqp_run_script_actor_impl.h"
 
 #include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
@@ -30,8 +30,8 @@ namespace {
 
 using namespace NActors;
 
-class TScriptLeaseWatcherActor final: public TActorBootstrapped<TScriptLeaseWatcherActor>, IActorExceptionHandler {
-    using TBase = TActorBootstrapped<TScriptLeaseWatcherActor>;
+class TScriptLeaseWatcherActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TScriptLeaseWatcherActor>> {
+    using TBase = NActors::TActorWithExceptionHandler<TActorBootstrapped<TScriptLeaseWatcherActor>>;
 
     static constexpr ui32 LEASE_UPDATE_FREQUENCY = 2;
 

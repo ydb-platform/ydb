@@ -34,17 +34,26 @@ message TStorageConfig { // contents of storage metadata
     string SelfAssemblyUUID = 7; // self-assembly UUID generated when config is first created
     optional bytes ConfigComposite = 12; // compressed stored storage config YAML (if stored)
     NKikimrConfig.TSelfManagementConfig SelfManagementConfig = 13;
-    TStorageConfig PrevConfig = 100; // previous version of StorageConfig (if any)
+    TStorageConfig PrevConfig = 100; // parent identity and membership, bootstrap drive definitions and transition state for retries
     optional bytes CompressedStorageYaml = 14; // compressed storage YAML config (if dual-config is enabled)
     optional uint64 ExpectedStorageYamlVersion = 15;
     NKikimrBridge.TClusterState ClusterState = 16; // for bridged clusters; not set for ordinary ones
     NKikimrBridge.TClusterStateDetails ClusterStateDetails = 17; // history of unsynced state changes
     NKikimrBridge.TBridgeRollbackRecord BridgeRollback = 18; // set when the bridged cluster has been rolled back
+    TDataCenterStates DataCenterStates = 19;
+}
+
+message TConfigBallot {
+    uint64 Round = 1;
+    NActorsProto.TActorId RootId = 2;
 }
 
 message TPDiskMetadataRecord {
     TStorageConfig CommittedStorageConfig = 1; // currently active storage config
     TStorageConfig ProposedStorageConfig = 2; // proposed storage config
+    bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
+    TConfigBallot PromisedBallot = 4;
+    TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
 }
 
 message TCacheUpdate {
@@ -97,6 +106,7 @@ message TEvNodeConfigScatter {
 
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
+        bool Commit = 2;
     }
 
     message TDemandRetroTrace {
@@ -134,6 +144,7 @@ message TEvNodeConfigGather {
         message TPersistentConfig {
             repeated TDiskIdentifier Disks = 1; // disks with the same config
             TStorageConfig Config = 2;
+            bool CommitPending = 3; // a reported disk durably committed the matching proposal
         }
         repeated TNode Nodes = 1;
         repeated TPersistentConfig CommittedConfigs = 2;
@@ -163,6 +174,7 @@ message TEvNodeConfigGather {
             }
             reserved 4;
             repeated TDrive SuccessfulDrives = 5;
+            bool Commit = 6;
         }
         repeated TStatus Status = 1;
     }
@@ -445,6 +457,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryPileConnectivity QueryPileConnectivity = 31;
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
+        TDataCenterStates ApplyDataCenterStates = 34;
     }
 }
 
@@ -529,6 +542,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
+        TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
     }
 }
 

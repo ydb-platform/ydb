@@ -12,6 +12,7 @@ on:
     types: [opened, synchronize, reopened, closed, labeled]
     paths:
       - "ydb/public/sdk/cpp/**"
+      # If a PR reverts its stable CLI changes, cancel the old run. An experimental-only diff selects no suites.
       - "ydb/apps/ydb/**"
       - "ydb/public/lib/ydb_cli/**"
       - "ydb/tests/functional/ydb_cli/**"
@@ -27,6 +28,7 @@ on:
     paths:
       - "ydb/public/sdk/cpp/**"
       - "ydb/apps/ydb/**"
+      - "!ydb/apps/ydb/experimental/**"
       - "ydb/public/lib/ydb_cli/**"
       - "ydb/tests/functional/ydb_cli/**"
       - "ydb/library/workload/**"

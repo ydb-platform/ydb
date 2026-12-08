@@ -59,7 +59,7 @@ def _py3_resfs_pack_groups(items, group_size):
         yield group
 
 
-def _add_py3_resfs_packs(unit, items, with_py, with_pyc, kv):
+def _add_py3_resfs_packs(unit, items, with_py, with_pyc, kv, selective_inputs=False):
     """
     items: [(srcx, dest, path)], kv: ['key=value']. Groups the items and calls _PY3_RESFS_PACK for each
     group (see tools/pyres_pack); the kv records go to the first group. Returns False if nothing is packed.
@@ -84,7 +84,10 @@ def _add_py3_resfs_packs(unit, items, with_py, with_pyc, kv):
         args += ['SRC'] + [path for _, _, path in group]
         if extra:
             args += ['KV'] + extra
-        unit.on_py3_resfs_pack(args)
+        if selective_inputs:
+            unit.on_py3_resfs_pack_selective(args)
+        else:
+            unit.on_py3_resfs_pack(args)
     return True
 
 
@@ -170,7 +173,7 @@ def mangle(name):
     return ''.join('{}{}'.format(len(s), s) for s in name.split('.'))
 
 
-def parse_pyx_includes(filename, path, source_root, seen=None, py3=True, root_relative=False):
+def parse_pyx_includes(filename, path, source_root, seen=None, root_relative=False):
     """
     Yields (root relative name, path) of the files textually included into the cython source.
     Arcadia root relative includes belong to another module and are yielded only on root_relative demand.
@@ -204,33 +207,29 @@ def parse_pyx_includes(filename, path, source_root, seen=None, py3=True, root_re
             incname, incpath = normpath(file_dirname, incfile), normpath(path_dirname, incfile)
             yield (incname, incpath)
             # search for includes in the included files
-            for e in parse_pyx_includes(incname, incpath, source_root, seen, py3, root_relative):
-                yield e
-        else:
-            # There might be arcadia root or cython relative include.
-            # Don't treat such file as missing, because there must be PEERDIR on py_library
-            # which contains it.
-            cython_dir = "/contrib/tools/cython/" if py3 else "/contrib/tools/cython_py2/"
-            for base_dir in [
+            for e in parse_pyx_includes(
+                incname,
+                incpath,
                 source_root,
-                source_root + cython_dir + "Cython/Includes",
-            ]:
-                if os.path.exists(normpath(base_dir, incfile)):
-                    if root_relative and base_dir == source_root:
-                        incname, incpath = os.path.normpath(incfile), '${ARCADIA_ROOT}/' + incfile
-                        yield (incname, incpath)
-                        for e in parse_pyx_includes(incname, incpath, source_root, seen, py3, root_relative):
-                            yield e
-                    break
-            else:
-                ymake.report_configure_error("'{}' includes missing file: {} ({})".format(path, incfile, abs_path))
+                seen,
+                root_relative=root_relative,
+            ):
+                yield e
+        elif root_relative:
+            incname = os.path.normpath(incfile)
+            if os.path.exists(normpath(source_root, incname)):
+                incpath = '${ARCADIA_ROOT}/' + incname
+                yield (incname, incpath)
+                for e in parse_pyx_includes(incname, incpath, source_root, seen, root_relative=True):
+                    yield e
+        # External declarations are resolved by the native graph.
 
 
 def has_pyx(args):
     return any(arg.endswith('.pyx') for arg in args)
 
 
-def is_cython_coverage_enabled(unit, pyxs, py3):
+def is_cython_coverage_enabled(unit, pyxs):
     """
     Tracing slows a module down and changes its uids, so only modules with sources to report get it.
     The report is filtered per file at runtime, that is why sources, textually included ones as well,
@@ -244,7 +243,12 @@ def is_cython_coverage_enabled(unit, pyxs, py3):
         filename = rootrel_arc_src(path, unit)
         if coverage.should_be_covered(unit, filters, filename):
             return True
-        for include, _ in parse_pyx_includes(filename, path, source_root, None, py3, root_relative=True):
+        for include, _ in parse_pyx_includes(
+            filename,
+            path,
+            source_root,
+            root_relative=True,
+        ):
             if coverage.should_be_covered(unit, filters, include):
                 return True
     return False
@@ -337,7 +341,7 @@ def py_program(unit, py3):
 @ymake.macro
 def PY_SRCS(unit: ymake.Unit, *args: str):
     """
-    @usage PY_SRCS({| CYTHONIZE_PY} {| CYTHON_C} { | TOP_LEVEL | NAMESPACE ns} Files...)
+    @usage PY_SRCS({| SELECTIVE_INPUTS} {| CYTHONIZE_PY} {| CYTHON_C} { | TOP_LEVEL | NAMESPACE ns} Files...)
 
     PY_SRCS() - is rule to build extended versions of Python interpreters and containing all application code in its executable file.
     It can be used to collect only the executables but not shared libraries, and, in particular, not to collect the modules that are imported using import directive.
@@ -355,6 +359,9 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
     PY2_LIBRARY(mymodule)
     PY_SRCS(a.py sub/dir/b.py e.proto sub/dir/f.proto c.pyx sub/dir/d.pyx g.swg sub/dir/h.swg)
     END()
+
+    SELECTIVE_INPUTS opts this call's Python 3 bytecode and static-pack actions into staging only declared data inputs.
+    Use it only for actions whose data inputs are complete.
 
     PY_REGISTER honors Python2 and Python3 differences and adjusts itself to Python version of a current module
     Documentation: https://wiki.yandex-team.ru/arcadia/python/pysrcs/#modulipylibrarypy3libraryimakrospysrcs
@@ -430,10 +437,13 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
         dump_name = '{}-{}.dump'.format(pid, tid)
         dump_output = open(os.path.join(dump_dir, dump_name), 'a')
 
+    selective_inputs = False
     args = iter(args)
     for arg in args:
         # Namespace directives.
-        if arg == 'TOP_LEVEL':
+        if arg == 'SELECTIVE_INPUTS':
+            selective_inputs = True
+        elif arg == 'TOP_LEVEL':
             ns = ''
         elif arg == 'NAMESPACE':
             ns = next(args) + '.'
@@ -554,7 +564,7 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
         include_map = collections.defaultdict(set)
 
         cython_coverage = is_cython_coverage_enabled(
-            unit, pyxs_c + pyxs_c_h + pyxs_c_api_h + pyxs_cpp + pyxs_cpp_h + pyxs_cpp_api_h, py3
+            unit, pyxs_c + pyxs_c_h + pyxs_c_api_h + pyxs_cpp + pyxs_cpp_h + pyxs_cpp_api_h
         )
         if cython_coverage:
             # The last directive wins, so CYTHON_DIRECTIVE linetrace=False still turns tracing off
@@ -579,7 +589,7 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
                 else:
                     cpp_files2res.add((filename + with_ext + out_suffix, path + with_ext + out_suffix))
                 # used includes
-                for entry in parse_pyx_includes(filename, path, unit.resolve('$S'), None, py3):
+                for entry in parse_pyx_includes(filename, path, unit.resolve('$S')):
                     py_files2res.add(entry)
                     include_arc_rel = entry[0]
                     include_map[filename].add(include_arc_rel)
@@ -702,7 +712,14 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
                     if with_pyc:
                         root_rel_path = rootrel_arc_src(path, unit)
                         dst = path + uniq_suffix(path, unit)
-                        unit.on_py3_compile_bytecode([root_rel_path + '-', path, dst])
+                        if path.startswith('${ARCADIA_ROOT}/'):
+                            # Resource registration must read generated bytecode from the build root.
+                            dst = to_build_root(dst, unit)
+                        compile_args = [root_rel_path + '-', path, dst]
+                        if selective_inputs:
+                            unit.on_py3_compile_selective_bytecode(compile_args)
+                        else:
+                            unit.on_py3_compile_bytecode(compile_args)
                         res += ['DEST', dest + '.yapyc3', dst + '.yapyc3']
 
             if resfs_mocks:
@@ -721,7 +738,7 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
                     ns_kv.append(
                         '{}/{}/{}'.format(PY_NAMESPACE_PREFIX, md5(record.encode('utf-8')).hexdigest(), record)
                     )
-                ns_packed = _add_py3_resfs_packs(unit, pack_items, with_py, with_pyc, ns_kv)
+                ns_packed = _add_py3_resfs_packs(unit, pack_items, with_py, with_pyc, ns_kv, selective_inputs)
 
             if py_namespaces and not ns_packed:
                 # Note: Add md5 to key to prevent key collision if two or more PY_SRCS() used in the same ya.make

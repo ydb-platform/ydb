@@ -5,6 +5,9 @@
 #include "datashard_impl.h"
 #include "read_iterator.h"
 
+#include <ydb/core/tx/datashard/hnsw_index/hnsw_index_build_unit.h>
+
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/test_tli.h>
@@ -28,9 +31,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
 #include <util/generic/scope.h>
-#include <util/system/env.h>
-#include <util/string/hex.h>
-#include <sys/resource.h>
+#include <util/system/cpu_id.h>
 #include <thread>
 
 #include <algorithm>
@@ -417,11 +418,8 @@ struct TTestHelper {
                     UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
                     if (tx.HasCreateTable() && tx.GetCreateTable().GetName() == name) {
                         auto* table = tx.MutableCreateTable();
-                        auto* index = table->AddTableIndexes();
-                        index->SetName("hnsw");
-                        index->SetPathOwnerId(table->GetPathId().GetOwnerId());
-                        index->SetLocalPathId(Max<ui64>() - 1);
-                        index->SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
+                        auto* index = table->MutableLocalHnswIndex();
+                        TPathId(table->GetPathId().GetOwnerId(), Max<ui64>() - 1).ToProto(index->MutableIndexId());
                         auto* description = index->MutableHnswIndexDescription();
                         description->SetEmbeddingColumnId(columns.size());
                         auto* settings = description->MutableSettings()->mutable_settings();
@@ -4322,8 +4320,16 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         auto sender = runtime.AllocateEdgeActor();
         const auto schedulerId = NKqp::MakeKqpSchedulerServiceId(runtime.GetFirstNodeId());
         runtime.Send(schedulerId, sender, new TEvAddDatabase("/Root"));
-        runtime.Send(schedulerId, sender, new TEvAddPool("/Root", "read_pool"));
         InitRoot(server, sender);
+
+        // Create the pool before registering it so the workload manager can resolve the subscription.
+        auto createPool = MakeSQLRequest(R"(CREATE RESOURCE POOL read_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = "10");)", false);
+        createPool->Record.MutableRequest()->SetDatabase("/Root");
+        runtime.Send(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, createPool.Release());
+        const auto createPoolResult = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
+        const auto& createPoolRecord = createPoolResult->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(createPoolRecord.GetYdbStatus(), Ydb::StatusIds::SUCCESS, createPoolRecord.DebugString());
+        runtime.Send(schedulerId, sender, new TEvAddPool("/Root", "read_pool"));
 
         TDisableDataShardLogBatching disableDataShardLogBatching;
         auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
@@ -4335,8 +4341,15 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         RebootTablet(runtime, shard, sender);
         SimulateSleep(runtime, TDuration::Seconds(1));
 
-        auto query = runtime.GetAppData().KqpComputeScheduler->GetReadQuery("/Root", "read_pool");
-        UNIT_ASSERT(query);
+        const auto scheduler = runtime.GetAppData().KqpComputeScheduler;
+        runtime.WaitFor("read_pool quota to be published", [&] {
+            const auto tree = scheduler->GetStaticTree();
+            const auto* db = tree->GetDatabase("/Root");
+            const auto* pool = db ? db->GetPool("read_pool") : nullptr;
+            return pool && pool->GetReadLimit() == TDuration::MilliSeconds(100);
+        }, TDuration::Seconds(30));
+        auto query = scheduler->GetReadQuery("/Root", "read_pool");
+        UNIT_ASSERT_C(query, "The scheduler must have a read query for read_pool");
         bool replied = false;
         auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>(
             [&](TEvDataShard::TEvReadResult::TPtr&) { replied = true; });
@@ -6390,66 +6403,130 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorFastCancel) {
 }
 
 Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
-    Y_UNIT_TEST(HnswMultipleIndexMetadataSurvivesRestartAndDrop) {
+    Y_UNIT_TEST(HnswOptionalMetadataSurvivesReplacementAndDisable) {
         NKikimrSchemeOp::TTableDescription schema;
         schema.SetPath("/Root/posting");
-        for (ui32 id : {2u, 3u}) {
-            auto* index = schema.AddTableIndexes();
-            index->SetName(TStringBuilder() << "hnsw" << id);
-            index->SetPathOwnerId(1);
-            index->SetLocalPathId(id);
-            index->SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
-            index->SetSchemaVersion(id + 10);
-            auto* description = index->MutableHnswIndexDescription();
-            description->SetEmbeddingColumnId(id + 40);
-            description->MutableSettings()->mutable_settings()->set_vector_dimension(2);
-        }
+        UNIT_ASSERT(!schema.HasLocalHnswIndex());
+        UNIT_ASSERT(!schema.GetDescriptor()->FindFieldByName("LocalHnswIndex")->is_repeated());
+        TUserTable bare(1, schema, 0);
+        UNIT_ASSERT(bare.HnswIndexes.empty());
+        auto* index = schema.MutableLocalHnswIndex();
+        TPathId(1, 2).ToProto(index->MutableIndexId());
+        index->SetSchemaVersion(12);
+        auto* description = index->MutableHnswIndexDescription();
+        description->SetEmbeddingColumnId(42);
+        description->MutableSettings()->mutable_settings()->set_vector_dimension(2);
         TUserTable table(1, schema, 0);
-        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.at(TPathId(1, 2)).VectorColumnTag, 42);
-        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.at(TPathId(1, 3)).SchemaVersion, 13);
+        UNIT_ASSERT(table.Indexes.empty());
+        UNIT_ASSERT(!table.HasAsyncIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+        table.UpdateLocalHnswIndex(NKikimrSchemeOp::TTableDescription{});
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.at(TPathId(1, 2)).VectorColumnTag, 42u);
         table.GetSchema(schema);
+        UNIT_ASSERT(schema.HasLocalHnswIndex());
         TUserTable restored(1, schema, 0);
-        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.size(), 2);
-        restored.DropIndex(TPathId(1, 2));
+        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.at(TPathId(1, 2)).SchemaVersion, 12u);
+
+        // An explicitly supplied descriptor replaces the previous identity.
+        NKikimrSchemeOp::TTableDescription replacement;
+        *replacement.MutableLocalHnswIndex() = schema.GetLocalHnswIndex();
+        TPathId(1, 3).ToProto(replacement.MutableLocalHnswIndex()->MutableIndexId());
+        replacement.MutableLocalHnswIndex()->SetSchemaVersion(13);
+        restored.UpdateLocalHnswIndex(replacement);
+        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.size(), 1u);
+        UNIT_ASSERT(!restored.HnswIndexes.contains(TPathId(1, 2)));
+        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.at(TPathId(1, 3)).SchemaVersion, 13u);
         restored.GetSchema(schema);
-        TUserTable dropped(1, schema, 0);
-        UNIT_ASSERT_VALUES_EQUAL(dropped.HnswIndexes.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dropped.HnswIndexes.at(TPathId(1, 3)).VectorColumnTag, 43);
+        TUserTable replaced(1, schema, 0);
+        UNIT_ASSERT(replaced.HnswIndexes.contains(TPathId(1, 3)));
+
+        NKikimrSchemeOp::TTableDescription delta;
+        TPathId(1, 3).ToProto(delta.MutableLocalHnswIndex()->MutableIndexId());
+        replaced.UpdateLocalHnswIndex(delta);
+        replaced.GetSchema(schema);
+        UNIT_ASSERT(schema.HasLocalHnswIndex());
+        TUserTable disabled(1, schema, 0);
+        UNIT_ASSERT(disabled.HnswIndexes.empty());
+        UNIT_ASSERT(disabled.Indexes.empty());
+
+        // Presence of an empty descriptor clears the declaration, unlike omission.
+        table.UpdateLocalHnswIndex(NKikimrSchemeOp::TTableDescription{});
+        delta.MutableLocalHnswIndex()->Clear();
+        table.UpdateLocalHnswIndex(delta);
+        table.GetSchema(schema);
+        TUserTable cleared(1, schema, 0);
+        UNIT_ASSERT(cleared.HnswIndexes.empty());
     }
 
-    Y_UNIT_TEST(HnswIndexMetadataAddDropAndRestart) {
+    Y_UNIT_TEST(HnswPhysicalTableDescriptionsRemainIndependent) {
+        NKikimrSchemeOp::TTableDescription firstSchema, secondSchema;
+        firstSchema.SetPath("/Root/table/index_a/indexImplPostingTable");
+        secondSchema.SetPath("/Root/table/index_b/indexImplPostingTable");
+        for (auto* schema : {&firstSchema, &secondSchema}) {
+            auto* index = schema->MutableLocalHnswIndex();
+            const bool first = schema == &firstSchema;
+            TPathId(1, first ? 2 : 3).ToProto(index->MutableIndexId());
+            index->MutableHnswIndexDescription()->SetEmbeddingColumnId(first ? 42 : 43);
+            index->MutableHnswIndexDescription()->MutableSettings()->mutable_settings()->set_vector_dimension(2);
+        }
+        TUserTable first(1, firstSchema, 0), second(2, secondSchema, 0);
+        NKikimrSchemeOp::TTableDescription disable;
+        TPathId(1, 2).ToProto(disable.MutableLocalHnswIndex()->MutableIndexId());
+        first.UpdateLocalHnswIndex(disable);
+        first.GetSchema(firstSchema);
+        second.GetSchema(secondSchema);
+        TUserTable restoredFirst(1, firstSchema, 0), restoredSecond(2, secondSchema, 0);
+        UNIT_ASSERT(restoredFirst.HnswIndexes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(restoredSecond.HnswIndexes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(restoredSecond.HnswIndexes.at(TPathId(1, 3)).VectorColumnTag, 43u);
+    }
+
+    Y_UNIT_TEST(HnswLogicalIndexesAreSeparateFromLocalGraphs) {
         NKikimrSchemeOp::TTableDescription schema;
         schema.SetPath("/Root/posting");
-        TUserTable table(1, schema, 0);
-
-        NKikimrSchemeOp::TIndexDescription index;
-        index.SetName("hnsw");
-        index.SetPathOwnerId(1);
-        index.SetLocalPathId(2);
-        index.SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
-        auto* description = index.MutableHnswIndexDescription();
+        NKikimrSchemeOp::TIndexDescription child;
+        child.SetName("child");
+        child.SetPathOwnerId(1);
+        child.SetLocalPathId(3);
+        child.SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
+        auto* description = child.MutableHnswIndexDescription();
         description->MutableSettings()->mutable_settings()->set_vector_dimension(2);
-        // The logical index on the base table has no posting-table column ID.
+        description->SetEmbeddingColumnId(42);
+
+        // Even a logical index description carrying graph settings must not
+        // configure a local graph or make its column id meaningful on this table.
         auto baseSchema = schema;
-        baseSchema.AddTableIndexes()->CopyFrom(index);
+        baseSchema.AddTableIndexes()->CopyFrom(child);
         TUserTable baseTable(1, baseSchema, 0);
         UNIT_ASSERT(baseTable.HnswIndexes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(baseTable.Indexes.size(), 1u);
 
-        description->SetEmbeddingColumnId(42);
-        table.AddIndex(index);
-        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.begin()->second.VectorColumnTag, 42);
+        auto* local = schema.MutableLocalHnswIndex();
+        TPathId(1, 2).ToProto(local->MutableIndexId());
+        *local->MutableHnswIndexDescription() = *description;
+        TUserTable table(1, schema, 0);
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+        UNIT_ASSERT(table.Indexes.empty());
+        table.AddIndex(child);
+        UNIT_ASSERT_VALUES_EQUAL(table.Indexes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.at(TPathId(1, 2)).VectorColumnTag, 42);
+        UNIT_ASSERT(!table.HnswIndexes.contains(TPathId(1, 3)));
+        table.SwitchIndexState(TPathId(1, 3), NKikimrSchemeOp::EIndexStateWriteOnly);
         table.GetSchema(schema);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+        UNIT_ASSERT(schema.HasLocalHnswIndex());
         TUserTable restored(1, schema, 0);
-        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.begin()->second.VectorColumnTag, 42);
-
-        restored.DropIndex(TPathId(1, 2));
-        UNIT_ASSERT(restored.HnswIndexes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.size(), 1u);
+        restored.DropIndex(TPathId(1, 3));
+        UNIT_ASSERT(restored.Indexes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(restored.HnswIndexes.size(), 1u);
         restored.GetSchema(schema);
+        UNIT_ASSERT_VALUES_EQUAL(schema.TableIndexesSize(), 0);
+        UNIT_ASSERT(schema.HasLocalHnswIndex());
         TUserTable dropped(1, schema, 0);
-        UNIT_ASSERT(dropped.HnswIndexes.empty());
+        UNIT_ASSERT(dropped.Indexes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(dropped.HnswIndexes.size(), 1u);
     }
 
 
@@ -6703,7 +6780,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         helper.CreateCustomTable("table-vector-prefix", {{"parent", "Uint64", true, false},
                                                          {"key", "Uint64", true, false},
                                                          {"emb", "String", false, false}}, true, {}, [](auto& table) {
-            table.MutableTableIndexes(0)->MutableHnswIndexDescription()->MutableSettings()->mutable_settings()
+            table.MutableLocalHnswIndex()->MutableHnswIndexDescription()->MutableSettings()->mutable_settings()
                 ->set_metric(Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT);
         });
         ExecSQL(helper.Server, helper.Sender, R"(
@@ -6966,14 +7043,17 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto localTid = shard->GetUserTables().begin()->second->LocalTid;
         TIntrusivePtr<NMemory::TRegistrantConsumer> consumer;
         ui32 registrations = 0;
+        TActorId cacheActor;
         std::optional<ui64> limitOverride;
         auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegister::EventType && ev->Sender == shardActor) {
+            if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegister::EventType
+                    && ev->Get<NMemory::TEvConsumerRegister>()->Kind == NMemory::EMemoryConsumerKind::SharedCache) {
                 UNIT_ASSERT(ev->Get<NMemory::TEvConsumerRegister>()->Kind == NMemory::EMemoryConsumerKind::SharedCache);
+                cacheActor = ev->Sender;
                 ++registrations;
-            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType && ev->Recipient == shardActor) {
+            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType && ev->Recipient == cacheActor) {
                 consumer = dynamic_cast<NMemory::TRegistrantConsumer*>(ev->Get<NMemory::TEvConsumerRegistered>()->Consumer.Get());
-            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType && ev->Recipient == shardActor && limitOverride) {
+            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType && ev->Recipient == cacheActor && limitOverride) {
                 ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = *limitOverride;
             }
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -7026,9 +7106,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         )");
         const ui64 pinnedBytes = consumer->GetReport().Used;
         limitOverride = 0;
-        runtime.Send(new IEventHandle(shardActor, helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(new IEventHandle(cacheActor, helper.Sender, new NMemory::TEvConsumerLimit(0)));
         runtime.WaitFor("HNSW cache eviction", [&] { return !cached(); });
-        UNIT_ASSERT_VALUES_EQUAL(consumer->GetReport().Used, pinnedBytes);
+        UNIT_ASSERT_GT(consumer->GetReport().Used, 0);
+        UNIT_ASSERT_LE(consumer->GetReport().Used, pinnedBytes);
         UNIT_ASSERT_VALUES_EQUAL(read()->Record.GetStats().GetRows(), 3);
         pinned.reset();
         runtime.WaitFor("released HNSW reservations", [&] { return consumer->GetReport().Used == 0; });
@@ -7345,36 +7426,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             return settings;
         }
 
-        explicit THnswLifecycleFixture(bool follower = false, ui32 indexCount = 1, bool sameColumn = true)
+        explicit THnswLifecycleFixture(bool follower = false, bool annotate = true,
+                bool shadow = false, ui64 minRows = 1)
             : Helper(Configure(Ports), 1, follower)
         {
             TVector<TShardedTableOptions::TColumn> columns = {{"key", "Uint32", true, false}, {"label", "Uint32", false, false},
                                                              {"emb", "String", false, false}};
-            if (indexCount > 1 && !sameColumn) { columns.push_back({"emb2", "String", false, false}); }
-            Helper.CreateCustomTable("hnsw-lifecycle", columns, true, {}, [&](auto& table) {
-                auto first = table.GetTableIndexes(0);
-                table.ClearTableIndexes();
-                for (ui32 i = 0; i < indexCount; ++i) {
-                    auto* index = table.AddTableIndexes();
-                    *index = first;
-                    index->SetName(TStringBuilder() << "hnsw" << i);
-                    index->SetLocalPathId(Max<ui64>() - 1 - i);
-                    index->MutableHnswIndexDescription()->SetEmbeddingColumnId(sameColumn ? 3 : 3 + i % 2);
-                    index->MutableHnswIndexDescription()->MutableSettings()->mutable_settings()->set_m(16 + i);
-                }
+            Helper.CreateCustomTable("hnsw-lifecycle", columns, annotate, {}, [&](auto& table) {
+                if (shadow) { table.MutablePartitionConfig()->SetShadowData(true); }
+                auto* settings = table.MutableLocalHnswIndex()->MutableHnswIndexDescription()->MutableSettings()->mutable_settings();
+                settings->set_m(16);
+                settings->set_min_rows(minRows);
             });
             ExecSQL(Helper.Server, Helper.Sender, R"(
                 UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
                     (1, 7, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01"),
                     (2, 8, "\x00\x00\x00\x00\x00\x00\x80\x3F\x01");
             )");
-            if (indexCount > 1 && !sameColumn) {
-                ExecSQL(Helper.Server, Helper.Sender, R"(
-                    UPSERT INTO `/Root/hnsw-lifecycle` (key, emb2) VALUES
-                        (1, "\x00\x00\x00\x00\x00\x00\x80\x3F\x01"),
-                        (2, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01");
-                )");
-            }
         }
 
         TDataShard* Shard() {
@@ -7440,24 +7508,24 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
     };
 
-    struct THnswMultiFixture : THnswLifecycleFixture {
-        ui32 Count;
-        bool SameColumn;
+    struct THnswIndexFixture : THnswLifecycleFixture {
+        static constexpr ui32 Count = 1;
+        ui64 IndexIdOffset = 0;
         TVector<Ydb::Table::VectorIndexSettings::Metric> Metrics;
         TVector<ui64> Thresholds;
 
-        explicit THnswMultiFixture(ui32 count = 2, bool sameColumn = true)
-            : THnswLifecycleFixture(false, count, sameColumn), Count(count), SameColumn(sameColumn)
-            , Metrics(count, Ydb::Table::VectorIndexSettings::DISTANCE_COSINE), Thresholds(count, 1000)
+        THnswIndexFixture()
+            : Metrics(1, Ydb::Table::VectorIndexSettings::DISTANCE_COSINE), Thresholds(1, 1000)
         {}
 
         TPathId Id(ui32 index) {
-            return {Helper.Tables.at("hnsw-lifecycle").TableId.PathId.OwnerId, Max<ui64>() - 1 - index};
+            UNIT_ASSERT_VALUES_EQUAL(index, 0u);
+            return {Helper.Tables.at("hnsw-lifecycle").TableId.PathId.OwnerId, Max<ui64>() - 1 - index - IndexIdOffset};
         }
 
-        ui32 Column(ui32 index) const { return SameColumn ? 3 : 3 + index % 2; }
+        ui32 Column(ui32 index) const { UNIT_ASSERT_VALUES_EQUAL(index, 0u); return 3; }
 
-        auto SettingsAt(ui32 index) const {
+        Ydb::Table::VectorIndexSettings SettingsAt(ui32 index) const {
             auto settings = Settings();
             settings.set_m(16 + index);
             settings.set_metric(Metrics[index]);
@@ -7476,8 +7544,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             top->SetColumn(Column(index) - 1);
             top->MutableSettings()->set_metric(Metrics[index]);
             top->MutableSettings()->set_delta_rows(Thresholds[index]);
-            // Missing M is inherited from an explicitly selected index. Without
-            // identity, same-column candidates are intentionally ambiguous.
+            // Missing M is inherited from an explicitly selected index.
             if (explicitId) { Id(index).ToProto(top->MutableHnswIndexId()); }
             return Helper.SendRead("hnsw-lifecycle", request.release());
         }
@@ -7503,12 +7570,9 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                         NKikimrTxDataShard::TFlatSchemeTransaction tx;
                         UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
                         if (tx.HasAlterTable() && tx.GetAlterTable().GetName() == "hnsw-lifecycle") {
-                            auto* description = tx.MutableAlterTable()->AddTableIndexes();
-                            description->SetName(TStringBuilder() << "hnsw" << index);
-                            description->SetPathOwnerId(Id(index).OwnerId);
-                            description->SetLocalPathId(Id(index).LocalPathId);
+                            auto* description = tx.MutableAlterTable()->MutableLocalHnswIndex();
+                            Id(index).ToProto(description->MutableIndexId());
                             description->SetSchemaVersion(version);
-                            description->SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
                             auto* hnsw = description->MutableHnswIndexDescription();
                             if (enabled) {
                                 hnsw->SetEmbeddingColumnId(Column(index));
@@ -7524,40 +7588,214 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
     };
 
-    Y_UNIT_TEST_TWIN(HnswMultipleIndexesSelectAndUpdateIndependently, SameColumn) {
-        THnswMultiFixture fixture(2, SameColumn);
-        fixture.WarmAll();
-        auto first = fixture.Graph(0);
-        auto second = fixture.Graph(1);
-        UNIT_ASSERT(first && second && first != second);
-        for (ui32 i = 0; i < 2; ++i) {
-            auto result = fixture.ReadAt(i);
-            fixture.Check(*result, SameColumn || i == 0 ? 1 : 2);
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 1u);
-        }
-        auto ambiguous = fixture.ReadAt(0, false);
-        UNIT_ASSERT_VALUES_EQUAL(ambiguous->Record.GetStats().GetRows(), SameColumn ? 2u : 1u);
-        auto wrong = fixture.Request();
-        TPathId(999, 999).ToProto(wrong->Record.MutableVectorTopK()->MutableHnswIndexId());
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Helper.SendRead("hnsw-lifecycle", wrong.release())->Record.GetStats().GetRows(), 2u);
+    class THnswTableSetupTx : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+    public:
+        using TBase = NTabletFlatExecutor::TTransactionBase<TDataShard>;
+        using TCallback = std::function<void(TDataShard&, NTabletFlatExecutor::TTransactionContext&)>;
 
-        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
-            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
-                (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
-        )");
-        fixture.Check(*fixture.ReadAt(0), 2);
-        fixture.Check(*fixture.ReadAt(1), 2);
-        UNIT_ASSERT(first->HasChanges());
-        UNIT_ASSERT_VALUES_EQUAL(second->HasChanges(), SameColumn);
-        UNIT_ASSERT(fixture.Graph(0) == first && fixture.Graph(1) == second);
-        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, "DELETE FROM `/Root/hnsw-lifecycle` WHERE key = 2;");
-        fixture.Check(*fixture.ReadAt(0), 1);
-        fixture.Check(*fixture.ReadAt(1), 1);
-        UNIT_ASSERT(second->HasChanges());
+        THnswTableSetupTx(TDataShard* shard, TCallback callback, bool& done)
+            : TBase(shard), Callback(std::move(callback)), Done(done)
+        {}
+
+        bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
+            Callback(*Self, txc);
+            return true;
+        }
+
+        void Complete(const TActorContext&) override { Done = true; }
+
+    private:
+        TCallback Callback;
+        bool& Done;
+    };
+
+    class TSubmitHnswTableSetupTx : public TActorBootstrapped<TSubmitHnswTableSetupTx> {
+    public:
+        TSubmitHnswTableSetupTx(NTabletFlatExecutor::NFlatExecutorSetup::IExecutor* executor,
+                TAutoPtr<NTabletFlatExecutor::ITransaction> tx)
+            : Executor(executor), Tx(std::move(tx))
+        {}
+
+        void Bootstrap() {
+            Executor->Enqueue(Tx);
+            PassAway();
+        }
+
+    private:
+        NTabletFlatExecutor::NFlatExecutorSetup::IExecutor* Executor;
+        TAutoPtr<NTabletFlatExecutor::ITransaction> Tx;
+    };
+
+    // Exercise shard-wide admission and eviction across physical tables. Each
+    // table persists exactly one local HNSW description, as SchemeShard does.
+    struct THnswPhysicalTablesFixture : THnswLifecycleFixture {
+        ui32 Count;
+
+        explicit THnswPhysicalTablesFixture(ui32 count)
+            : Count(count)
+        {
+            auto& runtime = *Helper.Server->GetRuntime();
+            const auto primary = Helper.Tables.at("hnsw-lifecycle");
+            auto* shard = Shard();
+            auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+                runtime.FindActor(shard->ExecutorID()));
+            UNIT_ASSERT(executor);
+            bool done = false;
+            auto create = [&](TDataShard& ds, NTabletFlatExecutor::TTransactionContext& txc) {
+                const auto source = ds.GetUserTables().at(primary.TableId.PathId.LocalPathId);
+                for (ui32 i = 1; i < Count; ++i) {
+                    NKikimrSchemeOp::TTableDescription description;
+                    source->GetSchema(description);
+                    description.SetName(Name(i));
+                    description.SetPath(TStringBuilder() << "/Root/" << Name(i));
+                    const TPathId tableId(primary.TableId.PathId.OwnerId, Max<ui64>() / 2 - i);
+                    tableId.ToProto(description.MutablePathId());
+                    description.SetId_Deprecated(tableId.LocalPathId);
+                    auto* index = description.MutableLocalHnswIndex();
+                    Id(i).ToProto(index->MutableIndexId());
+                    *index->MutableHnswIndexDescription()->MutableSettings()->mutable_settings() = SettingsAt(i);
+                    auto table = ds.CreateUserTable(txc, description);
+                    ds.AddUserTable(tableId, table);
+                    for (ui32 row : {1u, 2u}) {
+                        const auto key = NScheme::TUint32::TInstance(row);
+                        const auto label = NScheme::TUint32::TInstance(6 + row);
+                        const TString vector = row == 1
+                            ? TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)
+                            : TString("\x00\x00\x00\x00\x00\x00\x80\x3F\x01", 9);
+                        const auto embedding = NScheme::TString::TInstance(vector);
+                        NTable::TUpdateOp updates[] = {{2, NTable::ECellOp::Set, label},
+                                                       {3, NTable::ECellOp::Set, embedding}};
+                        txc.DB.Update(table->LocalTid, NTable::ERowOp::Upsert, {key}, updates);
+                    }
+                }
+            };
+            runtime.Register(new TSubmitHnswTableSetupTx(executor, new THnswTableSetupTx(shard, create, done)));
+            runtime.WaitFor("physical HNSW tables created", [&] { return done; });
+            auto [tables, owner] = GetTables(Helper.Server, primary.TabletId);
+            Y_UNUSED(owner);
+            for (ui32 i = 1; i < Count; ++i) {
+                auto table = primary;
+                table.Name = Name(i);
+                table.TableId.PathId = TPathId(primary.TableId.PathId.OwnerId, Max<ui64>() / 2 - i);
+                table.UserTable = tables.at(Name(i));
+                Helper.Tables[Name(i)] = std::move(table);
+            }
+        }
+
+        TString Name(ui32 index) const {
+            return index ? TString(TStringBuilder() << "hnsw-physical-" << index) : "hnsw-lifecycle";
+        }
+
+        TPathId Id(ui32 index) const {
+            return {Helper.Tables.at("hnsw-lifecycle").TableId.PathId.OwnerId, Max<ui64>() - 1 - index};
+        }
+
+        ui32 Column(ui32) const { return 3; }
+
+        ui32 Tid(ui32 index) {
+            return Shard()->GetUserTables().at(Helper.Tables.at(Name(index)).TableId.PathId.LocalPathId)->LocalTid;
+        }
+
+        Ydb::Table::VectorIndexSettings SettingsAt(ui32 index) const {
+            auto settings = Settings();
+            settings.set_m(16 + index);
+            return settings;
+        }
+
+        auto Graph(ui32 index) {
+            return Shard()->GetHnswIndex(Tid(index), Column(index), SettingsAt(index), false,
+                TRowVersion::Max(), Id(index));
+        }
+
+        auto ReadAt(ui32 index) {
+            auto request = Helper.GetBaseReadRequest(Name(index), ++ReadId,
+                NKikimrDataEvents::FORMAT_CELLVEC, TRowVersion::Max());
+            request->Record.MutableTableId()->ClearSchemaVersion();
+            request->Record.ClearSnapshot();
+            AddRangeQuery<ui32>(*request, {}, true, {}, true);
+            auto* top = request->Record.MutableVectorTopK();
+            top->SetColumn(Column(index) - 1);
+            top->SetLimit(1);
+            top->SetTargetVector(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9));
+            *top->MutableSettings() = SettingsAt(index);
+            Id(index).ToProto(top->MutableHnswIndexId());
+            return Helper.SendRead(Name(index), request.release());
+        }
+
+        void WarmAll() {
+            auto& runtime = *Helper.Server->GetRuntime();
+            for (ui32 attempt = 0; attempt < 60; ++attempt) {
+                bool ready = true;
+                for (ui32 i = 0; i < Count; ++i) {
+                    auto result = ReadAt(i);
+                    Check(*result, 1);
+                    ready &= bool(Graph(i));
+                }
+                if (ready) { return; }
+                runtime.SimulateSleep(TDuration::MilliSeconds(200));
+            }
+            UNIT_FAIL("Not all physical HNSW tables became ready");
+        }
+    };
+
+    Y_UNIT_TEST(HnswTableDescriptionMetadataFollowsTableMove) {
+        THnswIndexFixture fixture;
+        fixture.WarmAll();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        auto& table = fixture.Helper.Tables.at("hnsw-lifecycle");
+        const auto oldTableId = table.TableId.PathId;
+        constexpr ui64 indexIdOffset = 100;
+        bool sawMove = false;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvDataShard::TEvProposeTransaction::EventType) { return; }
+            auto& record = ev->Get<TEvDataShard::TEvProposeTransaction>()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) { return; }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            if (!tx.HasMoveTable() || TPathId::FromProto(tx.GetMoveTable().GetPathId()) != oldTableId) { return; }
+            // A physical posting-table move also remaps its owning HNSW index.
+            for (ui32 i = 0; i < fixture.Count; ++i) {
+                const auto id = fixture.Id(i);
+                auto* remap = tx.MutableMoveTable()->AddReMapIndexes();
+                id.ToProto(remap->MutableSrcPathId());
+                TPathId(id.OwnerId, id.LocalPathId - indexIdOffset).ToProto(remap->MutableDstPathId());
+            }
+            UNIT_ASSERT(tx.SerializeToString(record.MutableTxBody()));
+            sawMove = true;
+        });
+        const auto tx = AsyncMoveTable(fixture.Helper.Server, "/Root/hnsw-lifecycle", "/Root/hnsw-renamed");
+        WaitTxNotification(fixture.Helper.Server, fixture.Helper.Sender, tx);
+        observer.Remove();
+        UNIT_ASSERT(sawMove);
+        fixture.IndexIdOffset = indexIdOffset;
+        table.TableId = ResolveTableId(fixture.Helper.Server, fixture.Helper.Sender, "/Root/hnsw-renamed");
+        table.Name = "hnsw-renamed";
+        table.ClientId = {};
+        UNIT_ASSERT(table.TableId.PathId != oldTableId);
+        auto verifyMetadata = [&] {
+            const auto& metadata = *fixture.Shard()->GetUserTables().at(table.TableId.PathId.LocalPathId);
+            UNIT_ASSERT_VALUES_EQUAL(metadata.HnswIndexes.size(), fixture.Count);
+            NKikimrSchemeOp::TTableDescription schema;
+            metadata.GetSchema(schema);
+            UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(schema.GetPathId()), table.TableId.PathId);
+            UNIT_ASSERT_VALUES_EQUAL(schema.GetId_Deprecated(), table.TableId.PathId.LocalPathId);
+            UNIT_ASSERT(schema.HasLocalHnswIndex());
+            UNIT_ASSERT_VALUES_EQUAL(schema.TableIndexesSize(), 0);
+            for (ui32 i = 0; i < fixture.Count; ++i) {
+                UNIT_ASSERT(metadata.HnswIndexes.contains(fixture.Id(i)));
+            }
+            UNIT_ASSERT(metadata.HnswIndexes.contains(TPathId::FromProto(schema.GetLocalHnswIndex().GetIndexId())));
+        };
+        verifyMetadata();
+        fixture.WarmAll();
+        RebootTablet(runtime, table.TabletId, fixture.Helper.Sender);
+        table.ClientId = {};
+        verifyMetadata();
+        fixture.WarmAll();
     }
 
-    Y_UNIT_TEST_TWIN(HnswMultipleIndexesTrackCommitAndRollback, Commit) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST_TWIN(HnswIndexTracksCommitAndRollback, Commit) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         TString session, tx;
@@ -7567,7 +7805,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             SELECT key FROM `/Root/hnsw-lifecycle` WHERE key = 1;
         )"), "{ items { uint32_value: 1 } }");
         fixture.Check(*fixture.ReadAt(0), 1);
-        fixture.Check(*fixture.ReadAt(1), 1);
         if (Commit) {
             UNIT_ASSERT_VALUES_EQUAL(KqpSimpleCommit(runtime, session, tx, "SELECT 1;"), "{ items { int32_value: 1 } }");
         } else {
@@ -7576,46 +7813,39 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             auto future = NRpcService::DoLocalRpc<TEvDeleteSessionRequest>(std::move(request), "", "", runtime.GetActorSystem(0));
             UNIT_ASSERT_VALUES_EQUAL(AwaitResponse(runtime, std::move(future)).operation().status(), Ydb::StatusIds::SUCCESS);
         }
-        for (ui32 i = 0; i < 2; ++i) {
+        for (ui32 i = 0; i < fixture.Count; ++i) {
             fixture.Check(*fixture.ReadAt(i), Commit ? 2 : 1);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(i)->HasChanges(), Commit);
         }
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesPreserveSiblingAcrossSchemaAndRestart) {
-        THnswMultiFixture fixture(4);
+    Y_UNIT_TEST(HnswIndexSurvivesMetadataChangesAndRestart) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
-        auto sibling = fixture.Graph(1);
         auto removed = fixture.Graph(0);
         fixture.Alter(0, false);
         UNIT_ASSERT(!fixture.Graph(0));
         UNIT_ASSERT(!removed->CanRead(TRowVersion::Max()));
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         fixture.Alter(0, true, 2);
         fixture.WarmAll();
         UNIT_ASSERT(fixture.Graph(0) != removed);
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         fixture.Alter(0, true, 3);
         fixture.WarmAll();
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         RebootTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId, fixture.Helper.Sender);
         fixture.Helper.Tables.at("hnsw-lifecycle").ClientId = {};
         fixture.WarmAll();
-        UNIT_ASSERT(fixture.Graph(1) != sibling);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetUserTables().begin()->second->HnswIndexes.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetUserTables().begin()->second->HnswIndexes.size(), 1u);
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesUseDifferentMetricsAndRebuildThresholds) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST(HnswIndexSupportsMetricAndRebuildThresholdChanges) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
-        auto sibling = fixture.Graph(1);
         fixture.Metrics[0] = Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
         fixture.Thresholds[0] = 0;
         fixture.Alter(0, true, 1);
         fixture.WarmAll();
         auto first = fixture.Graph(0);
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
             UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
                 (1, "\x00\x00\x00\x40\x00\x00\x00\x00\x01"),
@@ -7627,9 +7857,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             runtime.SimulateSleep(TDuration::MilliSeconds(200));
         }
         UNIT_ASSERT(fixture.Graph(0) && fixture.Graph(0) != first);
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         fixture.Check(*fixture.ReadAt(0), 2);
-        fixture.Check(*fixture.ReadAt(1), 1);
         UNIT_ASSERT_VALUES_EQUAL(fixture.ReadAt(0, false)->Record.GetStats().GetRows(), 1u);
         auto mismatch = fixture.Request(); // Cosine request explicitly selecting the L2 index.
         fixture.Id(0).ToProto(mismatch->Record.MutableVectorTopK()->MutableHnswIndexId());
@@ -7638,11 +7866,62 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesKeepHistoricalAndProjectedOnlyWrites) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST(HnswRebuildReclaimsOptionalByteL2AtFixedGrant) {
+        if (!NX86::HaveAVX2()) {
+            return;
+        }
+        THnswIndexFixture fixture;
+        fixture.Metrics[0] = Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        auto original = fixture.Graph(0);
+        const auto floatBytes = original->EstimatedMemoryBytes(false);
+        const ui64 byteL2Bytes = original->EstimatedMemoryBytes() - floatBytes;
+        UNIT_ASSERT_VALUES_EQUAL(byteL2Bytes, 4u);
+
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        // The scan holds both copies of each key and the original embedding.
+        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
+        const ui64 limit = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        const auto cacheActor = runtime.GetLocalServiceId(service);
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cacheActor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+        tracker->SetLimit(limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x40\x40\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("optional byte layout released", [&] {
+            return original->EstimatedMemoryBytes() == floatBytes;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(original->CanRead(TRowVersion::Max()));
+        runtime.WaitFor("graph rebuilt under the same grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        UNIT_ASSERT_LE(tracker->GetUsed(), limit);
+        fixture.Check(*fixture.ReadAt(0), 2);
+    }
+
+    Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
         auto first = fixture.Graph(0);
-        auto second = fixture.Graph(1);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         const auto snapshot = CreateVolatileSnapshot(fixture.Helper.Server,
             {"/Root/hnsw-lifecycle"}, TDuration::Hours(1));
@@ -7652,9 +7931,8 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             SELECT key FROM `/Root/hnsw-lifecycle` WHERE key = 1;
         )"), "{ items { uint32_value: 1 } }");
         fixture.ReadAt(0);
-        fixture.ReadAt(1);
         UNIT_ASSERT_VALUES_EQUAL(KqpSimpleCommit(runtime, session, tx, "SELECT 1;"), "{ items { int32_value: 1 } }");
-        for (ui32 i = 0; i < 2; ++i) {
+        for (ui32 i = 0; i < fixture.Count; ++i) {
             auto result = fixture.ReadAt(i);
             UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[1].AsValue<ui32>(), 99u);
@@ -7664,17 +7942,16 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
                 (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
         )");
-        for (ui32 i = 0; i < 2; ++i) {
+        for (ui32 i = 0; i < fixture.Count; ++i) {
             fixture.Check(*fixture.ReadAt(i), 2);
             fixture.Check(*fixture.ReadAt(i, true, snapshot), 1);
         }
-        UNIT_ASSERT(fixture.Graph(0) == first && fixture.Graph(1) == second);
+        UNIT_ASSERT(fixture.Graph(0) == first);
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesRejectStaleRecreatedWorker) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST(HnswIndexRejectsStaleRecreatedWorker) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
-        auto sibling = fixture.Graph(1);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         TVector<TAutoPtr<IEventHandle>> delayed;
         constexpr ui32 buildResult = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 35;
@@ -7698,18 +7975,19 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         runtime.Send(delayed.front().Release());
         fixture.ReadAt(0);
         UNIT_ASSERT(!fixture.Graph(0));
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
         for (size_t i = 1; i < delayed.size(); ++i) { runtime.Send(delayed[i].Release()); }
         fixture.WarmAll();
-        UNIT_ASSERT(fixture.Graph(1) == sibling);
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesBoundConcurrentBuildsAndDrainQueue) {
-        THnswMultiFixture fixture(4);
+    Y_UNIT_TEST(HnswPhysicalTablesBoundConcurrentBuildsAndDrainQueue) {
+        THnswPhysicalTablesFixture fixture(4);
         fixture.WarmAll();
         auto& runtime = *fixture.Helper.Server->GetRuntime();
-        const auto tid = fixture.Shard()->GetUserTables().begin()->second->LocalTid;
-        fixture.Shard()->InvalidateHnswTable(tid);
+        auto* shard = fixture.Shard();
+        runtime.RunCall([&] {
+            shard->InvalidateHnswIndexes();
+            return true;
+        });
         TVector<TAutoPtr<IEventHandle>> delayed;
         constexpr ui32 buildResult = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 35;
         auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -7725,7 +8003,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         ui32 building = 0;
         for (ui32 i = 0; i < 4; ++i) {
-            const auto stats = fixture.Shard()->GetHnswIndexStats(tid, fixture.Id(i));
+            const auto stats = fixture.Shard()->GetHnswIndexStats(fixture.Tid(i), fixture.Id(i));
             UNIT_ASSERT(stats);
             building += stats->Building;
         }
@@ -7737,48 +8015,46 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
     }
 
     Y_UNIT_TEST(HnswDisabledQueuedIndexDoesNotBlockSiblingBuilds) {
-        THnswMultiFixture fixture(4);
+        THnswPhysicalTablesFixture fixture(4);
         fixture.WarmAll();
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         auto* shard = fixture.Shard();
-        const auto tid = shard->GetUserTables().begin()->second->LocalTid;
-        shard->InvalidateHnswTable(tid);
         runtime.RunCall([&] {
+            shard->InvalidateHnswIndexes();
             const auto base = shard->GetHnswBuildVersion();
             auto start = [&](ui32 index) {
-                return shard->TryStartHnswIndexBuild(tid, fixture.Column(index), fixture.SettingsAt(index), base, fixture.Id(index));
+                return shard->TryStartHnswIndexBuild(fixture.Tid(index), fixture.Column(index), fixture.SettingsAt(index), base, fixture.Id(index));
             };
             UNIT_ASSERT(start(0));
             UNIT_ASSERT(start(1));
             UNIT_ASSERT(!start(2));
             UNIT_ASSERT(!start(3));
-            shard->DisableHnswIndexBuild(tid, fixture.Id(2));
+            shard->DisableHnswIndexBuild(fixture.Tid(2), fixture.Id(2));
             // Complete one admitted job. The disabled queue head must not keep
             // the remaining sibling out of the newly available build slot.
-            shard->SetHnswIndex(tid, {}, {}, 0, fixture.Column(0), fixture.SettingsAt(0), base,
-                shard->GetHnswBuildToken(tid, fixture.Id(0)), fixture.Id(0));
+            shard->SetHnswIndex(fixture.Tid(0), {}, {}, 0, fixture.Column(0), fixture.SettingsAt(0), base,
+                shard->GetHnswBuildToken(fixture.Tid(0), fixture.Id(0)), fixture.Id(0));
             UNIT_ASSERT(start(3));
             return true;
         });
     }
 
     Y_UNIT_TEST(HnswMemoryLimitEvictsOnlyRequiredIndexes) {
-        THnswMultiFixture fixture(3);
+        THnswPhysicalTablesFixture fixture(3);
         fixture.WarmAll();
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         auto* shard = fixture.Shard();
-        const auto tid = shard->GetUserTables().begin()->second->LocalTid;
-        const auto actor = ResolveTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId);
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
         std::vector<std::shared_ptr<THnswIndex>> pinned;
         ui64 used = 0;
         for (ui32 i = 0; i < fixture.Count; ++i) {
             pinned.push_back(fixture.Graph(i));
-            used += shard->GetHnswIndexStats(tid, fixture.Id(i))->MemoryBytes;
+            used += shard->GetHnswIndexStats(fixture.Tid(i), fixture.Id(i))->MemoryBytes;
         }
         UNIT_ASSERT_GT(used, 0u);
         std::optional<ui64> limit = used - 1;
         auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
-            if (limit && ev->Recipient == actor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+            if (limit && ev->GetRecipientRewrite() == cache && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
                 ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = *limit;
             }
         });
@@ -7788,7 +8064,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             return count;
         };
         auto setLimit = [&] {
-            runtime.Send(new IEventHandle(actor, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+            runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
         };
         setLimit();
         runtime.WaitFor("one HNSW graph evicted", [&] { return ready() != fixture.Count; });
@@ -7801,7 +8077,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         runtime.SimulateSleep(TDuration::Seconds(6));
         UNIT_ASSERT_VALUES_EQUAL(ready(), 2u);
         for (ui32 i = 0; i < fixture.Count; ++i) {
-            const auto stats = shard->GetHnswIndexStats(tid, fixture.Id(i));
+            const auto stats = shard->GetHnswIndexStats(fixture.Tid(i), fixture.Id(i));
             UNIT_ASSERT(!stats->Building);
             UNIT_ASSERT_VALUES_EQUAL(stats->Builds, 1u);
             if (fixture.Graph(i)) { UNIT_ASSERT(fixture.Graph(i) == pinned[i]); }
@@ -7815,18 +8091,18 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
     Y_UNIT_TEST_TWIN(HnswEvictedIndexExhaustsMemoryRetryBudget, ZeroLimit) {
         THnswLifecycleFixture fixture;
         auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
         const auto actor = ResolveTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId);
         TIntrusivePtr<NMemory::TRegistrantConsumer> consumer;
         std::optional<ui64> limit;
         ui32 rebuildRequests = 0;
         constexpr ui32 rebuild = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 36;
         auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
-            if (ev->GetRecipientRewrite() != actor) { return; }
-            if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType) {
+            if (ev->GetRecipientRewrite() == cache && ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType) {
                 consumer = dynamic_cast<NMemory::TRegistrantConsumer*>(ev->Get<NMemory::TEvConsumerRegistered>()->Consumer.Get());
-            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType && limit) {
+            } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType && ev->GetRecipientRewrite() == cache && limit) {
                 ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = *limit;
-            } else if (ev->GetTypeRewrite() == rebuild) {
+            } else if (ev->GetTypeRewrite() == rebuild && ev->GetRecipientRewrite() == actor) {
                 ++rebuildRequests;
             }
         });
@@ -7836,7 +8112,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto used = consumer->GetReport().Used;
         UNIT_ASSERT_GT(used, 0u);
         limit = ZeroLimit ? 0 : used - 1;
-        runtime.Send(new IEventHandle(actor, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
         runtime.WaitFor("HNSW graph evicted", [&] { return !fixture.Index(); });
         const auto before = rebuildRequests;
         fixture.Read();
@@ -7854,7 +8130,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(rebuildRequests, exhausted);
 
         limit = 64_MB;
-        runtime.Send(new IEventHandle(actor, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
         fixture.Warm(); // A real grant increase may start a fresh bounded attempt.
     }
 
@@ -7903,11 +8179,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         for (auto& ev : periodicEvents) { runtime.Send(ev.Release()); }
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesSurviveSplitRecovery) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST(HnswIndexSurvivesSplitAndMergeRecovery) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
         auto sourceFirst = fixture.Graph(0);
-        auto sourceSecond = fixture.Graph(1);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         auto& table = fixture.Helper.Tables.at("hnsw-lifecycle");
         SetSplitMergePartCountLimit(&runtime, -1);
@@ -7915,7 +8190,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             "/Root/hnsw-lifecycle", table.TabletId, 2);
         WaitTxNotification(fixture.Helper.Server, fixture.Helper.Sender, tx);
         UNIT_ASSERT(!sourceFirst->CanRead(TRowVersion::Max()));
-        UNIT_ASSERT(!sourceSecond->CanRead(TRowVersion::Max()));
         const auto shards = GetTableShards(fixture.Helper.Server, fixture.Helper.Sender, "/Root/hnsw-lifecycle");
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
         for (const auto tablet : shards) {
@@ -7924,27 +8198,51 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             auto [tables, owner] = GetTables(fixture.Helper.Server, tablet);
             Y_UNUSED(owner);
             table.UserTable = tables.at("hnsw-lifecycle");
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetUserTables().begin()->second->HnswIndexes.size(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetUserTables().begin()->second->HnswIndexes.size(), 1u);
+            UNIT_ASSERT(fixture.Shard()->GetUserTables().begin()->second->Indexes.empty());
+            NKikimrSchemeOp::TTableDescription schema;
+            fixture.Shard()->GetUserTables().begin()->second->GetSchema(schema);
+            UNIT_ASSERT_VALUES_EQUAL(schema.TableIndexesSize(), 0);
+            UNIT_ASSERT(schema.HasLocalHnswIndex());
             auto raw = fixture.Request();
             raw->Record.ClearVectorTopK();
             auto rows = fixture.Helper.SendRead("hnsw-lifecycle", raw.release());
             UNIT_ASSERT_VALUES_EQUAL(rows->GetRowsCount(), 1u);
             fixture.WarmAll();
             UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->Size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(1)->Size(), 1u);
+            // Give each split shard ownership of its parts before merging them.
+            const auto compaction = CompactTable(runtime, tablet, table.TableId, true);
+            UNIT_ASSERT_VALUES_EQUAL(compaction.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
         }
+        const auto mergeTx = AsyncMergeTable(fixture.Helper.Server, fixture.Helper.Sender, "/Root/hnsw-lifecycle", shards);
+        WaitTxNotification(fixture.Helper.Server, fixture.Helper.Sender, mergeTx);
+        const auto merged = GetTableShards(fixture.Helper.Server, fixture.Helper.Sender, "/Root/hnsw-lifecycle");
+        UNIT_ASSERT_VALUES_EQUAL(merged.size(), 1u);
+        table.TabletId = merged.front();
+        table.ClientId = {};
+        auto [mergedTables, mergedOwner] = GetTables(fixture.Helper.Server, table.TabletId);
+        Y_UNUSED(mergedOwner);
+        table.UserTable = mergedTables.at("hnsw-lifecycle");
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetUserTables().begin()->second->HnswIndexes.size(), 1u);
+        fixture.WarmAll();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->Size(), 2u);
     }
 
-    Y_UNIT_TEST(HnswMultipleIndexesHonorFeatureFlagAndIndependentEviction) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST(HnswPhysicalTablesHonorFeatureFlagAndIndependentEviction) {
+        THnswPhysicalTablesFixture fixture(2);
         fixture.WarmAll();
         auto sibling = fixture.Graph(1);
-        const auto tid = fixture.Shard()->GetUserTables().begin()->second->LocalTid;
-        fixture.Shard()->InvalidateHnswIndex(tid, fixture.Id(0));
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        auto* shard = fixture.Shard();
+        const auto tid = fixture.Tid(0);
+        const auto indexId = fixture.Id(0);
+        runtime.RunCall([&] {
+            shard->InvalidateHnswIndex(tid, indexId);
+            return true;
+        });
         UNIT_ASSERT(!fixture.Graph(0));
         UNIT_ASSERT(fixture.Graph(1) == sibling);
         UNIT_ASSERT_VALUES_EQUAL(fixture.ReadAt(1)->Record.GetStats().GetRows(), 1u);
-        auto& runtime = *fixture.Helper.Server->GetRuntime();
         for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
             runtime.GetAppData(node).FeatureFlags.SetEnableHnswIndex(false);
         }
@@ -7955,94 +8253,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
     }
 
-    // Opt-in measurements use the same tablet/read/write paths as the regression
-    // fixtures. They compare index-count scaling, not a network SQL service SLA.
-    Y_UNIT_TEST(HnswMultipleIndexScalingMeasurements) {
-        if (GetEnv("YDB_HNSW_MULTI_INDEX_BENCH").empty()) { return; }
-        for (ui32 count : {1u, 2u, 4u}) {
-            THnswMultiFixture fixture(count);
-            auto& runtime = *fixture.Helper.Server->GetRuntime();
-            runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_ERROR);
-            runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_ERROR);
-            for (ui32 batch = 0; batch < 16; ++batch) {
-                TStringBuilder sql;
-                sql << "UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES ";
-                for (ui32 row = 0; row < 256; ++row) {
-                    const ui32 key = 100 + batch * 256 + row;
-                    const float coordinates[] = {1.0f + float(key) / 8192, 1.0f + float(key % 31) / 32};
-                    TString vector(reinterpret_cast<const char*>(coordinates), sizeof(coordinates));
-                    vector.push_back(1); // Float vector format suffix.
-                    const auto hex = HexEncode(vector);
-                    if (row) { sql << ','; }
-                    sql << '(' << key << ",0,\"";
-                    for (size_t i = 0; i < hex.size(); i += 2) { sql << "\\x" << hex.substr(i, 2); }
-                    sql << "\")";
-                }
-                sql << ';';
-                ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, sql);
-            }
-            // Rebuild from the completed import, excluding loading and warmup.
-            for (ui32 i = 0; i < count; ++i) { fixture.Alter(i, true, 1); }
-            fixture.WarmAll();
-            auto write = [&] {
-                    ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
-                        UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
-                            (100, 99, "\x00\x00\x80\x3F\x00\x00\x80\x3F\x01");
-                    )");
-            };
-            write(); // Warm the SQL write plan and the committed journal path.
-            for (ui32 i = 0; i < count; ++i) { fixture.ReadAt(i); }
-            runtime.SimulateSleep(TDuration::Seconds(1));
-            const auto tid = fixture.Shard()->GetUserTables().begin()->second->LocalTid;
-            auto totals = [&] {
-                std::pair<ui64, ui64> result;
-                for (ui32 i = 0; i < count; ++i) {
-                    const auto stats = fixture.Shard()->GetHnswIndexStats(tid, fixture.Id(i));
-                    UNIT_ASSERT(stats && stats->Ready);
-                    result.first += stats->MemoryBytes;
-                    result.second += stats->Builds;
-                }
-                return result;
-            };
-            const auto before = totals();
-            auto cpu = [] {
-                rusage usage{};
-                UNIT_ASSERT_VALUES_EQUAL(getrusage(RUSAGE_SELF, &usage), 0);
-                return double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
-                    + double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
-            };
-            TVector<ui64> latencies;
-            const double cpuBefore = cpu();
-            const auto start = TMonotonic::Now();
-            constexpr ui32 reads = 4096;
-            for (ui32 query = 0; query < reads; ++query) {
-                if (query % 64 == 0) {
-                    write();
-                }
-                const auto readStart = TMonotonic::Now();
-                auto result = fixture.ReadAt(query % count);
-                latencies.push_back((TMonotonic::Now() - readStart).MicroSeconds());
-                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
-                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 1u);
-            }
-            const double elapsed = (TMonotonic::Now() - start).MicroSeconds() / 1e6;
-            const double cpuSeconds = cpu() - cpuBefore;
-            const auto after = totals();
-            Sort(latencies);
-            Cerr << "HNSW_MULTI_INDEX_MEASUREMENT indexes=" << count << " rows=4098 reads=" << reads
-                 << " writes=64 qps=" << reads / elapsed << " p50_us=" << latencies[reads / 2]
-                 << " p95_us=" << latencies[reads * 95 / 100] << " cpu_seconds=" << cpuSeconds
-                 << " memory_before=" << before.first << " memory_after=" << after.first
-                 << " builds=" << before.second << " additional_builds=" << after.second - before.second << Endl;
-            UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
-        }
-    }
-
-    Y_UNIT_TEST_TWIN(HnswMultipleIndexesInvalidateOnTruncate, Unsafe) {
-        THnswMultiFixture fixture;
+    Y_UNIT_TEST_TWIN(HnswIndexInvalidatesOnTruncate, Unsafe) {
+        THnswIndexFixture fixture;
         fixture.WarmAll();
         auto first = fixture.Graph(0);
-        auto second = fixture.Graph(1);
         if (Unsafe) {
             ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
                 PRAGMA kikimr.EnableUnsafeTruncateTable = "true";
@@ -8054,7 +8268,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             WaitTxNotification(fixture.Helper.Server, fixture.Helper.Sender, tx);
         }
         UNIT_ASSERT(!first->CanRead(TRowVersion::Max()));
-        UNIT_ASSERT(!second->CanRead(TRowVersion::Max()));
         ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
             UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
                 (1, 7, "\x00\x00\x00\x00\x00\x00\x80\x3F\x01"),
@@ -8062,8 +8275,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         )");
         fixture.WarmAll();
         fixture.Check(*fixture.ReadAt(0), 2);
-        fixture.Check(*fixture.ReadAt(1), 2);
-        UNIT_ASSERT(fixture.Graph(0) != first && fixture.Graph(1) != second);
+        UNIT_ASSERT(fixture.Graph(0) != first);
     }
 
     Y_UNIT_TEST(HnswVolatileCommitRanksOwnWriteAboveFlushedLockWrite) {
@@ -8345,6 +8557,419 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Index() == graph, !Reboot);
     }
 
+
+    Y_UNIT_TEST_TWIN(HnswRejectsInvalidEfSearch, Zero) {
+        THnswLifecycleFixture fixture;
+        auto request = fixture.Request();
+        request->Record.MutableVectorTopK()->SetHnswEfSearch(Zero ? 0 : 1001);
+        const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), TStringBuilder() << "HNSWEfSearch must be in 1.." << NKMeans::MaxHnswEfSearch);
+    }
+
+    Y_UNIT_TEST_TWIN(HnswEfSearchDoesNotRejectOrdinaryVectorScan, Zero) {
+        THnswLifecycleFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            runtime.GetAppData(node).FeatureFlags.SetEnableHnswIndex(false);
+        }
+        auto request = fixture.Request();
+        request->Record.MutableVectorTopK()->SetHnswEfSearch(Zero ? 0 : NKMeans::MaxHnswEfSearch + 1);
+        const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetRowsCount(), 1u);
+    }
+
+    Y_UNIT_TEST_QUAD(HnswSchemaFinalizationRequestsBackgroundBuild, BelowMinRows, Reboot) {
+        THnswLifecycleFixture fixture(false, true, true, BelowMinRows ? 100 : 1);
+        UNIT_ASSERT(!fixture.Index());
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        if (Reboot) {
+            RebootTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId, fixture.Helper.Sender);
+            fixture.Helper.Tables.at("hnsw-lifecycle").ClientId = {};
+        }
+        const auto& table = *fixture.Shard()->GetUserTables().begin()->second;
+        UNIT_ASSERT(table.ShadowTid);
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.begin()->second.VectorColumnTag, 3u);
+        const auto localTid = table.LocalTid;
+        const auto indexId = table.HnswIndexes.begin()->first;
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetHnswBuildToken(localTid), 0u);
+        ui32 publications = 0;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvProposeTransaction::EventType) {
+                auto& record = ev->Get<TEvDataShard::TEvProposeTransaction>()->Record;
+                if (record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                    UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                    if (tx.HasAlterTable() && tx.GetAlterTable().GetName() == "hnsw-lifecycle") {
+                        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().TableIndexesSize(), 0);
+                        tx.MutableAlterTable()->MutablePartitionConfig()->SetShadowData(false);
+                        UNIT_ASSERT(tx.SerializeToString(record.MutableTxBody()));
+                        ++publications;
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime.SetObserverFunc(observer); };
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
+        runtime.SetObserverFunc(observer);
+        UNIT_ASSERT(publications);
+        if (BelowMinRows) {
+            runtime.WaitFor("below-minimum publication scan", [&] {
+                const auto stats = fixture.Shard()->GetHnswIndexStats(localTid, indexId);
+                return stats && !stats->Building && fixture.Shard()->GetHnswBuildToken(localTid);
+            });
+            const auto token = fixture.Shard()->GetHnswBuildToken(localTid);
+            UNIT_ASSERT(!fixture.Index());
+            // A normal full-config alter may still contain ShadowData=false.
+            // It must not reset a below-minimum entry after publication.
+            auto refresh = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() != TEvDataShard::TEvProposeTransaction::EventType) {
+                    return;
+                }
+                auto& record = ev->Get<TEvDataShard::TEvProposeTransaction>()->Record;
+                if (record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                    UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                    if (tx.HasAlterTable() && tx.GetAlterTable().GetName() == "hnsw-lifecycle") {
+                        tx.MutableAlterTable()->MutablePartitionConfig()->SetShadowData(false);
+                        UNIT_ASSERT(tx.SerializeToString(record.MutableTxBody()));
+                    }
+                }
+            });
+            UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+                "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN another String;"), "SUCCESS");
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Shard()->GetHnswBuildToken(localTid), token);
+            UNIT_ASSERT(!fixture.Index());
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Read()->Record.GetStats().GetRows(), 2u);
+        } else {
+            runtime.WaitFor("background HNSW build after publication", [&] { return bool(fixture.Index()); });
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Read()->Record.GetStats().GetRows(), 1u);
+        }
+    }
+
+    Y_UNIT_TEST(HnswBackgroundPublicationBuildDoesNotBlockWrites) {
+        THnswLifecycleFixture fixture(false, true, true);
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        auto* shard = fixture.Shard();
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
+        const auto actor = ResolveTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId);
+        runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); });
+        constexpr ui32 buildResult = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 35;
+        TAutoPtr<IEventHandle> delayed;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType && ev->GetRecipientRewrite() == cache) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = 64_MB;
+            }
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvProposeTransaction::EventType) {
+                auto& record = ev->Get<TEvDataShard::TEvProposeTransaction>()->Record;
+                if (record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                    UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                    if (tx.HasAlterTable() && tx.GetAlterTable().GetName() == "hnsw-lifecycle") {
+                        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().TableIndexesSize(), 0);
+                        tx.MutableAlterTable()->MutablePartitionConfig()->SetShadowData(false);
+                        UNIT_ASSERT(tx.SerializeToString(record.MutableTxBody()));
+                    }
+                }
+            }
+            if (ev->GetTypeRewrite() == buildResult && ev->Recipient == actor) {
+                UNIT_ASSERT(!delayed);
+                delayed = ev.Release();
+            }
+        });
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(64_MB)));
+        runtime.WaitFor("HNSW memory grant", [&] { return shard->GetHnswCacheMemoryLimit() == 64_MB; });
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
+        runtime.WaitFor("background graph installation", [&] { return bool(delayed); });
+        UNIT_ASSERT(!fixture.Index());
+        // A completed schema publication must let later writes commit while
+        // graph construction/installation is still outstanding.
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
+                (2, 9, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01");
+        )");
+        observer.Remove();
+        runtime.Send(delayed.Release());
+        fixture.Warm();
+        UNIT_ASSERT(fixture.Index());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Read()->Record.GetStats().GetRows(), 1u);
+    }
+
+    struct THnswLocalCacheFixture : THnswLifecycleFixture {
+        TActorId Client;
+        TActorId Cache = MakeHnswCacheId();
+        std::shared_ptr<THnswCacheMemoryTracker> Tracker;
+
+        THnswLocalCacheFixture()
+            : THnswLifecycleFixture(false, false)
+        {
+            auto& runtime = *Helper.Server->GetRuntime();
+            Client = runtime.AllocateEdgeActor();
+        }
+
+        std::shared_ptr<THnswCacheMemoryTracker> RegisterClient(TActorId client) {
+            auto& runtime = *Helper.Server->GetRuntime();
+            runtime.Send(new IEventHandle(Cache, client, new TEvHnswCache::TEvRegister()));
+            auto event = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client);
+            auto tracker = event->Get()->Tracker;
+            const bool enabled = runtime.GetAppData(0).FeatureFlags.GetEnableHnswIndex();
+            if (enabled) {
+                UNIT_ASSERT(tracker);
+                tracker->Request(1_MB, 0);
+                runtime.WaitFor("HNSW node cache memory grant", [&] {
+                    return tracker->HasLimit() && tracker->GetLimit() >= 1_MB;
+                });
+            } else {
+                UNIT_ASSERT(!tracker);
+            }
+            return tracker;
+        }
+
+        std::shared_ptr<THnswIndex> Build() {
+            TString error;
+            auto graph = THnswIndex::Build(Settings(), {
+                {"a", TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)},
+                {"b", TString("\x00\x00\x00\x00\x00\x00\x80\x3F\x01", 9)}}, 1_MB, error);
+            UNIT_ASSERT_C(graph, error);
+            auto reservation = TryReserveHnswMemory(Tracker, graph->EstimatedMemoryBytes());
+            UNIT_ASSERT(reservation);
+            graph->SetGraphReservation(std::move(reservation));
+            return graph;
+        }
+
+        void Publish(TString key, std::shared_ptr<THnswIndex> graph) {
+            auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+            event->Key = std::move(key);
+            event->Graph = std::move(graph);
+            event->Settings = Settings();
+            Helper.Server->GetRuntime()->Send(new IEventHandle(Cache, Client, event.Release()));
+        }
+
+        auto Acquire(TString key, TActorId client, bool journal = false, bool incompatible = false) {
+            auto request = MakeHolder<TEvHnswCache::TEvAcquire>();
+            request->Key = std::move(key);
+            request->RequestId = 123;
+            request->Journal = journal;
+            request->Settings = Settings();
+            if (incompatible) {
+                request->Settings.set_m(24);
+            }
+            auto& runtime = *Helper.Server->GetRuntime();
+            runtime.Send(new IEventHandle(Cache, client, request.Release()));
+            return runtime.GrabEdgeEvent<TEvHnswCache::TEvAcquired>(client);
+        }
+    };
+
+    Y_UNIT_TEST(HnswPublishedGraphOnlyCoversBaseVersion) {
+        THnswLifecycleFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        std::shared_ptr<const THnswIndex> published;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvPublish::EventType) {
+                published = ev->Get<TEvHnswCache::TEvPublish>()->Graph;
+            }
+        });
+        fixture.Warm();
+        runtime.WaitFor("HNSW graph publication", [&] { return bool(published); });
+        const auto base = published->GetBaseVersion();
+        UNIT_ASSERT(!base.IsMax());
+        UNIT_ASSERT(published->CanRead(base));
+        UNIT_ASSERT(!published->CanRead(base.Next()));
+    }
+
+    Y_UNIT_TEST(HnswLocalCacheSharesOneReservationAcrossClientsAndViews) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        const auto other = runtime.AllocateEdgeActor();
+        UNIT_ASSERT(fixture.RegisterClient(other) == fixture.Tracker);
+        auto original = fixture.Build();
+        const auto graphBytes = original->EstimatedMemoryBytes();
+        fixture.Publish("incarnation:1:graph:1", original);
+        std::shared_ptr<const THnswIndex> borrowed;
+        {
+            auto response = fixture.Acquire("incarnation:1:graph:1", other);
+            UNIT_ASSERT_C(response->Get()->Error.empty(), response->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->RequestId, 123u);
+            borrowed = response->Get()->Graph;
+        }
+        const auto charged = fixture.Tracker->GetUsed();
+        UNIT_ASSERT_GE(charged, graphBytes);
+        auto first = borrowed->CreateView({10, 0}, std::make_shared<THnswIndexChanges>());
+        auto second = borrowed->CreateView({20, 0}, std::make_shared<THnswIndexChanges>());
+        UNIT_ASSERT(first->SharesGraphWith(*second));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), charged);
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvUnregister()));
+        UNIT_ASSERT(!fixture.Acquire("incarnation:1:graph:1", other)->Get()->Error.empty());
+        original.reset();
+        borrowed.reset();
+        first.reset();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), graphBytes);
+        second.reset();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), 0u);
+    }
+
+    Y_UNIT_TEST(HnswLocalCacheRejectsGenerationReuseAndSettingsMismatch) {
+        THnswLocalCacheFixture fixture;
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        auto original = fixture.Build();
+        fixture.Publish("incarnation:1:graph:1", original);
+        auto replacement = fixture.Build();
+        fixture.Publish("incarnation:1:graph:1", replacement);
+        auto result = fixture.Acquire("incarnation:1:graph:1", fixture.Client);
+        UNIT_ASSERT(result->Get()->Error.empty());
+        UNIT_ASSERT(result->Get()->Graph->SharesGraphWith(*original));
+        UNIT_ASSERT(!result->Get()->Graph->SharesGraphWith(*replacement));
+        UNIT_ASSERT(!fixture.Acquire("incarnation:1:graph:1", fixture.Client, false, true)->Get()->Error.empty());
+        UNIT_ASSERT(!fixture.Acquire("incarnation:1:graph:1", fixture.Client, true)->Get()->Error.empty());
+        UNIT_ASSERT(!fixture.Acquire("incarnation:2:graph:1", fixture.Client)->Get()->Error.empty());
+    }
+
+    Y_UNIT_TEST(HnswLocalCacheEvictsWithoutReleasingPinnedStorage) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        auto graph = fixture.Build();
+        const auto graphBytes = graph->EstimatedMemoryBytes();
+        fixture.Publish("generation", graph);
+        auto pinned = fixture.Acquire("generation", fixture.Client)->Get()->Graph->CreateView(
+            {10, 0}, std::make_shared<THnswIndexChanges>());
+        graph.reset();
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new NMemory::TEvConsumerLimit(0)));
+        // The owner's still-live generation remains discoverable until it
+        // handles the pressure notification and invalidates its publication.
+        UNIT_ASSERT(fixture.Acquire("generation", fixture.Client)->Get()->Error.empty());
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvForget("generation")));
+        UNIT_ASSERT(!fixture.Acquire("generation", fixture.Client)->Get()->Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), graphBytes);
+        UNIT_ASSERT(!TryReserveHnswMemory(fixture.Tracker, 1));
+        pinned.reset();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetUsed(), 0u);
+    }
+
+    Y_UNIT_TEST(HnswLocalCacheRejectsUnchargedPublication) {
+        THnswLocalCacheFixture fixture;
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        TString error;
+        auto uncharged = THnswIndex::Build(fixture.Settings(), {}, 1_MB, error, true);
+        UNIT_ASSERT_C(uncharged, error);
+        fixture.Publish("uncharged", std::move(uncharged));
+        UNIT_ASSERT(!fixture.Acquire("uncharged", fixture.Client)->Get()->Error.empty());
+        auto graph = fixture.Build();
+        fixture.Tracker->SetLimit(fixture.Tracker->GetUsed());
+        fixture.Publish("no-metadata-budget", std::move(graph));
+        UNIT_ASSERT(!fixture.Acquire("no-metadata-budget", fixture.Client)->Get()->Error.empty());
+    }
+
+    Y_UNIT_TEST(HnswLocalCachePreservesJournalAndChecksObjectType) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        auto journal = std::make_shared<THnswJournalSnapshot>();
+        journal->Changes.push_back({"key", {10, 1}, std::nullopt});
+        journal->Reservation = TryReserveHnswMemory(fixture.Tracker, 4096);
+        auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+        event->Key = "journal";
+        event->Journal = journal;
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, event.Release()));
+        auto result = fixture.Acquire("journal", fixture.Client, true);
+        UNIT_ASSERT_C(result->Get()->Error.empty(), result->Get()->Error);
+        UNIT_ASSERT(result->Get()->Journal == journal);
+        UNIT_ASSERT(!result->Get()->Graph);
+        UNIT_ASSERT(!fixture.Acquire("journal", fixture.Client)->Get()->Error.empty());
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new TEvHnswCache::TEvForget("journal")));
+        UNIT_ASSERT(!fixture.Acquire("journal", fixture.Client, true)->Get()->Error.empty());
+    }
+
+    Y_UNIT_TEST(HnswLocalCacheDisabledDoesNotRegisterMemoryConsumer) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            runtime.GetAppData(node).FeatureFlags.SetEnableHnswIndex(false);
+        }
+        ui32 registrations = 0;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            registrations += ev->GetTypeRewrite() == NMemory::TEvConsumerRegister::EventType;
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime.SetObserverFunc(observer); };
+        fixture.Tracker = fixture.RegisterClient(fixture.Client);
+        UNIT_ASSERT(!fixture.Tracker);
+        UNIT_ASSERT_VALUES_EQUAL(registrations, 0u);
+        auto result = fixture.Acquire("generation", fixture.Client);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "EnableHnswIndex");
+    }
+
+    Y_UNIT_TEST(HnswRegistrationRecoversAfterFeatureToggle) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        auto* shard = fixture.Shard();
+        auto& flags = runtime.GetAppData(0).FeatureFlags;
+        bool disabledReply = false;
+        ui32 requests = 0;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvRegister::EventType && ev->Sender != fixture.Client) {
+                if (++requests == 1) {
+                    flags.SetEnableHnswIndex(false);
+                }
+            } else if (ev->GetTypeRewrite() == TEvHnswCache::TEvRegistered::EventType
+                    && !ev->Get<TEvHnswCache::TEvRegistered>()->Tracker) {
+                disabledReply = true;
+            }
+        });
+        runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); });
+        runtime.WaitFor("disabled HNSW registration reply", [&] { return disabledReply; }, TDuration::Seconds(10));
+        flags.SetEnableHnswIndex(true);
+        fixture.RegisterClient(fixture.Client);
+        runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); });
+        runtime.WaitFor("registered shard's HNSW memory grant", [&] {
+            return shard->IsHnswCacheMemoryLimitKnown();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2u);
+        UNIT_ASSERT_GT(runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); }), 0u);
+    }
+
+    Y_UNIT_TEST(HnswAdmissionEvictsIdleGraphAndRecoversAtSameGrant) {
+        THnswLifecycleFixture fixture;
+        fixture.Warm();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+        const auto actor = runtime.GetLocalServiceId(service);
+        const ui64 limit = tracker->GetLimit();
+        UNIT_ASSERT_GT(limit, tracker->GetUsed());
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == actor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+
+        const ui64 otherOwner = THnswCacheMemoryTracker::AllocateOwner();
+        UNIT_ASSERT(!tracker->TryAcquire(limit, otherOwner));
+        runtime.WaitFor("idle HNSW graph retired for another owner", [&] { return !fixture.Index(); }, TDuration::Seconds(30));
+        runtime.WaitFor("retired HNSW graph released", [&] { return tracker->GetUsed() == 0; });
+        auto competingMemory = TryReserveHnswMemory(tracker, limit, otherOwner);
+        UNIT_ASSERT(competingMemory);
+
+        fixture.Read();
+        for (ui32 second = 0; second < 40; ++second) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT(!fixture.Index());
+        competingMemory.reset();
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        fixture.Warm();
+    }
+
     Y_UNIT_TEST(HnswExplicitMetadataDisableSurvivesRestart) {
         THnswLifecycleFixture fixture;
         fixture.Warm();
@@ -8358,11 +8983,9 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                     NKikimrTxDataShard::TFlatSchemeTransaction tx;
                     UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
                     if (tx.HasAlterTable() && tx.GetAlterTable().GetName() == "hnsw-lifecycle") {
-                        auto* index = tx.MutableAlterTable()->AddTableIndexes();
-                        index->SetName("hnsw");
-                        index->SetPathOwnerId(tx.GetAlterTable().GetPathId().GetOwnerId());
-                        index->SetLocalPathId(Max<ui64>() - 1);
-                        index->SetType(NKikimrSchemeOp::EIndexTypeGlobalHnsw);
+                        auto* index = tx.MutableAlterTable()->MutableLocalHnswIndex();
+                        TPathId(tx.GetAlterTable().GetPathId().GetOwnerId(), Max<ui64>() - 1)
+                            .ToProto(index->MutableIndexId());
                         index->MutableHnswIndexDescription();
                         UNIT_ASSERT(tx.SerializeToString(record.MutableTxBody()));
                         ++annotationsCleared;

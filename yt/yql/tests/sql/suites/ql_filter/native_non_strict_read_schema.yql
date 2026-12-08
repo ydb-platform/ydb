@@ -1,0 +1,6 @@
+PRAGMA yt.UseQLFilter;
+
+INSERT INTO plato.Output WITH TRUNCATE
+SELECT id
+FROM plato.Input
+WHERE flag IS NULL;

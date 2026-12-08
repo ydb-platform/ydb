@@ -2,6 +2,8 @@
 
 #include "object_processing.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 namespace NSQLTranslationV1 {
 
 bool TBackupTranslation::StoreStringSettingsEntry(
@@ -13,7 +15,7 @@ bool TBackupTranslation::StoreStringSettingsEntry(
 
     const TString key = to_lower(id.Name);
     if (result.find(key) != result.end()) {
-        Ctx_.Error() << to_upper(key) << " duplicate keys";
+        Ctx_.Error(id.Pos) << to_upper(key) << " duplicate keys";
         return false;
     }
 
@@ -22,7 +24,7 @@ bool TBackupTranslation::StoreStringSettingsEntry(
             return StoreString(*value, result[key], Ctx_, to_upper(key));
 
         default:
-            Ctx_.Error() << to_upper(key) << " value should be a string literal";
+            Ctx_.Error(*value) << to_upper(key) << " value should be a string literal";
             return false;
     }
 

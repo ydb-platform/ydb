@@ -161,8 +161,9 @@ public:
             TBufferOutput out(*context->TmpBuffer);
             // Set enableRaw=true in YSON writer to avoid the costs of parsing YSON
             // Assume it was validated by now.
-            NYson::TYsonWriter ysonWriter(&out, NYson::EYsonFormat::Binary, NYson::EYsonType::Node, true);
+            NYson::TBufferedYsonWriter ysonWriter(&out, NYson::EYsonFormat::Binary, NYson::EYsonType::Node, true);
             context->UnversionedValueYsonConverter->WriteValue(value, &ysonWriter);
+            ysonWriter.Flush();
         }
         writer->WriteYson32(TStringBuf(context->TmpBuffer->data(), context->TmpBuffer->size()));
     }
@@ -877,7 +878,7 @@ private:
             if (hasOtherColumns) {
                 YsonBuffer_.Clear();
                 TBufferOutput out(YsonBuffer_);
-                NYson::TYsonWriter writer(
+                NYson::TBufferedYsonWriter writer(
                     &out,
                     NYson::EYsonFormat::Binary,
                     NYson::EYsonType::Node,
@@ -889,6 +890,7 @@ private:
                     writeContext.UnversionedValueYsonConverter->WriteValue(value, &writer);
                 }
                 writer.OnEndMap();
+                writer.Flush();
                 SkiffWriter_->WriteYson32(TStringBuf(YsonBuffer_.Data(), YsonBuffer_.Size()));
             }
 

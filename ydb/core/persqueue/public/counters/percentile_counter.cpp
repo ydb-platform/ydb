@@ -15,18 +15,23 @@ TMultiCounter::TMultiCounter(::NMonitoring::TDynamicCounterPtr counters,
                              const TVector<TString>& counter_names,
                              bool deriv,
                              const TString& name,
-                             bool expiring)
+                             bool expiring,
+                             bool exportCounters)
     : Value(0)
 {
-    AFL_ENSURE(counters);
+    if (!exportCounters) {
+        return;
+    }
+
+    YDB_LOG_ENSURE(counters);
 
     for (const auto& counter : counter_names) {
         for (ui32 i = 0; i <= labels.size(); ++i) {
             auto cc = counters;
             for (ui32 j = 0; j < labels.size(); ++j) {
-                AFL_ENSURE(!labels[j].Labels.empty());
+                YDB_LOG_ENSURE(!labels[j].Labels.empty());
                 for (ui32 k = 0; k < labels[j].Labels.size(); ++k) {
-                    AFL_ENSURE(labels[j].Labels.size() == labels[j].AggrNames.size());
+                    YDB_LOG_ENSURE(labels[j].Labels.size() == labels[j].AggrNames.size());
                     const TString& res = (j < i) ? labels[j].Labels[k].second : labels[j].AggrNames[k];
                     cc = cc->GetSubgroup(labels[j].Labels[k].first, res);
                 }
@@ -67,14 +72,14 @@ TMultiCounter::operator bool() {
 TPercentileCounter::TPercentileCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, const TVector<NPersQueue::TPQLabelsInfo>& labels,
         const TVector<std::pair<TString, TString>>& subgroups, const TString& sensor,
-        const TVector<std::pair<ui64, TString>>& intervals, const bool deriv, bool expiring
+        const TVector<std::pair<ui64, TString>>& intervals, const bool deriv, bool expiring, bool exportCounters
 ) {
-    AFL_ENSURE(!intervals.empty());
+    YDB_LOG_ENSURE(!intervals.empty());
     Counters.reserve(intervals.size());
     Ranges.reserve(intervals.size());
     for (auto& interval : intervals) {
         Ranges.push_back(interval.first);
-        Counters.push_back(TMultiCounter(counters, labels, subgroups, {interval.second}, deriv, sensor, expiring));
+        Counters.push_back(TMultiCounter(counters, labels, subgroups, {interval.second}, deriv, sensor, expiring, exportCounters));
     }
     Ranges.back() = Max<ui64>();
 }
@@ -109,7 +114,7 @@ TPercentileCounter::operator bool() {
 
 NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TVector<NPersQueue::TPQLabelsInfo> aggr, const TString name, ui32 border,
-        TVector<ui32> durations
+        TVector<ui32> durations, bool exportCounters, bool expiring
 ) {
     bool found = false;
     for (auto it = durations.begin(); it != durations.end(); ++it) {
@@ -129,7 +134,8 @@ NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
     for (auto& dur : durations) {
         buckets.emplace_back(dur, TStringBuilder() << dur << "ms");
     }
-    return NKikimr::NPQ::TPercentileCounter(counters->GetSubgroup("sensor", name), aggr, {}, "Duration", buckets, true, false);
+    auto subgroup = exportCounters ? counters->GetSubgroup("sensor", name) : nullptr;
+    return NKikimr::NPQ::TPercentileCounter(subgroup, aggr, {}, "Duration", buckets, true, expiring, exportCounters);
 }
 
 TPartitionCounterWrapper::TPartitionCounterWrapper(NKikimr::NPQ::TMultiCounter&& counter, bool isSupportivePartition, bool doReport) {
@@ -198,7 +204,7 @@ TVector<ui64> TPartitionHistogramWrapper::GetValues() const {
     return res;
 }
 const TVector<ui64>& TPartitionHistogramWrapper::GetRanges() const {
-    AFL_ENSURE(!IsSupportivePartition);
+    YDB_LOG_ENSURE(!IsSupportivePartition);
     return Histogram->Ranges;
 }
 

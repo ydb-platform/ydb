@@ -18,13 +18,14 @@ private:
     TEvColumnShard::TEvProposeTransaction::TPtr Ev;
     std::shared_ptr<TTxController::ITransactionOperator> TxOperator;
     std::optional<TTxController::TTxInfo> TxInfo;
+    bool ProcessingParamsSaved = false;
 
 public:
     TTxProposeTransaction(TColumnShard* self, TEvColumnShard::TEvProposeTransaction::TPtr& ev)
         : TBase(self)
         , Ev(ev)
     {
-        AFL_VERIFY(!!Ev);
+        YDB_LOG_VERIFY(!!Ev);
     }
 
     virtual bool Execute(TTransactionContext& txc, const TActorContext& /* ctx */) override {
@@ -45,6 +46,7 @@ public:
         if (!Self->ProcessingParams && record.HasProcessingParams()) {
             Self->ProcessingParams.emplace().CopyFrom(record.GetProcessingParams());
             Schema::SaveSpecialProtoValue(db, Schema::EValueIds::ProcessingParams, *Self->ProcessingParams);
+            ProcessingParamsSaved = true;
         }
 
         if (record.HasSchemeShardId()) {
@@ -52,7 +54,7 @@ public:
                 Self->CurrentSchemeShardId = record.GetSchemeShardId();
                 Schema::SaveSpecialValue(db, Schema::EValueIds::CurrentSchemeShardId, Self->CurrentSchemeShardId);
             } else {
-                AFL_VERIFY(Self->CurrentSchemeShardId == record.GetSchemeShardId());
+                YDB_LOG_VERIFY(Self->CurrentSchemeShardId == record.GetSchemeShardId());
             }
             if (txKind == NKikimrTxColumnShard::TX_KIND_SCHEMA) {
                 if (record.HasSubDomainPathId()) {
@@ -86,8 +88,8 @@ public:
 
     virtual void Complete(const TActorContext& ctx) override {
         auto& record = Proto(Ev->Get());
-        AFL_VERIFY(!!TxOperator);
-        AFL_VERIFY(!!TxInfo);
+        YDB_LOG_VERIFY(!!TxOperator);
+        YDB_LOG_VERIFY(!!TxInfo);
         const ui64 txId = record.GetTxId();
         YDB_LOG_CREATE_CONTEXT(
             {"tabletId", Self->TabletID()},
@@ -95,7 +97,10 @@ public:
             {"this", (ui64)this},
             {"opTx", TxOperator->GetTxInfo().DebugString()});
 
-        Self->TryRegisterMediatorTimeCast();
+        if (ProcessingParamsSaved) {
+            Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+            Self->MediatorTime.Register(*Self->ProcessingParams, ctx);
+        }
 
         if (TxOperator->IsFail()) {
             TxOperator->SendReply(*Self, ctx);

@@ -1,6 +1,13 @@
 #pragma once
 
-#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_fwd_antlr4/SQLv1Antlr4Parser.pb.fwd.h>
+
+#include <util/generic/vector.h>
+#include <util/system/compiler.h>
+
+namespace google::protobuf {
+class Message;
+} // namespace google::protobuf
 
 namespace NSQLTranslationV1 {
 

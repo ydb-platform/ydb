@@ -1,3 +1,5 @@
+NO_BUILD_IF(SANITIZER_TYPE)
+
 G_BENCHMARK()
 
 YQL_CURRENT_ABI_VERSION()
@@ -14,6 +16,6 @@ DATA(
     arcadia/yql/essentials/tests/sql_benchmarks/number_operations/suites
 )
 
-SIZE(MEDIUM)
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/tests/sql_benchmarks/common.inc)
 
 END()

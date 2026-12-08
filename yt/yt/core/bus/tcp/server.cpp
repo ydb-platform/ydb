@@ -743,7 +743,7 @@ IBusServerPtr CreateLocalBusServer(
     IMemoryUsageTrackerPtr memoryUsageTracker,
     std::optional<TCertProfiler> certProfiler)
 {
-#ifdef _linux_
+#if defined(_linux_) || defined(_darwin_)
     return New<TBusServerProxy<TLocalBusServer>>(
         config,
         packetTranscoderFactory,
@@ -774,20 +774,27 @@ IBusServerPtr CreateBusServer(
 
 #ifdef _linux_
     // Abstract unix sockets are supported only on Linux.
-    if (servers.empty()) {
-        // Pass cert profiler only to the first server.
-        servers.push_back(CreateLocalBusServer(
-            config,
-            packetTranscoderFactory,
-            memoryUsageTracker,
-            std::move(certProfiler)));
-    } else {
-        servers.push_back(CreateLocalBusServer(
-            config,
-            packetTranscoderFactory,
-            memoryUsageTracker));
-    }
+    auto enableLocalServer = true;
+#elif defined(_darwin_)
+    auto enableLocalServer = config->UnixDomainSocketPath.has_value();
+#else
+    auto enableLocalServer = false;
 #endif
+    if (enableLocalServer) {
+        if (servers.empty()) {
+            // Pass cert profiler only to the first server.
+            servers.push_back(CreateLocalBusServer(
+                config,
+                packetTranscoderFactory,
+                memoryUsageTracker,
+                std::move(certProfiler)));
+        } else {
+            servers.push_back(CreateLocalBusServer(
+                config,
+                packetTranscoderFactory,
+                memoryUsageTracker));
+        }
+    }
 
     return New<TCompositeBusServer>(
         config,

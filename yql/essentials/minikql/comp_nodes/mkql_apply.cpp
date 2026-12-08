@@ -34,7 +34,7 @@ public:
         }
 
         TScopedAlloc Alloc;
-        TMemoryUsageInfo MemInfo;
+        TMemoryUsageHolder MemInfo;
         THolderFactory HolderFactory;
         TDefaultValueBuilder ValueBuilder;
         TVector<NUdf::TUnboxedValue> Args;

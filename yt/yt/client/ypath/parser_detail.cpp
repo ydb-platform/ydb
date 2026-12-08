@@ -396,7 +396,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
 {
     std::string attrString;
     TStdStringOutput output(attrString);
-    TYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
+    TBufferedYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
 
     if (sortAttributes) {
         auto attributePairs = attributes.ListPairs();
@@ -411,6 +411,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
         BuildYsonAttributesFluently(&writer)
             .Items(attributes);
     }
+    writer.Flush();
 
     if (!attrString.empty()) {
         builder->AppendChar(TokenTypeToChar(NYson::ETokenType::LeftAngle));

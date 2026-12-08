@@ -231,6 +231,35 @@ public:
         CompactTable(Runtime, Shards.front(), TableId);
     }
 
+    void MoveValueToAlternateFamily() {
+        bool buildingColumnInDelta = false;
+        // Keep the mock build state when SchemeShard sends the real family change.
+        auto keepBuilding = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return;
+            }
+
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            if (!tx.HasAlterTable() || tx.GetAlterTable().GetName() != "Table") {
+                return;
+            }
+
+            for (auto& column : *tx.MutableAlterTable()->MutableColumns()) {
+                if (column.GetId() == ValueColumn) {
+                    UNIT_ASSERT(!column.HasBuildIndexId());
+                    column.SetIsBuildInProgress(true);
+                    buildingColumnInDelta = true;
+                }
+            }
+            record.SetTxBody(tx.SerializeAsString());
+        });
+        WaitTxNotification(Server, AsyncSetColumnFamily(Server, "/Root", "Table", "value", {.Name = "alt"}));
+        UNIT_ASSERT(buildingColumnInDelta);
+        TableId = ResolveTableId(Server, Writer, "/Root/Table");
+    }
+
     ui64 GetShardId() const {
         return Shards.front();
     }
@@ -498,6 +527,18 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         UNIT_ASSERT_VALUES_EQUAL(result->GetCells(2)[0].AsValue<ui32>(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(result->GetCells(2)[1].AsBuf(), "fill");
         UNIT_ASSERT_C(requestedPayload, "A regular read must fetch the cold blob");
+    }
+
+    Y_UNIT_TEST(PreservesBuildIdAcrossColumnFamilyChange) {
+        TFillIfUnsetTest test;
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3});
+
+        test.MoveValueToAlternateFamily();
+        test.RestartShard();
+
+        test.Fill({1, 2, 3}, 100);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
     Y_UNIT_TEST(RejectsStaleBuild) {

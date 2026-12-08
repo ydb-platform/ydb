@@ -263,6 +263,8 @@ Y_UNIT_TEST_SUITE(KqpPreCboPlanIntegration) {
             "SELECT SUM(k) FROM `/Root/t` HAVING SUM(v) > 0 ORDER BY SUM(k);",
             "SELECT v, COUNT(*) AS c FROM `/Root/t` GROUP BY v HAVING COUNT(*) > 1 ORDER BY v;",
             "SELECT v, SUM(k) AS total, RANK() OVER (ORDER BY SUM(k)) AS rank FROM `/Root/t` GROUP BY v;",
+            "SELECT k, SUM(v) AS s, SUM(SUM(v)) OVER () AS total FROM `/Root/t` GROUP BY k HAVING SUM(v) > 10 ORDER BY k;",
+            "SELECT k, SUM(v) + 1 AS s, RANK() OVER (ORDER BY k) AS rank FROM `/Root/t` GROUP BY k HAVING SUM(v) + 1 > 10;",
             "SELECT k FROM `/Root/t` WHERE v IS NOT NULL;",
             "SELECT k FROM (SELECT k FROM `/Root/t` ORDER BY v) LIMIT 2;",
             "SELECT k FROM `/Root/t` ORDER BY k LIMIT 1 + 2;",

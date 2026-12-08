@@ -292,6 +292,24 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
+    Y_UNIT_TEST(HavingFiltersWindowInput) {
+        for (const TString sql : {
+            "SELECT a, SUM(id) AS s, SUM(SUM(id)) OVER () AS total FROM t GROUP BY a HAVING SUM(id) > 10;",
+            "SELECT a, SUM(id) AS s, SUM(SUM(id)) OVER () AS total FROM t GROUP BY a HAVING s > 10;",
+            "SELECT a, SUM(id) + 1 AS s, RANK() OVER (ORDER BY a) AS r FROM t GROUP BY a HAVING s > 10;"}) {
+            TFixture f;
+            auto root = f.Run(sql);
+            UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Filter).size(), 1);
+            const auto windows = f.Find(*root, EOperator::Window);
+            UNIT_ASSERT_VALUES_EQUAL(windows.size(), 1);
+            size_t inputFilters = 0;
+            for (const auto& item : IterateSubtree(static_cast<TOpWindow*>(windows.front())->GetInput().Get())) {
+                inputFilters += item.Current->Kind == EOperator::Filter;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(inputFilters, 1, sql);
+        }
+    }
+
     // ORDER BY uses an unprojected computed value; the map must retain its input
     // and count literals must already be visible to later pushdown rules.
     Y_UNIT_TEST(ProjectionSortAndLimitKeepHiddenDependencies) {

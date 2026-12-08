@@ -80,6 +80,62 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
+    Y_UNIT_TEST(HavingFiltersGroupsBeforeWindows) {
+        for (const bool native : {false, true}) {
+            NKikimrConfig::TAppConfig app;
+            auto* config = app.MutableTableServiceConfig();
+            config->SetEnableNewYqlParser(native);
+            config->SetEnableNewRBO(true);
+            config->SetEnableFallbackOnRowTables(false);
+            config->SetEnableFallbackOnDML(false);
+            config->SetEnableFallbackOnMultipleStatements(false);
+            config->SetEnableFallbackToYqlOptimizer(false);
+            config->SetCompileQueryCacheSize(0);
+            TCapturedLog logs(true);
+            auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
+            settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+            settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+            TKikimrRunner kikimr(settings);
+            auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            auto schema = tableSession.ExecuteSchemeQuery(
+                "CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(k));").GetValueSync();
+            UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 5l), (2l, 20l);",
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+            const TString total = "COALESCE(SUM(SUM(v)) OVER (), 0l) AS total";
+            TVector<std::pair<TString, TString>> queries{
+                {"SELECT k, COALESCE(SUM(v), 0l) AS s, " + total +
+                    " FROM `/Root/t` GROUP BY k HAVING SUM(v) > 10 ORDER BY k;", "[[2;20;20]]"},
+                {"SELECT k, COALESCE(SUM(v), 0l) + 1 AS s, " + total +
+                    " FROM `/Root/t` GROUP BY k HAVING COALESCE(SUM(v), 0l) + 1 > 10 ORDER BY k;", "[[2;21;20]]"},
+                {"SELECT k, " + total + " FROM `/Root/t` GROUP BY k HAVING SUM(v) > 100;", "[]"},
+                {"SELECT k, RANK() OVER (ORDER BY k) AS r FROM `/Root/t` GROUP BY k HAVING SUM(v) > 10;", "[[2;1u]]"},
+                {"SELECT k, COALESCE(SUM(SUM(v)) OVER (PARTITION BY SUM(v) % 5), 0l) AS total "
+                    "FROM `/Root/t` GROUP BY k HAVING SUM(v) > 10;", "[[2;20]]"}};
+            // The native resolver also supports SELECT aliases in HAVING.
+            // The legacy frontend rejects these queries before RBO lowering.
+            if (native) {
+                queries.emplace_back("SELECT k, COALESCE(SUM(v), 0l) AS s, " + total +
+                    " FROM `/Root/t` GROUP BY k HAVING s > 10 ORDER BY k;", "[[2;20;20]]");
+                queries.emplace_back("SELECT k, COALESCE(SUM(v), 0l) + 1 AS s, " + total +
+                    " FROM `/Root/t` GROUP BY k HAVING s > 10 ORDER BY k;", "[[2;21;20]]");
+            }
+            for (const auto& [sql, expected] : queries) {
+                const auto logStart = logs.Snapshot().size();
+                const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+                CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+                if (native) {
+                    const auto evidence = logs.Snapshot().substr(logStart);
+                    UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+                    UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(DeclaredParametersAndNativeWritesPreserveRowsAndIndexes) {
         TString groupedBaseline;
         for (const bool enable : {false, true}) {

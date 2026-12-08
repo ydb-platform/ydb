@@ -1017,7 +1017,7 @@ private:
                 const auto& inputs = Annotations.Expressions.at(projection.Expression.get()).Inputs;
                 const bool usesAggregate = std::any_of(inputs.begin(), inputs.end(), [&](auto id) { return aggregates.contains(id); });
                 const bool usesWindow = std::any_of(inputs.begin(), inputs.end(), [&](auto id) { return windowOutputs.contains(id); });
-                if (usesAggregate && !usesWindow) {
+                if (usesAggregate && !usesWindow && !projections.contains(projection.Expression.get())) {
                     const auto id = Props.InfoUnitRegistry.AddGenerated("aggregate_projection");
                     definitions.Add(id, Expression(*projection.Expression, inputBindings));
                     projections[projection.Expression.get()] = id;
@@ -1176,8 +1176,68 @@ private:
         return result;
     }
 
-    // Build logical operators in SQL evaluation order: input, WHERE, projection,
-    // DISTINCT, sorting, then count/offset. A source-free SELECT uses EmptySource
+    TRboExpression StarColumn(const TExpression& star, TColumnId column, TPositionHandle pos, const TBindings& bindings) {
+        const auto* coalesces = Names.StarCoalesces.FindPtr(&star);
+        if (const auto* inputs = coalesces ? coalesces->FindPtr(column) : nullptr) {
+            TExprNode::TListType arguments;
+            for (const auto input : *inputs) {
+                arguments.push_back(MakeColumnAccess(bindings.at(input), pos, &Ctx, &Props).GetExpressionBody());
+            }
+            return TRboExpression(Ctx.NewCallable(pos, "Coalesce", std::move(arguments)), &Ctx, &Props);
+        }
+        return MakeColumnAccess(bindings.at(column), pos, &Ctx, &Props);
+    }
+
+    void Having(const TQuery& query, TRelation& relation, THashMap<const TExpression*, TInfoUnitId>& projections) {
+        const auto& select = std::get<TSelect>(query.Body);
+        if (!select.Having) { return; }
+        // HAVING sees SELECT aliases, but windows must consume only surviving
+        // groups. Materialize just the aliases needed by the predicate (including
+        // subquery captures), and reuse them in the final SELECT projection.
+        THashSet<TColumnId> required;
+        const auto require = [&](const auto& self, TColumnId column) -> void {
+            if (relation.Bindings.contains(column) || !required.insert(column).second) { return; }
+            if (const auto* subquery = Annotations.Subqueries.FindPtr(column)) {
+                if (const auto* captures = Annotations.Captures.FindPtr(subquery->Query)) {
+                    for (const auto& [captured, type] : *captures) { Y_UNUSED(type); self(self, captured); }
+                }
+                if (subquery->Comparison) {
+                    for (const auto input : Annotations.Expressions.at(subquery->Comparison).Inputs) { self(self, input); }
+                }
+            }
+        };
+        for (const auto input : Annotations.Expressions.at(select.Having.get()).Inputs) { require(require, input); }
+
+        const auto pos = Pos(select.Having->Range);
+        const auto& outputIds = Names.QueryOutputs.at(&query);
+        TMapIUs definitions;
+        size_t index = 0;
+        const auto add = [&](TColumnId column, TRboExpression expression) {
+            const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
+            definitions.Add(id, std::move(expression));
+            relation.Bindings[column] = id;
+            return id;
+        };
+        for (const auto& projection : select.Columns) {
+            if (const auto* star = Names.Stars.FindPtr(projection.Expression.get())) {
+                for (const auto input : *star) {
+                    const auto column = outputIds.at(index++);
+                    if (required.contains(column)) { add(column, StarColumn(*projection.Expression, input, pos, relation.Bindings)); }
+                }
+            } else {
+                const auto column = outputIds.at(index++);
+                if (required.contains(column)) {
+                    projections[projection.Expression.get()] = add(column, Expression(*projection.Expression, relation.Bindings));
+                }
+            }
+        }
+        if (!definitions.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(definitions)); }
+        relation.Op = MakeIntrusive<TOpFilter>(relation.Op, pos, Predicate(*select.Having, relation.Bindings));
+    }
+
+    // Build logical operators in SQL evaluation order: input, WHERE, grouping,
+    // HAVING, windows, projection, DISTINCT, sorting, then count/offset.
+    // A source-free SELECT uses EmptySource
     // as the singleton input on which constant projections are evaluated.
     TRelation Query(const TQuery& query, const TBindings& outer = {}, bool orderedResult = false) {
         const auto* select = std::get_if<TSelect>(&query.Body);
@@ -1206,8 +1266,9 @@ private:
             relation.Op = MakeIntrusive<TOpFilter>(std::move(relation.Op), pos, Predicate(*select->Where, relation.Bindings));
         }
         Grouping(query, relation);
-        THashMap<const TExpression*, TInfoUnitId> aggregateProjections;
-        Windows(query, relation, aggregateProjections);
+        THashMap<const TExpression*, TInfoUnitId> projections;
+        Having(query, relation, projections);
+        Windows(query, relation, projections);
         TMapIUs definitions;
         TBindings outputs;
         THashMap<TInfoUnitId, TInfoUnitId> projectedInputs;
@@ -1222,19 +1283,10 @@ private:
         };
         for (const auto& projection : select->Columns) {
             if (const auto* star = Names.Stars.FindPtr(projection.Expression.get())) {
-                const auto* coalesces = Names.StarCoalesces.FindPtr(projection.Expression.get());
                 for (const auto id : *star) {
-                    if (const auto* inputs = coalesces ? coalesces->FindPtr(id) : nullptr) {
-                        TExprNode::TListType arguments;
-                        for (const auto input : *inputs) {
-                            arguments.push_back(MakeColumnAccess(relation.Bindings.at(input), pos, &Ctx, &Props).GetExpressionBody());
-                        }
-                        add(TRboExpression(Ctx.NewCallable(pos, "Coalesce", std::move(arguments)), &Ctx, &Props));
-                    } else {
-                        add(MakeColumnAccess(relation.Bindings.at(id), pos, &Ctx, &Props));
-                    }
+                    add(StarColumn(*projection.Expression, id, pos, relation.Bindings));
                 }
-            } else if (const auto* input = aggregateProjections.FindPtr(projection.Expression.get())) {
+            } else if (const auto* input = projections.FindPtr(projection.Expression.get())) {
                 add(MakeColumnAccess(*input, pos, &Ctx, &Props));
             } else {
                 add(Expression(*projection.Expression, relation.Bindings));
@@ -1262,10 +1314,7 @@ private:
         // Map keeps input IUs alive as well as defining outputs. ORDER BY may use
         // an unprojected input column; discard those bindings only at a boundary
         // that removes them semantically, such as DISTINCT or the final result.
-        relation.Bindings.insert(outputs.begin(), outputs.end());
-        if (select->Having) {
-            relation.Op = MakeIntrusive<TOpFilter>(relation.Op, pos, Predicate(*select->Having, relation.Bindings));
-        }
+        for (const auto& [column, id] : outputs) { relation.Bindings[column] = id; }
         // DISTINCT exports fresh values just like the legacy importer, keeping
         // its physical distribution and aggregation traits consistent.
         if (select->Quantifier == ESetQuantifier::Distinct) {

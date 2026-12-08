@@ -91,9 +91,6 @@ private:
     virtual TStatus HandleDropSecret(NNodes::TKiDropSecret node, TExprContext& ctx) = 0;
 };
 
-void RecordFdwTableKey(TKikimrQueryContext& query, const TExprNode& key, TString path);
-TExprNode::TPtr NormalizeFdwProgram(TKikimrQueryContext& query, const NNodes::TKiDataQueryBlocks& blocks, TExprContext& ctx);
-
 class TKikimrKey {
 public:
     enum class Type {
@@ -344,6 +341,9 @@ TYdbOperation GetTableOp(const NNodes::TKiWriteTable& write);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValueTupleList& operations,
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
+
+void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
+    TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx);
 
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,
     NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos);

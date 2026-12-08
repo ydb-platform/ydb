@@ -182,74 +182,9 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 
 TKikimrQueryContext::~TKikimrQueryContext() = default;
 
-void RecordFdwTableKey(TKikimrQueryContext& query, const TExprNode& key, TString path) {
-    path = NKikimr::CanonizePath(path);
-    if (NKikimr::NKqp::IsFdwTablePath(path)) {
-        query.FdwTableKeys.emplace(key.UniqueId(), std::move(path));
-    }
-}
-
-TExprNode::TPtr NormalizeFdwProgram(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
-    auto program = std::move(query.FdwPlanProgram);
-    auto tableKeys = std::move(query.FdwTableKeys);
-    if (!program || tableKeys.empty() || blocks.ArgCount() != 1) {
-        return {};
-    }
-    const auto block = blocks.Arg(0);
-    if (block.Results().Size() + block.Effects().ArgCount() != 1
-        || (block.Effects().ArgCount() && !block.Effects().Arg(0).Maybe<TKiWriteTable>()
-            && !block.Effects().Arg(0).Maybe<TKiUpdateTable>() && !block.Effects().Arg(0).Maybe<TKiDeleteTable>())) {
-        return {};
-    }
-
-    // The provider already resolved each table operation and its table key. Use those
-    // identities to replace only table tags, preserving VIEW, literals and PRAGMAs.
-    THashMap<TString, size_t> slots;
-    TVector<TString> paths;
-    for (const auto& operation : block.Operations()) {
-        if (!operation.Operation().Ref().IsAtom({"Select", "Upsert", "Update", "Delete", "InsertRevert",
-                                                 "InsertAbort", "UpdateOn", "DeleteOn"})) {
-            return {};
-        }
-        auto path = NKikimr::CanonizePath(operation.Table().StringValue());
-        if (slots.emplace(path, paths.size()).second) {
-            paths.push_back(std::move(path));
-        }
-    }
-
-    TNodeOnNodeOwnedMap substitutions;
-    bool supported = true;
-    VisitExpr(program, [&](const TExprNode::TPtr& node) {
-        if (const auto* resolved = tableKeys.FindPtr(node->UniqueId())) {
-            const auto& path = *resolved;
-            if (const auto* slot = slots.FindPtr(path)) {
-                auto tableTag = ctx.NewCallable(node->Pos(), "FdwTableSlot", {
-                    ctx.NewAtom(node->Pos(), NKikimr::ExtractParent(path)), ctx.NewAtom(node->Pos(), ToString(*slot))});
-                substitutions[node.Get()] = ctx.ChangeChild(*node, 0, std::move(tableTag));
-            }
-            return false;
-        }
-        // External providers have their own schema dependencies.
-        if (auto source = TMaybeNode<TCoDataSource>(node)) {
-            supported &= source.Cast().Category().Ref().IsAtom({"kikimr", "config", "ydb"});
-        } else if (auto sink = TMaybeNode<TCoDataSink>(node)) {
-            supported &= sink.Cast().Category().Ref().IsAtom({"kikimr", "result"});
-        } else if (node->IsCallable({"EvaluateExpr", "EvaluateAtom", "EvaluateType"})) {
-            supported = false;
-        }
-        return supported;
-    });
-    if (!supported || substitutions.empty()) {
-        return {};
-    }
-    query.FdwPlan->Paths = std::move(paths);
-    return ctx.ReplaceNodes(std::move(program), substitutions);
-}
-
 void TKikimrQueryContext::Reset() {
     FdwPlan.reset();
     FdwPlanProgram.Reset();
-    FdwTableKeys.clear();
     PrepareOnly = false;
     SuppressDdlChecks = false;
     StatsMode = EKikimrStatsMode::None;
@@ -405,7 +340,7 @@ void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& re
 
 void TKikimrTablesData::BindFdwSlots() {
     for (auto& [key, desc] : Tables) {
-        if (desc.Metadata) {
+        if (desc.Metadata && desc.Metadata->Name.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
             desc.Metadata->Name = ResolveFdwSlotPath(desc.Metadata->Name);
         }
     }
@@ -1013,6 +948,20 @@ void TableDescriptionToTableInfoImpl(const TKikimrTableDescription& desc, TYdbOp
                 ++back_inserter;
             }
         }
+    }
+}
+
+void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
+        TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx) {
+    auto ops = TableOperationsToProto(block.Operations(), ctx);
+    for (auto& op : ops) {
+        const auto& desc = tables.GetTable(cluster, op.GetTable());
+        const auto operation = static_cast<TYdbOperation>(op.GetOperation());
+        if (tables.HasFdwSlots()) {
+            op.SetTable(tables.ResolveFdwSlotPath(op.GetTable()));
+        }
+        *query.AddTableOps() = std::move(op);
+        TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());
     }
 }
 

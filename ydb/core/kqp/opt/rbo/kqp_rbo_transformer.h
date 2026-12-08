@@ -58,8 +58,6 @@ private:
 TAutoPtr<NYql::IGraphTransformer> CreateKqpRewriteSelectTransformer(const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx,
                                                              NYql::TTypeAnnotationContext& typeCtx);
 
-using TWrapRboOptimization = std::function<TAutoPtr<NYql::IGraphTransformer>(TAutoPtr<NYql::IGraphTransformer>)>;
-
 class TKqpNewRBOTransformer : public NYql::TGraphTransformerBase {
 public:
     TKqpNewRBOTransformer(TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& typeCtx, TAutoPtr<NYql::IGraphTransformer>&& rboTypeAnnTransformer,
@@ -69,15 +67,12 @@ public:
     NYql::IGraphTransformer::TStatus DoTransform(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) final;
     NThreading::TFuture<void> DoGetAsyncFuture(const NYql::TExprNode& input) final;
     TStatus DoApplyAsyncChanges(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) final;
-    TAutoPtr<NYql::IGraphTransformer> ExtractOptimization();
     void AddPlans(std::optional<NJson::TJsonValue> execPlan, std::optional<NJson::TJsonValue> explainPlan);
 
     void Rewind() override;
 
 private:
     TStatus RequestColumnStatistics(NYql::TExprContext& ctx);
-    bool SeparateOptimization = false;
-    TStatus Optimize(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx);
     TStatus ContinueOptimizations(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx);
     bool IsSuitableToRequestStatistics();
     void CollectTablesAndColumnsNames(NYql::TExprContext& ctx);
@@ -124,8 +119,7 @@ private:
 TAutoPtr<NYql::IGraphTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& typeCtx,
                                                        TAutoPtr<NYql::IGraphTransformer>&& rboTypeAnnTransformer, NYql::TKikimrTablesData& tables,
                                                        const TString& cluster, const TString& database, NActors::TActorSystem* actorSystem,
-                                                       const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx,
-                                                       TWrapRboOptimization wrapOptimization = {});
+                                                       const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx);
 
 class TKqpRBOCleanupTransformer : public NYql::TSyncTransformerBase {
 public:

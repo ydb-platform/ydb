@@ -72,15 +72,27 @@ struct TFdwTableSize {
     }
 };
 
+struct TFdwProgramPosition {
+    ui32 Anchor;
+    ui32 Row;
+    ui32 Column;
+    TString File;
+};
+
 struct TFdwGenericPlan {
     TFdwGenericPlanKey Key;
     TString Graph;
     TVector<TFdwTableSize> Sizes;
     TVector<ui32> PositionAnchors;
+    TVector<TFdwProgramPosition> EmbeddedPositions;
+    TString PhysicalQuery; // Serialized TKqpPhyQuery, with table references relative to the template.
     TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + Graph.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + PositionAnchors.size() * sizeof(ui32);
+        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + PositionAnchors.size() * sizeof(ui32);
+        for (const auto& pos : EmbeddedPositions) {
+            bytes += sizeof(pos) + pos.File.size();
+        }
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);
         }
@@ -100,6 +112,7 @@ struct TFdwPlanRequest {
     // Original last path component of each slot in the query template.
     TVector<TString> PoolNames;
     TVector<NYql::TPositionHandle> SourcePositions;
+    TVector<NYql::TPositionHandle> EmbeddedPositions;
     std::shared_ptr<const TFdwGenericPlan> Candidate;
     std::shared_ptr<const TFdwGenericPlan> Captured;
     bool Reused = false;

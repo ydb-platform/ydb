@@ -1,5 +1,7 @@
 #include <fmt/format.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
+#include <ydb/core/base/path.h>
 
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -50,6 +52,14 @@ static auto ExecuteQueryAndCheckResultSets(NYdb::NQuery::TQueryClient& db, const
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSets().size(), expectedResultSetsCount,
         prefix << "Expected " << expectedResultSetsCount << " result sets, got " << result.GetResultSets().size());
     return result;
+}
+
+static THashSet<TString> GetExplainTablePaths(const NJson::TJsonValue& plan) {
+    THashSet<TString> paths;
+    for (const auto& table : plan["tables"].GetArraySafe()) {
+        paths.insert(CanonizePath(table["name"].GetStringSafe()));
+    }
+    return paths;
 }
 
 Y_UNIT_TEST_SUITE(KqpQuery) {
@@ -472,7 +482,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
     Y_UNIT_TEST_TWIN(QueryCacheWithPoolTablePaths, NewRbo) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
-        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto client = kikimr.GetQueryClient();
@@ -529,14 +539,14 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 THashSet<TString> accessed;
                 for (const auto& phase : stats.query_phases()) {
                     for (const auto& table : phase.table_access()) {
-                        accessed.insert(table.name());
+                        accessed.insert(CanonizePath(table.name()));
                     }
                 }
                 THashSet<TString> expectedPaths;
                 for (const auto* name : tables) {
-                    expectedPaths.insert(TString("Root/_temp/") + name);
+                    expectedPaths.insert(TString("/Root/_temp/") + name);
                 }
-                UNIT_ASSERT_C(accessed == expectedPaths, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
             }
             if (hit) {
                 UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit == EHit::Exact, query);
@@ -569,6 +579,31 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(padding + single(poolD), EHit::GenericPlan, "[[44u]]", {poolD});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
+        // A whole executable can have multiple results reading the same table slot.
+        auto twoResults = [&](const char* table, bool hit, const char* expected) {
+            const TString path = TStringBuilder() << "`_temp/" << table << "`";
+            const TString sql = prelude + " SELECT v FROM " + path + "; SELECT v FROM " + path + " WHERE id = 1ul";
+            const auto before = hits->Val();
+            const auto result = session.ExecuteQuery(sql, tx).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
+            for (const auto& rows : result.GetResultSets()) {
+                CompareYsonUnordered(expected, FormatResultSetYson(rows), sql);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, hit ? 1 : 0, sql);
+        };
+        twoResults("_pool_1", false, "[[11u]]");
+        twoResults(poolC, true, "[[33u]]");
+
+        ddl("CREATE TABLE `/Root/_temp/_pool_301` (v Uint64 NOT NULL, id Uint64 NOT NULL, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/_pool_301` (id, v) VALUES (1ul, 301ul)");
+        twoResults("_pool_301", false, "[[301u]]");
+
+        auto qualified = [&](const char* table) -> TString {
+            return TStringBuilder() << prelude << " SELECT `_temp/" << table << "`.v AS value FROM `_temp/" << table << "`";
+        };
+        checkQuery(qualified("_pool_1"), EHit::Miss, "[[11u]]", {"_pool_1"});
+        checkQuery(qualified(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         auto otherPragma = single("_pool_2");
         SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
         checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"_pool_2"});
@@ -590,8 +625,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 }
             }
             UNIT_ASSERT_C(estimated, plan);
-            UNIT_ASSERT_C(explained.GetStats()->GetPlan()->find(poolC) != std::string::npos, plan);
-            UNIT_ASSERT_C(explained.GetStats()->GetPlan()->find("/_pool_1") == std::string::npos, plan);
+            const THashSet<TString> expectedPaths{TString("/Root/_temp/") + poolC};
+            UNIT_ASSERT_VALUES_EQUAL_C(GetExplainTablePaths(plan), expectedPaths, plan);
         }
         auto leftJoin = [&](const char* left, const char* right) -> TString {
             return TStringBuilder() << prelude << " SELECT l.v, COALESCE(r.v, 0ul) AS rv FROM `_temp/" << left
@@ -750,12 +785,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(readIndex("_pool_104"), std::nullopt, "[[1u;25u]]", {"_pool_104/by_v/indexImplTable"});
         checkQuery(single("_pool_105") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[35u]]", {"_pool_105"});
 
-        const auto beforeWrite = hits->Val();
         ddl("CREATE TABLE `/Root/_temp/copy` (v Uint64 NOT NULL, PRIMARY KEY (v))");
+        const auto beforeWrite = hits->Val();
         write("UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/_pool_1`");
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), beforeWrite);
         write(TStringBuilder() << "UPSERT INTO `/Root/_temp/copy` SELECT v FROM `/Root/_temp/" << poolC << "`");
-        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
         UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeWrite, 1);
+        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
         // Reuse the same pair of physical tables after updating the rows.
         write(R"(
             UPSERT INTO `/Root/_temp/_pool_1` (id, v) VALUES (1ul, 55ul);
@@ -768,7 +804,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
-        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -797,6 +833,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         select("_pool_1", 1);
         // An escaped name resolves to the same table and takes the ordinary compilation path.
         select(R"(_\x70ool_2)", 0);
+
+        // A generated slot must never make an unresolved SQL qualifier valid.
+        const auto invalid = session.ExecuteQuery("SELECT `/Root/_temp/__fdw_slot_0`.id FROM `/Root/_temp/_pool_1`", tx).GetValueSync();
+        UNIT_ASSERT(!invalid.IsSuccess());
     }
 
     // Queries over FDW pool tables compile as a template with slot names. The results, the
@@ -804,7 +844,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
     Y_UNIT_TEST_TWIN(FdwSlotCompilation, NewRbo) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
-        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -847,14 +887,14 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             THashSet<TString> accessed;
             for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
                 for (const auto& table : phase.table_access()) {
-                    accessed.insert(table.name());
+                    accessed.insert(CanonizePath(table.name()));
                 }
             }
             THashSet<TString> expectedPaths;
             for (const auto* name : tables) {
-                expectedPaths.insert(TString("Root/_temp/") + name);
+                expectedPaths.insert(TString("/Root/_temp/") + name);
             }
-            UNIT_ASSERT_C(accessed == expectedPaths, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
         };
         // Explicit alias, implicit alias with columns qualified by the table path, absolute path.
         check("SELECT t.v FROM `_temp/_pool_1` AS t", "[[11u]]", {"_pool_1"});
@@ -883,15 +923,26 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         // A pool path inside a literal is data, not a table.
         check("SELECT '_temp/_pool_1' AS s FROM `_temp/_pool_2` AS t", R"([["_temp/_pool_1"]])", {"_pool_2"});
         // Columns qualified by implicit aliases are named after the real tables.
-        {
-            const auto joined = session.ExecuteQuery(prelude + "SELECT `_temp/_pool_1`.v, `_temp/_pool_2`.v FROM `_temp/_pool_1` JOIN `_temp/_pool_2` ON `_temp/_pool_1`.id = `_temp/_pool_2`.id", tx).GetValueSync();
+        const auto counters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
+        const auto hits = counters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        UNIT_ASSERT(hits);
+        auto checkQualified = [&](const char* right, const char* expected, ui64 expectedHits) {
+            const TString name = TStringBuilder() << "_temp/" << right;
+            const auto sql = TStringBuilder() << prelude << "SELECT `_temp/_pool_1`.v, `" << name
+                << "`.v FROM `_temp/_pool_1` JOIN `" << name << "` ON `_temp/_pool_1`.id = `" << name << "`.id";
+            const auto before = hits->Val();
+            const auto joined = session.ExecuteQuery(sql, tx).GetValueSync();
             UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
-            CompareYsonUnordered("[[12u;22u]]", FormatResultSetYson(joined.GetResultSet(0)));
-            for (const auto& column : joined.GetResultSet(0).GetColumnsMeta()) {
-                const TString name(column.Name);
-                UNIT_ASSERT_C(name.Contains("_temp/_pool_") && !name.Contains("__fdw_slot"), name);
-            }
-        }
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, expectedHits, sql);
+            const auto rows = joined.GetResultSet(0);
+            CompareYsonUnordered(expected, FormatResultSetYson(rows), sql);
+            const auto& columns = rows.GetColumnsMeta();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "_temp/_pool_1.v");
+            UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, name + ".v");
+        };
+        checkQualified("_pool_2", "[[12u;22u]]", 0);
+        checkQualified(poolC, "[[12u;33u]]", 1);
         // DDL through the query service creates and drops the real table, not a slot.
         auto scheme = [&](const TString& sql) {
             const auto result = session.ExecuteQuery(prelude + sql, NQuery::TTxControl::NoTx()).GetValueSync();
@@ -917,7 +968,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
         UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetPlan());
         const TString plan = *explained.GetStats()->GetPlan();
-        UNIT_ASSERT_C(plan.find("/_temp/_pool_1") != std::string::npos && plan.find("/_temp/_pool_2") != std::string::npos, plan);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(plan, &json, true);
+        const THashSet<TString> expectedPaths{"/Root/_temp/_pool_1", "/Root/_temp/_pool_2"};
+        UNIT_ASSERT_VALUES_EQUAL_C(GetExplainTablePaths(json), expectedPaths, plan);
         UNIT_ASSERT_C(plan.find("__fdw_slot") == std::string::npos, plan);
 
         // A failing template is recompiled from the original text, so the error names the real table.

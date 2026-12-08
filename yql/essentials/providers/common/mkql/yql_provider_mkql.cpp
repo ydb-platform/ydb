@@ -1449,19 +1449,19 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
     AddCallable("Unwrap", [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto opt = MkqlBuildExpr(node.Head(), ctx);
         const auto message = node.ChildrenSize() > 1 ? MkqlBuildExpr(node.Tail(), ctx) : ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>("");
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.Unwrap(opt, message, pos.File, pos.Row, pos.Column);
     });
 
     AddCallable("ToDynamicLinear", [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto input = MkqlBuildExpr(node.Head(), ctx);
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.ToDynamicLinear(input, pos.File, pos.Row, pos.Column);
     });
 
     AddCallable("FromDynamicLinear", [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto input = MkqlBuildExpr(node.Head(), ctx);
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.FromDynamicLinear(input, pos.File, pos.Row, pos.Column);
     });
 
@@ -2271,14 +2271,14 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
         const auto value = MkqlBuildExpr(node.Head(), ctx);
         const auto predicate = MkqlBuildExpr(*node.Child(1), ctx);
         const auto message = node.ChildrenSize() > 2 ? MkqlBuildExpr(node.Tail(), ctx) : ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>("");
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.Ensure(value, predicate, message, pos.File, pos.Row, pos.Column);
     });
 
     AddCallable("Replicate", [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto value = MkqlBuildExpr(node.Head(), ctx);
         const auto count = MkqlBuildExpr(*node.Child(1), ctx);
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.Replicate(value, count, pos.File, pos.Row, pos.Column);
     });
 
@@ -2356,7 +2356,7 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
         const auto yson = WriteTypeToYson(type);
         const auto& args = GetAllArguments(node, ctx);
         const auto retType = ctx.BuildType(node, *node.GetTypeAnn());
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         TCallableBuilder call(ctx.ProgramBuilder.GetTypeEnvironment(), node.Content(), retType);
         call.Add(ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>(pos.File));
         call.Add(ctx.ProgramBuilder.NewDataLiteral(pos.Row));
@@ -2430,7 +2430,7 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
                 }, [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto& args = GetAllArguments(node, ctx);
         const auto retType = ctx.BuildType(node, *node.GetTypeAnn());
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         TCallableBuilder call(ctx.ProgramBuilder.GetTypeEnvironment(), node.Content(), retType);
         call.Add(ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>(pos.File));
         call.Add(ctx.ProgramBuilder.NewDataLiteral(pos.Row));
@@ -2446,7 +2446,7 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
     AddCallable("LambdaCode", [](const TExprNode& node, TMkqlBuildContext& ctx) {
         const auto lambda = node.Child(node.ChildrenSize() - 1);
         const auto retType = ctx.BuildType(node, *node.GetTypeAnn());
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         TCallableBuilder call(ctx.ProgramBuilder.GetTypeEnvironment(), node.Content(), retType);
         call.Add(ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>(pos.File));
         call.Add(ctx.ProgramBuilder.NewDataLiteral(pos.Row));
@@ -2711,7 +2711,7 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
         const auto userType = ctx.BuildType(*node.Child(2), *node.Child(2)->GetTypeAnn());
         const auto typeConfig = node.Child(3)->Content();
         const auto callableType = ctx.BuildType(node, *node.GetTypeAnn());
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.TypedUdf(function, callableType, runConfig, userType, typeConfig,
                                            pos.File, pos.Row, pos.Column);
     });
@@ -2728,20 +2728,20 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
         const auto typeNode = node.Child(2);
         const auto funcType = ctx.BuildType(*typeNode, *typeNode->GetTypeAnn());
         const auto script = MkqlBuildExpr(*node.Child(3), ctx);
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         return ctx.ProgramBuilder.ScriptUdf(node.Head().Content(), funcName, funcType, script,
                                             pos.File, pos.Row, pos.Column);
     });
 
     AddCallable("Apply", [](const TExprNode& node, TMkqlBuildContext& ctx) {
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         const auto callable = MkqlBuildExpr(node.Head(), ctx);
         const auto& args = GetArgumentsFrom<1U>(node, ctx);
         return ctx.ProgramBuilder.Apply(callable, args, pos.File, pos.Row, pos.Column);
     });
 
     AddCallable("NamedApply", [](const TExprNode& node, TMkqlBuildContext& ctx) {
-        const auto pos = ctx.ExprCtx.GetPosition(node.Pos());
+        const auto pos = ctx.GetProgramPosition(node.Pos());
         const auto callable = MkqlBuildExpr(node.Head(), ctx);
         const auto positionalArgs = MkqlBuildExpr(*node.Child(1), ctx);
         const auto namedArgs = MkqlBuildExpr(*node.Child(2), ctx);

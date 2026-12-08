@@ -202,7 +202,7 @@ private:
             return TStatus::Error;
         }
 
-        return HandleKey(cluster, key, node.TableKey().Ref(), sysViewRewritten);
+        return HandleKey(cluster, key, sysViewRewritten);
     }
 
     TStatus HandleRead(TExprBase node, TExprNode::TPtr& output, TExprContext& ctx) override {
@@ -230,7 +230,7 @@ private:
             return TStatus::Repeat;
         }
 
-        return HandleKey(cluster, key, *node.Ref().Child(2), sysViewRewritten);
+        return HandleKey(cluster, key, sysViewRewritten);
     }
 
     TStatus HandleLength(TExprBase node, TExprContext& ctx) override {
@@ -246,11 +246,7 @@ private:
     }
 
 private:
-    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, const TExprNode& keyNode, bool sysViewRewritten) {
-        auto& query = SessionCtx->Query();
-        if (query.FdwPlanProgram && key.GetKeyType() == TKikimrKey::Type::Table && !sysViewRewritten) {
-            RecordFdwTableKey(query, keyNode, key.GetTablePath());
-        }
+    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten) {
         switch (key.GetKeyType()) {
             case TKikimrKey::Type::Database:
                 return TStatus::Ok;

@@ -458,7 +458,7 @@ TMaybe<TRuntimeNode> TryWrapWithParser(const TDqSourceWrapBase& wrapper, NCommon
         ctx.ProgramBuilder);
 
     const auto& settings = GetSettings(wrapper.Settings().Cast().Ref());
-    TPosition pos = ctx.ExprCtx.GetPosition(wrapper.Pos());
+    TPosition pos = ctx.GetProgramPosition(wrapper.Pos());
 
     return BuildParseCall(
         pos,

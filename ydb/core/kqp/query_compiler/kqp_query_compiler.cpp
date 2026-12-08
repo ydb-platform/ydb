@@ -858,17 +858,7 @@ public:
                     }
                 }
             }
-
-            auto ops = TableOperationsToProto(queryBlock.Operations(), ctx);
-            for (auto& op : ops) {
-                const auto tableName = op.GetTable();
-                auto operation = static_cast<TYdbOperation>(op.GetOperation());
-
-                *queryProto.AddTableOps() = std::move(op);
-
-                const auto& desc = TablesData->GetTable(Cluster, tableName);
-                TableDescriptionToTableInfo(desc, operation, *queryProto.MutableTableInfos());
-            }
+            FillQueryTableAccess(queryBlock, Cluster, *TablesData, queryProto, ctx);
         }
 
         THashSet<std::pair<ui32, ui32>> shouldCreateChannel;
@@ -1221,7 +1211,7 @@ private:
         auto paramsType = CollectParameters(stage, ctx);
         NDq::TSpillingSettings spillingSettings{Config->GetEnabledSpillingNodes()};
         auto programBytecode = NDq::BuildProgram(stage.Program(), *paramsType, *KqlCompiler, TypeEnv, FuncRegistry,
-            ctx, {}, spillingSettings);
+            ctx, {}, spillingSettings, OptimizeCtx.QueryCtx->FdwPlan ? &OptimizeCtx.QueryCtx->FdwPlan->EmbeddedPositions : nullptr);
         if (FindNode(stage.Program().Ptr(), [](const TExprNode::TPtr& node) {
             return node->IsCallable("Udf") && node->ChildrenSize() && node->Head().Content() == "Knn.ApplyRemoteEmbedder";
         })) {

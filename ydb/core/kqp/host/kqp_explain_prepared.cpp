@@ -70,6 +70,29 @@ public:
         SetPlans(input, query, TKqpPhysicalQuery(TransformCtx->ExplainTransformerInput), TKqpPhysicalQuery(input), std::move(TxResults), 
             ctx, Gateway->GetDatabase(), Cluster, TransformCtx->Tables, TransformCtx->Config, TypeCtx, OptimizeCtx);
 
+        if (const auto& fdw = TransformCtx->QueryCtx->FdwPlan) {
+            // ColumnHints and ItemType describe the compiled row layout. Only public
+            // result names and diagnostic text use the current request's table names.
+            const auto render = [&](TString* text) {
+                if (text->Contains(FdwSlotPrefix)) {
+                    *text = ReplaceFdwSlots(*text, fdw->PoolNames);
+                }
+            };
+            for (auto& binding : *query.MutableResultBindings()) {
+                for (auto& column : *binding.MutableResultSetMeta()->Mutablecolumns()) {
+                    render(column.Mutablename());
+                }
+            }
+            render(query.MutableQueryAst());
+            render(query.MutableQueryPlan());
+            for (auto& tx : *query.MutableTransactions()) {
+                render(tx.MutablePlan());
+                for (auto& stage : *tx.MutableStages()) {
+                    render(stage.MutableProgramAst());
+                }
+            }
+        }
+
         return TStatus::Ok;
     }
 

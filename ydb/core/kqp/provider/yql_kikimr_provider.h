@@ -145,7 +145,6 @@ struct TKikimrQueryContext : TThrRefBase {
 
     std::shared_ptr<NKikimr::NKqp::TFdwPlanRequest> FdwPlan;
     TExprNode::TPtr FdwPlanProgram;
-    THashMap<ui64, TString> FdwTableKeys;
     bool PrepareOnly = false;
 
     /*

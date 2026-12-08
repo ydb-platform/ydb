@@ -114,7 +114,18 @@ TKqpPhyTxHolder::TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPrepar
         //Hack to prevent data race. Side effect of IsPresortSupported - fill cached value.
         //So no more concurent write subsequently
         result.MkqlItemType->IsPresortSupported();
+        // Final results use the public schema for display names. Values are still
+        // decoded using the physical member order, including for queries without hints.
+        const auto& query = pq->GetPhysicalQuery();
+        if (txResult.HasQueryResultIndex() && txResult.GetQueryResultIndex() < query.ResultBindingsSize()) {
+            const auto& meta = query.GetResultBindings(txResult.GetQueryResultIndex()).GetResultSetMeta();
+            result.ColumnHints.reserve(meta.columns_size());
+            for (const auto& column : meta.columns()) {
+                result.ColumnHints.push_back(column.name());
+            }
+        }
         if (txResult.ColumnHintsSize() > 0) {
+            const bool usePhysicalNames = result.ColumnHints.empty();
             result.ColumnOrder.reserve(txResult.GetColumnHints().size());
             auto* structType = static_cast<NKikimr::NMiniKQL::TStructType*>(result.MkqlItemType);
             THashMap<TString, ui32> memberIndices;
@@ -129,7 +140,9 @@ TKqpPhyTxHolder::TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPrepar
                 auto it = memberIndices.find(phy_name);
                 YQL_ENSURE(it != memberIndices.end(), "undetermined column name: " << name);
                 result.ColumnOrder.push_back(it->second);
-                result.ColumnHints.push_back(name);
+                if (usePhysicalNames) {
+                    result.ColumnHints.push_back(name);
+                }
             }
         }
     }

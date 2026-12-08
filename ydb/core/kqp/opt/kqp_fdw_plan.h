@@ -8,14 +8,13 @@ struct TKqlTransformContext;
 
 bool BuildFdwPlanKey(NYql::TKikimrQueryContext& query, const NYql::NNodes::TKiDataQueryBlocks& blocks, NYql::TExprContext& ctx);
 
-// Switches the compiled query from FDW slot names to the real pool tables: renames the loaded
-// metadata and every atom that spells a slot path. Runs once before the physical build.
+// Bind storage operands before the physical build. Row member names remain stable across tables.
 TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(
-    TIntrusivePtr<NYql::TKikimrSessionContext> session, TKqlTransformContext* newRbo = nullptr);
+    TIntrusivePtr<NYql::TKikimrSessionContext> session);
 
-TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(
-    TAutoPtr<NYql::IGraphTransformer> optimizer, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
+TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(
+    TAutoPtr<NYql::IGraphTransformer> prepare, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
     TIntrusivePtr<NYql::TKikimrSessionContext> session, const TString& cluster, NYql::TTypeAnnotationContext& types,
-    TKqlTransformContext* newRbo = nullptr);
+    TKqlTransformContext& transform, bool newRbo);
 
 }

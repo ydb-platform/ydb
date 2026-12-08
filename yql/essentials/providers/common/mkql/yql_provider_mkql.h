@@ -25,6 +25,16 @@ struct TMkqlBuildContext {
     const ui64 LambdaId = 0ULL;
     NKikimr::NMiniKQL::TRuntimeNode Parameters;
 
+    // Source locations embedded in executable literals must match when bytecode is reused.
+    TVector<TPositionHandle>* EmbeddedPositions = nullptr;
+
+    const TPosition& GetProgramPosition(TPositionHandle pos) const {
+        if (EmbeddedPositions) {
+            EmbeddedPositions->push_back(pos);
+        }
+        return ExprCtx.GetPosition(pos);
+    }
+
     TMkqlBuildContext(const IMkqlCallableCompiler& mkqlCompiler, NKikimr::NMiniKQL::TProgramBuilder& builder, TExprContext& exprCtx, ui64 lambdaId = 0ULL, TArgumentsMap&& args = {}, TMemoizedTypesMap* typeMemoization = nullptr)
         : MkqlCompiler(mkqlCompiler)
         , ProgramBuilder(builder)
@@ -45,6 +55,7 @@ struct TMkqlBuildContext {
         , Level(parent.Level + 1U)
         , LambdaId(lambdaId)
         , Parameters(parent.Parameters)
+        , EmbeddedPositions(parent.EmbeddedPositions)
     {
     }
 

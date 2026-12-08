@@ -1,0 +1,256 @@
+#include <ydb/core/client/server/msgbus_server_pq_metacache.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
+#include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/grpc/draft/ydb_persqueue_v1.grpc.pb.h>
+#include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
+#include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/test_server.h>
+#include <ydb/services/deprecated/persqueue_v0/api/grpc/persqueue.grpc.pb.h>
+#include <ydb/services/deprecated/persqueue_v0/persqueue.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <chrono>
+#include <type_traits>
+
+namespace NKikimr::NPersQueueTests {
+namespace {
+
+enum class EWriteProtocol { PQv0, PQv1, Topic };
+
+class TAccountWeightsEnv {
+public:
+    ::NPersQueue::TTestServer Server{false};
+    TPortManager PortManager;
+    const ui16 PqV0Port = PortManager.GetPort();
+    NYdbGrpc::TGRpcServer PqV0Server{NYdbGrpc::TServerOptions().SetHost("localhost").SetPort(PqV0Port)};
+
+    explicit TAccountWeightsEnv(bool pqv0) {
+        Server.ServerSettings.PQConfig.SetClustersUpdateTimeoutSec(1);
+        Server.StartServer();
+        if (pqv0) {
+            PqV0Server.AddService(new NGRpcService::TGRpcPersQueueService(
+                Server.CleverServer->GetRuntime()->GetActorSystem(0),
+                MakeIntrusive<::NMonitoring::TDynamicCounters>(),
+                NMsgBusProxy::CreatePersQueueMetaCacheV2Id()));
+            PqV0Server.Start();
+        }
+        for (const auto* account : {"blocked", "allowed", "missing"}) {
+            Server.AnnoyingClient->CreateTopic(TStringBuilder() << "rt3.dc1--" << account << "--topic", 1);
+            Server.WaitInit(TStringBuilder() << account << "/topic");
+        }
+        Server.AnnoyingClient->RunYqlSchemeQuery(
+            "CREATE TABLE `/Root/PQ/Config/V2/Account` ("
+            "name Utf8, readClusters Utf8, writeClusters Utf8, writeWeights Utf8, version Int64, PRIMARY KEY (name));");
+        auto& runtime = *Server.CleverServer->GetRuntime();
+        Edge = runtime.AllocateEdgeActor();
+        runtime.Send(new NActors::IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), Edge,
+            new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+    }
+
+    ~TAccountWeightsEnv() {
+        PqV0Server.Stop();
+    }
+
+    void SetWeights(const TString& account, const TString& weights, i64 version) {
+        Server.AnnoyingClient->RunYqlDataQuery(TStringBuilder()
+            << "UPSERT INTO `/Root/PQ/Config/V2/Account` (name, readClusters, writeClusters, writeWeights, version) "
+            << "VALUES (\"" << account << "\", \"dc1,dc2\", \"dc1,dc2\", \"" << weights << "\", " << version << ");");
+    }
+
+    void WaitForVersion(const TString& account, i64 version) {
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        auto& runtime = *Server.CleverServer->GetRuntime();
+        while (TInstant::Now() < deadline) {
+            auto ev = runtime.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>(
+                Edge, deadline - TInstant::Now());
+            UNIT_ASSERT_C(ev, "Timed out waiting for account weights");
+            const auto& accounts = ev->Get()->ClustersList->Accounts;
+            const auto it = accounts.find(account);
+            if (it != accounts.end() && it->second.Version == version) {
+                return;
+            }
+        }
+        UNIT_FAIL("Account weights were not refreshed");
+    }
+
+    std::shared_ptr<grpc::Channel> Channel(EWriteProtocol protocol) const {
+        const auto port = protocol == EWriteProtocol::PQv0 ? PqV0Port : Server.GrpcPort;
+        return grpc::CreateChannel("localhost:" + ToString(port), grpc::InsecureChannelCredentials());
+    }
+
+private:
+    NActors::TActorId Edge;
+};
+
+template <EWriteProtocol Protocol>
+class TAccountWriteSession {
+    using TRequest = std::conditional_t<Protocol == EWriteProtocol::PQv0, ::NPersQueue::WriteRequest,
+        std::conditional_t<Protocol == EWriteProtocol::PQv1, Ydb::PersQueue::V1::StreamingWriteClientMessage,
+            Ydb::Topic::StreamWriteMessage::FromClient>>;
+    using TResponse = std::conditional_t<Protocol == EWriteProtocol::PQv0, ::NPersQueue::WriteResponse,
+        std::conditional_t<Protocol == EWriteProtocol::PQv1, Ydb::PersQueue::V1::StreamingWriteServerMessage,
+            Ydb::Topic::StreamWriteMessage::FromServer>>;
+
+public:
+    TAccountWriteSession(TAccountWeightsEnv& env, const TString& account, const TString& producer) {
+        Context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
+        const auto channel = env.Channel(Protocol);
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            Stream = ::NPersQueue::PersQueueService::NewStub(channel)->WriteSession(&Context);
+        } else if constexpr (Protocol == EWriteProtocol::PQv1) {
+            Stream = Ydb::PersQueue::V1::PersQueueService::NewStub(channel)->StreamingWrite(&Context);
+        } else {
+            Stream = Ydb::Topic::V1::TopicService::NewStub(channel)->StreamWrite(&Context);
+        }
+        TRequest request;
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            auto* init = request.mutable_init();
+            init->set_topic(account + "/topic");
+            init->set_source_id(producer);
+            // NGRpcProxy::MAGIC_COOKIE_VALUE: bypass ChooseProxy in this test.
+            init->set_proxy_cookie(123456789);
+        } else {
+            auto* init = request.mutable_init_request();
+            init->set_message_group_id(producer);
+            if constexpr (Protocol == EWriteProtocol::Topic) {
+                init->set_path(account + "/topic");
+                init->set_producer_id(producer);
+            } else {
+                init->set_topic(account + "/topic");
+            }
+        }
+        UNIT_ASSERT(Stream->Write(request));
+        TResponse response;
+        UNIT_ASSERT(Stream->Read(&response));
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            UNIT_ASSERT_C(response.has_init(), response.ShortDebugString());
+        } else {
+            UNIT_ASSERT_C(response.has_init_response(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    ~TAccountWriteSession() {
+        Context.TryCancel();
+    }
+
+    void Write() {
+        TRequest request;
+        const TString data = "account weight test";
+        const ui64 seqNo = ++SeqNo;
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            auto* message = request.mutable_data();
+            message->set_seq_no(seqNo);
+            message->set_data(data);
+            message->set_uncompressed_size(data.size());
+            message->set_create_time_ms(TInstant::Now().MilliSeconds());
+        } else if constexpr (Protocol == EWriteProtocol::Topic) {
+            auto* write = request.mutable_write_request();
+            write->set_codec(Ydb::Topic::CODEC_RAW);
+            auto* message = write->add_messages();
+            message->set_seq_no(seqNo);
+            message->set_data(data);
+            message->set_uncompressed_size(data.size());
+        } else {
+            auto* write = request.mutable_write_request();
+            write->add_sequence_numbers(seqNo);
+            write->add_message_sizes(data.size());
+            write->add_created_at_ms(TInstant::Now().MilliSeconds());
+            write->add_sent_at_ms(TInstant::Now().MilliSeconds());
+            write->add_blocks_offsets(0);
+            write->add_blocks_part_numbers(0);
+            write->add_blocks_message_counts(1);
+            write->add_blocks_uncompressed_sizes(data.size());
+            write->add_blocks_headers(TString(1, '\0'));
+            write->add_blocks_data(data);
+        }
+        UNIT_ASSERT(Stream->Write(request));
+        TResponse response;
+        UNIT_ASSERT(Stream->Read(&response));
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            UNIT_ASSERT_C(response.has_ack(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.ack().seq_no(), seqNo);
+        } else if constexpr (Protocol == EWriteProtocol::PQv1) {
+            UNIT_ASSERT_C(response.has_batch_write_response(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(response.batch_write_response().sequence_numbers(0), seqNo);
+        } else {
+            UNIT_ASSERT_C(response.has_write_response(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(response.write_response().acks(0).seq_no(), seqNo);
+        }
+    }
+
+    void ExpectDisabled() {
+        TResponse response;
+        UNIT_ASSERT_C(Stream->Read(&response), "Session did not report account disabling");
+        if constexpr (Protocol == EWriteProtocol::PQv0) {
+            UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()),
+                static_cast<int>(::NPersQueue::NErrorCode::CLUSTER_DISABLED));
+            UNIT_ASSERT_STRING_CONTAINS(response.error().description(), "account disabled");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::UNAVAILABLE, response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.issues_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(response.issues(0).issue_code(),
+                static_cast<ui32>(Ydb::PersQueue::ErrorCode::CLUSTER_DISABLED));
+            UNIT_ASSERT_STRING_CONTAINS(response.issues(0).message(), "account disabled");
+        }
+        UNIT_ASSERT(!Stream->Read(&response));
+        UNIT_ASSERT(Stream->Finish().ok());
+    }
+
+private:
+    grpc::ClientContext Context;
+    std::unique_ptr<grpc::ClientReaderWriter<TRequest, TResponse>> Stream;
+    ui64 SeqNo = 0;
+};
+
+template <EWriteProtocol Protocol>
+void CheckAccountWriteWeights(const TString& disabledWeight) {
+    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0);
+    env.SetWeights("blocked", "dc1:10", 1);
+    env.SetWeights("allowed", "dc1:10,dc2:disabled", 1);
+    // Missing local weight must not disable writes, even when the remote cluster is disabled.
+    env.SetWeights("missing", "dc2:disabled", 1);
+    env.WaitForVersion("missing", 1);
+
+    TAccountWriteSession<Protocol> blocked(env, "blocked", "blocked-producer");
+    TAccountWriteSession<Protocol> allowed(env, "allowed", "allowed-producer");
+    TAccountWriteSession<Protocol> missing(env, "missing", "missing-producer");
+    blocked.Write();
+    allowed.Write();
+    missing.Write();
+
+    env.SetWeights("blocked", "dc1:" + disabledWeight + ",dc2:10", 2);
+    blocked.ExpectDisabled();
+    allowed.Write();
+    missing.Write();
+
+    // Re-enable one account and disable another. The latter's closure ensures that
+    // the write service processed an update before we check the recovered session.
+    env.SetWeights("blocked", "dc1:10", 3);
+    env.SetWeights("allowed", "dc1:" + disabledWeight, 2);
+    allowed.ExpectDisabled();
+    TAccountWriteSession<Protocol> recovered(env, "blocked", "recovered-producer");
+    recovered.Write();
+    missing.Write();
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
+    Y_UNIT_TEST_TWIN(PQv0, disabledMarker) {
+        CheckAccountWriteWeights<EWriteProtocol::PQv0>(disabledMarker ? "disabled" : "0");
+    }
+
+    Y_UNIT_TEST_TWIN(PQv1, disabledMarker) {
+        CheckAccountWriteWeights<EWriteProtocol::PQv1>(disabledMarker ? "disabled" : "0");
+    }
+
+    Y_UNIT_TEST_TWIN(Topic, disabledMarker) {
+        CheckAccountWriteWeights<EWriteProtocol::Topic>(disabledMarker ? "disabled" : "0");
+    }
+}
+
+} // namespace NKikimr::NPersQueueTests

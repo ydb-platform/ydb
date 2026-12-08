@@ -38,7 +38,26 @@ Y_UNIT_TEST_SUITE(TClusterSelectTest) {
         // Malformed pairs are skipped, the rest is kept.
         UNIT_ASSERT(ParseClusterWeightsCsv("klg,sas:4,:5,vla:,myt:x,iva:-1,man:1:2")
             == (TWeights{{"sas", 4}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,klg:3") == (TWeights{{"klg", 3}}));
+    }
+
+    Y_UNIT_TEST(ParseClusterWeightsCsvDisabled) {
+        using TWeights = absl::flat_hash_map<TString, ui64>;
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:disabled,sas:4") == (TWeights{{"klg", 0}, {"sas", 4}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:0,sas:disabled") == (TWeights{{"klg", 0}, {"sas", 0}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv(":disabled,klg:disabled:4,sas:4") == (TWeights{{"sas", 4}}));
+    }
+
+    Y_UNIT_TEST(ParseClusterWeightsCsvDisabledOverridesNumericWeight) {
+        using TWeights = absl::flat_hash_map<TString, ui64>;
+        for (const auto* csv : {"klg:2,klg:disabled", "klg:disabled,klg:2",
+                                "klg:2,klg:disabled,klg:3", "klg:disabled,klg:disabled"}) {
+            UNIT_ASSERT_C(ParseClusterWeightsCsv(csv) == (TWeights{{"klg", 0}}), csv);
+        }
+    }
+
+    Y_UNIT_TEST(ParseClusterWeightsCsvDisabledWithWhitespace) {
+        using TWeights = absl::flat_hash_map<TString, ui64>;
+        UNIT_ASSERT(ParseClusterWeightsCsv(" klg : disabled , sas : 4 ") == (TWeights{{"klg", 0}, {"sas", 4}}));
     }
 
     static TClustersList::TCluster MakeCluster(const TString& name, bool fnx) {

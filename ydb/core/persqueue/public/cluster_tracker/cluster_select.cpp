@@ -101,8 +101,9 @@ absl::flat_hash_map<TString, ui64> ParseClusterWeightsCsv(TStringBuf csv) {
             continue;
         }
         const TString cluster = StripString(TString(name));
+        value = StripString(value);
         ui64 weight = 0;
-        if (cluster.empty() || !TryFromString(StripString(value), weight) || weights.contains(cluster)) {
+        if (cluster.empty() || !TryFromString(value, weight) || weights.contains(cluster)) {
             if (!cluster.empty() && value == "disabled") {
                 weights[cluster] = 0;
             }

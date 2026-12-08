@@ -5,8 +5,11 @@
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/change_exchange/cdc_compression.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <contrib/libs/zstd/include/zstd.h>
 
 #include <util/generic/algorithm.h>
 
@@ -243,6 +246,12 @@ public:
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
             break;
+        case NKikimrSchemeOp::ECdcStreamFormatBinary:
+            if (!AppData()->FeatureFlags.GetEnableBinaryChangefeedForAsyncReplication()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "BINARY format is not supported yet");
+                return result;
+            }
+            break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
@@ -279,14 +288,19 @@ public:
         case NKikimrSchemeOp::ECdcStreamCompressionZstd:
             if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression is supported only for JSON changefeed formats");
+                    "ZSTD compression is not supported for the PROTO changefeed format");
                 return result;
             }
-            if (streamDesc.HasCompressionLevel()
-                    && (streamDesc.GetCompressionLevel() < 1 || streamDesc.GetCompressionLevel() > 22)) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression level must be in range [1, 22]");
-                return result;
+            if (streamDesc.HasCompressionLevel()) {
+                const i32 level = streamDesc.GetCompressionLevel();
+                // -1 is the fast CDC default and must round-trip. Other explicit levels stay in [1, ZSTD_maxCLevel()].
+                const int maxLevel = ZSTD_maxCLevel();
+                if (level != NChangeExchange::DefaultCdcZstdCompressionLevel && (level < 1 || level > maxLevel)) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                        << "ZSTD compression level must be " << NChangeExchange::DefaultCdcZstdCompressionLevel
+                        << " or in range [1, " << maxLevel << "]");
+                    return result;
+                }
             }
             break;
         default:
@@ -316,6 +330,7 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -328,6 +343,7 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -339,6 +355,7 @@ public:
         if (streamDesc.GetSchemaChanges()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,

@@ -3280,6 +3280,8 @@ private:
                 "initial_scan",
                 "bootstrap",
                 "availability_period",
+                "format",
+                "compression",
             };
             settings.insert(begin(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS), end(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS));
             return settings;

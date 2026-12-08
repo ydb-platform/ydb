@@ -216,6 +216,17 @@ Y_UNIT_TEST_SUITE(ValidationTests) {
             basic.set_check_value_range_4(5);
         }
 
+        // value: == -1 || [1; 22]
+        {
+            basic.set_check_value_or(0);
+            Validate(basic, "value is not == -1 || [1; 22]");
+            basic.set_check_value_or(23);
+            Validate(basic, "value is not == -1 || [1; 22]");
+            basic.set_check_value_or(-1);
+            UNIT_ASSERT(Validate(basic));
+            basic.set_check_value_or(22);
+        }
+
         UNIT_ASSERT(Validate(basic));
     }
 

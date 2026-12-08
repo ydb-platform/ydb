@@ -159,6 +159,34 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         return result;
     }
 
+    Y_UNIT_TEST(ChangefeedZstdFastDefaultLevel) {
+        Ydb::Table::Changefeed changefeed;
+        changefeed.mutable_compression()->mutable_zstd()->set_level(-1);
+        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
+        const auto& stream = result.GetCreateCdcStream().GetStreamDescription();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(stream.GetCompression()),
+            static_cast<int>(NKikimrSchemeOp::ECdcStreamCompressionZstd));
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetCompressionLevel(), -1);
+    }
+
+    Y_UNIT_TEST(ChangefeedZstdZeroLevelRejected) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        changefeed.mutable_compression()->mutable_zstd()->set_level(0);
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "must be -1 or in range");
+    }
+
     Y_UNIT_TEST(ChangefeedTopicMaxDefaultsToMin) {
         Ydb::Table::Changefeed changefeed;
         auto& settings = *changefeed.mutable_topic_partitioning_settings();

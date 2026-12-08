@@ -74,7 +74,8 @@ public:
         friend TReaderMetrics;
 
         // Export thread. Publishes what was recorded before the pass reached the node. Returns false
-        // while a part of that is unpublished; a node that leaves later values behind marks itself.
+        // while a part of that is unpublished; a node that leaves later values behind marks itself, and so
+        // does a node whose registry call failed.
         // `final`: the node will not be published again once this succeeds. A value that was never
         // published is dropped; a published one is brought back to zero, and the node returns false
         // until that succeeded. When the driver stops under a live reader, hooks can still run
@@ -86,7 +87,6 @@ public:
         virtual void Release() noexcept = 0;
 
         std::atomic<bool> Dirty = false;
-        bool RegistrationFailed = false; // export thread: a registration threw during the current visit
         TNode* NextDirty = nullptr; // link in Owner's stack of marked nodes
         TNode* NextNode = nullptr; // link in Owner's list of all nodes; fixed once the node is listed
     };

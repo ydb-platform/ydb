@@ -208,7 +208,7 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
             return false;
         }
         if (!gauge.Instrument) {
-            gauge.Refused = true; // null: the registry does not provide this gauge
+            gauge.Refused = true;
             return true;
         }
     }

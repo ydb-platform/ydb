@@ -213,6 +213,8 @@ public:
 
     // Reader threads, under the session lock.
     void ResetPartitionAssignments() noexcept;
+    // Reader threads, under the session lock, when the session aborts: nothing stays assigned or buffered.
+    void ResetOnAbort() noexcept;
 
     TReaderBufferMetrics& GetBufferMetrics() noexcept {
         return *Buffer;

@@ -2200,8 +2200,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
     if (!Aborting) {
         Aborting = true;
         if (ReaderMetrics) {
-            ReaderMetrics->ResetPartitionAssignments();
-            ReaderMetrics->GetBufferMetrics().Clear();
+            ReaderMetrics->ResetOnAbort();
         }
         CallCloseCallbackImpl(deferred);
 
@@ -3105,8 +3104,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
-                ReleaseHandledBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
+                OnHandlerStart<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
@@ -3118,8 +3116,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
-                ReleaseHandledBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
+                OnHandlerStart<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             typename TParent::TEvent event(std::move(data));
 

@@ -165,10 +165,12 @@ void ReleaseLocalBufferOf(const TStreamPtr& stream, const TAccumulator& accumula
     }
 }
 
-// Handler thread, as the handler starts. TStream is TPartitionStreamImpl<false>, named by the caller because this
-// header cannot name it.
+// Handler thread, as the handler starts: the event is delivered, and the responses it took leave the buffer.
+// TStream is TPartitionStreamImpl<false>, named by the caller because this header cannot name it, and
+// CountDeliveredMessages (read_session_impl.ipp) is found by argument-dependent lookup where this is instantiated.
 template <class TStream, class TEvent, class TAccumulator>
-void ReleaseHandledBuffer(const TEvent& event, const TAccumulator& accumulator) noexcept {
+void OnHandlerStart(const TEvent& event, const TAccumulator& accumulator) noexcept {
+    CountDeliveredMessages(event);
     ReleaseLocalBufferOf(&static_cast<const TStream&>(*event.GetPartitionSession()), accumulator,
         [&event](const auto& release) { release(event); });
 }

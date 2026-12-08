@@ -237,6 +237,11 @@ void TReaderMetrics::ResetPartitionAssignments() noexcept {
     }
 }
 
+void TReaderMetrics::ResetOnAbort() noexcept {
+    ResetPartitionAssignments();
+    Buffer->Clear();
+}
+
 void TReaderMetrics::AddNode(TNode& node) noexcept {
     node.NextNode = Nodes.load();
     while (!Nodes.compare_exchange_weak(node.NextNode, &node)) {

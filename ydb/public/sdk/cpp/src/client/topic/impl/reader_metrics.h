@@ -109,11 +109,6 @@ public:
             }
         }
 
-        // Export thread. The registry does not provide this counter.
-        bool IsRefused() const noexcept {
-            return Refused;
-        }
-
     private:
         friend class TNode;
 
@@ -173,7 +168,6 @@ private:
         }
 
         TCounter Bytes{*this};
-        std::atomic<bool> Disabled = false; // set by the export thread when Bytes is refused
 
     private:
         bool Export(size_t& budget, bool final) override;

@@ -108,7 +108,7 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
 }
 
 void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {
-    if (bytes > 0 && !ReceivedBytes.Disabled.load(std::memory_order_relaxed)) {
+    if (bytes > 0) {
         ReceivedBytes.Bytes.Add(static_cast<std::uint64_t>(bytes));
     }
 }
@@ -229,13 +229,9 @@ void TReaderMetrics::TTopic::Release() noexcept {
 }
 
 bool TReaderMetrics::TReceivedBytes::Export(size_t& budget, bool final) {
-    const bool done = ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
+    return ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
         NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes, budget, final,
         /* deltaOnly */ true);
-    if (Bytes.IsRefused()) {
-        Disabled.store(true, std::memory_order_relaxed); // the hook stops recording and marking
-    }
-    return done;
 }
 
 void TReaderMetrics::TReceivedBytes::Release() noexcept {

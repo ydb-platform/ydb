@@ -444,6 +444,84 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         UNIT_ASSERT_VALUES_EQUAL(rows, 64u);
     }
 
+    Y_UNIT_TEST_TWIN(KMeansLevelUploadBatches, Prefixed) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "prefix" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        constexpr ui32 clusters = 1024;
+        constexpr ui32 dimensions = 1536;
+        constexpr ui32 rows = clusters + (Prefixed ? 1 : 0);
+        TVector<TString> embeddings(Reserve(rows));
+        TVector<TCell> cells(Reserve(3 * rows));
+        TVector<float> coordinates(dimensions);
+        for (ui32 key = 0; key < rows; ++key) {
+            // Distinct one-hot vectors give every sampled centroid a posting.
+            coordinates[key] = 1.0f;
+            auto& embedding = embeddings.emplace_back(reinterpret_cast<const char*>(coordinates.data()), dimensions * sizeof(float));
+            embedding.push_back(char(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT));
+            coordinates[key] = 0.0f;
+            cells.push_back(TCell::Make(key));
+            // The final row of the prefixed case exercises the next prefix after a split.
+            cells.push_back(TCell::Make(ui32(key >= clusters)));
+            cells.emplace_back(embedding.data(), embedding.size());
+        }
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, rows, 3), true);
+
+        THashMap<ui64, TVector<ui64>> uploadBytes;
+        auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            ui64 bytes = 0;
+            for (const auto& row : record.GetRows()) {
+                bytes += row.GetKeyColumns().size() + row.GetValueColumns().size();
+            }
+            uploadBytes[record.GetTableId()].push_back(bytes);
+        });
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        if (Prefixed) {
+            index.add_index_columns("prefix");
+        }
+        index.add_index_columns("embedding");
+        auto* tree = index.mutable_global_vector_kmeans_tree_index()->mutable_vector_settings();
+        tree->set_clusters(clusters);
+        tree->set_levels(1);
+        auto* settings = tree->mutable_settings();
+        settings->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN);
+        settings->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
+        settings->set_vector_dimension(dimensions);
+        auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/Vectors", index);
+        request->Record.MutableSettings()->MutableScanSettings()->Clear();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
+        env.TestWaitNotification(runtime, txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            build.DebugString());
+
+        const TString levelPath = "/MyRoot/Vectors/idx/indexImplLevelTable";
+        const auto level = DescribePath(runtime, levelPath, true, true, true);
+        TestDescribeResult(level, {NLs::PathExist});
+        const auto& batches = uploadBytes.at(level.GetPathDescription().GetSelf().GetPathId());
+        UNIT_ASSERT_GT(batches.size(), 1);
+        for (const ui64 bytes : batches) {
+            UNIT_ASSERT_LE(bytes, 2_MB);
+        }
+        const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, levelPath), rows);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rows);
+    }
+
     Y_UNIT_TEST_TWIN(CreateAndDrop, Consistent) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

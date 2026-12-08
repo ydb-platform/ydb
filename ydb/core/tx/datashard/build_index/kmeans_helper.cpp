@@ -28,7 +28,8 @@ NTable::TLead CreateLeadFrom(const TTableRange& range) {
     return lead;
 }
 
-void AddRowToLevel(TBufferData& buffer, TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel) {
+bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel) {
     if (isPostingLevel) {
         child = SetPostingParentFlag(child);
     } else {
@@ -42,7 +43,14 @@ void AddRowToLevel(TBufferData& buffer, TClusterId parent, TClusterId child, con
     std::array<TCell, 1> data;
     data[0] = TCell{embedding};
 
+    // Keep an oversized row in a batch by itself.
+    const auto rowBytes = TSerializedCellVec::SerializedSize(pk) + TSerializedCellVec::SerializedSize(data);
+    if (!buffer.IsEmpty() && (buffer.GetRows() > scanSettings.GetMaxBatchRows()
+            || buffer.GetBufferBytes() + rowBytes > scanSettings.GetMaxBatchBytes())) {
+        return false;
+    }
     buffer.AddRow(pk, data);
+    return true;
 }
 
 void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,

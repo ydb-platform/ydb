@@ -858,6 +858,18 @@ Y_UNIT_TEST_SUITE (TTxDataShardPrefixKMeansScan) {
         UNIT_ASSERT(resumedPosting.Contains("2-three"));
         UNIT_ASSERT(resumedPosting.Contains("2-four"));
         UNIT_ASSERT(resumedPosting.Contains("2-five"));
+
+        recreate();
+        const TString lastUser = "user-2";
+        const TCell toCells[] = {TCell(lastUser), TCell::Make(ui32(24))};
+        const TSerializedTableRange boundedRange{{}, false, toCells, true};
+        const auto [boundedPrefix, boundedLevel, boundedPosting] = DoPrefixKMeans(server, sender, 40, 0, 2,
+            NKikimrTxDataShard::EKMeansState::UPLOAD_BUILD_TO_POSTING,
+            VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::DISTANCE_MANHATTAN, 0,
+            0, boundedRange);
+        UNIT_ASSERT(boundedPosting.Contains("1-one"));
+        UNIT_ASSERT(boundedPosting.Contains("2-four"));
+        UNIT_ASSERT(!boundedPosting.Contains("2-five"));
     }
 
     // Helper: sends a single PrefixKMeans request and checks the reply.

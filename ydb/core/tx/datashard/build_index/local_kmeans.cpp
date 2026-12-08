@@ -108,6 +108,7 @@ protected:
     bool IsPrefixRowsValid = true;
 
     bool IsExhausted = false;
+    std::optional<size_t> NextCachedRow;
     std::optional<NTable::TPos> NextLevelRow;
 
     TVector<NScheme::TTypeInfo> KeyTypes;
@@ -263,6 +264,10 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
+        if (NextCachedRow && !ReplayPrefixRows(*NextCachedRow)) {
+            return EScan::Sleep;
+        }
+
         if (NextLevelRow && !FormLevelRows(*NextLevelRow)) {
             return EScan::Sleep;
         }
@@ -299,7 +304,7 @@ public:
 
         if (IsFirstPrefixFeed && IsPrefixRowsValid) {
             PrefixRows.AddRow(key, *row);
-            if (PrefixRows.HasReachedLimits(ScanSettings)) {
+            if (HasReachedPrefixCacheLimits(PrefixRows, ScanSettings)) {
                 PrefixRows.Clear();
                 IsPrefixRowsValid = false;
             }
@@ -319,7 +324,7 @@ public:
         YDB_LOG_TRACE("Scan range exhausted",
             {"debug", Debug()});
 
-        if (!FinishPrefix() && !NextLevelRow) {
+        if (!FinishPrefix() && !NextCachedRow && !NextLevelRow) {
             return EScan::Reset;
         }
 
@@ -421,35 +426,40 @@ protected:
             YDB_LOG_TRACE("Prefix K-means iteration finished",
                 {"debug", Debug()});
             return FormLevelRows(0);
-        } else {
-            IsFirstPrefixFeed = false;
+        }
 
-            if (IsPrefixRowsValid) {
-                YDB_LOG_TRACE("Prefix K-means iteration incomplete, replaying cached rows",
-                    {"cachedPrefixRowCount", PrefixRows.GetRows()},
-                    {"debug", Debug()});
-                for (ui64 iteration = 0; ; iteration++) {
-                    for (const auto& [key, row_] : *PrefixRows.GetRowsData()) {
-                        TSerializedCellVec row(row_);
-                        Feed(key.GetCells(), row.GetCells());
-                    }
-                    if (FinishPrefixImpl()) {
-                        YDB_LOG_TRACE("Prefix K-means iteration finished after replay",
-                            {"iteration", iteration},
-                            {"debug", Debug()});
-                        return FormLevelRows(0);
-                    } else {
-                        YDB_LOG_TRACE("Prefix K-means iteration still incomplete after replay",
-                            {"iteration", iteration},
-                            {"debug", Debug()});
-                    }
-                }
-            } else {
-                YDB_LOG_TRACE("Prefix K-means iteration incomplete, rescan required",
-                    {"debug", Debug()});
-            }
-
+        IsFirstPrefixFeed = false;
+        if (!IsPrefixRowsValid) {
+            YDB_LOG_TRACE("Prefix K-means iteration incomplete, rescan required",
+                {"debug", Debug()});
             return false;
+        }
+
+        YDB_LOG_TRACE("Prefix K-means iteration incomplete, replaying cached rows",
+            {"cachedPrefixRowCount", PrefixRows.GetRows()},
+            {"debug", Debug()});
+        return ReplayPrefixRows(0);
+    }
+
+    bool ReplayPrefixRows(size_t pos)
+    {
+        const auto& rows = *PrefixRows.GetRowsData();
+        for (;; pos = 0) {
+            for (; pos < rows.size(); ++pos) {
+                if (State == UploadState && Uploader.ShouldWaitUpload()) {
+                    NextCachedRow = pos;
+                    return false;
+                }
+                const auto& [key, value] = rows[pos];
+                TSerializedCellVec row(value);
+                Feed(key.GetCells(), row.GetCells());
+            }
+            NextCachedRow.reset();
+            if (FinishPrefixImpl()) {
+                YDB_LOG_TRACE("Prefix K-means iteration finished after replay",
+                    {"debug", Debug()});
+                return FormLevelRows(0);
+            }
         }
     }
 

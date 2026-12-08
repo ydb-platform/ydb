@@ -28,6 +28,7 @@
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -2262,6 +2263,127 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         proofs.Stop().Unblock();
         env.Wait(1, true);
         env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST_QUAD(CdcFinalizationWaitsForGlobalReadOnlyPlan, restartSchemeShard, reverseOrder) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 2);
+        env.Write("Table", true, 1, 0);
+        env.Write("Table", true, 2147483648u, 1);
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scans(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
+        });
+        env.CreateStream(true);
+        env.Runtime.WaitFor("both initial scans finished before finalization", [&] {
+            THashSet<ui64> completed;
+            for (const auto& event : scans) {
+                completed.insert(event->Get()->Record.GetTabletId());
+            }
+            return completed.size() == 2;
+        });
+        const auto shards = env.Shards();
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        const auto lateShard = shards[reverseOrder ? 0 : 1];
+        const auto earlyShard = shards[reverseOrder ? 1 : 0];
+        const auto lateActor = ResolveTablet(env.Runtime, lateShard);
+        const auto modeTxId = env.TxId + 1;
+        ui64 cdcTxId = 0;
+        THashSet<ui64> modePrepared;
+        THashSet<ui64> cdcPrepared;
+        auto prepared = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            const auto& result = event->Get()->Record;
+            if (result.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                if (result.GetTxId() == modeTxId) {
+                    modePrepared.insert(result.GetOrigin());
+                } else if (cdcTxId && result.GetTxId() == cdcTxId) {
+                    cdcPrepared.insert(result.GetOrigin());
+                }
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> modeProposals(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId && event->GetRecipientRewrite() == lateActor;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> cdcProposals(env.Runtime, [&](const auto& event) {
+            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(event->Get()->Record.GetTxBody()));
+            return body.HasAlterCdcStreamNotice()
+                && body.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+        });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> latePlan(env.Runtime, [&](const auto& event) {
+            if (event->Get()->Record.GetTabletID() != lateShard) {
+                return false;
+            }
+            for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                if (transaction.GetTxId() == modeTxId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("mode prepared on only the first participant", [&] {
+            return modePrepared.contains(earlyShard) && !modeProposals.empty();
+        });
+        scans.Stop().Unblock();
+        auto schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+        const auto finalizationWaiting = [&] {
+            auto* ss = dynamic_cast<TSchemeShard*>(env.Runtime.FindActor(schemeShardActor));
+            UNIT_ASSERT(ss);
+            for (const auto& [id, tx] : ss->TxInFlight) {
+                if (tx.TxType == TTxState::TxAlterCdcStreamAtTableDropSnapshot && tx.State == TTxState::ConfigureParts) {
+                    cdcTxId = ui64(id.GetTxId());
+                    return true;
+                }
+            }
+            return false;
+        };
+        env.Runtime.WaitFor("CDC finalization accepted and waiting to configure shards", finalizationWaiting);
+        const auto checkBarrier = [&] {
+            env.Runtime.SimulateSleep(TDuration::Seconds(2));
+            UNIT_ASSERT(finalizationWaiting());
+            UNIT_ASSERT_C(cdcProposals.empty(), "CDC prepare escaped before every shard prepared READ_ONLY");
+            UNIT_ASSERT(cdcPrepared.empty());
+            UNIT_ASSERT(!modePrepared.contains(lateShard));
+            UNIT_ASSERT(latePlan.empty());
+        };
+        checkBarrier();
+        if (restartSchemeShard) {
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+            schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+            checkBarrier();
+        }
+        modeProposals.Stop().Unblock();
+        env.Runtime.WaitFor("common mode plan and CDC prepare for both participants", [&] {
+            THashSet<TActorId> recipients;
+            for (const auto& event : cdcProposals) {
+                recipients.insert(event->GetRecipientRewrite());
+            }
+            return !latePlan.empty() && recipients.size() == shards.size();
+        });
+        UNIT_ASSERT(modePrepared.contains(lateShard));
+        // Deliver CDC to the second shard first, while its mode is prepared
+        // but not applied. The common plan already prevents a cyclic prepare.
+        const auto second = std::find_if(cdcProposals.begin(), cdcProposals.end(), [&](const auto& event) {
+            return event->GetRecipientRewrite() == lateActor;
+        });
+        UNIT_ASSERT(second != cdcProposals.end());
+        std::iter_swap(cdcProposals.begin(), second);
+        cdcProposals.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(cdcPrepared.empty());
+        cdcProposals.Stop().Unblock();
+        env.Runtime.WaitFor("CDC prepared on the already applied participant", [&] { return cdcPrepared.contains(earlyShard); });
+        UNIT_ASSERT(!cdcPrepared.contains(lateShard));
+        env.CheckPending();
+        latePlan.Stop().Unblock();
+        env.Wait(1, true);
+        UNIT_ASSERT(cdcPrepared.contains(lateShard));
+        env.Wait(2, false);
+        env.AdvancePlanStep();
+        env.Write("Table", true, 3);
     }
 
 }

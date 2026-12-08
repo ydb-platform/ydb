@@ -1979,6 +1979,7 @@ public:
             InvalidateHnswTable(it->second->LocalTid);
             HnswIndexCache.erase(it->second->LocalTid);
         }
+        DatabaseReadOnlyCdcQueueStats.reset();
         TableInfos.erase(tableId.LocalPathId);
     }
 
@@ -1987,6 +1988,7 @@ public:
         if (auto it = TableInfos.find(tableId.LocalPathId); it != TableInfos.end()) {
             ReconcileHnswIndexes(*it->second, *tableInfo);
         }
+        DatabaseReadOnlyCdcQueueStats.reset();
         TableInfos[tableId.LocalPathId] = tableInfo;
         SysLocks.UpdateSchema(tableId, tableInfo->KeyColumnTypes);
         Pipeline.GetDepTracker().UpdateSchema(tableId, *tableInfo);
@@ -3683,6 +3685,12 @@ private:
     THashMap<ui64, TEnqueuedRecord> ChangesQueue; // ui64 is order
     TIntrusiveList<TEnqueuedRecord, TEnqueuedRecordTag> ChangesList;
     ui64 ChangesQueueBytes = 0;
+    // Rebuilt once after recovery/schema changes, then updated with the queue.
+    // Async-index records may remain queued throughout a CDC drain.
+    mutable std::optional<std::pair<ui64, ui64>> DatabaseReadOnlyCdcQueueStats;
+    bool IsDatabaseReadOnlyCdcRecord(const TEnqueuedRecord& record) const;
+    void AddDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record);
+    void RemoveDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record);
     THashMap<ui64, ui32> ChangeQueueReservations;
     ui64 NextChangeQueueReservationCookie = 1;
     ui32 ChangeQueueReservedCapacity = 0;
@@ -3875,12 +3883,14 @@ public:
     }
 
     auto TakeChangesQueue() {
+        DatabaseReadOnlyCdcQueueStats.reset();
         auto result = std::move(ChangesQueue);
         ChangesQueue.clear();
         return result;
     }
 
     void SetChangesQueue(THashMap<ui64, TEnqueuedRecord>&& changesQueue) {
+        DatabaseReadOnlyCdcQueueStats.reset();
         ChangesQueue = std::move(changesQueue);
     }
 

@@ -85,6 +85,7 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         Self->PendingBuildIndexFinalResponses.clear();
 
         Self->KillChangeSender(ctx);
+        Self->DatabaseReadOnlyCdcQueueStats.reset();
         Self->ChangesQueue.clear();
         Self->LockChangeRecords.clear();
         Self->CommittedLockChangeRecords.clear();
@@ -1053,6 +1054,7 @@ bool TDataShard::SyncSchemeOnFollower(TTransactionContext &txc, const TActorCont
         }
 
         InvalidateHnswIndexes();
+        DatabaseReadOnlyCdcQueueStats.reset();
         TableInfos.clear();
         for (auto& table : tables) {
             AddUserTable(table.TableId, std::move(table.Table));

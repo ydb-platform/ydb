@@ -33,22 +33,17 @@ bool TDataShard::HasDatabaseReadOnlyWrites() const {
 }
 
 std::pair<ui64, ui64> TDataShard::GetDatabaseReadOnlyCdcQueueUsage() const {
-    ui64 count = 0;
-    ui64 bytes = 0;
-    for (const auto& [_, record] : ChangesQueue) {
-        const auto table = TableInfos.find(record.TableId.LocalPathId);
-        bool cdc = true;
-        if (table != TableInfos.end() && !table->second->CdcStreams.contains(record.PathId)) {
-            const auto index = table->second->Indexes.find(record.PathId);
-            cdc = index == table->second->Indexes.end()
-                || index->second.Type != TUserTable::TTableIndex::EType::EIndexTypeGlobalAsync;
+    if (!DatabaseReadOnlyCdcQueueStats) {
+        std::pair<ui64, ui64> usage{0, 0};
+        for (const auto& [_, record] : ChangesQueue) {
+            if (IsDatabaseReadOnlyCdcRecord(record)) {
+                ++usage.first;
+                usage.second += record.BodySize;
+            }
         }
-        if (cdc) {
-            ++count;
-            bytes += record.BodySize;
-        }
+        DatabaseReadOnlyCdcQueueStats = usage;
     }
-    return {count, bytes};
+    return *DatabaseReadOnlyCdcQueueStats;
 }
 
 bool TDataShard::HasDatabaseReadOnlyCdcRecords() const {
@@ -238,6 +233,33 @@ public:
 
 void TDataShard::Handle(TEvDataShard::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxDatabaseReadOnly(this, ev), ctx);
+}
+
+bool TDataShard::IsDatabaseReadOnlyCdcRecord(const TEnqueuedRecord& record) const {
+    const auto table = TableInfos.find(record.TableId.LocalPathId);
+    if (table != TableInfos.end() && !table->second->CdcStreams.contains(record.PathId)) {
+        const auto index = table->second->Indexes.find(record.PathId);
+        return index == table->second->Indexes.end()
+            || index->second.Type != TUserTable::TTableIndex::EType::EIndexTypeGlobalAsync;
+    }
+    // Unknown destinations must not be mistaken for an undelivered index.
+    return true;
+}
+
+void TDataShard::AddDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record) {
+    if (DatabaseReadOnlyCdcQueueStats && IsDatabaseReadOnlyCdcRecord(record)) {
+        ++DatabaseReadOnlyCdcQueueStats->first;
+        DatabaseReadOnlyCdcQueueStats->second += record.BodySize;
+    }
+}
+
+void TDataShard::RemoveDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record) {
+    if (DatabaseReadOnlyCdcQueueStats && IsDatabaseReadOnlyCdcRecord(record)) {
+        Y_ENSURE(DatabaseReadOnlyCdcQueueStats->first > 0);
+        Y_ENSURE(DatabaseReadOnlyCdcQueueStats->second >= record.BodySize);
+        --DatabaseReadOnlyCdcQueueStats->first;
+        DatabaseReadOnlyCdcQueueStats->second -= record.BodySize;
+    }
 }
 
 } // namespace NKikimr::NDataShard

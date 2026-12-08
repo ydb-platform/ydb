@@ -26,6 +26,8 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/unknown_field_set.h>
 
+#include <algorithm>
+
 #include <util/string/cast.h>
 #include <util/stream/str.h>
 #include <util/string/printf.h>
@@ -2034,6 +2036,172 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
             env.Thaw();
         }
     }
+
+    Y_UNIT_TEST_QUAD(CdcQueueUsageTracksMixedQueueAndRecovery, restart, transactionalWrites) {
+        TCdcFreezeEnv env(TShardedTableOptions().Indexes({
+            {"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync},
+        }));
+        env.Runtime.GetAppData().FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        env.AddStream();
+        const auto shard = env.Shards.front();
+        auto tabletActor = ResolveTablet(env.Runtime, shard);
+        auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(tabletActor));
+        UNIT_ASSERT(tablet);
+        const auto streamId = tablet->GetUserTables().at(env.TableId.PathId.LocalPathId)->CdcStreams.begin()->first;
+        THashMap<ui64, ui64> cdcRecords;
+        auto enqueued = env.Runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>([&](auto& event) {
+            for (const auto& record : event->Get()->Records) {
+                if (record.PathId == streamId) {
+                    cdcRecords[record.Order] = record.BodySize;
+                }
+            }
+        });
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvRemoveRecords> removals(env.Runtime);
+        const auto usageMatches = [&] {
+            ui64 bytes = 0;
+            for (const auto& [_, size] : cdcRecords) {
+                bytes += size;
+            }
+            const auto usage = tablet->GetDatabaseReadOnlyCdcQueueUsage();
+            return usage.first == cdcRecords.size() && usage.second == bytes;
+        };
+        // Initialize the cached usage before inserts, not after them.
+        UNIT_ASSERT(usageMatches());
+        const auto write = [&](ui32 key) {
+            const auto before = cdcRecords.size();
+            if (transactionalWrites) {
+                TString sessionId;
+                TString txId;
+                const auto uncommitted = KqpSimpleBegin(env.Runtime, sessionId, txId, Sprintf(
+                    "UPSERT INTO `/Root/Table` (key, value) VALUES (%u, %u);"
+                    "SELECT value FROM `/Root/Table` WHERE key = %u;", key, key * 10, key), "/Root");
+                UNIT_ASSERT_C(!uncommitted.StartsWith("ERROR:"), uncommitted);
+                UNIT_ASSERT(!txId.empty());
+                // Uncommitted lock changes do not belong to the sending queue.
+                UNIT_ASSERT(usageMatches());
+                UNIT_ASSERT_VALUES_EQUAL(CommitTransactionRPC(env.Runtime, sessionId, txId, "/Root"), "");
+                CloseSession(env.Runtime, sessionId);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(env.Write(key, 10 * key).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            }
+            env.Runtime.WaitFor("committed CDC record enqueued", [&] { return cdcRecords.size() == before + 1; });
+            UNIT_ASSERT(usageMatches());
+        };
+        for (ui32 key = 1; key <= 3; ++key) {
+            write(key);
+        }
+        env.Runtime.WaitFor("CDC records enqueued alongside async-index records", [&] { return cdcRecords.size() == 3; });
+        UNIT_ASSERT(usageMatches());
+        UNIT_ASSERT_GT(GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize"), cdcRecords.size());
+        if (restart) {
+            // Old removals address the dead tablet actor. Its replacement must
+            // reload the queue and obtain new confirmations for the same orders.
+            removals.clear();
+            RebootTablet(env.Runtime, shard, env.Runtime.AllocateEdgeActor());
+            tabletActor = ResolveTablet(env.Runtime, shard);
+            tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(tabletActor));
+            UNIT_ASSERT(tablet);
+            UNIT_ASSERT(usageMatches());
+            write(4);
+            env.Runtime.WaitFor("new CDC insert after counter recovery", [&] { return cdcRecords.size() == 4; });
+            UNIT_ASSERT(usageMatches());
+        }
+        const auto cdcRemoval = [&] {
+            return std::find_if(removals.begin(), removals.end(), [&](const auto& event) {
+                if (event->GetRecipientRewrite() != tabletActor) {
+                    return false;
+                }
+                for (const auto order : event->Get()->Records) {
+                    if (cdcRecords.contains(order)) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        };
+        while (!cdcRecords.empty()) {
+            env.Runtime.WaitFor("delivery confirmation for the next CDC records", [&] { return cdcRemoval() != removals.end(); });
+            std::iter_swap(removals.begin(), cdcRemoval());
+            for (const auto order : removals.front()->Get()->Records) {
+                cdcRecords.erase(order);
+            }
+            removals.Unblock(1);
+            env.Runtime.WaitFor("incremental CDC count and bytes updated after removal", usageMatches);
+        }
+        enqueued.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyCdcQueueUsage().first, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyCdcQueueUsage().second, 0);
+        UNIT_ASSERT_GT(GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize"), 0);
+        // The outstanding index confirmations must not enter the CDC count.
+        env.Freeze();
+        env.Thaw();
+        removals.Stop().Unblock();
+        env.Runtime.WaitFor("remaining async-index queue removed", [&] {
+            return GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize") == 0;
+        });
+        UNIT_ASSERT(usageMatches());
+    }
+
+    Y_UNIT_TEST(InitialCdcScanDrainsWithRetainedIndexBacklogAndSmallQueueLimits) {
+        TCdcFreezeEnv env(TShardedTableOptions().Indexes({
+            {"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync},
+        }));
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvApplyRecords> indexWrites(env.Runtime);
+        constexpr ui32 rows = 32;
+        for (ui32 key = 1; key <= rows; ++key) {
+            UNIT_ASSERT_VALUES_EQUAL(env.Write(key, key * 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
+        env.Runtime.WaitFor("blocked async-index delivery", [&] { return !indexWrites.empty(); });
+        auto scanLimits = env.Runtime.AddObserver<TEvDataShard::TEvCdcStreamScanRequest>([](auto& event) {
+            event->Get()->Record.MutableLimits()->SetBatchMaxRows(1);
+            event->Get()->Record.MutableLimits()->SetBatchMinRows(1);
+        });
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanRequest> scans(env.Runtime, [](const auto& event) {
+            event->Get()->Record.MutableLimits()->SetBatchMaxRows(1);
+            event->Get()->Record.MutableLimits()->SetBatchMinRows(1);
+            return true;
+        });
+        env.AddStream(false, true);
+        env.Runtime.WaitFor("initial scan held before the first batch", [&] { return !scans.empty(); });
+        env.WaitStage(TStage::FENCE_WRITES);
+        UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
+        const auto shard = env.Shards.front();
+        auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(ResolveTablet(env.Runtime, shard)));
+        UNIT_ASSERT(tablet);
+        const auto streamId = tablet->GetUserTables().at(env.TableId.PathId.LocalPathId)->CdcStreams.begin()->first;
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyCdcQueueUsage().first, 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize"), rows);
+        auto& config = env.Runtime.GetAppData().DataShardConfig;
+        const auto previousItemsLimit = config.GetChangesQueueItemsLimit();
+        const auto previousBytesLimit = config.GetChangesQueueBytesLimit();
+        config.SetChangesQueueItemsLimit(4);
+        config.SetChangesQueueBytesLimit(1);
+        THashSet<ui64> scanRecords;
+        auto enqueued = env.Runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>([&](auto& event) {
+            for (const auto& record : event->Get()->Records) {
+                if (record.PathId == streamId) {
+                    scanRecords.insert(record.Order);
+                }
+            }
+        });
+        // Neither the item nor the byte limit may count the retained index
+        // backlog. Each scan batch has to create and remove its own CDC record.
+        scans.Stop().Unblock();
+        env.WaitStage(TStage::DRAIN_CDC);
+        UNIT_ASSERT_VALUES_EQUAL(scanRecords.size(), rows);
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyCdcQueueUsage().first, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyCdcQueueUsage().second, 0);
+        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize"), rows);
+        UNIT_ASSERT(!indexWrites.empty());
+        config.SetChangesQueueItemsLimit(previousItemsLimit);
+        config.SetChangesQueueBytesLimit(previousBytesLimit);
+        env.Thaw();
+        indexWrites.Stop().Unblock();
+        env.Runtime.WaitFor("index delivery resumes after OPEN", [&] {
+            return GetSimpleCounter(env.Runtime, shard, "DataShard/ChangeQueueSize") == 0;
+        });
+    }
+
 }
 
 } // namespace NKikimr

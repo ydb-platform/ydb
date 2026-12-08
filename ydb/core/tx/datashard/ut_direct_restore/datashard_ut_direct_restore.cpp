@@ -1271,38 +1271,86 @@ Y_UNIT_TEST_TWIN(RejectYellowStopDuringBlobWrite, beforeBegin) {
     UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), EmptyTableState);
 }
 
-Y_UNIT_TEST(DatabaseReadOnlyRejectsAlreadyDownloadedPartAttachment) {
+Y_UNIT_TEST_TWIN(DatabaseReadOnlyWaitsForAcceptedDirectRestore, restartBeforePlan) {
     TTestEnv env;
+    env.Runtime.GetAppData().FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
     auto [shards, tableId] = env.CreateUtf8Table();
-    const auto desc = env.TableDescription(shards[0], tableId);
+    const auto shard = shards.at(0);
+    const auto owner = tableId.PathId.OwnerId;
+    const auto desc = env.TableDescription(shard, tableId);
     env.StartS3(MakeCsv(1));
-    bool fenceSent = false;
-    bool fenceObserved = false;
-    TBlockEvents<TEvDataShard::TEvS3DirectWriteFinish> finish(env.Runtime, [&](const auto&) {
-        if (!fenceSent) {
-            fenceSent = true;
-            auto request = MakeHolder<TEvDataShard::TEvDatabaseReadOnly>();
-            request->Record.SetVersion(1);
-            request->Record.SetSchemeShardId(tableId.PathId.OwnerId);
-            request->Record.SetDomainOwnerId(tableId.PathId.OwnerId);
-            request->Record.SetDomainLocalPathId(1);
-            request->Record.SetStage(NKikimrTxDataShard::TDatabaseReadOnlyState::FENCE_WRITES);
-            env.Runtime.SendToPipe(shards[0], env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+    const auto restoreTxId = env.AllocateTxId();
+    TMaybe<NKikimrTxDataShard::TShardOpResult> restoreResult;
+    auto restored = env.Runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& event) {
+        const auto& result = event->Get()->Record;
+        if (result.GetTxId() == restoreTxId && result.HasOpResult()) {
+            restoreResult = result.GetOpResult();
         }
-        return true;
     });
-    auto observeFence = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([&](auto& ev) {
-        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
-        fenceObserved = true;
-        finish.Stop().Unblock();
+    TBlockEvents<TEvDataShard::TEvS3DirectWriteFinish> finish(env.Runtime);
+    env.StartRestore(shard, owner, restoreTxId, env.BuildRestoreBody(tableId, desc, 0, 128, restoreTxId));
+    env.Runtime.WaitFor("downloaded restore part waiting for attachment", [&] { return !finish.empty(); });
+
+    const auto modeTxId = env.AllocateTxId();
+    const auto modeSender = env.Runtime.AllocateEdgeActor();
+    const auto actor = ResolveTablet(env.Runtime, shard);
+    auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+    UNIT_ASSERT(tablet);
+    NKikimrTxDataShard::TFlatSchemeTransaction body;
+    const auto seq = tablet->GetLastSchemeOpSeqNo();
+    body.MutableSeqNo()->SetGeneration(seq.Generation);
+    body.MutableSeqNo()->SetRound(seq.Round);
+    auto& mode = *body.MutableSetDatabaseReadOnly();
+    mode.SetVersion(1);
+    mode.SetSchemeShardId(owner);
+    mode.SetDomainOwnerId(owner);
+    mode.SetDomainLocalPathId(1);
+    mode.SetStage(NKikimrTxDataShard::TDatabaseReadOnlyState::FENCE_WRITES);
+    env.Runtime.SendToPipe(shard, modeSender, new TEvDataShard::TEvProposeTransaction(
+        NKikimrTxDataShard::TX_KIND_SCHEME, owner, modeSender, modeTxId,
+        body.SerializeAsString(), NKikimrSubDomains::TProcessingParams()), 0, GetPipeConfigWithRetries());
+    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT(!restoreResult);
+    UNIT_ASSERT_VALUES_EQUAL(tablet->TxInFly(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(tablet->GetDatabaseReadOnlyState().GetVersion(), 0);
+
+    // Previously accepted restore owns the schema slot. Its downloaded parts
+    // must be attached before mode prepare can succeed, not rejected by a
+    // drain request that bypasses the planned mode transaction.
+    finish.Stop().Unblock();
+    const auto prepared = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(modeSender)->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED,
+        prepared.ShortDebugString());
+    env.Runtime.WaitFor("accepted restore completed before mode planning", [&] { return bool(restoreResult); });
+    UNIT_ASSERT_C(restoreResult->GetSuccess(), restoreResult->ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), ExpectedUtf8TableState(1));
+    if (restartBeforePlan) {
+        RebootTablet(env.Runtime, shard, env.Runtime.AllocateEdgeActor());
+    }
+    SendProposeToCoordinator(env.Runtime, modeSender, {shard}, {
+        .TxId = modeTxId,
+        .Coordinator = prepared.GetDomainCoordinators(0),
+        .MinStep = prepared.GetMinStep(),
+        .MaxStep = prepared.GetMaxStep(),
     });
-    const auto result = env.ProposeAndPlanRestore(shards[0], tableId, desc);
-    UNIT_ASSERT(fenceSent && fenceObserved);
-    UNIT_ASSERT(!result.GetSuccess());
-    UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), "");
-    NDataShard::NTest::FreezeDatabaseShard(env.Runtime, shards[0], tableId.PathId.OwnerId,
-        TPathId(tableId.PathId.OwnerId, 1), 1);
+    const auto applied = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(modeSender)->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL_C(applied.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE,
+        applied.ShortDebugString());
+    NDataShard::NTest::FreezeDatabaseShard(env.Runtime, shard, owner, TPathId(owner, 1), 1);
+
+    const auto rejectedTxId = env.AllocateTxId();
+    const auto rejectedSender = env.Runtime.AllocateEdgeActor();
+    env.Runtime.SendToPipe(shard, rejectedSender, new TEvDataShard::TEvProposeTransaction(
+        NKikimrTxDataShard::TX_KIND_SCHEME, owner, rejectedSender, rejectedTxId,
+        env.BuildRestoreBody(tableId, desc, 0, 128, rejectedTxId), NKikimrSubDomains::TProcessingParams()),
+        0, GetPipeConfigWithRetries());
+    const auto rejected = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(rejectedSender)->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
+        rejected.ShortDebugString());
+    UNIT_ASSERT_STRING_CONTAINS(rejected.ShortDebugString(), "Wrong shard state for scheme transaction");
+    UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), ExpectedUtf8TableState(1));
 }
+
 } // Y_UNIT_TEST_SUITE(DataShardDirectRestore)
 
 #endif // KIKIMR_DISABLE_S3_OPS

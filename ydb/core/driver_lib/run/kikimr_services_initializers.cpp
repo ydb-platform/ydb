@@ -646,7 +646,7 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
         result.V2.CompressionLevel = v2.GetCompressionLevel();
         result.V2.CompressExternalDataChannel = v2.GetCompressExternalDataChannel();
         result.V2.CompressionCrossDataCenterOnly = v2.GetCompressionCrossDataCenterOnly();
-        result.V2.CompressionMinSavingsPerMille = Min<ui32>(v2.GetCompressionMinSavingsPerMille(), 1000);
+        result.V2.CompressionMinSavingsPerMille = v2.GetCompressionMinSavingsPerMille();
     }
 
     return result;

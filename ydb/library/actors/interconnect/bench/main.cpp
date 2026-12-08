@@ -14,6 +14,7 @@
 
 #include <ydb/library/actors/interconnect/uring_context.h>
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
+#include <ydb/library/actors/interconnect/ut/lib/session_debug.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/event_pb.h>
@@ -52,6 +53,7 @@
 #include <optional>
 
 using namespace NActors;
+using namespace NActors::NV2SessionTest;
 
 namespace {
 
@@ -788,62 +790,8 @@ namespace {
     // session diagnostics
     ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    TString GetSessionPage(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        auto response = cluster.GetSessionDbg(me, peer);
-        if (!response.Wait(TDuration::Seconds(5))) {
-            ythrow yexception() << "timed out reading the session debug page of node " << me << " -> " << peer;
-        }
-        return response.GetValueSync();
-    }
-
-    // Value of the first "<tr><td>name</td><td>value</td>" row of the session page.
-    std::optional<ui64> GetSessionRow(const TString& page, TStringBuf name) {
-        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
-        const size_t pos = page.find(start);
-        if (pos == TString::npos) {
-            return std::nullopt;
-        }
-        const size_t begin = pos + start.size();
-        const size_t end = page.find('<', begin);
-        ui64 value = 0;
-        if (end == TString::npos || !TryFromString<ui64>(page.substr(begin, end - begin), value)) {
-            return std::nullopt;
-        }
-        return value;
-    }
-
-    // Logical (serializer output) versus wire bytes per socket of one direction of the session, as shown by
-    // the engine; the two are equal for an uncompressed session.
-    struct TWireSnapshot {
-        ui64 MainLogical = 0;
-        ui64 MainWire = 0;
-        ui64 XdcLogical = 0;
-        ui64 XdcWire = 0;
-    };
-
     std::optional<TWireSnapshot> TakeWireSnapshot(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        const TString page = GetSessionPage(cluster, me, peer);
-        const auto mainLogical = GetSessionRow(page, "MainLogicalSent");
-        const auto mainWire = GetSessionRow(page, "MainWireSent");
-        const auto xdcLogical = GetSessionRow(page, "XdcLogicalSent");
-        const auto xdcWire = GetSessionRow(page, "XdcWireSent");
-        if (!mainLogical || !mainWire || !xdcLogical || !xdcWire) {
-            return std::nullopt;
-        }
-        return TWireSnapshot{*mainLogical, *mainWire, *xdcLogical, *xdcWire};
-    }
-
-    std::optional<TWireSnapshot> Subtract(const std::optional<TWireSnapshot>& end,
-            const std::optional<TWireSnapshot>& begin) {
-        if (!end || !begin) {
-            return std::nullopt;
-        }
-        return TWireSnapshot{
-            end->MainLogical - begin->MainLogical,
-            end->MainWire - begin->MainWire,
-            end->XdcLogical - begin->XdcLogical,
-            end->XdcWire - begin->XdcWire,
-        };
+        return ParseWireSnapshot(GetSessionPage(cluster, me, peer));
     }
 
     // The mode the client's session actually negotiated, from its Params rows.
@@ -1078,7 +1026,7 @@ namespace {
                 : TInterconnectSettings::TV2::ECompressionCodec::NONE;
             settings.V2.CompressExternalDataChannel = cfg.Compression == ECompression::MainXdc;
             settings.V2.CompressionLevel = cfg.CompressionLevel;
-            settings.V2.CompressionMinSavingsPerMille = Min<ui32>(cfg.CompressionMinSavingsPerMille, 1000);
+            settings.V2.CompressionMinSavingsPerMille = cfg.CompressionMinSavingsPerMille;
             if (cfg.TcpSocketBufferSize) {
                 settings.TCPSocketBufferSize = cfg.TcpSocketBufferSize;
             }
@@ -1181,9 +1129,9 @@ namespace {
         const ui64 dropped = bulkCounters.Dropped.load() - droppedBegin;
         const TUringSnapshot uringDelta = Subtract(TakeUringSnapshot(cluster.GetCounters()), uringBegin);
         const std::optional<TWireSnapshot> wireC2S = v2Negotiated
-            ? Subtract(TakeWireSnapshot(cluster, ClientNode, ServerNode), wireBeginC2S) : std::nullopt;
+            ? WireDelta(TakeWireSnapshot(cluster, ClientNode, ServerNode), wireBeginC2S) : std::nullopt;
         const std::optional<TWireSnapshot> wireS2C = v2Negotiated
-            ? Subtract(TakeWireSnapshot(cluster, ServerNode, ClientNode), wireBeginS2C) : std::nullopt;
+            ? WireDelta(TakeWireSnapshot(cluster, ServerNode, ClientNode), wireBeginS2C) : std::nullopt;
 
         for (const TActorId& actorId : loadActors) {
             cluster.GetNode(actorId.NodeId())->Send(actorId, new TEvents::TEvPoisonPill);

@@ -184,10 +184,6 @@ namespace NActors {
             size_t XdcUnsentBytes = 0;
             size_t BytesToWriteLastTime = 0;
             size_t XdcBytesToWriteLastTime = 0;
-            // Absolute end of the main byte range in the currently submitted writev. This is a
-            // speculative frontier: XDC may be issued through its corresponding PUSH checkpoints
-            // before the main CQE arrives.
-            ui64 MainWriteEnd = 0;
             int ReadPendingRingIdx = -1;
             int XdcReadPendingRingIdx = -1;
             ui32 PreferredRingIdx = 0;
@@ -442,7 +438,7 @@ namespace NActors {
                 }
             }
 
-            static bool PrepareIovecFromSpans(std::vector<TContiguousSpan>& spans, iovec *iov, size_t *iovLen,
+            static bool PrepareIovecFromSpans(const std::vector<TContiguousSpan>& spans, iovec *iov, size_t *iovLen,
                     size_t *bytesToWrite, size_t maxBytes = Max<size_t>()) {
                 *iovLen = 0;
                 *bytesToWrite = 0;
@@ -454,6 +450,7 @@ namespace NActors {
                     if (!size) {
                         break;
                     }
+                    NSan::CheckMemIsInitialized(span.data(), size);
                     iov[(*iovLen)++] = {
                         .iov_base = const_cast<char*>(span.data()),
                         .iov_len = size,
@@ -464,23 +461,27 @@ namespace NActors {
             }
 
             bool PrepareIovec() {
-                const bool res = PrepareIovecFromSpans(OutgoingSpans, Iov, &IovLen, &BytesToWriteLastTime);
-                MainWriteEnd = BytesSent + BytesToWriteLastTime;
-                Serializer.IssueMainBytes(MainWriteEnd);
-                return res;
+                const auto& spans = Compressor ? Compressor->GetMainWireSpans() : OutgoingSpans;
+                if (!PrepareIovecFromSpans(spans, Iov, &IovLen, &BytesToWriteLastTime)) {
+                    return false;
+                }
+                const ui64 mainEnd = BytesSent + BytesToWriteLastTime;
+                if (Compressor) {
+                    Compressor->IssueMainBytes(mainEnd);
+                } else {
+                    Serializer.IssueMainBytes(mainEnd);
+                }
+                return true;
             }
 
-            bool PrepareXdcIovec(size_t maxBytes = Max<size_t>()) {
-                return PrepareIovecFromSpans(XdcOutgoingSpans, XdcIov, &XdcIovLen, &XdcBytesToWriteLastTime,
-                    maxBytes);
+            bool PrepareXdcIovec() {
+                const auto& spans = Compressor ? Compressor->GetXdcWireSpans() : XdcOutgoingSpans;
+                const ui64 limit = Compressor ? Compressor->GetXdcAllowedToSend() : Serializer.GetXdcAllowedToSend();
+                return PrepareIovecFromSpans(spans, XdcIov, &XdcIovLen, &XdcBytesToWriteLastTime,
+                    limit > BytesSentXdc ? limit - BytesSentXdc : 0);
             }
 
             static void DropFrontSpans(std::vector<TContiguousSpan>& spans, size_t num) {
-                if constexpr (NSan::MSanIsOn()) {
-                    for (auto& span : spans) {
-                        NSan::CheckMemIsInitialized(span.data(), span.size());
-                    }
-                }
                 size_t index = 0;
                 for (size_t remaining = num; remaining; ++index) {
                     Y_DEBUG_ABORT_UNLESS(index < spans.size());
@@ -492,37 +493,6 @@ namespace NActors {
                     }
                 }
                 spans.erase(spans.begin(), spans.begin() + index);
-            }
-
-            // Prepares the next main write from the compressor's wire queue into Iov. Also sets the submitted main
-            // frontier that XDC credit is granted against, so it must precede PrepareCompressedXdcIovec.
-            bool PrepareCompressedIovec() {
-                TContiguousSpan spans[MaxSpansPerWrite];
-                size_t bytes = 0;
-                IovLen = Compressor->PrepareMainWrite(spans, MaxSpansPerWrite, &bytes);
-                for (size_t i = 0; i < IovLen; ++i) {
-                    Iov[i] = {
-                        .iov_base = const_cast<char*>(spans[i].data()),
-                        .iov_len = spans[i].size(),
-                    };
-                }
-                BytesToWriteLastTime = bytes;
-                MainWriteEnd = BytesSent + bytes;
-                return IovLen != 0;
-            }
-
-            bool PrepareCompressedXdcIovec() {
-                TContiguousSpan spans[MaxSpansPerWrite];
-                size_t bytes = 0;
-                XdcIovLen = Compressor->PrepareXdcWrite(spans, MaxSpansPerWrite, &bytes);
-                for (size_t i = 0; i < XdcIovLen; ++i) {
-                    XdcIov[i] = {
-                        .iov_base = const_cast<char*>(spans[i].data()),
-                        .iov_len = spans[i].size(),
-                    };
-                }
-                XdcBytesToWriteLastTime = bytes;
-                return XdcIovLen != 0;
             }
 
             void ApplyBytesWritten(size_t num, bool xdc, std::vector<ui64> *eventToWireTime) {
@@ -1433,16 +1403,8 @@ namespace NActors {
                 ui64 loopStartTimestamp = LastActivitySwitchTimestamp;
 
                 for (;;) {
-                    // submit any pending SQ's (if we have any)
-                    SwitchActivity(&SubmitTotalTime, loopStartTimestamp);
-                    for (auto& slot : Rings) {
-                        if (slot.ItemsToSubmit) {
-                            DoSubmit(slot);
-                        }
-                    }
-
                     // process pending CQ events from every ring
-                    SwitchActivity(&ProcessCompletionsTotalTime);
+                    SwitchActivity(&ProcessCompletionsTotalTime, loopStartTimestamp);
                     bool progress = ProcessCompletions();
 
                     // process pending events and commands
@@ -1466,14 +1428,14 @@ namespace NActors {
                         MaybeEraseSession(*session);
                     }
 
-                    if (!CompressionSessions.Empty()) {
-                        // The writes just prepared go to the kernel first; compression only fills the time
-                        // they are in flight.
-                        for (auto& slot : Rings) {
-                            if (slot.ItemsToSubmit) {
-                                DoSubmit(slot);
-                            }
+                    // A previous compression step can touch a session even without a new command or CQE.
+                    // Submit its writes before doing further compression or waiting for the kernel.
+                    for (auto& slot : Rings) {
+                        if (slot.ItemsToSubmit) {
+                            DoSubmit(slot);
                         }
+                    }
+                    if (!CompressionSessions.Empty()) {
                         SwitchActivity(&CompressTotalTime);
                         progress |= ProcessCompression();
                     }
@@ -1488,6 +1450,7 @@ namespace NActors {
                         if (IncomingEventQueue.IsEmpty()) {
                             // wait for the ring waiting for EventFd
                             io_uring_cqe *cqe;
+                            LWPROBE(IO, 0, "ring-wait", false, Rings.front().ItemsToSubmit, 0);
                             if (int res = io_uring_wait_cqe(&Rings.front().Ring, &cqe); res && res != -EINTR) {
                                 Y_ABORT("io_uring_wait_cqe() failed: %s", strerror(-res));
                             }
@@ -1550,7 +1513,7 @@ namespace NActors {
                         break; // the rest stay linked and are served after the ready I/O
                     }
                     TSession& session = *CompressionSessions.PopFront();
-                    if (session.Terminated || session.MigrateTargetShard != ShardIdx || !session.Compressor
+                    if (session.Terminated || session.MigrateTargetShard != ShardIdx
                             || !(session.WritePending || session.XdcWritePending)) {
                         continue;
                     }
@@ -2115,16 +2078,7 @@ namespace NActors {
                 if (session.Terminated) {
                     return;
                 }
-                if (!session.WritePending && session.PrepareIovec()) {
-                    SubmitMainWrite(session);
-                }
-                const ui64 xdcLimit = session.Serializer.GetXdcAllowedToSend();
-                const size_t xdcBytesAllowed = xdcLimit > session.BytesSentXdc
-                    ? static_cast<size_t>(xdcLimit - session.BytesSentXdc)
-                    : 0;
-                if (!session.XdcWritePending && session.XdcSocket && session.PrepareXdcIovec(xdcBytesAllowed)) {
-                    SubmitXdcWrite(session);
-                }
+                SubmitReadyWrites(session);
             }
 
             void SubmitMainWrite(TSession& session) {
@@ -2159,7 +2113,7 @@ namespace NActors {
 
             void IssueCompressedWrites(TSession& session) {
                 TV2CompressedOutput& compressor = *session.Compressor;
-                SubmitReadyCompressedWrites(session);
+                SubmitReadyWrites(session);
                 if (!session.WritePending && !session.XdcWritePending) {
                     // Bound the work before the first write and leave room for a second batch on either socket.
                     if (session.OutgoingSpans.empty()) {
@@ -2170,7 +2124,7 @@ namespace NActors {
                             firstBatch(session.SerializeWindow.GetXdcSize()));
                         if (!session.Terminated && session.OutgoingSpans.empty() && session.Serializer.HasOutOfBandTraffic()) {
                             // A system chunk is indivisible. Give it the available main window if the prefix was too small.
-                            SerializeOutgoing(session, Max<ui16>(), 0);
+                            SerializeOutgoing(session, Max<size_t>(), 0);
                         }
                         if (session.Terminated) {
                             return;
@@ -2181,7 +2135,7 @@ namespace NActors {
                         AccountCompressionStats(before, compressor.GetStats());
                         LWPROBE(IO, reinterpret_cast<ui64>(&session), "stage-raw", false,
                             compressor.GetStats().RawStagedMainBytes - before.RawStagedMainBytes, session.UnsentBytes);
-                        SubmitReadyCompressedWrites(session);
+                        SubmitReadyWrites(session);
                     }
                 }
                 if ((session.WritePending || session.XdcWritePending) && !session.IsLinkedForCompression()
@@ -2190,14 +2144,12 @@ namespace NActors {
                 }
             }
 
-            void SubmitReadyCompressedWrites(TSession& session) {
-                TV2CompressedOutput& compressor = *session.Compressor;
-                // The main write is prepared first: it moves the submitted main frontier that XDC credit needs.
-                if (!session.WritePending && compressor.HasMainWireData() && session.PrepareCompressedIovec()) {
+            void SubmitReadyWrites(TSession& session) {
+                // Preparing main first grants XDC credit through the PUSHes covered by that write.
+                if (!session.WritePending && session.PrepareIovec()) {
                     SubmitMainWrite(session);
                 }
-                if (!session.XdcWritePending && session.XdcSocket && compressor.HasXdcWireData()
-                        && session.PrepareCompressedXdcIovec()) {
+                if (!session.XdcWritePending && session.XdcSocket && session.PrepareXdcIovec()) {
                     SubmitXdcWrite(session);
                 }
             }

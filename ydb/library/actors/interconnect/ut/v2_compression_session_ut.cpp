@@ -1,6 +1,7 @@
 #include "v2_session_test_helpers.h"
 
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
+#include <ydb/library/actors/interconnect/ut/lib/session_debug.h>
 #include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
 
@@ -19,6 +20,7 @@
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <optional>
@@ -310,7 +312,7 @@ namespace {
         TTestICCluster::TLocationProvider Locations;
     };
 
-    std::unique_ptr<TTestICCluster> MakeCluster(const TClusterOptions& opts) {
+    std::unique_ptr<TTestICCluster> MakeCluster(const TClusterOptions& opts, ui32 numNodes = 2) {
         auto customizer = [opts](ui32 nodeId, TInterconnectSettings& settings) {
             const TNodeCompression& c = nodeId == 1 ? opts.Node1 : opts.Node2;
             settings.V2.Enable = true;
@@ -338,7 +340,7 @@ namespace {
                 settings.V2.MaxSerializeWindowSize = opts.MaxSerializeWindowSize;
             }
         };
-        return std::make_unique<TTestICCluster>(/*numNodes=*/2, TChannelsConfig(), /*tiSettings=*/nullptr,
+        return std::make_unique<TTestICCluster>(numNodes, TChannelsConfig(), /*tiSettings=*/nullptr,
             /*loggerSettings=*/nullptr, TTestICCluster::EMPTY, TTestICCluster::TCheckerFactory{}, opts.DeadPeer,
             TNode::DefaultInflight(), customizer, TNode::TLogBackendFactory{}, /*numThreads=*/1, TVector<ui32>{0},
             opts.Locations);
@@ -359,18 +361,6 @@ namespace {
         return [node1, node2](ui32 nodeId) {
             return nodeId == 1 ? node1 : node2;
         };
-    }
-
-    template <typename TCallback>
-    void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
-        const TInstant deadline = TInstant::Now() + timeout;
-        while (TInstant::Now() < deadline) {
-            if (cb()) {
-                return;
-            }
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_FAIL(TStringBuilder() << "condition not met: " << what);
     }
 
     struct TRunningLoad {
@@ -402,32 +392,6 @@ namespace {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // session diagnostics
-
-    TString GetSessionPage(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        auto response = cluster.GetSessionDbg(me, peer);
-        if (!response.Wait(TDuration::Seconds(5))) {
-            ythrow TPatternNotFound() << "session debug page request timed out";
-        }
-        return response.GetValueSync();
-    }
-
-    // Values of every "<tr><td>name</td><td>value</td>" row: "Compression" is rendered both by the session actor
-    // ("zstd main") and by the engine ("main").
-    TVector<TString> GetRowValues(const TString& page, TStringBuf name) {
-        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
-        TVector<TString> values;
-        size_t pos = page.find(start);
-        while (pos != TString::npos) {
-            pos += start.size();
-            const size_t end = page.find('<', pos);
-            if (end == TString::npos) {
-                break;
-            }
-            values.push_back(page.substr(pos, end - pos));
-            pos = page.find(start, end);
-        }
-        return values;
-    }
 
     ui64 GetRowCounter(const TString& page, TStringBuf name) {
         const TVector<TString> values = GetRowValues(page, name);
@@ -688,6 +652,25 @@ namespace {
 
 Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
 
+    Y_UNIT_TEST(WireMeasurementRequiresTheSameSession) {
+        const TString rows = "<tr><td>MainLogicalSent</td><td>32</td></tr>"
+            "<tr><td>MainWireSent</td><td>16</td></tr><tr><td>XdcLogicalSent</td><td>8</td></tr>"
+            "<tr><td>XdcWireSent</td><td>4</td></tr>";
+        UNIT_ASSERT(!ParseWireSnapshot(rows));
+        const auto begin = ParseWireSnapshot("<tr><td>SessionID</td><td>first</td></tr>" + rows);
+        UNIT_ASSERT(begin);
+        TWireSnapshot end{"first", 64, 32, 16, 8};
+        const auto delta = WireDelta(end, begin);
+        UNIT_ASSERT(delta);
+        UNIT_ASSERT_VALUES_EQUAL(delta->MainLogical, 32);
+        UNIT_ASSERT_VALUES_EQUAL(delta->MainWire, 16);
+        UNIT_ASSERT_VALUES_EQUAL(delta->XdcLogical, 8);
+        UNIT_ASSERT_VALUES_EQUAL(delta->XdcWire, 4);
+        end.SessionId = "second";
+        UNIT_ASSERT(!WireDelta(end, begin));
+        UNIT_ASSERT(!WireDelta(begin, end));
+    }
+
     Y_UNIT_TEST(RoundTripMainRepetitive) {
         SKIP_WITHOUT_URING();
         RunCompressedRoundTrip(EMode::Main, EPayloadKind::Repetitive, "RoundTripMainRepetitive");
@@ -707,6 +690,106 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         SKIP_WITHOUT_URING();
         RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Incompressible, "RoundTripMainXdcIncompressible");
     }
+
+    Y_UNIT_TEST(ReconnectStartsANewWireMeasurement) {
+        SKIP_WITHOUT_URING();
+        TClusterOptions opts;
+        opts.Node1 = opts.Node2 = ZstdNode(true);
+        auto cluster = MakeCluster(opts);
+        auto *monitor = new TConnectionMonitorActor(2);
+        cluster->RegisterActor(monitor, 1);
+        auto sample = [&] {
+            RunLoad(*cluster, 1, 2, {.InlineSize = 32768, .RopeSize = 32768}, 32, 8, 1, "compressed exchange");
+            WaitStats(*cluster, 1, 2, [](const TSessionStats& s) {
+                return s.MainBatchesCompressed && s.XdcBlocksCompressed;
+            }, "both streams compressed");
+            auto snapshot = ParseWireSnapshot(GetSessionPage(*cluster, 1, 2));
+            UNIT_ASSERT(snapshot);
+            return snapshot;
+        };
+        const auto before = sample();
+        WaitFor(TDuration::Seconds(20), [&] { return monitor->Connects() > 0; }, "connected");
+        const size_t disconnects = monitor->Disconnects();
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
+        WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnects; }, "disconnected");
+        UNIT_ASSERT(!WireDelta(sample(), before));
+    }
+
+#ifndef LWTRACE_DISABLE
+    Y_UNIT_TEST(CompressedSessionMigratesDuringTransfer) {
+        SKIP_WITHOUT_URING();
+        NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "2");
+        TClusterOptions opts;
+        opts.Node1 = opts.Node2 = ZstdNode(true);
+        opts.MaxSerializeWindowSize = 16 * 1024;
+        opts.DeadPeer = TDuration::Seconds(60);
+        auto cluster = MakeCluster(opts, 4);
+
+        // Three connections guarantee two on one shard. Load every connection on that shard so any
+        // session picked by the balancer carries traffic, and leave the other shard idle.
+        struct TPeer {
+            ui32 Node;
+            TString SessionId;
+            ui64 Handle;
+            TRunningLoad Load;
+        };
+        std::array<TVector<TPeer>, 2> peers;
+        for (ui32 peer : {2u, 3u, 4u}) {
+            Establish(*cluster, 1, peer);
+            AssertMode(*cluster, 1, peer, EMode::MainXdc);
+            const TString page = GetSessionPage(*cluster, 1, peer);
+            peers.at(GetRowCounter(page, "OwnerShard")).push_back({
+                peer, GetRowValues(page, "SessionID").at(0), GetRowCounter(page, "EngineHandle"), {}});
+        }
+        const ui32 source = peers[0].size() >= 2 ? 0 : 1;
+
+        // Charge time to actual compression steps so offload sees sustained worker load on fast hosts too.
+        NLWTrace::TManager trace(*Singleton<NLWTrace::TProbeRegistry>(), true);
+        NLWTrace::TQuery query;
+        query.SetPerThreadLogSize(4096);
+        auto *block = query.AddBlocks();
+        block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
+        block->MutableProbeDesc()->SetName("IO");
+        auto *op = block->MutablePredicate()->AddOperators();
+        op->SetType(NLWTrace::OT_EQ);
+        op->AddArgument()->SetParam("operation");
+        op->AddArgument()->SetValue("compress-main");
+        block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
+        block->AddAction()->MutableSleepAction()->SetNanoSeconds(2'000'000);
+        trace.New("compression-load", query);
+
+        // A single request spans many serialization windows, so the two workers must handle the same event.
+        const TRequestShape shape{.InlineSize = 16 * 1024 * 1024, .RopeSize = 4 * 1024 * 1024};
+        for (auto& peer : peers[source]) {
+            peer.Load = StartLoad(*cluster, 1, peer.Node, shape, 1, 1, 1);
+        }
+        const TPeer *moved = nullptr;
+        WaitFor(TDuration::Seconds(30), [&] {
+            const auto records = TLoadTrace::ReadIo(trace, "compression-load");
+            for (const auto& peer : peers[source]) {
+                std::optional<TThread::TId> worker;
+                for (const auto& r : records) {
+                    // Only the test request produces payload-sized batches on this connection.
+                    if (r.Session != peer.Handle || r.Size < 1024) {
+                        continue;
+                    }
+                    if (worker && *worker != r.Tid) {
+                        moved = &peer;
+                        return true;
+                    }
+                    worker = r.Tid;
+                }
+            }
+            return false;
+        }, "the same connection ran compression on two workers during one transfer");
+        trace.Stop("compression-load");
+        const TString page = GetSessionPage(*cluster, 1, moved->Node);
+        UNIT_ASSERT_VALUES_EQUAL(GetRowValues(page, "SessionID").at(0), moved->SessionId);
+        for (const auto& peer : peers[source]) {
+            FinishLoad(peer.Load, TDuration::Seconds(60), "compressed load across shard handoff");
+        }
+    }
+#endif
 
     // A request that fits into one minimum-size write on an idle session is sent raw even though it compresses
     // well: the idle socket never waits for compression. The same data as a burst does get compressed.
@@ -788,6 +871,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
 
         RunLoad(*cluster, 1, 2, TRequestShape{.InlineSize = 32768, .Kind = EPayloadKind::Repetitive},
             /*total=*/64, /*inFly=*/64, /*channel=*/1, "burst");
+        trace.Stop();
         const std::vector<TIoRecord> records = trace.ReadIo();
 
         THashMap<ui64, std::vector<const TIoRecord*>> bySession;
@@ -1085,6 +1169,20 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         RunHandshakeCase({.Node1 = CrossDcNode(), .Node2 = CrossDcNode(),
             .Locations = MakeLocations(MakeLocation({}, "dc-a"), MakeLocation({}, "dc-b")),
             .Expected = EMode::Main}, "HandshakeCrossDcDifferentLabels");
+    }
+
+    Y_UNIT_TEST(HandshakeCrossDcLegacyAndEmptyLabels) {
+        SKIP_WITHOUT_URING();
+        NActorsInterconnect::TNodeLocation legacy;
+        ui32 dc = 0;
+        memcpy(&dc, "old", 3);
+        legacy.SetDataCenterNum(dc);
+        RunHandshakeCase({.Node1 = CrossDcNode(), .Node2 = CrossDcNode(),
+            .Locations = MakeLocations(TNodeLocation(legacy), MakeLocation({}, "new")),
+            .Expected = EMode::Main}, "HandshakeCrossDcLegacyLabel");
+        RunHandshakeCase({.Node1 = CrossDcNode(), .Node2 = CrossDcNode(false),
+            .Locations = MakeLocations(MakeLocation({}, ""), TNodeLocation(legacy)),
+            .Expected = EMode::None}, "HandshakeCrossDcEmptyLabel");
     }
 
     Y_UNIT_TEST(HandshakeCrossDcEqualLabels) {

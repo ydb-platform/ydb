@@ -15,6 +15,14 @@
 
 using namespace NActors;
 
+namespace NActors {
+    struct TEventDeserializerTestPeer {
+        static bool ReserveXdc(TEventDeserializer& receiver, ui16 channel, ui16 bytes) {
+            return receiver.ApplyXdcPush(channel, bytes);
+        }
+    };
+}
+
 namespace {
 
     using TChunkHeader = TEventSerializer::TChunkHeader;
@@ -209,10 +217,10 @@ namespace {
             Serializer.IssueMainBytes(Serializer.GetCumulativeProducedMain());
         }
 
-        size_t Write(const TContiguousSpan *spans, size_t n, size_t limit, bool xdc) {
+        size_t Write(const std::vector<TContiguousSpan>& spans, size_t limit, bool xdc) {
             TString& wire = xdc ? XdcWire : MainWire;
             size_t written = 0;
-            for (size_t i = 0; i < n && written < limit; ++i) {
+            for (size_t i = 0; i < Min<size_t>(64, spans.size()) && written < limit; ++i) {
                 const size_t take = Min(spans[i].size(), limit - written);
                 wire.append(spans[i].data(), take);
                 written += take;
@@ -224,18 +232,23 @@ namespace {
             return written;
         }
 
-        size_t WriteMain(size_t limit = Max<size_t>()) {
-            std::array<TContiguousSpan, 64> spans;
+        size_t IssueMainWrite() {
+            const auto& spans = Output.GetMainWireSpans();
             size_t bytes = 0;
-            const size_t n = Output.PrepareMainWrite(spans.data(), spans.size(), &bytes);
-            return Write(spans.data(), n, limit, false);
+            for (size_t i = 0; i < Min<size_t>(64, spans.size()); ++i) {
+                bytes += spans[i].size();
+            }
+            Output.IssueMainBytes(MainWire.size() + bytes);
+            return bytes;
+        }
+
+        size_t WriteMain(size_t limit = Max<size_t>()) {
+            return Write(Output.GetMainWireSpans(), Min(limit, IssueMainWrite()), false);
         }
 
         size_t WriteXdc(size_t limit = Max<size_t>()) {
-            std::array<TContiguousSpan, 64> spans;
-            size_t bytes = 0;
-            const size_t n = Output.PrepareXdcWrite(spans.data(), spans.size(), &bytes);
-            return Write(spans.data(), n, limit, true);
+            const size_t credit = Output.GetXdcAllowedToSend() - XdcWire.size();
+            return Write(Output.GetXdcWireSpans(), Min(limit, credit), true);
         }
 
         bool CompressStep(size_t mainWireRoom = Max<size_t>()) {
@@ -258,8 +271,8 @@ namespace {
         void CheckFlushed() {
             UNIT_ASSERT(ConcatSpans(MainLogical).empty());
             UNIT_ASSERT(ConcatSpans(XdcLogical).empty());
-            UNIT_ASSERT(!Output.HasMainWireData());
-            UNIT_ASSERT(!Output.HasXdcWireData());
+            UNIT_ASSERT(Output.GetMainWireSpans().empty());
+            UNIT_ASSERT(Output.GetXdcWireSpans().empty());
             UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedMain(), Serializer.GetCumulativeProducedMain());
             UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedXdc(), Serializer.GetCumulativeProducedXdc());
             UNIT_ASSERT_VALUES_EQUAL(Output.GetPendingMainWireBytes(Serializer.GetCumulativeProducedMain()), 0u);
@@ -759,6 +772,22 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         }
     }
 
+    Y_UNIT_TEST(XdcSavingsIncludeTheDescriptorAtTheBoundary) {
+        const TString payload(1000, 'x');
+        const TString push = MakePush(1, payload.size());
+        const size_t wire = CompressFrame(payload).size() + TV2Compression::XdcDescriptorSize;
+        UNIT_ASSERT_LT(wire, payload.size());
+        const ui32 savings = payload.size() - wire; // exactly per mille for this 1000-byte block
+        TV2Codec codec;
+        for (ui32 threshold : {savings, savings + 1}) {
+            std::vector<TContiguousSpan> main{push}, xdc{payload};
+            TV2CompressedOutput output(ModeMainXdc, {.MinSavingsPerMille = threshold});
+            UNIT_ASSERT(output.CompressStep(main, xdc, codec, Max<size_t>()));
+            UNIT_ASSERT_VALUES_EQUAL(output.GetStats().XdcBlocksCompressed, threshold == savings);
+            UNIT_ASSERT_VALUES_EQUAL(output.GetStats().XdcBlocksMissed, threshold > savings);
+        }
+    }
+
     Y_UNIT_TEST(CompressStepDecidesXdcBlockBeforeMainBatch) {
         TSender sender(ModeMainXdc, true);
         for (ui64 i = 0; i < 4; ++i) {
@@ -776,8 +805,8 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
             UNIT_ASSERT_VALUES_EQUAL(stats.XdcBlockLogicalBytes, logicalXdc);
             UNIT_ASSERT_VALUES_EQUAL(stats.MainBatchesCompressed + stats.MainBatchesMissed, 0u);
         }
-        UNIT_ASSERT(!sender.Output.HasMainWireData());
-        UNIT_ASSERT(sender.Output.HasXdcWireData());
+        UNIT_ASSERT(sender.Output.GetMainWireSpans().empty());
+        UNIT_ASSERT(!sender.Output.GetXdcWireSpans().empty());
         // No XDC credit before the PUSH commands are submitted on main.
         UNIT_ASSERT_VALUES_EQUAL(sender.WriteXdc(), 0u);
 
@@ -860,9 +889,9 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         sender.Produce();
         UNIT_ASSERT(sender.CompressStep());
         UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
-        UNIT_ASSERT(!sender.Output.HasMainWireData());
+        UNIT_ASSERT(sender.Output.GetMainWireSpans().empty());
         UNIT_ASSERT(sender.CompressStep());
-        UNIT_ASSERT(sender.Output.HasMainWireData());
+        UNIT_ASSERT(!sender.Output.GetMainWireSpans().empty());
         UNIT_ASSERT_VALUES_EQUAL(sender.Output.GetStats().XdcBlocksCompressed, 1u);
         sender.Drain();
         UNIT_ASSERT_GT(sender.Output.GetStats().XdcBlocksCompressed, 1u);
@@ -922,15 +951,13 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         UNIT_ASSERT_GT(sender.Output.GetStats().XdcBlocksCompressed, 0u);
 
         // The main write is submitted but completes after the XDC write.
-        std::array<TContiguousSpan, 64> mainSpans;
-        size_t mainBytes = 0;
-        const size_t n = sender.Output.PrepareMainWrite(mainSpans.data(), mainSpans.size(), &mainBytes);
+        const size_t mainBytes = sender.IssueMainWrite();
         UNIT_ASSERT_GT(mainBytes, 0u);
         UNIT_ASSERT_GT(sender.WriteXdc(), 0u);
-        UNIT_ASSERT(!sender.Output.HasXdcWireData());
+        UNIT_ASSERT(sender.Output.GetXdcWireSpans().empty());
         UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedXdc(), sender.Serializer.GetCumulativeProducedXdc());
         UNIT_ASSERT_VALUES_EQUAL(sender.Serializer.GetCumulativeCommittedMain(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(sender.Write(mainSpans.data(), n, Max<size_t>(), false), mainBytes);
+        UNIT_ASSERT_VALUES_EQUAL(sender.Write(sender.Output.GetMainWireSpans(), mainBytes, false), mainBytes);
         sender.CheckFlushed();
 
         TReceiver receiver(ModeMainXdc);
@@ -1029,6 +1056,16 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
         // Unknown chunk types, raw and inside a block, also without compression.
         expectError({}, MakeChunk(7 << TChunkHeader::ChannelBits, "abc"));
         expectError(ModeMain, MakeWrapper(CompressFrame(MakeChunk(15 << TChunkHeader::ChannelBits, "abc"))));
+    }
+
+    Y_UNIT_TEST(XdcPushRequiresDeclaredDestinations) {
+        TReceiver receiver(ModeMainXdc);
+        receiver.PushMain(MakeDeclare(1, 64) + MakeDescriptor(128, 32));
+        auto reserve = [&](ui16 bytes) {
+            return TEventDeserializerTestPeer::ReserveXdc(receiver.Deserializer, 1, bytes);
+        };
+        UNIT_ASSERT(!reserve(32));
+        UNIT_ASSERT_EXCEPTION(reserve(64), TExEventFormatError);
     }
 
     Y_UNIT_TEST(MalformedXdcDescriptor) {

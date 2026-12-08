@@ -328,6 +328,7 @@ namespace NActors {
     };
 
     class TEventDeserializer {
+        friend struct TEventDeserializerTestPeer;
         static constexpr size_t NumDefaultChannels = 16;
 
         using TEventHeader = TEventSerializer::TEventHeader;
@@ -424,7 +425,7 @@ namespace NActors {
         TPendingEvent& CurrentEvent(TPerChannelQueue& queue);
         void ApplyXdcDeclare(TPendingEvent& ev, const char *data, size_t length);
         // Returns true when the PUSH completed the coverage of an open compressed XDC block.
-        bool ApplyXdcPush(ui16 channel, TPendingEvent& ev, ui16 nbytes);
+        bool ApplyXdcPush(ui16 channel, ui16 nbytes);
         void TryDeliver(TPerChannelQueue& queue, IEventProcessor *eventProcessor, TActorId sessionId);
 
         // Processes one complete chunk at the front of `source` (Accum or an expanded kCompressedChunk), header

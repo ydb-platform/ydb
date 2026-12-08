@@ -720,9 +720,12 @@ namespace NActors {
         ev.EvSerInfo.IsExtendedFormat = true;
     }
 
-    bool TEventDeserializer::ApplyXdcPush(ui16 channel, TPendingEvent& ev, ui16 nbytes) {
-        Y_ABORT_UNLESS(nbytes);
-        Y_ABORT_UNLESS(ev.Declared);
+    bool TEventDeserializer::ApplyXdcPush(ui16 channel, ui16 nbytes) {
+        auto& pending = GetQueue(channel).Pending;
+        if (!nbytes || pending.empty() || pending.back().HeaderComplete || !pending.back().Declared) {
+            throw TExEventFormatError();
+        }
+        auto& buffers = pending.back().XdcBuffers;
         // While a compressed block is open, its PUSH commands supply the destinations the block expands into
         // instead of direct readv targets.
         TCompressedXdcInput *block = IsXdcBlockOpen() ? XdcInputQ.back().Block.get() : nullptr;
@@ -731,21 +734,22 @@ namespace NActors {
         }
         size_t remain = nbytes;
         while (remain) {
-            Y_ABORT_UNLESS(!ev.XdcBuffers.empty(), "XDC push exceeds declared external size");
-            auto& front = ev.XdcBuffers.front();
-            const size_t take = Min<size_t>(remain, front.size());
-            Y_ABORT_UNLESS(take);
-            const TMutableContiguousSpan span(front.data(), take);
+            if (buffers.empty()) {
+                throw TExEventFormatError();
+            }
+            auto& front = buffers.front();
+            auto span = front.SubSpan(0, remain);
             if (block) {
                 block->Destinations.push_back(TXdcDestination{.Channel = channel, .Span = span});
             } else {
                 XdcInputQ.push_back(TXdcInputItem{.Channel = channel, .Span = span});
             }
-            front = TMutableContiguousSpan(front.data() + take, front.size() - take);
-            if (!front.size()) {
-                ev.XdcBuffers.pop_front();
+            if (span.size() == front.size()) {
+                buffers.pop_front();
+            } else {
+                front = front.SubSpan(span.size(), front.size() - span.size());
             }
-            remain -= take;
+            remain -= span.size();
         }
         if (block) {
             block->CoverageLeft -= nbytes;
@@ -907,9 +911,7 @@ namespace NActors {
             }
 
             case TChunkHeader::kXdcPush: {
-                TPerChannelQueue& queue = GetQueue(header.GetChannel());
-                Y_ABORT_UNLESS(!queue.Pending.empty() && !queue.Pending.back().HeaderComplete);
-                if (ApplyXdcPush(header.GetChannel(), queue.Pending.back(), length)) {
+                if (ApplyXdcPush(header.GetChannel(), length)) {
                     // The XDC frame may have arrived before the PUSH that closed its block.
                     const TCompressedXdcInput& block = *XdcInputQ.back().Block;
                     if (block.Filled == block.Descriptor.EncodedLength) {

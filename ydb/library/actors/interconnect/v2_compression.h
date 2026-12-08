@@ -72,8 +72,6 @@ namespace NActors {
     struct TV2CompressionMode {
         bool Main = false; // kCompressedChunk may be sent and received
         bool Xdc = false; // kCompressedXdcBlock may be sent and received; implies Main and an active XDC socket
-
-        explicit operator bool() const { return Main; }
     };
 
     struct TV2CompressionSenderSettings {
@@ -166,7 +164,6 @@ namespace NActors {
         // .second (the main wire end of the last PUSH covering them, or of the whole wrapper containing it).
         std::deque<std::pair<ui64, ui64>> XdcCredit;
         ui64 XdcAllowed = 0;
-        ui64 MainSubmittedEnd = 0;
 
         TStats Stats;
 
@@ -185,7 +182,7 @@ namespace NActors {
         bool FrontNeedsDescriptor(ui64 xdcPos) const;
         void DecideXdcRaw(TSpanCursor& xdc, size_t length);
         void CompressXdcBlock(const TSpanCursor& pushCursor, TSpanCursor& xdc, TV2Codec& codec, size_t mainWireRoom);
-        size_t StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk);
+        void StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk, bool hasDescriptor);
         void OnPushStaged(ui64 xdcPos, size_t length, ui64 mainWireEnd);
         void AddCredit(ui64 xdcWireEnd, ui64 mainWireEnd);
 
@@ -216,17 +213,12 @@ namespace NActors {
         // Staged wire bytes still outstanding, plus the raw fallback size of unstaged chunks and their descriptor.
         ui64 GetPendingMainWireBytes(ui64 logicalProduced) const;
 
-        bool HasMainWireData() const { return !Main.Spans.empty(); }
-        bool HasXdcWireData() const { return !Xdc.Spans.empty(); }
+        const std::vector<TContiguousSpan>& GetMainWireSpans() const { return Main.Spans; }
+        const std::vector<TContiguousSpan>& GetXdcWireSpans() const { return Xdc.Spans; }
 
-        // Fills `out` with up to maxSpans spans from the head of the main wire queue (all of them, never splitting a
-        // span) and returns the number of spans; *bytes receives their total size. Records the end of this range as
-        // the submitted main frontier for XDC credit. Call only when no main write is outstanding.
-        size_t PrepareMainWrite(TContiguousSpan *out, size_t maxSpans, size_t *bytes);
-
-        // Same for the XDC wire queue, limited to the bytes covered by XDC send credit (may split a span). Call only
-        // when no XDC write is outstanding.
-        size_t PrepareXdcWrite(TContiguousSpan *out, size_t maxSpans, size_t *bytes);
+        // The end of the prepared main write grants credit through the last PUSH it covers, in wire bytes.
+        void IssueMainBytes(ui64 mainWireEnd);
+        ui64 GetXdcAllowedToSend() const { return XdcAllowed; }
 
         // Wire bytes written by a completed write (possibly short). Drops them from the wire queue, releases owned
         // buffers that are fully written, and returns the number of logical bytes that became complete: raw bytes

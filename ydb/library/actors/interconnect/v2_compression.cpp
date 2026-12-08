@@ -110,12 +110,7 @@ namespace NActors {
         {}
 
         bool Empty() const {
-            for (size_t i = Index; i < Spans->size(); ++i) {
-                if ((*Spans)[i].size() > (i == Index ? Offset : 0)) {
-                    return false;
-                }
-            }
-            return true;
+            return Available(1) == 0;
         }
 
         // Number of bytes after the cursor, counted up to `limit`.
@@ -229,8 +224,6 @@ namespace NActors {
         chunk->IsPush = header.GetType() == TChunkHeader::kXdcPush;
         chunk->XdcBytes = chunk->IsPush ? header.Length : 0;
         Y_DEBUG_ABORT_UNLESS(!chunk->IsPush || chunk->XdcBytes, "empty kXdcPush in the logical main stream");
-        // An empty PUSH carries nothing, so it needs no XDC region; treat it as an ordinary chunk.
-        chunk->IsPush = chunk->IsPush && chunk->XdcBytes;
         if (!cursor.Advance(chunk->MainBytes)) {
             Y_DEBUG_ABORT("incomplete chunk in the logical main stream");
             return false;
@@ -420,15 +413,14 @@ namespace NActors {
 
     TV2CompressedOutput::~TV2CompressedOutput() = default;
 
-    size_t TV2CompressedOutput::StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk) {
-        size_t framed = chunk.MainBytes;
+    void TV2CompressedOutput::StageChunkRaw(TSpanCursor& mainIn, TSpanCursor& xdcIn, const TChunkInfo& chunk,
+            bool hasDescriptor) {
         const ui64 xdcPos = MainFramerXdcPos;
         if (chunk.IsPush) {
             if (xdcPos == Xdc.LogicalStaged) {
                 DecideXdcRaw(xdcIn, chunk.XdcBytes);
-            } else if (FrontNeedsDescriptor(xdcPos)) {
+            } else if (hasDescriptor) {
                 AppendOwned(Main, MakeDescriptorChunk(*XdcBlock), 0);
-                framed += TV2Compression::XdcDescriptorSize;
                 Stats.XdcBlockWireBytes += TV2Compression::XdcDescriptorSize;
             }
         }
@@ -436,7 +428,6 @@ namespace NActors {
         if (chunk.IsPush) {
             OnPushStaged(xdcPos, chunk.XdcBytes, Main.WireStaged);
         }
-        return framed;
     }
 
     bool TV2CompressedOutput::StageRaw(std::vector<TContiguousSpan>& mainLogical,
@@ -454,15 +445,14 @@ namespace NActors {
             }
             const ui64 xdcPos = MainFramerXdcPos;
             const bool undecided = chunk.IsPush && xdcPos == Xdc.LogicalStaged;
-            const size_t framed = chunk.MainBytes
-                + (chunk.IsPush && !undecided && FrontNeedsDescriptor(xdcPos) ? TV2Compression::XdcDescriptorSize : 0);
+            const bool hasDescriptor = chunk.IsPush && FrontNeedsDescriptor(xdcPos);
+            const size_t framed = chunk.MainBytes + (hasDescriptor ? TV2Compression::XdcDescriptorSize : 0);
             const size_t xdcNew = undecided ? chunk.XdcBytes : 0;
             if (staged && (mainBytes + framed > cap || xdcBytes + xdcNew > cap)) {
                 break;
             }
-            const size_t stagedFramed = StageChunkRaw(mainIn, xdcIn, chunk);
-            Y_DEBUG_ABORT_UNLESS(stagedFramed == framed);
-            mainBytes += stagedFramed;
+            StageChunkRaw(mainIn, xdcIn, chunk, hasDescriptor);
+            mainBytes += framed;
             xdcBytes += xdcNew;
             staged = true;
         }
@@ -492,7 +482,7 @@ namespace NActors {
         size_t framed = 0;
         size_t descriptorBytes = 0;
         ui64 xdcPos = MainFramerXdcPos;
-        std::optional<TChunkInfo> oversized;
+        std::optional<TPlanItem> oversized;
 
         for (TSpanCursor look = mainIn;;) {
             TSpanCursor next = look;
@@ -525,7 +515,7 @@ namespace NActors {
             }
             if (framed + cost > TV2Compression::MaxBlockSize) {
                 if (plan.empty()) {
-                    oversized = chunk;
+                    oversized = item;
                 }
                 break;
             }
@@ -542,7 +532,7 @@ namespace NActors {
         if (plan.empty()) {
             if (oversized) {
                 // A chunk that does not fit a block alone (with its descriptor) can only go raw.
-                StageChunkRaw(mainIn, xdcIn, *oversized);
+                StageChunkRaw(mainIn, xdcIn, oversized->Chunk, oversized->HasDescriptor);
             }
             mainIn.Commit();
             xdcIn.Commit();
@@ -597,10 +587,7 @@ namespace NActors {
         }
 
         for (const TPlanItem& item : plan) {
-            const size_t staged = StageChunkRaw(mainIn, xdcIn, item.Chunk);
-            Y_DEBUG_ABORT_UNLESS(staged == item.Chunk.MainBytes
-                + (item.HasDescriptor ? TV2Compression::XdcDescriptorSize : 0));
-            Y_UNUSED(staged);
+            StageChunkRaw(mainIn, xdcIn, item.Chunk, item.HasDescriptor);
         }
         mainIn.Commit();
         xdcIn.Commit();
@@ -608,39 +595,11 @@ namespace NActors {
         return true;
     }
 
-    size_t TV2CompressedOutput::PrepareMainWrite(TContiguousSpan *out, size_t maxSpans, size_t *bytes) {
-        const size_t n = Min(maxSpans, Main.Spans.size());
-        size_t total = 0;
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = Main.Spans[i];
-            total += out[i].size();
-        }
-        *bytes = total;
-        MainSubmittedEnd = Max<ui64>(MainSubmittedEnd, Main.WireCommitted + total);
-        return n;
-    }
-
-    size_t TV2CompressedOutput::PrepareXdcWrite(TContiguousSpan *out, size_t maxSpans, size_t *bytes) {
-        while (!XdcCredit.empty() && XdcCredit.front().second <= MainSubmittedEnd) {
-            XdcAllowed = Max(XdcAllowed, XdcCredit.front().first);
+    void TV2CompressedOutput::IssueMainBytes(ui64 mainWireEnd) {
+        while (!XdcCredit.empty() && XdcCredit.front().second <= mainWireEnd) {
+            XdcAllowed = XdcCredit.front().first;
             XdcCredit.pop_front();
         }
-        Y_DEBUG_ABORT_UNLESS(XdcAllowed <= Xdc.WireStaged);
-        Y_DEBUG_ABORT_UNLESS(Xdc.WireCommitted <= XdcAllowed);
-        size_t limit = XdcAllowed > Xdc.WireCommitted ? XdcAllowed - Xdc.WireCommitted : 0;
-        size_t n = 0;
-        size_t total = 0;
-        for (const TContiguousSpan& span : Xdc.Spans) {
-            if (n == maxSpans || !limit) {
-                break;
-            }
-            const size_t take = Min(span.size(), limit);
-            out[n++] = TContiguousSpan(span.data(), take);
-            total += take;
-            limit -= take;
-        }
-        *bytes = total;
-        return n;
     }
 
     size_t TV2CompressedOutput::CommitMain(size_t wireBytes) {

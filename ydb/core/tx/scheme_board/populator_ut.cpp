@@ -376,6 +376,106 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         CheckRemoteSubscriberDelta(true);
     }
 
+    Y_UNIT_TEST(RemoteDeltaSubscriberGetsFullNotificationsAfterCoalescingAndRelink) {
+        TTestBasicRuntime runtime(2);
+        const THashMap<ui32, TVector<ui32>> replicaNodes{{0, {1}}};
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaNodes));
+
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TString path = "/Root/Table";
+        const auto publisher = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.AllocateEdgeActor();
+        const auto info = GetStateStorageInfo(runtime);
+        const auto service = info->RingGroups.front().Rings.front().Replicas.front();
+        const auto replica = runtime.GetLocalServiceId(service, 1);
+        UNIT_ASSERT(replica);
+        UNIT_ASSERT_VALUES_UNEQUAL(replica.NodeId(), subscriber.NodeId());
+
+        auto receive = [&] {
+            auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, TDuration::Seconds(10));
+            UNIT_ASSERT(notify->Cookie);
+            return notify;
+        };
+        auto ack = [&](const NInternalEvents::TEvNotify::TPtr& notify) {
+            const auto& record = notify->Get()->GetRecord();
+            auto response = MakeHolder<NInternalEvents::TEvNotifyAck>(record.GetVersion());
+            if (!record.GetIsDeletion()) {
+                TPathId(record.GetPathOwnerId(), record.GetLocalPathId()).ToProto(*response->Record.MutableRetainedPathId());
+            }
+            runtime.Send(new IEventHandle(replica, subscriber, response.Release(), 0, notify->Cookie), 0, true);
+        };
+        auto publish = [&](ui64 localPathId, ui64 version, bool split) {
+            const TPathId pathId(owner, localPathId);
+            auto describe = GenerateDescribe(path, pathId, version, TDomainId(owner, 1));
+            describe.SetStatus(NKikimrScheme::StatusSuccess);
+            const auto serialized = SerializeDescribeSchemeResult(MakePartitionData(split, true), describe);
+            const auto description = MakeOpaquePathDescription("", describe);
+            auto update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(owner, 1, description);
+            update->SetDescribeSchemeResultSerialized(serialized);
+            update->Record.SetNeedAck(true);
+            runtime.Send(new IEventHandle(replica, publisher, update.Release(), 0, version), 0, true);
+            auto response = runtime.GrabEdgeEvent<NSchemeshardEvents::TEvUpdateAck>(publisher, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, version);
+            return serialized;
+        };
+
+        auto subscribe = MakeHolder<NInternalEvents::TEvSubscribe>(path, owner);
+        auto& capabilities = *subscribe->Record.MutableCapabilities();
+        capabilities.SetAckNotifications(true);
+        capabilities.SetSupportsPathDescriptionDelta(true);
+        runtime.Send(new IEventHandle(replica, subscriber, subscribe.Release()), 0, true);
+        auto weak = receive();
+        UNIT_ASSERT(weak->Get()->GetRecord().GetIsDeletion());
+        UNIT_ASSERT(!weak->Get()->GetRecord().GetStrong());
+
+        runtime.Send(new IEventHandle(replica, publisher, new NInternalEvents::TEvHandshakeRequest(owner, 1)), 0, true);
+        runtime.GrabEdgeEvent<NInternalEvents::TEvHandshakeResponse>(publisher, TDuration::Seconds(10));
+        runtime.Send(new IEventHandle(replica, publisher, new NInternalEvents::TEvCommitRequest(owner, 1)), 0, true);
+        runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(publisher, TDuration::Seconds(10));
+
+        ack(weak);
+        auto strong = receive();
+        UNIT_ASSERT(strong->Get()->GetRecord().GetIsDeletion());
+        UNIT_ASSERT(strong->Get()->GetRecord().GetStrong());
+        UNIT_ASSERT_VALUES_EQUAL(strong->Get()->GetRecord().GetVersion(), weak->Get()->GetRecord().GetVersion());
+        UNIT_ASSERT_VALUES_UNEQUAL(strong->Cookie, weak->Cookie);
+        ack(strong);
+
+        publish(1, 1, false);
+        auto initial = receive();
+        UNIT_ASSERT_VALUES_EQUAL(initial->Get()->GetRecord().GetVersion(), 1);
+        UNIT_ASSERT(initial->Get()->GetRecord().HasDescribeSchemeResultSerialized());
+
+        // Only the latest version can be sent once the outstanding notification is acknowledged.
+        publish(1, 2, true);
+        const auto latestBytes = publish(1, 3, false);
+        ack(initial);
+        auto latest = receive();
+        const auto& latestRecord = latest->Get()->GetRecord();
+        UNIT_ASSERT_VALUES_EQUAL(latestRecord.GetVersion(), 3);
+        UNIT_ASSERT(!latestRecord.HasPathDescriptionDelta());
+        UNIT_ASSERT_VALUES_EQUAL(latestRecord.GetDescribeSchemeResultSerialized(), latestBytes);
+
+        // Relinking a subscription by name discards the old path's pending ACK and retained base.
+        const auto replacementBytes = publish(2, 3, true);
+        auto replacement = receive();
+        const auto& replacementRecord = replacement->Get()->GetRecord();
+        UNIT_ASSERT_VALUES_EQUAL(replacementRecord.GetLocalPathId(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(replacementRecord.GetVersion(), 3);
+        UNIT_ASSERT(!replacementRecord.HasPathDescriptionDelta());
+        UNIT_ASSERT_VALUES_EQUAL(replacementRecord.GetDescribeSchemeResultSerialized(), replacementBytes);
+        UNIT_ASSERT_VALUES_UNEQUAL(replacement->Cookie, latest->Cookie);
+        ack(replacement);
+
+        publish(2, 4, false);
+        auto delta = receive();
+        const auto& deltaRecord = delta->Get()->GetRecord();
+        UNIT_ASSERT_VALUES_EQUAL(deltaRecord.GetLocalPathId(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(deltaRecord.GetVersion(), 4);
+        UNIT_ASSERT(deltaRecord.HasPathDescriptionDelta());
+        UNIT_ASSERT_VALUES_EQUAL(deltaRecord.GetPathDescriptionDelta().GetBaseVersion(), 3);
+    }
+
     Y_UNIT_TEST(SkipsUnframedAndSmallDescriptions) {
         NKikimrSchemeBoard::TPathDescriptionDelta delta;
         UNIT_ASSERT(!TryBuildPathDescriptionDelta("small", "tiny", delta));

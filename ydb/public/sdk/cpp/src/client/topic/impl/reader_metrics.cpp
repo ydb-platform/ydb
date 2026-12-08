@@ -18,12 +18,7 @@ namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
-TReaderDecompressionMetrics::TReaderDecompressionMetrics(NMetrics::TLabels topicLabels)
-    : TopicLabels(std::move(topicLabels))
-{
-}
-
-std::optional<TReaderDecompressionMetrics::ECodecKind> TReaderDecompressionMetrics::ClassifyCodec(int codec) noexcept {
+std::optional<TReaderMetrics::TDurations::ECodecKind> TReaderMetrics::TDurations::ClassifyCodec(int codec) noexcept {
     switch (codec) {
         case Ydb::Topic::CODEC_RAW:
         case Ydb::Topic::CODEC_UNSPECIFIED:
@@ -41,22 +36,22 @@ std::optional<TReaderDecompressionMetrics::ECodecKind> TReaderDecompressionMetri
     }
 }
 
-TReaderDecompressionMetrics::TTask::~TTask() {
+TReaderMetrics::TDurations::TTask::~TTask() {
     HandOver(std::nullopt);
 }
 
-void TReaderDecompressionMetrics::TTask::Prepared(int codec, size_t count) noexcept {
+void TReaderMetrics::TDurations::TTask::Prepared(int codec, size_t count) noexcept {
     if (const auto kind = ClassifyCodec(codec)) {
         Counts[SeriesIndex(*kind, Outcome)] += count;
     }
     Outcome = EOutcome::LookupError;
 }
 
-void TReaderDecompressionMetrics::TTask::Ready() noexcept {
+void TReaderMetrics::TDurations::TTask::Ready() noexcept {
     HandOver(TClock::now());
 }
 
-void TReaderDecompressionMetrics::TTask::AddCompression(int codec, double elapsed) noexcept {
+void TReaderMetrics::TDurations::TTask::AddCompression(int codec, double elapsed) noexcept {
     try {
         Compression.emplace_back(SeriesIndex(*ClassifyCodec(codec), Outcome), elapsed);
     } catch (...) {
@@ -64,106 +59,123 @@ void TReaderDecompressionMetrics::TTask::AddCompression(int codec, double elapse
     }
 }
 
-void TReaderDecompressionMetrics::TTask::HandOver(std::optional<TClock::time_point> readyAt) noexcept {
+void TReaderMetrics::TDurations::TTask::HandOver(std::optional<TClock::time_point> readyAt) noexcept {
     if (Compression.empty() && !readyAt) {
         return;
     }
+    bool busy = true;
+    size_t stored = 0;
     try {
         std::lock_guard guard(Durations.Lock);
-        for (const auto& [series, elapsed] : Compression) {
-            Durations.Append(Durations.Series[series], {elapsed, 1});
-        }
+        busy = Durations.Busy;
+        const auto store = [&](size_t series, double elapsed, std::uint64_t count) {
+            if (Durations.Pending.size() < MaxPendingSamples) { // a pair is stored whole or dropped
+                Durations.Pending.push_back({elapsed, count, static_cast<std::uint8_t>(series)});
+                ++stored;
+            }
+        };
         if (readyAt) {
             const auto sinceReceipt = std::chrono::duration<double>(*readyAt - ReceivedAt).count();
             for (size_t series = 0; series < Counts.size(); ++series) {
                 if (Counts[series]) {
-                    Durations.Append(Durations.Series[SeriesPerHistogram + series], {sinceReceipt, Counts[series]});
+                    store(SeriesPerHistogram + series, sinceReceipt, Counts[series]);
                 }
             }
         }
+        for (const auto& [series, elapsed] : Compression) {
+            store(series, elapsed, 1);
+        }
     } catch (...) {
-        // A telemetry allocation failure drops the samples of this task.
+        // A telemetry allocation failure drops the pairs not stored yet.
     }
     Compression.clear();
-}
-
-void TReaderDecompressionMetrics::Append(TSeries& series, TSample sample) {
-    sample.Count = std::min(sample.Count, MaxPendingSamples - series.PendingCount);
-    if (sample.Count) {
-        series.Pending.push_back(sample);
-        series.PendingCount += sample.Count;
+    if (stored && !busy) {
+        Durations.MarkDirty(); // outside Lock; a busy node is continued by the export thread itself
     }
 }
 
-void TReaderDecompressionMetrics::Export(NMetrics::IMetricRegistry& registry) noexcept {
-    std::array<std::vector<TSample>, SeriesCount> pending;
+bool TReaderMetrics::TDurations::Export(size_t& budget, bool final) {
+    if (Next == Backlog.size() && !TakePending()) {
+        return true;
+    }
+    if (!Drain(budget, final)) {
+        return false; // out of budget: next turn; registration or RecordMany failed: next cycle
+    }
+    if (final && TakePending() && !Drain(budget, final)) {
+        return false; // hand-overs made before the stop that waited behind the backlog
+    }
+    bool more = false;
     {
         std::lock_guard guard(Lock);
-        for (size_t series = 0; series < SeriesCount; ++series) {
-            pending[series].swap(Series[series].Pending);
-            Series[series].PendingCount = 0;
-        }
+        Busy = false;
+        more = !Pending.empty();
     }
-    std::vector<double> values;
-    for (size_t series = 0; series < SeriesCount; ++series) {
-        if (!pending[series].empty()) {
-            ExportSeries(registry, series, pending[series], values);
-        }
+    if (more) {
+        MarkDirty(); // handed over during this backlog: next cycle
     }
+    return true;
 }
 
-void TReaderDecompressionMetrics::ExportSeries(NMetrics::IMetricRegistry& registry, size_t series,
-    std::vector<TSample>& samples, std::vector<double>& values) noexcept
-{
-    auto& instrument = Series[series].Instrument;
-    size_t sent = 0; // samples before samples[sent] are recorded
-    size_t sentCount = 0; // values of samples[sent] that are recorded
-    try {
-        if (!instrument) {
-            instrument = MakeHistogram(registry, series);
-        }
-        if (instrument) {
-            const auto record = [&](size_t sample, size_t count) {
-                instrument->RecordMany(values);
-                values.clear();
-                sent = sample;
-                sentCount = count;
-            };
-            values.reserve(MaxRecordManyValues);
-            for (size_t i = 0; i < samples.size(); ++i) {
-                for (size_t taken = 0; taken < samples[i].Count;) {
-                    const auto chunk = std::min(samples[i].Count - taken, MaxRecordManyValues - values.size());
-                    values.insert(values.end(), chunk, samples[i].Elapsed);
-                    taken += chunk;
-                    if (values.size() == MaxRecordManyValues) {
-                        record(i, taken);
-                    }
-                }
-            }
-            if (!values.empty()) {
-                record(samples.size(), 0);
-            }
-            return;
-        }
-    } catch (...) {
-        // The failed chunk and the samples after it stay pending. A registry that partly
-        // accepted the chunk sees those values again on retry (at-least-once).
-    }
-    values.clear();
-    samples[sent].Count -= sentCount;
-    try {
-        std::lock_guard guard(Lock);
-        for (size_t i = sent; i < samples.size(); ++i) {
-            Append(Series[series], samples[i]);
-        }
-    } catch (...) {
-        // A telemetry allocation failure drops the samples.
-    }
+bool TReaderMetrics::TDurations::TakePending() {
+    Backlog.clear(); // keeps the capacity, which goes back to Pending
+    Next = 0;
+    std::lock_guard guard(Lock);
+    Pending.swap(Backlog);
+    Busy = !Backlog.empty();
+    return Busy;
 }
 
-std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram(
-    NMetrics::IMetricRegistry& registry, size_t series) const
-{
+bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
+    while (Next < Backlog.size()) {
+        if (!budget) {
+            return false;
+        }
+        auto& sample = Backlog[Next];
+        NMetrics::IHistogram* const histogram = Instrument(sample.Series, budget);
+        if (!histogram) {
+            if (!final && !Refused[sample.Series]) {
+                return false; // registration failed: the backlog stays for the next cycle
+            }
+            ++Next; // refused, or a final pass that nobody is left to retry for: never published
+            continue;
+        }
+        if (!budget) {
+            return false; // the registration took the last unit
+        }
+        const auto chunk = static_cast<size_t>(std::min<std::uint64_t>(sample.Count, std::min(budget, MaxRecordManyValues)));
+        Values.assign(chunk, sample.Elapsed);
+        budget -= chunk;
+        sample.Count -= chunk; // before the call: a chunk is offered once
+        if (!sample.Count) {
+            ++Next;
+        }
+        try {
+            histogram->RecordMany(Values);
+        } catch (...) {
+            return false; // the registry may have applied a part of the chunk, so it is not sent again
+        }
+    }
+    return true;
+}
+
+NMetrics::IHistogram* TReaderMetrics::TDurations::Instrument(std::uint8_t series, size_t& budget) {
+    if (!Instruments) {
+        Instruments = std::make_unique<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>>();
+    }
+    auto& instrument = (*Instruments)[series];
+    if (!instrument && !Refused[series]) {
+        --budget;
+        try {
+            instrument = MakeHistogram(series);
+            Refused[series] = !instrument; // null: the registry does not provide this histogram
+        } catch (...) {
+            // Transient: the pairs stay for the next cycle.
+        }
+    }
+    return instrument.get();
+}
+
+std::shared_ptr<NMetrics::IHistogram> TReaderMetrics::TDurations::MakeHistogram(size_t series) const {
     constexpr std::array<std::string_view, static_cast<size_t>(ECodecKind::Count)> codecNames = {
         "gzip", "lzop", "zstd", "kafka_batch", "custom", "unknown",
     };
@@ -172,29 +184,27 @@ std::shared_ptr<NMetrics::IHistogram> TReaderDecompressionMetrics::MakeHistogram
     };
     const auto outcome = series % OutcomeCount;
     auto labels = TopicLabels;
-    labels.emplace(std::string(NObservability::MetricLabel::kCodec), codecNames[series % SeriesPerHistogram / OutcomeCount]);
-    labels.emplace(std::string(NObservability::MetricLabel::kOutcome),
+    labels.emplace(std::string(NObs::MetricLabel::kCodec), codecNames[series % SeriesPerHistogram / OutcomeCount]);
+    labels.emplace(std::string(NObs::MetricLabel::kOutcome),
         outcome == static_cast<size_t>(EOutcome::Ok) ? "ok" : "error");
     if (outcome != static_cast<size_t>(EOutcome::Ok)) {
-        labels.emplace(std::string(NObservability::MetricLabel::kErrorType), errorTypes[outcome]);
+        labels.emplace(std::string(NObs::MetricLabel::kErrorType), errorTypes[outcome]);
     }
     const bool compression = series < SeriesPerHistogram;
     // Use the provider's configured buckets. Registration may happen after
     // the meter provider has been shared with other threads.
-    return registry.Histogram(
-        std::string(compression ? NObservability::MetricName::kTopicReaderCompressionDuration
-                                : NObservability::MetricName::kTopicReaderMessageProcessingDuration),
+    return Owner.Registry->Histogram(
+        std::string(compression ? NObs::MetricName::kTopicReaderCompressionDuration
+                                : NObs::MetricName::kTopicReaderMessageProcessingDuration),
         {},
         labels,
-        std::string(compression ? NObservability::MetricDescription::kTopicReaderCompressionDuration
-                                : NObservability::MetricDescription::kTopicReaderMessageProcessingDuration),
-        std::string(NObservability::MetricUnit::kSeconds));
+        std::string(compression ? NObs::MetricDescription::kTopicReaderCompressionDuration
+                                : NObs::MetricDescription::kTopicReaderMessageProcessingDuration),
+        std::string(NObs::MetricUnit::kSeconds));
 }
 
-void TReaderDecompressionMetrics::Release() noexcept {
-    for (auto& series : Series) {
-        series.Instrument.reset();
-    }
+void TReaderMetrics::TDurations::Release() noexcept {
+    Instruments.reset();
 }
 
 namespace {
@@ -220,7 +230,6 @@ constexpr TTopicCounter TopicCounters[] = {
 
 TReaderMetrics::TTopic::TTopic(TReaderMetrics& owner, NMetrics::TLabels labels)
     : TNode(owner)
-    , Durations(labels)
     , Labels(std::move(labels))
 {
     Enlist();
@@ -363,7 +372,6 @@ bool TReaderMetrics::TTopic::Export(size_t& budget, bool final) {
         done = ExportCounter(this->*counter.Counter, Labels, counter.Name, counter.Description,
             NObs::MetricUnit::kMessage, budget, final) && done;
     }
-    Durations.Export(*Owner.Registry);
     return done;
 }
 
@@ -371,7 +379,6 @@ void TReaderMetrics::TTopic::Release() noexcept {
     for (const auto& counter : TopicCounters) {
         ReleaseCounter(this->*counter.Counter);
     }
-    Durations.Release();
 }
 
 bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,

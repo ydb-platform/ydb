@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -26,105 +27,6 @@ namespace NYdb::inline Dev {
 class TGRpcConnectionsImpl;
 
 namespace NTopic {
-
-class TReaderDecompressionMetrics final {
-public:
-    enum class ECodecKind : std::uint8_t {
-        Gzip, Lzop, Zstd, KafkaBatch, Custom, Unknown, Count,
-    };
-    enum class EOutcome : std::uint8_t {
-        Ok, LookupError, DecompressionError, Count,
-    };
-
-    explicit TReaderDecompressionMetrics(NMetrics::TLabels topicLabels);
-    using TClock = std::chrono::steady_clock;
-
-private:
-    static constexpr size_t OutcomeCount = static_cast<size_t>(EOutcome::Count);
-    static constexpr size_t SeriesPerHistogram = static_cast<size_t>(ECodecKind::Count) * OutcomeCount;
-
-public:
-    // Local to a decompression task frame. The samples are handed over under one lock acquisition
-    // when the task becomes ready; a task that cleanup abandoned hands over its codec samples at the end.
-    class TTask {
-    public:
-        TTask(TReaderDecompressionMetrics& durations, TClock::time_point receivedAt)
-            : Durations(durations), ReceivedAt(receivedAt) {}
-        TTask(const TTask&) = delete;
-        TTask& operator=(const TTask&) = delete;
-        ~TTask();
-
-        // Creates the task state at the first message that needs a codec. A template because
-        // TReaderMetrics::TTopic is incomplete here.
-        template <class TTopicPtr>
-        static void Start(std::optional<TTask>& task, const TTopicPtr& topic,
-            const std::optional<TClock::time_point>& receivedAt)
-        {
-            if (!task && topic && receivedAt) {
-                task.emplace(topic->Durations, *receivedAt);
-            }
-        }
-
-        static auto TimeCodec(std::optional<TTask>& task, int codec) {
-            const auto exceptions = task ? std::uncaught_exceptions() : 0;
-            const auto start = task ? TClock::now() : TClock::time_point{};
-            return TDeferredOnceFunction([&task, codec, exceptions, start]() noexcept {
-                if (task) {
-                    task->Outcome = std::uncaught_exceptions() == exceptions ? EOutcome::Ok : EOutcome::DecompressionError;
-                    task->AddCompression(codec, std::chrono::duration<double>(TClock::now() - start).count());
-                }
-            });
-        }
-
-        void Prepared(int codec, size_t count) noexcept;
-        void Ready() noexcept;
-
-    private:
-        void AddCompression(int codec, double elapsed) noexcept;
-        void HandOver(std::optional<TClock::time_point> readyAt) noexcept;
-
-        TReaderDecompressionMetrics& Durations;
-        TClock::time_point ReceivedAt;
-        // If lookup throws, TimeCodec never runs for this input.
-        EOutcome Outcome = EOutcome::LookupError;
-        std::array<size_t, SeriesPerHistogram> Counts{}; // prepared records per codec and outcome
-        std::vector<std::pair<size_t, double>> Compression; // (series, elapsed) per codec call
-    };
-    static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
-
-private:
-    friend class TReaderMetrics;
-
-    // Export thread only. Registers lazily and keeps the samples when the registry fails.
-    void Export(NMetrics::IMetricRegistry& registry) noexcept;
-    void Release() noexcept;
-
-    static constexpr size_t SeriesCount = 2 * SeriesPerHistogram; // compression series, then processing series
-    static constexpr size_t MaxPendingSamples = 16'384;
-    static constexpr size_t MaxRecordManyValues = 1'024;
-
-    struct TSample {
-        double Elapsed;
-        size_t Count;
-    };
-    struct TSeries {
-        std::vector<TSample> Pending; // under Lock
-        size_t PendingCount = 0; // under Lock; sum of Pending counts, at most MaxPendingSamples
-        std::shared_ptr<NMetrics::IHistogram> Instrument; // export pass only
-    };
-
-    static constexpr size_t SeriesIndex(ECodecKind codec, EOutcome outcome) {
-        return static_cast<size_t>(codec) * OutcomeCount + static_cast<size_t>(outcome);
-    }
-    void Append(TSeries& series, TSample sample);
-    std::shared_ptr<NMetrics::IHistogram> MakeHistogram(NMetrics::IMetricRegistry& registry, size_t series) const;
-    void ExportSeries(NMetrics::IMetricRegistry& registry, size_t series,
-        std::vector<TSample>& samples, std::vector<double>& values) noexcept;
-
-    const NMetrics::TLabels TopicLabels;
-    std::mutex Lock; // never held across a registry call
-    std::array<TSeries, SeriesCount> Series;
-};
 
 // Topic reader metrics of the SDK metrics contract.
 //
@@ -220,13 +122,118 @@ public:
         bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
     };
 
+    // Duration histograms of one topic. A node of its own: only a task hand-over marks it, so a
+    // topic without decompression is never visited.
+    class TDurations final : public TNode {
+    public:
+        enum class ECodecKind : std::uint8_t {
+            Gzip, Lzop, Zstd, KafkaBatch, Custom, Unknown, Count,
+        };
+        enum class EOutcome : std::uint8_t {
+            Ok, LookupError, DecompressionError, Count,
+        };
+        using TClock = std::chrono::steady_clock;
+
+    private:
+        static constexpr size_t OutcomeCount = static_cast<size_t>(EOutcome::Count);
+        static constexpr size_t SeriesPerHistogram = static_cast<size_t>(ECodecKind::Count) * OutcomeCount;
+        static constexpr size_t SeriesCount = 2 * SeriesPerHistogram; // compression series, then processing series
+
+    public:
+        // Local to a decompression task frame. The samples are handed over under one lock acquisition
+        // when the task becomes ready; a task that cleanup abandoned hands over its codec samples at the end.
+        class TTask {
+        public:
+            TTask(TDurations& durations, TClock::time_point receivedAt)
+                : Durations(durations), ReceivedAt(receivedAt) {}
+            TTask(const TTask&) = delete;
+            TTask& operator=(const TTask&) = delete;
+            ~TTask();
+
+            // Creates the task state at the first message that needs a codec. A template because
+            // TTopic is incomplete here.
+            template <class TTopicPtr>
+            static void Start(std::optional<TTask>& task, const TTopicPtr& topic,
+                const std::optional<TClock::time_point>& receivedAt)
+            {
+                if (!task && topic && receivedAt) {
+                    task.emplace(topic->Durations, *receivedAt);
+                }
+            }
+
+            static auto TimeCodec(std::optional<TTask>& task, int codec) {
+                const auto exceptions = task ? std::uncaught_exceptions() : 0;
+                const auto start = task ? TClock::now() : TClock::time_point{};
+                return TDeferredOnceFunction([&task, codec, exceptions, start]() noexcept {
+                    if (task) {
+                        task->Outcome = std::uncaught_exceptions() == exceptions ? EOutcome::Ok : EOutcome::DecompressionError;
+                        task->AddCompression(codec, std::chrono::duration<double>(TClock::now() - start).count());
+                    }
+                });
+            }
+
+            void Prepared(int codec, size_t count) noexcept;
+            void Ready() noexcept;
+
+        private:
+            void AddCompression(int codec, double elapsed) noexcept;
+            void HandOver(std::optional<TClock::time_point> readyAt) noexcept;
+
+            TDurations& Durations;
+            TClock::time_point ReceivedAt;
+            // If lookup throws, TimeCodec never runs for this input.
+            EOutcome Outcome = EOutcome::LookupError;
+            std::array<std::uint64_t, SeriesPerHistogram> Counts{}; // prepared records per codec and outcome
+            std::vector<std::pair<size_t, double>> Compression; // (series, elapsed) per codec call
+        };
+        static std::optional<ECodecKind> ClassifyCodec(int codec) noexcept;
+
+        TDurations(TReaderMetrics& owner, const NMetrics::TLabels& topicLabels) noexcept
+            : TNode(owner)
+            , TopicLabels(topicLabels)
+        {
+            Enlist();
+        }
+
+    private:
+        static constexpr size_t MaxPendingSamples = 16'384; // stored pairs per topic, whatever their weight
+        static constexpr size_t MaxRecordManyValues = 1'024;
+
+        struct TSample {
+            double Elapsed;
+            std::uint64_t Count;
+            std::uint8_t Series;
+        };
+
+        static constexpr size_t SeriesIndex(ECodecKind codec, EOutcome outcome) {
+            return static_cast<size_t>(codec) * OutcomeCount + static_cast<size_t>(outcome);
+        }
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+        bool TakePending();
+        bool Drain(size_t& budget, bool final);
+        NMetrics::IHistogram* Instrument(std::uint8_t series, size_t& budget);
+        std::shared_ptr<NMetrics::IHistogram> MakeHistogram(size_t series) const;
+
+        const NMetrics::TLabels& TopicLabels;
+        std::mutex Lock; // hand-over and swap only; never held across a registry call or MarkDirty()
+        std::vector<TSample> Pending; // under Lock, at most MaxPendingSamples
+        bool Busy = false; // under Lock: the export thread holds a backlog and takes Pending itself
+
+        // Export thread only.
+        std::vector<TSample> Backlog;
+        size_t Next = 0; // first pair of Backlog with weight left
+        std::vector<double> Values; // RecordMany argument, at most MaxRecordManyValues
+        std::unique_ptr<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>> Instruments;
+        std::bitset<SeriesCount> Refused; // Histogram() returned null: never asked again, its pairs are dropped
+    };
+
     class TTopic final : public TNode {
     public:
         TCounter ReceivedMessages{*this};
         TCounter DeliveredMessages{*this};
         TCounter CommitQueued{*this};
         TCounter CommitAcknowledged{*this};
-        TReaderDecompressionMetrics Durations;
 
     private:
         friend TReaderMetrics;
@@ -236,6 +243,9 @@ public:
         void Release() noexcept override;
 
         const NMetrics::TLabels Labels;
+
+    public:
+        TDurations Durations{Owner, Labels}; // after Labels, which it refers to
     };
 
     // Returns nullptr unless the driver has a metric registry and the reader has a name, and when
@@ -293,6 +303,8 @@ private:
 
     std::chrono::steady_clock::time_point DirectReceivedAt; // session lock
 };
+
+using TReaderDecompressionMetrics = TReaderMetrics::TDurations;
 
 } // namespace NTopic
 } // namespace NYdb

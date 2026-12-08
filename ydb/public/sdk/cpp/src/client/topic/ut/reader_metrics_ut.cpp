@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -75,14 +76,15 @@ public:
         }
         auto histogram = TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit);
         if (OnHistogram) {
-            return OnHistogram(histogram);
+            return OnHistogram(name, labels, histogram);
         }
         return histogram;
     }
 
     std::atomic<size_t> HistogramRegistrations = 0;
     std::function<void()> BeforeHistogram;
-    std::function<std::shared_ptr<NMetrics::IHistogram>(std::shared_ptr<NMetrics::IHistogram>)> OnHistogram;
+    std::function<std::shared_ptr<NMetrics::IHistogram>(const std::string&, const NMetrics::TLabels&,
+        std::shared_ptr<NMetrics::IHistogram>)> OnHistogram;
 };
 
 // Forwards every Add to the registry's counter, then runs a test action. Runs `onDestroy` when the
@@ -134,27 +136,58 @@ private:
     int Calls = 0;
 };
 
-// Runs a test action on every record, then forwards the values to the registry's histogram.
+// Runs a test action with the number of values of every record, then forwards them to the registry's histogram.
 class TCallbackHistogram : public NMetrics::IHistogram {
 public:
-    TCallbackHistogram(std::shared_ptr<NMetrics::IHistogram> histogram, std::function<void()> onRecord)
+    TCallbackHistogram(std::shared_ptr<NMetrics::IHistogram> histogram, std::function<void(size_t)> onRecord)
         : Histogram(std::move(histogram))
         , OnRecord(std::move(onRecord))
     {}
 
     void Record(double value) override {
-        OnRecord();
+        OnRecord(1);
         Histogram->Record(value);
     }
 
     void RecordMany(const std::vector<double>& values) override {
-        OnRecord();
+        OnRecord(values.size());
         Histogram->RecordMany(values);
     }
 
 private:
     std::shared_ptr<NMetrics::IHistogram> Histogram;
-    std::function<void()> OnRecord;
+    std::function<void(size_t)> OnRecord;
+};
+
+// Records a chunk with the default RecordMany, a loop of Record(), and logs the chunk's size. The 513th
+// Record() throws once, after 512 values of its chunk were recorded, and sets `failed` to that chunk's size.
+class TPartlyFailingHistogram final : public NMetrics::IHistogram {
+public:
+    TPartlyFailingHistogram(std::shared_ptr<NMetrics::IHistogram> histogram, std::vector<size_t>& chunks,
+        NThreading::TPromise<size_t> failed)
+        : Histogram(std::move(histogram))
+        , Chunks(chunks)
+        , Failed(std::move(failed))
+    {}
+
+    void Record(double value) override {
+        if (++Records == 513) {
+            Failed.SetValue(Chunks.back());
+            throw std::runtime_error("record failed");
+        }
+        Histogram->Record(value);
+    }
+
+    void RecordMany(const std::vector<double>& values) override {
+        Chunks.push_back(values.size());
+        NMetrics::IHistogram::RecordMany(values);
+    }
+
+private:
+    const std::shared_ptr<NMetrics::IHistogram> Histogram;
+    std::vector<size_t>& Chunks;
+    NThreading::TPromise<size_t> Failed;
+    size_t Records = 0;
 };
 
 // Gives registry callbacks running on SDK threads the reader that the test thread creates.
@@ -549,8 +582,10 @@ void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) 
         return std::make_shared<TCallbackCounter>(std::move(counter), [&log] { log.Record(); });
     };
     registry->BeforeHistogram = [&log] { log.Record(); };
-    registry->OnHistogram = [&log](std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram> {
-        return std::make_shared<TCallbackHistogram>(std::move(histogram), [&log] { log.Record(); });
+    registry->OnHistogram = [&log](const std::string&, const NMetrics::TLabels&, std::shared_ptr<NMetrics::IHistogram> histogram)
+        -> std::shared_ptr<NMetrics::IHistogram>
+    {
+        return std::make_shared<TCallbackHistogram>(std::move(histogram), [&log](size_t) { log.Record(); });
     };
 
     auto config = setup.MakeDriverConfig();
@@ -1192,9 +1227,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(KafkaBatchIsExportedInBoundedRecordManyCalls) {
+    Y_UNIT_TEST(KafkaBatchKeepsItsFullWeight) {
         TReaderState state;
-        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 10'000);
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 50'000);
         state.Exporter->Start();
         state.Exporter->Stop();
 
@@ -1203,23 +1238,158 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         const auto processing = state.Registry->GetHistogram(ProcessingDurationMetric, labels);
         UNIT_ASSERT(compression && processing);
         UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 10'000u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 50'000u);
         UNIT_ASSERT_VALUES_EQUAL(processing->RecordCalls(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 10u);
+        UNIT_ASSERT(processing->RecordManyCalls() >= 49);
     }
 
-    Y_UNIT_TEST(PendingSamplesAreCappedPerSeries) {
+    Y_UNIT_TEST(PendingPairsAreBoundedNotTheirWeight) {
         TReaderState state;
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        RunTask(*topic, ECodec::KAFKA_BATCH, 10'000);
-        RunTask(*topic, ECodec::KAFKA_BATCH, 10'000);
+        for (int i = 0; i < 8'193; ++i) { // two pairs per task: the last task's pairs exceed 16,384
+            RunTask(*topic, ECodec::KAFKA_BATCH, 3);
+        }
         state.Exporter->Start();
         state.Exporter->Stop();
 
-        const auto processing = state.Registry->GetHistogram(ProcessingDurationMetric, UnitHistogramLabels("kafka_batch"));
-        UNIT_ASSERT(processing);
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 16'384u);
-        UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 16u);
+        const auto labels = UnitHistogramLabels("kafka_batch");
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*state.Registry, ProcessingDurationMetric, labels), 3u * 8'192);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*state.Registry, CompressionDurationMetric, labels), 8'192u);
+    }
+
+    Y_UNIT_TEST(RecordManyChunksStayWithinTheTurnBudget) {
+        std::vector<std::pair<std::string, size_t>> chunks; // (reader.name, values) per processing record; export thread
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [&chunks](const std::string& name, const NMetrics::TLabels& labels,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDurationMetric) {
+                return histogram;
+            }
+            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, reader = labels.at("reader.name")](size_t values) {
+                chunks.emplace_back(reader, values);
+            });
+        };
+        TReaderState state(registry);
+        const auto a = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "a"}});
+        const auto b = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "b"}});
+        RunTask(*a->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 50'000);
+        RunTask(*b->GetTopic(UnitTopic), ECodec::GZIP, 1);
+        state.Exporter->Start();
+
+        auto labels = UnitHistogramLabels("gzip");
+        labels.emplace("reader.name", "b");
+        UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, ProcessingDurationMetric, labels) == 1; }));
+        state.Exporter->Stop();
+
+        size_t sumA = 0;
+        size_t lastA = 0;
+        size_t indexB = chunks.size();
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            UNIT_ASSERT(chunks[i].second <= 1'024);
+            if (chunks[i].first == "a") {
+                sumA += chunks[i].second;
+                lastA = i;
+            } else {
+                indexB = i;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sumA, 50'000u);
+        UNIT_ASSERT(indexB < lastA);
+    }
+
+    Y_UNIT_TEST(DurationStateIsNotAllocatedWithTheTopic) {
+        static_assert(sizeof(TReaderMetrics::TDurations) <= 256);
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(5);
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 5);
+    }
+
+    Y_UNIT_TEST(FailedRecordManyChunkIsNotSentAgain) {
+        std::vector<size_t> chunks; // export thread; read after the exporter stopped
+        auto failed = NThreading::NewPromise<size_t>();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [&chunks, failed](const std::string& name, const NMetrics::TLabels&,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDurationMetric) {
+                return histogram;
+            }
+            return std::make_shared<TPartlyFailingHistogram>(std::move(histogram), chunks, failed);
+        };
+        TReaderState state(registry);
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 2'048);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(failed.GetFuture().Wait(TDuration::Seconds(30)));
+        const size_t recorded = 2'048 - failed.GetFuture().GetValue() + 512;
+        const auto labels = UnitHistogramLabels("kafka_batch");
+        UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, ProcessingDurationMetric, labels) == recorded; }));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(std::accumulate(chunks.begin(), chunks.end(), size_t{0}), 2'048u);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, ProcessingDurationMetric, labels), recorded);
+    }
+
+    Y_UNIT_TEST(FailedChunkLeavesLaterChunksPending) {
+        std::vector<size_t> chunks; // export thread; read after the exporter stopped
+        auto firstChunk = NThreading::NewPromise<size_t>();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [&chunks, firstChunk](const std::string& name, const NMetrics::TLabels&,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDurationMetric) {
+                return histogram;
+            }
+            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, firstChunk](size_t values) mutable {
+                chunks.push_back(values);
+                if (!firstChunk.HasValue()) {
+                    firstChunk.SetValue(values);
+                    throw std::runtime_error("update failed before recording");
+                }
+            });
+        };
+        TReaderState state(registry);
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(firstChunk.GetFuture().Wait(TDuration::Seconds(30)));
+        const size_t lost = firstChunk.GetFuture().GetValue();
+        const auto labels = UnitHistogramLabels("kafka_batch");
+        UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, ProcessingDurationMetric, labels) == 4'096 - lost; }));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT(lost >= 1 && lost <= 1'024);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, ProcessingDurationMetric, labels), 4'096 - lost);
+        UNIT_ASSERT_VALUES_EQUAL(std::accumulate(chunks.begin(), chunks.end(), size_t{0}), 4'096u);
+    }
+
+    Y_UNIT_TEST(RefusedHistogramIsNotRequestedAgain) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [](const std::string&, const NMetrics::TLabels& labels,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            return labels.at("codec") == "zstd" ? nullptr : histogram;
+        };
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        const auto labels = UnitHistogramLabels("gzip");
+        state.Exporter->Start();
+
+        for (size_t round = 1; round <= 2; ++round) {
+            RunTask(*topic, ECodec::ZSTD, 1); // handed over first, so its pairs are published before the gzip ones
+            RunTask(*topic, ECodec::GZIP, 1);
+            UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, ProcessingDurationMetric, labels) == round; }));
+        }
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 4u); // zstd and gzip, compression and processing
     }
 
     Y_UNIT_TEST(TaskSamplesAreHandedOverWhenTheTaskIsReady) {

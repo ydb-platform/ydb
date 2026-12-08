@@ -302,6 +302,31 @@ void NewGenerationRegisteredBeforeOldReleaseOwnsSeries(sdkmetrics::AggregationTe
     ASSERT_TRUE(AssignmentGaugesAre(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false));
 }
 
+// Four generations of one key overlap and the second one's callback owns the first. Released in the middle (taking
+// the oldest with it), then the newest, then the last: the newest live generation reports and the key owes one 0.
+void OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    ASSERT_NE(registry, nullptr);
+    auto oldest = registry->ObservableGauge(PartitionSessionCountName, [] { return 10.0; }, {{"topic", "orders"}});
+    ASSERT_NE(oldest, nullptr);
+    auto owner = registry->ObservableGauge(PartitionSessionCountName,
+        [handle = std::move(oldest)] { return handle ? 11.0 : 0.0; }, {{"topic", "orders"}});
+    auto newer = registry->ObservableGauge(PartitionSessionCountName, [] { return 12.0; }, {{"topic", "orders"}});
+    auto newest = registry->ObservableGauge(PartitionSessionCountName, [] { return 13.0; }, {{"topic", "orders"}});
+    ASSERT_TRUE(owner && newer && newest);
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 13}}, {}, false));
+
+    owner.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 13}}, {}, false));
+    newest.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 12}}, {}, false));
+    newer.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 0}}, {}, false));
+    ASSERT_TRUE(AssignmentGaugesAre(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false));
+}
+
 void ThrowingCallbackReportsNoPoint(sdkmetrics::AggregationTemporality temporality) {
     auto f = MakeFixture(temporality);
     const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
@@ -592,6 +617,14 @@ TEST(OtelObservableGauge, NewGenerationRegisteredBeforeOldReleaseOwnsSeriesCumul
 
 TEST(OtelObservableGauge, NewGenerationRegisteredBeforeOldReleaseOwnsSeriesDelta) {
     NewGenerationRegisteredBeforeOldReleaseOwnsSeries(sdkmetrics::AggregationTemporality::kDelta);
+}
+
+TEST(OtelObservableGauge, OverlappingGenerationsReleasedOutOfOrderCumulative) {
+    OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality::kCumulative);
+}
+
+TEST(OtelObservableGauge, OverlappingGenerationsReleasedOutOfOrderDelta) {
+    OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality::kDelta);
 }
 
 TEST(OtelObservableGauge, ThrowingCallbackReportsNoPointCumulative) {

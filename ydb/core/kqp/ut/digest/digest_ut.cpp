@@ -688,8 +688,21 @@ Y_UNIT_TEST_SUITE(Digest) {
         const auto expected = reads(execute(local, ECollectQueryStatsMode::Basic));
         UNIT_ASSERT_VALUES_EQUAL(expected.first, 512);
         UNIT_ASSERT_GT(expected.second, 0);
-        UNIT_ASSERT_VALUES_EQUAL(reads(execute(publish, ECollectQueryStatsMode::Basic)), expected);
-        UNIT_ASSERT_VALUES_EQUAL(reads(execute(publish, ECollectQueryStatsMode::Profile)), expected);
+        const auto basic = execute(publish, ECollectQueryStatsMode::Basic);
+        UNIT_ASSERT_VALUES_EQUAL(reads(basic), expected);
+        UNIT_ASSERT(TProtoAccessor::GetProto(*basic.GetStats()).query_plan().empty());
+        for (auto mode : { ECollectQueryStatsMode::Full, ECollectQueryStatsMode::Profile }) {
+            const auto result = execute(publish, mode);
+            UNIT_ASSERT_VALUES_EQUAL(reads(result), expected);
+            const auto& text = TProtoAccessor::GetProto(*result.GetStats()).query_plan();
+            NJson::TJsonValue plan;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(text, &plan), text);
+            UNIT_ASSERT_STRING_CONTAINS(text, "digest_a");
+            UNIT_ASSERT_C(!FindPlanNodes(plan, "Stats.Tasks").empty(), text);
+            if (mode == ECollectQueryStatsMode::Profile) {
+                UNIT_ASSERT_C(!FindPlanNodes(plan, "Nodes.[0].FinishedTasks").empty(), text);
+            }
+        }
         UNIT_ASSERT(!execute(publish, ECollectQueryStatsMode::None).GetStats());
     }
 

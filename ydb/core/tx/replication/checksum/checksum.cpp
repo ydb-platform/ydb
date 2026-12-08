@@ -3,12 +3,12 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/request_types.h>
 #include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/table_digest/aggregate.h>
-#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 

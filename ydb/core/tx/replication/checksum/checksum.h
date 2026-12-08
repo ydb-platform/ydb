@@ -18,8 +18,8 @@ namespace Ydb {
     enum StatusIds_StatusCode : int;
 }
 
-namespace Ydb::TableStats {
-    class QueryStats;
+namespace NKqpProto {
+    class TKqpStatsQuery;
 }
 
 namespace NKikimr::NReplication::NChecksum {
@@ -38,7 +38,7 @@ struct TEvResult: TEventLocal<TEvResult, EventSpaceBegin(TKikimrEvents::ES_REPLI
     Ydb::StatusIds_StatusCode Status{};
     NYql::TIssues Issues;
     TTableChecksum Checksum;
-    std::unique_ptr<const Ydb::TableStats::QueryStats> ScanStats;
+    std::unique_ptr<NKqpProto::TKqpStatsQuery> ScanStats;
 };
 
 struct TEvSnapshot: TEventLocal<TEvSnapshot, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 101> {

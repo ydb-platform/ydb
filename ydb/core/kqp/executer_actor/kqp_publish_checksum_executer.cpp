@@ -6,12 +6,10 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/mvcc_version.h>
 #include <ydb/core/kqp/common/simple/services.h>
-#include <ydb/core/kqp/common/stats/query_stats.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -22,7 +20,7 @@ namespace {
 class TPublishChecksumScan: public TActorBootstrapped<TPublishChecksumScan> {
 public:
     TPublishChecksumScan(TActorId parent, const NReplication::NChecksum::TSettings& settings, TString sql, const TString& poolId,
-        const std::optional<NResourcePool::TPoolSettings>& poolConfig)
+        const std::optional<NResourcePool::TPoolSettings>& poolConfig, Ydb::Table::QueryStatsCollection::Mode statsMode)
         : Parent(parent)
         , Deadline(settings.Deadline)
         , Algorithm(settings.Algorithm)
@@ -44,7 +42,7 @@ public:
         query.MutableTxControl()->mutable_begin_tx()->mutable_snapshot_read_only();
         query.MutableTxControl()->set_commit_tx(true);
         // RU accounting needs the scan metrics even when the caller omits query statistics.
-        query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
+        query.SetCollectStats(Max(statsMode, Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC));
     }
 
     void Bootstrap() {
@@ -66,19 +64,15 @@ public:
 
 private:
     void Handle(TEvKqp::TEvQueryResponse::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
-        const auto& response = record.GetResponse();
+        auto& record = ev->Get()->Record;
+        auto& response = *record.MutableResponse();
         auto result = MakeHolder<NReplication::NChecksum::TEvResult>();
         result->Status = record.GetYdbStatus();
         NYql::IssuesFromMessage(response.GetQueryIssues(), result->Issues);
         if (result->Status == Ydb::StatusIds::SUCCESS) {
             result->ReadChecksumRow(response.YdbResultsSize() == 1 ? &response.GetYdbResults(0) : nullptr, Algorithm);
         }
-        if (response.HasQueryStats()) {
-            auto stats = std::make_unique<Ydb::TableStats::QueryStats>();
-            FillQueryStats(*stats, response);
-            result->ScanStats = std::move(stats);
-        }
+        result->ScanStats.reset(response.release_querystats());
         Send(Parent, result.Release());
         PassAway();
     }
@@ -114,7 +108,7 @@ class TKqpPublishChecksumExecuter: public TActorBootstrapped<TKqpPublishChecksum
 public:
     TKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, TActorId target, const TString& database,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
-        NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext)
+        NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext, Ydb::Table::QueryStatsCollection::Mode statsMode)
         : Tx(std::move(tx))
         , Target(target)
         , StreamResult(streamResult)
@@ -128,9 +122,9 @@ public:
             Settings.Path = database + "/" + Settings.Path;
         }
         Settings.Algorithm = publication.GetAlgorithm();
-        Settings.CreateScan = [poolId = requestContext.PoolId, poolConfig = requestContext.PoolConfig](
+        Settings.CreateScan = [poolId = requestContext.PoolId, poolConfig = requestContext.PoolConfig, statsMode](
                                   TActorId parent, const NReplication::NChecksum::TSettings& settings, TString sql) {
-            return new TPublishChecksumScan(parent, settings, std::move(sql), poolId, poolConfig);
+            return new TPublishChecksumScan(parent, settings, std::move(sql), poolId, poolConfig, statsMode);
         };
         Settings.Deadline = deadline;
         if (userToken && !userToken->GetSerializedToken().empty()) {
@@ -162,24 +156,8 @@ private:
             return;
         }
         Publisher = {};
-        const auto& result = *ev->Get();
-        if (result.ScanStats) {
-            auto* stats = Response->Record.MutableResponse()->MutableResult()->MutableStats();
-            stats->SetCpuTimeUs(result.ScanStats->total_cpu_time_us());
-            stats->SetDurationUs(result.ScanStats->total_duration_us());
-            NKqpProto::TKqpExecutionExtraStats extra;
-            for (const auto& phase : result.ScanStats->query_phases()) {
-                extra.SetAffectedShards(extra.GetAffectedShards() + phase.affected_shards());
-                for (const auto& table : phase.table_access()) {
-                    auto* reads = stats->AddTables();
-                    reads->SetTablePath(table.name());
-                    reads->SetReadRows(table.reads().rows());
-                    reads->SetReadBytes(table.reads().bytes());
-                    reads->SetAffectedPartitions(table.partitions_count());
-                }
-            }
-            stats->MutableExtra()->PackFrom(extra);
-        }
+        auto& result = *ev->Get();
+        Response->SubqueryStats = std::move(result.ScanStats);
         if (result.Status != Ydb::StatusIds::SUCCESS) {
             return Finish(result.Status, result.Issues);
         }
@@ -258,9 +236,9 @@ private:
 
 IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
-    NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext) {
-    return new TKqpPublishChecksumExecuter(
-        std::move(tx), target, database, std::move(userToken), deadline, std::move(alloc), streamResult, std::move(formats), requestContext);
+    NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext, Ydb::Table::QueryStatsCollection::Mode statsMode) {
+    return new TKqpPublishChecksumExecuter(std::move(tx), target, database, std::move(userToken), deadline, std::move(alloc), streamResult,
+        std::move(formats), requestContext, statsMode);
 }
 
 }   // namespace NKikimr::NKqp

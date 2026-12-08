@@ -1281,7 +1281,7 @@ public:
             const auto& deadlines = QueryState->QueryDeadlines;
             ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
                 deadlines.CancelAt ? Min(deadlines.TimeoutAt, deadlines.CancelAt) : deadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
-                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext));
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
             ++QueryState->CurrentTx;
             QueryState->Commited = QueryState->Commit;
             co_return;
@@ -3097,6 +3097,18 @@ public:
         if (executerResults.HasStats()) {
             QueryState->QueryStats.Executions.emplace_back();
             QueryState->QueryStats.Executions.back().Swap(executerResults.MutableStats());
+        }
+        if (auto& subquery = ev->SubqueryStats) {
+            for (auto& execution : *subquery->MutableExecutions()) {
+                QueryState->QueryStats.Executions.emplace_back().Swap(&execution);
+            }
+            QueryState->CpuTime += TDuration::MicroSeconds(subquery->GetWorkerCpuTimeUs());
+            if (subquery->HasCompilation()) {
+                const auto& compilation = subquery->GetCompilation();
+                QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
+                QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
+            }
         }
 
         QueryState->QueryStats.LocksBrokenAsBreaker += ev->LocksBrokenAsBreaker;

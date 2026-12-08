@@ -3,11 +3,11 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
-#include <ydb/public/api/protos/ydb_query_stats.pb.h>
 
 #include <util/generic/algorithm.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -32,7 +32,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;
     TTableChecksum ScanChecksum;
-    std::unique_ptr<const Ydb::TableStats::QueryStats> ScanStats;
+    std::unique_ptr<NKqpProto::TKqpStatsQuery> ScanStats;
     EPhase Phase = EPhase::Table;
     TActorId Child;
 

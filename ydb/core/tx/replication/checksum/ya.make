@@ -7,6 +7,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
+    ydb/core/protos
     ydb/core/scheme
     ydb/core/tx/scheme_cache
     ydb/core/tx/tx_proxy

@@ -282,14 +282,18 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
 
     Y_UNIT_TEST(TimeoutLogDistinguishesSubmissionFromPolling) {
         for (auto call : {TFixture::ECall::Setup, TFixture::ECall::Revoke}) {
-            TFixture f;
             std::optional<NStructuredLog::TStructuredMessage> fields;
-            auto observer = f.Runtime.AddObserver<NLog::TEvLog>([&](NLog::TEvLog::TPtr& event) {
-                const auto& log = *event->Get();
-                if (log.Component == NKikimrServices::IAM_DELEGATION && log.Line == "IAM delegation failed") {
-                    UNIT_ASSERT(log.StructuredMessage);
-                    fields = *log.StructuredMessage;
+            TFixture f;
+            f.Runtime.SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+                if (event->GetTypeRewrite() == NLog::TEvLog::EventType) {
+                    const auto& log = *event->Get<NLog::TEvLog>();
+                    if (log.Component == NKikimrServices::IAM_DELEGATION
+                        && log.Line == "IAM delegation failed" && log.StructuredMessage)
+                    {
+                        fields = *log.StructuredMessage;
+                    }
                 }
+                return TTestActorRuntimeBase::DefaultFilterFunc(runtime, event);
             });
             f.Update();
             if (call == TFixture::ECall::Setup) {
@@ -303,7 +307,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
                 f.Take(f.Polls);
                 f.Result(Ydb::StatusIds::TIMEOUT, 43);
             }
-            f.Until([&] { return fields.has_value(); });
+            UNIT_ASSERT(fields.has_value());
             UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("outcome").value(),
                 call == TFixture::ECall::Setup ? "Unknown" : "Accepted");
             UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("operationId").value(),

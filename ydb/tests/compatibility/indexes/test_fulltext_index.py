@@ -1,10 +1,12 @@
 import pytest
 import re
+import yatest.common
 import ydb as ydbs
 
 from ydb.tests.library.fixtures import fulltext
-from ydb.tests.library.common.wait_for import wait_for
+from ydb.tests.library.common.wait_for import wait_for, wait_for_and_assert
 from ydb.tests.library.compatibility.fixtures import RollingUpgradeAndDowngradeFixture
+from ydb.tests.library.harness.param_constants import ydb_cli_path
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -613,3 +615,85 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
         for step, _ in enumerate(self.roll()):
             self._exercise_exact_feature_config(step)
         self._exercise_feature_gate_authority()
+
+
+class TestFulltextIndexTtl(RollingUpgradeAndDowngradeFixture):
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        if min(self.versions) < (27, 1):
+            pytest.skip("Fulltext index TTL requires 27.1 or newer")
+        yield from self.setup_cluster(
+            extra_feature_flags=["enable_fulltext_index", "enable_compact_fulltext_index", "enable_fulltext_index_ttl"],
+            table_service_config={"enable_index_stream_write": True},
+        )
+
+    def test_fulltext_index_ttl(self):
+        with ydb.QuerySessionPool(self.driver) as pool:
+            pool.execute_with_retries("""
+                CREATE TABLE ttl_docs (
+                    key Uint64 NOT NULL, text Utf8, expires Timestamp, PRIMARY KEY (key),
+                    INDEX text_idx GLOBAL USING fulltext_relevance ON (text) WITH (tokenizer=standard)
+                );
+            """)
+            pool.execute_with_retries("""
+                UPSERT INTO ttl_docs (key, text, expires) VALUES
+                    (1, "anchor doc1"u, Timestamp("2000-01-01T00:00:00Z")),
+                    (2, "anchor doc2"u, NULL),
+                    (3, "anchor doc3"u, CurrentUtcTimestamp() + Interval("P1D"));
+            """)
+
+        def base_keys(pool):
+            rows = pool.execute_with_retries("SELECT key FROM ttl_docs ORDER BY key;")[0].rows
+            return [row.key for row in rows]
+
+        def check_index_tables(pool, keys):
+            # Each docN marker identifies one document. Its add and delete segments cancel.
+            postings, docs, stats = pool.execute_with_retries("""
+                SELECT __ydb_token AS term, SUM(IF(__ydb_added, 1, -1)) AS balance
+                FROM `ttl_docs/text_idx/indexImplTable` WHERE __ydb_token LIKE "doc%"u
+                GROUP BY __ydb_token, __ydb_segment HAVING SUM(IF(__ydb_added, 1, -1)) != 0 ORDER BY term;
+                SELECT key, __ydb_length AS doc_length FROM `ttl_docs/text_idx/indexImplDocsTable` ORDER BY key;
+                SELECT __ydb_doc_count AS doc_count, __ydb_sum_doc_length AS total_length
+                FROM `ttl_docs/text_idx/indexImplStatsTable`;
+            """)
+            assert [(r.term, r.balance) for r in postings.rows] == [(f"doc{key}", 1) for key in keys]
+            assert [(r.key, r.doc_length) for r in docs.rows] == [(key, 2) for key in keys]
+            assert [(r.doc_count, r.total_length) for r in stats.rows] == [(len(keys), 2 * len(keys))]
+
+        def verify_expiration(pool, key, remaining_keys, timeout_seconds):
+            wait_for_and_assert(
+                lambda: base_keys(pool),
+                remaining_keys,
+                message=f"Waiting for key {key} to expire",
+                timeout_seconds=timeout_seconds,
+            )
+            check_index_tables(pool, remaining_keys)
+            # Reuse the key so a stale posting would point to a real document.
+            pool.execute_with_retries(f'INSERT INTO ttl_docs (key, text) VALUES ({key}ul, "replacement doc{key}"u);')
+            check_index_tables(pool, [1, 2, 3])
+
+        expected = [1, 2, 3]
+        fully_upgraded = len(self.cluster.nodes)
+        for step, _ in enumerate(self.roll()):
+            with ydb.QuerySessionPool(self.driver) as pool:
+                assert base_keys(pool) == [1, 2, 3]
+                if step in (fully_upgraded, 2 * fully_upgraded):
+                    check_index_tables(pool, [1, 2, 3])
+                if step == fully_upgraded:
+                    cli = [ydb_cli_path(), "-e", self.endpoint, "-d", self.database_path]
+                    yatest.common.execute(
+                        cli + ["table", "ttl", "set", "--column", "expires", "--run-interval", "15m", "ttl_docs"]
+                    )
+                    verify_expiration(pool, 1, [2, 3], timeout_seconds=240)
+                    expected = [2, 3]
+                elif step == 2 * fully_upgraded:
+                    pool.execute_with_retries("""
+                        UPDATE ttl_docs SET expires = Timestamp("2000-01-01T00:00:00Z") WHERE key = 2ul;
+                    """)
+                    # The next sweep is scheduled 15 minutes after the first.
+                    verify_expiration(pool, 2, [1, 3], timeout_seconds=20 * 60)
+                    expected = [3]
+                rows = pool.execute_with_retries("""
+                    SELECT key FROM ttl_docs VIEW text_idx WHERE FulltextMatch(text, "anchor") ORDER BY key;
+                """)[0].rows
+                assert [row.key for row in rows] == expected

@@ -1,0 +1,9 @@
+/* ytfile can not */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN one Datetime, ADD COLUMN two Json NULL;
+COMMIT;
+
+$p = PROCESS Input;
+SELECT FormatType(ListItemType(TypeOf($p))) AS type;
+SELECT * FROM Input;

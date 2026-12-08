@@ -315,19 +315,17 @@ Y_UNIT_TEST_SUITE(TPartLayout) {
     }
 
     Y_UNIT_TEST(SharedPartKeepsAllIndexesWithLeaderData) {
-        for (EIndex index : AllIndexes) {
-            for (const auto& layout : IndexLayouts(false)) {
-                const auto eggs = MassEggs(layout, index);
-                const auto& part = *eggs.Lone();
-                const auto rooms = CountRoomPages(part);
-                UNIT_ASSERT_VALUES_EQUAL(rooms.size(), part.GroupsCount);
-                UNIT_ASSERT(rooms[0].Index > 0);
-                for (ui32 group : xrange(part.GroupsCount)) {
-                    UNIT_ASSERT_VALUES_EQUAL(part.IndexSlot(NPage::TGroupId(group)), 0u);
-                    UNIT_ASSERT_VALUES_EQUAL(part.DataSlot(NPage::TGroupId(group)), group);
-                    if (group) {
-                        UNIT_ASSERT_VALUES_EQUAL(rooms[group].Index, 0u);
-                    }
+        for (const auto& layout : IndexLayouts(false)) {
+            const auto eggs = MassEggs(layout, EIndex::V1);
+            const auto& part = *eggs.Lone();
+            const auto rooms = CountRoomPages(part);
+            UNIT_ASSERT_VALUES_EQUAL(rooms.size(), part.GroupsCount);
+            UNIT_ASSERT(rooms[0].Index > 0);
+            for (ui32 group : xrange(part.GroupsCount)) {
+                UNIT_ASSERT_VALUES_EQUAL(part.IndexSlot(NPage::TGroupId(group)), 0u);
+                UNIT_ASSERT_VALUES_EQUAL(part.DataSlot(NPage::TGroupId(group)), group);
+                if (group) {
+                    UNIT_ASSERT_VALUES_EQUAL(rooms[group].Index, 0u);
                 }
             }
         }

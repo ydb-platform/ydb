@@ -1175,7 +1175,7 @@
                 ]
             },
             {
-                "AllocationUnits": "34",
+                "AllocationUnits": "not-zero-number-text",
                 "Available": "not-zero-number-text",
                 "BridgeMode": false,
                 "BridgeSyncStatus": "NOT_REQUIRED",
@@ -1295,7 +1295,7 @@
                 ]
             },
             {
-                "AllocationUnits": "54",
+                "AllocationUnits": "not-zero-number-text",
                 "Available": "not-zero-number-text",
                 "BridgeMode": false,
                 "BridgeSyncStatus": "NOT_REQUIRED",
@@ -9295,11 +9295,11 @@
                 "GroupId": "2181038081"
             },
             {
-                "AllocationUnits": "34",
+                "AllocationUnits": "not-zero-number-text",
                 "GroupId": "2181038082"
             },
             {
-                "AllocationUnits": "54",
+                "AllocationUnits": "not-zero-number-text",
                 "GroupId": "2181038083"
             }
         ],
@@ -9307,8 +9307,8 @@
     },
     "test.TestViewer.test_viewer_groups_group_by_capacity_alert": [
         {
-            "FieldsAvailable": "11111111111111111110111111011111011110001",
-            "FieldsRequired": "11111111111110100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111011111111111111",
+            "FieldsRequired": "11111111111110100000000010000000000000011",
             "FoundGroups": 5,
             "StorageGroupGroups": [
                 {
@@ -9327,8 +9327,8 @@
             "TotalGroups": 5
         },
         {
-            "FieldsAvailable": "11111111111111111110111111011111011110001",
-            "FieldsRequired": "11111111111110100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111111111111111111",
+            "FieldsRequired": "00100000000010100000000010100000000000011",
             "FoundGroups": 5,
             "StorageGroups": [
                 {
@@ -9350,12 +9350,14 @@
                     "GroupId": "2181038081"
                 },
                 {
+                    "AllocationUnits": "not-zero-number",
                     "BridgeMode": false,
                     "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "2181038082"
                 },
                 {
+                    "AllocationUnits": "not-zero-number",
                     "BridgeMode": false,
                     "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",

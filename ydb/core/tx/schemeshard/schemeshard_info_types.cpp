@@ -694,7 +694,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             ui32 colId = colName2Id[colName];
-            const TTableInfo::TColumn& sourceColumn = source->Columns[colId];
+            const auto* originalColumn = source->Columns.FindPtr(colId);
+            const TTableInfo::TColumn& sourceColumn = originalColumn ? *originalColumn : alterData->Columns.at(colId);
 
             if (featureFlags.DisablePgCompatibility && sourceColumn.PType.GetTypeId() == NScheme::NTypeIds::Pg
                     && (col.HasDefaultFromSequence() || col.HasDefaultFromLiteral() || col.HasDefaultFromExpression())) {
@@ -791,8 +792,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
 
-            TTableInfo::TColumn& column = alterData->Columns[colId];
-            column = sourceColumn;
+            TTableInfo::TColumn& column = alterData->Columns.try_emplace(colId, sourceColumn).first->second;
 
             if (isChangeNotNullConstraint) {
                 column.NotNull = col.GetNotNull();
@@ -889,11 +889,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             if (col.HasDefaultFromExpression()) {
                 const auto& defaultExpression = col.GetDefaultFromExpression();
                 const bool stored = defaultExpression.GetStored();
+                if (source) {
+                    errStr = defaultExpression.GetWritable()
+                        ? "Adding a column with a DEFAULT expression is not supported"
+                        : "Adding a column with a GENERATED ALWAYS AS expression is not supported";
+                    return nullptr;
+                }
+
                 if (defaultExpression.GetWritable()) {
-                    if (source) {
-                        errStr = "Adding a column with a DEFAULT expression is not supported";
-                        return nullptr;
-                    }
                     if (!featureFlags.EnableDefaultFromExpression) {
                         errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
                         return nullptr;
@@ -941,6 +944,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
+    THashSet<TString> droppedColumns;
     if (source) {
         for (const auto& col : op.GetDropColumns()) {
             TString colName = col.GetName();
@@ -993,6 +997,33 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
             alterData->Columns[colId] = colIt->second;
             alterData->Columns[colId].DeleteVersion = alterData->AlterVersion;
+            droppedColumns.insert(std::move(colName));
+        }
+
+        THashSet<TStringBuf> sequenceDefaultColumns;
+        for (const auto& column : op.GetColumns()) {
+            if (column.HasDefaultFromSequence()) {
+                sequenceDefaultColumns.insert(column.GetName());
+            }
+        }
+
+        if (!sequenceDefaultColumns.empty()) {
+            for (const auto& [id, column] : source->Columns) {
+                NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+                if (column.IsDropped() || !column.TryGetDefaultExpression(expression) || expression.GetWritable()) {
+                    continue;
+                }
+                if (const auto it = alterData->Columns.find(id); it != alterData->Columns.end() && it->second.IsDropped()) {
+                    continue;
+                }
+                for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                    if (sequenceDefaultColumns.contains(dependency)) {
+                        errStr = TStringBuilder() << "Cannot set sequence default for column '" << dependency
+                            << "': it is used by generated column '" << column.Name << "'";
+                        return nullptr;
+                    }
+                }
+            }
         }
     }
 
@@ -1086,10 +1117,15 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         THashSet<TString> resultNames;
         auto* outMultiColumnStatistics = alterData->TableDescriptionFull->MutableMultiColumnStatistics();
 
-        // Carry over existing statistics, skipping the dropped ones.
+        // Carry over statistics unless the request drops them or one of their columns.
         if (source) {
             for (const auto& stat : source->MultiColumnStatistics()) {
                 if (dropNames.erase(stat.GetName())) {
+                    continue;
+                }
+                if (!droppedColumns.empty() && AnyOf(stat.GetColumnNames(), [&](const auto& name) {
+                    return droppedColumns.contains(name);
+                })) {
                     continue;
                 }
                 outMultiColumnStatistics->Add()->CopyFrom(stat);
@@ -1119,7 +1155,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             desc->SetName(add.GetName());
             for (const auto& colName : add.GetColumnNames()) {
                 auto it = colName2Id.find(colName);
-                if (it == colName2Id.end()) {
+                if (it == colName2Id.end() || droppedColumns.contains(colName)) {
                     errStr = TStringBuilder() << "Undefined column: " << colName;
                     return nullptr;
                 }

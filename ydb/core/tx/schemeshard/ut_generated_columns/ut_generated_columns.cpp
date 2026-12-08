@@ -232,6 +232,27 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(FindDataShardColumn(GetDataShardTableDescription(runtime, "/MyRoot/Table"), "b"));
     }
 
+    Y_UNIT_TEST(CreateTableWithStoredSerialDependencyRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        TestCreateIndexedTable(runtime, 100, "/MyRoot", R"pb(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "k" Type: "Int64" }
+                Columns {
+                    Name: "g"
+                    Type: "Int64"
+                    DefaultFromExpression { ExprText: "d * 10" Stored: true DependencyColumnNames: "d" }
+                }
+                Columns { Name: "d" Type: "Int64" DefaultFromSequence: "_serial_column_d" }
+                KeyColumnNames: ["k"]
+            }
+            SequenceDescription { Name: "_serial_column_d" MinValue: 1 }
+        )pb", {{NKikimrScheme::StatusPreconditionFailed, "STORED generated column 'g' cannot depend on Serial column 'd'"}});
+    }
+
     Y_UNIT_TEST(GeneratedColumnSurvivesSchemeShardRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -927,38 +948,82 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
     }
 
-    Y_UNIT_TEST(AlterAddStoredGeneratedColumnFeatureFlagDisabled) {
+    Y_UNIT_TEST_FLAG(AlterSetSequenceDefaultOnGeneratedDependencyRejected, Stored) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
 
         ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key" Type: "Uint32" }
-              Columns { Name: "a"   Type: "Int32"  }
-              KeyColumnNames: ["key"]
-        )");
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"pb(Name: "seq")pb");
         env.TestWaitNotification(runtime, txId);
 
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
+        TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"pb(
+            Name: "Table"
+            Columns { Name: "k" Type: "Int64" }
+            Columns { Name: "d" Type: "Int64" }
+            Columns {
+                Name: "g"
+                Type: "Int64"
+                DefaultFromExpression {
+                    ExprText: "d * 10"
+                    Stored: )pb" << (Stored ? "true" : "false") << R"pb(
+                    DependencyColumnNames: ["d"]
+                }
+            }
+            KeyColumnNames: ["k"]
+        )pb");
+        env.TestWaitNotification(runtime, txId);
 
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns {
-                  Name: "sum"
-                  Type: "Int32"
-                  DefaultFromExpression {
-                      ExprText: "a + 1"
-                      Stored: true
-                      DependencyColumnNames: ["a"]
-                  }
-              }
-        )",
-            { { NKikimrScheme::StatusInvalidParameter, "STORED GENERATED columns are disabled" } });
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "d" DefaultFromSequence: "/MyRoot/seq" }
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "Cannot set sequence default for column 'd': it is used by generated column 'g'"}});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "d" DefaultFromSequence: "/MyRoot/seq" }
+            DropColumns { Name: "g" }
+        )pb");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        const auto* column = FindColumn(describe, "d");
+        UNIT_ASSERT(column && column->HasDefaultFromSequence());
+        UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromSequence(), "/MyRoot/seq");
+        UNIT_ASSERT(!FindColumn(describe, "g"));
+    }
+
+    Y_UNIT_TEST_FLAG(AlterAddGeneratedColumnRejected, Stored) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"pb(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "k" Type: "Int64" }
+                Columns { Name: "d" Type: "Int64" DefaultFromSequence: "_serial_column_d" }
+                KeyColumnNames: ["k"]
+            }
+            SequenceDescription { Name: "_serial_column_d" MinValue: 1 }
+        )pb");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"pb(
+            Name: "Table"
+            Columns {
+                Name: "g"
+                Type: "Int64"
+                DefaultFromExpression {
+                    ExprText: "d * 10"
+                    Stored: )pb" << (Stored ? "true" : "false") << R"pb(
+                    DependencyColumnNames: ["d"]
+                }
+            }
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "Adding a column with a GENERATED ALWAYS AS expression is not supported"}});
 
         auto describe = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT(!FindColumn(describe, "sum"));
+        UNIT_ASSERT(!FindColumn(describe, "g"));
     }
 }

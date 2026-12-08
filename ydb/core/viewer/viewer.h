@@ -12,6 +12,8 @@
 #include <util/generic/hash_set.h>
 #include <util/string/strip.h>
 
+#include <vector>
+
 namespace NKikimr::NViewer {
 
 TCgiParameters NormalizePathParameters(TCgiParameters params, const std::shared_ptr<const std::function<TString(TStringBuf)>>& normalizer, bool pathList = false);
@@ -33,6 +35,10 @@ struct TEvViewer {
         EvUpdateSharedCacheTabletResponse,
         EvGetDatabaseBridgeMode,
         EvDatabaseBridgeMode,
+        EvQueueStorageStats,
+        EvStartStorageStatsVDisk,
+        EvStorageStatsVDiskFinished,
+        EvCancelStorageStats,
         EvEnd
     };
 
@@ -62,6 +68,20 @@ struct TEvViewer {
             : BridgeMode(bridgeMode)
         {}
     };
+
+    struct TEvQueueStorageStats : TEventLocal<TEvQueueStorageStats, EvQueueStorageStats> {
+        std::vector<TActorId> VDisks;
+    };
+
+    struct TEvStartStorageStatsVDisk : TEventLocal<TEvStartStorageStatsVDisk, EvStartStorageStatsVDisk> {
+        TActorId VDisk;
+        bool LastForRequester;
+        TEvStartStorageStatsVDisk(TActorId vdisk, bool lastForRequester);
+    };
+
+    // The queue request, grant and completion carry the storage group ID in the cookie.
+    struct TEvStorageStatsVDiskFinished : TEventLocal<TEvStorageStatsVDiskFinished, EvStorageStatsVDiskFinished> {};
+    struct TEvCancelStorageStats : TEventLocal<TEvCancelStorageStats, EvCancelStorageStats> {};
 
     struct TEvUpdateSharedCacheTabletRequest : TEventLocal<TEvUpdateSharedCacheTabletRequest, EvUpdateSharedCacheTabletRequest> {
         TTabletId TabletId;
@@ -360,7 +380,10 @@ public:
     void DeleteOldSharedCacheData();
     std::shared_ptr<TViewerSharedCacheState> CreateSharedCacheState();
     std::shared_ptr<TViewerSharedCacheState> SharedCacheState = CreateSharedCacheState();
+    TActorId StorageStatsScheduler;
 };
+
+IActor* CreateStorageStatsScheduler();
 
 void SetupPQVirtualHandlers(IViewer* viewer);
 void SetupDBVirtualHandlers(IViewer* viewer);

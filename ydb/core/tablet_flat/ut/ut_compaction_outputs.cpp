@@ -60,7 +60,7 @@ namespace {
             Table.Rooms[ColdTier].Main = 5;
             Table.Rooms[ColdTier].Outer = 6;
             Table.Rooms[ColdTier].Blobs = {7, 8};
-            auto& cold = Table.Families.emplace(ColdTier, TScheme::TFamily(true)).first->second;
+            auto& cold = Table.Families[ColdTier] = TScheme::TFamily(true);
             cold.Room = ColdTier;
             cold.Codec = NPage::ECodec::LZ4;
             cold.Small = 64;
@@ -69,7 +69,7 @@ namespace {
             Table.Rooms[ArchiveTier].Main = 9;
             Table.Rooms[ArchiveTier].Outer = 10;
             Table.Rooms[ArchiveTier].Blobs = {11};
-            auto& archive = Table.Families.emplace(ArchiveTier, TScheme::TFamily(true)).first->second;
+            auto& archive = Table.Families[ArchiveTier] = TScheme::TFamily(true);
             archive.Room = ArchiveTier;
 
             auto policy = NLocalDb::CreateDefaultUserTablePolicy();

@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/datashard/datashard_impl.h>
 
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/kqp/ut/indexes/fulltext/kqp_fulltext_ut_common.h>
@@ -4155,6 +4156,61 @@ Y_UNIT_TEST(ExplainFulltextIndexScanQuery) {
     UNIT_ASSERT(opProps.contains("Index"));
     UNIT_ASSERT(opProps.contains("Columns"));
     UNIT_ASSERT_VALUES_EQUAL(opProps.at("Index").GetStringSafe(), "fulltext_idx");
+}
+
+Y_UNIT_TEST(ScanQueryRetainsFulltextIndexSnapshot) {
+    auto kikimr = KikimrWithCompact(true, false);
+    auto& server = kikimr.GetTestServer();
+    auto& runtime = *server.GetRuntime();
+    auto& config = runtime.GetAppData(0).DataShardConfig;
+    config.SetKeepSnapshotTimeout(1000);
+    config.SetCleanupSnapshotPeriod(100);
+
+    auto db = kikimr.GetQueryClient();
+    const auto execute = [&](const TString& query) {
+        const auto result = runtime.WaitFuture(db.ExecuteQuery(query, NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    };
+    execute(R"sql(CREATE TABLE `/Root/Texts` (Key Utf8 NOT NULL, Text Utf8, PRIMARY KEY (Key));)sql");
+    execute(R"sql(UPSERT INTO `/Root/Texts` (Key, Text) VALUES ("old"u, "cats"u), ("other"u, "dogs"u);)sql");
+    kikimr.RunCall([&] { AddIndex(db, "fulltext_relevance"); });
+
+    const auto sender = runtime.AllocateEdgeActor();
+    const auto shardFor = [&](const TString& path) {
+        const auto shards = GetTableShards(&server, sender, path);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shards.front())));
+        UNIT_ASSERT(shard);
+        return shard;
+    };
+    const auto* posting = shardFor("/Root/Texts/fulltext_idx/indexImplTable");
+    const auto* rowIds = shardFor("/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    NActors::TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
+        const auto* forward = ev->Get();
+        return forward->TabletId == posting->TabletID() && forward->Ev->Type() == TEvDataShard::TEvRead::EventType;
+    });
+
+    auto tableClient = kikimr.GetTableClient();
+    auto scan = tableClient.StreamExecuteScanQuery(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE FulltextScore(Text, "cats") > 0;
+    )sql");
+    runtime.WaitFor("fulltext posting read", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+    blocked.Stop();
+    const auto* read = static_cast<const TEvDataShard::TEvRead*>(blocked.front()->Get()->Ev.Get());
+    const auto& snapshot = read->Record.GetSnapshot();
+    const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
+    UNIT_ASSERT(version);
+
+    // Both shards must read the deleted document after ordinary MVCC history has expired.
+    execute(R"sql(DELETE FROM `/Root/Texts` WHERE Key = "old"u;)sql");
+    runtime.WaitFor("index shard MVCC cleanup", [&] {
+        return posting->GetSnapshotManager().GetLowWatermark() > version &&
+               rowIds->GetSnapshotManager().GetLowWatermark() > version;
+    }, TDuration::Seconds(30));
+    blocked.Unblock();
+
+    auto it = runtime.WaitFuture(scan);
+    CompareYson(R"([["old"]])", kikimr.RunCall([&] { return StreamResultToYson(it); }));
 }
 
 // Test that fulltext queries handle delivery problems gracefully

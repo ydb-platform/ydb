@@ -1,4 +1,5 @@
 #include "replication.h"
+#include "schema_sync.h"
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
@@ -418,6 +419,72 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionCancelsDstCreate) {
         DoneAfterRebootFinishesDstCreate(true);
+    }
+
+    // A restart under deferred DONE finds a dropping table without its destination path id, though its create committed.
+    void DoneAfterRebootDropsOwnDst(TReplication::EDstState dstState, bool noConnection) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        UpsertWithRetry(env, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]]])"; }, "joined");
+
+        const auto rid = env.GetReplicationId();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 1);
+        const auto tid = desc.GetTargets(0).GetId();
+        const auto workers = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Workers range '('WorkerId) '()))))
+        ))", rid, rid, tid, tid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < workers.ListSize(); ++i) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+                (return (AsList (EraseRow 'Workers key)))
+            ))", rid, tid, workers.GetList(i).GetStruct(0).GetOptional().GetUint64()));
+        }
+        const auto objects = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(objects.ListSize(), 1);
+        env.LocalQuery(Sprintf(R"((
+            (let target '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Targets target '(
+                    '('DstState (Uint8 '%u))
+                    '('DstPathOwnerId (Uint64 '%lu))
+                    '('DstPathLocalId (Uint64 '%lu))))
+                (UpdateRow 'SchemaObjects object '('('State (Uint8 '%u))))))
+        ))", rid, tid, rid, objects.GetList(0).GetStruct(0).GetOptional().GetUint64(), ui32(dstState),
+            InvalidOwnerId, InvalidLocalPathId, ui32(ESchemaObjectState::Dropping)));
+        SetDeferredDone(env);
+        if (noConnection) {
+            SetSourceTokenSecretName(env, "missing-secret");
+        }
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult last;
+        env.WaitFor([&] {
+            last = env.Describe();
+            return last.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(last.TargetsSize(), 0, last.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/dst/late").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionDropsOwnDst) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Creating, true);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootDropsOwnDstOfPathlessAlter) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Alter, false);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionDropsOwnDstOfPathlessAlter) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Alter, true);
     }
 
     // A failed join still removing its source stream is not a failed removal: DONE waits for it.

@@ -582,6 +582,35 @@ TEST(OtelObservableGauge, ReleaseDoesNotWaitForARunningCollection) {
     EXPECT_TRUE(releasedDuringCollection);
 }
 
+TEST(OtelObservableGauge, ReleaseBetweenSnapshotAndCommitReportsZeroInThatCollection) {
+    auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    ASSERT_NE(registry, nullptr);
+    std::atomic<bool> block = false;
+    std::promise<void> entered;
+    std::promise<void> proceed;
+    auto proceeded = proceed.get_future();
+    auto blocking = registry->ObservableGauge(PartitionSessionCountName, [&] {
+        if (block.exchange(false)) {
+            entered.set_value();
+            proceeded.wait();
+        }
+        return 1.0;
+    }, {{"topic", "blocking"}});
+    auto released = registry->ObservableGauge(PartitionSessionCountName, [] { return 1.0; }, {{"topic", "released"}});
+    ASSERT_TRUE(blocking && released);
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"blocking", 1}, {"released", 1}}, {}, false));
+
+    block = true;
+    auto collection = std::async(std::launch::async, [&] {
+        return AssignmentGaugesAre(f, {{"blocking", 1}, {"released", 0}}, {}, false);
+    });
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    released.reset();
+    proceed.set_value();
+    EXPECT_TRUE(collection.get());
+}
+
 TEST(OtelObservableGauge, NewGenerationRegisteredBeforeOldReleaseOwnsSeriesCumulative) {
     NewGenerationRegisteredBeforeOldReleaseOwnsSeries(sdkmetrics::AggregationTemporality::kCumulative);
 }

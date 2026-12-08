@@ -189,7 +189,8 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
         }
         gauge.Instrument->Set(static_cast<double>(value));
     } catch (...) {
-        return false; // Set is absolute, so repeating it next cycle cannot count twice
+        MarkDirty(); // Set is absolute, so repeating it next cycle cannot count twice
+        return false;
     }
     gauge.Published = value;
     return true;
@@ -212,7 +213,8 @@ bool TReaderBufferMetrics::ExportAgeGauge(size_t& budget, bool final) {
             }, Owner.Labels, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
             std::string(NObs::MetricUnit::kSeconds));
     } catch (...) {
-        return false; // retried next cycle
+        MarkDirty(); // retried next cycle
+        return false;
     }
     Owner.GaugesRefused = !AgeGauge_;
     return true;

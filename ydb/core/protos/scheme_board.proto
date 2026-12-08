@@ -124,6 +124,7 @@ message TEvCommitGeneration {
 message TEvSubscribe {
     message TCapabilities {
         optional bool AckNotifications = 1 [default = false];
+        optional bool SupportsPathDescriptionDelta = 2;
     }
 
     optional string Path = 1;
@@ -165,10 +166,15 @@ message TEvNotify {
     repeated uint64 PathAbandonedTenantsSchemeShards = 9;
 
     optional TClusterState ClusterState = 10;
+    // Replaces the full description for a subscriber that acknowledged a retained base.
+    optional TPathDescriptionDelta PathDescriptionDelta = 11;
 }
 
 message TEvNotifyAck {
     optional uint64 Version = 1;
+    // Present only when the subscriber retained this notification as a delta base.
+    optional NKikimrProto.TPathID RetainedPathId = 2;
+    optional bool RejectedPathDescriptionDelta = 3;
 }
 
 message TEvSyncVersionRequest {

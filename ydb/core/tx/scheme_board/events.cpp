@@ -247,8 +247,10 @@ NInternalEvents::TEvNotifyBuilder::TEvNotifyBuilder(const TString& path, const T
     Record.SetIsDeletion(isDeletion);
 }
 
-void NInternalEvents::TEvNotifyBuilder::SetPathDescription(const TOpaquePathDescription& pathDescription) {
-    Record.SetDescribeSchemeResultSerialized(pathDescription.DescribeSchemeResultSerialized);
+void NInternalEvents::TEvNotifyBuilder::SetPathDescription(const TOpaquePathDescription& pathDescription, bool includeDescription) {
+    if (includeDescription) {
+        Record.SetDescribeSchemeResultSerialized(pathDescription.DescribeSchemeResultSerialized);
+    }
     pathDescription.SubdomainPathId.ToProto(Record.MutablePathSubdomainPathId());
     Record.MutablePathAbandonedTenantsSchemeShards()->Assign(
         pathDescription.PathAbandonedTenantsSchemeShards.begin(),

@@ -61,6 +61,11 @@ NProto::TError MakeSessionError(ui32 nodeId, THostIndex host)
     return MakeError(E_REJECTED, result);
 }
 
+NProto::TError MakeBlockedGenerationError()
+{
+    return MakeError(E_REJECTED, "Tablet generation is blocked");
+}
+
 bool MatchesBalanceStrategy(
     const TVChunk& vChunk,
     EDDiskBalanceStrategy strategy)
@@ -398,6 +403,11 @@ TDirectBlockGroup::ReadBlocksFromDDisk(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (BlockedGenerationDetected) {
+        return MakeFuture(
+            TDBGReadBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
+
     using TEvReadResultFuture =
         TFuture<NKikimrBlobStorage::NDDisk::TEvReadResult>;
     using TDBGReadBlocksResponseFuture =
@@ -600,6 +610,11 @@ TDirectBlockGroup::WriteBlocksToDDisk(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return MakeFuture(
+            TDBGWriteBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
 
     using TEvWriterResultFuture =
         NThreading::TFuture<NKikimrBlobStorage::NDDisk::TEvWriteResult>;
@@ -969,6 +984,13 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return MakeFuture(TDBGFlushResponse{
+            .Errors = TVector<NProto::TError>(
+                segments.size(),
+                MakeBlockedGenerationError())});
+    }
 
     auto childSpan = CreateChildSpan(traceId, "NbsPartition.SyncWithPBuffer");
     auto promise = NewPromise<TDBGFlushResponse>();

@@ -1820,6 +1820,54 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
         UNIT_ASSERT(service.LastBlockedReason.Contains("ReadFromDDisk"));
+
+        // The DDisk was connected before BLOCKED. Its old successful connect
+        // result must not cause another attempt to wait for the session.
+        const auto requests = RunOnExecutor(
+            executor,
+            [&]
+            {
+                const auto read = dbg->ReadBlocksFromDDisk(
+                    0,
+                    0,
+                    range,
+                    MakeSgList(readBuffer),
+                    CreateTraceId());
+                UNIT_ASSERT(read.HasValue());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    E_REJECTED,
+                    read.GetValue().Error.GetCode());
+
+                const auto write = dbg->WriteBlocksToDDisk(
+                    0,
+                    0,
+                    range,
+                    MakeSgList(readBuffer),
+                    TBlockChecksums(),
+                    CreateTraceId());
+                UNIT_ASSERT(write.HasValue());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    E_REJECTED,
+                    write.GetValue().Error.GetCode());
+
+                const TVector<TPBufferSegment> segments{
+                    {TPBufferKey{.Generation = 1, .Lsn = 100},
+                     TBlockRange16::WithLength(0, 1)},
+                    {TPBufferKey{.Generation = 1, .Lsn = 101},
+                     TBlockRange16::WithLength(1, 1)}};
+                const auto flush =
+                    dbg->SyncWithPBuffer(0, 1, 0, segments, CreateTraceId());
+                UNIT_ASSERT(flush.HasValue());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    segments.size(),
+                    flush.GetValue().Errors.size());
+                for (const auto& error: flush.GetValue().Errors) {
+                    UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, error.GetCode());
+                }
+                return true;
+            });
+        UNIT_ASSERT(WaitFuture(executor, requests, WaitTimeout));
+        UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
     }
 
     // BLOCKED on SyncWithPBuffer: the DDisk receiver is stale. All segments

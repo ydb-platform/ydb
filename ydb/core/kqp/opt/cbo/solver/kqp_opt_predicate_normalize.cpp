@@ -1,6 +1,7 @@
 #include "kqp_opt_predicate_normalize.h"
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 
@@ -43,6 +44,84 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         }
     }
     return Nothing();
+}
+
+namespace {
+
+const TTypeAnnotationNode* StripOptional(const TTypeAnnotationNode* type) {
+    while (type && type->GetKind() == ETypeAnnotationKind::Optional) {
+        type = type->Cast<TOptionalExprType>()->GetItemType();
+    }
+    return type;
+}
+
+int DateGranularity(EDataSlot slot) {
+    switch (slot) {
+        case EDataSlot::Date:
+        case EDataSlot::Date32:
+            return 0;
+        case EDataSlot::Datetime:
+        case EDataSlot::Datetime64:
+            return 1;
+        case EDataSlot::Timestamp:
+        case EDataSlot::Timestamp64:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+bool IsDistinctPreservingCast(const TTypeAnnotationNode* from, const TTypeAnnotationNode* to) {
+    from = StripOptional(from);
+    to = StripOptional(to);
+    if (!from || !to || from == to) {
+        return true;
+    }
+    if (from->GetKind() != ETypeAnnotationKind::Data || to->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    const auto src = from->Cast<TDataExprType>()->GetSlot();
+    const auto dst = to->Cast<TDataExprType>()->GetSlot();
+    const auto srcSize = NUdf::GetDataTypeInfo(src).FixedSize;
+    const auto dstSize = NUdf::GetDataTypeInfo(dst).FixedSize;
+    const auto isInteger = [](EDataSlot slot) { return IsDataTypeIntegral(slot) || IsDataTypeInterval(slot); };
+
+    if (src == dst) {
+        return true;
+    }
+    // SafeCast returns NULL on overflow instead of wrapping, so the surviving values stay distinct
+    if (isInteger(src) && isInteger(dst)) {
+        return true;
+    }
+    // exact while the integer fits the mantissa
+    if (isInteger(src) && IsDataTypeFloat(dst)) {
+        return srcSize * 2 <= dstSize;
+    }
+    if (IsDataTypeFloat(src) && IsDataTypeFloat(dst)) {
+        return srcSize <= dstSize;
+    }
+    if (const int srcGrain = DateGranularity(src), dstGrain = DateGranularity(dst); srcGrain >= 0 && dstGrain >= 0) {
+        return srcGrain <= dstGrain;
+    }
+    const auto isString = [](EDataSlot slot) { return slot == EDataSlot::String || slot == EDataSlot::Utf8; };
+    return isString(src) && isString(dst);
+}
+
+} // anonymous namespace
+
+bool PreservesDistinctValues(const TExprBase& input) {
+    if (auto cast = input.Maybe<TCoSafeCast>()) {
+        const auto value = cast.Cast().Value();
+        return IsDistinctPreservingCast(value.Ref().GetTypeAnn(), input.Ref().GetTypeAnn()) && PreservesDistinctValues(value);
+    } else if (auto ifPresent = input.Maybe<TCoIfPresent>()) {
+        return PreservesDistinctValues(ifPresent.Cast().Optional());
+    } else if (auto just = input.Maybe<TCoJust>()) {
+        return PreservesDistinctValues(just.Cast().Input());
+    } else if (input.Ptr()->IsCallable({"PgCast", "FromPg", "ToPg", "Exists"})) {
+        return PreservesDistinctValues(TExprBase(input.Ptr()->ChildPtr(0)));
+    }
+    return true;
 }
 
 // Returns an opposite predicate.
@@ -512,6 +591,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
 
     TString ref = attribute.GetRef();
     node->Attribute = ref;
+    node->DistinctPreserved = PreservesDistinctValues(*attributeExpr);
 
     size_t dotPos = ref.find('.');
     if (dotPos != TString::npos) {
@@ -719,6 +799,9 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
     }
 
     if (underNot) {
+        // estimated as the domain minus a point, which needs the point statistics
+        CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
+
         // converting not equality into two ranges (col < x) OR (col > x)
         auto node = std::make_shared<TTreeNode>();
         node->Operator = ELogicalOperator::Or;
@@ -970,6 +1053,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::Normalize(const std::shared_pt
         merged->Column = leaves.front()->Column;
         merged->ColumnType = leaves.front()->ColumnType;
         merged->TableAlias = leaves.front()->TableAlias;
+        merged->DistinctPreserved = AllOf(leaves, [](const auto& leaf) { return leaf->DistinctPreserved; });
 
         if (node->Operator == ELogicalOperator::And) {
             // an empty intersection leaves no ranges, i.e. zero selectivity

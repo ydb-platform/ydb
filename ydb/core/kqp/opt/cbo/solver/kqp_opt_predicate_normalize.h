@@ -60,6 +60,7 @@ struct TTreeNode {
     TString ColumnType;
     TMaybe<TString> TableAlias;
     TPredicateRange Range;      // Comparison with a literal value
+    bool DistinctPreserved = true; // no many-to-one cast on the attribute side, so the column's NDV and histogram apply
 
     // For MergedRanges
     TVector<TPredicateRange> Ranges;                   // disjoint, sorted; empty when an And intersection is empty
@@ -103,6 +104,9 @@ struct TColumnStatisticsUsedMembers {
 namespace NPredicateTree {
 
 TMaybe<TString> IsAttribute(const TExprBase& input);
+
+// False when the attribute expression goes through a SafeCast that can map distinct values to one
+bool PreservesDistinctValues(const TExprBase& input);
 
 EInequalityPredicateType GetOppositePredicateType(EInequalityPredicateType predicate);
 

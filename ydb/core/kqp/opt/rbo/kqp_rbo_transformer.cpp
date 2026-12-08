@@ -589,7 +589,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
                 const auto& tableMeta = Tables.GetTable(Cluster, tableName).Metadata;
                 if (tableMeta) {
                     const auto column = tableMeta->Columns.find(colName);
-                    if (column != tableMeta->Columns.end() && IsEqWidthHistogramSupportedType(column->second.Type)) {
+                    if (column != tableMeta->Columns.end() && IsEqWidthHistogramPointEstimateType(column->second.Type)) {
                         HistColumnsByTableName[tableName].insert(colName);
                     }
                 }

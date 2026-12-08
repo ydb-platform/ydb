@@ -42,12 +42,17 @@ namespace {
     }
 
     // EstimateEqual clamps a value outside the histogram domain into the edge bucket; no rows equal such a value.
+    // An in-domain value whose bucket count truncates to 0 rows is floored to one row.
+    // EstimateLess is avoided: its GetBorderValue multiplies in T and overflows for wide signed domains.
     template <typename T>
     ui64 EstimateEqualInDomain(const std::shared_ptr<NKikimr::TEqWidthHistogramEstimator>& estimator, T val) {
-        if (estimator->EstimateLessOrEqual<T>(val) == 0 || estimator->EstimateLess<T>(val) == estimator->GetNumElements()) {
+        const ui64 total = estimator->GetNumElements();
+        const ui64 lessOrEqual = estimator->EstimateLessOrEqual<T>(val);
+        const ui64 greaterOrEqual = estimator->EstimateGreaterOrEqual<T>(val);
+        if ((lessOrEqual == 0 && greaterOrEqual == total) || (greaterOrEqual == 0 && lessOrEqual == total)) {
             return 0;
         }
-        return estimator->EstimateEqual<T>(val);
+        return std::max<ui64>(estimator->EstimateEqual<T>(val), 1);
     }
 
     // Estimates number of rows based on histogram and predicate type.
@@ -369,9 +374,8 @@ const TColumnStatistics& FindColumnStatistics(const TOptimizerStatistics& stats,
     return empty;
 }
 
-// Integer buckets estimate count / width truncated, so a sparse bucket yields 0 rows; never go below one row.
 TMaybe<double> EqualitySelectivityByHistogram(const TOptimizerStatistics& stats, const TColumnStatistics& columnStats, const TExprBase& value) {
-    if (!columnStats.EqWidthHistogramEstimator || stats.Nrows <= 0) {
+    if (!columnStats.EqWidthHistogramEstimator || stats.Nrows <= 0 || !IsEqWidthHistogramPointEstimateType(columnStats.Type)) {
         return Nothing();
     }
 
@@ -381,7 +385,7 @@ TMaybe<double> EqualitySelectivityByHistogram(const TOptimizerStatistics& stats,
         return Nothing();
     }
 
-    return std::min(1.0, std::max<double>(estimation.GetRef(), 1.0) / stats.Nrows);
+    return std::min(1.0, estimation.GetRef() / stats.Nrows);
 }
 
 TMaybe<double> EqualitySelectivityByDistinctCount(const TColumnStatistics& columnStats) {
@@ -415,10 +419,11 @@ TMaybe<TVector<TPredicateRange>> ExcludedPoints(const TVector<TPredicateRange>& 
 
 } // anonymous namespace
 
-bool IsEqWidthHistogramSupportedType(const TString& columnType) {
+// Point estimates are reliable only for 64-bit integer layouts: EstimateEqual loads the bucket width as ui64 while
+// GetBucketWidth stores sizeof(T) bytes, and for Float / Double it returns the whole bucket count.
+bool IsEqWidthHistogramPointEstimateType(const TString& columnType) {
     static const THashSet<TString> supported = {
-        "Bool", "Uint8", "Int8", "Uint16", "Int16", "Uint32", "Int32", "Uint64", "Int64", "Float", "Double",
-        "Date", "Date32", "Datetime", "Timestamp", "Interval", "Interval64", "Datetime64", "Timestamp64",
+        "Uint64", "Int64", "Timestamp", "Interval", "Interval64", "Datetime64", "Timestamp64",
     };
     return supported.contains(columnType);
 }
@@ -487,6 +492,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
 
             // A parameter value can't probe the sketch or the histogram, only the distinct count applies.
             const auto& columnStats = FindColumnStatistics(*Stats, attributeName);
+            const bool distinctPreserved = PreservesDistinctValues(left);
             if (IsConstantExpr(right.Ptr())) {
                 if (columnStats.CountMinSketch && Stats->Nrows) {
                     TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(right, columnStats.Type, columnStats.CountMinSketch);
@@ -494,11 +500,11 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
                         return estimation.GetRef() / std::max(Stats->Nrows, 1e-4);
                     }
                 }
-                if (const auto selectivity = EqualitySelectivityByHistogram(*Stats, columnStats, right)) {
+                if (const auto selectivity = distinctPreserved ? EqualitySelectivityByHistogram(*Stats, columnStats, right) : Nothing()) {
                     return selectivity.GetRef();
                 }
             }
-            if (const auto selectivity = EqualitySelectivityByDistinctCount(columnStats)) {
+            if (const auto selectivity = distinctPreserved ? EqualitySelectivityByDistinctCount(columnStats) : Nothing()) {
                 return selectivity.GetRef();
             }
             return DefaultEqualitySelectivity(Stats, attributeName);
@@ -532,7 +538,7 @@ double TPredicateSelectivityComputer::ComputeComparisonSelectivity(
     return 1.0;
 }
 
-double TPredicateSelectivityComputer::ReComputeEstimation(const TString& attributeName, const TPredicateRange& mergedRange) {
+double TPredicateSelectivityComputer::ReComputeEstimation(const TString& attributeName, const TPredicateRange& mergedRange, bool distinctPreserved) {
     // unbounded range
     if (!mergedRange.LeftBound.Defined() && !mergedRange.RightBound.Defined()) {
         return 1.0;
@@ -569,11 +575,13 @@ double TPredicateSelectivityComputer::ReComputeEstimation(const TString& attribu
                 return (double) estimation.GetRef() / std::max(Stats->Nrows, 1e-4);
             }
         }
-        if (const auto selectivity = EqualitySelectivityByHistogram(*Stats, columnStats, mergedRange.Left.GetRef())) {
-            return selectivity.GetRef();
-        }
-        if (const auto selectivity = EqualitySelectivityByDistinctCount(columnStats)) {
-            return selectivity.GetRef();
+        if (distinctPreserved) {
+            if (const auto selectivity = EqualitySelectivityByHistogram(*Stats, columnStats, mergedRange.Left.GetRef())) {
+                return selectivity.GetRef();
+            }
+            if (const auto selectivity = EqualitySelectivityByDistinctCount(columnStats)) {
+                return selectivity.GetRef();
+            }
         }
 
         return DefaultEqualitySelectivity(Stats, attributeName);
@@ -668,14 +676,14 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
             if (const auto excluded = Stats && Stats->Nrows > 1 ? ExcludedPoints(leaf.Ranges) : Nothing()) {
                 double pointsSelectivity = 0.0;
                 for (const auto& point : *excluded) {
-                    pointsSelectivity += ReComputeEstimation(leaf.Attribute, point);
+                    pointsSelectivity += ReComputeEstimation(leaf.Attribute, point, leaf.DistinctPreserved);
                 }
                 return std::max(0.0, 1.0 - pointsSelectivity);
             }
             // a range unbounded on both sides covers the domain and estimates to 1.0
             double selectivity = 0.0;
             for (const auto& range : leaf.Ranges) {
-                selectivity += ReComputeEstimation(leaf.Attribute, range);
+                selectivity += ReComputeEstimation(leaf.Attribute, range, leaf.DistinctPreserved);
             }
             return std::min(1.0, selectivity);
         }
@@ -689,7 +697,8 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
             // x = y keeps the rows whose values agree, 1 / max(NDV) under containment of the smaller domain
             const auto left = leaf.Left ? IsAttribute(leaf.Left.GetRef()) : Nothing();
             const auto right = leaf.Right ? IsAttribute(leaf.Right.GetRef()) : Nothing();
-            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats && Stats->ColumnStatistics) {
+            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats && Stats->ColumnStatistics
+                    && PreservesDistinctValues(leaf.Left.GetRef()) && PreservesDistinctValues(leaf.Right.GetRef())) {
                 const auto leftDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, left.GetRef()));
                 const auto rightDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, right.GetRef()));
                 if (leftDistinct && rightDistinct) {
@@ -700,11 +709,11 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
             return TWO_COLUMNS_DEFAULT_SELECTIVITY;
         }
         case EPredicateKind::ParameterSet: {
-            // without a distinct count 10 x 0.1 already covers the domain, and NOT IN must not collapse to 0
-            if (Stats && Stats->ColumnStatistics) {
+            // without a distinct count 10 x 0.1 already covers the domain; the list's coverage of a small domain is
+            // unknown, so NOT IN keeps every row rather than collapsing to 0
+            if (!leaf.UnderNot && leaf.DistinctPreserved && Stats && Stats->ColumnStatistics) {
                 if (const auto selectivity = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, leaf.Attribute))) {
-                    const double inList = std::min(1.0, PARAMETER_LIST_DEFAULT_SIZE * selectivity.GetRef());
-                    return leaf.UnderNot ? 1.0 - inList : inList;
+                    return std::min(1.0, PARAMETER_LIST_DEFAULT_SIZE * selectivity.GetRef());
                 }
             }
             return 1.0;
@@ -725,7 +734,7 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
             double selectivity = 0.0;
             if (leaf.Sign != EInequalityPredicateType::Equal) {
                 selectivity = DefaultInequalitySelectivity(Stats, leaf.Attribute);
-            } else if (const auto byDistinct = Stats->ColumnStatistics
+            } else if (const auto byDistinct = Stats->ColumnStatistics && leaf.DistinctPreserved
                     ? EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, leaf.Attribute)) : Nothing()) {
                 selectivity = byDistinct.GetRef();
             } else {

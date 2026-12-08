@@ -4,7 +4,7 @@
 
 namespace NKikimr::NKqp {
 
-bool IsEqWidthHistogramSupportedType(const TString& columnType);
+bool IsEqWidthHistogramPointEstimateType(const TString& columnType);
 
 // Estimates predicate selectivity on the predicate tree built by TPredicateTreeBuilder.
 class TPredicateSelectivityComputer {
@@ -61,7 +61,8 @@ protected:
 
     double ReComputeEstimation(
         const TString& attributeName,
-        const TPredicateRange& mergedRange
+        const TPredicateRange& mergedRange,
+        bool distinctPreserved = true
     );
 
 private:

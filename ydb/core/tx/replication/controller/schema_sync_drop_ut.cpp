@@ -102,6 +102,15 @@ void FailDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     }
 }
 
+ui32 TargetStreamState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+    ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+    UNIT_ASSERT_C(row.HasOptional(), "stream row removed");
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+}
+
 bool IsDropping(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     for (const auto& object : desc.GetSchemaSync().GetObjects()) {
@@ -362,6 +371,40 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
         UNIT_ASSERT(!DstExists(env, "/Root/dst/t"));
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+
+    // A failed changefeed drop keeps the stream for the next round; the retry confirms it is gone with the table.
+    Y_UNIT_TEST(FailedStreamDropIsRetried) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
+        // The real drop waits for permission: the injected failure answers first.
+        env.SetDropStreamLimit(0);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+        for (ui32 i = 0;; ++i) {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            if (i % 20 == 0 && TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Error)) {
+                break;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for the stream in error");
+            Sleep(TDuration::MilliSeconds(5));
+        }
+        UNIT_ASSERT(DstExists(env, "/Root/dst/t"));
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && !DstExists(env, "/Root/dst/t"); },
+            "stream drop retried, destination dropped");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 1);
     }
 
     // A replication DROP CASCADE does not wait for a round to retry a failed destination drop.

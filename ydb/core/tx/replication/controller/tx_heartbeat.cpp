@@ -471,7 +471,8 @@ std::optional<TEvPrivate::TEvRetryCommit::EKind> TController::FindCommitKind(ui6
 void TController::ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     if (auto commit = IndexCommits.find(ev->Cookie); commit != IndexCommits.end()) {
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
-        if (!IndexBuilds.contains(commit->second)) {
+        const auto build = IndexBuilds.find(commit->second);
+        if (build == IndexBuilds.end() || IsCancelledIndexBuild(build->second)) {
             WriteTxIdToCommitBackoff.erase(ev->Cookie);
         }
         IndexCommits.erase(commit);

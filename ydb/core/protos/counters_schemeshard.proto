@@ -320,8 +320,8 @@ enum ESimpleCounters {
 
     COUNTER_CDC_AGGREGATOR_COUNT = 246 [(CounterOpts) = {Name: "CdcAggregators"}];
 
-    COUNTER_IN_FLIGHT_OPS_TxSetDatabaseReadOnly = 248 [(CounterOpts) = {Name: "InFlightOps/SetDatabaseReadOnly"}];
     COUNTER_IN_FLIGHT_OPS_TxPrepareVectorIndex = 247 [(CounterOpts) = {Name: "InFlightOps/PrepareVectorIndex"}];
+    COUNTER_IN_FLIGHT_OPS_TxSetDatabaseReadOnly = 248 [(CounterOpts) = {Name: "InFlightOps/SetDatabaseReadOnly"}];
 }
 
 enum ECumulativeCounters {

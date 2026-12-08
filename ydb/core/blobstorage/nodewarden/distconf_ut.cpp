@@ -196,9 +196,22 @@ namespace {
                         found ? it->second : NKikimrBlobStorage::TPDiskMetadataRecord()), 0, ev->Cookie);
                 } else if (type == NStorage::TEvNodeWardenWriteMetadata::EventType) {
                     const auto *msg = ev->Get<NStorage::TEvNodeWardenWriteMetadata>();
-                    State.Metadata[std::make_pair(SelfId().NodeId(), msg->Path)] = msg->Record;
-                    Send(ev->Sender, new NStorage::TEvNodeWardenWriteMetadataResult(
-                        std::nullopt, NPDisk::EPDiskMetadataOutcome::OK), 0, ev->Cookie);
+                    const auto key = std::make_pair(SelfId().NodeId(), msg->Path);
+                    auto result = std::make_unique<NStorage::TEvNodeWardenWriteMetadataResult>(
+                        std::nullopt, NPDisk::EPDiskMetadataOutcome::OK);
+                    if (const auto& vote = msg->Vote) {
+                        auto it = State.Metadata.find(key);
+                        if (it != State.Metadata.end() && NStorage::ApplyConfigBallot(it->second, vote->Ballot,
+                                vote->Config ? &*vote->Config : nullptr)) {
+                            result->Record = it->second;
+                        } else {
+                            result->Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+                            result->Rejected = true;
+                        }
+                    } else {
+                        State.Metadata[key] = msg->Record;
+                    }
+                    Send(ev->Sender, result.release(), 0, ev->Cookie);
                 } else if (type == TEvNodeWardenStorageConfig::EventType) {
                     State.NodeWardenConfigs[SelfId().NodeId()] = ev->Get<TEvNodeWardenStorageConfig>()->Config;
                 }
@@ -3655,6 +3668,48 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig().GetFingerprint(),
                                  updated.GetFingerprint());
         CheckDurableConfigConverges(fixture, updated);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyRecoveryOfProposedStorageConfig, hasAcceptedBallot) {
+        TCommitConfirmationFixture fixture(true);
+        fixture.Start(true);
+        const auto proposed = MakeNextConfig(fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            if constexpr (hasAcceptedBallot) {
+                NKikimrBlobStorage::TConfigBallot ballot;
+                ballot.SetRound(7);
+                ActorIdToProto(fixture.Root(), ballot.MutableRootId());
+                const TString path = "/dev/disk" + std::to_string(nodeId) + "_1";
+                const auto vote = [&](std::optional<NKikimrBlobStorage::TStorageConfig> value) {
+                    const auto edge = fixture.Runtime.AllocateEdgeActor(nodeId);
+                    fixture.Runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
+                        new NStorage::TEvNodeWardenWriteMetadata(path, ballot, value)), nodeId);
+                    const auto reply = fixture.Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge);
+                    UNIT_ASSERT(reply && reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK && reply->Get()->Record);
+                    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record->HasAcceptedBallot(), value.has_value());
+                };
+                vote(std::nullopt);
+                vote(proposed);
+            } else {
+                fixture.Metadata(nodeId).MutableProposedStorageConfig()->CopyFrom(proposed);
+            }
+        }
+
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig()->SetRequireFresh(true);
+        const auto response = InvokeKeeper(fixture.Runtime, fixture.Root(), std::move(query));
+        UNIT_ASSERT_C(response->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            response->Get()->Record.DebugString());
+        const auto& expected = hasAcceptedBallot ? fixture.Config : proposed;
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetQueryConfig().GetConfig().GetFingerprint(), expected.GetFingerprint());
+        CheckDurableConfigConverges(fixture, expected);
+        if constexpr (hasAcceptedBallot) {
+            for (ui32 nodeId : {1, 2, 3}) {
+                const auto& record = fixture.Metadata(nodeId);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetAcceptedBallot().GetRound(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetProposedStorageConfig().GetFingerprint(), proposed.GetFingerprint());
+            }
+        }
     }
 
     Y_UNIT_TEST(RecoveryExcludesEmptyDisks) {

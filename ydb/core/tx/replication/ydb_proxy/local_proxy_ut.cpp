@@ -47,7 +47,9 @@ Y_UNIT_TEST_SUITE(LocalYdbProxy) {
                 NYdb::NTopic::TCreateTopicSettings().BeginAddConsumer().ConsumerName("consumer").EndAddConsumer()));
         UNIT_ASSERT(created->Get()->Result.IsSuccess());
 
-        const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().PQConfig.SetRequireCredentialsInNewProtocol(true);
+        const auto local = runtime.Register(CreateLocalYdbProxy("/Root"));
         auto describe = [&](const NYdb::NTopic::TDescribeConsumerSettings& settings) {
             return env.Send<TEvYdbProxy::TEvDescribeConsumerResponse>(local,
                 new TEvYdbProxy::TEvDescribeConsumerRequest("/Root/topic", "consumer", settings));

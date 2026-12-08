@@ -884,7 +884,12 @@ public:
     void OnCommitAcknowledged(ui64 committedOffset) {
         if (MetricsTopic) {
             const ui64 queued = UserCommits.GetNumElements();
-            UserCommits.EraseInterval(0, committedOffset);
+            try {
+                UserCommits.EraseInterval(0, committedOffset);
+            } catch (...) {
+                return; // the acknowledgement must not stop; a partial erase only shortens this delta, and the
+                        // next acknowledgement counts what is left, because `queued` is read again
+            }
             MetricsTopic->CommitAcknowledged.Add(queued - UserCommits.GetNumElements());
         }
     }

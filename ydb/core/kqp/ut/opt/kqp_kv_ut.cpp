@@ -9,6 +9,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <util/system/env.h>
 
+#include <array>
+
 
 extern "C" {
 #include "catalog/pg_type_d.h"
@@ -541,7 +543,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
         TValueBuilder keys;
         keys.BeginList();
-        for (ui64 key = 1; key <= 6; ++key) {
+        for (ui64 key = 1; key <= 4; ++key) {
             keys.AddListItem().BeginStruct().AddMember("Key").Uint64(key).EndStruct();
         }
         keys.EndList();
@@ -550,45 +552,45 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
         auto* runtime = kikimr.GetTestServer().GetRuntime();
+        constexpr std::array<ui32, 2> rowsPerBatch{2, 1};
         TVector<size_t> requestSizes;
         auto readObserver = runtime->AddObserver<TEvDataShard::TEvRead>(
             [&](auto& ev) {
-                auto& readKeys = ev->Get()->Keys;
-                requestSizes.push_back(readKeys.size());
-                if (requestSizes.size() <= 2 && readKeys.size() > 2) {
-                    readKeys.erase(readKeys.begin() + 2, readKeys.end());
+                auto* request = ev->Get();
+                if (requestSizes.size() < rowsPerBatch.size()) {
+                    request->Record.SetMaxRowsInResult(rowsPerBatch[requestSizes.size()]);
                 }
+                requestSizes.push_back(request->Keys.size());
             });
-        ui32 partialResults = 0;
+        TVector<size_t> partialBatchSizes;
+        size_t failedAttempts = 0;
         auto resultObserver = runtime->AddObserver<TEvDataShard::TEvReadResult>(
             [&](auto& ev) {
-                auto& record = ev->Get()->Record;
-                if (partialResults == 2 || record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS) {
+                auto* reply = ev->Get();
+                auto& record = reply->Record;
+                if (record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS
+                        || failedAttempts == rowsPerBatch.size()) {
                     return;
                 }
-                UNIT_ASSERT(record.GetFinished());
-                ++partialResults;
+                if (!record.GetFinished()) {
+                    UNIT_ASSERT(record.HasContinuationToken());
+                    partialBatchSizes.push_back(reply->GetRowsCount());
+                    return;
+                }
 
-                // The shard has finished the shortened request. Present its rows as a
-                // partial result, followed by a failure for the same read.
-                NKikimrTxDataShard::TReadContinuationToken token;
-                token.SetFirstUnprocessedQuery(2);
-                UNIT_ASSERT(token.SerializeToString(record.MutableContinuationToken()));
-                record.SetFinished(false);
-
-                auto error = std::make_unique<TEvDataShard::TEvReadResult>();
-                error->Record.SetReadId(record.GetReadId());
-                error->Record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
-                runtime->Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, error.release()), 0, true);
+                // Fail only the terminal reply, after DataShard has finished the iterator.
+                ++failedAttempts;
+                record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
             });
 
         auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(partialResults, 2);
-        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{6, 4, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 2);
+        UNIT_ASSERT_VALUES_EQUAL(partialBatchSizes, (TVector<size_t>{2, 1}));
+        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{4, 2, 1}));
         TResultSetParser parser(result.GetResultSet());
-        UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), 6);
-        for (ui64 key = 1; key <= 6; ++key) {
+        UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), 4);
+        for (ui64 key = 1; key <= 4; ++key) {
             UNIT_ASSERT(parser.TryNextRow());
             UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetUint64(), key);
         }

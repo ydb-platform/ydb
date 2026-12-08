@@ -2736,7 +2736,7 @@ public:
         if (Self->Pipeline.HasDrop()) {
             // We already checked this in the event handler, but the drop could have been added while
             // this request was in the low priority queue.
-            SetStatusError(
+            auto* issue = SetStatusError(
                 Result->Record,
                 Ydb::StatusIds::INTERNAL_ERROR,
                 TStringBuilder() << "Request " << record.GetReadId()
@@ -2745,7 +2745,7 @@ public:
                     << " node# " << Self->SelfId().NodeId()
                     << " state# " << DatashardStateName(Self->State) << ")"
             );
-            Result->Record.MutableStatus()->MutableIssues(0)->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
+            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
             return;
         }
 
@@ -4415,12 +4415,12 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
     auto replyWithError = [&] (auto code, const auto& msg, ui32 issueCode = 0) {
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
 
-        SetStatusError(
+        auto* issue = SetStatusError(
             result->Record,
             code,
             msg);
         if (issueCode) {
-            result->Record.MutableStatus()->MutableIssues(0)->set_issue_code(issueCode);
+            issue->set_issue_code(issueCode);
         }
         result->Record.SetReadId(readId.ReadId);
         if (record.HasSampling() && (code == Ydb::StatusIds::OVERLOADED || code == Ydb::StatusIds::NOT_FOUND)) {

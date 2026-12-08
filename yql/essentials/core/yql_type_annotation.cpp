@@ -122,6 +122,9 @@ std::expected<TString, TIssue> TTypeAnnotationContext::ResolveToken(TStringBuf n
         const TString cluster(clusterName);
         const auto resolve = [&](const TVector<TIntrusivePtr<IDataProvider>>& providers) -> TMaybe<TString> {
             for (const auto& provider : providers) {
+                if (!provider->GetValidClusters().contains(cluster)) {
+                    continue;
+                }
                 if (auto token = provider->ResolveClusterToken(cluster); token && !token->empty()) {
                     return token;
                 }

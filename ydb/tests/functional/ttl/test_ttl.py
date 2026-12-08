@@ -3,9 +3,11 @@
 import os
 import time
 
+import pytest
 from hamcrest import (
     any_of,
     assert_that,
+    equal_to,
     has_item,
     has_length,
     has_properties,
@@ -13,6 +15,7 @@ from hamcrest import (
     not_none,
 )
 
+from ydb.tests.library.common.wait_for import wait_for_and_assert
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.util import LogLevels
@@ -20,11 +23,14 @@ from ydb.tests.oss.ydb_sdk_import import ydb
 
 
 class TestTTL(object):
-    ENABLE_TTL_ON_INDEXED_TABLES = None
+    EXTRA_FEATURE_FLAGS = ()
+    TABLE_SERVICE_CONFIG = None
 
     @classmethod
     def setup_class(cls):
         cls.cluster = KiKiMR(KikimrConfigGenerator(
+            extra_feature_flags=cls.EXTRA_FEATURE_FLAGS,
+            table_service_config=cls.TABLE_SERVICE_CONFIG,
             additional_log_configs={
                 'FLAT_TX_SCHEMESHARD': LogLevels.DEBUG,
                 'TX_DATASHARD': LogLevels.DEBUG,
@@ -101,7 +107,12 @@ class TestTTLDefaultEnv(TestTTL):
 
 
 class TestTTLOnIndexedTable(TestTTL):
-    ENABLE_TTL_ON_INDEXED_TABLES = True
+    EXTRA_FEATURE_FLAGS = (
+        "enable_fulltext_index",
+        "enable_compact_fulltext_index",
+        "enable_fulltext_index_ttl",
+    )
+    TABLE_SERVICE_CONFIG = {"enable_index_stream_write": True}
 
     @classmethod
     def build_table_description(cls):
@@ -111,6 +122,100 @@ class TestTTLOnIndexedTable(TestTTL):
 
     def test_case(self):
         self._run_test()
+
+    @pytest.fixture
+    def query_pool(self):
+        with ydb.Driver(ydb.DriverConfig(self.endpoint, self.database)) as driver:
+            with ydb.QuerySessionPool(driver) as pool:
+                yield pool
+
+    @staticmethod
+    def _select_ids(pool, query):
+        return sorted(row.id for row in pool.execute_with_retries(query)[0].rows)
+
+    def _enable_ttl_and_wait(self, pool, table, surviving_ids):
+        pool.execute_with_retries(f'ALTER TABLE `{table}` SET (TTL = Interval("PT0S") ON expire_at)')
+        wait_for_and_assert(
+            lambda: self._select_ids(pool, f'SELECT id FROM `{table}`'),
+            equal_to(surviving_ids),
+            f"Waiting for TTL on {table}",
+            timeout_seconds=240,
+        )
+
+    @pytest.mark.parametrize(
+        "index_type, predicate",
+        [
+            ("fulltext_plain", 'FulltextMatch(body, "shared")'),
+            ("fulltext_relevance", 'FulltextScore(body, "shared") > 0'),
+        ],
+        ids=["plain", "relevance"],
+    )
+    def test_ttl_with_fulltext_index(self, query_pool, index_type, predicate):
+        table = f"ttl_{index_type}"
+
+        def matches(term):
+            return self._select_ids(
+                query_pool, f'SELECT id FROM `{table}` VIEW by_body WHERE FulltextMatch(body, "{term}")'
+            )
+
+        def posting_balances():
+            # Each selected term occurs in one document. Its add and erase segments cancel, even before compaction.
+            rows = query_pool.execute_with_retries(f"""
+                SELECT __ydb_token AS term, SUM(IF(__ydb_added, 1, -1)) AS balance
+                FROM `{table}/by_body/indexImplTable`
+                WHERE __ydb_token IN ("expire"u, "live"u, "unrelated"u)
+                GROUP BY __ydb_token, __ydb_segment
+            """)[0].rows
+            return sorted((row.term, row.balance) for row in rows if row.balance)
+
+        def assert_relevance_documents(expected_ids):
+            docs_query = f'SELECT id FROM `{table}/by_body/indexImplDocsTable`'
+            assert self._select_ids(query_pool, docs_query) == expected_ids
+            stats_query = f'SELECT __ydb_doc_count AS doc_count FROM `{table}/by_body/indexImplStatsTable`'
+            assert [row.doc_count for row in query_pool.execute_with_retries(stats_query)[0].rows] == [len(expected_ids)]
+
+        query_pool.execute_with_retries(f"""
+            CREATE TABLE `{table}` (
+                id Uint64 NOT NULL, body Utf8, expire_at Timestamp, PRIMARY KEY (id),
+                INDEX by_body GLOBAL USING {index_type} ON (body) WITH (tokenizer=standard)
+            )
+        """)
+        query_pool.execute_with_retries(f"""
+            UPSERT INTO `{table}` (id, body, expire_at) VALUES
+                (2, "shared live"u, CurrentUtcTimestamp() + Interval("P1D")),
+                (3, "unrelated"u, NULL);
+        """)
+        # Relevance uses the total document count and length of the indexed corpus.
+        columns = 'id, FulltextScore(body, "shared") AS score' if index_type == "fulltext_relevance" else 'id'
+        index_query = f'SELECT {columns} FROM `{table}` VIEW by_body WHERE {predicate} ORDER BY id'
+        live_results = query_pool.execute_with_retries(index_query)[0].rows
+        assert [row.id for row in live_results] == [2]
+
+        query_pool.execute_with_retries(f"""
+            UPSERT INTO `{table}` (id, body, expire_at) VALUES
+                (1, "shared expire expire"u, CurrentUtcTimestamp() - Interval("P1D"));
+        """)
+        before_ttl = query_pool.execute_with_retries(index_query)[0].rows
+        assert self._select_ids(query_pool, f'SELECT id FROM `{table}`') == [1, 2, 3]
+        assert [row.id for row in before_ttl] == [1, 2]
+        assert matches("expire") == [1]
+        assert matches("unrelated") == [3]
+        assert posting_balances() == [("expire", 1), ("live", 1), ("unrelated", 1)]
+        if index_type == "fulltext_relevance":
+            assert_relevance_documents([1, 2, 3])
+            assert before_ttl[1].score != live_results[0].score
+        self._enable_ttl_and_wait(query_pool, table, [2, 3])
+        assert query_pool.execute_with_retries(index_query)[0].rows == live_results
+        assert matches("unrelated") == [3]
+        assert posting_balances() == [("live", 1), ("unrelated", 1)]
+        if index_type == "fulltext_relevance":
+            assert_relevance_documents([2, 3])
+
+        # Reusing the expired document ID must not bring its old term back into search results.
+        query_pool.execute_with_retries(f'INSERT INTO `{table}` (id, body) VALUES (1, "replacement"u)')
+        assert self._select_ids(query_pool, index_query) == [2]
+        assert matches("expire") == []
+        assert matches("replacement") == [1]
 
 
 class TestTTLValueSinceUnixEpoch(TestTTL):

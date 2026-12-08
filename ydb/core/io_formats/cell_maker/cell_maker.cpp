@@ -293,6 +293,22 @@ namespace {
 
 } // anonymous
 
+bool CanAddCells(NScheme::TTypeId typeId) {
+    switch (typeId) {
+    case NScheme::NTypeIds::Int8:
+    case NScheme::NTypeIds::Uint8:
+    case NScheme::NTypeIds::Int16:
+    case NScheme::NTypeIds::Uint16:
+    case NScheme::NTypeIds::Int32:
+    case NScheme::NTypeIds::Uint32:
+    case NScheme::NTypeIds::Int64:
+    case NScheme::NTypeIds::Uint64:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void AddTwoCells(TCell& result, const TCell& cell1, const TCell& cell2, const NScheme::TTypeId& typeId) {
 
     Y_ENSURE(cell1.Size() == NScheme::GetFixedSize(typeId));

@@ -391,11 +391,18 @@ class VSlotBalancingStrategy(BalancingStrategy):
 class SpaceRatioBalancingStrategy(BalancingStrategy):
     def __init__(self, args, cluster_info, groups_info):
         super().__init__(args, cluster_info, groups_info)
+        self.donor_allocated_size_by_pdisk = defaultdict(int)
+        for vslot in cluster_info.base_config.VSlot:
+            for donor in vslot.Donors:
+                pdisk_id = common.get_pdisk_id(donor.VSlotId)
+                self.donor_allocated_size_by_pdisk[pdisk_id] += donor.VDiskMetrics.AllocatedSize
 
     def order_candidate_vslots(self, candidate_vslots):
         pdisks = {
             pdisk_id: {
-                "FreeSpaceRatio": float(pdisk.PDiskMetrics.AvailableSize) / float(pdisk.PDiskMetrics.TotalSize),
+                "FreeSpaceRatio": (
+                    pdisk.PDiskMetrics.AvailableSize + self.donor_allocated_size_by_pdisk.get(pdisk_id, 0)
+                ) / pdisk.PDiskMetrics.TotalSize,
                 "CandidateVSlots": [],
             }
             for pdisk_id, pdisk in self.cluster_info.pdisk_map.items()

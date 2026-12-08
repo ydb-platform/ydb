@@ -2154,7 +2154,6 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
 
     if (!Aborting) {
         Aborting = true;
-        // The only terminal mark: a Direct Read error raised while the session aborts is not a session error.
         if (ReaderMetrics) {
             ReaderMetrics->MarkSessionErrorsTerminal();
         }

@@ -1257,7 +1257,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 200);
     }
 
-    // Without reader metrics: every Direct Read hook runs on a null metric state.
+    // Without reader metrics: the Direct Read error hook runs on a null metric state.
     static void CheckTerminalCallback(EFailure failure) {
         TMockedTopicReader reader({}, false);
         TDirectReadFixture direct(reader);
@@ -1346,6 +1346,21 @@ public:
         const auto retry = reader.Registry->GetCounter(metric, retryLabels);
         UNIT_ASSERT_VALUES_EQUAL(stop ? stop->Get() : 0, 1);
         UNIT_ASSERT_VALUES_EQUAL(retry ? retry->Get() : 0, failure == EFailure::Reconnect ? 1 : 0);
+    }
+
+    // A Direct Read stream fails while the reader aborts: that error is not a session error.
+    static void CheckReadErrorAfterAbort() {
+        TMockedTopicReader reader;
+        TDirectReadFixture direct(reader);
+        auto session = direct.Manager.NodeSessions.at(0)->TryGet();
+        direct.Parent->Abort();
+        // The failed read passed its CLOSED check before the abort closed the stream.
+        session->State = TDirectReadSession::EState::WORKING;
+        TDeferredActions<false> deferred;
+        session->OnReadDone(NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Read failed"), session->ConnectionGeneration, deferred);
+        reader.StopExport();
+        UNIT_ASSERT(!reader.Registry->GetCounter("ydb.topic.reader.session.errors",
+            ErrorLabels("stop", "TRANSPORT_UNAVAILABLE", "transport_error")));
     }
 
     // `cancelled`: the connect fails because the driver stops, which is not a session error.
@@ -1457,6 +1472,10 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
                 TSetup::EFailure::Reconnect, TSetup::EFailure::UnknownStartStatus}) {
             TSetup::CheckTerminalCallbackErrors(failure);
         }
+    }
+
+    Y_UNIT_TEST(DirectReadErrorAfterAbortRecordsNoSessionError) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckReadErrorAfterAbort();
     }
 
     Y_UNIT_TEST(FailedFirstConnectRecordsStopError) {

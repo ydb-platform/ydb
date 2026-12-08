@@ -1793,19 +1793,13 @@ namespace {
             UNIT_ASSERT_C(warmupComplete->Get()->EntriesLoaded > 0,
                 "Warmup must populate at least one entry so the window can open");
 
-            const i64 missesBeforeFreshQuery = counters.WarmupMissesInWindow->Val();
-
-            // Constant Key=4242 is outside the set used by PrepareWarmupTest.
-            const TString freshQuery =
-                "SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = 4242";
-            auto result = ExecuteQueryWithCache(kikimr, "user0", freshQuery, env.IsThreadLocked);
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS,
-                "Fresh query must succeed: " << result.GetIssues().ToString());
-
-            const i64 missesAfterFreshQuery = counters.WarmupMissesInWindow->Val();
-            UNIT_ASSERT_C(missesAfterFreshQuery > missesBeforeFreshQuery,
-                "A cache miss inside the observation window must bump WarmupMissesInWindow"
-                << " (was " << missesBeforeFreshQuery << ", now " << missesAfterFreshQuery << ")");
+            const TString freshQuery = "SELECT Key AS FreshKey FROM `/Root/KeyValue` WHERE Key = 4242";
+            const NACLib::TUserToken token("user0@builtin", {"all-users@well-known"});
+            const i64 before = counters.WarmupMissesInWindow->Val();
+            UNIT_ASSERT_VALUES_EQUAL(ExecuteQueryWithToken(env.Runtime, env.NodeId, token, freshQuery), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(counters.WarmupMissesInWindow->Val(), before + 1);
+            UNIT_ASSERT_VALUES_EQUAL(ExecuteQueryWithToken(env.Runtime, env.NodeId, token, freshQuery), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(counters.WarmupMissesInWindow->Val(), before + 1);
         }
 
         Y_UNIT_TEST(ObservationWindowDoesNotOpenWithoutWarmupInserts) {

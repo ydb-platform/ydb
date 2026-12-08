@@ -584,6 +584,10 @@ private:
         const bool disablePgCompatibility = request.DisablePgCompatibility
             ? *request.DisablePgCompatibility
             : AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        auto attribution = EWarmupAttributionMode::None;
+        if (!request.Split && !request.SplitExpr) {
+            attribution = request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client;
+        }
         auto compileResult = QueryCache->Find(
             request.Uid,
             request.Query,
@@ -595,7 +599,7 @@ private:
             dbCounters,
             ev->Sender,
             ctx,
-            request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client);
+            attribution);
 
         TString revalidateUid;
         if (request.Uid && !compileResult) {
@@ -1344,6 +1348,7 @@ void TKqpQueryCache::AccountWarmupHitImpl(
                 AtomicSet(WarmupHasPendingAtomic, 1);
             }
             return;
+        case EWarmupAttributionMode::ClientHitOnly:
         case EWarmupAttributionMode::Client: {
             if (WarmupAccountingIsNoopFast()) {
                 return;

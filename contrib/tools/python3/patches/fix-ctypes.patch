@@ -25,15 +25,19 @@
          if not isinstance(name_or_ordinal, int):
              func.__name__ = name_or_ordinal
          return func
-@@ -458,7 +472,8 @@ class LibraryLoader(object):
+@@ -458,10 +472,8 @@ class LibraryLoader(object):
 -if _os.name == "nt":
 -    pythonapi = PyDLL("python dll", None, _sys.dllhandle)
 -elif _sys.platform in ["android", "cygwin"]:
 -    # These are Unix-like platforms which use a dynamically-linked libpython.
 -    pythonapi = PyDLL(_sysconfig.get_config_var("LDLIBRARY"))
 -else:
+-    try:
+-        pythonapi = PyDLL(None)
+-    except OSError:
+-        pythonapi = None
 +try:
-     pythonapi = PyDLL(None)
++    pythonapi = PyDLL(None)
 +except:
 +    from .util import find_library as _find_library
 +    try:

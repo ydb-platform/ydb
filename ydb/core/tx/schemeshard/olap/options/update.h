@@ -7,6 +7,8 @@
 
 #include <ydb/library/accessor/accessor.h>
 
+#include <set>
+
 namespace NKikimr::NSchemeShard {
 
 class TOlapOptionsUpdate {
@@ -20,6 +22,8 @@ private:
     YDB_ACCESSOR_DEF(std::optional<ui64>, InsertOptionsBuildIndexesMinBlobBytes);
     YDB_ACCESSOR_DEF(NOlap::NStorageOptimizer::TOptimizerPlannerConstructorContainer, CompactionPlannerConstructor);
     YDB_ACCESSOR_DEF(NOlap::NDataAccessorControl::TMetadataManagerConstructorContainer, MetadataManagerConstructor);
+    // option names as they came in the request, checked when the update is applied
+    YDB_READONLY_DEF(std::set<TString>, ResetOptions);
 public:
     bool Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors) {
         SchemeNeedActualization = alterRequest.GetOptions().GetSchemeNeedActualization();
@@ -61,6 +65,9 @@ public:
                 InsertOptionsBuildIndexesMinBlobBytes = optionsProto.GetBuildIndexesMinBlobBytes();
             }
         }
+        for (const auto& option : alterRequest.GetOptions().GetResetOptions()) {
+            ResetOptions.emplace(option);
+        }
         return true;
     }
     void SerializeToProto(NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest) const {
@@ -92,6 +99,9 @@ public:
             if (InsertOptionsBuildIndexesMinBlobBytes) {
                 options.SetBuildIndexesMinBlobBytes(*InsertOptionsBuildIndexesMinBlobBytes);
             }
+        }
+        for (const auto& option : ResetOptions) {
+            alterRequest.MutableOptions()->AddResetOptions(option);
         }
     }
 };

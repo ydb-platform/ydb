@@ -302,14 +302,15 @@ i32 TNodeInfo::GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriori
     return priority;
 }
 
-bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* debugState) const {
+TNodeInfo::ETabletFit TNodeInfo::GetTabletFit(const TTabletInfo& tablet, TTabletDebugState* debugState) const {
     if (tablet.IsPresentOnLocal(Local)) {
-        return !(IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources));
+        return IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)
+            ? ETabletFit::Rejected : ETabletFit::Fits;
     }
     if (tablet.IsLeader()) {
         const TLeaderTabletInfo& leader = tablet.AsLeader();
         if (leader.IsFollowerPromotableOnNode(Id)) {
-            return true;
+            return ETabletFit::Fits;
         }
     }
 //            const TLeaderTabletInfo& leader = tablet.GetLeader();
@@ -327,7 +328,7 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
                 if (debugState) {
                     debugState->NodesWithSomeoneFromOurFamily++;
                 }
-                return false;
+                return ETabletFit::Rejected;
             }
         }
     }
@@ -341,25 +342,9 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
                 if (debugState) {
                     debugState->NodesWithoutResources++;
                 }
-                return false;
+                return ETabletFit::Rejected;
             }
         }
-    }
-
-    if (tablet.IsAlive() && IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)) {
-        // we don't move already running tablet to another overloaded node
-        if (debugState) {
-            debugState->NodesWithoutResources++;
-        }
-        return false;
-    }
-
-    if (tablet.IsAlive() && GetNodeUsageForTablet(tablet, false) > Hive.GetMaxNodeUsageToKick()) {
-        // ... or when node is not overloaded yet, but would be
-        if (debugState) {
-            debugState->NodesWithoutResources++;
-        }
-        return false;
     }
 
     TResourceRawValues maximumResources = GetResourceMaximumValues() * Hive.GetResourceOvercommitment();
@@ -370,10 +355,19 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
         if (debugState) {
             debugState->NodesWithoutResources++;
         }
-        return false;
+        return ETabletFit::Rejected;
     }
 
-    return true;
+    if (tablet.IsAlive() &&
+        ((IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)) ||
+         GetNodeUsageForTablet(tablet, false) > Hive.GetMaxNodeUsageToKick())) {
+        if (debugState) {
+            debugState->NodesWithoutResources++;
+        }
+        return ETabletFit::FitsAboveMoveThreshold;
+    }
+
+    return ETabletFit::Fits;
 }
 
 ui64 TNodeInfo::GetMaxTabletsScheduled() const {

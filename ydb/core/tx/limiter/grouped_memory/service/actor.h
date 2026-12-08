@@ -117,17 +117,21 @@ private:
     TVector<std::shared_ptr<TStageFeatures>> DefaultStages;
     const NMemory::EMemoryConsumerKind ConsumerKind;
     const ui64 HardLimitMultiplier;
+    // Background processes go to the extra manager after the regular buckets and are not balanced by LoadQueue.
+    const bool HasBackgroundBucket;
+    i64 BackgroundLoad = 0;
     TIntrusivePtr<TMemoryConsumptionAggregator> MemoryConsumptionAggregator;
 
 public:
     TMemoryLimiterActor(const TConfig& config, const TString& name, TIntrusivePtr<::NMonitoring::TDynamicCounters> signals,
-        const NMemory::EMemoryConsumerKind consumerKind, ui64 hardLimitMultiplier)
+        const NMemory::EMemoryConsumerKind consumerKind, ui64 hardLimitMultiplier, const bool hasBackgroundBucket = false)
         : Config(config)
         , Name(name)
         , Signals(signals)
         , ConsumerKind(consumerKind)
         , HardLimitMultiplier(hardLimitMultiplier)
-        , MemoryConsumptionAggregator(new TMemoryConsumptionAggregator(Config.GetCountBuckets())) {
+        , HasBackgroundBucket(hasBackgroundBucket)
+        , MemoryConsumptionAggregator(new TMemoryConsumptionAggregator(Config.GetCountBuckets() + (HasBackgroundBucket ? 1 : 0))) {
     }
 
     void Handle(NEvents::TEvExternal::TEvStartTask::TPtr& ev);
@@ -165,9 +169,11 @@ public:
         }
     }
 private:
-    size_t AcquireManager(ui64 externalProcessId);
+    size_t AcquireManager(ui64 externalProcessId, const bool background = false);
     size_t ReleaseManager(ui64 externalProcessId);
     std::optional<size_t> GetManager(ui64 externalProcessId);
+    bool IsBackgroundManager(const size_t index) const;
+    i64 GetLoad(const size_t index) const;
 };
 
 }   // namespace NKikimr::NOlap::NGroupedMemoryManager

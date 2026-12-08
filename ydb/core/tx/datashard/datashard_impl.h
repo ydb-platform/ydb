@@ -24,6 +24,7 @@
 #include "hnsw_index/hnsw_index.h"
 #include "hnsw_index/hnsw_index_build_actor.h"
 #include "hnsw_index/hnsw_memory_tracker.h"
+#include "hnsw/cache/cache.h"
 #include "incr_restore_scan.h"
 #include "datashard_tli.h"
 #include "multi_txids.h"
@@ -165,7 +166,7 @@ class IDataShardInMemoryStateActor;
 
 ///
 class TDataShard
-    : public TActor<TDataShard>
+    : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
 {
     class TTxStopGuard;
@@ -785,10 +786,21 @@ class TDataShard
             struct Error :          Column<10, NScheme::NTypeIds::String> { using Type = TString; };
             struct DataSize :       Column<11, NScheme::NTypeIds::Uint64> {}; // Bytes
             struct Rows :           Column<12, NScheme::NTypeIds::Uint64> {};
+            struct DataDigest : Column<13, NScheme::NTypeIds::String> {
+                using Type = TString;
+            };
 
             using TKey = TableKey<TxId>;
             using TColumns = TableColumns<TxId, Operation, Source, SourceTablet,
-                MinStep, MaxStep, PlanStep, ReadOnly, Success, Error, DataSize, Rows>;
+                MinStep,
+                MaxStep,
+                PlanStep,
+                ReadOnly,
+                Success,
+                Error,
+                DataSize,
+                Rows,
+                DataDigest>;
         };
 
         // Here we persist snapshots metadata to preserve it across Src datashard restarts
@@ -849,9 +861,10 @@ class TDataShard
             struct UploadId :        Column<2, NScheme::NTypeIds::String> { using Type = TString; };
             struct Status :          Column<3, NScheme::NTypeIds::Uint8> { using Type = TS3Upload::EStatus; static constexpr Type Default = TS3Upload::EStatus::UploadParts; };
             struct Error :           Column<4, NScheme::NTypeIds::Utf8> { using Type = TString; };
+            struct PendingDataDigest : Column<5, NScheme::NTypeIds::String> { using Type = TString; };
 
             using TKey = TableKey<TxId>;
-            using TColumns = TableColumns<TxId, UploadId, Status, Error>;
+            using TColumns = TableColumns<TxId, UploadId, Status, Error, PendingDataDigest>;
         };
 
         // deprecated
@@ -1728,6 +1741,10 @@ public:
 
     void CancelS3DirectWrite(ui64 txId);
 
+    const TS3Download* FindS3Download(ui64 txId) const {
+        return S3Downloads.Find(txId);
+    }
+
     void PrepareAndSaveOutReadSets(ui64 step,
                                    ui64 txId,
                                    const TMap<std::pair<ui64, ui64>, TString>& outReadSets,
@@ -2046,13 +2063,15 @@ public:
     void Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext& ctx);
     class TTxRebuildHnswIndex;
 
-    void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}) {
+    void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}, bool keepDemand = false) {
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
             entry->Building = false;
             entry->BuildReadPin.reset();
             const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
             entry->RetryMemoryBytes = Max(entry->RetryMemoryBytes, desired > Max<ui64>() / 2 ? Max<ui64>() : desired * 2);
-            if (HnswCacheMemoryTracker) { HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner); }
+            if (HnswCacheMemoryTracker && !keepDemand) {
+                HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner);
+            }
             entry->NextScanAttemptAt = AppData()->TimeProvider->Now() + delay;
         }
     }
@@ -2070,11 +2089,11 @@ public:
 
     ui64 GetHnswCacheMemoryLimit() {
         if (!HnswCacheMemoryTracker) {
-            HnswCacheMemoryTracker = std::make_shared<THnswCacheMemoryTracker>(true);
-            // Graphs, build buffers and MVCC journals share the node-wide
-            // SharedCache quota with the shared table-page cache.
-            Send(NMemory::MakeMemoryControllerId(),
-                new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache, true),
+            HnswCacheMemoryTracker = std::make_shared<THnswCacheMemoryTracker>();
+        }
+        if (!HnswCacheRegistrationComplete && !HnswCacheRegistrationPending && AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            HnswCacheRegistrationPending = true;
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvRegister(),
                 NActors::IEventHandle::FlagTrackDelivery);
         }
         return HnswCacheMemoryTracker->GetLimit();
@@ -2085,54 +2104,48 @@ public:
     }
 
     std::shared_ptr<void> TryReserveHnswCacheMemory(ui64 bytes, ui64 owner = 0) {
-        struct TReservation {
-            std::shared_ptr<THnswCacheMemoryTracker> Tracker;
-            ui64 Size = 0;
-            ui64 Owner = 0;
-
-            ~TReservation() {
-                if (Size) {
-                    Tracker->Release(Size, Owner);
-                }
-            }
-        };
-
         GetHnswCacheMemoryLimit();
-        auto reservation = std::make_shared<TReservation>();
-        reservation->Tracker = HnswCacheMemoryTracker;
-        reservation->Owner = owner;
-        if (!reservation->Tracker->TryAcquire(bytes, owner)) {
-            return nullptr;
+        return TryReserveHnswMemory(HnswCacheMemoryTracker, bytes, owner);
+    }
+
+    void PublishHnswGraph(ui32 localTid, const TPathId& indexId);
+    void Handle(TEvHnswCache::TEvRegistered::TPtr& ev, const TActorContext&) {
+        HnswCacheRegistrationPending = false;
+        auto& tracker = ev->Get()->Tracker;
+        if (!tracker) {
+            // The feature was disabled while registration was in flight.
+            return;
         }
-        reservation->Size = bytes;
-        return reservation;
+        // Transfer requests made while waiting for the shared tracker.
+        Y_ENSURE(HnswCacheMemoryTracker && !HnswCacheMemoryTracker->GetUsed());
+        ForEachHnswIndexEntry([&](ui32, const TPathId&, auto& entry) {
+            if (const ui64 demand = HnswCacheMemoryTracker->GetDemand(entry.MemoryOwner)) {
+                tracker->Request(demand, entry.MemoryOwner);
+            }
+        });
+        HnswCacheMemoryTracker = std::move(tracker);
+        HnswCacheRegistrationComplete = true;
     }
 
-    void Handle(NMemory::TEvConsumerRegistered::TPtr& ev, const TActorContext&) {
+    void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+
+    void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
-        HnswCacheMemoryTracker->SetConsumer(std::move(ev->Get()->Consumer));
+        // The service installs grants before notifying clients. A delayed tablet
+        // notification must never overwrite a newer node-wide grant.
+        const ui64 limit = HnswCacheMemoryTracker->GetLimit();
+        const ui64 previousLimit = std::exchange(HnswLastMemoryLimit, limit);
+        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
+            const bool rearmed = RearmHnswBuildAfterEviction(entry);
+            if ((rearmed || limit > previousLimit) && entry.InitialBuildAttemptsLeft
+                    && entry.NextScanAttemptAt != TInstant::Max()) {
+                ScheduleHnswRebuild(localTid, indexId);
+            }
+        });
+        EvictHnswIndexesToLimit();
     }
 
-    void Handle(NMemory::TEvConsumerLimit::TPtr& ev, const TActorContext&) {
-        Y_ENSURE(HnswCacheMemoryTracker);
-        const ui64 limit = ev->Get()->LimitBytes;
-        const ui64 previousLimit = HnswCacheMemoryTracker->GetLimit();
-        HnswCacheMemoryTracker->SetLimit(limit);
-        if (limit > previousLimit) {
-            ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
-                if (entry.EvictedMemoryBytes && entry.NextScanAttemptAt == TInstant::Max()) {
-                    entry.NextScanAttemptAt = TInstant::Zero();
-                    entry.InitialBuildAttemptsLeft = 30;
-                }
-                if (entry.NextScanAttemptAt != TInstant::Max()) {
-                    if (entry.InitialBuildAttemptsLeft) { ScheduleHnswRebuild(localTid, indexId); }
-                }
-            });
-        }
-        EvictHnswIndexesToLimit(limit);
-    }
-
-    void EvictHnswIndexesToLimit(ui64 limit);
+    void EvictHnswIndexesToLimit();
 
     void SetHnswIndex(ui32 localTid, std::shared_ptr<NDataShard::THnswIndex> index,
         std::shared_ptr<void> memoryReservation, ui64 rowCountAtBuild = 0,
@@ -3286,6 +3299,7 @@ private:
     // Committed leader writes maintain versioned per-key deltas. Followers
     // retain the scan path until graph replication and readiness are implemented.
     struct THnswIndexCacheEntry {
+        TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;
         ui32 LocalTid = 0;
         std::shared_ptr<NDataShard::THnswIndex> Index;
@@ -3294,7 +3308,7 @@ private:
         ui64 MemoryOwner = 0;
         ui32 VectorColumnTag = 0;
         Ydb::Table::VectorIndexSettings Settings;
-        std::shared_ptr<THnswIndexChanges> Changes = std::make_shared<THnswIndexChanges>();
+        std::shared_ptr<THnswIndexChanges> Changes = CreateTabletHnswChanges();
         TMap<TRowVersion, std::shared_ptr<void>> SnapshotReadPins;
         std::shared_ptr<void> BuildReadPin;
         std::vector<std::shared_ptr<THnswIndex>> Retained;
@@ -3324,12 +3338,9 @@ private:
         ui64 CandidateFallbacks = 0;
     };
     ui64 NextHnswBuildToken = 0;
-    ui64 NextHnswMemoryOwner = 0;
     static constexpr size_t MaxConcurrentHnswBuilds = 2;
     THashSet<ui64> HnswBuildsInFlight;
     TVector<std::pair<ui32, TPathId>> HnswBuildQueue;
-    // Reservations remain charged while readers and the deletion pool own them.
-    THashSet<ui64> HnswRetiringMemoryOwners;
     using THnswTableIndexes = THashMap<TPathId, THnswIndexCacheEntry>;
     THashMap<ui32, THnswTableIndexes> HnswIndexCache;
 
@@ -3357,11 +3368,14 @@ private:
         auto& entry = HnswIndexCache[localTid][indexId];
         entry.LocalTid = localTid;
         if (!entry.MemoryOwner) {
-            entry.MemoryOwner = ++NextHnswMemoryOwner;
+            entry.MemoryOwner = THnswCacheMemoryTracker::AllocateOwner();
             RefreshHnswSnapshotPins(entry);
         }
         return &entry;
     }
+
+    bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
     THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
         auto table = HnswIndexCache.find(localTid);
@@ -3384,6 +3398,10 @@ private:
     void ResetHnswIndexChanges(THnswIndexCacheEntry& entry);
     void RefreshHnswSnapshotPins(THnswIndexCacheEntry& entry);
     std::shared_ptr<THnswCacheMemoryTracker> HnswCacheMemoryTracker;
+    ui64 HnswLastMemoryLimit = 0;
+    bool HnswCacheRegistrationComplete = false;
+    bool HnswCacheRegistrationPending = false;
+    ui64 NextHnswGraphId = 0;
     TTransQueue TransQueue;
     TOutReadSets OutReadSets;
     TPipeline Pipeline;
@@ -3886,7 +3904,8 @@ protected:
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
-            HFunc(NMemory::TEvConsumerRegistered, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -3965,7 +3984,8 @@ protected:
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
-            HFunc(NMemory::TEvConsumerRegistered, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4088,7 +4108,8 @@ protected:
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
-            HFunc(NMemory::TEvConsumerRegistered, Handle);
+            HFunc(TEvHnswCache::TEvRegistered, Handle);
+            HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

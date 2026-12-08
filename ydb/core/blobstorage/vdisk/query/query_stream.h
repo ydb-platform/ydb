@@ -283,9 +283,9 @@ namespace NKikimr {
             Become(&TLevelIndexStreamActor::StateFunc);
 
             // record all snapped data into the processor and release snapshot
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->LogoBlobsSnap);
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->BlocksSnap);
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->BarriersSnap);
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->LogoBlobsSnap));
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->BlocksSnap));
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->BarriersSnap));
             FullSnap.reset();
 
             SkeletonId = parentId;

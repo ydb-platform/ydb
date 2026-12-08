@@ -3,6 +3,7 @@
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace NYdb::inline Dev::NTopic {
@@ -28,19 +29,25 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
             if (!inserted) {
                 return;
             }
+            // Plain reads arrive in time order. Direct Read responses of different subsessions can be handed over
+            // out of order, so walk back over the few newer ones.
+            auto position = Receipts_.end();
+            while (position != Receipts_.begin() && std::prev(position)->ReceivedAt > receivedAt) {
+                --position;
+            }
             try {
-                receipt->second = Receipts_.insert(Receipts_.end(), TReceipt{count, receivedAt, std::move(blobEnds)});
+                receipt->second = Receipts_.insert(position, TReceipt{count, receivedAt, std::move(blobEnds)});
             } catch (...) {
                 ByResponse_.erase(receipt);
                 throw;
+            }
+            if (receipt->second == Receipts_.begin()) {
+                Oldest_->store(receivedAt);
             }
         } catch (...) {
             return; // out of memory: the response stays out of the metric
         }
         Count_ += count;
-        if (Receipts_.size() == 1) {
-            Oldest_->store(receivedAt);
-        }
     }
     MarkDirty();
 }

@@ -73,7 +73,7 @@ private:
     bool ExportAgeGauge(size_t& budget, bool final);
 
     std::mutex Lock_; // never held across a registry call or MarkDirty()
-    TReceipts Receipts_; // arrival order: Receive runs under the session lock, so the front is the oldest
+    TReceipts Receipts_; // ordered by receipt time, so the front is the oldest
     TReceiptsByResponse ByResponse_;
     std::uint64_t Count_ = 0;
     std::optional<size_t> Generation_;

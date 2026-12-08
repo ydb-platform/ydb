@@ -1568,6 +1568,25 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(WaitBuffered(reader, 0));
     }
 
+    Y_UNIT_TEST(DirectReadReceiptTimeIsTheEnqueueTime) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        auto* data = response.mutable_partition_data();
+        data->set_partition_session_id(1);
+        auto* batch = data->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_RAW);
+        batch->add_message_data()->set_data("message");
+        auto responses = std::make_shared<TLockFreeQueue<NTopic::TDirectReadResponse>>();
+        responses->Enqueue(NTopic::TDirectReadResponse{std::move(response), std::chrono::steady_clock::now() - std::chrono::hours(1)});
+        NTopic::TDirectReadSessionControlCallbacks(reader.Context).OnDirectReadDone(responses);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) >= 3600.0);
+    }
+
     Y_UNIT_TEST(AbortSessionReleasesContexts) {
         TReadSessionImplTestSetup setup;
         auto session = setup.GetSession();

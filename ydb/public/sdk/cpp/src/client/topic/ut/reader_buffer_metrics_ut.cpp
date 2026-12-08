@@ -374,6 +374,24 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         CheckAge(registry, labels, t2, t2);
     }
 
+    Y_UNIT_TEST(ResponseHandedOverOutOfOrderSetsTheAge) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
+        const int newer = 0;
+        const int older = 0;
+        const auto t1 = TClock::now();
+        const auto t0 = t1 - std::chrono::seconds(10);
+        buffer.Receive(&newer, 1, t1);
+        buffer.Receive(&older, 1, t0); // a Direct Read response stamped earlier and handed over later
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 2));
+        CheckAge(registry, labels, t0, t0);
+        buffer.ReleaseDelivered(TDelivered().Add(older, 1));
+        CheckAge(registry, labels, t1, t1);
+    }
+
     Y_UNIT_TEST(AgeFollowsOldestResponseWithoutExport) {
         const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};

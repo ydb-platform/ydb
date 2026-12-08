@@ -537,6 +537,7 @@ public:
         UNIT_TEST(ArenaLifetimeIsNotAQueryDuration);
         UNIT_TEST(QueryMemoryState);
         UNIT_TEST(SchedulerQueryQuotaManager);
+        UNIT_TEST(SchedulerQueryQuotaManagerGrowthUpdatesDemand);
         UNIT_TEST(SchedulerQueryQuotaManagerDefaultPool);
         UNIT_TEST(SchedulerQueryQuotaManagerWithoutMemory);
         UNIT_TEST(SchedulerTaskQuotaManagerOptional);
@@ -621,6 +622,7 @@ public:
     void ArenaLifetimeIsNotAQueryDuration();
     void QueryMemoryState();
     void SchedulerQueryQuotaManager();
+    void SchedulerQueryQuotaManagerGrowthUpdatesDemand();
     void SchedulerQueryQuotaManagerDefaultPool();
     void SchedulerQueryQuotaManagerWithoutMemory();
     void SchedulerTaskQuotaManagerOptional();
@@ -3716,6 +3718,67 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(RmGauge("RM/ExternalMemory"), 0);
     }
 
+    AssertSchedulerTxStats(rm, 0, 100);
+}
+
+// Dynamic task allocations beyond initial ExternalMemory + ElasticMemory raise published MemoryDemand,
+// and multiple transactions sharing the default pool each contribute Max(AllocatedMemory, expected).
+void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
+    SetComputeSchedulerMemoryFlag(true);
+    StartRms();
+    NKikimr::TActorSystemStub stub;
+
+    auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
+    auto scheduler = MakeComputeScheduler();
+    auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
+    auto defaultPool = scheduler->GetOrCreateMemoryPool(DATABASE_ID, "");
+    scheduler->UpdateFairShare();
+
+    {
+        auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
+        auto query = CreateQueryQuotaManager(tx, memory);
+
+        // Light task with zero elastic estimate grows via TaskQuotaManager allocations.
+        UNIT_ASSERT(query->AllocateTasks(1, 100, /* elasticMemory = */ 0));
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
+
+        auto t1 = CreateTaskQuotaManager(query, 100, 16);
+        UNIT_ASSERT(t1->AllocateQuota(300, /* isOptional = */ false)); // +208 aligned to 16 -> 308
+        UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 308);
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 308);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 308);
+
+        // Shrinking back lowers demand down to the remaining allocated/expected floor.
+        t1.reset();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
+    }
+
+    // Two transactions sharing the default pool leaf: tx1 grows past elastic=0, tx2 holds elastic=300.
+    {
+        auto tx1 = MakeTx(2, rm, "", 100, DATABASE_ID);
+        auto tx2 = MakeTx(3, rm, "", 100, DATABASE_ID);
+        auto q1 = CreateQueryQuotaManager(tx1, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
+        auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
+
+        UNIT_ASSERT(q1->AllocateTasks(1, 100, /* elasticMemory = */ 0));
+        UNIT_ASSERT(q1->AllocateQuota(300, /* isOptional = */ false)); // used=400, expected=100 -> demand=400
+        UNIT_ASSERT(q2->AllocateTasks(1, 100, /* elasticMemory = */ 300)); // used=100, expected=400 -> demand=400
+
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 800);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
+
+        q1->FreeQuota(300);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 500);
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     AssertSchedulerTxStats(rm, 0, 100);
 }
 

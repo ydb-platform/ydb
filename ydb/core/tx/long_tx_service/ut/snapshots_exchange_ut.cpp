@@ -15,8 +15,8 @@ using EBoardStatus = TEvStateStorage::TEvBoardInfo::EStatus;
 
 class TSnapshotSubscriptionTest {
 public:
-    explicit TSnapshotSubscriptionTest(size_t groups = 1, ui32 startDelayMs = 100, ui32 maxDelayMs = 100)
-        : Runtime(2)
+    explicit TSnapshotSubscriptionTest(size_t groups = 1, ui32 startDelayMs = 100, ui32 maxDelayMs = 100, ui32 nodeCount = 2)
+        : Runtime(nodeCount)
         , LocalStorage(MakeIntrusive<TLocalSnapshotsStorage>())
         , RemoteStorage(MakeIntrusive<TRemoteSnapshotsStorage>())
         , BoardConfig(MakeIntrusive<TStateStorageInfo>())
@@ -148,13 +148,11 @@ public:
         return publisher;
     }
 
-    void FinishPrefill(bool complete = true) {
+    void FinishPrefill() {
         auto* reply = new TEvLongTxService::TEvRemoteSnapshotsPrefillResult();
         auto* snapshots = reply->Record.MutableSnapshots();
         snapshots->SetBorderStep(1000);
         snapshots->SetBorderTxId(1);
-        snapshots->SetComplete(complete);
-        snapshots->SetGeneration(7);
         auto* snapshot = snapshots->AddSnapshots();
         snapshot->SetSnapshotStep(100);
         snapshot->SetSnapshotTxId(1);
@@ -169,7 +167,6 @@ public:
     void CheckPrefilledSnapshots() {
         UNIT_ASSERT(RemoteStorage->IsReady());
         UNIT_ASSERT_VALUES_EQUAL(RemoteStorage->GetBorder(), TRowVersion(1000, 1));
-        UNIT_ASSERT_VALUES_EQUAL(RemoteStorage->GetGeneration(), 7);
         size_t count = 0;
         for (const auto& snapshot : RemoteStorage->View()) {
             UNIT_ASSERT_VALUES_EQUAL(snapshot.SessionActorId, Peer);
@@ -328,17 +325,6 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         UNIT_ASSERT_VALUES_EQUAL(test.PrefillRequests, 1);
     }
 
-    Y_UNIT_TEST(IncompletePrefillKeepsCleanupDisabled) {
-        TSnapshotSubscriptionTest test;
-        test.PublishPeer();
-        test.Start();
-        test.Runtime.WaitFor("prefill request", [&] { return test.PrefillRequests == 1; }, TDuration::Seconds(1));
-        test.FinishPrefill(false);
-        test.CheckPrefilledSnapshots();
-        UNIT_ASSERT(!test.RemoteStorage->IsComplete());
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetOldestCollectionTime(test.Runtime.GetCurrentTime()), TInstant::Zero());
-    }
-
     Y_UNIT_TEST(DuplicateAndStaleResultsDoNotRestartSubscriptions) {
         TSnapshotSubscriptionTest test;
         test.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(true);
@@ -392,6 +378,7 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         auto collect = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(collect);
         auto* collected = new TEvLongTxService::TEvCollectSnapshotsResult();
+        collected->Record.SetComplete(true);
         collected->Record.MutableSnapshots()->SetBorderStep(Max<ui64>());
         collected->Record.MutableSnapshots()->SetBorderTxId(Max<ui64>());
         test.Runtime.Send(new IEventHandle(collect->Sender, test.Peer, collected), 1, true);
@@ -403,31 +390,13 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 1);
     }
 
-    Y_UNIT_TEST(FullBoardSnapshotRemovesMissingPeers) {
-        TSnapshotSubscriptionTest test;
-        test.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(true);
-        test.Runtime.GetAppData().LongTxServiceConfig.SetSnapshotsExchangeIntervalSeconds(1);
-        test.StartHealthy();
-        test.Runtime.WaitFor("initial snapshot round", [&] { return test.RemoteStorage->GetGeneration() > 0; }, TDuration::Seconds(3));
-
-        test.Peer = test.Runtime.AllocateEdgeActor(1);
-        const auto publisher = test.PublishPeer();
-        UNIT_ASSERT(test.Exchanger < test.Peer);
-        const auto generation = test.RemoteStorage->GetGeneration();
-        UNIT_ASSERT_VALUES_EQUAL(test.Subscribers.size(), 1);
-
-        test.SendBoardInfo(*test.Subscribers.begin(), EBoardStatus::Ok);
-        test.Runtime.WaitFor("new round after full board snapshot", [&] { return test.RemoteStorage->GetGeneration() > generation; }, TDuration::Seconds(3));
-        test.Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
-    }
-
-    Y_UNIT_TEST(DroppedCollectionDoesNotBlockLaterRounds) {
+    Y_UNIT_TEST(DroppedCollectionDoesNotPropagatePartialResults) {
         TSnapshotSubscriptionTest test;
         auto& appData = test.Runtime.GetAppData();
         appData.LongTxServiceConfig.SetSnapshotsExchangeIntervalSeconds(1);
+        appData.LongTxServiceConfig.SetSnapshotsExchangeTimeoutSeconds(5);
         appData.FeatureFlags.SetEnableSnapshotsLocking(true);
 
-        const auto originalCollectionTime = test.Runtime.GetCurrentTime();
         test.StartHealthy();
         test.StopReplicas({1, 2});
         test.WaitForFailure(1);
@@ -440,43 +409,32 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         auto collect = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(collect);
 
-        test.Runtime.SimulateSleep(TDuration::Seconds(65));
+        test.Runtime.SimulateSleep(TDuration::Seconds(6));
         auto retry = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(retry);
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 2);
-        UNIT_ASSERT_VALUES_EQUAL(test.PropagateRequests, 1);
-        UNIT_ASSERT(test.RemoteStorage->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(test.PropagateRequests, 0);
+        UNIT_ASSERT(!test.RemoteStorage->IsReady());
         UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetBorder(), TRowVersion::Max());
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetOldestCollectionTime(test.Runtime.GetCurrentTime()), TInstant::Zero());
-        auto firstPartialPropagation = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvPropagateSnapshots>(test.Peer, TDuration::Seconds(3));
-        UNIT_ASSERT(firstPartialPropagation);
 
-        test.RemoteStorage->Init(
-            {TRemoteSnapshotInfo(TRowVersion(100, 1), test.Peer, {})},
-            {{test.Peer.NodeId(), originalCollectionTime}},
-            true,
-            TRowVersion(1000, 1),
-            1);
+        auto* legacyResult = new TEvLongTxService::TEvCollectSnapshotsResult();
+        auto* legacySnapshots = legacyResult->Record.MutableSnapshots();
+        legacySnapshots->SetBorderStep(1500);
+        legacySnapshots->SetBorderTxId(1);
+        auto* legacyNode = legacySnapshots->AddNodesCollectionInfo();
+        legacyNode->SetNodeId(test.Peer.NodeId());
+        legacyNode->SetUpdateTime(test.Runtime.GetCurrentTime().Seconds());
+        test.Runtime.Send(new IEventHandle(retry->Sender, test.Peer, legacyResult), 1, true);
 
-        test.Runtime.SimulateSleep(TDuration::Seconds(65));
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(1100));
         auto finalRetry = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(finalRetry);
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 3);
-        UNIT_ASSERT_VALUES_EQUAL(test.PropagateRequests, 2);
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetBorder(), TRowVersion(1000, 1));
-        const auto incompleteGeneration = test.RemoteStorage->GetGeneration();
-        UNIT_ASSERT(incompleteGeneration > 1);
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetOldestCollectionTime(test.Runtime.GetCurrentTime()), originalCollectionTime);
-        size_t retainedSnapshots = 0;
-        for (const auto& snapshot : test.RemoteStorage->View()) {
-            UNIT_ASSERT_VALUES_EQUAL(snapshot.Snapshot, TRowVersion(100, 1));
-            ++retainedSnapshots;
-        }
-        UNIT_ASSERT_VALUES_EQUAL(retainedSnapshots, 1);
-        auto secondPartialPropagation = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvPropagateSnapshots>(test.Peer, TDuration::Seconds(3));
-        UNIT_ASSERT(secondPartialPropagation);
+        UNIT_ASSERT_VALUES_EQUAL(test.PropagateRequests, 0);
+        UNIT_ASSERT(!test.RemoteStorage->IsReady());
 
         auto* collected = new TEvLongTxService::TEvCollectSnapshotsResult();
+        collected->Record.SetComplete(true);
         auto* snapshots = collected->Record.MutableSnapshots();
         snapshots->SetBorderStep(2000);
         snapshots->SetBorderTxId(1);
@@ -487,48 +445,47 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
 
         auto propagate = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvPropagateSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(propagate);
+        UNIT_ASSERT_VALUES_EQUAL(test.PropagateRequests, 1);
+        UNIT_ASSERT(test.RemoteStorage->IsReady());
         UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetBorder(), TRowVersion(2000, 1));
-        UNIT_ASSERT(test.RemoteStorage->GetGeneration() > incompleteGeneration);
-        UNIT_ASSERT(test.RemoteStorage->GetOldestCollectionTime(test.Runtime.GetCurrentTime()) > originalCollectionTime);
-        UNIT_ASSERT(test.RemoteStorage->View().begin() == test.RemoteStorage->View().end());
 
         test.Runtime.Send(new IEventHandle(propagate->Sender, test.Peer, new TEvLongTxService::TEvPropagateSnapshotsResult()), 1, true);
         test.Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
     }
 
-    Y_UNIT_TEST(StalePropagationDoesNotReplaceNewerRegistry) {
-        TSnapshotSubscriptionTest test;
-        const auto collectionTime = test.Runtime.GetCurrentTime();
-        const TRowVersion currentSnapshot(50, 1);
-        test.RemoteStorage->Init(
-            {TRemoteSnapshotInfo(currentSnapshot, test.Peer, {})},
-            {{test.Peer.NodeId(), collectionTime}},
-            true,
-            TRowVersion(100, 1),
-            20);
+    Y_UNIT_TEST(ReroutedCollectionRemainsIncomplete) {
+        TSnapshotSubscriptionTest test(1, 100, 100, 3);
+        test.Runtime.GetAppData().LongTxServiceConfig.SetInsideDataCenterExchangeFanOut(1);
+        test.StartHealthy();
 
-        const TVector<TRemoteSnapshotInfo> staleSnapshots{
-            TRemoteSnapshotInfo(TRowVersion(10, 1), test.Peer, {}),
-        };
-        const THashMap<ui32, TInstant> staleCollectionTimes{
-            {test.Peer.NodeId(), collectionTime - TDuration::Seconds(1)},
-        };
-        UNIT_ASSERT(!test.RemoteStorage->UpdateAndCleanExpired(
-            staleSnapshots, staleCollectionTimes, true, TRowVersion(1000, 1), 19));
-        UNIT_ASSERT(!test.RemoteStorage->UpdateAndCleanExpired(
-            staleSnapshots, staleCollectionTimes, true, TRowVersion(1000, 1), 20));
-        UNIT_ASSERT(!test.RemoteStorage->UpdateAndCleanExpired(
-            staleSnapshots, staleCollectionTimes, true, TRowVersion(1000, 1), 0));
+        const auto requester = test.Runtime.AllocateEdgeActor(0);
+        const auto thirdPeer = test.Runtime.AllocateEdgeActor(2);
+        auto* request = new TEvLongTxService::TEvCollectSnapshots();
+        ActorIdToProto(test.Peer, request->Record.MutableTree()->AddChildrenActorIds());
+        ActorIdToProto(thirdPeer, request->Record.MutableTree()->AddChildrenActorIds());
+        test.Runtime.Send(new IEventHandle(test.Exchanger, requester, request), 0, true);
 
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetBorder(), TRowVersion(100, 1));
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetGeneration(), 20);
-        UNIT_ASSERT_VALUES_EQUAL(test.RemoteStorage->GetOldestCollectionTime(test.Runtime.GetCurrentTime()), collectionTime);
-        size_t retainedSnapshots = 0;
-        for (const auto& snapshot : test.RemoteStorage->View()) {
-            UNIT_ASSERT_VALUES_EQUAL(snapshot.Snapshot, currentSnapshot);
-            ++retainedSnapshots;
-        }
-        UNIT_ASSERT_VALUES_EQUAL(retainedSnapshots, 1);
+        auto firstCollect = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(test.Peer, TDuration::Seconds(3));
+        UNIT_ASSERT(firstCollect);
+        UNIT_ASSERT_VALUES_EQUAL(firstCollect->Get()->Record.GetTree().GetChildrenActorIds().size(), 1);
+        test.Runtime.Send(new IEventHandle(firstCollect->Sender, test.Peer, new TEvents::TEvUndelivered(
+            TEvLongTxService::TEvCollectSnapshots::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)), 1, true);
+
+        auto reroutedCollect = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshots>(thirdPeer, TDuration::Seconds(3));
+        UNIT_ASSERT(reroutedCollect);
+        auto* collected = new TEvLongTxService::TEvCollectSnapshotsResult();
+        collected->Record.SetComplete(true);
+        auto* snapshots = collected->Record.MutableSnapshots();
+        snapshots->SetBorderStep(2000);
+        snapshots->SetBorderTxId(1);
+        auto* node = snapshots->AddNodesCollectionInfo();
+        node->SetNodeId(thirdPeer.NodeId());
+        node->SetUpdateTime(test.Runtime.GetCurrentTime().Seconds());
+        test.Runtime.Send(new IEventHandle(reroutedCollect->Sender, thirdPeer, collected), 2, true);
+
+        auto result = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCollectSnapshotsResult>(requester, TDuration::Seconds(3));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(!result->Get()->Record.GetComplete());
     }
 
     Y_UNIT_TEST(ExponentialBackoffIsCapped) {

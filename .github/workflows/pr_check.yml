@@ -325,11 +325,9 @@ jobs:
         read -r proxy_bytes proxy_tail <"$proxy_out" || true
         rm -f "$direct_out" "$proxy_out"
 
-        faster=$(awk -v direct="${direct_tail:-0}" -v proxy="${proxy_tail:-0}" 'BEGIN {
-          print (proxy + 0 > direct + 0) ? "proxy" : "github"
-        }')
+        # Prefer GitHub; use proxy only when direct download never received pack data.
         use_proxy=false
-        if [ "$faster" = proxy ]; then
+        if [ "${direct_bytes:-0}" -eq 0 ] && [ "${proxy_bytes:-0}" -gt 0 ]; then
           use_proxy=true
         fi
 
@@ -495,11 +493,9 @@ jobs:
         read -r proxy_bytes proxy_tail <"$proxy_out" || true
         rm -f "$direct_out" "$proxy_out"
 
-        faster=$(awk -v direct="${direct_tail:-0}" -v proxy="${proxy_tail:-0}" 'BEGIN {
-          print (proxy + 0 > direct + 0) ? "proxy" : "github"
-        }')
+        # Prefer GitHub; use proxy only when direct download never received pack data.
         use_proxy=false
-        if [ "$faster" = proxy ]; then
+        if [ "${direct_bytes:-0}" -eq 0 ] && [ "${proxy_bytes:-0}" -gt 0 ]; then
           use_proxy=true
         fi
 

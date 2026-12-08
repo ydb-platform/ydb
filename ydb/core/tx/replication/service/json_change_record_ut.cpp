@@ -642,10 +642,11 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
-    Y_UNIT_TEST(ShouldParseIndexKeyColumnAsDataColumnWhenIndexIsVector) {
+    Y_UNIT_TEST_TWIN(ShouldParseIndexKeyColumnAsDataColumnWhenIndexIsNotSecondary, Fulltext) {
         // given
-        auto record = MakeIndexSchemaChangeRecord(
-            R"({"idx":{"type":"GlobalVectorKmeansTree","indexColumns":["value"],"dataColumns":["value"]}})");
+        const TString type = Fulltext ? "GlobalFulltextPlain" : "GlobalVectorKmeansTree";
+        auto record = MakeIndexSchemaChangeRecord(TStringBuilder()
+            << R"({"idx":{"type":")" << type << R"(","indexColumns":["value"],"dataColumns":["value"]}})");
         NKikimrReplication::TSchemaChange schema;
         TString error;
 
@@ -655,6 +656,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         // then
         UNIT_ASSERT_C(parsed, error);
         const auto& index = schema.GetIndexes().GetItems(0);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetType(), type);
         UNIT_ASSERT_VALUES_EQUAL(index.GetIndexColumns(0), "value");
         UNIT_ASSERT_VALUES_EQUAL(index.GetDataColumns(0), "value");
     }

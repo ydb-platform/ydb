@@ -3852,7 +3852,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(ShouldAcceptSchemaChangeReportWhenVectorIndexKeyColumnIsAlsoDataColumn) {
         // given
-        TTestEnv env(MakeIndexReplicationFlags());
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
         const auto info = StartReplication(env, 1, "root@builtin", true);
         const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
             ->Get()->Record.GetWorker());

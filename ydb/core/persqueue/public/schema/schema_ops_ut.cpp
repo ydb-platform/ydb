@@ -1304,9 +1304,11 @@ Y_UNIT_TEST_TWIN(SchemaRestrictionsPreserveConsumerMonitoring, zeroMetricsLevel)
     runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(false);
     const TString path = "/Root/rt3.dc1--test_account--consumer_monitoring";
     auto create = MakeCreateTopicRequest(path);
+    // Federation APIs expose the stored "user" consumer as "shared/user".
+    create.mutable_consumers(0)->set_name("shared/user");
     (*create.mutable_attributes())["_advanced_monitoring"] = zeroMetricsLevel
-        ? R"({"user":{"metrics_level":0,"monitoring_project_id":"custom-project"}})"
-        : R"({"user":{"metrics_level":3,"monitoring_project_id":"custom-project"}})";
+        ? R"({"shared/user":{"metrics_level":0,"monitoring_project_id":"custom-project"}})"
+        : R"({"shared/user":{"metrics_level":3,"monitoring_project_id":"custom-project"}})";
     AssertStatus(DoCreate(runtime, create), Ydb::StatusIds::SUCCESS);
 
     const auto checkMonitoring = [&](ui32 metricsLevel, bool hasMonitoring) {
@@ -1333,7 +1335,7 @@ Y_UNIT_TEST_TWIN(SchemaRestrictionsPreserveConsumerMonitoring, zeroMetricsLevel)
     Ydb::Topic::AlterTopicRequest monitoring;
     monitoring.set_path(path);
     (*monitoring.mutable_alter_attributes())["_advanced_monitoring"] =
-        R"({"user":{"metrics_level":5,"monitoring_project_id":"custom-project"}})";
+        R"({"shared/user":{"metrics_level":5,"monitoring_project_id":"custom-project"}})";
     monitoring.add_alter_consumers()->set_name("replication");
     AssertStatus(DoRestrictedAlter(runtime, monitoring), Ydb::StatusIds::PRECONDITION_FAILED,
         "Client schema modifications are disabled for non-administrators");

@@ -794,6 +794,8 @@ bool TProducer::TEventsWorker::AddSessionClosedIfNeeded() {
     }
 
     if (EventsOutputQueue.empty() && (Producer->MessagesWorker->IsQueueEmpty() || Producer->Done.load())) {
+        // The terminal handler can run inline before Close retires the gauges.
+        Producer->BufferMetrics.Deactivate();
         EventsOutputQueue.push_back(*CloseEvent);
         return true;
     }
@@ -1702,7 +1704,8 @@ TProducer::TProducer(
     DbDriverState(dbDriverState),
     Metrics(this),
     WriterMetrics(client->CreateWriterMetrics(settings)),
-    Settings(settings)
+    Settings(settings),
+    BufferMetrics(Settings.MaxMemoryUsage_ / 2)
 {
     if (settings.ProducerIdPrefix_.empty()) {
         ythrow TContractViolation("ProducerIdPrefix is required for Producer");
@@ -1811,6 +1814,7 @@ TProducer::TProducer(
     SessionsWorker = std::make_shared<TSessionsWorker>(this);
     MessagesWorker = std::make_shared<TMessagesWorker>(this);
     EventsWorker = std::make_shared<TEventsWorker>(this);
+    BufferMetrics.Register(WriterMetrics);
 
     if (Settings.AsyncExecutionMode_) {
         MainWorkerThread = SystemThreadFactory()->Run([this] {
@@ -1867,6 +1871,9 @@ size_t TProducer::GetIdleSessionsCount() {
 
 TCloseResult TProducer::Close(TDuration closeTimeout) {
     if (Closed.exchange(true)) {
+        if (Done.load()) {
+            BufferMetrics.Close();
+        }
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TCloseResult{
             .Status = ECloseStatus::AlreadyClosed,
@@ -1882,6 +1889,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     RunUserEventLoop();
     Done.store(true);
     WakeMainWorkerThread();
+    BufferMetrics.Close();
 
     {
         std::lock_guard lock(GlobalLock);
@@ -1903,7 +1911,9 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 
 void TProducer::NonBlockingClose() {
     Closed.store(true);
-    Done.store(true);
+    if (!Done.exchange(true)) {
+        BufferMetrics.Close();
+    }
     WakeMainWorkerThread();
 }
 
@@ -2126,15 +2136,16 @@ void TProducer::NextEpoch() {
 }
 
 bool TProducer::TryReserveMemory(std::uint64_t size) {
-    const auto limit = Settings.MaxMemoryUsage_ / 2;
-    auto current = ReservedMemory.load(std::memory_order_relaxed);
+    const auto limit = BufferMetrics.GetLimit();
+    auto& reservedMemory = BufferMetrics.GetUsed();
+    auto current = reservedMemory.load(std::memory_order_relaxed);
     for (;;) {
         if (current > limit || size > std::numeric_limits<std::uint64_t>::max() - current) {
             Metrics.IncBufferFull();
             return false;
         }
 
-        if (ReservedMemory.compare_exchange_weak(
+        if (reservedMemory.compare_exchange_weak(
                 current,
                 current + size,
                 std::memory_order_acq_rel,
@@ -2145,12 +2156,12 @@ bool TProducer::TryReserveMemory(std::uint64_t size) {
 }
 
 void TProducer::ReserveMemory(std::uint64_t size) {
-    const auto previous = ReservedMemory.fetch_add(size, std::memory_order_acq_rel);
+    const auto previous = BufferMetrics.GetUsed().fetch_add(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= std::numeric_limits<std::uint64_t>::max() - previous, "ReservedMemory overflow");
 }
 
 void TProducer::ReleaseReservedMemory(std::uint64_t size) {
-    const auto previous = ReservedMemory.fetch_sub(size, std::memory_order_acq_rel);
+    const auto previous = BufferMetrics.GetUsed().fetch_sub(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= previous, "ReservedMemory is less than the released message size");
 }
 
@@ -2197,7 +2208,8 @@ TWriteResult TProducer::WriteToExplicitPartition(
         TWriteMessage& message,
         std::uint32_t partition,
         std::uint64_t memoryUsage,
-        bool checkMemory) {
+        bool checkMemory,
+        TWriterMetrics::TWaitStart bufferWaitStart) {
     {
         std::lock_guard lock(GlobalLock);
         auto partitionIt = Partitions.find(partition);
@@ -2219,6 +2231,7 @@ TWriteResult TProducer::WriteToExplicitPartition(
         }
 
         const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
+        const auto acceptedAt = bufferWaitStart ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
         TMessageInfo messageInfo(std::string{}, std::string{}, std::move(message), partition);
         if (WriterMetrics) {
             messageInfo.WriterMessageMetrics = WriterMetrics->MakeMessageMetrics();
@@ -2226,7 +2239,7 @@ TWriteResult TProducer::WriteToExplicitPartition(
         Metrics.IncIncomingMessages();
         MessagesWorker->AddMessage(std::move(messageInfo));
         if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize);
+            WriterMetrics->RecordAccepted(uncompressedSize, acceptedAt, bufferWaitStart);
         }
         RunUserEventLoop();
     }
@@ -2431,7 +2444,7 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
     }
 }
 
-TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) {
+TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory, TWriterMetrics::TWaitStart bufferWaitStart) {
     const auto makeClosedResult = [this]() {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TWriteResult{
@@ -2456,6 +2469,7 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
         }
 
         const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
+        const auto acceptedAt = bufferWaitStart ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
         try {
             TMessageInfo messageInfo(std::move(message));
             if (WriterMetrics) {
@@ -2468,7 +2482,7 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
         }
 
         if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize);
+            WriterMetrics->RecordAccepted(uncompressedSize, acceptedAt, bufferWaitStart);
         }
         Metrics.IncIncomingMessages();
         RequestMainWorkerRun(-1);
@@ -2478,18 +2492,22 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
         };
     }
 
-    return WriteToExplicitPartition(message, *partition, memoryUsage, checkMemory);
+    return WriteToExplicitPartition(message, *partition, memoryUsage, checkMemory, bufferWaitStart);
 }
 
 TWriteResult TProducer::Write(TWriteMessage&& message) {
     auto remainingTimeout = Settings.MaxBlockTimeout_;
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
+    TWriterMetrics::TWaitStart bufferWaitStart;
     for (;;) {
-        auto result = WriteInternal(message, true);
+        auto result = WriteInternal(message, true, bufferWaitStart);
         if (!result.IsTimeout() || remainingTimeout == TDuration::Zero()) {
             return result;
         }
 
+        if (WriterMetrics && !bufferWaitStart && remainingTimeout > sleepTimeMs) {
+            bufferWaitStart = TWriterMetrics::TClock::now();
+        }
         auto toSleep = Min(sleepTimeMs, remainingTimeout);
         Sleep(toSleep);
         sleepTimeMs *= 2;

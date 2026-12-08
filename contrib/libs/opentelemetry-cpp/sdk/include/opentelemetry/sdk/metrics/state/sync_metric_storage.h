@@ -45,6 +45,8 @@ namespace sdk
 {
 namespace metrics
 {
+class View;
+
 class SyncMetricStorage : public MetricStorage, public SyncWritableMetricStorage
 {
 
@@ -56,8 +58,10 @@ public:
                     ExemplarFilterType exemplar_filter_type,
                     nostd::shared_ptr<ExemplarReservoir> &&exemplar_reservoir,
 #endif
-                    const AggregationConfig *aggregation_config)
+                    const AggregationConfig *aggregation_config,
+                    std::shared_ptr<const View> fallback_view = {})
       : instrument_descriptor_(instrument_descriptor),
+        fallback_view_(std::move(fallback_view)),
         aggregation_config_(AggregationConfig::GetOrDefault(aggregation_config)),
         attributes_hashmap_(
             std::make_unique<AttributesHashMap>(aggregation_config_->cardinality_limit_)),
@@ -275,6 +279,8 @@ private:
 #endif
 
   InstrumentDescriptor instrument_descriptor_;
+  // An instrument-local fallback also owns the aggregation config.
+  std::shared_ptr<const View> fallback_view_;
   // hashmap to maintain the metrics for delta collection (i.e, collection since last Collect call)
   const AggregationConfig *aggregation_config_;
   std::unique_ptr<AttributesHashMap> attributes_hashmap_;

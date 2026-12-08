@@ -23,6 +23,7 @@ private:
     friend class TTopicClient;
     friend struct TProducerRetryPolicyTestHelper;
     friend struct TWriteSessionMetricsTestHelper;
+    friend struct TBlockingWriterBufferMetricsTestHelper;
 
 public:
     TWriteSession(const TWriteSessionSettings& settings,
@@ -98,7 +99,7 @@ protected:
     std::shared_ptr<TWriteSession> Writer;
 
 private:
-    std::optional<TContinuationToken> WaitForToken(const TDuration& timeout);
+    friend struct TBlockingWriterBufferMetricsTestHelper;
 
     std::atomic_bool Closed = false;
 };

@@ -9,7 +9,9 @@
 #include <util/generic/serialized_enum.h>
 
 #include <algorithm>
+#include <array>
 #include <future>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -60,6 +62,19 @@ std::shared_ptr<NMetrics::ICounter> TryRegisterCounter(
             registry, std::string(name), labels, std::string(description), std::string(unit));
     } catch (...) {
         // No update has been attempted. Retry both null and throwing registrations.
+        return {};
+    }
+}
+
+std::shared_ptr<NMetrics::IHistogram> TryRegisterDurationHistogram(
+    NMetrics::IMetricRegistry& registry, std::string_view name, const NMetrics::TLabels& labels,
+    std::string_view description) noexcept
+{
+    try {
+        return RegisterHistogramWithoutMetricBuffer(registry, std::string(name), GetTopicWriterDurationBuckets(),
+            labels, std::string(description), std::string(MetricUnit::kSeconds));
+    } catch (...) {
+        // No sample has been submitted. The exporter can retry registration.
         return {};
     }
 }
@@ -290,6 +305,7 @@ std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
 TWriterMetrics::TWriterMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels,
     std::shared_ptr<TWriterMetricsDispatch> dispatch)
     : Registry(std::move(registry))
+    , ObservableRegistry(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get()))
     , BaseLabels(std::move(labels))
     , Dispatch(std::move(dispatch))
     , Progress(std::make_shared<TWriterMetricsProgress>())
@@ -308,13 +324,163 @@ TWriterMessageMetricsPtr TWriterMetrics::MakeMessageMetrics() noexcept {
     }
 }
 
-void TWriterMetrics::RecordAccepted(std::uint64_t bytes) noexcept {
+struct TWriterGaugeRegistration::TState {
+    std::weak_ptr<TWriterMetrics> Exporter;
+    std::shared_ptr<std::atomic_bool> Active = std::make_shared<std::atomic_bool>(true);
+    NMetrics::IObservableGaugeRegistry::TObservableGaugeCallback Callback;
+    std::string Name;
+    std::string Description;
+    std::string Unit;
+
+    // Only the exporter touches these fields.
+    std::shared_ptr<NMetrics::IObservableGauge> Gauge;
+    TWriterMetrics::TTimePoint RetryAt{};
+};
+
+TWriterGaugeRegistration::~TWriterGaugeRegistration() {
+    Retire();
+}
+
+void TWriterGaugeRegistration::Retire() noexcept {
+    if (State && State->Active->exchange(false, std::memory_order_acq_rel)) {
+        if (auto exporter = State->Exporter.lock()) {
+            exporter->RequestGaugeRetirement();
+        }
+    }
+}
+
+bool TWriterMetrics::RegisterObservableGauge(TWriterGaugeRegistration& registration,
+    std::string_view name, NMetrics::IObservableGaugeRegistry::TObservableGaugeCallback callback,
+    std::string_view description, std::string_view unit) noexcept
+{
+    if (!ObservableRegistry || registration.State) {
+        return false;
+    }
+    try {
+        auto state = std::make_shared<TWriterGaugeRegistration::TState>();
+        state->Exporter = weak_from_this();
+        state->Callback = std::move(callback);
+        state->Name = name;
+        state->Description = description;
+        state->Unit = unit;
+        const std::lock_guard lock(Mutex);
+        PendingGauges.push_back(state);
+        registration.State = std::move(state);
+        SchedulePublish();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void TWriterMetrics::RequestGaugeRetirement() noexcept {
+    const std::lock_guard lock(Mutex);
+    RequestPublish();
+}
+
+void TWriterMetrics::RetireGauges(bool draining) noexcept {
+    Gauges.remove_if([draining](const auto& state) {
+        if (draining || !state->Active->load(std::memory_order_acquire)) {
+            state->Gauge.reset();
+            return true;
+        }
+        return false;
+    });
+}
+
+void TWriterMetrics::PublishGauges() noexcept {
+    auto nextPublish = TTimePoint::max();
+    for (auto& gauge : Gauges) {
+        auto& state = *gauge;
+        if (state.Gauge || !state.Active->load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (state.RetryAt <= TClock::now()) {
+            try {
+                state.Gauge = ObservableRegistry->ObservableGauge(state.Name,
+                    [active = state.Active, callback = state.Callback]() -> std::optional<double> {
+                        if (active->load(std::memory_order_acquire)) {
+                            return callback();
+                        }
+                        return std::nullopt;
+                    }, BaseLabels, state.Description, state.Unit);
+            } catch (...) {
+                // Leave only this gauge pending and keep the other handles.
+                state.Gauge.reset();
+            }
+            state.RetryAt = TClock::now() + PublishRetryDelay;
+        }
+        if (!state.Gauge && state.Active->load(std::memory_order_acquire)) {
+            nextPublish = std::min(nextPublish, state.RetryAt);
+        }
+    }
+    if (nextPublish != TTimePoint::max()) {
+        const std::lock_guard lock(Mutex);
+        SchedulePublish(nextPublish - TClock::now());
+    }
+}
+
+void TWriterMetrics::ExportDuration(THistogramExport& histogram, std::string_view name,
+    const NMetrics::TLabels& labels, std::string_view description, TTimePoint& nextPublish) noexcept
+{
+    auto& samples = histogram.Samples;
+    if (samples.empty()) {
+        return;
+    }
+    if (const auto now = TClock::now(); now < histogram.RetryAt) {
+        nextPublish = std::min(nextPublish, histogram.RetryAt);
+        return;
+    }
+    if (!histogram.Handle) {
+        histogram.Handle = TryRegisterDurationHistogram(*Registry, name, labels, description);
+        if (!histogram.Handle) {
+            constexpr auto maxRetryDelay = std::chrono::milliseconds(400);
+            histogram.RetryAt = TClock::now() + histogram.RegistrationRetryDelay;
+            histogram.RegistrationRetryDelay = std::min(histogram.RegistrationRetryDelay * 2, TClock::duration(maxRetryDelay));
+            nextPublish = std::min(nextPublish, histogram.RetryAt);
+            return;
+        }
+    }
+
+    constexpr size_t exportBatchSize = 1024;
+    const size_t count = std::min(samples.size(), exportBatchSize);
+    histogram.RetryAt = {};
+    if (auto* bulk = dynamic_cast<IWriterHistogram*>(histogram.Handle.get())) {
+        std::array<double, exportBatchSize> batch;
+        std::copy_n(samples.begin(), count, batch.begin());
+        bulk->RecordBatch(std::span(batch.data(), count));
+        samples.erase(samples.begin(), samples.begin() + count);
+    } else {
+        try {
+            for (size_t i = 0; i < count; ++i) {
+                const double sample = samples.front();
+                samples.pop_front();
+                // A throwing Record may already have applied this point. Only
+                // this invocation is ambiguous. Every later point stays queued.
+                histogram.Handle->Record(sample);
+            }
+        } catch (...) {
+            histogram.RetryAt = TClock::now() + PublishRetryDelay;
+        }
+    }
+    if (!samples.empty()) {
+        nextPublish = std::min(nextPublish, std::max(histogram.RetryAt, TClock::now()));
+    }
+}
+
+void TWriterMetrics::RecordAccepted(std::uint64_t bytes, TTimePoint acceptedAt, TWaitStart waitStart) noexcept {
+    const auto waitSeconds = waitStart
+        ? std::chrono::duration<double>(acceptedAt - *waitStart).count()
+        : 0.0;
     try {
         const std::lock_guard lock(Mutex);
         ++Pending.Accepted;
         Pending.AcceptedBytes += bytes;
         Pending.ReportAcceptedBytes = true;
         RequestPublish();
+        if (waitStart) {
+            PendingBufferWait.push_back(waitSeconds);
+        }
     } catch (...) {
         return;
     }
@@ -380,7 +546,7 @@ void TWriterMetrics::SchedulePublish(TClock::duration delay) noexcept {
 void TWriterMetrics::ReleaseOwner(std::shared_ptr<TWriterMetrics> metrics) noexcept {
     const std::lock_guard lock(metrics->Mutex);
     metrics->OwnerReleased = true;
-    metrics->SchedulePublish();
+    metrics->RequestPublish();
     // The queued or running lane retains the state before we release it.
 }
 
@@ -464,9 +630,17 @@ bool TWriterMetrics::PublishCounter(
 void TWriterMetrics::Publish() noexcept {
     TUpdates updates;
     std::uint64_t through;
+    bool draining;
+    bool waitSamplesDeferred;
     {
         const std::lock_guard lock(Mutex);
         updates = std::exchange(Pending, {});
+        if (BufferWait.Samples.empty()) {
+            BufferWait.Samples.swap(PendingBufferWait);
+        }
+        waitSamplesDeferred = !PendingBufferWait.empty();
+        Gauges.splice(Gauges.end(), PendingGauges);
+        draining = OwnerReleased;
         through = Progress->GetSubmitted();
     }
 
@@ -491,6 +665,13 @@ void TWriterMetrics::Publish() noexcept {
         }
     }
 
+    ExportDuration(BufferWait, MetricName::kTopicWriterBufferWaitDuration, BaseLabels,
+        "Time spent waiting for buffer space before a message was accepted by the Topic Writer.", nextPublish);
+    if (waitSamplesDeferred) {
+        nextPublish = std::min(nextPublish, std::max(BufferWait.RetryAt, TClock::now()));
+    }
+    RetireGauges(draining);
+
     if (nextPublish != TClock::time_point::max()) {
         const std::lock_guard lock(Mutex);
         Pending.Accepted += updates.Accepted;
@@ -504,6 +685,12 @@ void TWriterMetrics::Publish() noexcept {
         SchedulePublish(nextPublish - TClock::now());
     } else {
         Progress->Complete(through);
+    }
+
+    // Gauge registration is independent of queued updates and may need to
+    // retry while the Writer is idle.
+    if (!draining) {
+        PublishGauges();
     }
 }
 
@@ -528,6 +715,65 @@ bool TWriterMetrics::PublishError(const TErrorKey& key, std::uint64_t& count,
         nextPublish = std::min(nextPublish, TClock::now() + PublishRetryDelay);
         return false;
     }
+}
+
+struct TWriterBufferMetrics::TState {
+    std::atomic_uint64_t Used = 0;
+    std::atomic_bool Active = true;
+};
+
+TWriterBufferMetrics::~TWriterBufferMetrics() {
+    Close();
+}
+
+void TWriterBufferMetrics::Register(const std::shared_ptr<TWriterMetrics>& metrics) noexcept {
+    if (!metrics || !metrics->HasObservableGauges()) {
+        return;
+    }
+    try {
+        SharedState = std::make_shared<TState>();
+        metrics->RegisterObservableGauge(UsedGauge,
+            MetricName::kTopicWriterBufferUsedBytes,
+            [state = SharedState]() -> std::optional<double> {
+                if (!state->Active.load(std::memory_order_acquire)) {
+                    return std::nullopt;
+                }
+                return static_cast<double>(state->Used.load(std::memory_order_relaxed));
+            }, "Bytes charged to the Topic Writer buffer budget.", MetricUnit::kBytes);
+        metrics->RegisterObservableGauge(LimitGauge,
+            MetricName::kTopicWriterBufferLimitBytes,
+            [state = SharedState, limit = Limit]() -> std::optional<double> {
+                if (!state->Active.load(std::memory_order_acquire)) {
+                    return std::nullopt;
+                }
+                return static_cast<double>(limit);
+            }, "Limit of the Topic Writer buffer budget.", MetricUnit::kBytes);
+    } catch (...) {
+        // Metrics allocation failure must not affect budget accounting.
+        return;
+    }
+}
+
+std::atomic_uint64_t& TWriterBufferMetrics::GetUsed() noexcept {
+    return SharedState ? SharedState->Used : LocalUsed;
+}
+
+void TWriterBufferMetrics::PublishUsed(std::uint64_t used) noexcept {
+    if (SharedState) {
+        SharedState->Used.store(used, std::memory_order_relaxed);
+    }
+}
+
+void TWriterBufferMetrics::Deactivate() noexcept {
+    if (SharedState) {
+        SharedState->Active.store(false, std::memory_order_release);
+    }
+}
+
+void TWriterBufferMetrics::Close() noexcept {
+    Deactivate();
+    UsedGauge.Retire();
+    LimitGauge.Retire();
 }
 
 } // namespace NYdb::NTopic

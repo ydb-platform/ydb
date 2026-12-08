@@ -768,6 +768,29 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> HistogramWrappers_;
 };
 
+class TBufferedObservableMetricRegistry final : public TBufferedMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+public:
+    using TBufferedMetricRegistry::TBufferedMetricRegistry;
+
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels,
+        const std::string& description,
+        const std::string& unit) override
+    {
+        return NMetrics::RegisterObservableGauge(GetUnderlying(), name, std::move(callback), labels, description, unit);
+    }
+};
+
+IMetricRegistry& UnwrapMetricBuffer(IMetricRegistry& registry) {
+    auto* underlying = &registry;
+    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
+        underlying = &buffered->GetUnderlying();
+    }
+    return *underlying;
+}
+
 } // anonymous namespace
 
 std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
@@ -777,9 +800,13 @@ std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
     if (!underlying) {
         return nullptr;
     }
+    const bool observable = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(underlying.get()) != nullptr;
     auto core = std::make_shared<TMetricBufferCore>(std::move(underlying),
                                                     std::move(settings));
     core->Start();
+    if (observable) {
+        return std::make_shared<TBufferedObservableMetricRegistry>(std::move(core));
+    }
     return std::make_shared<TBufferedMetricRegistry>(std::move(core));
 }
 
@@ -787,14 +814,22 @@ std::shared_ptr<ICounter> RegisterCounterWithoutMetricBuffer(
     IMetricRegistry& registry, const std::string& name, const TLabels& labels,
     const std::string& description, const std::string& unit)
 {
-    auto* underlying = &registry;
-    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
-        underlying = &buffered->GetUnderlying();
-    }
-    if (auto* writerRegistry = dynamic_cast<IWriterCounterRegistry*>(underlying)) {
+    auto& underlying = UnwrapMetricBuffer(registry);
+    if (auto* writerRegistry = dynamic_cast<IWriterCounterRegistry*>(&underlying)) {
         return writerRegistry->WriterCounter(name, labels, description, unit);
     }
-    return underlying->Counter(name, labels, description, unit);
+    return underlying.Counter(name, labels, description, unit);
+}
+
+std::shared_ptr<IHistogram> RegisterHistogramWithoutMetricBuffer(
+    IMetricRegistry& registry, const std::string& name, const std::vector<double>& buckets,
+    const TLabels& labels, const std::string& description, const std::string& unit)
+{
+    auto& underlying = UnwrapMetricBuffer(registry);
+    if (auto* writer = dynamic_cast<IWriterHistogramRegistry*>(&underlying)) {
+        return writer->WriterHistogram(name, buckets, labels, description, unit);
+    }
+    return underlying.Histogram(name, buckets, labels, description, unit);
 }
 
 bool FlushBufferedMetricRegistry(const std::shared_ptr<NMetrics::IMetricRegistry>& registry) {

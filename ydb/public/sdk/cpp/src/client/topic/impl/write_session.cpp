@@ -168,16 +168,18 @@ bool TSimpleBlockingWriteSession::Write(
 
 bool TSimpleBlockingWriteSession::Write(
     TWriteMessage&& message, TTransactionBase* tx, const TDuration& blockTimeout) {
-    auto continuationToken = WaitForToken(blockTimeout);
+    auto impl = Writer->TryGetImpl();
+    TWriteSessionImpl::TBufferWaiter bufferWait(*impl);
+    auto continuationToken = NDetail::WaitForToken(*Writer, Closed, blockTimeout, [&] { bufferWait.Begin(); });
+    const auto bufferWaitStart = bufferWait.TakeStart();
     if (continuationToken.has_value()) {
-        Writer->Write(std::move(*continuationToken), std::move(message), tx);
+        if (tx) {
+            message.Tx(*tx);
+        }
+        impl->WriteInternal(std::move(*continuationToken), std::move(message), {}, bufferWaitStart);
         return true;
     }
     return false;
-}
-
-std::optional<TContinuationToken> TSimpleBlockingWriteSession::WaitForToken(const TDuration& timeout) {
-    return NDetail::WaitForToken(*Writer, Closed, timeout);
 }
 
 TWriterCounters::TPtr TSimpleBlockingWriteSession::GetCounters() {

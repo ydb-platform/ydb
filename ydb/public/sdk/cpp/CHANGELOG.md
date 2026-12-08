@@ -2,6 +2,8 @@
 
 * Added `TTopicClient::FlushWriterMetrics(timeout)` to wait for queued Writer metric export after closing writers and before flushing or shutting down the metric provider. It returns false when export work is still pending at the deadline, including during metric registration retries. A true result means the SDK has finished the export attempts. The provider controls collection and delivery.
 
+* Added buffer budget and wait metrics for named Topic write sessions and producers. Wait duration covers messages accepted after waiting for buffer space. The exporter keeps the original duration of each pending sample, preserving the provider's configured histogram aggregation. Memory use grows with the number of waits queued during backend lag. Observable gauges stop collecting from closed writers. The bundled OpenTelemetry provider exports only current observations for standard observable gauges.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.

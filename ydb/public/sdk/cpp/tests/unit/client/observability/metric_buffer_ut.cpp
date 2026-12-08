@@ -81,6 +81,26 @@ TEST(MetricBufferTest, CounterIncsAreCoalescedIntoOneAddPerFlush) {
     EXPECT_EQ(fakeCounter->AddCalls(), 1u);
 }
 
+TEST(MetricBufferTest, NullHistogramFromRegistryStillReturnsSafeBufferedHandle) {
+    class TNoHistogramRegistry final : public TFakeMetricRegistry {
+    public:
+        std::shared_ptr<IHistogram> Histogram(const std::string&, const std::vector<double>&,
+            const TLabels&, const std::string&, const std::string&) override
+        {
+            return {};
+        }
+    };
+    auto buffered = CreateBufferedMetricRegistry(std::make_shared<TNoHistogramRegistry>());
+    auto histogram = buffered->Histogram(kHistogram, {0.01, 1.0}, {}, "", "s");
+    ASSERT_NE(histogram, nullptr);
+    EXPECT_EQ(buffered->Histogram(kHistogram, {0.01, 1.0}, {}, "", "s"), histogram);
+    histogram->Record(0.1);
+    histogram->RecordMany({0.01, 1.0});
+    EXPECT_TRUE(FlushBufferedMetricRegistry(buffered));
+    buffered.reset();
+    histogram->Record(1.0);
+}
+
 TEST(MetricBufferTest, HistogramRecordsAreCoalescedIntoOneRecordMany) {
     auto fix = MakeFixture(std::chrono::seconds(10));
 

@@ -221,6 +221,7 @@ TWriteSessionImpl::TWriteSessionImpl(
     , CloseOnInactivePartition(closeOnInactivePartition)
     , ProducerSubsession(producerSubsession)
     , WriterMetrics(std::move(writerMetrics))
+    , BufferMetrics(Settings.MaxMemoryUsage_)
     , Client(std::move(client))
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
@@ -240,6 +241,9 @@ TWriteSessionImpl::TWriteSessionImpl(
         Counters = *Settings.Counters_;
     } else {
         Counters = MakeIntrusive<TWriterCounters>(new ::NMonitoring::TDynamicCounters());
+    }
+    if (!ProducerSubsession) {
+        BufferMetrics.Register(WriterMetrics);
     }
 }
 
@@ -580,6 +584,7 @@ std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnDescri
             if (handleResult.DoStop) {
                 LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
                 TSessionClosedEvent event(error->Status, std::move(error->Issues));
+                DeactivateWriterGauges();
                 auto waiter = EventsQueue->PrepareClose(event);
                 return TCloseNotification{SelfContext->TryGet(), std::move(event), std::move(waiter),
                                           AbortImpl(), handleResult.DoSetSeqNo};
@@ -893,8 +898,44 @@ void TWriteSessionImpl::DeleteTx(const TTransactionId& txId)
     }
 }
 
+TWriteSessionImpl::TBufferWaiter::TBufferWaiter(TWriteSessionImpl& session) noexcept
+    : Session(session)
+{}
+
+TWriteSessionImpl::TBufferWaiter::~TBufferWaiter() {
+    TakeStart();
+}
+
+void TWriteSessionImpl::TBufferWaiter::Begin() {
+    if (Armed || !Session.WriterMetrics) {
+        return;
+    }
+    const std::lock_guard guard(Session.BufferWaitersLock);
+    if (Session.Aborting) {
+        return;
+    }
+    Armed = true;
+    if (Session.WaitingForBufferSpace) {
+        StartedAt = TWriterMetrics::TClock::now();
+    } else {
+        // Waiting for startup or for another caller's outstanding token is
+        // only a buffer wait once that caller exhausts the measured budget.
+        Session.BufferWaiters.PushBack(this);
+    }
+}
+
+TWriterMetrics::TWaitStart TWriteSessionImpl::TBufferWaiter::TakeStart() {
+    if (Armed) {
+        const std::lock_guard guard(Session.BufferWaitersLock);
+        Unlink();
+        Armed = false;
+    }
+    return StartedAt;
+}
+
 void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& message,
-                                      TWriterMessageMetricsPtr messageMetrics) {
+                                      TWriterMessageMetricsPtr messageMetrics,
+                                      TWriterMetrics::TWaitStart bufferWaitStart) {
     auto issues = ValidateDeferredPublicationMessage(message);
     if (!issues.Empty()) {
         with_lock(Lock) {
@@ -959,13 +1000,16 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
                                      << ", UnackedCount=" << inFlight.UnackedCount);
         }
 
+        const bool recordAccepted = WriterMetrics && !ProducerSubsession && !Aborting;
+        const auto acceptedAt = recordAccepted && bufferWaitStart
+            ? TWriterMetrics::TClock::now() : TWriterMetrics::TTimePoint{};
         CurrentBatch.Add(
                 seqNo, createdAtValue, message.Data, message.Codec, message.OriginalSize,
                 message.MessageMeta_,
                 std::move(writeContext), std::move(messageMetrics)
         );
-        if (WriterMetrics && !ProducerSubsession && !Aborting) {
-            WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message));
+        if (recordAccepted) {
+            WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message), acceptedAt, bufferWaitStart);
         }
 
         ContinuationTokenIssued = false;
@@ -1555,6 +1599,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 result.Events.emplace_back(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
                 FirstTokenSent = true;
                 ContinuationTokenIssued = true;
+                UpdateBufferWaitersImpl();
             }
             // Kickstart send after session reestablishment
             SendImpl();
@@ -1721,7 +1766,9 @@ TMemoryUsageChange TWriteSessionImpl::OnMemoryUsageChangedImpl(i64 diff) {
         MemoryUsage -= dec;
     }
     (*Counters->BytesInflightTotal) = MemoryUsage;
-    
+    BufferMetrics.PublishUsed(MemoryUsage);
+    UpdateBufferWaitersImpl();
+
     bool nowOk = MemoryUsage <= Settings.MaxMemoryUsage_;
     if (wasOk != nowOk) {
         if (wasOk) {
@@ -1739,6 +1786,28 @@ TMemoryUsageChange TWriteSessionImpl::OnMemoryUsageChangedImpl(i64 diff) {
         }
     }
     return {wasOk, nowOk};
+}
+
+void TWriteSessionImpl::UpdateBufferWaitersImpl() {
+    Y_ABORT_UNLESS(Lock.IsLocked());
+
+    if (!WriterMetrics || ProducerSubsession) {
+        return;
+    }
+    const bool waitingForBufferSpace = MemoryUsage > Settings.MaxMemoryUsage_ && !ContinuationTokenIssued && !Aborting;
+    // The session lock serializes writers of WaitingForBufferSpace. Waiters
+    // only read it, taking their own lock to synchronize with a transition.
+    if (waitingForBufferSpace == WaitingForBufferSpace) {
+        return;
+    }
+    const std::lock_guard guard(BufferWaitersLock);
+    WaitingForBufferSpace = waitingForBufferSpace;
+    if (WaitingForBufferSpace && !BufferWaiters.Empty()) {
+        const auto startedAt = TWriterMetrics::TClock::now();
+        while (!BufferWaiters.Empty()) {
+            BufferWaiters.PopFront()->StartedAt = startedAt;
+        }
+    }
 }
 
 TBuffer CompressBuffer(std::shared_ptr<TTopicClient::TImpl> client, std::vector<std::string_view>& data, ECodec codec, i32 level) {
@@ -2344,6 +2413,7 @@ void TWriteSessionImpl::SendImpl() {
 // Client method, no Lock
 bool TWriteSessionImpl::Close(TDuration closeTimeout) {
     if (Aborting || EventsQueue->IsClosed()) {
+        BufferMetrics.Close();
         return false;
     }
     {
@@ -2386,6 +2456,7 @@ bool TWriteSessionImpl::Close(TDuration closeTimeout) {
             LOG_LAZY(DbDriverState->Log, TLOG_WARNING, LogPrefixImpl() << "Write session: could not confirm all writes in time or session aborted, perform hard shutdown");
         }
     }
+    BufferMetrics.Close();
     if (needSetSeqNoValue) {
         InitSeqNoPromise.SetException("session closed");
     }
@@ -2471,6 +2542,7 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
     }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
     PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
+    BufferMetrics.Close();
     ++ConnectionGeneration;
     Cancel(DescribePartitionContext);
     Cancel(ConnectContext);
@@ -2516,6 +2588,10 @@ void TWriteSessionImpl::TPendingWrites::Cancel() {
     }
 }
 
+void TWriteSessionImpl::DeactivateWriterGauges() noexcept {
+    BufferMetrics.Deactivate();
+}
+
 void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
     CloseImpl(TPlainStatus(statusCode, std::move(issues)));
 }
@@ -2530,6 +2606,7 @@ void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
         return;
     }
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
+    DeactivateWriterGauges();
     EventsQueue->Close(TSessionClosedEvent(std::move(status)));
     AbortImpl().Cancel();
 }
@@ -2545,6 +2622,7 @@ TWriteSessionImpl::~TWriteSessionImpl() {
             needClose = !InitSeqNoSetDone && (InitSeqNoSetDone = true);
         }
     }
+    BufferMetrics.Close();
     if (needClose) {
         InitSeqNoPromise.SetException("session closed");
     }

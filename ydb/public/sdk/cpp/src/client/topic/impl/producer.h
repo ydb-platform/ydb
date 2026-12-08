@@ -29,6 +29,7 @@ class TProducer : public IProducer,
     friend struct TProducerMessageInfoTestHelper;
     friend struct TProducerMetricsTestHelper;
     friend struct TProducerRetryPolicyTestHelper;
+    friend struct TProducerBufferMetricsTestHelper;
 
 private:
     static constexpr size_t MAX_EPOCH = 1'000'000'000;
@@ -426,12 +427,13 @@ private:
     void HandleClientMessage(TMessageInfo&& message);
     void HandleClientFlush(NThreading::TPromise<TFlushResult> promise);
 
-    TWriteResult WriteInternal(TWriteMessage& message, bool checkMemory);
+    TWriteResult WriteInternal(TWriteMessage& message, bool checkMemory, TWriterMetrics::TWaitStart bufferWaitStart = {});
     TWriteResult WriteToExplicitPartition(
         TWriteMessage& message,
         std::uint32_t partition,
         std::uint64_t memoryUsage,
-        bool checkMemory);
+        bool checkMemory,
+        TWriterMetrics::TWaitStart bufferWaitStart);
 
     bool IsFederation(const std::string& endpoint);
 
@@ -487,7 +489,7 @@ private:
 
     TProducerSettings Settings;
     std::atomic<ESeqNoStrategy> SeqNoStrategy = ESeqNoStrategy::NotInitialized;
-    std::atomic<std::uint64_t> ReservedMemory = 0;
+    TWriterBufferMetrics BufferMetrics;
     TLockFreeQueue<TClientRequest> ClientRequests;
     THolder<IThreadFactory::IThread> MainWorkerThread;
     NYT::NThreading::TEventCount MainWorkerEvent;

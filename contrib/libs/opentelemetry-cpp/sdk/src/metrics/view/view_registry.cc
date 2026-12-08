@@ -111,6 +111,15 @@ bool ViewRegistry::FindViews(
     const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
     nostd::function_ref<bool(const View &)> callback) const
 {
+  return FindViewsOrFallback(instrument_descriptor, instrumentation_scope, callback, nullptr);
+}
+
+bool ViewRegistry::FindViewsOrFallback(
+    const opentelemetry::sdk::metrics::InstrumentDescriptor &instrument_descriptor,
+    const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
+    nostd::function_ref<bool(const View &)> callback,
+    const View *fallback_view) const
+{
   std::shared_ptr<const RegisteredViews> views;
   {
     const std::lock_guard<std::mutex> guard(views_lock_);
@@ -134,7 +143,7 @@ bool ViewRegistry::FindViews(
   if (!found)
   {
     static const View view("");
-    if (!callback(view))
+    if (!callback(fallback_view ? *fallback_view : view))
     {
       return false;
     }

@@ -5,10 +5,13 @@
 
 #include <opentelemetry/common/key_value_iterable_view.h>
 #include <opentelemetry/context/runtime_context.h>
+#include <opentelemetry/metrics/async_instruments.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
 #include <opentelemetry/metrics/sync_instruments.h>
+#include <opentelemetry/sdk/metrics/async_instruments.h>
 #include <opentelemetry/sdk/metrics/instrument_metadata_validator.h>
+#include <opentelemetry/sdk/metrics/meter.h>
 #include <opentelemetry/sdk/metrics/meter_context.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/view/view_registry.h>
@@ -16,6 +19,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,7 +29,7 @@ namespace {
 
 using namespace opentelemetry;
 
-common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) {
+common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) noexcept {
     return common::KeyValueIterableView<TLabels>(labels);
 }
 
@@ -91,7 +95,7 @@ private:
     double Value_ = 0;
 };
 
-class TOtelHistogram : public IHistogram {
+class TOtelHistogram : public IHistogram, public NObservability::IWriterHistogram {
 public:
     TOtelHistogram(nostd::shared_ptr<metrics::Histogram<double>> histogram, const TLabels& labels)
         : Histogram_(std::move(histogram))
@@ -103,6 +107,10 @@ public:
     }
 
     void RecordMany(const std::vector<double>& values) override {
+        RecordBatch(values);
+    }
+
+    void RecordBatch(std::span<const double> values) noexcept override {
         if (values.empty()) {
             return;
         }
@@ -116,6 +124,52 @@ public:
 private:
     nostd::shared_ptr<metrics::Histogram<double>> Histogram_;
     TLabels Labels_;
+};
+
+class TOtelObservableGauge final : public IObservableGauge {
+public:
+    TOtelObservableGauge(
+        nostd::shared_ptr<metrics::ObservableInstrument> instrument,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback,
+        const TLabels& labels)
+        : Instrument_(std::move(instrument))
+        , State_{std::move(callback), labels}
+    {
+        Instrument_->AddCallback(&Observe, &State_);
+    }
+
+    ~TOtelObservableGauge() override {
+        Instrument_->RemoveCallback(&Observe, &State_);
+    }
+
+private:
+    struct TState {
+        IObservableGaugeRegistry::TObservableGaugeCallback Callback;
+        TLabels Labels;
+    };
+
+    static void Observe(metrics::ObserverResult result, void* opaque) noexcept {
+        const auto& state = *static_cast<TState*>(opaque);
+        try {
+            auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
+            if (observer && *observer) {
+                if (const auto value = state.Callback()) {
+                    (*observer)->Observe(*value, MakeAttributes(state.Labels));
+                }
+            }
+        } catch (...) {
+            // A callback exception must not escape collection.
+            return;
+        }
+    }
+
+    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument_;
+    TState State_;
+};
+
+template <typename TMeter>
+concept CSupportsHistogramBoundaries = requires(TMeter& meter, const std::string& text, const std::vector<double>& buckets) {
+    meter.CreateDoubleHistogramWithBoundaries(text, text, text, buckets);
 };
 
 template <typename T>
@@ -192,12 +246,26 @@ bool HasValidInstrumentMetadata(const std::string& name, const std::string& desc
     return validator.ValidateName(name) && validator.ValidateUnit(unit) && validator.ValidateDescription(description);
 }
 
-class TOtelMetricRegistry : public IMetricRegistry, public NObservability::IWriterCounterRegistry {
+template <typename TMeter>
+auto CreateWriterHistogram(TMeter& meter, const std::string& name, const std::string& description,
+    const std::string& unit, const std::vector<double>& buckets)
+{
+    if constexpr (CSupportsHistogramBoundaries<TMeter>) {
+        if (!buckets.empty()) {
+            return meter.CreateDoubleHistogramWithBoundaries(name, description, unit, buckets);
+        }
+    }
+    return meter.CreateDoubleHistogram(name, description, unit);
+}
+
+class TOtelMetricRegistry : public IMetricRegistry,
+                            public NObservability::IWriterCounterRegistry,
+                            public NObservability::IWriterHistogramRegistry {
 public:
-    TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider)
+    TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider, nostd::shared_ptr<metrics::Meter> meter)
         : MeterProvider_(std::move(meterProvider))
         , LegacyRegistration_(GetLegacyMeterRegistration(MeterProvider_.get()))
-        , Meter_(MeterProvider_->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver()))
+        , Meter_(std::move(meter))
     {}
 
     std::shared_ptr<ICounter> Counter(const std::string& name
@@ -244,8 +312,8 @@ public:
         , const std::string& unit
     ) override {
         if (!buckets.empty() && HasValidInstrumentMetadata(name, description, unit)) {
-            // A cache hit can supply the first View for future instruments.
-            // A stock AddView can wait for active registrations, so configure it outside the cache lock.
+            // Configure the first nonempty bounds even if the wrapper already
+            // exists. A subsequent Meter can use this View for the instrument.
             ConfigureHistogramBuckets(name, unit, buckets);
         }
         auto key = MakeKey(name, labels);
@@ -259,6 +327,18 @@ public:
         return cached;
     }
 
+    std::shared_ptr<IHistogram> WriterHistogram(const std::string& name, const std::vector<double>& buckets,
+        const TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        // The native Meter reuses storage by instrument descriptor. Keep the
+        // label-bound wrapper only as long as a Writer owns its handle.
+        const auto registration = LockLegacyMeterRegistration(name, description, unit);
+        auto* sdkMeter = dynamic_cast<sdk::metrics::Meter*>(Meter_.get());
+        auto histogram = sdkMeter ? CreateWriterHistogram(*sdkMeter, name, description, unit, buckets)
+                                  : Meter_->CreateDoubleHistogram(name, description, unit);
+        return std::make_shared<TOtelHistogram>(std::move(histogram), labels);
+    }
+
 protected:
     std::shared_lock<TLegacyMeterRegistration> LockLegacyMeterRegistration(
         const std::string& name, const std::string& description, const std::string& unit) const
@@ -269,6 +349,8 @@ protected:
         }
         return std::shared_lock(*LegacyRegistration_);
     }
+
+    metrics::Meter& GetMeter() const { return *Meter_; }
 
 private:
     std::shared_ptr<ICounter> CreateCounter(
@@ -346,12 +428,48 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> Histograms_;
 };
 
+class TOtelObservableMetricRegistry final : public TOtelMetricRegistry, public IObservableGaugeRegistry {
+public:
+    using TOtelMetricRegistry::TOtelMetricRegistry;
+
+    std::shared_ptr<IObservableGauge> ObservableGauge(
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels,
+        const std::string& description,
+        const std::string& unit) override
+    {
+        if (!callback) {
+            return {};
+        }
+
+        try {
+            auto instrument = [&] {
+                const auto registration = LockLegacyMeterRegistration(name, description, unit);
+                return GetMeter().CreateDoubleObservableGauge(name, description, unit);
+            }();
+            // The public API does not guarantee synchronous removal. The SDK
+            // instrument serializes removal with callbacks using their context.
+            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
+                return {};
+            }
+            return std::make_shared<TOtelObservableGauge>(std::move(instrument), std::move(callback), labels);
+        } catch (...) {
+            return {};
+        }
+    }
+};
+
 } // namespace
 
 std::shared_ptr<IMetricRegistry> CreateOtelMetricRegistry(
     opentelemetry::nostd::shared_ptr<opentelemetry::metrics::MeterProvider> meterProvider)
 {
-    return std::make_shared<TOtelMetricRegistry>(std::move(meterProvider));
+    auto meter = meterProvider->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver());
+    if (dynamic_cast<sdk::metrics::Meter*>(meter.get())) {
+        return std::make_shared<TOtelObservableMetricRegistry>(std::move(meterProvider), std::move(meter));
+    }
+    return std::make_shared<TOtelMetricRegistry>(std::move(meterProvider), std::move(meter));
 }
 
 } // namespace NYdb::NMetrics

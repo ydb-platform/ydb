@@ -9,6 +9,7 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/topic_impl.h>
 
 #include <util/generic/buffer.h>
+#include <util/generic/intrlist.h>
 
 #include <variant>
 
@@ -162,6 +163,7 @@ private:
     friend class TSimpleBlockingWriteSession;
     friend struct TProducerRetryPolicyTestHelper;
     friend struct TWriteSessionMetricsTestHelper;
+    friend struct TBlockingWriterBufferMetricsTestHelper;
 
 private:
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -449,8 +451,21 @@ private:
     void UpdateTokenImpl(const NThreading::TFuture<std::string>& future);
 
     void WriteInternal(TContinuationToken&& continuationToken, TWriteMessage&& message,
-                       TWriterMessageMetricsPtr messageMetrics = {});
+                       TWriterMessageMetricsPtr messageMetrics = {},
+                       TWriterMetrics::TWaitStart bufferWaitStart = {});
 
+    struct TBufferWaiter : TIntrusiveListItem<TBufferWaiter> {
+        explicit TBufferWaiter(TWriteSessionImpl& session) noexcept;
+        ~TBufferWaiter();
+        void Begin();
+        TWriterMetrics::TWaitStart TakeStart();
+
+        TWriteSessionImpl& Session;
+        bool Armed = false;
+        TWriterMetrics::TWaitStart StartedAt; // Protected by BufferWaitersLock when armed.
+    };
+
+    void UpdateBufferWaitersImpl();
     void MarkDeferredPublicationRejection();
     void FlushWriteIfRequiredImpl();
     size_t WriteBatchImpl();
@@ -496,6 +511,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    void DeactivateWriterGauges() noexcept;
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -529,6 +545,7 @@ private:
     const bool CloseOnInactivePartition;
     const bool ProducerSubsession;
     const std::shared_ptr<TWriterMetrics> WriterMetrics;
+    TWriterBufferMetrics BufferMetrics;
     std::atomic_bool DeferredPublicationRejected = false;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
@@ -565,6 +582,11 @@ private:
     bool FirstTokenSent = false;
     // Queuing a protobuf can exceed the limit while a token is still outstanding.
     bool ContinuationTokenIssued = false;
+    // A token wait must be able to time out while Lock is held, for example
+    // by synchronous compression. Only token wait bookkeeping uses this lock.
+    std::mutex BufferWaitersLock;
+    bool WaitingForBufferSpace = false;
+    TIntrusiveList<TBufferWaiter> BufferWaiters;
 
     TMessageBatch CurrentBatch;
 

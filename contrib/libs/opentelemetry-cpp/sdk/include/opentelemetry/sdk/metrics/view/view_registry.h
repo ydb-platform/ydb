@@ -56,6 +56,12 @@ public:
       const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
       nostd::function_ref<bool(const View &)> callback) const;
 
+  bool FindViewsOrFallback(
+      const opentelemetry::sdk::metrics::InstrumentDescriptor &instrument_descriptor,
+      const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
+      nostd::function_ref<bool(const View &)> callback,
+      const View *fallback_view) const;
+
 private:
   using RegisteredViews = std::vector<std::shared_ptr<const RegisteredView>>;
   mutable std::mutex views_lock_;

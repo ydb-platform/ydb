@@ -36,6 +36,8 @@ public:
                         AggregationType aggregation_type,
                         const AggregationConfig *aggregation_config);
 
+  bool IsObservableLastValue() const noexcept;
+
   bool buildMetrics(CollectorHandle *collector,
                     nostd::span<std::shared_ptr<CollectorHandle>> collectors,
                     opentelemetry::common::SystemTimestamp sdk_start_ts,

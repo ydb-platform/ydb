@@ -8,6 +8,7 @@
 // emitter and the test that asserts on the same name.
 
 #include <string_view>
+#include <vector>
 
 namespace NYdb::inline Dev::NObservability {
 
@@ -131,6 +132,9 @@ inline constexpr std::string_view kSessionLeafMax             = "max";
 inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
+inline constexpr std::string_view kTopicWriterBufferUsedBytes = "ydb.topic.writer.buffer.used.bytes";
+inline constexpr std::string_view kTopicWriterBufferLimitBytes = "ydb.topic.writer.buffer.limit.bytes";
+inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
 inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
 inline constexpr std::string_view kTopicWriterSendingBytes = "ydb.topic.writer.sending.bytes";
 inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
@@ -154,6 +158,15 @@ inline constexpr std::string_view kBytes = "By";
 inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
+
+// Shared seconds boundaries for Topic Writer wait and per-message durations.
+// Export lanes can register histograms during static teardown.
+inline std::vector<double> GetTopicWriterDurationBuckets() {
+    return {
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
+        0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Metrics: shared label keys (same Semconv strings as SpanAttr / AttrKey).

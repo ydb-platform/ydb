@@ -472,6 +472,48 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_VALUES_EQUAL(UseExtBlobsPrecharge ? 2 : 10, blobRequestCount);
     }
 
+    Y_UNIT_TEST_TWIN(ReadRows_InternalErrorRetry, ExhaustRetries) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false);
+        auto kikimr = TKikimrRunner{settings};
+        auto db = kikimr.GetTableClient();
+        auto session = GetValue(kikimr, db.CreateSession()).GetSession();
+        auto create = GetValue(kikimr, session.ExecuteSchemeQuery(R"(
+            CREATE TABLE TestTable (
+                Key Uint64 NOT NULL,
+                PRIMARY KEY (Key)
+            );
+        )"));
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        ui32 attempts = 0;
+        auto observer = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvDataShard::TEvReadResult>(
+            [&](auto& ev) {
+                ++attempts;
+                if (ExhaustRetries || attempts == 1) {
+                    ev->Get()->Record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
+                }
+            });
+
+        auto keys = TValueBuilder()
+            .BeginList()
+                .AddListItem()
+                    .BeginStruct()
+                        .AddMember("Key").Uint64(1)
+                    .EndStruct()
+            .EndList()
+            .Build();
+        const auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", keys));
+        if (ExhaustRetries) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::INTERNAL_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(attempts, 5);
+        } else {
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(attempts, 2);
+        }
+    }
+
     Y_UNIT_TEST(ReadRows_TimeoutCancelsReads) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false)

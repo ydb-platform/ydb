@@ -228,11 +228,24 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         runtime.Register(CreateSchemeBoardSubscriber(ownerActor, pathId, owner));
         runtime.WaitFor("remote subscriber capability", [&] { return bool(child); }, TDuration::Seconds(10));
 
+        UNIT_ASSERT_VALUES_UNEQUAL(child.NodeId(), replica.NodeId());
+
         size_t deltaSize = 0;
         size_t rejections = 0;
         bool sawFullReplay = false;
+        bool retainedBase = false;
         auto ackObserver = runtime.AddObserver<NInternalEvents::TEvNotifyAck>([&](auto& ev) {
-            if (ev->Sender == child && ev->Get()->Record.GetRejectedPathDescriptionDelta()) {
+            if (ev->Sender != child || ev->Recipient != replica) {
+                return;
+            }
+
+            const auto& record = ev->Get()->Record;
+            if (record.GetVersion() == 1 && record.HasRetainedPathId()) {
+                UNIT_ASSERT(ev->Cookie);
+                UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(record.GetRetainedPathId()), pathId);
+                retainedBase = true;
+            }
+            if (record.GetRejectedPathDescriptionDelta()) {
                 UNIT_ASSERT(rejectDelta);
                 UNIT_ASSERT(deltaSize);
                 UNIT_ASSERT(!sawFullReplay);
@@ -263,7 +276,15 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
             }
         });
 
+        bool committed = false;
+        auto commitObserver = runtime.AddObserver<NInternalEvents::TEvCommitResponse>([&](auto& ev) {
+            if (ev->Sender == replica) {
+                committed = true;
+            }
+        });
         const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        runtime.WaitFor("remote replica initial commit", [&] { return committed; }, TDuration::Seconds(10));
+
         auto publishAndRead = [&](ui64 version, bool split) {
             auto msg = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             msg->Record = GenerateDescribe("/Root/Table", pathId, version, TDomainId(owner, 1));
@@ -283,6 +304,7 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         };
 
         publishAndRead(1, false);
+        runtime.WaitFor("remote subscriber retained version 1", [&] { return retainedBase; }, TDuration::Seconds(10));
         const auto legacy = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(replica, legacy, new NInternalEvents::TEvSubscribe(pathId, owner)), 0, true);
         const auto initial = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(legacy, TDuration::Seconds(10));

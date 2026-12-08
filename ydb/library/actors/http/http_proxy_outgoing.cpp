@@ -168,6 +168,8 @@ public:
                 YDB_LOG_DEBUG("Connection available for reuse",
                     {"socketName", GetSocketName()});
                 ConnectionTimeout = CONNECTION_TIMEOUT;
+                LastActivity = NActors::TActivationContext::Now();
+                ScheduleTimeout(ConnectionTimeout);
                 Send(Owner, new TEvHttpProxy::TEvHttpOutgoingConnectionAvailable(SelfId(), Destination));
             }
         }

@@ -195,9 +195,7 @@ public:
     }
 
     void CommitState(const NDqProto::TCheckpoint& checkpoint) override {
-        if (!Failed) {
-            Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
-        }
+        Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
     }
 
     i64 GetFreeSpace() const override {

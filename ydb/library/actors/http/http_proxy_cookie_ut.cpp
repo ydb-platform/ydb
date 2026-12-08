@@ -414,21 +414,24 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
     }
 
     Y_UNIT_TEST(ReusedConnectionClosesAfterIdleTimeout) {
-        TConnectionTimeoutFixture f;
-        const auto connection = f.CompleteRequest("first");
-        UNIT_ASSERT_VALUES_EQUAL(f.CompleteRequest("reuse", TDuration::Seconds(5)), connection);
-        auto observer = f.IgnoreSocketEvents(connection);
+        for (const auto timeout : {TDuration::Seconds(5), TDuration::Hours(1)}) {
+            TConnectionTimeoutFixture f;
+            const auto connection = f.CompleteRequest("first");
+            UNIT_ASSERT_VALUES_EQUAL(f.CompleteRequest("reuse", timeout), connection);
+            const auto idleDeadline = f.Runtime.GetCurrentTime() + TDuration::Seconds(60);
+            UNIT_ASSERT_VALUES_EQUAL(f.ActiveTimer(connection).Deadline, idleDeadline);
+            auto observer = f.IgnoreSocketEvents(connection);
 
-        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(59));
-        f.Runtime.Send(f.TakeTimer(connection), 0, true);
-        f.Barrier(connection);
-        f.ActiveTimer(connection);
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(59));
+            f.Barrier(connection);
+            UNIT_ASSERT_VALUES_EQUAL(f.ActiveTimer(connection).Deadline, idleDeadline);
 
-        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
-        f.Runtime.Send(f.TakeTimer(connection), 0, true);
-        f.Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
-            TEvents::TEvCheckActorLiveness::RequestFlags, connection, f.Control, nullptr, 0), 0, true);
-        Receive<TEvents::TEvActorDead>(f.Runtime, f.Control);
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+            f.Runtime.Send(f.TakeTimer(connection), 0, true);
+            f.Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
+                TEvents::TEvCheckActorLiveness::RequestFlags, connection, f.Control, nullptr, 0), 0, true);
+            Receive<TEvents::TEvActorDead>(f.Runtime, f.Control);
+        }
     }
 
     Y_UNIT_TEST(ResolveFailureEchoesOutgoingRequestCookie) {

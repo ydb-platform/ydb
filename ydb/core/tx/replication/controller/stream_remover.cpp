@@ -39,6 +39,11 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void DropStream() {
+        Become(&TThis::StateWork);
+        if (!YdbProxy) {
+            return;
+        }
+
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
@@ -54,8 +59,6 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("Unreachable");
         }
-
-        Become(&TThis::StateWork);
     }
 
     STATEFN(StateWork) {

@@ -51,6 +51,10 @@ public:
             YDB_LOG_ERROR_CTX(ctx, "Resolve secret error",
                 {"rid", rid},
                 {"error", Ev->Get()->Error});
+            if (!Replication->IsSourceConnectionRequired()) {
+                return true;
+            }
+
             Replication->SetState(TReplication::EState::Error, Ev->Get()->Error);
 
             NIceDb::TNiceDb db(txc.DB);

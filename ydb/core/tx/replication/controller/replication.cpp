@@ -60,10 +60,27 @@ class TReplication::TImpl: public TLagProvider {
         return false;
     }
 
+    bool HasBestEffortTopicCleanup() const {
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Topic
+                && target->GetStreamState() == EStreamState::Removed
+                && (target->GetDstState() == EDstState::Alter || target->GetDstState() == EDstState::Done)
+                && !target->GetStreamName().empty())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsSourceConnectionRequired() const {
+        return State != EState::Removing || HasSourceStreams();
+    }
+
     bool CanApplyResolvedCredentials() const {
         // DROP still needs source credentials to remove retained streams after DONE.
         return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing)
-            && (State != EState::Removing || HasSourceStreams());
+            && (IsSourceConnectionRequired() || HasBestEffortTopicCleanup());
     }
 
     template <typename... Args>
@@ -186,6 +203,57 @@ public:
         return paths;
     }
 
+    void PrepareYdbProxy(const TActorContext& ctx, bool required) {
+        THolder<IActor> ydbProxy;
+        const auto& params = Config.GetSrcConnectionParams();
+        const auto& endpoint = params.GetEndpoint();
+        const auto& database = params.GetDatabase();
+        const bool ssl = params.GetEnableSsl();
+        const auto& caCert = params.GetCaCert();
+
+        if (endpoint.empty()) {
+            ydbProxy.Reset(CreateLocalYdbProxy(Database));
+        } else if (database.empty()) {
+            if (required) {
+                ErrorState("Database is not specified.");
+            }
+        } else {
+            switch (params.GetCredentialsCase()) {
+            case NKikimrReplication::TConnectionParams::kStaticCredentials:
+                if (!params.GetStaticCredentials().HasPassword()) {
+                    return ResolveSecret(params.GetStaticCredentials().GetPasswordSecretName(), ctx);
+                }
+                ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetStaticCredentials()));
+                break;
+            case NKikimrReplication::TConnectionParams::kOAuthToken:
+                if (!params.GetOAuthToken().HasToken()) {
+                    return ResolveSecret(params.GetOAuthToken().GetTokenSecretName(), ctx);
+                }
+                ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetOAuthToken().GetToken()));
+                break;
+            case NKikimrReplication::TConnectionParams::kIamCredentials:
+                if (const auto& iam = params.GetIamCredentials(); !iam.HasResourceId()) {
+                    if (!iam.GetInitialToken().HasToken()) {
+                        return ResolveSecret(iam.GetInitialToken().GetTokenSecretName(), ctx);
+                    } else {
+                        return ResolveResourceId(ctx, endpoint, database, ssl, caCert, iam.GetInitialToken().GetToken());
+                    }
+                }
+                ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetIamCredentials()));
+                break;
+            default:
+                if (required) {
+                    ErrorState(TStringBuilder() << "Unexpected credentials: " << params.GetCredentialsCase());
+                }
+                break;
+            }
+        }
+
+        if (ydbProxy) {
+            YdbProxy = ctx.Register(ydbProxy.Release());
+        }
+    }
+
     void Progress(const TActorContext& ctx) {
         if (State == EState::Done) {
             return;
@@ -197,50 +265,11 @@ public:
             return ProgressTargets(ctx);
         }
 
-        if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
-            THolder<IActor> ydbProxy;
-            const auto& params = Config.GetSrcConnectionParams();
-            const auto& endpoint = params.GetEndpoint();
-            const auto& database = params.GetDatabase();
-            const bool ssl = params.GetEnableSsl();
-            const auto& caCert = params.GetCaCert();
-
-            if (endpoint.empty()) {
-                ydbProxy.Reset(CreateLocalYdbProxy(Database));
-            } else if (database.empty()) {
-                ErrorState("Database is not specified.");
-            } else {
-                switch (params.GetCredentialsCase()) {
-                case NKikimrReplication::TConnectionParams::kStaticCredentials:
-                    if (!params.GetStaticCredentials().HasPassword()) {
-                        return ResolveSecret(params.GetStaticCredentials().GetPasswordSecretName(), ctx);
-                    }
-                    ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetStaticCredentials()));
-                    break;
-                case NKikimrReplication::TConnectionParams::kOAuthToken:
-                    if (!params.GetOAuthToken().HasToken()) {
-                        return ResolveSecret(params.GetOAuthToken().GetTokenSecretName(), ctx);
-                    }
-                    ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetOAuthToken().GetToken()));
-                    break;
-                case NKikimrReplication::TConnectionParams::kIamCredentials:
-                    if (const auto& iam = params.GetIamCredentials(); !iam.HasResourceId()) {
-                        if (!iam.GetInitialToken().HasToken()) {
-                            return ResolveSecret(iam.GetInitialToken().GetTokenSecretName(), ctx);
-                        } else {
-                            return ResolveResourceId(ctx, endpoint, database, ssl, caCert, iam.GetInitialToken().GetToken());
-                        }
-                    }
-                    ydbProxy.Reset(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetIamCredentials()));
-                    break;
-                default:
-                    ErrorState(TStringBuilder() << "Unexpected credentials: " << params.GetCredentialsCase());
-                    break;
-                }
-            }
-
-            if (ydbProxy) {
-                YdbProxy = ctx.Register(ydbProxy.Release());
+        const bool required = IsSourceConnectionRequired();
+        if (!YdbProxy && (required || HasBestEffortTopicCleanup())) {
+            PrepareYdbProxy(ctx, required);
+            if (required && !YdbProxy) {
+                return;
             }
         }
 
@@ -556,6 +585,10 @@ void TReplication::SetNextTargetId(ui64 value) {
 
 ui64 TReplication::GetNextTargetId() const {
     return Impl->NextTargetId;
+}
+
+bool TReplication::IsSourceConnectionRequired() const {
+    return Impl->IsSourceConnectionRequired();
 }
 
 bool TReplication::IsCredentialsReady() const {

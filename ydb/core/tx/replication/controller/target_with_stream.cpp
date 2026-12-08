@@ -263,14 +263,14 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
             if (HasWorkers()) {
                 RemoveWorkers(ctx);
             } else if (BestEffortStreamRemover) {
-                return;
+                if (replication->GetYdbProxy()) {
+                    ctx.Send(BestEffortStreamRemover, new TEvPrivate::TEvUpdateYdbProxy(replication->GetYdbProxy()));
+                }
             } else if (GetKind() == TReplication::ETargetKind::Topic
                 && GetDstState() == EDstState::Done
-                && replication->GetYdbProxy()
                 && !GetStreamName().empty())
             {
-                // Use the existing source connection. FORCE can still finish after a restart
-                // without resolving source credentials, or when the source fails to reply.
+                // FORCE gives source cleanup a bounded attempt after destination detach.
                 BestEffortStreamRemover = ctx.Register(CreateBestEffortTopicStreamRemover(replication, GetId(), ctx));
             } else {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(

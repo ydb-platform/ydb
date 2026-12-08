@@ -53,6 +53,10 @@ public:
             YDB_LOG_ERROR_CTX(ctx, "Resolve resource id error",
                 {"rid", rid},
                 {"error", Ev->Get()->Error});
+            if (!Replication->IsSourceConnectionRequired()) {
+                return true;
+            }
+
             Replication->SetState(TReplication::EState::Error, Ev->Get()->Error);
 
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(

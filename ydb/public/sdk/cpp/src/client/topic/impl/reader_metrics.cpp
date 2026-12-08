@@ -229,6 +229,16 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     }
 }
 
+std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::StartPartitionAssignment(const std::string& path,
+    std::uint64_t incarnationId, std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept
+{
+    auto topic = GetTopic(path);
+    if (topic) {
+        topic->StartPartitionAssignment(incarnationId, committedOffset, replacedId);
+    }
+    return topic;
+}
+
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
     if (!GaugeRegistry || GaugesRefused.load(std::memory_order_relaxed)) {
         return;

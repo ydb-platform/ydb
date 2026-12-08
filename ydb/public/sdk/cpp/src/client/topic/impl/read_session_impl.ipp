@@ -1715,12 +1715,10 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         msg.has_partition_location() ? std::optional<TPartitionLocation>(msg.partition_location()) : std::nullopt,
         SelfContext);
     if (ReaderMetrics) {
-        partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
-        if (const auto& topic = partitionStream->GetMetricsTopic()) {
-            topic->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
-                partitionStreamIt == PartitionStreams.end() ? std::nullopt
-                    : std::optional<uint64_t>(GetPartitionStreamId(partitionStreamIt->second.Get())));
-        }
+        partitionStream->SetMetricsTopic(ReaderMetrics->StartPartitionAssignment(msg.partition_session().path(),
+            GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
+            partitionStreamIt == PartitionStreams.end() ? std::nullopt
+                : std::optional<uint64_t>(GetPartitionStreamId(partitionStreamIt->second.Get()))));
     }
 
     NextPartitionStreamId += PartitionStreamIdStep;

@@ -190,6 +190,10 @@ public:
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
 
+    // Reader threads, under the session lock: a partition stream of `path` starts. Returns its topic, as GetTopic.
+    std::shared_ptr<TTopic> StartPartitionAssignment(const std::string& path, std::uint64_t incarnationId,
+        std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept;
+
     // Reader threads, under the session lock.
     void ResetPartitionAssignments() noexcept;
 

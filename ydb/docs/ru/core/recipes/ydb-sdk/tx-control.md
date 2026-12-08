@@ -735,12 +735,6 @@
 
 *Strict Serializable Read-Write* (`StrictSerializableRW`) сохраняет реальный порядок транзакций, которые не пересекаются по времени, даже если они обращаются к разным ключам. Query API возвращает метку коммита только при успешной фиксации транзакции с эффектами записи в этом режиме. Чтобы определить порядок коммитов в одной базе, сравните два беззнаковых 64-битных поля метки, сначала `plan_step`, затем `tx_id`. Если транзакция фиксируется в запросе, прочитайте поток ответов до конца, прежде чем получать метку.
 
-Задайте для `table_service_config.enable_strict_serializable_isolation` значение `true` в [конфигурации сервера](../../devops/configuration-management/index.md). Значение по умолчанию — `false`. Для запуска примеров создайте таблицу:
-
-```yql
-CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
-```
-
 {% list tabs group=lang %}
 
 - C++

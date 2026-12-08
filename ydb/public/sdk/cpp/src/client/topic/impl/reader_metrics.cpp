@@ -332,7 +332,7 @@ TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
         try {
             done = node.Export(budget, final);
         } catch (...) {
-            // The node keeps what it has not published.
+            node.MarkDirty(); // it keeps what it has not published; a failure goes to the next cycle, like a refusal
         }
         if (!done && !node.Dirty.exchange(true)) {
             if (budget) {
@@ -401,8 +401,10 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         } catch (...) {
             if (final) {
                 counter.Pending.store(0); // never published, and no later pass will retry
+            } else {
+                MarkDirty(); // transient: the delta stays pending; the node is visited next cycle
             }
-            return final; // transient: the delta stays pending for the next cycle
+            return final;
         }
     }
     if (counter.Refused) {

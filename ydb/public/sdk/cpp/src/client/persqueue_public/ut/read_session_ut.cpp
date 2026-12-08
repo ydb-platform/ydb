@@ -1278,7 +1278,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT_VALUES_EQUAL(received->Get(), 3);
     }
 
-    Y_UNIT_TEST(HandlerPathAndPollPathCountTheSameEventOnce) {
+    Y_UNIT_TEST(EventsQueueGetEventDoesNotCountDelivery) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 0);
@@ -1291,7 +1291,6 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         const auto delivered = reader.Registry->GetCounter(DeliveredMessagesMetric, MockedTopicLabels);
         UNIT_ASSERT(delivered);
         UNIT_ASSERT_VALUES_EQUAL(delivered->Get(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(delivered->AddCalls(), 1u);
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {

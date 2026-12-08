@@ -22,7 +22,8 @@ class TMetricExporter {
 public:
     enum class EPass {
         Done,     // what the pass took is published or stays marked for the next cycle
-        More,     // the turn budget ran out: the pass continues in this cycle, after the other sources
+        More,     // the turn budget ran out: the pass continues after the other sources this cycle took;
+                  // a source scheduled after the cycle began waits for the next cycle
         Finished, // a retired source has nothing left: the export thread deletes it
     };
 

@@ -464,9 +464,11 @@ public:
         THashMap<TActorId, TMap<TRowVersion, TVersionTxId>> results;
 
         for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
-            const auto begin = TRowVersion::FromProto(kv.GetBegin());
             const auto version = TRowVersion::FromProto(kv.GetVersion());
-            TxIds.emplace(version, kv);
+            const auto entry = TxIds.emplace(version, kv).first;
+            const auto begin = kv.HasBegin() || entry == TxIds.begin()
+                ? TRowVersion::FromProto(kv.GetBegin())
+                : std::prev(entry)->first;
 
             for (auto it = PendingTxId.lower_bound(begin); it != PendingTxId.end();) {
                 if (it->first >= version) {

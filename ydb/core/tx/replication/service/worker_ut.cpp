@@ -2071,6 +2071,25 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         fixture.CheckTxIdResults({{ahead, 80}, {behind, 30}});
     }
 
+    Y_UNIT_TEST(ShouldKeepEarlierVersionWaitingWhenLaterIntervalWithoutBeginIsAssignedFirst) {
+        // given
+        TServiceFixture fixture;
+        const auto ahead = fixture.Add(1);
+        const auto behind = fixture.Add(2);
+        fixture.CheckTxId(behind, 25, 30, false, "The earlier interval must be requested from the controller");
+        fixture.AssignTxId(30);
+        fixture.CheckTxIdResults({{behind, 30}});
+        fixture.CheckTxId(ahead, 75, 80, false, "The later interval must be requested from the controller");
+        fixture.CheckTxId(behind, 25, 30, false, "A cached interval without begin must be requested again");
+        fixture.AssignTxId(80);
+
+        // when
+        fixture.AssignTxId(30);
+
+        // then
+        fixture.CheckTxIdResults({{ahead, 80}, {behind, 30}});
+    }
+
     Y_UNIT_TEST(ShouldRequestControllerWhenCachedIntervalStartsAfterVersion) {
         // given
         TServiceFixture fixture;

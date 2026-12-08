@@ -87,7 +87,7 @@ public:
     void OnWriteFinish(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
         const std::vector<ui64>& portionIds, const bool ephemeralFlag);
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;
-    void CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& snapshot) const;
+    void CommitOnComplete(TColumnShard& owner) const;
     void AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) const;
     void AbortOnComplete(TColumnShard& owner) const;
 

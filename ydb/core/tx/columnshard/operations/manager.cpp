@@ -208,7 +208,7 @@ void TOperationsManager::CommitTransactionOnExecute(
     OnTransactionFinishOnExecute(commited, lock, txId, txc);
 }
 
-void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId, const NOlap::TSnapshot& snapshot) {
+void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId) {
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
         {"commitTxId", txId},
         {"commitLockId", lockId});
@@ -217,7 +217,7 @@ void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const 
 
     TVector<TWriteOperation::TPtr> commited;
     for (auto&& opPtr : lock.GetWriteOperations()) {
-        opPtr->CommitOnComplete(owner, snapshot);
+        opPtr->CommitOnComplete(owner);
         commited.emplace_back(opPtr);
     }
     OnTransactionFinishOnComplete(commited, lock, txId);

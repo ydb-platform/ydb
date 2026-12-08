@@ -16,7 +16,6 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
     TInstant startTransactionTime = TInstant::Now();
     TMemoryProfileGuard mpg("TTxBlobsWritingFinished::Execute");
     txc.DB.NoMoreReadsForTx();
-    CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForNoTxWrites();
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS,
         {"tabletId", Self->TabletID()},
         {"txState", "execute"});
@@ -40,6 +39,10 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
     }
     auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
     NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
+    std::optional<NOlap::TSnapshot> commitSnapshot;
+    if (PackBehaviour == EOperationBehaviour::NoTxWrite && !Pack.GetPortions().empty()) {
+        commitSnapshot = Self->SnapshotOrdering.AssignSnapshotForNoTxWrite(Self->GetProgressTxController());
+    }
     for (auto&& portion : Pack.MutablePortions()) {
         YDB_LOG_VERIFY(portion.GetPortionInfoConstructor()->GetPortionConstructor().GetType() == NOlap::EPortionType::Written);
         auto* constructor =
@@ -47,8 +50,8 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
         const TInsertWriteId insertWriteId = index.BuildNextInsertWriteId(dbWrapper);
         constructor->SetInsertWriteId(insertWriteId);
         portion.Finalize(Self, txc);
-        if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo());
+        if (commitSnapshot) {
+            granule.CommitImmediateOnExecute(txc, *commitSnapshot, portion.GetPortionInfo());
         } else {
             InsertWriteIds.emplace_back(insertWriteId);
             PortionIds.emplace_back(portion.GetPortionInfo().GetPortionInfo().GetPortionId());
@@ -153,8 +156,7 @@ void TTxBlobsWritingFinished::DoComplete(const TActorContext& ctx) {
         const auto& writeMeta = writeResult.GetWriteMeta();
         auto op = Self->GetOperationsManager().GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
         if (op->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-            YDB_LOG_VERIFY(CommitSnapshot);
-            Self->OperationsManager->CommitTransactionOnComplete(*Self, 0, op->GetLockId(), *CommitSnapshot);
+            Self->OperationsManager->CommitTransactionOnComplete(*Self, 0, op->GetLockId());
             Self->Counters.GetTabletCounters()->IncCounter(COUNTER_IMMEDIATE_TX_COMPLETED);
         } else {
             Self->GetOperationsManager().SetOperationFinished(op->GetWriteId());

@@ -28,7 +28,7 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
     if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
         TBlobGroupSelector dsGroupSelector(Self->Info());
         NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
-        CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
+        CommitSnapshot = Self->SnapshotOrdering.AssignSnapshotForInternalModification(Self->GetProgressTxController());
         YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
             dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
         YDB_LOG_DEBUG("apply",

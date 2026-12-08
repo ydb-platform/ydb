@@ -2,6 +2,8 @@
 
 #include "common/snapshot.h"
 
+#include <optional>
+
 namespace NKikimr::NOlap {
 class ISnapshotSchema;
 class TVersionedIndex;
@@ -17,6 +19,10 @@ class TSnapshotOrdering {
     NOlap::TSnapshot LastPlannedSnapshot = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot LastCompletedTx = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot MaxAdmittedScanSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot LastNoTxWriteSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot LastInternalCommitSnapshot = NOlap::TSnapshot::Zero();
+
+    std::optional<NOlap::TSnapshot> TryGetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs, ui64 observedStep) const;
 
 public:
     explicit TSnapshotOrdering(const IMediatorTime& mediatorTime)
@@ -48,7 +54,9 @@ public:
     NOlap::TSnapshot GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const;
     NOlap::TSnapshot GetReadSnapshotForSchema(
         const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const;
-    NOlap::TSnapshot GetSnapshotForNoTxWrites() const;
+    std::optional<NOlap::TSnapshot> TryGetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const;
+    NOlap::TSnapshot AssignSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs);
+    NOlap::TSnapshot AssignSnapshotForInternalModification(const IPlannedTxs& plannedTxs);
     NOlap::TSnapshot GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const;
     NOlap::TSnapshot GetSnapshotForWriteAbort(const IPlannedTxs& plannedTxs) const;
 

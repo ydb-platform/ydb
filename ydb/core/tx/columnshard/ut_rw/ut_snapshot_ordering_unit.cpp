@@ -149,6 +149,105 @@ Y_UNIT_TEST_SUITE(TInternalCommitSnapshot) {
     }
 }
 
+Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
+    Y_UNIT_TEST(EachPackReadsMediatorStepOnce) {
+        struct TAdvancingMediatorTime: IMediatorTime {
+            mutable ui64 NextStep = 10;
+
+            bool Ready() const override {
+                return true;
+            }
+
+            ui64 GetStepVerified() const override {
+                return NextStep++;
+            }
+        } mediator;
+
+        TSnapshotOrdering ordering(mediator);
+        const TTestPlannedTxs plans;
+        ordering.OnScanAdmitted(TSnapshot::MaxForPlanStep(10));
+
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot::MaxForPlanStep(10));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(11, 1));
+        UNIT_ASSERT_VALUES_EQUAL(mediator.NextStep, 12);
+    }
+
+    Y_UNIT_TEST(FirstPackAtNewStep) {
+        TTestMediatorTime mediator(0);
+        TSnapshotOrdering ordering(mediator);
+        UNIT_ASSERT(!ordering.TryGetSnapshotForNoTxWrite(TTestPlannedTxs{}));
+        mediator.Step = 11;
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(TTestPlannedTxs{}), TSnapshot(11, 1));
+    }
+
+    Y_UNIT_TEST(AfterLastPlanScanAndPack) {
+        const TTestMediatorTime mediator(9);
+        TSnapshotOrdering ordering(mediator);
+        const TTestPlannedTxs plans;
+        ordering.SetLastPlannedSnapshot({ 10, 50 });
+        UNIT_ASSERT_VALUES_EQUAL(ordering.TryGetSnapshotForNoTxWrite(plans).value(), TSnapshot(10, 51));
+        ordering.OnScanAdmitted({ 10, 60 });
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(10, 61));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(10, 62));
+    }
+
+    Y_UNIT_TEST(CompactionBetweenPacks) {
+        const TTestMediatorTime mediator(10);
+        TSnapshotOrdering ordering(mediator);
+        const TTestPlannedTxs plans;
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(10, 1));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForInternalModification(plans), TSnapshot(10, 2));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(10, 3));
+    }
+
+    Y_UNIT_TEST(LastTxIdAtObservedStep) {
+        const TTestMediatorTime mediator(10);
+        TSnapshotOrdering ordering(mediator);
+        const TTestPlannedTxs plans;
+        ordering.OnScanAdmitted({ 10, Max<ui64>() - 1 });
+        const auto last = ordering.AssignSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(last, TSnapshot::MaxForPlanStep(10));
+        UNIT_ASSERT(!ordering.TryGetSnapshotForNoTxWrite(plans));
+    }
+
+    Y_UNIT_TEST(WaitForPlannedTxToComplete) {
+        const TTestMediatorTime mediator(10);
+        TSnapshotOrdering ordering(mediator);
+        TTestPlannedTxs plans;
+        plans.NextToExecute = TSnapshot(10, 50);
+        ordering.SetLastPlannedSnapshot(*plans.NextToExecute);
+        UNIT_ASSERT(!ordering.TryGetSnapshotForNoTxWrite(plans));
+        plans.AwaitingCompletion = plans.NextToExecute;
+        plans.NextToExecute.reset();
+        UNIT_ASSERT(!ordering.TryGetSnapshotForNoTxWrite(plans));
+        plans.AwaitingCompletion.reset();
+        UNIT_ASSERT_VALUES_EQUAL(ordering.TryGetSnapshotForNoTxWrite(plans).value(), TSnapshot(10, 51));
+    }
+
+    Y_UNIT_TEST(RestartReservesFirstTxIdAtNextStep) {
+        TTestMediatorTime mediator(10);
+        TSnapshotOrdering ordering(mediator);
+        const TTestPlannedTxs plans;
+        ordering.OnMediatorTimeReady();
+        UNIT_ASSERT(!ordering.TryGetSnapshotForNoTxWrite(plans));
+        mediator.Step = 11;
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(11, 2));
+    }
+
+    Y_UNIT_TEST(PendingPlanCannotLowerRestartBound) {
+        TTestMediatorTime mediator(9);
+        TSnapshotOrdering ordering(mediator);
+        TTestPlannedTxs plans;
+        plans.NextToExecute = TSnapshot(10, 50);
+        ordering.SetLastPlannedSnapshot(*plans.NextToExecute);
+        ordering.OnMediatorTimeReady();
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForInternalModification(plans), TSnapshot(10, 50));
+        plans.NextToExecute.reset();
+        mediator.Step = 11;
+        UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForNoTxWrite(plans), TSnapshot(11, 2));
+    }
+}
+
 Y_UNIT_TEST_SUITE(TWriteAbortSnapshot) {
     Y_UNIT_TEST(CatchUpWithNoPlansUsesNextStep) {
         const TTestMediatorTime mediator(std::nullopt);

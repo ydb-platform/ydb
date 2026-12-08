@@ -20,7 +20,6 @@ private:
     using TBase = TExtendedTransactionBase;
     TInsertedPortions Pack;
     const std::shared_ptr<NOlap::IBlobsWritingAction> WritingActions;
-    std::optional<NOlap::TSnapshot> CommitSnapshot;
     TInstant StartTime;
     TDuration TransactionTime;
 

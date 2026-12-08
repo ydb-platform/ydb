@@ -3,6 +3,7 @@
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/columnshard/operations/events.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
@@ -86,6 +87,61 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
+    Y_UNIT_TEST(NoTxUpdateOfMissingRowDoesNotConsumeSnapshot) {
+        TTestShard shard;
+        const auto& ordering = shard.Tablet().GetSnapshotOrdering();
+        const auto step = ordering.GetMaxObservedStep() + 2;
+        TBlockEvents<NPrivateEvents::NWrite::TEvWritePortionResult> publication(shard.Runtime);
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, TxId, TableId, MakeTestBlob({ 1, 2 }, shard.Table.Schema), shard.Table.Schema, false,
+            nullptr, NEvWrite::EModificationType::Update, /*lockId=*/0));
+        shard.Runtime.WaitFor("update ready to publish", [&] {
+            return !publication.empty();
+        }, Timeout);
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, step);
+        shard.Runtime.WaitFor("new mediator step", [&] {
+            return ordering.GetMaxObservedStep() == step;
+        }, Timeout);
+        publication.Stop().Unblock();
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(
+            ordering.TryGetSnapshotForNoTxWrite(shard.Tablet().GetProgressTxController()).value(), NOlap::TSnapshot(step, 1));
+    }
+
+    Y_UNIT_TEST(NoTxUpsertsAtOneStepKeepBothVersions) {
+        TTestShard shard;
+        // Catch-up may have reserved txId 1 at the next step.
+        const ui64 step = shard.Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 2;
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, step);
+        const auto upsert = [&](ui32 value) {
+            TTestBlobOptions options;
+            options.SameValueColumns.insert("message");
+            options.SameValue = value;
+            UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, value, TableId, MakeTestBlob({ 1, 2 }, shard.Table.Schema, options),
+                shard.Table.Schema, true, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+        };
+        const auto checkValue = [&](ui64 txId, const TString& expected) {
+            TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, { step, txId });
+            reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "message" }));
+            const auto rows = reader.ReadAll();
+            UNIT_ASSERT(reader.IsCorrectlyFinished());
+            UNIT_ASSERT(rows);
+            UNIT_ASSERT_VALUES_EQUAL(rows->num_rows(), 1);
+            const auto messages = std::dynamic_pointer_cast<arrow::StringArray>(rows->GetColumnByName("message"));
+            UNIT_ASSERT(messages);
+            UNIT_ASSERT_VALUES_EQUAL(TString(messages->GetString(0)), expected);
+        };
+
+        upsert(1);
+        checkValue(1, "1");
+        upsert(2);
+        checkValue(Max<ui64>(), "2");
+        RebootTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender);
+        checkValue(1, "1");
+        checkValue(2, "2");
+    }
+
     Y_UNIT_TEST(LockingScanSkipsRowsAbortedAfterSelection) {
         TTestShard shard;
         std::vector<ui64> writeIds;

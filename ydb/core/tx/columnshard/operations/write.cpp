@@ -70,7 +70,7 @@ void TWriteOperation::CommitOnExecute(
     index.GetDataStats()->PersistEssentials(dbTable);
 }
 
-void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& /*snapshot*/) const {
+void TWriteOperation::CommitOnComplete(TColumnShard& owner) const {
     Y_ABORT_UNLESS(Status == EOperationStatus::Prepared || InsertWriteIds.empty());
     for (auto&& i : InsertWriteIds) {
         owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).CommitPortionOnComplete(i,

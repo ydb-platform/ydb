@@ -79,8 +79,6 @@ private:
         ctx.Send(txInfo.Source, evResult.release(), 0, txInfo.Cookie);
     }
 
-    std::optional<NOlap::TSnapshot> Version;
-
 public:
     using TBase::TBase;
 
@@ -100,7 +98,6 @@ public:
 
     virtual bool ProgressOnExecute(
         TColumnShard& owner, const NOlap::TSnapshot& version, NTabletFlatExecutor::TTransactionContext& txc) override {
-        Version = version;
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"progressTxId", GetTxId()},
             {"lockId", LockId},
@@ -121,7 +118,6 @@ public:
             {"progressTxId", GetTxId()},
             {"lockId", LockId},
             {"broken", IsTxBroken()});
-        YDB_LOG_VERIFY(Version);
         if (IsTxBroken()) {
             owner.GetOperationsManager().AbortTransactionOnComplete(owner, GetTxId(), GetLockId());
             TrackCommitWriteResult(owner.TabletID(), GetTxId(), TxInfo.Cookie, TxInfo.Source.ToString(), false, "on_complete",
@@ -131,7 +127,7 @@ public:
             ctx.Send(TxInfo.Source, result.release(), 0, TxInfo.Cookie);
         } else {
             TrackCommitWriteResult(owner.TabletID(), GetTxId(), TxInfo.Cookie, TxInfo.Source.ToString(), true, "on_complete", "", "");
-            owner.GetOperationsManager().CommitTransactionOnComplete(owner, GetTxId(), GetLockId(), *Version);
+            owner.GetOperationsManager().CommitTransactionOnComplete(owner, GetTxId(), GetLockId());
             auto result = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(owner.TabletID(), GetTxId());
             ctx.Send(TxInfo.Source, result.release(), 0, TxInfo.Cookie);
         }

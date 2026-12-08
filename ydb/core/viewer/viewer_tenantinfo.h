@@ -511,7 +511,8 @@ public:
             if (result.IsOk()) {
                 auto domainInfo = result.Get()->Request->ResultSet.begin()->DomainInfo;
                 TTabletId hiveId = domainInfo->Params.GetHive();
-                TTabletId schemeShardId = domainInfo->Params.GetSchemeShard();
+                // a subdomain without its own schemeshard is described by the schemeshard that owns its path
+                TTabletId schemeShardId = domainInfo->ExtractSchemeShard();
                 if (hiveId) {
                     if (HiveDomainStats.count(hiveId) == 0) {
                         HiveDomainStats[hiveId] = MakeRequestHiveDomainStats(hiveId);

@@ -5510,6 +5510,8 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
 
             cfg.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
 
+            cfg.Layout.Layout.KeyIndexInDescriptor = family.KeyIndexInDescriptor;
+            cfg.Layout.Layout.GroupIndexesInDescriptor = family.GroupIndexesInDescriptor;
             descriptorChannel = room->Main;
         }
     }

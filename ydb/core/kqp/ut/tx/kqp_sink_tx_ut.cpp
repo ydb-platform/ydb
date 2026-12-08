@@ -34,6 +34,152 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    Y_UNIT_TEST(DataShardWritePayloadLimitConfig) {
+        const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previous); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto checkNativeDefaults = [] {
+            const TWriteActorSettings defaults;
+            const auto current = GetWriteActorSettings();
+            UNIT_ASSERT(!current.EnableDataShardWritePayloadLimit);
+            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, 0);
+            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay, defaults.StartRetryDelay);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxRetryDelay, defaults.MaxRetryDelay);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, defaults.MaxWriteAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxResolveAttempts, defaults.MaxResolveAttempts);
+        };
+        checkNativeDefaults();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto& protoDefaults = NKikimrConfig::TTableServiceConfig::TWriteActorSettings::default_instance();
+        const ui64 maxWriteAttempts = protoDefaults.GetMaxWriteAttempts() + 1;
+        auto update = [&](std::optional<ui64> limit, bool enabled) {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            auto* config = request->Record.MutableConfig()->MutableTableServiceConfig();
+            if (limit) {
+                auto* writeSettings = config->MutableWriteActorSettings();
+                writeSettings->SetEnableDataShardWritePayloadLimit(enabled);
+                writeSettings->SetDataShardMaxWritePayloadBytes(*limit);
+                writeSettings->SetMaxWriteAttempts(maxWriteAttempts);
+            }
+            runtime.Send(MakeKqpNodeServiceID(runtime.GetNodeId()), edge, request.Release());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(10)));
+            if (!limit) {
+                checkNativeDefaults();
+                return;
+            }
+            const auto current = GetWriteActorSettings();
+            UNIT_ASSERT_VALUES_EQUAL(current.EnableDataShardWritePayloadLimit, enabled);
+            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, *limit);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, maxWriteAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay.MilliSeconds(), protoDefaults.GetStartRetryDelayMs());
+        };
+        update(64_MB - 1, true);
+        update(0, true);
+        update(1, true);
+        update(64_MB + 1, true);
+        update(64_MB + 1, false);
+        update(64_MB, true);
+        update(std::nullopt, false);
+    }
+
+    Y_UNIT_TEST(ReadCommittedFlushSplitsBufferedInsertSelect) {
+        const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previous); };
+
+        // Two 4 MiB values plus their keys exceed the 8 MiB batching target, so each row is one operation.
+        constexpr ui64 valueBytes = 4_MB;
+        const ui64 operationBytes = GetCellMatrixHeaderSize() + 2 * GetCellHeaderSize() + sizeof(ui64) + valueBytes;
+        const ui64 payloadLimit = 2 * operationBytes;
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableReadCommittedIsolation(true);
+        config->SetEnableStreamWrite(false);
+        auto* writeSettings = config->MutableWriteActorSettings();
+        writeSettings->SetEnableDataShardWritePayloadLimit(true);
+        writeSettings->SetDataShardMaxWritePayloadBytes(payloadLimit);
+        writeSettings->SetInFlightMemoryLimitPerActorBytes(10 * payloadLimit);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto execute = [&](const TString& query, const TTxControl& control, const TParams& params = TParamsBuilder().Build()) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteQuery(query, control, params).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute("CREATE TABLE Src (Key Uint64 NOT NULL, Val String NOT NULL, PRIMARY KEY (Key))", TTxControl::NoTx());
+        execute("CREATE TABLE Dst (Key Uint64 NOT NULL, Val String NOT NULL, PRIMARY KEY (Key))", TTxControl::NoTx());
+        const auto params = TParamsBuilder().AddParam("$prefix").String(TString(valueBytes - 1, 'x')).Build().Build();
+        execute(R"(
+            DECLARE $prefix AS String;
+            UPSERT INTO Src (Key, Val) VALUES
+                (1u, $prefix || "1"), (2u, $prefix || "2"), (3u, $prefix || "3"),
+                (4u, $prefix || "4"), (5u, $prefix || "5"), (6u, $prefix || "6");
+        )", TTxControl::BeginTx().CommitTx(), params);
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/Dst");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        std::optional<NYdb::NQuery::TTransaction> tx;
+        {
+            TVector<TStringBuf> events;
+            TActorId buffer;
+            auto flushes = runtime.AddObserver<TEvKqpBuffer::TEvFlush>([&](auto& ev) {
+                buffer = ev->GetRecipientRewrite();
+                events.emplace_back("Flush");
+            });
+            auto flushResults = runtime.AddObserver<TEvKqpBuffer::TEvResult>([&](auto& ev) {
+                if (ev->Sender == buffer) {
+                    events.emplace_back("FlushResult");
+                }
+            });
+
+            using TWrite = NEvents::TDataEvents::TEvWrite;
+            using TWriteResult = NEvents::TDataEvents::TEvWriteResult;
+            TActorId writer;
+            auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+                const auto& forward = *ev->Get();
+                if (forward.TabletId != shards.front() || forward.Ev->Type() != TWrite::EventType) {
+                    return;
+                }
+                const auto& write = static_cast<const TWrite&>(*forward.Ev);
+                if (!write.Record.OperationsSize()) {
+                    return;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), 2);
+                for (const auto& operation : write.Record.GetOperations()) {
+                    UNIT_ASSERT_VALUES_EQUAL(write.GetPayload(operation.GetPayloadIndex()).GetSize(), operationBytes);
+                }
+                writer = ev->Sender;
+                events.emplace_back("Write");
+            });
+            auto replies = runtime.AddObserver<TWriteResult>([&](auto& ev) {
+                if (ev->GetRecipientRewrite() == writer && ev->Get()->Record.GetOrigin() == shards.front()) {
+                    UNIT_ASSERT(ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+                    events.emplace_back("Ack");
+                }
+            });
+
+            auto inserted = execute("INSERT INTO Dst (Key, Val) SELECT Key, Val FROM Src",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW()));
+            const TVector<TStringBuf> expected{"Flush", "Write", "Ack", "Write", "Ack", "Write", "Ack", "FlushResult"};
+            UNIT_ASSERT_VALUES_EQUAL(events, expected);
+            tx = inserted.GetTransaction();
+        }
+        UNIT_ASSERT(tx);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = execute(R"(
+            DECLARE $prefix AS String;
+            SELECT Key, COALESCE(Val = ($prefix || CAST(Key AS String)), false) AS ValueMatches
+            FROM Dst ORDER BY Key;
+        )", TTxControl::BeginTx().CommitTx(), params);
+        CompareYson("[[1u;%true];[2u;%true];[3u;%true];[4u;%true];[5u;%true];[6u;%true]]",
+            FormatResultSetYson(read.GetResultSet(0)));
+    }
+
     enum class EAfterPendingWrite { Read, ImmediateCommit, DistributedCommit };
 
     void CheckPendingShardWrite(bool newRbo, EAfterPendingWrite next) {

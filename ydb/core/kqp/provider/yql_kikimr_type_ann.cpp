@@ -70,20 +70,23 @@ bool CheckEqHeightHistogramColumnTypes(
     const TVector<TString>& columnNames,
     const TMap<TString, TKikimrColumnMetadata>& columns,
     TPositionHandle pos,
-    TExprContext& ctx)
+    TExprContext& ctx,
+    const TMap<TString, TKikimrColumnMetadata>* addedColumns = nullptr)
 {
     for (const auto& name : columnNames) {
-        auto it = columns.find(name);
-        if (it == columns.end()) {
+        const auto* column = columns.FindPtr(name);
+        if (!column && addedColumns) {
+            column = addedColumns->FindPtr(name);
+        }
+        if (!column) {
             ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                 << "Statistics column: " << name << " was not found in the table"));
             return false;
         }
-        const auto& col = it->second;
-        if (!NKikimr::NScheme::NTypeIds::IsPresortEncodable(col.TypeInfo.GetTypeId())) {
+        if (!NKikimr::NScheme::NTypeIds::IsPresortEncodable(column->TypeInfo.GetTypeId())) {
             ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                 << "EQ_HEIGHT_HISTOGRAM is not supported for column '" << name
-                << "' of type " << col.Type));
+                << "' of type " << column->Type));
             return false;
         }
     }
@@ -2472,10 +2475,10 @@ private:
                 }
 
                 if (const auto* ttlColumn = meta->Columns.FindPtr(ttlSettings.ColumnName);
-                    ttlColumn && ttlColumn->IsDefaultFromExpression() && ttlColumn->DefaultExpression->IsGenerated())
+                    ttlColumn && ttlColumn->IsDefaultFromExpression() && !ttlColumn->DefaultExpression->Stored)
                 {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), TStringBuilder()
-                        << "TTL column " << ttlSettings.ColumnName << " can not be a GENERATED column"));
+                        << "TTL column " << ttlSettings.ColumnName << " can not be a VIRTUAL GENERATED column"));
                     return TStatus::Error;
                 }
 
@@ -2575,14 +2578,21 @@ private:
             return TStatus::Error;
         }
 
-        YQL_ENSURE(!node.Actions().Empty());
+        const auto actions = node.Actions();
+        YQL_ENSURE(!actions.Empty());
 
-        TMap<TString, TKikimrColumnMetadata> addedColumnMetadata;
-        TExprNode::TListType addedColumns;
+        TMap<TString, TKikimrColumnMetadata> addedColumns;
+        TExprNode::TListType addedColumnDefinitions;
+        THashSet<TString> droppedColumns;
         THashSet<TString> changedColumns;
         bool hasAddedGeneratedColumns = false;
 
-        for (const auto& action : node.Actions()) {
+        // Statistics use the resulting schema in either ALTER action order.
+        TVector<TCoNameValueTuple> validationOrder(actions.begin(), actions.end());
+        std::stable_partition(validationOrder.begin(), validationOrder.end(), [](const auto& action) {
+            return action.Name().Value() != "addStatistics";
+        });
+        for (const auto& action : validationOrder) {
             auto name = action.Name().Value();
             if (name == "renameTo") {
                 YQL_ENSURE(action.Value().Cast<TCoAtom>().Value());
@@ -2687,11 +2697,12 @@ private:
                         return TStatus::Error;
                     }
 
-                    if (!addedColumnMetadata.emplace(name, std::move(columnMeta)).second) {
-                        ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder() << "Duplicate column: " << name));
+                    if (!addedColumns.emplace(name, std::move(columnMeta)).second) {
+                        ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                            << "Duplicate column: " << name << "."));
                         return TStatus::Error;
                     }
-                    addedColumns.push_back(columnTuple.Ptr());
+                    addedColumnDefinitions.push_back(columnTuple.Ptr());
                 }
             } else if (name == "dropColumns") {
                 auto listNode = action.Value().Cast<TCoAtomList>();
@@ -2716,7 +2727,7 @@ private:
                         return TStatus::Error;
                     }
 
-                    changedColumns.insert(std::move(name));
+                    droppedColumns.insert(std::move(name));
                 }
             } else if (name == "alterColumns") {
                 auto listNode = action.Value().Cast<TExprList>();
@@ -3040,7 +3051,12 @@ private:
                         columnsPos = columnList.Pos();
                         for (auto column : columnList) {
                             TString columnName(column.Value());
-                            if (!table->Metadata->Columns.contains(columnName)) {
+                            if (droppedColumns.contains(columnName)) {
+                                const auto code = table->Metadata->IsOlap() ? TIssuesIds::KIKIMR_SCHEME_ERROR : TIssuesIds::KIKIMR_BAD_REQUEST;
+                                ctx.AddError(YqlIssue(ctx.GetPosition(column.Pos()), code, TStringBuilder() << "Undefined column: " << columnName));
+                                return TStatus::Error;
+                            }
+                            if (!table->Metadata->Columns.contains(columnName) && !addedColumns.contains(columnName)) {
                                 ctx.AddError(TIssue(ctx.GetPosition(column.Pos()), TStringBuilder()
                                     << "Statistics column: " << columnName << " was not found in the table"));
                                 return TStatus::Error;
@@ -3062,7 +3078,7 @@ private:
                 }
                 if (IsIn(typeNames, "EQ_HEIGHT_HISTOGRAM")
                         && !CheckEqHeightHistogramColumnTypes(
-                            columnNames, table->Metadata->Columns, columnsPos, ctx)) {
+                            columnNames, table->Metadata->Columns, columnsPos, ctx, &addedColumns)) {
                     return TStatus::Error;
                 }
             } else if (name == "setTableSettings" && table->Metadata->IsOlap()) {
@@ -3091,13 +3107,13 @@ private:
         }
 
         if (hasAddedGeneratedColumns) {
-            if (auto status = ValidateAddedGeneratedColumnExpressions(*table->Metadata, addedColumns, addedColumnMetadata, changedColumns, ctx);
-                status != TStatus::Ok)
+            if (auto status = ValidateAddedGeneratedColumnExpressions(
+                    *table->Metadata, addedColumnDefinitions, addedColumns, droppedColumns, changedColumns, ctx); status != TStatus::Ok)
             {
                 return status;
             }
 
-            if (auto status = AnnotateGeneratedColumnDependencies(node, addedColumns, addedColumnMetadata, ctx); status != TStatus::Ok) {
+            if (auto status = AnnotateGeneratedColumnDependencies(node, addedColumnDefinitions, addedColumns, ctx); status != TStatus::Ok) {
                 return status;
             }
         }
@@ -3107,7 +3123,8 @@ private:
     }
 
     TStatus ValidateAddedGeneratedColumnExpressions(const TKikimrTableMetadata& table, const TExprNode::TListType& addedColumns,
-        TMap<TString, TKikimrColumnMetadata>& columns, const THashSet<TString>& changedColumns, TExprContext& ctx)
+        TMap<TString, TKikimrColumnMetadata>& columns, const THashSet<TString>& droppedColumns,
+        const THashSet<TString>& changedColumns, TExprContext& ctx)
     {
         const auto& config = SessionCtx->Config();
         if (!config.GetEnableIndexStreamWrite()) {
@@ -3148,7 +3165,7 @@ private:
 
             for (const auto& name : column.DefaultExpression->Dependencies) {
                 const auto& dependency = table.Columns.at(name);
-                if (changedColumns.contains(name) || dependency.IsBuildInProgress || dependency.SetNotNullInProgress) {
+                if (droppedColumns.contains(name) || changedColumns.contains(name) || dependency.IsBuildInProgress || dependency.SetNotNullInProgress) {
                     ctx.AddError(TIssue(ctx.GetPosition(tuple.Pos()), TStringBuilder()
                         << "Cannot add generated column '" << column.Name << "': dependency '" << name << "' has a pending change"));
                     return TStatus::Error;

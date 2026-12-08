@@ -1,0 +1,5 @@
+{
+    "schema" = <"strict" = %true>[
+        {"name" = "xyz"; "type" = "utf8"; "required" = %true;};
+    ];
+}

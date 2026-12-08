@@ -1,8 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
 #include "schema_poller.h"
-
-#include <util/generic/algorithm.h>
 #include "target_discoverer.h"
 #include "target_topic.h"
 #include "topic_mirror.h"
@@ -16,6 +14,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>

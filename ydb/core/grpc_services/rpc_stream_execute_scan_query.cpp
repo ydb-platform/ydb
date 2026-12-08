@@ -301,9 +301,7 @@ private:
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext&) {
         auto& record = ev->Get()->Record;
 
-        NYql::TIssues issues;
         const auto& issueMessage = record.GetResponse().GetQueryIssues();
-        NYql::IssuesFromMessage(issueMessage, issues);
 
         if (record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
             Request_->SetRuHeader(record.GetConsumedRu());
@@ -336,12 +334,20 @@ private:
                 if (collectDiagnostics) {
                     response.mutable_result()->mutable_query_stats()->set_query_meta(kqpResponse.GetQueryDiagnostics());
                 }
+            }
 
+            if (!issueMessage.empty() && !response.result().has_query_stats()) {
+                // A successful scan part must contain a result set or statistics.
+                // With no statistics, carry final warnings on a zero-row part of the same result set.
+                response.mutable_result()->mutable_result_set()->mutable_columns()->Swap(&ResultColumns_);
+            }
+            if (response.has_result()) {
+                response.mutable_issues()->CopyFrom(issueMessage);
                 Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
                 Request_->SendSerializedResult(std::move(out), record.GetYdbStatus());
             }
         }
-        ReplyFinishStream(record.GetYdbStatus(), issues);
+        ReplyFinishStream(record.GetYdbStatus(), issueMessage);
     }
 
     void Handle(NKqp::TEvKqp::TEvAbortExecution::TPtr& ev, const TActorContext& ctx) {
@@ -370,6 +376,9 @@ private:
         {
             response.set_status(StatusIds::SUCCESS);
             auto result = response.mutable_result();
+            if (!LastSeqNo_) {
+                ResultColumns_.CopyFrom(evRecord.GetResultSet().columns());
+            }
             result->mutable_result_set()->Swap(evRecord.MutableResultSet());
 
             if (evRecord.HasVirtualTimestamp()) {
@@ -480,8 +489,7 @@ private:
         YDB_LOG_INFO("Finish grpc stream",
             {"status", Ydb::StatusIds::StatusCode_Name(status)});
 
-        // Successful queries may still carry warnings, even without result rows.
-        if (status != Ydb::StatusIds::SUCCESS || !message.empty()) {
+        if (status != Ydb::StatusIds::SUCCESS) {
             TString out;
             Ydb::Table::ExecuteScanQueryPartialResponse response;
             response.set_status(status);
@@ -497,6 +505,7 @@ private:
 private:
     std::shared_ptr<TEvStreamExecuteScanQueryRequest> Request_;
     TRpcFlowControlState FlowControl_;
+    google::protobuf::RepeatedPtrField<Ydb::Column> ResultColumns_;
     TMaybe<ui64> LastSeqNo_;
     i64 AckedFreeSpaceBytes_ = 0;
 

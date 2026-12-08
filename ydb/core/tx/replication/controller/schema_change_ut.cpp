@@ -1059,7 +1059,7 @@ struct TSchemaAltererTestEnv {
     NKikimrReplication::TSchemaChange Schema;
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
-            bool requireTxIdCapture = false, bool globalConsistency = false)
+            bool stopBeforeTableChange = false, bool globalConsistency = false)
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -1070,7 +1070,7 @@ struct TSchemaAltererTestEnv {
 
         const TSchemaChangeDstAlterSettings settings{
             .TxId = dstAlterTxId,
-            .RequireTxIdCapture = requireTxIdCapture,
+            .StopBeforeTableChange = stopBeforeTableChange,
             .GlobalConsistency = globalConsistency,
         };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
@@ -3608,7 +3608,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription(false, true);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(!result->Get()->RequiresTxIdCapture);
+        UNIT_ASSERT(!result->Get()->StoppedBeforeTableChange);
         env.ExpectUnlink();
     }
 
@@ -3630,7 +3630,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(!result->Get()->RequiresTxIdCapture);
+        UNIT_ASSERT(!result->Get()->StoppedBeforeTableChange);
         env.ExpectUnlink();
     }
 
@@ -3646,7 +3646,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
-    Y_UNIT_TEST(IndexMetadataPreservesColumnTxIdCapture) {
+    Y_UNIT_TEST(IndexMetadataPreservesColumnStopBeforeTableChange) {
         auto schema = MakeFamilySchemaChange("ssd");
         schema.MutableIndexes();
         TSchemaAltererTestEnv env(schema, 100, true);
@@ -3654,7 +3654,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT(result->Get()->RequiresTxIdCapture);
+        UNIT_ASSERT(result->Get()->StoppedBeforeTableChange);
         env.ExpectUnlink();
     }
 
@@ -5054,7 +5054,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
-    Y_UNIT_TEST(LastGlobalCommitCompletesBeforeTxIdCaptureAndRestart) {
+    Y_UNIT_TEST(LastGlobalCommitCompletesBeforeTableChangeStopAndRestart) {
         TEnv env;
         const auto info = StartReplication(env, 1, "root@builtin", true);
         auto& runtime = env.GetRuntime();
@@ -5090,7 +5090,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
         DescribeReplication(env, info);
         env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
-        // The preflight requested a capture, but the last assignment is gone.
+        // The preflight stopped before the table change, but the last assignment is gone.
         // Stop its replacement before DDL to inspect and recover that state.
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
@@ -5115,7 +5115,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
     }
 
-    Y_UNIT_TEST(GlobalAlterKeepsCapturedTxIdsForAllTargetCommits) {
+    Y_UNIT_TEST(GlobalAlterKeepsWriteTxIdsBeforeSchemaChangeForAllTargetCommits) {
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
         const auto controllerId = info.ControllerId;
@@ -5810,7 +5810,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForPaused(env, info);
     }
 
-    Y_UNIT_TEST(PauseRecoversFreshSiblingNeededForCapturedTxId) {
+    Y_UNIT_TEST(PauseRecoversFreshSiblingNeededForWriteTxBeforeSchemaChange) {
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
         const auto controllerId = info.ControllerId;
@@ -5829,11 +5829,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
-        const auto& captured = assigned->Get()->Record.GetVersionTxIds(0);
-        UNIT_ASSERT(captured.GetTxId());
+        const auto& assignedBeforeSchemaChange = assigned->Get()->Record.GetVersionTxIds(0);
+        UNIT_ASSERT(assignedBeforeSchemaChange.GetTxId());
 
-        const auto capturedBoundary = TRowVersion::FromProto(captured.GetVersion());
-        UNIT_ASSERT_VALUES_EQUAL(capturedBoundary, TRowVersion(20000, 0));
+        const auto boundaryBeforeSchemaChange = TRowVersion::FromProto(assignedBeforeSchemaChange.GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(boundaryBeforeSchemaChange, TRowVersion(20000, 0));
 
         const auto schema = MakeSchemaChange();
 
@@ -5847,7 +5847,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())
             ->Get()->Record.GetCompleted());
 
-        // This is newer than the schema but too old to commit the captured ID.
+        // This is newer than the schema but too old to commit the ID from before the schema change.
         SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(10000, 0));
         DescribeReplication(env, info);
         env.SendAsync(controllerId, new TEvService::TEvWorkerStatus(siblingWorker,
@@ -5869,8 +5869,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
 
-        SendHeartbeat(env, controllerId, barrierWorker, capturedBoundary);
-        SendHeartbeat(env, controllerId, siblingWorker, capturedBoundary);
+        SendHeartbeat(env, controllerId, barrierWorker, boundaryBeforeSchemaChange);
+        SendHeartbeat(env, controllerId, siblingWorker, boundaryBeforeSchemaChange);
         THashSet<TWorkerId> stopped;
         for (ui32 i = 0; i < 2; ++i) {
             const auto finalStop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());

@@ -88,7 +88,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct DstAlterTxId: Column<16, NScheme::NTypeIds::Uint64> {
             static constexpr ui64 Default = 0;
         };
-        // Write transaction IDs captured before a column or family DDL;
+        // Write transaction IDs open before a column or family DDL;
         // retain them until ordinary global commits retire them.
         struct SchemaBarrierFlushTxIds: Column<17, NScheme::NTypeIds::String> {};
         struct PendingDstPathOwnerId: Column<18, NScheme::NTypeIds::Uint64> { // Deprecated.

@@ -65,9 +65,9 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
     });
 }
 
-bool TController::HasPendingCapturedTxId(const TSchemaBarrier& barrier) const {
+bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const {
     return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
-        return ::Find(barrier.CapturedTxIds, assigned.second) != barrier.CapturedTxIds.end();
+        return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
     });
 }
 
@@ -88,7 +88,7 @@ void TController::AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db) {
     for (auto& [key, barrier] : SchemaBarriers) {
         if (barrier.Phase != ESchemaBarrierPhase::Verifying
             || !HasFreshHeartbeatQuorum(barrier)
-            || HasPendingCapturedTxId(barrier))
+            || HasUncommittedWriteTxBeforeSchemaChange(barrier))
         {
             continue;
         }

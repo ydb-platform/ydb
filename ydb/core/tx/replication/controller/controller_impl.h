@@ -81,7 +81,7 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
-        TVector<ui64> CapturedTxIds;
+        TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
@@ -303,7 +303,7 @@ private:
     bool AdvanceCollectingSchemaBarrier(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
     void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
-    bool HasPendingCapturedTxId(const TSchemaBarrier& barrier) const;
+    bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 

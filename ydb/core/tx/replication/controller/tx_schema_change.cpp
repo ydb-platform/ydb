@@ -873,9 +873,9 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .RequireTxIdCapture = global
+        .StopBeforeTableChange = global
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
-            && it->second.CapturedTxIds.empty(),
+            && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
@@ -1011,7 +1011,7 @@ class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
 
     bool ResetsHeartbeats() const {
         const auto replication = Self->Find(Event->Get()->ReplicationId);
-        return Event->Get()->IsSuccess() && !Event->Get()->RequiresTxIdCapture
+        return Event->Get()->IsSuccess() && !Event->Get()->StoppedBeforeTableChange
             && replication && IsGlobalConsistency(*replication);
     }
 
@@ -1081,15 +1081,15 @@ public:
             return true;
         }
 
-        if (Event->Get()->RequiresTxIdCapture) {
+        if (Event->Get()->StoppedBeforeTableChange) {
             auto& barrier = it->second;
-            NKikimrReplicationController::TSchemaBarrierFlushTxIds capturedTxIds;
+            NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
             for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
-                barrier.CapturedTxIds.push_back(writeTxId);
-                capturedTxIds.AddWriteTxIds(writeTxId);
+                barrier.WriteTxIdsBeforeSchemaChange.push_back(writeTxId);
+                writeTxIdsBeforeSchemaChange.AddWriteTxIds(writeTxId);
             }
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(capturedTxIds.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(writeTxIdsBeforeSchemaChange.SerializeAsString()));
             RestartAlter = true;
             return true;
         }

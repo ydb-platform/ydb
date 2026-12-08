@@ -502,7 +502,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
     {
         auto table = makeTable("Schema barriers", {"Replication", "Target", "Phase", "Schema version", "Record version", "Expected",
-            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx", "Captured write txs", "Blocks commit"});
+            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx",
+            "Write txs before schema change", "Blocks commit"});
         for (const auto& [key, barrier] : SchemaBarriers) {
             if (!matches(key.first)) {
                 continue;
@@ -518,7 +519,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             table.Row(key.first, key.second, phase, barrier.Schema.GetSourceSchemaVersion(),
                 barrier.Schema.GetVersion().ShortDebugString(), barrier.ExpectedWorkers.size(), barrier.ReportedWorkers.size(),
                 barrier.IndexMetadataWorkers.size(), barrier.AppliedWorkers.size(), barrier.CompletedWorkers.size(), barrier.DstAlterTxId,
-                barrier.CapturedTxIds.size(), BlocksGlobalCommit(barrier));
+                barrier.WriteTxIdsBeforeSchemaChange.size(), BlocksGlobalCommit(barrier));
         }
     }
     {
@@ -636,7 +637,7 @@ public:
                 S::Targets::IndexBuild>(db, {"Replication", "Target", "Kind", "Source", "Destination", "Destination state",
                     "Path owner", "Path local ID", "Pending path owner", "Pending path local ID", "Issue", "Worker set complete",
                     "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 5 legacy flushing, 6 verifying)", "Schema change",
-                    "Destination alter tx", "Captured write txs", "Index build"});
+                    "Destination alter tx", "Write txs before schema change", "Index build"});
         } else if (TableName == "Workers") {
             return ReadTable<S::Workers, S::Workers::ReplicationId, S::Workers::TargetId, S::Workers::WorkerId,
                 S::Workers::HeartbeatVersionStep, S::Workers::HeartbeatVersionTxId>(db,

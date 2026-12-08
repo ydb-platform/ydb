@@ -312,6 +312,10 @@ public:
         return ServerBytesSize;
     }
 
+    i64 GetMessagesInflight() const {
+        return MessagesInflight;
+    }
+
     size_t GetNotStartedTasksCunt() const {
         return Tasks.size();
     }

@@ -106,9 +106,6 @@ TReadSession::~TReadSession() {
     if (DumpCountersContext) {
         DumpCountersContext->Cancel();
     }
-    if (ReaderMetrics) {
-        ReaderMetrics->Stop();
-    }
 }
 
 void TReadSession::Start() {

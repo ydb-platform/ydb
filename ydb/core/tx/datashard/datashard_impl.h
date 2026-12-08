@@ -2275,6 +2275,7 @@ public:
 
     void SnapshotComplete(TIntrusivePtr<NTabletFlatExecutor::TTableSnapshotContext> snapContext, const TActorContext &ctx) override;
     void CompactionComplete(ui32 tableId, const TActorContext &ctx) override;
+    std::shared_ptr<NTable::TTierKeyMovement> GetTierKeyMovementCounters(ui32 tableId) override;
     void CompletedLoansChanged(const TActorContext &ctx) override;
     void VacuumComplete(ui64 vacuumGeneration, const TActorContext &ctx) override;
 
@@ -4157,6 +4158,7 @@ protected:
     }
 
     TDuration GetStatsReportInterval(const TAppData&) const;
+    void FillTierStats(const TUserTable& table, NKikimrTableStats::TTableStats& report) const;
 
     void SendPeriodicTableStats(const TActorContext &ctx) {
         if (StatisticsDisabled)
@@ -4224,6 +4226,8 @@ protected:
                     item->SetDataSize(std::get<0>(p.second));
                     item->SetIndexSize(std::get<1>(p.second));
                 }
+
+                FillTierStats(ti, *ev->Record.MutableTableStats());
 
                 ev->Record.MutableTableStats()->SetLastAccessTime(ti.Stats.AccessTime.MilliSeconds());
                 ev->Record.MutableTableStats()->SetLastUpdateTime(ti.Stats.UpdateTime.MilliSeconds());

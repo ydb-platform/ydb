@@ -238,6 +238,19 @@ void TDataShard::CompactionComplete(ui32 tableId, const TActorContext &ctx) {
     ReplyCompactionWaiters(tableId, localPathId, finishedInfo, ctx);
 }
 
+std::shared_ptr<NTable::TTierKeyMovement> TDataShard::GetTierKeyMovementCounters(ui32 tableId) {
+    for (const auto& [_, table] : TableInfos) {
+        if (table->LocalTid == tableId || table->ShadowTid == tableId) {
+            auto& counters = table->Stats.TierKeyMovement;
+            if (!counters) {
+                counters = std::make_shared<NTable::TTierKeyMovement>();
+            }
+            return counters;
+        }
+    }
+    return {};
+}
+
 void TDataShard::ReplyCompactionWaiters(
     ui32 tableId,
     TLocalPathId localPathId,

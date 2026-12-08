@@ -1400,6 +1400,8 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             UNIT_ASSERT(!product.Success);
             UNIT_ASSERT(product.Results.empty());
             UNIT_ASSERT(product.TxStatus.empty());
+            UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Moved, 0);
+            UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Stayed, 0);
         }
     }
 
@@ -1422,6 +1424,8 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
 
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Moved, 1);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Stayed, 1);
         const auto result = TProdCompact::MakeCompactionResult(product.Results);
         TWrittenPages pages;
         THashSet<ui32> keys;
@@ -1499,6 +1503,24 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         UNIT_ASSERT_VALUES_EQUAL(keys.size(), keyCount);
     }
 
+    Y_UNIT_TEST(ErasedKeyOmittedByTheWriterDoesNotCountAsTierMovement) {
+        TCompactionScanEnv env;
+        auto input = TierScanInput();
+        const auto key = *NTest::TSchemedCookRow(*TierScanLayout()).Col(ui32(1));
+        input->Update(ERowOp::Erase, NTest::TRowTool(*TierScanLayout()).LookupKey(key),
+            {}, {}, {20, 1}, nullptr);
+        auto conf = TierScanConfig(input);
+        conf->Outputs[0].Layout.Final = true;
+        auto router = TierScanRouter(*conf);
+        env.Start(std::move(conf), input, std::move(router));
+        env.Complete();
+        const auto& product = env.Product();
+        UNIT_ASSERT(product.Success);
+        UNIT_ASSERT(product.Results.empty());
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Stayed, 0);
+    }
+
     Y_UNIT_TEST(DeltaOnlyAndLockOnlyKeysRetainTheirSourceTier) {
         TCompactionScanEnv env;
         auto input = TierScanInput();
@@ -1544,6 +1566,8 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(calls, 2);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Stayed, 2);
     }
 
     Y_UNIT_TEST(NullAndEraseDoNotRouteUsingAnOlderColdValue) {
@@ -1662,6 +1686,9 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         env.Complete();
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
+
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeyMovement.Stayed, 0);
 
         // Exercise the same conversion used to deliver results to the strategy.
         const auto result = TProdCompact::MakeCompactionResult(product.Results);

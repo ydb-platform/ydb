@@ -2,6 +2,7 @@
 #include "defs.h"
 
 #include "flat_scan_iface.h"
+#include "flat_table_stats.h"
 #include "util_fmt_abort.h"
 
 #include <ydb/core/base/tablet.h>
@@ -12,6 +13,8 @@
 #include <util/generic/maybe.h>
 #include <util/system/type_name.h>
 #include <util/generic/variant.h>
+
+#include <memory>
 
 ////////////////////////////////////////////
 namespace NKikimr {
@@ -509,6 +512,9 @@ namespace NFlatExecutorSetup {
         virtual void SnapshotComplete(TIntrusivePtr<TTableSnapshotContext> snapContext, const TActorContext &ctx); // would be FAIL in default implementation
         virtual void CompletedLoansChanged(const TActorContext &ctx); // would be no-op in default implementation
         virtual void CompactionComplete(ui32 tableId, const TActorContext &ctx); // would be no-op in default implementation
+        // Bind the counters to the user table before its local layout can change.
+        // The executor adds the scan's counts only after the part switch commits.
+        virtual std::shared_ptr<NTable::TTierKeyMovement> GetTierKeyMovementCounters(ui32 /* tableId */) { return {}; }
         virtual void VacuumComplete(ui64 vacuumGeneration, const TActorContext& ctx);
         virtual void MoveDataCompleted(const TActorContext& ctx);
         virtual void BackupSnapshotComplete(const TActorContext &ctx); // would be no-op in default implementation
@@ -628,6 +634,8 @@ namespace NFlatExecutorSetup {
 
         // edge and ts of last full compaction
         virtual TFinishedCompactionInfo GetFinishedCompactionInfo(ui32 tableId) const = 0;
+        // On-disk part statistics by tier id. An empty map means the strategy has no snapshot.
+        virtual NTable::TTierStats GetTierStats(ui32 tableId) const = 0;
         virtual bool HasSchemaChanges(ui32 table) const = 0;
 
         // Forces full compaction of the specified table in the near future

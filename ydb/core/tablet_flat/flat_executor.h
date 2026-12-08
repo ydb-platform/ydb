@@ -508,6 +508,11 @@ class TExecutor
     mutable bool HadRejectProbabilityByOverload = false;
 
     THashMap<ui32, TIntrusivePtr<TBarrier>> InFlyCompactionGcBarriers;
+    struct TPendingTierKeyMovement {
+        std::shared_ptr<NTable::TTierKeyMovement> Counters;
+        NTable::TTierKeyMovement Keys;
+    };
+    THashMap<ui32, TPendingTierKeyMovement> TierKeyMovementByCommitStep;
     THashMap<ui32, TIntrusivePtr<TBarrier>> DirectWriteBarriers;
     TDeque<THolder<TEvTablet::TFUpdateBody>> PostponedFollowerUpdates;
     THashMap<ui32, TVector<TIntrusivePtr<TBarrier>>> InFlySnapCollectionBarriers;
@@ -756,6 +761,7 @@ public:
     bool CancelScan(ui32 tableId, ui64 taskId) override;
 
     TFinishedCompactionInfo GetFinishedCompactionInfo(ui32 tableId) const override;
+    NTable::TTierStats GetTierStats(ui32 tableId) const override;
     bool HasSchemaChanges(ui32 table) const override;
     bool HasSchemaChanges(const NTable::TPartView& partView, const NTable::TScheme::TTableInfo& tableInfo, const NTable::TRowScheme& rowScheme) const;
     ui64 CompactBorrowed(ui32 tableId) override;

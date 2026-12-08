@@ -748,6 +748,7 @@ TMessageSeqNo TSchemeShard::NextRound() {
 }
 
 void TSchemeShard::Clear() {
+    ClearTableTierCounters();
     HasOrphanPlaceholders = false;
 
     // disarm ref handles: the whole state resets, PathsById clears first
@@ -3620,6 +3621,7 @@ void TSchemeShard::PersistTableIsRestore(NIceDb::TNiceDb& db, const TPathId path
 }
 
 void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo) {
+    UpdateTableTierCounters(pathId, *tableInfo);
     TString partitionConfig;
     Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->PartitionConfig().SerializeToString(&partitionConfig);
 
@@ -5342,6 +5344,7 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         OnShardRemoved(shardIdx);
     }
 
+    RemoveTableTierCounters(pathId);
     Tables.erase(pathId);
 
     auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
@@ -5817,6 +5820,7 @@ TActorId TSchemeShard::TPipeClientFactory::CreateClient(const TActorContext& ctx
 
 TSchemeShard::~TSchemeShard() {
     IsBeingDestroyed = true;
+    ClearTableTierCounters();
 }
 
 TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
@@ -9022,6 +9026,7 @@ void TSchemeShard::ApplySplitMerge(
 
     tableInfo->ApplySplitMerge(std::move(dstPartitions), removedShards, splitStartIdx, now,
         trackSplitMergeDemand, loadSplitLineage);
+    UpdateTableTierCounters(pathId, *tableInfo);
 
     // report TTableInfo::VerifyConsistency() time
     TabletCounters->Cumulative()[COUNTER_TABLE_PARTITIONS_CONSISTENCY_CHECK_TIME_NS].Increment(tableInfo->LastVerifyConsistencyTime);

@@ -219,7 +219,7 @@ void TGenCompactionStrategy::Start(TCompactionState state) {
     Generations.resize(Policy->Generations.size());
     for (const ui32 tier : Policy->GetTierIds()) {
         if (tier != 0) {
-            TierFinals.try_emplace(Policy->GetFinalLevel(tier));
+            TierFinals.try_emplace(Policy->GetFinalLevel(tier), tier);
         }
     }
 
@@ -334,6 +334,7 @@ void TGenCompactionStrategy::Stop() {
     TierFinals.clear();
     ColdParts.clear();
     KnownParts.clear();
+    StatsPerTier.clear();
     Policy = nullptr;
     TierManaged = false;
     ReservationModeChangePending = false;
@@ -362,7 +363,8 @@ void TGenCompactionStrategy::ReflectSchema() {
     TierManaged = tierManaged;
     for (const ui32 tier : Policy->GetTierIds()) {
         if (tier != 0) {
-            TierFinals.try_emplace(Policy->GetFinalLevel(tier));
+            TierFinals.try_emplace(Policy->GetFinalLevel(tier), tier);
+            StatsPerTier.try_emplace(tier);
         }
     }
     Y_ENSURE(Generations.size() <= Policy->Generations.size(), "Cannot currently shrink the number of generations");
@@ -455,6 +457,16 @@ ui64 TGenCompactionStrategy::GetBackingSize(ui64 ownerTabletId) {
     }
 
     return 0;
+}
+
+TTierStats TGenCompactionStrategy::GetTierStats() const {
+    if (!Policy) {
+        return {};
+    }
+    if (!TierManaged) {
+        return {{0, {Stats.BackingSize, Stats.TotalRows}}};
+    }
+    return StatsPerTier;
 }
 
 void TGenCompactionStrategy::UpdateCompactions() {
@@ -2317,23 +2329,32 @@ ui64 TGenCompactionStrategy::PrepareCompaction(
 
 void TGenCompactionStrategy::UpdateStats() {
     Stats.Reset();
+    StatsPerTier.clear();
     StatsPerTablet.clear();
-    for (const auto& gen : Generations) {
-        Stats += gen.Stats;
+    const auto addStats = [&](ui32 tier, const TStats& stats) {
+        Stats += stats;
+        if (TierManaged) {
+            StatsPerTier[tier] += {stats.BackingSize, stats.TotalRows};
+        }
+    };
+    for (ui32 index : xrange(Generations.size())) {
+        const auto& gen = Generations[index];
+        addStats(TierForLevel(index + 1), gen.Stats);
         for (const auto& kv : gen.StatsPerTablet) {
             StatsPerTablet[kv.first] += kv.second;
         }
     }
-    for (const auto& part : FinalParts) {
-        Stats += part.Stats;
-        StatsPerTablet[part.Label.TabletID()] += part.Stats;
-    }
-    for (const auto& [level, final] : TierFinals) {
-        Y_UNUSED(level);
-        for (const auto& part : final.Parts) {
-            Stats += part.Stats;
+    const auto addFinal = [&](ui32 tier, const TList<TPartInfo>& parts) {
+        TStats total;
+        for (const auto& part : parts) {
+            total += part.Stats;
             StatsPerTablet[part.Label.TabletID()] += part.Stats;
         }
+        addStats(tier, total);
+    };
+    addFinal(0, FinalParts);
+    for (const auto& [level, final] : TierFinals) {
+        addFinal(final.TierId, final.Parts);
     }
 
     // This rebuild is pretty expensive, however UpdateStats is only called

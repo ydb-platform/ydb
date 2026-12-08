@@ -86,7 +86,8 @@ namespace NKikimr::NTabletFlatExecutor {
             return States.at(index).Writer.Get();
         }
 
-        void BeginKey(TArrayRef<const TCell> key,
+        // Returns the tier of the selected output.
+        ui32 BeginKey(TArrayRef<const TCell> key,
                 const NTable::TRowState* row = nullptr, ui32 sourceTier = 0) {
             Y_ENSURE(Started && !Finished && !KeyActive, "Unexpected compaction key start");
             CurrentOutput = Router->RouteKey(key, row, sourceTier);
@@ -94,6 +95,7 @@ namespace NKikimr::NTabletFlatExecutor {
             auto* writer = GetWriter(CurrentOutput);
             writer->BeginKey(key);
             KeyActive = true;
+            return Conf.Outputs[CurrentOutput].TierId;
         }
 
         bool HasActiveKey() const {

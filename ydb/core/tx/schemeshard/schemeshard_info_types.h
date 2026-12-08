@@ -43,6 +43,7 @@
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/flat_dbase_scheme.h>
 #include <ydb/core/tablet_flat/flat_table_column.h>
+#include <ydb/core/tablet_flat/flat_table_stats.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/message_seqno.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
@@ -461,6 +462,8 @@ struct TPartitionStats {
         ui64 IndexSize = 0;
     };
     THashMap<TString, TStoragePoolStats> StoragePoolsStats;
+    NTable::TTierStats TierStats;
+    NTable::TTierKeyMovement TierKeyMovement;
 
     TInstant LastAccessTime;
     TInstant LastUpdateTime;
@@ -753,6 +756,7 @@ struct TTableAggregatedStats {
     TPartitionStats Aggregated;
     THashMap<TShardIdx, TPartitionStats> PartitionStats;
     size_t PartitionStatsUpdated = 0;
+    size_t ShardsWithTierStats = 0;
 
     THashSet<TShardIdx> UpdatedStats;
 
@@ -782,6 +786,9 @@ struct TTableAggregatedStats {
     // and removes each shard from PartitionStats/UpdatedStats.
     // Silently skips shards not in PartitionStats.
     void RemoveShardStats(const TVector<TShardIdx>& keys, TInstant now);
+
+private:
+    void SubtractTierStats(const NTable::TTierStats& shard);
 };
 
 struct TAggregatedStats : public TTableAggregatedStats {

@@ -5,6 +5,7 @@
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/tablet_flat/flat_database.h>
 #include <ydb/core/tablet_flat/flat_stat_table.h>
+#include <ydb/core/tablet_flat/flat_table_stats.h>
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
@@ -13,6 +14,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <memory>
 #include <optional>
 
 namespace NKikimr {
@@ -523,6 +525,7 @@ struct TUserTable : public TThrRefBase {
         ui64 CompactionRequests = 0;
         ui64 CompactionCount = 0;
         ui64 CompactBorrowedCount = 0;
+        std::shared_ptr<NTable::TTierKeyMovement> TierKeyMovement;
         NTable::TKeyAccessSample AccessStats;
     };
 

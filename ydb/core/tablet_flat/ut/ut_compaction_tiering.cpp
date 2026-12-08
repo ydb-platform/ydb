@@ -788,6 +788,40 @@ Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
         UNIT_ASSERT(Contains(params.Parts, newer->Label));
     }
 
+    Y_UNIT_TEST(TierStatsIncludeGenerationsAndFinalParts) {
+        TStrategyFixture f;
+        // All four parts contain the same primary key.
+        const auto hot = f.AddPart(40, 1);
+        const auto hotFinal = f.AddPart(5, f.Policy->GetFinalLevel(0));
+        const auto cold = f.AddPart(30, 3);
+        const auto coldFinal = f.AddPart(10, f.Policy->GetFinalLevel(ColdTier));
+        f.Backend.Enabled = true;
+        f.Policy->Generations[0].ForceCountToCompact = 1;
+        f.Start();
+
+        auto check = [&](ui64 hotBytes, ui64 hotRows, ui64 coldBytes, ui64 coldRows) {
+            const auto stats = f.Strategy->GetTierStats();
+            UNIT_ASSERT_VALUES_EQUAL(stats.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(0).DataSize, hotBytes);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(0).RowCount, hotRows);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(ColdTier).DataSize, coldBytes);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(ColdTier).RowCount, coldRows);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(ArchiveTier).DataSize, 0);
+            UNIT_ASSERT_VALUES_EQUAL(stats.at(ArchiveTier).RowCount, 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Strategy->GetBackingSize(), hotBytes + coldBytes);
+        };
+        const ui64 coldBytes = cold->BackingSize() + coldFinal->BackingSize();
+        check(hot->BackingSize() + hotFinal->BackingSize(), 2, coldBytes, 2);
+
+        UNIT_ASSERT(f.Broker.RunPending(1));
+        f.Complete(f.Backend.StartedGeneration(1), {ColdTier});
+        const ui64 newColdBytes = coldBytes + f.Parts.back()->BackingSize();
+        check(hotFinal->BackingSize(), 1, newColdBytes, 3);
+        f.Strategy->Stop();
+        f.Strategy->Start(f.State);
+        check(hotFinal->BackingSize(), 1, newColdBytes, 3);
+    }
+
     Y_UNIT_TEST(EachOutputKeepsItsOwnGenerationAfterRestart) {
         TStrategyFixture f;
         f.Backend.Enabled = true;

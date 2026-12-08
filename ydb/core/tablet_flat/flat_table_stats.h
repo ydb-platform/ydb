@@ -1,5 +1,6 @@
 #pragma once
 #include "defs.h"
+#include <util/generic/hash.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -53,6 +54,31 @@ namespace NTable {
         ui64 MemRowCount = 0;
         ui64 MemDataSize = 0;
         ui64 MemDataWaste = 0;
+    };
+
+    // Statistics of loaded on-disk parts, including the tier's final parts.
+    struct TTierStorageStats {
+        ui64 DataSize = 0; // Part backing bytes, proportional for sliced parts.
+        ui64 RowCount = 0; // Main rows in parts, including erase markers.
+
+        TTierStorageStats& operator+=(const TTierStorageStats& other) {
+            DataSize += other.DataSize;
+            RowCount += other.RowCount;
+            return *this;
+        }
+    };
+
+    using TTierStats = THashMap<ui32, TTierStorageStats>;
+
+    struct TTierKeyMovement {
+        ui64 Moved = 0;
+        ui64 Stayed = 0;
+
+        TTierKeyMovement& operator+=(const TTierKeyMovement& other) noexcept {
+            Moved += other.Moved;
+            Stayed += other.Stayed;
+            return *this;
+        }
     };
 
     struct TTableRuntimeStats {

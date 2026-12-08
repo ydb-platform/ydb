@@ -837,6 +837,13 @@ ui64 TCompactionLogic::GetBackingSize(ui64 ownerTabletId) const {
     return size;
 }
 
+NTable::TTierStats TCompactionLogic::GetTierStats(ui32 table) const {
+    if (const auto* info = State->Tables.FindPtr(table); info && info->Strategy) {
+        return info->Strategy->GetTierStats();
+    }
+    return {};
+}
+
 void TCompactionLogic::OutputHtml(IOutputStream &out, const NTable::TScheme &scheme, const TCgiParameters& cgi) {
     HTML(out) {
         for (const auto &xtable : State->Tables) {

@@ -43,6 +43,7 @@ namespace NCompGen {
         void UpdateCompactions() override;
         ui64 GetBackingSize() override;
         ui64 GetBackingSize(ui64 ownerTabletId) override;
+        TTierStats GetTierStats() const override;
         ui64 BeginMemCompaction(TTaskId taskId, TSnapEdge edge, ui64 forcedCompactionId) override;
         bool ScheduleBorrowedCompaction() override;
         void AllowBorrowedGarbageCompaction() override;
@@ -214,6 +215,11 @@ namespace NCompGen {
         };
 
         struct TFinalTier {
+            explicit TFinalTier(ui32 tierId)
+                : TierId(tierId)
+            {}
+
+            ui32 TierId;
             TFinalState State;
             TList<TPartInfo> Parts;
         };
@@ -343,6 +349,7 @@ namespace NCompGen {
         TList<TIntrusiveConstPtr<TColdPart>> ColdParts;
         THashMap<TLogoBlobID, ui32> KnownParts;
         TStats Stats;
+        TTierStats StatsPerTier;
         THashMap<ui64, TStats> StatsPerTablet;
         NPage::TGarbageStatsAgg GarbageStatsAgg;
 

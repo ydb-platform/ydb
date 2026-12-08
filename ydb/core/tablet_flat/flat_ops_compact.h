@@ -67,6 +67,7 @@ namespace NTabletFlatExecutor {
         std::exception_ptr Exception;
         ui32 Step = Max<ui32>();
         TResults Results;
+        NTable::TTierKeyMovement TierKeyMovement;
         TVector<TIntrusiveConstPtr<NTable::TTxStatusPart>> TxStatus;
         THolder<NTable::TCompactionParams> Params;
         TVector<ui32> YellowMoveChannels;
@@ -836,6 +837,13 @@ namespace NTabletFlatExecutor {
                 }
                 if (Outputs.HasActiveKey()) {
                     written = Outputs.EndKey();
+                    if (written) {
+                        if (KeyChangesTier) {
+                            ++TierKeyMovement.Moved;
+                        } else {
+                            ++TierKeyMovement.Stayed;
+                        }
+                    }
                 }
                 PendingKey = TOwnedCellVec();
                 PendingKeyActive = false;
@@ -856,8 +864,9 @@ namespace NTabletFlatExecutor {
         {
             Y_ENSURE(PendingKeyActive && !Outputs.HasActiveKey(), "Unexpected compaction writer selection");
             Y_ENSURE(sourceTier || !Conf->Params->Context, "Missing compaction source placement");
-            Outputs.BeginKey({PendingKey.data(), PendingKey.size()}, row,
-                sourceTier.value_or(Conf->Params->TierId));
+            const ui32 source = sourceTier.value_or(Conf->Params->TierId);
+            const ui32 destination = Outputs.BeginKey({PendingKey.data(), PendingKey.size()}, row, source);
+            KeyChangesTier = destination != source;
             if (PendingLockMode != ELockMode::None) {
                 Outputs.AddKeyLock(PendingLockMode, PendingLockTxId);
                 PendingLockMode = ELockMode::None;
@@ -956,6 +965,8 @@ namespace NTabletFlatExecutor {
 
             if (fail) {
                 Results.clear(); /* shouldn't sent w/o fixation in bs */
+            } else {
+                prod->TierKeyMovement = TierKeyMovement;
             }
 
             for (auto &result : Results) {
@@ -1213,6 +1224,7 @@ namespace NTabletFlatExecutor {
         TCompactionOutputs Outputs;
 
         NTable::TWriteStats WriteStats;
+        NTable::TTierKeyMovement TierKeyMovement;
         TVector<TCompactionOutputs::TResult> Results;
         TVector<TIntrusiveConstPtr<NTable::TTxStatusPart>> TxStatus;
         const NScheme::TTypeRegistry * Registry = nullptr;
@@ -1267,6 +1279,7 @@ namespace NTabletFlatExecutor {
         bool PendingKeyActive = false;
         std::optional<ui32> CurrentSourceTier;
         std::optional<ui32> FallbackSourceTier;
+        bool KeyChangesTier = false;
         ELockMode PendingLockMode = ELockMode::None;
         ui64 PendingLockTxId = 0;
         THashMap<ui64, THolder<TBufferedRow>> BufferedDeltas;

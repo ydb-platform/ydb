@@ -9,7 +9,12 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 <<<<<<< HEAD
+<<<<<<< HEAD
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
+=======
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/schema/schema.h>
+>>>>>>> 2d3a22a7de8 (min/max active partitions)
 #include <ydb/core/persqueue/public/utils.h>
 =======
 #include <ydb/core/persqueue/public/schema/schema.h>
@@ -368,7 +373,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
         // Create the source roots without triggering local splits when mirroring is activated.
         request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
-        request.mutable_partitioning_settings()->set_max_active_partitions(Max<ui64>(source.GetPartitions().size(), source.GetPartitioningSettings().GetMaxActivePartitions()));
+        request.mutable_partitioning_settings()->set_max_active_partitions(NPQ::MAX_TOPIC_PARTITIONS);
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {

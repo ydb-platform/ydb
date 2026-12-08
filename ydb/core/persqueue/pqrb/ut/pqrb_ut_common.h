@@ -77,6 +77,7 @@ struct TBalancerUpdate {
     NKikimrPQ::TPQTabletConfig::TPartitionStrategyType Strategy =
         NKikimrPQ::TPQTabletConfig::DISABLED;
     ui32 MaxPartitionCount = 10;
+    ui32 MinPartitionCount = 1;
     TVector<std::pair<TString, NKikimrPQ::TPQTabletConfig::EConsumerType>> Consumers;
     absl::flat_hash_map<ui32, TVector<ui32>> ParentPartitionIds;
     absl::flat_hash_map<ui32, TVector<ui32>> ChildPartitionIds;
@@ -150,7 +151,7 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
     if (params.Strategy != NKikimrPQ::TPQTabletConfig::DISABLED) {
         auto* strategy = record.MutableTabletConfig()->MutablePartitionStrategy();
         strategy->SetPartitionStrategyType(params.Strategy);
-        strategy->SetMinPartitionCount(1);
+        strategy->SetMinPartitionCount(params.MinPartitionCount);
         strategy->SetMaxPartitionCount(params.MaxPartitionCount);
     }
     if (params.Database) {

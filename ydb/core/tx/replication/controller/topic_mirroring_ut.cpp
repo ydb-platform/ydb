@@ -8,6 +8,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -749,7 +750,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
         });
         UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
-        checkRoots(destination.GetTopicDescription(), 3, 8);
+        checkRoots(destination.GetTopicDescription(), 3, NPQ::MAX_TOPIC_PARTITIONS);
     }
 
 >>>>>>> 38f13c0ab00 (set total groups count as the number of root partitions & allow autopartitioned topics replication (#61740))

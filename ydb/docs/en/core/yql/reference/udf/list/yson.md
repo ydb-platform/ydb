@@ -241,6 +241,8 @@ In most cases, instead of multiple `Yson::Lookup` functions, consider converting
 
 {% endnote %}
 
+With the default conversion options, when replacing `Lookup` with `ConvertTo`, declare potentially missing struct fields as optional: converting `'{a=1}'y` to `Struct<a:Int64,b:Int64?>` produces `NULL` for `b`, whereas required `b:Int64` causes an error.
+
 ## Yson::YPath {#ysonypath}
 
 ```yql
@@ -301,9 +303,11 @@ Yson::Options([AutoConvert:Bool?, Strict:Bool?]) -> Resource<'Yson2.Options'>
 It's passed in the last optional argument (omitted for brevity) to the methods `Parse...`, `ConvertTo...`, `Contains`, `Lookup...`, and `YPath...` that accept the result of the `Yson::Options` call. By default, all the `Yson::Options` fields are false and when enabled (true), they modify the behavior as follows:
 
 * **AutoConvert**: If the value passed to Yson doesn't match the result data type exactly, the value is converted where possible. For example, `Yson::ConvertToInt64` in this mode will convert even Double numbers to Int64.
-* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), items that cannot be converted are excluded only when both `Strict` and `AutoConvert` are disabled. An absent optional node produces an empty collection.
+* **Strict**: By default, functions that accept `Yson::Options` return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), items that cannot be converted are excluded only when both `Strict` and `AutoConvert` are disabled. An absent optional node produces an empty collection.
 
 Please note: if you explicitly pass the `Yson::Options` object, the default values of its fields may differ from the settings used when no options are provided at all. For example, the `Yson::Parse` method operates in strict mode by default, but if you create and pass an options object without specifying the value of the `Strict` field, it will be set to `false` and the method will work in non-strict mode.
+
+The [`As*` and `TryAs*`](#ysonas) functions do not accept `Yson::Options`: on a type mismatch, `As*` fails the query and `TryAs*` returns `NULL`, independently of `Strict`.
 
 ### Example
 
@@ -488,7 +492,7 @@ Starting since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/74
 The actual tree construction or transformation should be performed within the [`Block`](../../builtins/basic.md#block) function, and the mutable Yson tree should ultimately be converted to an immutable one using the [`MutFreeze`](#mutfreeze) function.
 Each instance of a mutable Yson tree has a single current node, which can be moved, creating new nodes as needed.
 
-With the default server backport policy, mutable Yson values require a selected language version of at least 2025.04. Examples using `LinearDestroy` require at least 2025.05. If compatible function backports are disabled, use at least 2025.05 for these Yson functions.
+On this branch, mutable Yson functions require `TableServiceConfig.BackportMode: All`: `Released` permits functions only through YQL 2025.04 and does not enable these functions even with selected version 2025.05. Select language version 2025.04 or later for linear types; examples using `LinearDestroy` require 2025.05 or later.
 
 ## Yson::MutCreate {#mutcreate}
 
@@ -522,7 +526,7 @@ SELECT Block(($arg)->{
 
 `Yson::Mutate` is not available in this release. To initialize a mutable tree from an immutable one, create it with [`MutCreate`](#mutcreate) and replace the root with [`MutUpsert`](#mutupsert). To tie creation of the mutable tree to a particular evaluation, pass a dependent node to `MutCreate` using [`Udf`](../../builtins/basic.md#udf).
 
-With the default server backport policy, this recipe requires the [selected language version](../../types/linear.md) to be 2025.04 or later. If compatible function backports are disabled, use 2025.05 or later.
+This recipe requires `TableServiceConfig.BackportMode: All` and a [selected language version](../../types/linear.md) of 2025.04 or later.
 
 ### Examples
 
@@ -708,6 +712,7 @@ Moves the current node to a dictionary or list element, possibly creating a new 
 
 The current implementation uses the original location string when looking up a dictionary key. Do not rely on escape-sequence decoding.
 If the location string begins with `<`, `=`, or `>`, it must be followed by a list index as a decimal number (starting at 0), `first` (the 0th element of the list), or `last` (the last element of the list). Otherwise, location is interpreted as a dictionary key. In this version, location cannot start with `/`, even if that dictionary key exists. `MutDown` and `MutDownOrCreate` raise an error, while `MutTryDown` returns `false`.
+The location string must be nonempty, even if an empty-string dictionary key exists. `MutDown` and `MutDownOrCreate` fail the query, while `MutTryDown` returns `false`.
 For an empty list, `first` and `last` describe the position beyond the end of the list.
 
 In this release, descent into a dictionary or list with attributes is not supported, even if the specified child exists. For example, descending to `b` in `<a=1>{b=2}` with `MutDown` or `MutDownOrCreate` raises an error, while `MutTryDown` returns `false`. This restriction applies to descent; a value with attributes can be passed to `MutUpsert` and returned by `MutFreeze` without descending.

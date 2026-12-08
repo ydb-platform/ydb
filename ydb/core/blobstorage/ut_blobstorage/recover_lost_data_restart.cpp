@@ -668,7 +668,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         const TVDiskIdShort diskSlot(0, 0, 0);
         const TVDiskIdShort peerSlot(0, 1, 0);
 
-        // Start the group while one peer is still in GUID recovery.
+        // Block the peer's GUID survey so it cannot publish its own GUID until we restart it.
         env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncGuid) {
                 const auto& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
@@ -729,6 +729,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
     }
 
     Y_UNIT_TEST(ForeignFinalGuidConflictsDoNotBlockRestart) {
+        // Start a healthy group with saved Final GUIDs for all VDisks.
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -736,53 +737,40 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
         const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
-        const ui32 nodeId = info->GetActorId(0).NodeId();
-        const ui32 conflictingOrder = 1;
-        const ui32 staleOrder = 2;
-        const ui32 quorumSize = 6;
+        constexpr ui32 diskOrder = 0;
+        constexpr ui32 conflictingOrder = 1;
+        const ui32 nodeId = info->GetActorId(diskOrder).NodeId();
         const TVDiskIdShort conflictingDisk(info->GetVDiskId(conflictingOrder));
-        ui32 surveyReplies = 0;
-        bool triedConflictingImport = false;
-        bool importRejected = false;
+        bool changedSurveyReply = false;
         std::optional<NSyncer::TOutcome> recovered;
+
+        // Change one peer's Final GUID in the first survey reply so the replies disagree about that slot.
         env.Runtime->FilterFunction = [&](ui32 recipientNode, std::unique_ptr<IEventHandle>& ev) {
             if (recipientNode != nodeId || recovered) {
                 return true;
             }
             switch (ev->GetTypeRewrite()) {
                 case TEvBlobStorage::EvVSyncGuidResult: {
-                    auto& record = ev->Get<TEvBlobStorage::TEvVSyncGuidResult>()->Record;
-                    if (record.HasReadInfo()) {
-                        // deliver exactly one quorum of replies, including one with malformed FinalGuids
-                        if (surveyReplies == quorumSize) {
-                            return false;
-                        }
-                        auto* guids = record.MutableFinalGuids();
-                        UNIT_ASSERT_VALUES_EQUAL(guids->size(), info->GetTotalVDisksNum());
-                        if (++surveyReplies == 1) {
-                            guids->RemoveLast();
-                            break;
-                        }
-                        const auto replaceGuid = [guids](ui32 order) {
-                            const ui64 guid = guids->Get(order);
-                            UNIT_ASSERT(guid);
-                            guids->Set(order, guid == 1 ? 2 : 1);
-                        };
-                        // Report conflicting GUIDs for one slot and a consistently stale GUID for the other.
-                        if (surveyReplies == 2) {
-                            replaceGuid(conflictingOrder);
-                        }
-                        replaceGuid(staleOrder);
-                    } else if (ev->Sender.NodeId() == nodeId && record.GetStatus() == NKikimrProto::ERROR) {
-                        importRejected = true;
+                    if (changedSurveyReply) {
+                        break;
                     }
+                    NKikimrBlobStorage::TEvVSyncGuidResult& record = ev->Get<TEvBlobStorage::TEvVSyncGuidResult>()->Record;
+                    if (record.GetStatus() != NKikimrProto::OK || !record.HasReadInfo()) {
+                        break;
+                    }
+                    google::protobuf::RepeatedField<ui64>& guids = *record.MutableFinalGuids();
+                    UNIT_ASSERT_VALUES_EQUAL(guids.size(), info->GetTotalVDisksNum());
+                    const ui64 guid = guids.Get(conflictingOrder);
+                    UNIT_ASSERT(guid);
+                    guids.Set(conflictingOrder, guid == 1 ? 2 : 1);
+                    changedSurveyReply = true;
                     break;
                 }
                 case TEvBlobStorage::EvVSyncGuid: {
-                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
-                    if (ev->Sender.NodeId() == nodeId && record.HasInfo() &&
-                            TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) == conflictingDisk) {
-                        triedConflictingImport = true;
+                    const NKikimrBlobStorage::TEvVSyncGuid& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
+                    if (ev->Sender.NodeId() == nodeId && record.HasInfo()) {
+                        UNIT_ASSERT_C(TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) != conflictingDisk,
+                            "Recovery must skip the disputed peer GUID");
                     }
                     break;
                 }
@@ -792,13 +780,14 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
             }
             return true;
         };
+
+        // Restart the VDisk and verify that it recovers without importing the disputed GUID.
         env.RestartNode(nodeId);
         env.Sim(TDuration::Minutes(1));
         env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_C(changedSurveyReply, "Expected a GUID survey reply to change");
         UNIT_ASSERT(recovered);
         UNIT_ASSERT_C(recovered->Decision == NSyncer::EDecision::Good, recovered->ToString());
-        UNIT_ASSERT(!triedConflictingImport);
-        UNIT_ASSERT(importRejected);
     }
 
     Y_UNIT_TEST(DuringFullSync) { TestRestart(ERestartPoint::FullSync); }

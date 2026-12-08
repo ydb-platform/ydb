@@ -215,6 +215,10 @@ struct TReadSessionEvent {
             return Messages.size() + CompressedMessages.size();
         }
 
+        //! Number of logical messages in the event. A decompressed message is one logical message;
+        //! a message read with Decompress(false) is a batch and counts as GetLogicalMessageCount().
+        uint64_t GetLogicalMessagesCount() const;
+
         //! Get messages.
         std::vector<TMessage>& GetMessages() {
             CheckMessagesFilled(false);

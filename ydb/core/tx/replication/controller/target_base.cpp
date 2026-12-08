@@ -1,15 +1,13 @@
 #include "dst_alterer.h"
 #include "dst_creator.h"
 #include "dst_remover.h"
-#include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
-
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
 
@@ -18,6 +16,25 @@ using EDstState = TReplication::EDstState;
 using EStreamState = TReplication::EStreamState;
 
 namespace {
+
+// Under DONE a leaving schema-sync object only needs to know whether a destination at its path is ours.
+bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITarget& target) {
+    if (replication->GetDesiredState() != TReplication::EState::Done
+        || replication->GetState() == TReplication::EState::Removing || !IsSchemaSync(replication->GetConfig()))
+    {
+        return false;
+    }
+    const auto* table = target.GetKind() == ETargetKind::IndexTable ? replication->FindBaseTableTarget(target) : &target;
+    if (!table) {
+        return false;
+    }
+    for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+        if (object.TargetId == table->GetId()) {
+            return object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked;
+        }
+    }
+    return false;
+}
 
 bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
     if (replication->GetState() == TReplication::EState::Removing
@@ -108,7 +125,6 @@ void TTargetBase::SetDstState(const EDstState value) {
 
     if (DstState != EDstState::Creating) {
         Reset(DstCreator);
-        DstCreateCanceller = {};
     }
     if (DstState != EDstState::Ready) {
         Reset(WorkerRegistar);
@@ -129,7 +145,7 @@ const TPathId& TTargetBase::GetDstPathId() const {
 }
 
 bool TTargetBase::IsExpectedDstCreator(const TActorId& actorId) const {
-    return actorId && (actorId == DstCreator || actorId == DstCreateCanceller);
+    return DstCreator && DstCreator == actorId;
 }
 
 bool TTargetBase::IsExpectedDstAlterer(const TActorId& actorId) const {
@@ -259,22 +275,8 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         if (Kind == ETargetKind::Topic && Replication->GetDesiredState() == TReplication::EState::Paused) {
             break;
         }
-        if (!DstCreator && !Replication->GetYdbProxy() && IsSchemaSync(Replication->GetConfig())
-            && Replication->GetDesiredState() == TReplication::EState::Done
-            && Replication->GetState() != TReplication::EState::Removing)
-        {
-            // The creator must describe the source: fail the create, the removal it blocks goes on locally.
-            if (!DstCreateCanceller) {
-                YDB_LOG_WARN_CTX(ctx, "Dst create cancelled: DONE has no source connection",
-                    {"rid", Replication->GetId()},
-                    {"tid", Id},
-                    {"dstPath", GetDstPath()});
-                DstCreateCanceller = ctx.SelfID;
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvCreateDstResult(Replication->GetId(), Id,
-                    NKikimrScheme::StatusNotAvailable, "DONE has no source connection"));
-            }
-        } else if (!DstCreator) {
-            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+        if (!DstCreator) {
+            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, IsLeavingUnderDone(Replication, *this)));
         }
         break;
     case EDstState::Ready:
@@ -295,9 +297,10 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         if (Workers) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
+            const bool probeOnly = !DstPathId && IsLeavingUnderDone(Replication, *this);
             const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
-            if (canAttach) {
-                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+            if (canAttach || probeOnly) {
+                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
             } else if (!DstAlterer) {
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }
@@ -339,7 +342,6 @@ void TTargetBase::Shutdown(const TActorContext& ctx) {
             ctx.Send(actorId, new TEvents::TEvPoison());
         }
     }
-    DstCreateCanceller = {};
 }
 
 void TTargetBase::Reset(TActorId& id) {

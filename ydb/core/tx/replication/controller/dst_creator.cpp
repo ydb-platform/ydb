@@ -1382,7 +1382,8 @@ public:
             TTopicMirrorSettings&& topicMirror,
             const TString& streamName,
             const TString& streamPath,
-            bool strictOwnership = false)
+            bool strictOwnership = false,
+            bool probeOnly = false)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , YdbProxy(proxy)
@@ -1407,6 +1408,7 @@ public:
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
         , Database(database)
         , StrictOwnership(strictOwnership)
+        , ProbeOnly(probeOnly)
     {
     }
 
@@ -1414,6 +1416,10 @@ public:
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         if (!Database) {
             return Error(NKikimrScheme::StatusSchemeError, "Database name must not be empty");
+        }
+        if (ProbeOnly) {
+            // Only whether a create committed before a restart left our destination; the source is not needed.
+            return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
         AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
@@ -1534,6 +1540,7 @@ private:
     bool NeedToCheck = false;
     bool AssignOwner = false;
     const bool StrictOwnership;
+    const bool ProbeOnly;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
@@ -1600,7 +1607,7 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
+IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
 
@@ -1620,7 +1627,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()),
         target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig()));
+        IsSchemaSync(replication->GetConfig()), probeOnly);
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
@@ -1628,11 +1635,11 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
         ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
         EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
         TReplication::EState desiredState, bool switchover,
-        const TString& streamName, const TString& streamPath, bool strictOwnership)
+        const TString& streamName, const TString& streamPath, bool strictOwnership, bool probeOnly)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
         mode, consistency, database, initialScan, desiredState, switchover, {},
-        streamName, streamPath, strictOwnership);
+        streamName, streamPath, strictOwnership, probeOnly);
 }
 
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

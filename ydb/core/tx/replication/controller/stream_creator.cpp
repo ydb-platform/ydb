@@ -16,6 +16,7 @@
 #include <library/cpp/json/json_writer.h>
 
 #include <util/generic/size_literals.h>
+#include <util/generic/strbuf.h>
 #include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -158,6 +159,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         case ETopicOperation::CreateConsumer: {
             auto& consumer = settings.BeginAddConsumer(SrcConsumerName);
             if (Kind == TReplication::ETargetKind::Topic) {
+                if (!ConsumerReplicationId.empty()) {
+                    consumer.AddAttribute("_replication_id", ConsumerReplicationId);
+                }
                 consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
             }
@@ -205,6 +209,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         auto& result = ev->Get()->Result;
 
         if (TopicOperation == ETopicOperation::CreateConsumer && result.GetStatus() == NYdb::EStatus::ALREADY_EXISTS) {
+            if (!ConsumerReplicationId.empty()) {
+                return CheckConsumerExists();
+            }
             if (IsOwnedChangefeed()) {
                 // A previous attempt may have installed an ordinary or important
                 // consumer. Reconcile its protection before shortening retention.
@@ -278,8 +285,20 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
-            return consumer.GetConsumerName() == SrcConsumerName;
+            TStringBuf name(consumer.GetConsumerName());
+            name.SkipPrefix("shared/");
+            return name == SrcConsumerName;
         });
+
+        if (consumer != consumers.end() && !ConsumerReplicationId.empty()) {
+            const auto& attributes = consumer->GetAttributes();
+            const auto id = attributes.find("_replication_id");
+            if (id == attributes.end() || id->second != ConsumerReplicationId) {
+                NYdb::NIssue::TIssues issues;
+                issues.AddIssue("Consumer is owned by another replication or has no replication id");
+                return Reply(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+            }
+        }
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {
             if (consumer->GetImportant() != ConsumerImportant || consumer->GetAvailabilityPeriod() != ConsumerAvailabilityPeriod) {
@@ -402,6 +421,7 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_CREATOR;
     }
 
+<<<<<<< HEAD
     explicit TStreamCreator(
             const TActorId& parent,
             const TActorId& proxy,
@@ -434,6 +454,21 @@ public:
         , Changefeed(MakeChangefeed(streamName, retentionPeriod, resolvedTimestamps, NJson::TJsonMap{
             {"path", config->GetDstPath()},
             {"id", ToString(rid)},
+=======
+    explicit TStreamCreator(const TStreamCreatorSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind((*settings.Config)->GetKind())
+        , SrcPath((*settings.Config)->GetSrcPath())
+        , SrcStreamPath(settings.StreamPath)
+        , SrcConsumerName(settings.ConsumerName)
+        , ConsumerReplicationId(settings.ConsumerReplicationId)
+        , Changefeed(MakeChangefeed(settings.StreamName, settings.RetentionPeriod, settings.ResolvedTimestamps, NJson::TJsonMap{
+            {"path", (*settings.Config)->GetDstPath()},
+            {"id", ToString(ReplicationId)},
+>>>>>>> da89d58d62c (add replication id to consumer)
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
@@ -485,6 +520,7 @@ private:
     const TString SrcPath;
     const TString SrcStreamPath;
     const TString SrcConsumerName;
+    const TString ConsumerReplicationId;
     const NYdb::NTable::TChangefeedDescription Changefeed;
     const TDuration StreamRetentionPeriod;
     const TDuration ConsumerAvailabilityPeriod;
@@ -500,6 +536,10 @@ private:
 IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
+    // Use the persisted replication path and target ids; no separately stored id is needed.
+    const TString consumerReplicationId = target->GetKind() == TReplication::ETargetKind::Topic
+        ? replication->GetPathId().ToString() + ":" + ToString(target->GetId())
+        : TString();
 
     const auto& config = replication->GetConfig();
     const auto& consistency = config.GetConsistencySettings();
@@ -518,6 +558,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : config.GetAvailabilityPeriod().HasDuration() ? GetDuration(config.GetAvailabilityPeriod().GetDuration())
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
+<<<<<<< HEAD
     return CreateStreamCreator(ctx.SelfID, replication->GetYdbProxy(),
         replication->GetId(), target->GetId(),
         target->GetConfig(), target->GetStreamName(), target->GetStreamPath(), target->GetStreamConsumerName(),
@@ -526,6 +567,31 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
         consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         supportsKeyRangeAutopartitioning);
+=======
+    return CreateStreamCreator({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Config = target->GetConfig(),
+        .StreamName = target->GetStreamName(),
+        .StreamPath = target->GetStreamPath(),
+        .ConsumerName = target->GetStreamConsumerName(),
+        .RetentionPeriod = TDuration::Seconds(AppData()->ReplicationConfig.GetRetentionPeriodSeconds()),
+        .ResolvedTimestamps = resolvedTimestamps,
+        .SupportsTopicAutopartitioning = supportsTopicAutopartitioning,
+        .NeedCreate = needCreate,
+        .SchemaChanges = schemaChanges,
+        .InitialScan = initialScan,
+        .DescribeOnly = describeOnly,
+        .StreamRetentionPeriod = TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
+        .ConsumerAvailabilityPeriod = consumerAvailabilityPeriod,
+        .ConsumerImportant = consumerImportant,
+        .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
+        .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+        .ConsumerReplicationId = consumerReplicationId,
+    });
+>>>>>>> da89d58d62c (add replication id to consumer)
 }
 
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,

@@ -474,6 +474,8 @@ message TPQTabletConfig {
         optional string MonitoringProjectId = 22;
 
         optional bool ReplicateOffsets = 23 [default = true];
+        // Stable identity of the replication target that created this consumer.
+        optional string ReplicationId = 24;
     }
 
     repeated TConsumer Consumers = 37;

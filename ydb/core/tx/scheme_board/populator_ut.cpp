@@ -160,7 +160,7 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
 
         auto publishAndRead = [&](ui64 version, bool split) {
             auto msg = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-            msg->Record = GenerateDescribe("/Root/Table", pathId, version);
+            msg->Record = GenerateDescribe("/Root/Table", pathId, version, TDomainId(owner, 1));
             msg->Record.SetStatus(NKikimrScheme::StatusSuccess);
             msg->PreSerializedData = MakePartitionData(split, true);
             const TString serialized = SerializeDescribeSchemeResult(msg->PreSerializedData, msg->Record);

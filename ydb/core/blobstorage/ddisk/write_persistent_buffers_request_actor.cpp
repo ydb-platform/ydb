@@ -58,27 +58,21 @@ namespace NKikimr::NDDisk {
 
     void TWritePersistentBuffersRequestActor::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev) {
         const ui32 node = ev->Get()->NodeId;
+        auto it = Subscriptions.find(node);
+        if (it == Subscriptions.end()) {
+            return;
+        }
         // Interconnect echoes the last subscription cookie on session loss, or the write's own
         // cookie if the proxy dropped it. Part cookies increase in send order, so later writes
         // to the same node may still complete on a replacement session.
         const ui64 lastPartCookie = ev->Cookie;
-        auto subscription = SubscriptionCookieByNode.find(node);
-        if (subscription != SubscriptionCookieByNode.end() && subscription->second == lastPartCookie) {
-            SubscriptionCookieByNode.erase(subscription);
+        const auto& subscription = it->second;
+        while (!subscription.PendingParts.empty() && *subscription.PendingParts.begin() <= lastPartCookie) {
+            CompletePart(*subscription.PendingParts.begin(), NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
+                TStringBuilder() << "Node " << node << " disconnected", -1, -1);
         }
-        for (auto it = Inflights.begin(); it != Inflights.end(); ) {
-            auto current = it++;
-            for (auto& [partCookie, inflight] : current->second.Inflights) {
-                if (!inflight.Received && inflight.NodeId == node && partCookie <= lastPartCookie) {
-                    inflight.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
-                    inflight.ErrorReason = TStringBuilder() << "Node " << node << " disconnected";
-                    inflight.Received = true;
-                    current->second.Received++;
-                    auto cnt = InflightParts.erase(partCookie);
-                    Y_ABORT_UNLESS(cnt == 1);
-                }
-            }
-            CheckReply(current->first);
+        if (subscription.LastPartCookie == lastPartCookie) {
+            Subscriptions.erase(it);
         }
     }
 
@@ -131,6 +125,9 @@ namespace NKikimr::NDDisk {
         auto itInflight2 = i.Inflights.find(partCookie);
         Y_ABORT_UNLESS(itInflight2 != i.Inflights.end());
         auto& inflight = itInflight2->second;
+        if (auto node = Subscriptions.find(inflight.NodeId); node != Subscriptions.end()) {
+            node->second.PendingParts.erase(partCookie);
+        }
         inflight.Status = status;
         inflight.ErrorReason = std::move(errorReason);
         inflight.FreeSpace = freeSpace;
@@ -281,7 +278,9 @@ namespace NKikimr::NDDisk {
             const bool sent = TActivationContext::Send(std::move(h));
             const ui32 node = pbServiceId.NodeId();
             if (sent && node && node != SelfId().NodeId()) {
-                SubscriptionCookieByNode[node] = partCookie;
+                auto& subscription = Subscriptions[node];
+                subscription.LastPartCookie = partCookie;
+                subscription.PendingParts.emplace_hint(subscription.PendingParts.end(), partCookie);
             }
             auto [_, inserted2] = InflightParts.try_emplace(partCookie, cookie);
             Y_ABORT_UNLESS(inserted2);
@@ -335,7 +334,7 @@ namespace NKikimr::NDDisk {
             }
             ReplyAndFinish(cookie);
         }
-        for (const auto& [node, _] : SubscriptionCookieByNode) {
+        for (const auto& [node, _] : Subscriptions) {
             Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe());
         }
         TActor::PassAway();

@@ -69,41 +69,6 @@ public:
     }
 };
 
-<<<<<<< HEAD
-class TWaitTxs: public TWaitOnProposeTxSubscriberBase {
-    THashSet<ui64> TxIdsToWait;
-
-public:
-    TWaitTxs(const ui64 txId, const THashSet<ui64>&& txIdsToWait)
-        : TWaitOnProposeTxSubscriberBase(txId)
-        , TxIdsToWait(std::move(txIdsToWait))
-    {
-    }
-
-    std::set<NSubscriber::EEventType> GetEventTypes() const override {
-        return { NSubscriber::EEventType::TxCompleted };
-    }
-
-    bool IsFinished() const override {
-        return TxIdsToWait.empty();
-    }
-
-    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
-        AFL_VERIFY(ev->GetType() == NSubscriber::EEventType::TxCompleted);
-        const auto* evCompleted = static_cast<const NSubscriber::TEventTxCompleted*>(ev.get());
-        // Subscribers receive every TxCompleted on the shard. Wait set is a snapshot from propose
-        // time (GetTxs), so later/unrelated completions must be ignored — otherwise VERIFY fails
-        if (!TxIdsToWait.erase(evCompleted->GetTxId())) {
-            return;
-        }
-        YDB_LOG_DEBUG("",
-            {"completed", evCompleted->GetTxId()},
-            {"remained", JoinSeq(",", TxIdsToWait)});
-    }
-};
-
-=======
->>>>>>> 2cb0d09f9fd (multitable move has been fixed (#61753))
 TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecute(
     TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) {
     AFL_VERIFY(!WaitOnPropose);
@@ -201,15 +166,7 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
                     return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Cannot move a table that has tiering configured");
                 }
             }
-<<<<<<< HEAD
-            auto txIdsToWait = owner.GetProgressTxController().GetTxs();   //TODO #8650 Get transaction for moving pathId only
-            if (!txIdsToWait.empty()) {
-                AFL_VERIFY(!txIdsToWait.contains(GetTxId()))("tx_id", GetTxId())("tx_ids", JoinSeq(",", txIdsToWait));
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
-=======
             owner.GetOperationsManager().BreakUnplannedLocksForTable(owner, srcSchemeShardLocalPathId);
->>>>>>> 2cb0d09f9fd (multitable move has been fixed (#61753))
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
             break;
         }
@@ -344,14 +301,6 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
             AFL_VERIFY(owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false));
             AFL_VERIFY(!owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false));
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
-<<<<<<< HEAD
-            auto txIdsToWait = owner.GetProgressTxController().GetTxs();
-            AFL_VERIFY(txIdsToWait.erase(GetTxId()));
-            if (!txIdsToWait.empty()) {
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
-=======
->>>>>>> 2cb0d09f9fd (multitable move has been fixed (#61753))
         } break;
         case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {
             const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetSrcPathId());

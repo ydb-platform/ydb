@@ -245,13 +245,7 @@ TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompletin
 }
 
 void TTxController::OnTxCompleted(const ui64 txId) {
-<<<<<<< HEAD
     AFL_VERIFY(CompletingOperators.erase(txId))("tx_id", txId);
-    Owner.Subscribers->OnEvent(std::make_shared<NColumnShard::NSubscriber::TEventTxCompleted>(txId));
-=======
-    YDB_LOG_VERIFY(CompletingOperators.erase(txId),
-        {"txId", txId});
->>>>>>> 2cb0d09f9fd (multitable move has been fixed (#61753))
 }
 
 void TTxController::WriteTxOperatorInfo(NTabletFlatExecutor::TTransactionContext& txc, const ui64 txId, const TString& data) {

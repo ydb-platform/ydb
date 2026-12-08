@@ -8,7 +8,10 @@ inputs:
     description: Named build profile to use for compilation
     required: false
   build_preset:
-    description: Compatibility input for workflows predating build profiles
+    description: >-
+      Compatibility input for old workflows, including pull_request_target runs
+      that load this action from the PR checkout. Remove after those workflows
+      no longer call this action with build_preset.
     required: false
   run_tests:
     type: boolean
@@ -65,9 +68,9 @@ inputs:
     required: false
     description: "Pull request number (for workflow_call events)"
 outputs:
-  github_ci_name:
-    description: Stable GitHub CI name of the selected build profile
-    value: ${{ steps.profile.outputs.github_ci_name }}
+  legacy_build_preset:
+    description: Legacy build preset of the selected build profile
+    value: ${{ steps.profile.outputs.legacy_build_preset }}
 defaults:
   run:
     shell: bash
@@ -130,44 +133,44 @@ runs:
         s3_key_id: ${{ fromJSON( inputs.secs ).AWS_KEY_ID }}
         s3_key_secret: ${{ fromJSON( inputs.secs ).AWS_KEY_VALUE }}
         folder_prefix: ${{ env.folder_prefix }}
-        github_ci_name: ${{ steps.profile.outputs.github_ci_name }}
+        legacy_build_preset: ${{ steps.profile.outputs.legacy_build_preset }}
 
     - name: comment-build-start
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       env:
-        GITHUB_CI_NAME: ${{ steps.profile.outputs.github_ci_name }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         jobs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs"
         # Match the job name by its GitHub CI variant.
-        check_url=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: Bearer ${{github.token}}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$jobs_url" | jq --arg n "$GITHUB_CI_NAME" -r '.jobs[] | select(.name | contains($n)) | .html_url')
+        check_url=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: Bearer ${{github.token}}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$jobs_url" | jq --arg n "$LEGACY_BUILD_PRESET" -r '.jobs[] | select(.name | contains($n)) | .html_url')
 
-        platform_name="$(echo "$(uname -s)-$(uname -p)" | tr '[:upper:]' '[:lower:]')-$GITHUB_CI_NAME"
+        platform_name="$(echo "$(uname -s)-$(uname -p)" | tr '[:upper:]' '[:lower:]')-$LEGACY_BUILD_PRESET"
         echo "Pre-commit [check]($check_url) **$platform_name** for $(git rev-parse HEAD) has started." | .github/scripts/tests/comment-pr.py --rewrite
 
         curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
           https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
-          -d '{"state":"pending","description":"The check has been started","context":"build_${{steps.profile.outputs.github_ci_name}}"}'
+          -d '{"state":"pending","description":"The check has been started","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
 
         if [[ "${{inputs.run_tests}}" == "true" ]]; then
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
-            -d '{"state":"pending","description":"The check has been started","context":"test_${{steps.profile.outputs.github_ci_name}}"}'
+            -d '{"state":"pending","description":"The check has been started","context":"test_${{steps.profile.outputs.legacy_build_preset}}"}'
         fi
 
     - name: Resolve analytics job name
       shell: bash
       env:
         WORKFLOW_NAME: ${{ github.workflow }}
-        GITHUB_CI_NAME: ${{ steps.profile.outputs.github_ci_name }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         EVENT_NAME: ${{ github.event_name }}
         GITHUB_NUMERIC_JOB_ID: ${{ job.check_run_id }}
         GITHUB_TOKEN: ${{ github.token }}
         # Env values are not shell-parsed — safe for untrusted PR titles.
         PR_TITLE: ${{ github.event.pull_request.title || '' }}
       run: |
-        ANALYTICS_JOB_NAME=$(python3 .github/scripts/analytics/resolve_ci_job_name.py "$WORKFLOW_NAME" "$GITHUB_CI_NAME" "$EVENT_NAME")
+        ANALYTICS_JOB_NAME=$(python3 .github/scripts/analytics/resolve_ci_job_name.py "$WORKFLOW_NAME" "$LEGACY_BUILD_PRESET" "$EVENT_NAME")
         echo "ANALYTICS_JOB_NAME=$ANALYTICS_JOB_NAME" >> "$GITHUB_ENV"
         echo "PR_NUMBER=${{ github.event.number || inputs.pull_number }}" >> "$GITHUB_ENV"
         # Random delimiter so a hostile title cannot close the GITHUB_ENV block.
@@ -215,7 +218,7 @@ runs:
 
         echo "LAST_BUILD_RESULTS_REPORT=$PUBLIC_DIR/last_report.json" >> $GITHUB_ENV
         echo "SUMMARY_LINKS=$PUBLIC_DIR/summary_links.txt" >> $GITHUB_ENV
-        echo "GITHUB_CI_NAME=${{ steps.profile.outputs.github_ci_name }}" >> $GITHUB_ENV
+        echo "LEGACY_BUILD_PRESET=${{ steps.profile.outputs.legacy_build_preset }}" >> $GITHUB_ENV
         ANALYTICS_FILE=$TMP_DIR/analytics.jsonl
         export ANALYTICS_FILE
         echo "ANALYTICS_FILE=$ANALYTICS_FILE" >> $GITHUB_ENV
@@ -311,7 +314,7 @@ runs:
         TEST_RETRY_COUNT=${{ inputs.test_retry_count }}
         IS_TEST_RESULT_IGNORED=0
 
-        if [[ "$GITHUB_CI_NAME" == release-tsan || "$GITHUB_CI_NAME" == release-msan ]]; then
+        if [[ "$LEGACY_BUILD_PRESET" == release-tsan || "$LEGACY_BUILD_PRESET" == release-msan ]]; then
           if [ -z "$TEST_RETRY_COUNT" ]; then
             TEST_RETRY_COUNT=1
           fi
@@ -417,7 +420,7 @@ runs:
 
         export CI_YA_ATTEMPT=1
         analytics start prepare_ya_make
-        export MUTED_YA_FILE="$(python3 .github/scripts/tests/mute/mute_helper.py resolve-path --preset "${{ steps.profile.outputs.github_ci_name }}")"
+        export MUTED_YA_FILE="$(python3 .github/scripts/tests/mute/mute_helper.py resolve-path --preset "${{ steps.profile.outputs.legacy_build_preset }}")"
         echo "Mute list: MUTED_YA_FILE=$MUTED_YA_FILE"
 
         if [ ! -z "${{ fromJSON( inputs.vars ).REMOTE_CACHE_URL || '' }}" ]; then
@@ -689,7 +692,7 @@ runs:
               --summary_links "$SUMMARY_LINKS" \
               --public_dir "$PUBLIC_DIR" \
               --public_dir_url "$PUBLIC_DIR_URL" \
-              --build_preset "$GITHUB_CI_NAME" \
+              --build_preset "$LEGACY_BUILD_PRESET" \
               --branch "$BRANCH_NAME" \
               --status_report_file statusrep.txt \
               --is_retry $IS_RETRY \
@@ -748,7 +751,7 @@ runs:
             --test-results-file "${CURRENT_REPORT}" \
             --run-timestamp "${ATTEMPT_STARTED_AT}" \
             --commit "${ORIGINAL_HEAD}" \
-            --build-type "${GITHUB_CI_NAME}" \
+            --build-type "${LEGACY_BUILD_PRESET}" \
             --pull "${run_name}" \
             --job-name "${ANALYTICS_JOB_NAME}" \
             --job-id "${{ github.run_id }}" \
@@ -804,11 +807,11 @@ runs:
         if [ "${{ steps.build.outputs.status }}" == "failed" ]; then
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"failure","description":"The check has been failed","context":"build_${{steps.profile.outputs.github_ci_name}}"}'
+            -d '{"state":"failure","description":"The check has been failed","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
         else
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"success","description":"The check has been completed successfully","context":"build_${{steps.profile.outputs.github_ci_name}}"}'
+            -d '{"state":"success","description":"The check has been completed successfully","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
         fi
 
     - name: analyze tests results
@@ -826,7 +829,7 @@ runs:
           fi
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
               https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-              -d '{"state":"'$teststatus'","description":"'"$testmessage"'","context":"test_${{steps.profile.outputs.github_ci_name}}"}'
+              -d '{"state":"'$teststatus'","description":"'"$testmessage"'","context":"test_${{steps.profile.outputs.legacy_build_preset}}"}'
 
           if [[ $teststatus != "success" ]]; then
             echo "status=failed" >> $GITHUB_OUTPUT
@@ -901,7 +904,7 @@ runs:
       if: always() && steps.prepare_s3cmd.outcome == 'success'
       run: |
         set -x
-        export build_preset="${{ steps.profile.outputs.github_ci_name }}"
+        export build_preset="${{ steps.profile.outputs.legacy_build_preset }}"
         export commit_git_sha="$ORIGINAL_HEAD"
 
         python3 .github/scripts/send_build_stats.py
@@ -914,7 +917,7 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -x
-        export build_preset="${{ steps.profile.outputs.github_ci_name }}"
+        export build_preset="${{ steps.profile.outputs.legacy_build_preset }}"
         export branch_to_compare="$BRANCH_NAME"
         export yellow_treshold=102400
         export commit_git_sha="$ORIGINAL_HEAD"
@@ -944,7 +947,7 @@ runs:
       shell: bash
       if: cancelled() && steps.prepare_s3cmd.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
       env:
-        GITHUB_CI_NAME: ${{ steps.profile.outputs.github_ci_name }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         GITHUB_TOKEN: ${{ github.token }}
       run:  echo "Check cancelled" | .github/scripts/tests/comment-pr.py --color black
 

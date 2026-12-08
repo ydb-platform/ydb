@@ -16,9 +16,9 @@ inputs:
   folder_prefix:
     required: false
     description: "folder prefix"
-  github_ci_name:
+  legacy_build_preset:
     required: false
-    description: "Stable GitHub CI name, for example relwithdebinfo"
+    description: "Legacy build preset, for example relwithdebinfo"
 runs:
   using: "composite"
   steps:
@@ -48,23 +48,23 @@ runs:
 
     - name: export s3 path variables
       shell: bash
-      if: inputs.github_ci_name
+      if: inputs.legacy_build_preset
       env:
-        GITHUB_CI_NAME: ${{ inputs.github_ci_name }}
+        LEGACY_BUILD_PRESET: ${{ inputs.legacy_build_preset }}
       run: |
         folder="${{ runner.arch == 'X64' && 'x86-64' || runner.arch == 'ARM64' && 'arm64' || 'unknown' }}"
         
-        case "$GITHUB_CI_NAME" in
+        case "$LEGACY_BUILD_PRESET" in
           relwithdebinfo)
             ;;
           debug)
             folder+="-debug"
             ;;
           release*)
-            folder+="-${GITHUB_CI_NAME/release-/}"
+            folder+="-${LEGACY_BUILD_PRESET/release-/}"
             ;;
           *)
-            echo "Invalid GitHub CI name: $GITHUB_CI_NAME"
+            echo "Invalid GitHub CI name: $LEGACY_BUILD_PRESET"
             exit 1
             ;;
         esac

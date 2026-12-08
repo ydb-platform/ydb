@@ -114,7 +114,7 @@ jobs:
     name: Resolve comparison runner
     runs-on: ubuntu-latest
     outputs:
-      github_ci_name: ${{ steps.profile.outputs.github_ci_name }}
+      legacy_build_preset: ${{ steps.profile.outputs.legacy_build_preset }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -132,7 +132,7 @@ jobs:
   compare:
     needs: resolve_profile
     name: Compare performance (${{ inputs.ref || 'main' }} vs ${{ inputs.pull_number && format('PR {0}', inputs.pull_number) || 'current' }})
-    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.resolve_profile.outputs.github_ci_name }}" ]
+    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.resolve_profile.outputs.legacy_build_preset }}" ]
     timeout-minutes: 1200
     steps:
       - name: Resolve checkout ref
@@ -185,7 +185,11 @@ jobs:
             -H "Accept: application/vnd.github.raw+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/ydb/ci/build_profiles/build_profiles.py?ref=$GITHUB_WORKFLOW_SHA" \
             --output "$PROFILE_HELPER"
-          python3 "$PROFILE_HELPER" "$INPUT_BUILD_PROFILE" --output-dir "$PROFILE_DIR"
+          EXTRA_PROFILE_ARGS=()
+          if [[ "$INPUT_BUILD_PROFILE" == release ]]; then
+            EXTRA_PROFILE_ARGS=(-- -DDEBUGINFO_LINES_ONLY)
+          fi
+          python3 "$PROFILE_HELPER" "$INPUT_BUILD_PROFILE" --output-dir "$PROFILE_DIR" "${EXTRA_PROFILE_ARGS[@]}"
           echo "COMPARISON_PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
 
       - name: Build baseline ydbd
@@ -213,7 +217,7 @@ jobs:
       - name: Run performance comparison
         env:
           INPUT_DURATION: ${{ inputs.duration || '100' }}
-          GITHUB_CI_NAME: ${{ needs.resolve_profile.outputs.github_ci_name }}
+          LEGACY_BUILD_PRESET: ${{ needs.resolve_profile.outputs.legacy_build_preset }}
           INPUT_REF: ${{ inputs.ref || 'main' }}
           INPUT_WORKLOAD: ${{ inputs.workload || 'all' }}
           INPUT_INDEX_TYPE: ${{ inputs.index_type || '' }}
@@ -267,7 +271,7 @@ jobs:
           ./ya make "${PROFILE_ARGS[@]}" -tA --test-disable-timeout \
             ydb/tests/stress/compare_index_performance/tests \
             --test-param compare_duration="$INPUT_DURATION" \
-            --test-param compare_build_preset="$GITHUB_CI_NAME" \
+            --test-param compare_build_preset="$LEGACY_BUILD_PRESET" \
             --test-param compare_ref="$INPUT_REF" \
             --test-param compare_targets="$INPUT_TARGETS" \
             --test-param compare_workload="$INPUT_WORKLOAD" \
@@ -311,7 +315,7 @@ jobs:
         if: always() && inputs.pull_number != ''
         env:
           PR_NUMBER: ${{ inputs.pull_number }}
-          BUILD_PRESET: ${{ needs.resolve_profile.outputs.github_ci_name }}
+          BUILD_PRESET: ${{ needs.resolve_profile.outputs.legacy_build_preset }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           pip install PyGithub

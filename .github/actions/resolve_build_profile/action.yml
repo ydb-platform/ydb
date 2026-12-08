@@ -11,9 +11,9 @@ outputs:
   build_profile:
     description: Resolved build profile name
     value: ${{ steps.resolve.outputs.build_profile }}
-  github_ci_name:
-    description: Stable GitHub CI name
-    value: ${{ steps.resolve.outputs.github_ci_name }}
+  legacy_build_preset:
+    description: Legacy build preset
+    value: ${{ steps.resolve.outputs.legacy_build_preset }}
   snapshot:
     description: Path to the profile module in runner temp
     value: ${{ steps.resolve.outputs.snapshot }}
@@ -65,9 +65,9 @@ runs:
             profile = profiles["get_profile"](name)
             if profile is None:
                 raise ValueError(f"Unknown build profile: {name}")
-            github_ci_name = profile["github_ci_name"]
+            legacy_build_preset = profile["legacy_build_preset"]
             with open(os.environ["GITHUB_OUTPUT"], "a") as output_file:
-                output_file.write(f"snapshot={snapshot}\nbuild_profile={name}\ngithub_ci_name={github_ci_name}\n")
+                output_file.write(f"snapshot={snapshot}\nbuild_profile={name}\nlegacy_build_preset={legacy_build_preset}\n")
         except BaseException:
             shutil.rmtree(profile_dir)
             raise

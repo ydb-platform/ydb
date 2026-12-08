@@ -26,14 +26,14 @@ runs:
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       uses: ./.github/actions/resolve_build_profile
       with:
-        build_profile: ci-tests
+        build_profile: ci-coverage
 
     - name: Run coverage on base and PR
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_CI_NAME: profile
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         PROFILE_SNAPSHOT: ${{ steps.profile.outputs.snapshot }}
       run: |
         set -ex
@@ -42,7 +42,7 @@ runs:
         echo -n "${{ inputs.bazel_remote_password }}" > "$BAZEL_REMOTE_PASSWORD_FILE"
 
         profile_dir=$(mktemp -d)
-        python3 "$PROFILE_SNAPSHOT" ci-tests --output-dir "$profile_dir"
+        python3 "$PROFILE_SNAPSHOT" ci-coverage --output-dir "$profile_dir"
         mapfile -t coverage_profile < "$profile_dir/args"
         rm -f "$profile_dir"/{args,sanitize,reproduction-args}
         rmdir "$profile_dir"

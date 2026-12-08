@@ -142,6 +142,7 @@ class BuildProfilesTest(unittest.TestCase):
             'ci-tests-asan',
             'ci-tests-tsan',
             'ci-tests-msan',
+            'ci-coverage',
             'dev-cache-warm-debug',
             'dev-cache-warm-relwithdebinfo',
         )

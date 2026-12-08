@@ -61,12 +61,12 @@ jobs:
         s3_endpoint: ${{ vars.AWS_ENDPOINT }}
         s3_key_id: ${{ secrets.AWS_KEY_ID }}
         s3_key_secret: ${{ secrets.AWS_KEY_VALUE }}
-        github_ci_name: ${{ steps.build.outputs.github_ci_name }}
+        legacy_build_preset: ${{ steps.build.outputs.legacy_build_preset }}
     
     - name: Compare and publish result
       shell: bash
       env:
-        GITHUB_CI_NAME: ${{ steps.build.outputs.github_ci_name }}
+        LEGACY_BUILD_PRESET: ${{ steps.build.outputs.legacy_build_preset }}
       run: |
         set -xe
         cd ./ydb/tests/library/compatibility/configs
@@ -86,7 +86,7 @@ jobs:
                     exit 1
                 fi
             else
-                s3cmd get "s3://ydb-builds/$BRANCH/$GITHUB_CI_NAME/config-meta.json" "$BRANCH"
+                s3cmd get "s3://ydb-builds/$BRANCH/$LEGACY_BUILD_PRESET/config-meta.json" "$BRANCH"
             fi
             if [[ $BRANCH != prestable* ]]; then
                 BRANCH_LIST_NO_PRESTABLE+=($BRANCH)

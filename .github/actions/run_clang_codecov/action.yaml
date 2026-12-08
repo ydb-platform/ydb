@@ -109,7 +109,7 @@ runs:
         if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
           profile_helper="_trusted_coverage_ci/$profile_helper"
         fi
-        python3 -I "$profile_helper" ci-tests --ci-only --output-dir "$profile_dir"
+        python3 -I "$profile_helper" ci-coverage --ci-only --output-dir "$profile_dir" -- -DDEBUGINFO_LINES_ONLY
         mapfile -t coverage_profile < "$profile_dir/args"
         rm -f "$profile_dir"/{args,sanitize,reproduction-args}
         rmdir "$profile_dir"

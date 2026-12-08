@@ -50,7 +50,7 @@ def main():
     color = args.color
 
     run_number = int(os.environ.get("GITHUB_RUN_NUMBER", os.environ.get("GITHUB_RUN_ID", "0")))
-    build_preset = os.environ.get("GITHUB_CI_NAME") or os.environ["BUILD_PRESET"]
+    build_preset = os.environ.get("LEGACY_BUILD_PRESET") or os.environ["BUILD_PRESET"]
 
     gh = Github(auth=GithubAuth.Token(os.environ["GITHUB_TOKEN"]))
     

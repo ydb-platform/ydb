@@ -97,7 +97,7 @@ WHERE run_id = 123 AND name = "compile";
 | `branch` | `$BRANCH_NAME` / `$GITHUB_BASE_REF` / event | `main` |
 | `commit` | `$ORIGINAL_HEAD` / `$GITHUB_SHA` | `abc…` |
 | `pr_number` | `$PR_NUMBER` или event | `54142` |
-| `build_preset` | `$BUILD_PRESET` | `relwithdebinfo` |
+| `build_preset` | `$LEGACY_BUILD_PRESET` | `relwithdebinfo` |
 | `run_url` | репозиторий + `run_id` | `https://github.com/…/actions/runs/123` |
 | `span_id` | collector | id этой строки (случайный hex) |
 | `labels.parent_span_id` | обёртка | `job-456` (у самой строки job не ставится) |

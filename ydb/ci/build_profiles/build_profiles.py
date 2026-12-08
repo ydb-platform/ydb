@@ -15,66 +15,56 @@ PROFILE_PATH = Path("ydb/ci/build_profiles/build_profiles.py")
 
 class BuildProfile(TypedDict):
     args: tuple[str, ...]
-    github_ci_name: str
+    legacy_build_preset: str
 
 
 # Keep these as literals so Arcadia can read profiles from PRs without importing them.
 _PROFILES: dict[str, BuildProfile] = {
     'release': {
-        "github_ci_name": 'release',
-        "args": (
-            '--build=release',
-            '--thinlto',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-        ),
+        "legacy_build_preset": 'release',
+        "args": ('--build=release',),
     },
     'ci-tests': {
-        "github_ci_name": 'relwithdebinfo',
+        "legacy_build_preset": 'relwithdebinfo',
         "args": (
             '--build=relwithdebinfo',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+            '-DDEBUGINFO_LINES_ONLY',
         ),
     },
     'ci-tests-asan': {
-        "github_ci_name": 'release-asan',
+        "legacy_build_preset": 'release-asan',
         "args": (
             '--build=release',
             '--sanitize=address',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+            '-DDEBUGINFO_LINES_ONLY',
         ),
     },
     'ci-tests-tsan': {
-        "github_ci_name": 'release-tsan',
+        "legacy_build_preset": 'release-tsan',
         "args": (
             '--build=release',
             '--sanitize=thread',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+            '-DDEBUGINFO_LINES_ONLY',
         ),
     },
     'ci-tests-msan': {
-        "github_ci_name": 'release-msan',
+        "legacy_build_preset": 'release-msan',
         "args": (
             '--build=release',
             '--sanitize=memory',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+            '-DDEBUGINFO_LINES_ONLY',
         ),
     },
     'dev-cache-warm-relwithdebinfo': {
-        "github_ci_name": 'relwithdebinfo',
+        "legacy_build_preset": 'relwithdebinfo',
         "args": ('--build=relwithdebinfo',),
     },
+    'ci-coverage': {
+        "legacy_build_preset": 'profile',
+        "args": ('--build=profile',),
+    },
     'dev-cache-warm-debug': {
-        "github_ci_name": 'debug',
+        "legacy_build_preset": 'debug',
         "args": ('--build=debug',),
     },
 }
@@ -138,7 +128,7 @@ def profile_for_preset(preset: str) -> str:
         "release-tsan": "ci-tests-tsan",
         "release-msan": "ci-tests-msan",
         "debug": "dev-cache-warm-debug",
-        "profile": "release",
+        "profile": "ci-coverage",
     }.get(preset, preset)
 
 

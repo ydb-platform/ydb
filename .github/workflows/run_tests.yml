@@ -112,7 +112,7 @@ jobs:
     outputs:
       branch_array: ${{ steps.set-branches.outputs.branch_array }}
       build_profile: ${{ steps.profile.outputs.build_profile }}
-      github_ci_name: ${{ steps.profile.outputs.github_ci_name }}
+      legacy_build_preset: ${{ steps.profile.outputs.legacy_build_preset }}
       branch_name_map: ${{ steps.set-branches.outputs.branch_name_map }}
       pr_number_map: ${{ steps.set-branches.outputs.pr_number_map }}
     steps:
@@ -256,7 +256,7 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
-          GITHUB_CI_NAME: ${{ steps.profile.outputs.github_ci_name }}
+          LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
           GITHUB_TOKEN: ${{ github.token }}
           TEST_SIZE: ${{ inputs.test_size }}
           BUILD_TARGET: ${{ inputs.test_targets }}
@@ -291,9 +291,9 @@ jobs:
 
   run_tests:
     needs: prepare
-    name: ${{ matrix.branch }}:${{ needs.prepare.outputs.github_ci_name }}
+    name: ${{ matrix.branch }}:${{ needs.prepare.outputs.legacy_build_preset }}
     timeout-minutes: 1200
-    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.prepare.outputs.github_ci_name }}" ]
+    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.prepare.outputs.legacy_build_preset }}" ]
     strategy:
       fail-fast: false
       matrix:

@@ -8,9 +8,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_profile: [dev-cache-warm-debug, dev-cache-warm-relwithdebinfo]
-    runs-on: [ self-hosted, auto-provisioned, build-preset-relwithdebinfo ]
-    name: Warm cache with ${{ matrix.build_profile }} on main
+        include:
+          - build_profile: release
+            legacy_build_preset: release
+          - build_profile: dev-cache-warm-relwithdebinfo
+            legacy_build_preset: relwithdebinfo
+    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ matrix.legacy_build_preset }}" ]
+    name: Build and test ${{ matrix.legacy_build_preset }} on main
     steps:
     - name: Checkout
       uses: actions/checkout@v5

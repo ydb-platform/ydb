@@ -58,23 +58,9 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
     const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
-    const auto& metricsTopic = partitionStream.GetMetricsTopic();
-    // A handler can receive an event whose data decompressed to nothing; its accessors abort.
-    if (!metricsTopic || !event.GetMessagesCount()) {
-        return;
+    if (const auto& metricsTopic = partitionStream.GetMetricsTopic()) {
+        metricsTopic->DeliveredMessages.Add(event.GetLogicalMessagesCount());
     }
-
-    ui64 count = 0;
-    if (event.HasCompressedMessages()) {
-        for (const auto& message : event.GetCompressedMessages()) {
-            count += message.GetLogicalMessageCount();
-        }
-    } else {
-        for (const auto& message : event.GetMessages()) {
-            count += message.GetLogicalMessageCount();
-        }
-    }
-    metricsTopic->DeliveredMessages.Add(count);
 }
 
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
@@ -1459,7 +1445,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         i64 firstOffset = std::numeric_limits<i64>::max();
         i64 currentOffset = std::numeric_limits<i64>::max();
         i64 desiredOffset = partitionStream->GetFirstNotReadOffset();
-        ui64 receivedMessages = 0;
         for (const auto& batch : partitionData.batches()) {
             // Validate messages.
             for (const auto& messageData : batch.message_data()) {
@@ -1472,7 +1457,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                 *Settings.Counters_->BytesInflightTotal += messageSize;
                 *Settings.Counters_->BytesInflightCompressed += messageSize;
                 *Settings.Counters_->MessagesInflight += logicalMessageCount;
-                receivedMessages += logicalMessageCount;
 
                 // Deliver control payloads to the client without making their dummy
                 // offset part of the read position or the ranges awaiting a commit.
@@ -1504,9 +1488,6 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             return;
         }
         partitionStream->SetFirstNotReadOffset(desiredOffset);
-        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
-            metricsTopic->ReceivedMessages.Add(receivedMessages);
-        }
 
         const ui64 committedOffset = partitionStream->GetMaxCommittedOffset();
         auto decompressionInfo = std::make_shared<TDataDecompressionInfo<false>>(std::move(partitionData),
@@ -1518,6 +1499,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
         Y_ABORT_UNLESS(decompressionInfo);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+            metricsTopic->ReceivedMessages.Add(static_cast<ui64>(decompressionInfo->GetMessagesInflight()));
+        }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
                                                        partitionStream,

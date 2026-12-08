@@ -28,10 +28,7 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "cacheMode";
 }
 
-// NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
-// callback adapter is private to the JSON library. This local bridge lets
-// replication parse CDC doubles exactly while retaining the existing schema
-// validation callbacks.
+// Feed the CDC record directly from its string buffer to the schema validation callbacks.
 class TRapidJsonCallbacks {
 public:
     explicit TRapidJsonCallbacks(NJson::TJsonCallbacks& callbacks)

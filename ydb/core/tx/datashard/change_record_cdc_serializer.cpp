@@ -120,15 +120,15 @@ class TJsonSerializer: public TBaseSerializer {
 
 protected:
     static NJson::TJsonValue StringToJson(TStringBuf in) {
+        NJson::TJsonReaderConfig config;
+        config.UseFullPrecision = true;
         NJson::TJsonValue result;
-        Y_ENSURE(NJson::ReadJsonTree(in, &result));
+        Y_ENSURE(NJson::ReadJsonTree(in, &config, &result));
         return result;
     }
 
     static NJson::TJsonValue BinaryJsonToJson(TStringBuf in) {
-        auto config = NFormats::DefaultJsonWriterConfig();
-        config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
-        return StringToJson(NBinaryJson::SerializeToJson(in, config));
+        return StringToJson(NBinaryJson::SerializeToJson(in, NFormats::DefaultJsonWriterConfig()));
     }
 
     static NJson::TJsonValue YsonToJson(TStringBuf in) {

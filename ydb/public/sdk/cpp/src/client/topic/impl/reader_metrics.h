@@ -219,7 +219,7 @@ public:
     }
 
 private:
-    friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused
+    friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused, GetExporter()
 
     using EPass = NObservability::TMetricExporter::EPass;
 

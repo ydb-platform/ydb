@@ -4,7 +4,6 @@
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <algorithm>
-#include <iterator>
 #include <string>
 
 namespace NYdb::inline Dev::NTopic {
@@ -13,12 +12,17 @@ namespace NObs = NObservability;
 
 TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     : TNode(owner)
+    , SeriesClaim(owner.GetExporter().ClaimSeries(owner.Labels))
 {
     Enlist();
 }
 
+TReaderBufferMetrics::~TReaderBufferMetrics() {
+    Owner.GetExporter().ReleaseSeries(Owner.Labels, SeriesClaim);
+}
+
 void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
-    std::vector<std::uint64_t> blobEnds) noexcept
+    std::vector<const void*> kafkaBatches) noexcept
 {
     if (!count) {
         return;
@@ -30,14 +34,9 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
             if (!inserted) {
                 return;
             }
-            // Plain reads arrive in time order. Direct Read responses of different subsessions can be handed over
-            // out of order, so walk back over the few newer ones.
-            auto position = Receipts_.end();
-            while (position != Receipts_.begin() && std::prev(position)->ReceivedAt > receivedAt) {
-                --position;
-            }
             try {
-                receipt->second = Receipts_.insert(position, TReceipt{count, receivedAt, std::move(blobEnds), 0});
+                // Direct Read responses of different subsessions can be handed over out of their receipt order.
+                receipt->second = Receipts_.emplace(receivedAt, TReceipt{count, std::move(kafkaBatches)});
             } catch (...) {
                 ByResponse_.erase(receipt);
                 throw;
@@ -54,7 +53,7 @@ void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TC
 }
 
 bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept {
-    auto& remaining = receipt->second->Remaining;
+    auto& remaining = receipt->second->second.Remaining;
     const auto taken = std::min(records, remaining);
     remaining -= taken;
     Count_ -= taken;
@@ -64,48 +63,33 @@ bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std
     return taken != 0;
 }
 
-std::uint64_t TReaderBufferMetrics::AnnouncedRecords(int codec, const std::string& blob) noexcept {
-    if (codec != Ydb::Topic::CODEC_KAFKA_BATCH || blob.size() <= 16) {
-        return 1;
-    }
-    if (static_cast<std::uint8_t>(blob[16]) < 2) {
-        // A legacy batch (magic 0 or 1) has no record count in its header: the library walks its records.
-        try {
-            const auto header = NKafka::ReadKafkaBatchHeader(blob);
-            return header ? static_cast<std::uint64_t>(header->RecordsCount) : 1;
-        } catch (...) {
-            return 1; // out of memory
-        }
-    }
-    // A v2 batch starts with BaseOffset (8 bytes) and BatchLength (4); the 49 bytes from PartitionLeaderEpoch to
-    // RecordsCount follow, with Magic at 16 and RecordsCount at 57. They are read in place, on the terms on which
-    // ReadKafkaBatchHeader reads RecordsCount.
-    if (blob.size() < 61) {
-        return 1;
-    }
-    const auto int32 = [&blob](std::size_t at) {
-        std::uint32_t value = 0;
-        for (std::size_t i = at; i < at + 4; ++i) {
-            value = value << 8 | std::uint32_t{static_cast<std::uint8_t>(blob[i])};
-        }
-        return static_cast<std::int32_t>(value);
-    };
-    const auto length = int32(8);
-    const auto records = int32(57);
-    return length >= 49 && static_cast<std::size_t>(length) <= blob.size() - 12 && records >= 0
-        ? static_cast<std::uint64_t>(records) : 1;
-}
-
 void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const std::string& blob) noexcept {
-    const auto announced = AnnouncedRecords(codec, blob);
-    if (announced <= 1) {
-        return; // the receipt counted this blob as at most the one message that carries the error
+    // The receipt counted the records the blob's header announced, as GetReadMessageCount does.
+    std::uint64_t announced = 1;
+    if (codec == Ydb::Topic::CODEC_KAFKA_BATCH) {
+        try {
+            if (const auto records = NKafka::ReadKafkaBatchRecordsCount(blob)) {
+                announced = static_cast<std::uint64_t>(*records);
+            }
+        } catch (...) {
+            return; // out of memory reading a legacy batch: the rest leaves with the response object
+        }
+    }
+    if (announced == 1) {
+        return;
     }
     bool changed = false;
     {
         std::lock_guard guard(Lock_);
         if (const auto receipt = ByResponse_.find(response); receipt != ByResponse_.end()) {
-            changed = TakeLocked(receipt, announced - 1);
+            if (announced) {
+                changed = TakeLocked(receipt, announced - 1);
+            } else {
+                // The message that carries the error was not counted; its delivery takes it, not a sibling's count.
+                ++receipt->second->second.Remaining;
+                ++Count_;
+                changed = true;
+            }
         }
     }
     if (changed) {
@@ -120,7 +104,7 @@ void TReaderBufferMetrics::Release(const void* response) noexcept {
         if (receipt == ByResponse_.end()) {
             return;
         }
-        Count_ -= receipt->second->Remaining;
+        Count_ -= receipt->second->second.Remaining;
         Erase(receipt);
     }
     MarkDirty();
@@ -131,7 +115,7 @@ void TReaderBufferMetrics::Erase(TReceiptsByResponse::iterator receipt) noexcept
     Receipts_.erase(receipt->second);
     ByResponse_.erase(receipt);
     if (oldest) {
-        Oldest_->store(Receipts_.empty() ? TClock::time_point::max() : Receipts_.front().ReceivedAt);
+        Oldest_->store(Receipts_.empty() ? TClock::time_point::max() : Receipts_.begin()->first);
     }
 }
 
@@ -205,25 +189,40 @@ bool TReaderBufferMetrics::Export(size_t& budget, bool final) {
 bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::string_view name,
     std::string_view description, std::string_view unit, size_t& budget, bool final)
 {
-    // A final pass brings a published series back to zero; a series that never had a point stays absent.
-    if (gauge.Refused || gauge.Published == value || (final && !gauge.Published)) {
+    // A final pass brings a series back to zero; one that was never sent stays absent. Once a successor with the
+    // same labels exists, it publishes these series, and what is left here would only write over its values.
+    if (gauge.Refused || gauge.Published == value || (final && !gauge.Sent)
+        || !Owner.GetExporter().OwnsSeries(Owner.Labels, SeriesClaim))
+    {
         return true;
+    }
+    if (!gauge.Instrument) {
+        if (!budget) {
+            return false;
+        }
+        --budget;
+        try {
+            gauge.Instrument = Owner.Registry->Gauge(std::string(name), Owner.Labels, std::string(description), std::string(unit));
+        } catch (...) {
+            MarkDirty(); // retried next cycle
+            return false;
+        }
+        if (!gauge.Instrument) {
+            gauge.Refused = true; // null: the registry does not provide this gauge
+            return true;
+        }
     }
     if (!budget) {
         return false;
     }
     --budget;
+    // A Set that throws may have written: until one returns, the next pass sends the current value again.
+    gauge.Sent = true;
+    gauge.Published.reset();
     try {
-        if (!gauge.Instrument) {
-            gauge.Instrument = Owner.Registry->Gauge(std::string(name), Owner.Labels, std::string(description), std::string(unit));
-            if (!gauge.Instrument) {
-                gauge.Refused = true; // null: the registry does not provide this gauge
-                return true;
-            }
-        }
         gauge.Instrument->Set(static_cast<double>(value));
     } catch (...) {
-        MarkDirty(); // Set is absolute, so repeating it next cycle cannot count twice
+        MarkDirty(); // Set is absolute, so sending it again cannot count twice
         return false;
     }
     gauge.Published = value;

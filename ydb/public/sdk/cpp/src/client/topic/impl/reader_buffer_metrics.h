@@ -9,13 +9,15 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <list>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace NYdb::inline Dev::NTopic {
@@ -26,18 +28,20 @@ public:
     using TClock = std::chrono::steady_clock;
 
     explicit TReaderBufferMetrics(TReaderMetrics& owner);
+    ~TReaderBufferMetrics() override;
 
     // Reader threads, under the session lock, before the decompression of `info` (a TDataDecompressionInfo<false>)
     // is planned. `receivedAt` is the receipt time of the whole response.
     template <class TInfo>
     void Receive(const TInfo& info, TClock::time_point receivedAt) noexcept;
-    // `response` identifies one partition's data of a response by its address. `blobEnds[i]` is the number of
-    // logical messages in its first i blobs; it is set only for data delivered compressed that holds Kafka batches.
+    // `response` identifies one partition's data of a response by its address. `kafkaBatches` identifies the Kafka
+    // batches of data delivered compressed by the addresses of their message meta, sorted.
     void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
-        std::vector<std::uint64_t> blobEnds = {}) noexcept;
+        std::vector<const void*> kafkaBatches = {}) noexcept;
     // Once per handled event or GetEvent(s) call; under at most the partition lock (inline handlers executor).
-    template <class TAccumulator>
-    void ReleaseDelivered(const TAccumulator& accumulator) noexcept;
+    // `forEachEvent(release)` calls `release` with each data event that took the accumulator's messages.
+    template <class TAccumulator, class TForEachEvent>
+    void ReleaseDelivered(const TAccumulator& accumulator, const TForEachEvent& forEachEvent) noexcept;
     // Decompression thread: a blob of `codec` failed to decompress and is delivered as one message.
     void DropUndecoded(const void* response, int codec, const std::string& blob) noexcept;
     // Any thread: the response object is destroyed.
@@ -50,23 +54,19 @@ public:
 private:
     struct TReceipt {
         std::uint64_t Remaining;
-        TClock::time_point ReceivedAt;
-        std::vector<std::uint64_t> BlobEnds;
-        std::size_t BlobsTaken = 0;
+        std::vector<const void*> KafkaBatches;
     };
-    using TReceipts = std::list<TReceipt>;
+    using TReceipts = std::multimap<TClock::time_point, TReceipt>; // by receipt time, so the first is the oldest
     using TReceiptsByResponse = std::unordered_map<const void*, TReceipts::iterator>;
 
     // An up-down series, published with absolute values. Export thread only.
     struct TGauge {
         std::shared_ptr<NMetrics::IGauge> Instrument;
-        std::optional<std::int64_t> Published; // nullopt: the series has no point yet
+        std::optional<std::int64_t> Published; // nullopt: no value is known to be in the registry
+        bool Sent = false; // a Set was called, so the series may have a point
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
 
-    // The records the receipt counted for one blob, as GetReadMessageCount does. A v2 Kafka batch is read without the
-    // copy of the blob that NKafka::ReadKafkaBatchHeader makes; only a legacy one (magic 0 or 1) goes through it.
-    static std::uint64_t AnnouncedRecords(int codec, const std::string& blob) noexcept;
     bool TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept;
     void Erase(TReceiptsByResponse::iterator receipt) noexcept;
     bool Export(size_t& budget, bool final) override;
@@ -75,8 +75,10 @@ private:
         std::string_view unit, size_t& budget, bool final);
     bool ExportAgeGauge(size_t& budget, bool final);
 
+    const std::uint64_t SeriesClaim;
+
     std::mutex Lock_; // never held across a registry call or MarkDirty()
-    TReceipts Receipts_; // ordered by receipt time, so the front is the oldest
+    TReceipts Receipts_;
     TReceiptsByResponse ByResponse_;
     std::uint64_t Count_ = 0;
     std::optional<size_t> Generation_;
@@ -94,30 +96,29 @@ private:
 
 template <class TInfo>
 void TReaderBufferMetrics::Receive(const TInfo& info, TClock::time_point receivedAt) noexcept {
-    std::vector<std::uint64_t> blobEnds;
+    std::vector<const void*> kafkaBatches;
     if (!info.GetDoDecompress()) {
+        // Each blob has a message meta object of its own, which its delivered message keeps.
         const auto& batches = info.GetServerMessage().batches();
-        const bool kafka = std::any_of(batches.begin(), batches.end(), [](const auto& batch) {
-            return batch.codec() == Ydb::Topic::CODEC_KAFKA_BATCH;
-        });
-        if (kafka) {
-            try {
-                blobEnds.push_back(0);
-                for (const auto& batch : batches) {
-                    for (const auto& message : batch.message_data()) {
-                        blobEnds.push_back(blobEnds.back() + AnnouncedRecords(batch.codec(), message.data()));
+        try {
+            for (int batch = 0; batch < batches.size(); ++batch) {
+                if (batches[batch].codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
+                    for (int message = 0; message < batches[batch].message_data_size(); ++message) {
+                        kafkaBatches.push_back(info.GetMessageMeta(
+                            static_cast<std::size_t>(batch), static_cast<std::size_t>(message)).Get());
                     }
                 }
-            } catch (...) {
-                return; // out of memory: this response stays out of the metric
             }
+        } catch (...) {
+            return; // out of memory: this response stays out of the metric
         }
+        std::sort(kafkaBatches.begin(), kafkaBatches.end(), std::less<>());
     }
-    Receive(&info, static_cast<std::uint64_t>(info.GetMessagesInflight()), receivedAt, std::move(blobEnds));
+    Receive(&info, static_cast<std::uint64_t>(info.GetMessagesInflight()), receivedAt, std::move(kafkaBatches));
 }
 
-template <class TAccumulator>
-void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator) noexcept {
+template <class TAccumulator, class TForEachEvent>
+void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator, const TForEachEvent& forEachEvent) noexcept {
     bool changed = false;
     {
         std::lock_guard guard(Lock_);
@@ -126,12 +127,21 @@ void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator) noe
             if (receipt == ByResponse_.end()) {
                 continue; // cleared by an abort, or never counted
             }
-            auto& entry = *receipt->second;
+            // MessagesCount counts a Kafka batch delivered compressed as one message. Each batch this delivery took
+            // weighs its own logical count, whatever the order in which deliveries of one response are released.
             std::uint64_t records = counter.MessagesCount;
-            if (!entry.BlobEnds.empty()) { // delivered compressed: MessagesCount counts blobs
-                const auto blobs = std::min<std::size_t>(entry.BlobsTaken + counter.MessagesCount, entry.BlobEnds.size() - 1);
-                records = entry.BlobEnds[blobs] - entry.BlobEnds[entry.BlobsTaken];
-                entry.BlobsTaken = blobs;
+            if (const auto& batches = receipt->second->second.KafkaBatches; !batches.empty()) {
+                forEachEvent([&](const TReadSessionEvent::TDataReceivedEvent& event) {
+                    if (!event.HasCompressedMessages()) {
+                        return;
+                    }
+                    for (const auto& message : event.GetCompressedMessages()) {
+                        const void* const meta = message.GetMessageMeta().Get();
+                        if (std::binary_search(batches.begin(), batches.end(), meta, std::less<>())) {
+                            records = records + message.GetLogicalMessageCount() - 1;
+                        }
+                    }
+                });
             }
             changed = TakeLocked(receipt, records) || changed;
         }
@@ -144,11 +154,13 @@ void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator) noe
 // Delivery points of the read session (read_session_impl.ipp): the responses an event took leave the buffer of
 // its reader once per delivered event.
 
-template <class TStreamPtr, class TAccumulator>
-void ReleaseLocalBufferOf(const TStreamPtr& stream, const TAccumulator& accumulator) noexcept {
+template <class TStreamPtr, class TAccumulator, class TForEachEvent>
+void ReleaseLocalBufferOf(const TStreamPtr& stream, const TAccumulator& accumulator,
+    const TForEachEvent& forEachEvent) noexcept
+{
     if (stream && !accumulator.GetCounters().empty()) {
         if (const auto& topic = stream->GetMetricsTopic()) {
-            topic->GetBufferMetrics().ReleaseDelivered(accumulator);
+            topic->GetBufferMetrics().ReleaseDelivered(accumulator, forEachEvent);
         }
     }
 }
@@ -157,7 +169,15 @@ void ReleaseLocalBufferOf(const TStreamPtr& stream, const TAccumulator& accumula
 // header cannot name it.
 template <class TStream, class TEvent, class TAccumulator>
 void ReleaseHandledBuffer(const TEvent& event, const TAccumulator& accumulator) noexcept {
-    ReleaseLocalBufferOf(&static_cast<const TStream&>(*event.GetPartitionSession()), accumulator);
+    ReleaseLocalBufferOf(&static_cast<const TStream&>(*event.GetPartitionSession()), accumulator,
+        [&event](const auto& release) { release(event); });
+}
+
+template <class TEventInfo, class TRelease>
+void ReleaseDataEvent(const TEventInfo& info, const TRelease& release) {
+    if (const auto* data = info.Event ? std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*info.Event) : nullptr) {
+        release(*data);
+    }
 }
 
 // GetEvent and GetEvents, after the events queue lock is released. Every partition stream of one events queue
@@ -165,7 +185,8 @@ void ReleaseHandledBuffer(const TEvent& event, const TAccumulator& accumulator) 
 template <class TEventInfo, class TAccumulator>
 void ReleaseLocalBuffer(const std::optional<TEventInfo>& info, const TAccumulator& accumulator) noexcept {
     if (info) {
-        ReleaseLocalBufferOf(info->PartitionStream, accumulator);
+        ReleaseLocalBufferOf(info->PartitionStream, accumulator,
+            [&info](const auto& release) { ReleaseDataEvent(*info, release); });
     }
 }
 
@@ -173,7 +194,11 @@ template <class TEventInfo, class TAccumulator>
 void ReleaseLocalBuffer(const std::vector<TEventInfo>& infos, const TAccumulator& accumulator) noexcept {
     // Only the session-closed event, which is always last, has no partition stream.
     if (!infos.empty()) {
-        ReleaseLocalBufferOf(infos.front().PartitionStream, accumulator);
+        ReleaseLocalBufferOf(infos.front().PartitionStream, accumulator, [&infos](const auto& release) {
+            for (const auto& info : infos) {
+                ReleaseDataEvent(info, release);
+            }
+        });
     }
 }
 

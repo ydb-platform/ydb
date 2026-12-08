@@ -93,6 +93,25 @@ void TMetricExporter::Stop() noexcept {
     }
 }
 
+std::uint64_t TMetricExporter::ClaimSeries(const NMetrics::TLabels& labels) {
+    std::lock_guard guard(SeriesLock);
+    SeriesOwners.insert_or_assign(labels, ++LastClaim);
+    return LastClaim;
+}
+
+bool TMetricExporter::OwnsSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
+    std::lock_guard guard(SeriesLock);
+    const auto owner = SeriesOwners.find(labels);
+    return owner == SeriesOwners.end() || owner->second == generation;
+}
+
+void TMetricExporter::ReleaseSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
+    std::lock_guard guard(SeriesLock);
+    if (const auto owner = SeriesOwners.find(labels); owner != SeriesOwners.end() && owner->second == generation) {
+        SeriesOwners.erase(owner);
+    }
+}
+
 void TMetricExporter::Push(TQueue& queue, TSource& source) noexcept {
     source.Next = nullptr;
     (queue.Tail ? queue.Tail->Next : queue.Head) = &source;

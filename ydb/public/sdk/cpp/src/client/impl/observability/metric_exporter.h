@@ -1,11 +1,14 @@
 #pragma once
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -50,6 +53,10 @@ public:
 
         bool IsRetired() const noexcept {
             return Retired.load();
+        }
+
+        TMetricExporter& GetExporter() const noexcept {
+            return *Exporter;
         }
 
     private:
@@ -99,6 +106,14 @@ public:
     // and nothing is exported.
     void Stop() noexcept;
 
+    // Any thread. The series of one label set belong to the source that claimed them last, so a source does not write
+    // over the values a successor on this exporter publishes. Returns the generation of the claim.
+    std::uint64_t ClaimSeries(const NMetrics::TLabels& labels);
+    // True unless a newer claim owns the series.
+    bool OwnsSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
+    // Drops the claim if it is still the newest one.
+    void ReleaseSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
+
 private:
     struct TQueue {
         TSource* Head = nullptr;
@@ -134,6 +149,10 @@ private:
 
     std::mutex JoinMutex; // serializes Stop() callers around the join
     std::thread Thread;
+
+    std::mutex SeriesLock; // leaf
+    std::map<NMetrics::TLabels, std::uint64_t> SeriesOwners; // under SeriesLock: the newest claim per label set
+    std::uint64_t LastClaim = 0; // under SeriesLock
 };
 
 } // namespace NYdb::NObservability

@@ -1232,6 +1232,7 @@ void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::s
     reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, batch}, {Ydb::Topic::CODEC_RAW, records, "message"}}));
     UNIT_ASSERT(WaitBuffered(reader, records + 1));
     decompression->RunAllTasks();
+    UNIT_ASSERT(WaitBuffered(reader, 2));
 
     const auto error = reader.Events->GetEvent(false, 1);
     UNIT_ASSERT(error);
@@ -1239,7 +1240,26 @@ void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::s
     UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
     UNIT_ASSERT(messages.front().HasException());
     UNIT_ASSERT(WaitBuffered(reader, 1));
+    UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
     UNIT_ASSERT(reader.Events->GetEvent(false));
+    UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
+// One response holds a compressed Kafka batch of 10 records and a RAW message, and each goes to a handler of its own.
+// Whichever handler runs first releases the weight of its own blob.
+void CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(bool rawFirst) {
+    TMockedTopicReader reader([](TReadSessionEvent::TDataReceivedEvent&) {}, [](TReadSessionSettings& settings) {
+        settings.Decompress(false);
+        settings.EventHandlers_.MaxMessagesBytes(1);
+    });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+    UNIT_ASSERT(WaitBuffered(reader, 11));
+    UNIT_ASSERT_VALUES_EQUAL(reader.Executor->GetFuncsCount(), 2u);
+    const std::size_t first = rawFirst ? 1 : 0;
+    reader.Executor->StartFuncs({first});
+    UNIT_ASSERT(WaitBuffered(reader, rawFirst ? 10 : 1));
+    reader.Executor->StartFuncs({1 - first});
     UNIT_ASSERT(WaitBuffered(reader, 0));
 }
 
@@ -1598,6 +1618,19 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         };
         NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(
             std::string(std::begin(legacy), std::end(legacy)), 2);
+    }
+
+    Y_UNIT_TEST(ZeroRecordKafkaBatchKeepsTheFollowingRawMessageBuffered) {
+        // The header announces no records, and the Kafka codec decompresses magic 2 only: the message that carries
+        // the error was never counted.
+        auto batch = NTopic::NTests::KafkaBatch(0);
+        batch[16] = 3; // Magic
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(batch, 0);
+    }
+
+    Y_UNIT_TEST(CompressedBlobsLeaveTheBufferByTheirOwnWeightInEitherOrder) {
+        NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(false);
+        NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(true);
     }
 
     Y_UNIT_TEST(KafkaRecordsSkippedAsCommittedLeaveTheBufferWithTheEvent) {

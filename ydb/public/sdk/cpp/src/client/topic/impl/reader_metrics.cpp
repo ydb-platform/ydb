@@ -261,15 +261,14 @@ TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
         TNode& node = *Taken;
         Taken = node.NextDirty; // before Dirty is cleared: a hook may link the node again at once
         node.Dirty.store(false);
-        node.RegistrationFailed = false;
         bool done = false;
         try {
             done = node.Export(budget, final);
         } catch (...) {
-            // The node keeps what it has not published.
+            node.MarkDirty(); // it keeps what it has not published; a failure goes to the next cycle, like a refusal
         }
         if (!done && !node.Dirty.exchange(true)) {
-            if (node.RegistrationFailed || budget) {
+            if (budget) {
                 PushDirty(node); // the registry refused: next cycle
             } else {
                 node.NextDirty = Taken; // out of budget: next turn of this cycle
@@ -376,7 +375,7 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
             if (final) {
                 counter.Pending.store(0); // never published, and no later pass will retry
             } else {
-                RegistrationFailed = true; // transient: the delta stays pending, the node waits for the next cycle
+                MarkDirty(); // transient: the delta stays pending; the node is visited next cycle
             }
             return final;
         }

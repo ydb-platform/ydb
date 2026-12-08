@@ -120,10 +120,9 @@ class TJsonSerializer: public TBaseSerializer {
 
 protected:
     static NJson::TJsonValue StringToJson(TStringBuf in) {
-        NJson::TJsonReaderConfig config;
-        config.UseFullPrecision = true;
         NJson::TJsonValue result;
-        Y_ENSURE(NJson::ReadJsonTree(in, &config, &result));
+        NJson::TParserCallbacks parser(result);
+        Y_ENSURE(NFormats::ReadJsonWithFullPrecision(in, parser));
         return result;
     }
 

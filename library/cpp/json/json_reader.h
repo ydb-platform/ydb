@@ -22,8 +22,6 @@ namespace NJson {
         bool AllowEscapedApostrophe = false;
         // Allow to read Nan and Inf as integer values
         bool AllowReadNanInf = false;
-        // Use correctly rounded decimal-to-double conversion.
-        bool UseFullPrecision = false;
 
         ui64 MaxDepth = 0;
 
@@ -65,7 +63,6 @@ namespace NJson {
     bool ReadJson(IInputStream* in, const TJsonReaderConfig* config, TJsonCallbacks* callbacks);
 
     enum ReaderConfigFlags {
-        FULL_PRECISION = 0b100000,
         NANINF = 0b10000,
         ITERATIVE = 0b1000,
         COMMENTS = 0b0100,

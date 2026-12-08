@@ -338,9 +338,6 @@ namespace NJson {
         constexpr ui32 ConvertToRapidJsonFlags(ui8 flags) {
             ui32 rapidjsonFlags = rapidjson::kParseNoFlags;
 
-            if (flags & ReaderConfigFlags::FULL_PRECISION) {
-                rapidjsonFlags |= rapidjson::kParseFullPrecisionFlag;
-            }
             if (flags & ReaderConfigFlags::NANINF) {
                 rapidjsonFlags |= rapidjson::kParseNanAndInfFlag;
             }
@@ -378,7 +375,6 @@ namespace NJson {
             runtimeFlags ^ flag, reader, is, handler);                                              \
     }
 
-            TRY_EXTRACT_FLAG(ReaderConfigFlags::FULL_PRECISION);
             TRY_EXTRACT_FLAG(ReaderConfigFlags::NANINF);
             TRY_EXTRACT_FLAG(ReaderConfigFlags::ITERATIVE);
             TRY_EXTRACT_FLAG(ReaderConfigFlags::COMMENTS);
@@ -398,9 +394,6 @@ namespace NJson {
             // validate by default
             ui8 flags = ReaderConfigFlags::VALIDATE;
 
-            if (config.UseFullPrecision) {
-                flags |= ReaderConfigFlags::FULL_PRECISION;
-            }
             if (config.UseIterativeParser) {
                 flags |= ReaderConfigFlags::ITERATIVE;
             }

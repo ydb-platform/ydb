@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <util/generic/queue.h>
+#include <util/generic/vector.h>
 
 using namespace NActors;
 using namespace NKikimrClient;
@@ -243,11 +244,18 @@ void TPQWriteServiceImpl::CheckAccountChange(const TString& account, const bool 
     if (enabled) {
         return;
     }
+    TVector<TSessionRef> sessions;
     with_lock (Lock) {
-        for (auto& [cookie, session] : Sessions) {
+        sessions.reserve(Sessions.size());
+        for (const auto& [cookie, session] : Sessions) {
             Y_UNUSED(cookie);
-            session->NotifyAccountDisabled(account);
+            sessions.push_back(session);
         }
+    }
+    // CreateActor takes the session lock before the service lock. Notify without
+    // holding the service lock; intrusive references keep the sessions alive.
+    for (const auto& session : sessions) {
+        session->NotifyAccountDisabled(account);
     }
 }
 

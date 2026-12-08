@@ -2,9 +2,8 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
-#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
-#include <util/datetime/base.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_exporter.h>
 
 #include <atomic>
 #include <cstdint>
@@ -15,7 +14,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 
 namespace NYdb::inline Dev {
 
@@ -25,33 +23,104 @@ namespace NTopic {
 
 // Topic reader metrics of the SDK metrics contract.
 //
-// Reader threads only record into metrics-owned state. A per-reader timer exports the
-// accumulated deltas to the external registry on the client response pool, so registry code
-// never runs under a reader lock, inside a LockShared borrow or in the user's call path.
-class TReaderMetrics : public std::enable_shared_from_this<TReaderMetrics> {
+// Reader and user threads only record into this state and mark what changed. The export thread
+// of the driver publishes it, so registry code never runs under a reader lock, inside a
+// LockShared borrow, on a gRPC or executor thread, or in the user's call path.
+//
+// The state is shared by everything that can still record: the session and, through TTopic,
+// every partition stream, event and handler action. While the driver runs, the export thread
+// deletes it after the last of them is gone. When the driver stops, the export thread publishes
+// it one last time and takes its registry objects away; what is left is plain memory that the
+// last holder frees.
+class TReaderMetrics final
+    : public NObservability::TMetricExporter::TSource
+    , public std::enable_shared_from_this<TReaderMetrics>
+{
 public:
-    static constexpr TDuration ExportPeriod = TDuration::Seconds(1);
+    class TCounter;
+
+    // Instruments that are published together. A pass visits only the nodes marked since the last
+    // one. A node lives at least as long as its owner.
+    class TNode {
+    public:
+        virtual ~TNode() = default;
+
+        // Any thread, any lock. One atomic load when the node is already marked.
+        void MarkDirty() noexcept {
+            if (!Dirty.load()) {
+                Owner.Schedule(*this);
+            }
+        }
+
+    protected:
+        explicit TNode(TReaderMetrics& owner) noexcept
+            : Owner(owner)
+        {}
+
+        // Makes the node known to the owner's last pass. The last statement of the constructor of
+        // the most derived class: the export thread may call the node's virtuals from then on.
+        void Enlist() noexcept {
+            Owner.AddNode(*this);
+        }
+
+        // Export thread. False while the counter holds a delta that is not published.
+        bool ExportCounter(TCounter& counter, const NMetrics::TLabels& labels, std::string_view name,
+            std::string_view description, std::string_view unit, size_t& budget, bool final);
+
+        // Export thread. Drops the counter's instrument handle.
+        void ReleaseCounter(TCounter& counter) noexcept;
+
+        TReaderMetrics& Owner;
+
+    private:
+        friend TReaderMetrics;
+
+        // Export thread. Publishes what was recorded before the pass reached the node. Returns false
+        // while a part of that is unpublished; a node that leaves later values behind marks itself.
+        // `final`: the node will not be published again once this succeeds. A value that was never
+        // published is dropped; a published one is brought back to zero, and the node returns false
+        // until that succeeded. When the driver stops under a live reader, hooks can still run
+        // during and after the final visit; what they record then is not published.
+        virtual bool Export(size_t& budget, bool final) = 0;
+
+        // Export thread, once, when the driver stops, after the node's last visit: drop every handle
+        // obtained from the registry. Afterwards the node's destructor is plain memory.
+        virtual void Release() noexcept = 0;
+
+        std::atomic<bool> Dirty = false;
+        TNode* NextDirty = nullptr; // link in Owner's stack of marked nodes
+        TNode* NextNode = nullptr; // link in Owner's list of all nodes; fixed once the node is listed
+    };
 
     class TCounter {
     public:
+        explicit TCounter(TNode& node) noexcept
+            : Node(node)
+        {}
+
         // Any thread, any lock.
         void Add(std::uint64_t count) noexcept {
-            Pending.fetch_add(count, std::memory_order_relaxed);
+            if (count) {
+                Pending.fetch_add(count);
+                Node.MarkDirty();
+            }
         }
 
     private:
-        friend class TReaderMetrics;
+        friend class TNode;
 
+        TNode& Node;
         std::atomic<std::uint64_t> Pending = 0;
-        std::shared_ptr<NMetrics::ICounter> Instrument; // export pass only
+        std::shared_ptr<NMetrics::ICounter> Instrument; // export thread only
+        bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
     };
 
-    class TTopic {
+    class TTopic final : public TNode {
     public:
-        TCounter ReceivedMessages;
-        TCounter DeliveredMessages;
-        TCounter CommitQueued;
-        TCounter CommitAcknowledged;
+        TCounter ReceivedMessages{*this};
+        TCounter DeliveredMessages{*this};
+        TCounter CommitQueued{*this};
+        TCounter CommitAcknowledged{*this};
 
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         // A partition session renewed by the server keeps its id; `renewed` is the topic of the session it replaces.
@@ -62,7 +131,7 @@ public:
         void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
 
     private:
-        friend class TReaderMetrics;
+        friend TReaderMetrics;
 
         struct TPartitionOffsets {
             std::uint64_t RequestedEnd = 0;
@@ -71,72 +140,81 @@ public:
             std::uint64_t Lag() const noexcept;
         };
 
-        // Written under AssignmentLock by the hooks, read by the gauge callbacks during collection.
+        // The only state the gauge callbacks capture. Written under AssignmentLock, read during collection.
         struct TAssignmentSnapshot {
             std::atomic<std::uint64_t> Count = 0;
             std::atomic<std::uint64_t> Lag = 0;
         };
 
-        TTopic(NMetrics::TLabels labels, bool trackAssignments);
+        TTopic(TReaderMetrics& owner, NMetrics::TLabels labels);
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+        // Export thread. Registers the gauge of an active topic, releases the gauge of an inactive one.
+        bool ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active, bool lag,
+            std::string_view name, std::string_view description, std::string_view unit, size_t& budget);
         void ClearPartitionAssignments() noexcept;
-        void PublishLocked() noexcept;
+        // True when the topic became active or inactive: the next pass registers or releases the gauges.
+        bool PublishLocked() noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
         void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
             std::optional<std::uint64_t> acknowledged) noexcept;
 
         const NMetrics::TLabels Labels;
-        const bool TrackAssignments;
 
-        std::mutex AssignmentLock; // never held across a registry call
+        std::mutex AssignmentLock; // hooks only: never taken by a pass or a collection
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
         std::multiset<std::uint64_t> PartitionLags;
         const std::shared_ptr<TAssignmentSnapshot> Snapshot = std::make_shared<TAssignmentSnapshot>();
 
-        std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export pass only
-        std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export pass only
+        std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export thread only
+        std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export thread only
     };
 
-    // Returns nullptr unless the driver has a metric registry and the reader has a name.
-    // Starts the export timer.
+    // Returns nullptr unless the driver has a metric registry and the reader has a name, and when
+    // the driver is stopping.
     static std::shared_ptr<TReaderMetrics> Create(
-        std::shared_ptr<TGRpcConnectionsImpl> connections,
+        const std::shared_ptr<TGRpcConnectionsImpl>& connections,
         const std::string& endpoint,
         const std::string& database,
         const TReadSessionSettings& settings);
 
-    TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+    // Returns nullptr when the exporter is stopping. The last reference retires the state.
+    static std::shared_ptr<TReaderMetrics> Create(
+        std::shared_ptr<NObservability::TMetricExporter> exporter,
+        std::shared_ptr<NMetrics::IMetricRegistry> registry,
+        NMetrics::TLabels labels);
+
+    // Reader threads, under the session lock. The result keeps the whole state alive.
+    // Returns nullptr when out of memory.
+    std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
 
     // Reader threads, under the session lock.
-    std::shared_ptr<TTopic> GetTopic(const std::string& path);
     void ResetPartitionAssignments() noexcept;
 
-    // Requests the final export. Called when the read session is destroyed; any thread.
-    void Stop();
-
-    // One export pass. The timer runs it on the response pool; passes never overlap.
-    // Tests without a driver call it directly.
-    void Export();
-
 private:
-    bool Arm();
-    void Tick();
-    void Release();
-    std::vector<std::shared_ptr<TTopic>> CopyTopics();
-    void ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
-        std::string_view name, std::string_view description, std::string_view unit);
-    void ExportGauges(TTopic& topic);
-    void RegisterGauge(const TTopic& topic, std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
-        std::string_view name, std::string_view description, std::string_view unit);
+    using EPass = NObservability::TMetricExporter::EPass;
 
-    const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
+    TReaderMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
+        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+    ~TReaderMetrics() override = default;
+
+    void AddNode(TNode& node) noexcept;
+    void Schedule(TNode& node) noexcept;
+    void PushDirty(TNode& node) noexcept;
+    EPass Export(size_t budget) override;
+    void Detach() noexcept override;
+
+    std::shared_ptr<NMetrics::IMetricRegistry> Registry; // export thread only; Detach() resets it
     NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
+    bool GaugesRefused = false; // export thread only: ObservableGauge() returned null, so it is never asked again
     const NMetrics::TLabels Labels;
-    std::shared_ptr<TGRpcConnectionsImpl> Connections; // empty when constructed without Create()
 
-    std::mutex Lock; // never held across a registry call
-    std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;
-    NYdbGrpc::IQueueClientContextPtr TimerContext; // current timer; cleared by Stop() or a failed Arm()
-    bool Stopped = false;
+    std::atomic<TNode*> Nodes = nullptr; // every listed node; nodes are only added
+    std::atomic<TNode*> Dirty = nullptr; // lock-free stack of the nodes marked since a pass took it
+    TNode* Taken = nullptr; // export thread: the nodes the current cycle still has to visit
+
+    std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
+    std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
 };
 
 } // namespace NTopic

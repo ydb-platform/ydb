@@ -46,6 +46,10 @@ bool CanExtendLastWriteTx(
     return lastRange.To > joinVersion && lastWriteTxId != committingWriteTxId;
 }
 
+bool IsLastWriteTxCommitting(const TAssignedTxIds& assignedTxIds, ui64 committingWriteTxId) {
+    return assignedTxIds.rbegin()->second == committingWriteTxId;
+}
+
 bool CrossesIndexJoin(
     const TIndexBuilds& indexBuilds,
     const TRowVersion& from,
@@ -84,10 +88,17 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
     const TIndexBuilds& indexBuilds,
-    ui64 committingWriteTxId)
+    ui64 committingWriteTxId,
+    const TRowVersion& alreadyCommittedVersion)
 {
     TWriteTxAssignment result;
     auto it = pendingVersions.begin();
+    for (const auto reusable = FindWriteTxToReuse(committingWriteTxId);
+        reusable && it != pendingVersions.end() && it->first <= alreadyCommittedVersion;
+        ++it)
+    {
+        result.PendingWriteTxIds.push_back(reusable->WriteTxId);
+    }
     for (; it != pendingVersions.end(); ++it) {
         const auto writeTx = FindOrOpenTableWriteTx(it->first, !indexBuilds.empty());
         if (!writeTx) {
@@ -154,6 +165,14 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::GetWriteTxToCommit() const {
     return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = range.To};
 }
 
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindWriteTxToReuse(ui64 committingWriteTxId) const {
+    const auto earliest = GetWriteTxToCommit();
+    if (!earliest || earliest->WriteTxId == committingWriteTxId) {
+        return std::nullopt;
+    }
+    return earliest;
+}
+
 std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindWriteTx(ui64 writeTxId) const {
     const auto it = FindWriteTxById(AssignedTxIds, writeTxId);
     if (it == AssignedTxIds.end()) {
@@ -199,9 +218,7 @@ bool TGlobalWriteTxs::CoverOverflowVersions(
     ui64 committingWriteTxId)
 {
     const auto lastVersion = AssignedTxIds.rbegin()->first.To;
-    const auto lastWriteTxId = AssignedTxIds.rbegin()->second;
-    if (lastVersion < lastOverflowVersion
-        && lastWriteTxId != committingWriteTxId
+    if (lastVersion < lastOverflowVersion && !IsLastWriteTxCommitting(AssignedTxIds, committingWriteTxId)
         && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion))
     {
         ExtendLastWriteTx(lastOverflowVersion);

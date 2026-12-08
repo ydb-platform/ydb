@@ -22,6 +22,15 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
     }
 }
 
+TRowVersion FindAlreadyCommittedVersion(
+    const TMap<ui64, TRowVersion>& committedVersions,
+    const TReplication::TPtr& replication)
+{
+    return replication
+        ? committedVersions.Value(replication->GetId(), TRowVersion::Min())
+        : TRowVersion::Min();
+}
+
 }
 
 class TController::TTxAssignTxId: public TTxBase {
@@ -79,9 +88,11 @@ public:
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
+        const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
+
         NIceDb::TNiceDb db(txc.DB);
         const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
-            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId);
+            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 

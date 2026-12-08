@@ -76,7 +76,8 @@ public:
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
         const TIndexBuilds& indexBuilds,
-        ui64 committingWriteTxId);
+        ui64 committingWriteTxId,
+        const TRowVersion& alreadyCommittedVersion);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
@@ -91,6 +92,7 @@ public:
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
+    std::optional<TAssignedWriteTx> FindWriteTxToReuse(ui64 committingWriteTxId) const;
     std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);

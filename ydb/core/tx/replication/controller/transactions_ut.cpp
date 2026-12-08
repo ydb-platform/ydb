@@ -374,6 +374,24 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         Check(env, {{10000, earlier}});
     }
 
+    Y_UNIT_TEST(ShouldReuseOpenTxIdWhenCommittedVersionIsReplayed) {
+        // given
+        TTransactionsEnv env;
+        env.HoldCommits();
+        const auto committed = env.Assign(1);
+        env.Heartbeat(10000);
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(committed, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        const auto openTxId = env.Assign(10001);
+
+        // when
+        const auto replayed = env.Assign(1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replayed, openTxId);
+        Check(env, {{20000, openTxId}});
+    }
+
     Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
         // given
         TTransactionsEnv env;

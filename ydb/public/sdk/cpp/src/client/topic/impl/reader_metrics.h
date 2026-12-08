@@ -132,6 +132,10 @@ public:
             return Owner.GetBufferMetrics();
         }
 
+        // Reader threads, under the session lock: the data of `info`, a TDataDecompressionInfo<false>, is received.
+        template <class TInfo>
+        void Receive(const TInfo& info, std::chrono::steady_clock::time_point receivedAt) noexcept;
+
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         // `replacedId` names the stream this one replaces when the server starts a partition session it
         // has not stopped; that removal and this start are one step for the gauges.
@@ -198,6 +202,10 @@ public:
     // Reader threads, under the session lock. The result keeps the whole state alive.
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
+
+    // Reader threads, under the session lock: a partition stream of `path` starts. Returns its topic, as GetTopic.
+    std::shared_ptr<TTopic> StartPartitionAssignment(const std::string& path, std::uint64_t incarnationId,
+        std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept;
 
     // Session lock. Direct Read: the control session hands over the time the subsession stamped.
     void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {

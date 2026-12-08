@@ -119,6 +119,12 @@ void TReaderBufferMetrics::Receive(const TInfo& info, TClock::time_point receive
     Receive(&info, static_cast<std::uint64_t>(info.GetMessagesInflight()), receivedAt, std::move(kafkaBatches));
 }
 
+template <class TInfo>
+void TReaderMetrics::TTopic::Receive(const TInfo& info, std::chrono::steady_clock::time_point receivedAt) noexcept {
+    ReceivedMessages.Add(static_cast<std::uint64_t>(info.GetMessagesInflight()));
+    GetBufferMetrics().Receive(info, receivedAt);
+}
+
 template <class TAccumulator, class TForEachEvent>
 void TReaderBufferMetrics::ReleaseDelivered(const TAccumulator& accumulator, const TForEachEvent& forEachEvent) noexcept {
     // MessagesCount counts a Kafka batch delivered compressed as one message. Each batch this delivery took weighs its

@@ -12795,6 +12795,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_window-avg_interval64_/sql.yql"
         }
     ],
+    "test_sql2yql.test[window-forward_list_shared_joins]": [
+        {
+            "checksum": "4b0f9f7be69528d917bc57caaacac945",
+            "size": 4172,
+            "uri": "https://{canondata_backend}/995452/97de5fafe62fcb8ae64e9f8c7985ec541c2eb3e0/resource.tar.gz#test_sql2yql.test_window-forward_list_shared_joins_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[window-fuse_filter_basic]": [
         {
             "checksum": "e7350da2e8f1b02cd946e6fb02edf921",
@@ -21612,6 +21619,11 @@
     "test_sql_format.test[window-avg_interval64]": [
         {
             "uri": "file://test_sql_format.test_window-avg_interval64_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[window-forward_list_shared_joins]": [
+        {
+            "uri": "file://test_sql_format.test_window-forward_list_shared_joins_/formatted.sql"
         }
     ],
     "test_sql_format.test[window-fuse_filter_basic]": [

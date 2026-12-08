@@ -109,6 +109,19 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         const ui64 notProposedLockId = 2;
         const ui64 otherLockId = 3;
         int writeId = 10;
+        {
+            // Insert write ids are allocated per table, but operations are indexed by them shard-wide:
+            // shift the other table's ids past the ones the source table writes get below.
+            const ui64 shiftLockId = 4;
+            const ui64 shiftTxId = 9;
+            std::vector<ui64> shiftWriteIds;
+            for (ui32 i = 0; i < 2; ++i) {
+                UNIT_ASSERT(WriteData(runtime, sender, writeId++, otherPathId, MakeTestBlob({ 100, 200 }, testTable.Schema), testTable.Schema,
+                    true, &shiftWriteIds, NEvWrite::EModificationType::Upsert, shiftLockId));
+            }
+            planStep = ProposeCommit(runtime, sender, shiftTxId, shiftWriteIds, shiftLockId);
+            PlanCommit(runtime, sender, planStep, shiftTxId);
+        }
         std::vector<ui64> writeIds;
         for (const auto& [pathId, lock] :
             std::vector<std::pair<ui64, ui64>>{ { srcPathId, lockId }, { srcPathId, notProposedLockId }, { otherPathId, otherLockId } }) {
@@ -144,8 +157,9 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         Y_UNUSED(ProposeSchemaTx(runtime, sender, createOther.SerializeAsString(), otherSchemaTxId));
 
         const ui64 moveTxId = 14;
+        // MoveTable is checked against the shard-wide schema seqNo here, so it has to follow the txs above.
         auto move = std::make_unique<TEvColumnShard::TEvProposeTransaction>(
-            NKikimrTxColumnShard::TX_KIND_SCHEMA, 0, sender, moveTxId, TTestSchema::MoveTableTxBody(srcPathId, dstPathId, 1), 0, 0);
+            NKikimrTxColumnShard::TX_KIND_SCHEMA, 0, sender, moveTxId, TTestSchema::MoveTableTxBody(srcPathId, dstPathId, 4), 0, 0);
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, move.release());
         auto prepared = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(2));
         UNIT_ASSERT_C(prepared, "MoveTable must prepare without waiting for unplanned commits");
@@ -191,7 +205,7 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         planStep = TPlanStep{ planStep.Val() + 1 };
         PlanSchemaTx(runtime, sender, { planStep, otherSchemaTxId });
         for (const auto& [pathId, expectedRows] :
-            std::vector<std::pair<ui64, ui32>>{ { srcPathId, 0 }, { dstPathId, 0 }, { otherPathId, Reboot ? 0 : 100 } }) {
+            std::vector<std::pair<ui64, ui32>>{ { srcPathId, 0 }, { dstPathId, 0 }, { otherPathId, Reboot ? 100 : 200 } }) {
             TShardReader reader(runtime, TTestTxConfig::TxTablet0, pathId, NOlap::TSnapshot{ planStep, otherSchemaTxId });
             reader.SetReplyColumnIds(TTestSchema::ExtractIds(testTable.Schema));
             const auto batch = reader.ReadAll();
@@ -222,7 +236,7 @@ Y_UNIT_TEST_SUITE(MoveTable) {
             NEvWrite::EModificationType::Upsert, lockId));
 
         const ui64 moveTxId = 11;
-        planStep = ProposeSchemaTx(runtime, sender, TTestSchema::MoveTableTxBody(srcPathId, dstPathId, 1), moveTxId);
+        planStep = ProposeSchemaTx(runtime, sender, TTestSchema::MoveTableTxBody(srcPathId, dstPathId, 3), moveTxId);
         PlanSchemaTx(runtime, sender, { planStep, moveTxId });
         const auto* lock = controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId);
         UNIT_ASSERT(lock);

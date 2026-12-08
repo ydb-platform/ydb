@@ -137,7 +137,7 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         TActorId sender = runtime.AllocateEdgeActor();
         if (MoveOtherTable) {
             NKikimrTxColumnShard::TSchemaTxBody createTable;
-            UNIT_ASSERT(createTable.ParseFromString(TTestSchema::CreateTableTxBody(3, true, schema, { schema[0], schema[1] })));
+            UNIT_ASSERT(createTable.ParseFromString(TTestSchema::CreateTableTxBody(3, schema, { schema[0], schema[1] })));
             createTable.MutableSeqNo()->SetRound(2);
             planStep = ProposeSchemaTx(runtime, sender, createTable.SerializeAsString(), ++txId);
             PlanSchemaTx(runtime, sender, { planStep, txId });
@@ -195,7 +195,7 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
             const ui64 otherMoveTxId = ++txId;
             ForwardToTablet(
                 runtime, TTestTxConfig::TxTablet0, moveSender, new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_SCHEMA,
-                                                                   moveSender, otherMoveTxId, TTestSchema::MoveTableTxBody(3, 4, 1)));
+                                                                   moveSender, otherMoveTxId, TTestSchema::MoveTableTxBody(3, 4, 3)));
             auto moved = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(moveSender, TDuration::Seconds(5));
             UNIT_ASSERT_C(moved, "MoveTable must not wait for another table's backup");
             UNIT_ASSERT_VALUES_EQUAL(moved->Get()->Record.GetTxId(), otherMoveTxId);

@@ -1210,8 +1210,12 @@ private:
 
         auto paramsType = CollectParameters(stage, ctx);
         NDq::TSpillingSettings spillingSettings{Config->GetEnabledSpillingNodes()};
-        auto programBytecode = NDq::BuildProgram(stage.Program(), *paramsType, *KqlCompiler, TypeEnv, FuncRegistry,
-            ctx, {}, spillingSettings);
+        TString programBytecode;
+        {
+            TCompileTraceScope scope(OptimizeCtx.GetCompileTrace(), TCompileTraceLevels::Detail, "Build MiniKQL stage program");
+            programBytecode = NDq::BuildProgram(stage.Program(), *paramsType, *KqlCompiler, TypeEnv, FuncRegistry,
+                ctx, {}, spillingSettings);
+        }
         if (FindNode(stage.Program().Ptr(), [](const TExprNode::TPtr& node) {
             return node->IsCallable("Udf") && node->ChildrenSize() && node->Head().Content() == "Knn.ApplyRemoteEmbedder";
         })) {

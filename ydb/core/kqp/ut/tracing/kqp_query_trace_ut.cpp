@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
@@ -919,6 +920,40 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT_VALUES_EQUAL(it->parent_span_id(), wait->parent_span_id());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*it, NKqp::ParentRelationAttribute)->value().string_value(), NKqp::SpawnRelation);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(FdwHitSkipsStageProgramBuild, NewRbo) {
+        auto settings = ExternalTracingSettings();
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableNewRBO(NewRbo);
+        NKqp::DisableRowTableDmlFallbacks(tableService);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        RegisterUploader(runtime);
+        auto client = kikimr.GetQueryClient();
+        const auto dir = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
+        const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
+        auto read = [&](ui32 table, const TString& traceparent, bool reuse) {
+            const TString path = TStringBuilder() << "`/Root/_temp/_pool_" << table << "`";
+            auto create = client.ExecuteQuery("CREATE TABLE " + path + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
+                NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            const auto write = client.ExecuteQuery(TStringBuilder() << "UPSERT INTO " << path << " (id) VALUES (" << table << "u)", tx).GetValueSync();
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            const auto result = client.ExecuteQuery("SELECT id FROM " + path, tx,
+                NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            auto rows = result.GetResultSetParser(0);
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);
+            const auto trace = WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
+            const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.fdw_temp_table_plan_hit");
+            UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
+            UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Build MiniKQL stage program") != nullptr, !reuse, trace.PrintTraces());
+        };
+        read(17, "00-17171717171717171717171717171717-1717171717171717-01", false);
+        read(93, "00-93939393939393939393939393939393-9393939393939393-01", true);
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {

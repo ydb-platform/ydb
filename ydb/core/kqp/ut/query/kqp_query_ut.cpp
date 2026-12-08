@@ -8,8 +8,10 @@
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/fdw_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -477,6 +479,100 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         const TFdwTableSize largest{Max<ui64>(), 0};
         UNIT_ASSERT(largest.Fits({Max<ui64>() / 2 + 1, 0}));
         UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
+    }
+
+    Y_UNIT_TEST_TWIN(FdwJoinCacheWithTableStatistics, NewRbo) {
+        NStat::TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+            auto& tableService = *settings.AppConfig->MutableTableServiceConfig();
+            tableService.SetEnableNewRBO(NewRbo);
+            DisableRowTableDmlFallbacks(tableService);
+        });
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto database = NStat::CreateDatabase(env, "Database");
+        TDriver driver(TDriverConfig().SetEndpoint(env.GetEndpoint()).SetDatabase(database).SetDiscoveryMode(EDiscoveryMode::Off));
+        auto queryClient = NQuery::TQueryClient(driver);
+        const TString prefix = database + "/_temp/_pool_";
+        const auto dir = env.RunInThreadPool([&] {
+            return NYdb::NScheme::TSchemeClient(driver).MakeDirectory(database + "/_temp").GetValueSync();
+        });
+        UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
+        for (ui32 table = 1; table <= 4; ++table) {
+            const TString path = prefix + ToString(table);
+            const ui32 rows = table <= 2 ? 4 : 64;
+            NStat::ExecuteYqlScript(env, "CREATE TABLE `" + path + "` (id Uint64 NOT NULL, PRIMARY KEY (id))");
+            TValueBuilder values;
+            values.BeginList();
+            for (ui32 i = 0; i < rows; ++i) {
+                values.AddListItem().BeginStruct().AddMember("id").Uint64(i).EndStruct();
+            }
+            values.EndList();
+            const auto write = env.RunInThreadPool([&] {
+                return TTableClient(driver).BulkUpsert(path, values.Build()).GetValueSync();
+            });
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            NStat::WaitForRowCount(runtime, 1, NStat::ResolvePathId(runtime, path), rows, 60);
+        }
+
+        std::shared_ptr<const TFdwGenericPlan> captured;
+        auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            if (const auto& plan = ev->Get()->CapturedGenericPlan) {
+                captured = plan;
+            }
+        });
+        const auto sessionResult = env.RunInThreadPool([&] { return queryClient.GetSession().GetValueSync(); });
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto hits = [&] {
+            ui64 total = 0;
+            for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+                const auto group = runtime.GetAppData(node).Counters->FindSubgroup("counters", "ydb");
+                UNIT_ASSERT(group);
+                if (const auto counter = group->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits")) {
+                    total += counter->Val();
+                }
+            }
+            return total;
+        };
+        for (ui32 level : {3, 4}) {
+            auto join = [&](ui32 table, ui32 expectedRows, bool reuse) {
+                const TString path = "`" + prefix + ToString(table) + "`";
+                const TString sql = TStringBuilder() << "PRAGMA ydb.CostBasedOptimizationLevel = \"" << level
+                    << "\"; SELECT a.id FROM " << path << " AS a INNER JOIN " << path << " AS b ON a.id = b.id";
+                captured.reset();
+                const auto before = hits();
+                const auto result = env.RunInThreadPool([&] {
+                    return session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+                });
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT(result.GetStats());
+                const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+                UNIT_ASSERT(stats.has_compilation());
+                UNIT_ASSERT(!stats.compilation().from_cache());
+                auto rows = result.GetResultSetParser(0);
+                THashSet<ui64> ids;
+                while (rows.TryNextRow()) {
+                    const auto id = rows.ColumnParser(0).GetUint64();
+                    UNIT_ASSERT(id < expectedRows && ids.insert(id).second);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(ids.size(), expectedRows);
+                UNIT_ASSERT_VALUES_EQUAL_C(hits() - before, reuse ? 1 : 0, sql);
+                if (!reuse) {
+                    UNIT_ASSERT_C(captured, sql);
+                    UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.front().Rows, expectedRows);
+                }
+            };
+            join(1, 4, false);
+            const auto smallPlan = captured;
+            join(2, 4, true);
+            join(3, 64, false);
+            // Same cache key: the new estimate is what forces another compilation.
+            UNIT_ASSERT(smallPlan->Key == captured->Key);
+            join(4, 64, true);
+        }
+        const auto closed = env.RunInThreadPool([&] { return queryClient.DeleteSession(session.GetId()).GetValueSync(); });
+        UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
     }
 
     Y_UNIT_TEST_TWIN(QueryCacheWithPoolTablePaths, NewRbo) {

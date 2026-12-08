@@ -225,7 +225,8 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
                 child = ev->Sender;
             }
         });
-        runtime.Register(CreateSchemeBoardSubscriber(ownerActor, pathId, owner));
+        const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(ownerActor, pathId, owner));
+        runtime.EnableScheduleForActor(subscriber, true);
         runtime.WaitFor("remote subscriber capability", [&] { return bool(child); }, TDuration::Seconds(10));
 
         UNIT_ASSERT_VALUES_UNEQUAL(child.NodeId(), replica.NodeId());

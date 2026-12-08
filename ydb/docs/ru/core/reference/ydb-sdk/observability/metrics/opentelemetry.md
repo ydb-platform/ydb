@@ -1,6 +1,6 @@
 # Метрики топиков с OpenTelemetry
 
-{{ ydb-short-name }} SDK позволяют наблюдать работу клиентов [топиков](../../../../concepts/topic.md) с помощью метрик [OpenTelemetry](https://opentelemetry.io/). Метрики описывают чтение и запись сообщений внутри приложения и экспортируются по протоколу OTLP.
+{{ ydb-short-name }} SDK позволяют наблюдать работу клиентов [топиков](../../../../concepts/topic.md) с помощью метрик [OpenTelemetry](https://opentelemetry.io/). Метрики описывают чтение и запись сообщений внутри приложения и экспортируются по протоколу OTLP (OpenTelemetry Protocol).
 
 ## Список метрик топиков {#topic-metrics}
 

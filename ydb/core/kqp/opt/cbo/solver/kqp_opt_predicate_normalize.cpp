@@ -359,6 +359,7 @@ TStringBuf ToString(EPredicateKind kind) {
         case EPredicateKind::NonAttribute: return "NonAttribute";
         case EPredicateKind::NonConstant: return "NonConstant";
         case EPredicateKind::Parameter: return "Parameter";
+        case EPredicateKind::ParameterSet: return "ParameterSet";
         case EPredicateKind::MergedRanges: return "MergedRanges";
         case EPredicateKind::NullCheck: return "NullCheck";
         case EPredicateKind::Unknown: return "Unknown";
@@ -531,18 +532,14 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
     return node;
 }
 
-void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, bool equality) {
+void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, ui32 predicateType) {
     // statistics to request are collected only while none are available
     if (!CollectColumnsStatUsedMembers || (Stats && Stats->ColumnStatistics)) {
         return;
     }
 
     if (auto maybeMember = IsMember(attribute)) {
-        if (equality) {
-            ColumnStatsUsedMembers.AddEquality(maybeMember.GetRef());
-        } else {
-            ColumnStatsUsedMembers.AddInequality(maybeMember.GetRef());
-        }
+        ColumnStatsUsedMembers.Data.emplace_back(maybeMember.GetRef(), predicateType);
     }
 }
 
@@ -656,7 +653,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertInequalityToRange(
 
     // NOT is already applied to the sign
     std::shared_ptr<TTreeNode> node = CreateLeafNode(EPredicateKind::Comparison, leftPtr, rightPtr, inequalitySign);
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/false);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EInequality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -708,6 +705,8 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
 
     // the value side depends on parameters
     if ((leftConst && rightConst) || (!leftConst && !rightConst)) {
+        CollectColumnStatsUsedMember(leftAttr.Defined() ? left : right,
+            TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
         return CreateLeafNode(EPredicateKind::Parameter, &left, &right, EInequalityPredicateType::Equal, underNot);
     }
 
@@ -744,7 +743,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
             ConstantMembers.push_back(maybeMember.GetRef());
         }
     }
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/true);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -1157,6 +1156,11 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         auto list = input.Ptr()->ChildPtr(0);
         if (list != nullptr) {
             TExprBase left = TExprBase(input.Ptr()->ChildPtr(1)); // left is always column
+            // the children of a list parameter are its name and type, not elements
+            if (list->IsCallable("Parameter")) {
+                CollectColumnStatsUsedMember(left, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
+                return CreateLeafNode(EPredicateKind::ParameterSet, &left, nullptr, EInequalityPredicateType::Equal, underNot);
+            }
             return ProcessSetPredicate(left, list, underNot, false);
         }
     }

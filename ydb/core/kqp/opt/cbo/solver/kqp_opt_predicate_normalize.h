@@ -33,6 +33,7 @@ enum class EPredicateKind : ui8 {
     NonAttribute, // neither side is a column
     NonConstant,  // column vs a non-constant expression
     Parameter,    // column vs an expression with parameters
+    ParameterSet, // column IN a list parameter, the list size is unknown
     MergedRanges, // comparisons on one attribute, the column is in the union of Ranges
     NullCheck,    // IS NOT NULL on a column, IS NULL under NOT
     Unknown,      // a predicate the builder does not recognize; kept so that an Or or a key match does not lose it
@@ -71,7 +72,8 @@ struct TColumnStatisticsUsedMembers {
     struct TColumnStatisticsUsedMember {
         enum _ : ui32 {
             EEquality,
-            EInequality
+            EInequality,
+            EParameterEquality
         };
 
         TColumnStatisticsUsedMember(TCoMember member, ui32 predicateType)
@@ -89,6 +91,10 @@ struct TColumnStatisticsUsedMembers {
 
     void AddInequality(const TCoMember& member) {
         Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EInequality);
+    }
+
+    void AddParameterEquality(const TCoMember& member) {
+        Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EParameterEquality);
     }
 
     TVector<TColumnStatisticsUsedMember> Data{};
@@ -206,7 +212,7 @@ protected:
         bool underNot = false
     );
 
-    void CollectColumnStatsUsedMember(const TExprBase& attribute, bool equality);
+    void CollectColumnStatsUsedMember(const TExprBase& attribute, ui32 predicateType);
 
 private:
     std::shared_ptr<TOptimizerStatistics> Stats;

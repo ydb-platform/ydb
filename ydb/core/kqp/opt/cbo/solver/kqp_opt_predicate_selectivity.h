@@ -4,6 +4,8 @@
 
 namespace NKikimr::NKqp {
 
+bool IsEqWidthHistogramSupportedType(const TString& columnType);
+
 // Estimates predicate selectivity on the predicate tree built by TPredicateTreeBuilder.
 class TPredicateSelectivityComputer {
 public:

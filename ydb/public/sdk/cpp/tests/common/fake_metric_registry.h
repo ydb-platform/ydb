@@ -120,8 +120,6 @@ private:
 
 class TFakeGauge : public NMetrics::IGauge {
 public:
-    TFakeGauge() = default;
-
     explicit TFakeGauge(std::shared_ptr<TFakeMetricUpdates> updates)
         : Updates_(std::move(updates))
     {}
@@ -131,7 +129,7 @@ public:
             std::lock_guard lock(Mutex_);
             Value_ += delta;
         }
-        NotifyChanged();
+        Updates_->Notify();
     }
 
     void Set(double value) override {
@@ -139,7 +137,7 @@ public:
             std::lock_guard lock(Mutex_);
             Value_ = value;
         }
-        NotifyChanged();
+        Updates_->Notify();
     }
 
     double Get() const {
@@ -148,12 +146,6 @@ public:
     }
 
 private:
-    void NotifyChanged() {
-        if (Updates_) {
-            Updates_->Notify();
-        }
-    }
-
     const std::shared_ptr<TFakeMetricUpdates> Updates_;
     mutable std::mutex Mutex_;
     double Value_ = 0.0;

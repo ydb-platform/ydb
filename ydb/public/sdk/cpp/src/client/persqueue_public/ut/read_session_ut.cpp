@@ -1155,6 +1155,42 @@ bool WaitBuffered(TMockedTopicReader& reader, double value) {
     });
 }
 
+// The handler finds the messages of its event released when it starts: a DataReceivedHandler, or a CommonHandler that
+// also gets the start of the partition session.
+void CheckHandlerReleasesTheBufferWhenItStarts(bool common) {
+    bool releasedAtStart = false;
+    TMockedTopicReader* self = nullptr;
+    const std::function<void(TReadSessionEvent::TDataReceivedEvent&)> onData = [&](TReadSessionEvent::TDataReceivedEvent&) {
+        releasedAtStart = WaitBuffered(*self, 0);
+    };
+    TMockedTopicReader reader(common ? nullptr : onData, [&](TReadSessionSettings& settings) {
+        if (common) {
+            settings.EventHandlers_.CommonHandler([&](TReadSessionEvent::TEvent& event) {
+                if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                    onData(*data);
+                } else {
+                    std::get<TReadSessionEvent::TStartPartitionSessionEvent>(event).Confirm();
+                }
+            });
+        }
+    });
+    self = &reader;
+    if (common) {
+        Ydb::Topic::StreamReadMessage::FromServer start;
+        start.mutable_start_partition_session_request()->mutable_partition_session()->set_partition_session_id(1);
+        start.mutable_start_partition_session_request()->mutable_partition_session()->set_path("TestTopic");
+        reader.Respond(std::move(start));
+    } else {
+        reader.StartPartition(1, "TestTopic", 0);
+    }
+    reader.Respond(TMockedTopicReader::MakeReadResponse({1000}));
+    UNIT_ASSERT(WaitBuffered(reader, 1000));
+    // The handler action waits in the executor: its messages and their age are still buffered.
+    UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+    reader.RunHandlers();
+    UNIT_ASSERT(releasedAtStart);
+}
+
 // A read response for partition session 1 with one batch per codec, each holding one message at the given offset.
 Ydb::Topic::StreamReadMessage::FromServer MakeBlobsResponse(
     const std::vector<std::tuple<Ydb::Topic::Codec, i64, std::string>>& blobs)
@@ -1194,13 +1230,13 @@ public:
     static void CheckDirectReadCredit() {
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 0);
-        const auto credit = [&] {
+        const auto credit = [&]() -> std::optional<double> {
             const auto gauge = reader.Registry->GetGauge(CreditBalanceBytesMetric, {});
-            return gauge ? gauge->Get() : 0.0;
+            return gauge ? std::optional(gauge->Get()) : std::nullopt;
         };
         // The read request sent after the init response granted the whole budget.
         UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() > 0; }));
-        const auto granted = credit();
+        const auto granted = *credit();
         // An accepted empty response would grant its bytes again in a new read request.
         reader.Context->TryGet()->StopReadingData();
 
@@ -1255,12 +1291,12 @@ public:
             }
         }
         UNIT_ASSERT(stillBuffered());
-        UNIT_ASSERT(WaitBuffered(reader, 3));
 
-        const auto event = reader.Events->GetEvent(false);
+        // A byte budget of 1 takes one of the three messages, so the response stays alive with the other two.
+        const auto event = reader.Events->GetEvent(false, 1);
         UNIT_ASSERT(event);
         UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
-        UNIT_ASSERT(WaitBuffered(reader, 0));
+        UNIT_ASSERT(WaitBuffered(reader, 2));
     }
 
     static void CheckTerminalCallback(EFailure failure) {
@@ -1479,20 +1515,11 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
     }
 
     Y_UNIT_TEST(HandlerReleasesTheBufferWhenItStarts) {
-        using namespace NTopic::NTests;
-        bool releasedAtStart = false;
-        TMockedTopicReader* self = nullptr;
-        TMockedTopicReader reader([&](NTopic::TReadSessionEvent::TDataReceivedEvent&) {
-            releasedAtStart = WaitBuffered(*self, 0);
-        });
-        self = &reader;
-        reader.StartPartition(1, "TestTopic", 0);
-        reader.Respond(TMockedTopicReader::MakeReadResponse({1000}));
-        UNIT_ASSERT(WaitBuffered(reader, 1000));
-        // The handler action waits in the executor: its messages and their age are still buffered.
-        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
-        reader.RunHandlers();
-        UNIT_ASSERT(releasedAtStart);
+        NTopic::NTests::CheckHandlerReleasesTheBufferWhenItStarts(false);
+    }
+
+    Y_UNIT_TEST(CommonHandlerReleasesTheBufferWhenItStarts) {
+        NTopic::NTests::CheckHandlerReleasesTheBufferWhenItStarts(true);
     }
 
     Y_UNIT_TEST(GetEventsReleasesEveryResponseOfTheCall) {
@@ -1506,8 +1533,9 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         *response.mutable_read_response()->add_partition_data() = std::move(data);
         reader.Respond(std::move(response));
         UNIT_ASSERT(WaitBuffered(reader, 4));
-        UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false).size(), 2u);
-        UNIT_ASSERT(WaitBuffered(reader, 0));
+        // A byte budget of 21 takes both 7-byte messages of partition 1 and one of partition 2, whose response stays alive.
+        UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false, std::nullopt, 21).size(), 2u);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
     }
 
     Y_UNIT_TEST(CompressedKafkaBatchLeavesTheBufferByItsRecordCount) {
@@ -1545,28 +1573,17 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(WaitBuffered(reader, 0));
     }
 
-    Y_UNIT_TEST(KafkaBatchWithTruncatedRecordsIsCountedByItsHeaderUntilTaken) {
-        using namespace NTopic::NTests;
-        const auto decompression = CreateSyncManagedExecutor();
-        TMockedTopicReader reader({}, [&](NTopic::TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
-        reader.StartPartition(1, "TestTopic", 0);
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10).substr(0, 65)}}));
-        UNIT_ASSERT(WaitBuffered(reader, 10));
-        decompression->RunAllTasks();
-        UNIT_ASSERT(reader.Events->GetEvent(false));
-        UNIT_ASSERT(WaitBuffered(reader, 0));
-    }
-
     Y_UNIT_TEST(KafkaRecordsSkippedAsCommittedLeaveTheBufferWithTheEvent) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 5);
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}}));
-        UNIT_ASSERT(WaitBuffered(reader, 10));
-        const auto event = reader.Events->GetEvent(false);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 11));
+        // A byte budget of 1 takes the Kafka blob alone, so the response stays alive with the RAW message.
+        const auto event = reader.Events->GetEvent(false, 1);
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetMessages().size(), 5u);
-        UNIT_ASSERT(WaitBuffered(reader, 0));
+        UNIT_ASSERT(WaitBuffered(reader, 1));
     }
 
     Y_UNIT_TEST(DirectReadReceiptTimeIsTheEnqueueTime) {

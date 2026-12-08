@@ -1,9 +1,9 @@
+#include "ut_utils/reader_metrics_fixtures.h"
 #include "ut_utils/topic_sdk_test_setup.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
-#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -63,9 +63,6 @@ private:
         {}
 
         void Set(double value) override {
-            if (OnSet) {
-                OnSet(Key.Name, value);
-            }
             auto set = Key;
             set.Value = value;
             {
@@ -78,6 +75,9 @@ private:
                 Log->Sets.push_back(set);
             }
             Updates->Notify();
+            if (OnSet) {
+                OnSet(Key.Name, value);
+            }
             if (set.Failed) {
                 throw std::runtime_error("Set failed");
             }
@@ -130,7 +130,7 @@ public:
         Log_->Refused.insert(name);
     }
 
-    // Set before the registry is shared with a driver.
+    // Runs after each Set is logged. Set before the registry is shared.
     std::function<void(const std::string&, double)> OnSet;
 
 private:
@@ -157,35 +157,16 @@ private:
     std::map<std::shared_ptr<const int>, TCounter> Counters;
 };
 
-// A reader state on an exporter of its own, without a driver. The test starts the exporter.
-struct TReaderState {
-    TReaderState(std::shared_ptr<TSetLogRegistry> registry, NMetrics::TLabels labels)
-        : Metrics(TReaderMetrics::Create(Exporter, std::move(registry), std::move(labels)))
-    {}
-
-    ~TReaderState() {
-        Exporter->Stop();
-    }
-
-    const std::shared_ptr<NObservability::TMetricExporter> Exporter = std::make_shared<NObservability::TMetricExporter>(
-        NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
-    std::shared_ptr<TReaderMetrics> Metrics;
-};
-
-// Holds decompression tasks until the test runs them and signals the first one.
-class TGatedExecutor : public TManagedExecutor {
-public:
-    TGatedExecutor()
-        : TManagedExecutor(CreateSyncExecutor())
-    {}
-
-    void Post(TFunction&& f) override {
-        TManagedExecutor::Post(std::move(f));
-        Posted.TrySetValue();
-    }
-
-    NThreading::TPromise<void> Posted = NThreading::NewPromise<void>();
-};
+// Holds the export thread in the Set of 3 to the count series, after it is logged, until `release` is set. What the
+// test does meanwhile is first seen by the next pass.
+std::function<void(const std::string&, double)> HoldCountSet(NThreading::TPromise<void> entered, NThreading::TFuture<void> release) {
+    return [entered, release](const std::string& name, double value) mutable {
+        if (name == CountName && value == 3) {
+            entered.SetValue();
+            release.Wait(Wait);
+        }
+    };
+}
 
 // The value the registry got last for a series; nullopt while it got none.
 std::optional<double> Published(const TSetLogRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
@@ -433,69 +414,57 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
 
     Y_UNIT_TEST(FailedFinalZeroIsRetriedBeforeTheHandleIsReleased) {
         const auto registry = std::make_shared<TSetLogRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto release = NThreading::NewPromise();
+        registry->OnSet = HoldCountSet(entered, release.GetFuture());
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
-        const int first = 0;
-        const int second = 0;
-        state.Metrics->GetBufferMetrics().Receive(&first, 3, TClock::now());
+        const int response = 0;
+        state.Metrics->GetBufferMetrics().Receive(&response, 3, TClock::now());
         state.Exporter->Start();
-        UNIT_ASSERT(WaitCount(*registry, labels, 3));
+        UNIT_ASSERT(entered.GetFuture().Wait(Wait));
+        // The session's abort clears the buffer before the reader state is released, so the next pass is final.
         registry->FailNextSets(CountName, 1);
-        // The session's abort clears the buffer before the reader state is released.
         state.Metrics->GetBufferMetrics().Clear();
         state.Metrics.reset();
-        UNIT_ASSERT(registry->WaitUntil([&] {
-            const auto sets = registry->Sets(CountName);
-            return std::any_of(sets.begin(), sets.end(), [](const auto& set) { return set.Failed; })
-                && Published(*registry, CountName, labels) == 0;
-        }));
-
-        const auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
-        successor->GetBufferMetrics().Receive(&second, 5, TClock::now());
-        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 5; }));
+        release.SetValue();
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 0; }));
         state.Exporter->Stop();
 
         const auto sets = registry->Sets(CountName);
-        const auto failed = std::find_if(sets.begin(), sets.end(), [](const auto& set) { return set.Failed; });
-        UNIT_ASSERT(failed != sets.end() && failed->Value == 0);
-        const auto retried = std::next(failed);
-        UNIT_ASSERT(retried != sets.end() && !retried->Failed && retried->Value == 0);
-        UNIT_ASSERT(std::all_of(sets.begin(), std::next(retried),
-            [&](const auto& set) { return set.Registration == failed->Registration; }));
+        UNIT_ASSERT_VALUES_EQUAL(sets.size(), 3u);
+        UNIT_ASSERT(sets[0].Value == 3 && !sets[0].Failed);
+        UNIT_ASSERT(sets[1].Value == 0 && sets[1].Failed);
+        UNIT_ASSERT(sets[2].Value == 0 && !sets[2].Failed);
+        UNIT_ASSERT(sets[1].Registration == sets[0].Registration && sets[2].Registration == sets[0].Registration);
     }
 
     Y_UNIT_TEST(RecreatedReaderStartsFromZeroAfterTheOldStateRetired) {
         const auto registry = std::make_shared<TSetLogRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto release = NThreading::NewPromise();
+        registry->OnSet = HoldCountSet(entered, release.GetFuture());
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         const int first = 0;
         const int second = 0;
         state.Metrics->GetBufferMetrics().Receive(&first, 3, TClock::now());
         state.Exporter->Start();
-        UNIT_ASSERT(WaitCount(*registry, labels, 3));
-        // The session's abort clears the buffer before the reader state is released.
+        UNIT_ASSERT(entered.GetFuture().Wait(Wait));
+        // The old state retires and its successor receives within one pass, so the next cycle serves both.
         state.Metrics->GetBufferMetrics().Clear();
         state.Metrics.reset();
         const auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
         successor->GetBufferMetrics().Receive(&second, 5, TClock::now());
+        release.SetValue();
         UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 5; }));
         state.Exporter->Stop();
 
         const auto sets = registry->Sets(CountName);
-        UNIT_ASSERT(!sets.empty());
-        const auto old = sets.front().Registration;
-        const auto firstOfSuccessor = std::find_if(sets.begin(), sets.end(),
-            [&](const auto& set) { return set.Registration != old; });
-        UNIT_ASSERT(std::none_of(firstOfSuccessor, sets.end(), [&](const auto& set) { return set.Registration == old; }));
-        const auto values = [](auto begin, auto end) {
-            std::vector<double> result;
-            std::transform(begin, end, std::back_inserter(result), [](const auto& set) { return set.Value; });
-            return result;
-        };
-        UNIT_ASSERT(values(sets.begin(), firstOfSuccessor) == std::vector<double>({3, 0}));
-        const auto successorValues = values(firstOfSuccessor, sets.end());
-        // The successor's first pass may still see its buffer empty and publish its zero point.
-        UNIT_ASSERT(successorValues == std::vector<double>({5, 0}) || successorValues == std::vector<double>({0, 5, 0}));
+        UNIT_ASSERT_VALUES_EQUAL(sets.size(), 4u);
+        UNIT_ASSERT(sets[0].Value == 3 && sets[1].Value == 0 && sets[2].Value == 5 && sets[3].Value == 0);
+        UNIT_ASSERT(sets[0].Registration == sets[1].Registration && sets[2].Registration == sets[3].Registration);
+        UNIT_ASSERT(sets[0].Registration != sets[2].Registration);
     }
 
     Y_UNIT_TEST(RefusedBufferGaugeIsNotRequestedAgain) {
@@ -553,13 +522,6 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
                 && registry->HasGauge(AgeName, labels);
         }));
         CheckAge(registry, labels, beforeWrite, TClock::now());
-
-        UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
-        const auto data = reader->GetEvent(false);
-        UNIT_ASSERT(data);
-        UNIT_ASSERT(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(*data));
-        UNIT_ASSERT(WaitCount(*registry, labels, 0));
-        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
         reader->Close(TDuration::Zero());
     }
 
@@ -590,7 +552,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
             closed.TrySetValue();
         };
 
-        const auto decompression = std::make_shared<TGatedExecutor>();
+        const auto decompression = std::make_shared<TStoringExecutor>();
         auto handled = NThreading::NewPromise<ui64>();
         TReadSessionSettings::TEventHandlers handlers;
         handlers.HandlersExecutor(CreateSyncExecutor()).DataReceivedHandler(

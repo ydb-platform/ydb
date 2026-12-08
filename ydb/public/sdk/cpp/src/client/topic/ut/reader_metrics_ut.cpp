@@ -1,3 +1,4 @@
+#include "ut_utils/reader_metrics_fixtures.h"
 #include "ut_utils/topic_sdk_test_setup.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -8,7 +9,6 @@
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/common/otel_metric_reader.h>
-#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -163,21 +163,6 @@ private:
     std::size_t CompletionThreadCalls = 0;
 };
 
-// Stores the posted tasks until the test runs them, and signals the first one.
-class TStoringExecutor final : public TManagedExecutor {
-public:
-    TStoringExecutor()
-        : TManagedExecutor(CreateSyncExecutor())
-    {}
-
-    void Post(TFunction&& f) override {
-        TManagedExecutor::Post(std::move(f));
-        Posted.TrySetValue();
-    }
-
-    NThreading::TPromise<void> Posted = NThreading::NewPromise();
-};
-
 enum class EVisit {
     Done,
     Refuse,  // returns false with budget left, as when the registry refused
@@ -242,44 +227,13 @@ private:
     std::condition_variable Changed;
 };
 
-// A reader state on an exporter of its own, without a driver. The test starts and stops the exporter.
-// The state's reference to the registry reports its release, and the nodes a test adds live as long
-// as the fixture, so they outlive the last pass whatever the test does.
-class TReaderState {
-public:
-    explicit TReaderState(std::shared_ptr<TFakeMetricRegistry> registry = std::make_shared<TFakeMetricRegistry>(),
-        std::chrono::milliseconds interval = std::chrono::milliseconds(1))
-        : Registry(std::move(registry))
-        , Exporter(std::make_shared<TMetricExporter>(TMetricExporter::TScope{}, interval))
-        , Metrics(TReaderMetrics::Create(Exporter,
-            std::shared_ptr<NMetrics::IMetricRegistry>(Registry.get(), [released = RegistryReleased](NMetrics::IMetricRegistry*) mutable {
-                released.SetValue(std::this_thread::get_id());
-            }),
-            {}))
-    {}
-
-    ~TReaderState() {
-        if (Exporter) {
-            Exporter->Stop();
-        }
-    }
-
-    TCountingNode& AddNode(std::vector<EVisit> script = {}) {
-        return *Nodes.emplace_back(std::make_unique<TCountingNode>(*Metrics, std::move(script)));
-    }
-
-    // The thread on which the state let go of the registry; fails when that does not happen within 30 s.
-    std::thread::id WaitRegistryReleased() const {
-        UNIT_ASSERT(RegistryReleased.GetFuture().Wait(TDuration::Seconds(30)));
-        return RegistryReleased.GetFuture().GetValue();
-    }
-
-    const std::shared_ptr<TFakeMetricRegistry> Registry;
-    const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
-    std::shared_ptr<TMetricExporter> Exporter;
-    std::vector<std::unique_ptr<TCountingNode>> Nodes;
-    std::shared_ptr<TReaderMetrics> Metrics;
-};
+// A counting node enlisted in the state; it lives as long as the fixture.
+TCountingNode& AddNode(TReaderState& state, std::vector<EVisit> script = {}) {
+    auto node = std::make_unique<TCountingNode>(*state.Metrics, std::move(script));
+    auto& result = *node;
+    state.Nodes.push_back(std::move(node));
+    return result;
+}
 
 std::int64_t ExportedValue(const TFakeMetricRegistry& registry, const std::string& name,
     const NMetrics::TLabels& labels = UnitTopicLabels)
@@ -697,9 +651,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(ThrownRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto& node = AddNode(state, {EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
         int cycleRequests = 0;
         registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
@@ -725,9 +679,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(ThrownGaugeRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        auto& node = state.AddNode({EVisit::LeaveOne});
+        auto& node = AddNode(state, {EVisit::LeaveOne});
         auto thrown = NThreading::NewPromise();
         int requests = 0;
         registry->OnGauge = [&](const std::string&) {
@@ -813,7 +767,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RetiredStateRetriesItsFinalZeroUntilItSucceeds) {
         TReaderState state;
-        auto& node = state.AddNode({EVisit::Refuse, EVisit::Refuse});
+        auto& node = AddNode(state, {EVisit::Refuse, EVisit::Refuse});
         node.MarkDirty();
         state.Metrics.reset();
         state.Exporter->Start();
@@ -828,8 +782,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(PassVisitsOnlyMarkedNodes) {
         TReaderState state;
-        auto& a = state.AddNode();
-        auto& b = state.AddNode();
+        auto& a = AddNode(state);
+        auto& b = AddNode(state);
         state.Exporter->Start();
 
         a.MarkDirty();
@@ -845,8 +799,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(OutOfBudgetNodeContinuesInTheSameCycle) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
-        auto& node = state.AddNode({EVisit::Exhaust, EVisit::Exhaust});
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
+        auto& node = AddNode(state, {EVisit::Exhaust, EVisit::Exhaust});
         state.Exporter->Start();
 
         node.MarkDirty();
@@ -855,9 +809,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(ThrowingNodeDoesNotStopOtherNodes) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
-        auto& a = state.AddNode({EVisit::Throw});
-        auto& b = state.AddNode();
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
+        auto& a = AddNode(state, {EVisit::Throw});
+        auto& b = AddNode(state);
         b.MarkDirty();
         a.MarkDirty(); // the stack of marked nodes is visited from the top: A first
         state.Exporter->Start();
@@ -895,7 +849,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(StopPublishesWhatWasRecordedInTheCoolDown) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
         state.Exporter->Start();
 
@@ -911,8 +865,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(StopVisitsEveryNodeOnceAndReleasesIt) {
         TReaderState state;
-        auto& a = state.AddNode();
-        auto& b = state.AddNode();
+        auto& a = AddNode(state);
+        auto& b = AddNode(state);
         state.Exporter->Start();
 
         a.MarkDirty();

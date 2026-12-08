@@ -773,14 +773,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             if (status == NKikimrScheme::StatusAlreadyExists) {
                 return AllocateTxId();
             }
-            const bool createRejected = TxBody.HasCreateCdcStream() && EqualToOneOf(status,
-                NKikimrScheme::StatusPathDoesNotExist, NKikimrScheme::StatusPathIsNotDirectory,
-                NKikimrScheme::StatusSchemeError, NKikimrScheme::StatusNameConflict,
-                NKikimrScheme::StatusInvalidParameter, NKikimrScheme::StatusReadOnly,
-                NKikimrScheme::StatusAccessDenied, NKikimrScheme::StatusQuotaExceeded,
-                NKikimrScheme::StatusResourceExhausted);
-            if (status == NKikimrScheme::StatusPreconditionFailed || createRejected) {
-                Cdc->Refusal = TCdcCreation::TRefusal{TxBody, status, record.GetReason()};
+            if (Cdc->RememberRefusal(TxBody, status, record.GetReason())) {
                 return AllocateTxId();
             }
         }
@@ -1375,13 +1368,13 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         PassAway();
     }
 
-    void Error(NKikimrScheme::EStatus status, const TString& error, bool cdcStreamAbsent = false) {
+    void Error(NKikimrScheme::EStatus status, const TString& error, bool managedStreamAbsent = false) {
         YDB_LOG_ERROR("Error",
             {"status", status},
             {"reason", error});
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, status, error);
-        result->CdcStreamAbsent = cdcStreamAbsent;
+        result->ManagedStreamAbsent = managedStreamAbsent;
         Send(Parent, result.Release());
         PassAway();
     }

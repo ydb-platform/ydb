@@ -46,6 +46,7 @@ struct TCdcCreation {
     };
     std::optional<TRefusal> Refusal;
 
+    bool RememberRefusal(const NKikimrSchemeOp::TModifyScheme& proposal, NKikimrScheme::EStatus status, const TString& reason);
     bool MatchesSource(const NYdb::NTable::TTableDescription& table) const;
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);

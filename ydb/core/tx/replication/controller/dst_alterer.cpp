@@ -123,8 +123,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
             if (EqualToOneOf(replication.GetImportState(),
                     NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE,
-                    NKikimrSchemeOp::TTableReplicationConfig::IMPORTED))
-            {
+                    NKikimrSchemeOp::TTableReplicationConfig::IMPORTED)) {
                 return Success();
             }
             if (replication.GetImportState() != NKikimrSchemeOp::TTableReplicationConfig::IMPORTING) {
@@ -134,14 +133,34 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Success();
         }
 
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        auto& alter = *tx.MutableAlterTable();
+        DstPathId.ToProto(alter.MutablePathId());
+
         ClearingCdcSetup = replication.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING;
         if (ClearingCdcSetup) {
-            SetupReplicationConfig = replication;
-            SetupReplicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE);
+            auto& config = *alter.MutableReplicationConfig();
+            config = replication;
+            config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE);
+        } else {
+            for (const auto& stream : CdcStreams) {
+                if (stream.Activate) {
+                    stream.PathId.ToProto(alter.AddActivateCdcStreams());
+                }
+            }
+            // Older SchemeShards must see an empty ALTER if activation is required.
+            if (!alter.ActivateCdcStreamsSize()) {
+                alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+            }
         }
 
-        CdcTableVersion = self.GetPathVersion();
-        AlterDst();
+        if (self.GetPathVersion()) {
+            auto& condition = *tx.AddApplyIf();
+            condition.SetPathId(DstPathId.LocalPathId);
+            condition.SetPathVersion(self.GetPathVersion());
+        }
+        SendAlter(tx);
     }
 
     STATEFN(StateDescribeTopic) {
@@ -245,9 +264,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void AlterDst() {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        auto& tx = *ev->Record.AddTransaction();
-
+        NKikimrSchemeOp::TModifyScheme tx;
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable: {
@@ -255,40 +272,27 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             auto& alter = *tx.MutableAlterTable();
             DstPathId.ToProto(alter.MutablePathId());
 
-            if (ClearingCdcSetup) {
-                *alter.MutableReplicationConfig() = SetupReplicationConfig;
-            } else {
-                for (const auto& stream : CdcStreams) {
-                    if (stream.Activate) {
-                        stream.PathId.ToProto(alter.AddActivateCdcStreams());
-                    }
-                }
-                // Older SchemeShards must see an empty ALTER if activation is required.
-                if (!alter.ActivateCdcStreamsSize()) {
-                    alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-                }
-            }
-
-            if (CdcTableVersion) {
-                auto& condition = *tx.AddApplyIf();
-                condition.SetPathId(DstPathId.LocalPathId);
-                condition.SetPathVersion(CdcTableVersion);
-            }
+            alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
             break;
         }
         case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
-            tx.CopyFrom(TopicTx);
-            break;
+            return SendAlter(TopicTx);
         case TReplication::ETargetKind::Transfer:
             break;
         }
 
+        SendAlter(tx);
+    }
+
+    void SendAlter(NKikimrSchemeOp::TModifyScheme& tx) {
+        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         tx.SetInternal(true);
         if (ReplicationPathId) {
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         }
 
+        ev->Record.AddTransaction()->Swap(&tx);
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
         Become(&TThis::StateAlterDst);
     }
@@ -547,10 +551,8 @@ private:
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
-    ui64 CdcTableVersion = 0;
     bool CompletingCdcSetup = false;
     bool ClearingCdcSetup = false;
-    NKikimrSchemeOp::TTableReplicationConfig SetupReplicationConfig;
     bool WaitingForCompletion = false;
     TActorId PipeCache;
     TString AlterError;

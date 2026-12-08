@@ -103,9 +103,7 @@ public:
                     NIceDb::TUpdate<Schema::Targets::DirectoryPath>(directoryPath)
                 );
 
-                if (!target.CdcStreams.empty()) {
-                    AddCdcTargets(target, tid, db);
-                }
+                AddCdcTargets(target, tid, db);
 
                 YDB_LOG_NOTICE_CTX(ctx, "Add target",
                     {"rid", rid},

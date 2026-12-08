@@ -352,24 +352,9 @@ public:
                 == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
         {
             for (auto* target : Replication->GetTargets()) {
-                if (auto* cdc = TTargetCdc::Cast(target);
-                    cdc && cdc->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::RUNNING)
-                {
-                    auto& state = cdc->GetCdc();
-                    if (state.HasSourceStream() && !state.HasInitialCreateTxId()) {
-                        // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
-                        target->Shutdown(ctx);
-                        target->SetDstState(TReplication::EDstState::Done);
-                        state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-                        if (target->GetStreamState() != TReplication::EStreamState::Error) {
-                            target->SetIssue({});
-                        }
-                    } else {
-                        // An admitted initial CREATE can finish locally even when the source is offline.
-                        state.SetPhase(NKikimrReplicationController::TCdcTarget::STOPPING);
-                    }
+                if (auto* cdc = TTargetCdc::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
                     db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
-                        NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()),
+                        NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()),
                         NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                         NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
                 }

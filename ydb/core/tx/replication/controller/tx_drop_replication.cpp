@@ -1,8 +1,6 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
-#include <util/generic/hash_set.h>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -113,15 +111,6 @@ public:
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
         );
 
-        THashSet<ui64> cdcParents;
-        if (!record.GetCascade()) {
-            for (const auto* target : Replication->GetTargets()) {
-                if (const auto* child = TTargetCdc::Cast(target)) {
-                    cdcParents.insert(child->GetCdc().GetParentTargetId());
-                }
-            }
-        }
-
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
             if (!target) {
@@ -157,21 +146,14 @@ public:
                 // CASCADE removes the owned table, which fences later child creation.
                 target->SetDstState(finishBirth ? TReplication::EDstState::Creating : TReplication::EDstState::Done);
             } else if (!record.GetCascade() && child) {
-                using TCdc = NKikimrReplicationController::TCdcTarget;
-                auto& state = child->GetCdc();
-                if (state.GetPhase() == TCdc::FINISHED) {
+                if (!child->PrepareDirectDrop()) {
                     continue;
                 }
-                if (state.GetPhase() == TCdc::PREPARED) {
-                    state.SetPhase(TCdc::FINISHED);
-                    target->SetDstState(TReplication::EDstState::Done);
-                } else {
-                    state.SetPhase(TCdc::STOPPING);
-                    target->SetDstState(TReplication::EDstState::Alter);
-                }
                 db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()));
-            } else if (cdcParents.contains(tid) || (record.GetCascade() && child)) {
+                    NIceDb::TUpdate<Schema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
+            } else if ((!record.GetCascade() && !Replication->GetCdcChildren(tid).empty())
+                || (record.GetCascade() && child))
+            {
                 // Direct DROP keeps the parent read-only. CASCADE drops its CDC children with the parent.
                 target->SetDstState(TReplication::EDstState::Done);
             } else if (target->GetKind() == TReplication::ETargetKind::Topic

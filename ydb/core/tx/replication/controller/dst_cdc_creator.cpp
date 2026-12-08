@@ -34,6 +34,21 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
 
 } // anonymous namespace
 
+bool TCdcCreation::RememberRefusal(const NKikimrSchemeOp::TModifyScheme& proposal,
+        NKikimrScheme::EStatus status, const TString& reason) {
+    const bool createRejected = proposal.HasCreateCdcStream() && EqualToOneOf(status,
+        NKikimrScheme::StatusPathDoesNotExist, NKikimrScheme::StatusPathIsNotDirectory,
+        NKikimrScheme::StatusSchemeError, NKikimrScheme::StatusNameConflict,
+        NKikimrScheme::StatusInvalidParameter, NKikimrScheme::StatusReadOnly,
+        NKikimrScheme::StatusAccessDenied, NKikimrScheme::StatusQuotaExceeded,
+        NKikimrScheme::StatusResourceExhausted);
+    if (status != NKikimrScheme::StatusPreconditionFailed && !createRejected) {
+        return false;
+    }
+    Refusal = TRefusal{proposal, status, reason};
+    return true;
+}
+
 bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table) const {
     const auto& expected = Settings.SourceStream;
     const auto& feeds = table.GetChangefeedDescriptions();

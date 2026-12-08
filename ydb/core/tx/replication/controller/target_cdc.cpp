@@ -1,6 +1,5 @@
 #include "target_cdc.h"
 #include "dst_creator.h"
-#include "schema.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -25,7 +24,88 @@ bool TTargetCdc::ActivateOnDetach() const {
     return Cdc.GetActivateOnDetach();
 }
 
-bool TTargetCdc::OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+void TTargetCdc::ApplyDstCreateResult(const TPathId& dstPathId, const TCdc& created) {
+    if (!dstPathId) {
+        // Persist the reserved CREATE before starting destination DDL.
+        *Cdc.MutableTablePathId() = created.GetTablePathId();
+        Cdc.SetActivateOnDetach(created.GetActivateOnDetach());
+        Cdc.SetInitialCreateTxId(created.GetInitialCreateTxId());
+        *Cdc.MutableDefinition() = created.GetDefinition();
+        *Cdc.MutableTopicSetup() = created.GetTopicSetup();
+        return;
+    }
+
+    SetDstPathId(dstPathId);
+    SetDstState(EDstState::Alter);
+    *Cdc.MutableStreamPathId() = created.GetStreamPathId();
+    Cdc.ClearInitialCreateTxId();
+    Cdc.ClearSourceStream();
+    Cdc.ClearDefinition();
+    Cdc.ClearTopicSetup();
+
+    const auto* replication = GetReplication();
+    if (replication->GetState() == TReplication::EState::Removing) {
+        // Initial setup leaves the disabled stream without a mirrorer.
+        Cdc.SetPhase(TCdc::FINISHED);
+        SetDstState(EDstState::Done);
+    } else if (replication->GetDesiredState() == TReplication::EState::Done
+        && Cdc.GetPhase() == TCdc::STOPPING)
+    {
+        Cdc.SetPhase(TCdc::PREPARED);
+    }
+}
+
+bool TTargetCdc::PrepareForceDone(const TActorContext& ctx) {
+    if (Cdc.GetPhase() != TCdc::RUNNING) {
+        return false;
+    }
+
+    if (Cdc.HasSourceStream() && !Cdc.HasInitialCreateTxId()) {
+        // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
+        Shutdown(ctx);
+        SetDstState(TReplication::EDstState::Done);
+        Cdc.SetPhase(TCdc::FINISHED);
+        if (GetStreamState() != TReplication::EStreamState::Error) {
+            SetIssue({});
+        }
+    } else {
+        // An admitted initial CREATE can finish locally even when the source is offline.
+        Cdc.SetPhase(TCdc::STOPPING);
+    }
+    return true;
+}
+
+bool TTargetCdc::PrepareDirectDrop() {
+    if (Cdc.GetPhase() == TCdc::FINISHED) {
+        return false;
+    }
+
+    if (Cdc.GetPhase() == TCdc::PREPARED) {
+        Cdc.SetPhase(TCdc::FINISHED);
+        SetDstState(EDstState::Done);
+    } else {
+        Cdc.SetPhase(TCdc::STOPPING);
+        SetDstState(EDstState::Alter);
+    }
+    return true;
+}
+
+bool TTargetCdc::FinishAbsentStream(const TActorContext& ctx) {
+    const auto* replication = GetReplication();
+    if (replication->GetState() != TReplication::EState::Removing
+        && !(replication->GetDesiredState() == TReplication::EState::Done && Cdc.GetPhase() == TCdc::STOPPING))
+    {
+        return false;
+    }
+
+    Cdc.ClearInitialCreateTxId();
+    Cdc.SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+    Shutdown(ctx);
+    return true;
+}
+
+bool TTargetCdc::OnDstAltered(const TActorContext& ctx) {
     if (Cdc.GetPhase() != TCdc::STOPPING) {
         return false;
     }
@@ -38,8 +118,6 @@ bool TTargetCdc::OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx) {
     }
 
     Shutdown(ctx);
-    db.Table<TControllerSchema::Targets>().Key(GetReplication()->GetId(), GetId()).Update(
-        NIceDb::TUpdate<TControllerSchema::Targets::Cdc>(Cdc.SerializeAsString()));
     return true;
 }
 

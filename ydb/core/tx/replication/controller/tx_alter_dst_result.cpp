@@ -70,10 +70,12 @@ public:
             if (auto* cdc = TTargetCdc::Cast(target); cdc
                 && (removing || Replication->GetDesiredState() == TReplication::EState::Done))
             {
-                if (!cdc->OnDstAltered(db, ctx)) {
+                if (!cdc->OnDstAltered(ctx)) {
                     Replication.Reset();
                     return true;
                 }
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
             } else if (removing) {
                 target->SetDstState(TReplication::EDstState::Done);
             } else {

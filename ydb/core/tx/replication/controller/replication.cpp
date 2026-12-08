@@ -617,7 +617,7 @@ void TReplication::SetDesiredState(EState state) {
 }
 
 void TReplication::InitDiscoveryRevision(ui32 controllerGeneration) {
-    Impl->DiscoveryRevision = ui64(controllerGeneration) << 32;
+    Impl->DiscoveryRevision = static_cast<ui64>(controllerGeneration) << 32;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {

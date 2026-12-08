@@ -7021,7 +7021,7 @@ private:
 
         const auto& data = PendingResult->Data;
         while (PendingBatchIndex < data.size()) {
-            const auto rows = GetRows(data[PendingBatchIndex], PendingRowIndex);
+            const auto rows = GetRows(data[PendingBatchIndex]).subspan(PendingRowIndex);
             for (size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
                 if (TransformOutput->GetFillLevel() != NYql::NDq::EDqFillLevel::NoLimit) {
                     CA_LOG_D("TKqpForwardWriteActor TransformOutput is full, waiting for drain");

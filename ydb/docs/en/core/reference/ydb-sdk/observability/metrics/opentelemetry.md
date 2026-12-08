@@ -442,7 +442,7 @@ Reader and Writer names are set by the application. The name does not change on 
           .withMeter(meter, "orders-reader")
           .build());
 
-      // Используйте writer и reader
+      // Use writer and reader
   }
   ```
 

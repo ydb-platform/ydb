@@ -20,5 +20,9 @@ bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     return left.SerializeAsString() == right.SerializeAsString();
 }
 
+bool IsSecondaryIndexType(TStringBuf type) {
+    return type == "GlobalSync" || type == "GlobalAsync" || type == "GlobalUnique";
+}
+
 
 }

@@ -90,8 +90,13 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
                 return false;
             }
         }
+
+        const bool isSecondaryIndex = IsSecondaryIndexType(index.GetType());
+        THashSet<TString> dataColumns;
         for (const auto& name : index.GetDataColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
+            if (!columns.contains(name) || !dataColumns.insert(name).second
+                || (isSecondaryIndex && indexColumns.contains(name)))
+            {
                 return false;
             }
         }

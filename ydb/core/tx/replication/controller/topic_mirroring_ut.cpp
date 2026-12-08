@@ -181,7 +181,7 @@ public:
         Deferred,
     };
 
-    // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
+    // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1)
@@ -691,6 +691,84 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
+        // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 3);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+
+        NYdb::NTopic::TAlterTopicSettings enable;
+        enable.BeginAlterPartitioningSettings()
+            .MinActivePartitions(3)
+            .MaxActivePartitions(8)
+            .BeginAlterAutoPartitioningSettings()
+                .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings();
+        const auto enabled = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", enable).GetValueSync();
+        });
+        UNIT_ASSERT_C(enabled.IsSuccess(), enabled.GetIssues().ToString());
+
+        const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum, ui64 maximum) {
+            const auto& settings = description.GetPartitioningSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMinActivePartitions(), minimum);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxActivePartitions(), maximum);
+            UNIT_ASSERT(settings.GetAutoPartitioningSettings().GetStrategy()
+                == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+            TVector<ui64> ids;
+            for (const auto& partition : description.GetPartitions()) {
+                UNIT_ASSERT(partition.GetParentPartitionIds().empty());
+                UNIT_ASSERT(partition.GetChildPartitionIds().empty());
+                UNIT_ASSERT(partition.GetActive());
+                ids.push_back(partition.GetPartitionId());
+            }
+            Sort(ids);
+            UNIT_ASSERT_VALUES_EQUAL(ids.size(), 3);
+            for (ui64 id = 0; id < ids.size(); ++id) {
+                UNIT_ASSERT_VALUES_EQUAL(ids[id], id);
+            }
+        };
+        const auto initial = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
+        checkRoots(initial.GetTopicDescription(), 3, 8);
+
+        NYdb::NTopic::TAlterTopicSettings decrease;
+        decrease.BeginAlterPartitioningSettings().MinActivePartitions(1).EndAlterTopicPartitioningSettings();
+        const auto altered = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", decrease).GetValueSync();
+        });
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        const auto source = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
+        checkRoots(source.GetTopicDescription(), 1, 8);
+
+        // Check the initial creation too: later graph reconciliation must not hide a wrong root count.
+        ui32 createdRootCount = 0;
+        auto observer = test.Destination.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(
+            [&](auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup
+                        && tx.GetWorkingDir() == "/Root" && tx.GetCreatePersQueueGroup().GetName() == "topic") {
+                        createdRootCount = tx.GetCreatePersQueueGroup().GetTotalGroupCount();
+                    }
+                }
+            });
+        test.Start("localhost");
+        UNIT_ASSERT_VALUES_EQUAL(createdRootCount, 3);
+
+        NYdb::NTopic::TTopicClient destinationClient(test.Destination.GetDriver());
+        const auto destination = test.Destination.RunCall([&] {
+            return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
+        checkRoots(destination.GetTopicDescription(), 3, 8);
+    }
+
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,

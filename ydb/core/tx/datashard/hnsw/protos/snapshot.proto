@@ -2,6 +2,8 @@ syntax = "proto2";
 
 package NKikimrHnsw;
 
+import "ydb/core/protos/base.proto";
+
 message TSnapshotHeader {
     enum EKind {
         KIND_UNSPECIFIED = 0;
@@ -29,4 +31,6 @@ message TSnapshotHeader {
     optional EChecksum Checksum = 3;
     optional uint64 EntryCount = 4;
     optional TGraph Graph = 5;
+    // Absent in older journals, which have no retention floor.
+    optional NKikimrProto.TRowVersion JournalLowerReadVersion = 6;
 }

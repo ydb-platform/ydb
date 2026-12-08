@@ -22,7 +22,7 @@ namespace NKikimr::NDataShard {
         ui64 RetireIfOverLimit(ui64 owner);
         void Retire(ui64 owner);
         bool IsRetiring(ui64 owner) const;
-        void Request(ui64 bytes, ui64 owner);
+        void Request(ui64 bytes, ui64 owner, bool failedAdmission = false);
         ui64 GetDemand(ui64 owner) const;
         void SetConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer);
         void SetLimit(ui64 limit) noexcept;

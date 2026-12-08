@@ -422,20 +422,21 @@ class TCdcChangeSenderMain
 
     static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
 
-    void Retry() {
-        Schedule(ResolveRetryInterval, new TEvents::TEvWakeup());
+    template <typename T>
+    void Retry(T delay) {
+        Schedule(delay, new TEvents::TEvWakeup());
     }
 
     void LogCritAndRetry(const TString& error) {
         YDB_LOG_CRIT("Critical error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     void LogWarnAndRetry(const TString& error) {
         YDB_LOG_WARN("Recoverable error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     template <typename CheckFunc, typename FailFunc, typename T, typename... Args>
@@ -620,7 +621,7 @@ class TCdcChangeSenderMain
         if (TopicVersion && TopicVersion == topicVersion) {
             // PQ may have retired a partition before SchemeCache received the new layout.
             // Recreate the writer now and space out lookups if it fails again.
-            NextLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
+            EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
             return Become(&TThis::StateMain);
         }
@@ -658,7 +659,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        NextLayoutRefresh = TMonotonic::Zero();
+        EarliestLayoutRefresh = TMonotonic::Zero();
         CreateSenders(shouldUseKeyRangePartitioning
             ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
             : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
@@ -676,11 +677,12 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        if (TActivationContext::Monotonic() >= NextLayoutRefresh) {
+        if (TActivationContext::Monotonic() >= EarliestLayoutRefresh) {
             return ResolveCdcStream();
         }
+
         Become(&TThis::StateResolveCdcStream);
-        Schedule(NextLayoutRefresh, new TEvents::TEvWakeup());
+        Retry(EarliestLayoutRefresh);
     }
 
     bool IsResolved() const override {
@@ -838,7 +840,7 @@ private:
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
     ui64 TopicVersion;
-    TMonotonic NextLayoutRefresh;
+    TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
 

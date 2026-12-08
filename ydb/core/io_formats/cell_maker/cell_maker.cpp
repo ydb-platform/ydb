@@ -271,6 +271,12 @@ namespace {
         }
     };
 
+    TString WriteJson(const NJson::TJsonValue& json) {
+        TStringStream str;
+        NJson::WriteJson(&str, &json, DefaultJsonWriterConfig());
+        return str.Str();
+    }
+
     double GetDoubleSafeWithNanInf(const NJson::TJsonValue& value) {
         if (value.IsString()) {
             const auto& s = value.GetStringSafe();
@@ -476,9 +482,9 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
         case NScheme::NTypeIds::Yson:
             return TCellMaker<TString, TStringBuf>::MakeDirect(cell, NJson2Yson::SerializeJsonValueAsYson(value), pool, err);
         case NScheme::NTypeIds::Json:
-            return TCellMaker<TString, TStringBuf>::MakeDirect(cell, WriteChangeRecordJson(value, DefaultJsonWriterConfig()), pool, err);
+            return TCellMaker<TString, TStringBuf>::MakeDirect(cell, NFormats::WriteJson(value), pool, err);
         case NScheme::NTypeIds::JsonDocument:
-            if (auto result = NBinaryJson::SerializeToBinaryJson(WriteChangeRecordJson(value, DefaultJsonWriterConfig())); std::holds_alternative<NBinaryJson::TBinaryJson>(result)) {
+            if (auto result = NBinaryJson::SerializeToBinaryJson(NFormats::WriteJson(value)); std::holds_alternative<NBinaryJson::TBinaryJson>(result)) {
                 return TCellMaker<TMaybe<NBinaryJson::TBinaryJson>, TStringBuf>::MakeDirect(cell, std::get<NBinaryJson::TBinaryJson>(std::move(result)), pool, err, &BinaryJsonToStringBuf);
             } else {
                 return false;

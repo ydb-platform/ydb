@@ -5,7 +5,6 @@ SRCS(
 )
 
 PEERDIR(
-    contrib/libs/rapidjson
     library/cpp/json
 )
 

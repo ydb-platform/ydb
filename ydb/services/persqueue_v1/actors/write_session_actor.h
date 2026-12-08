@@ -99,6 +99,7 @@ private:
             HFunc(NGRpcService::TGRpcRequestProxy::TEvRefreshTokenResponse, Handle);
 
             HFunc(TEvPQProxy::TEvDieCommand, HandlePoison)
+            HFunc(TEvPQProxy::TEvDieIfAccountDisabled, Handle)
             HFunc(TEvWriteInit,  Handle)
             HFunc(TEvWrite, Handle)
             HFunc(TEvUpdateToken, Handle)
@@ -160,6 +161,7 @@ private:
     void Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx);
 
     void HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
 
     void CloseSession(const TString& errorReason, const PersQueue::ErrorCode::ErrorCode errorCode, const NActors::TActorContext& ctx,

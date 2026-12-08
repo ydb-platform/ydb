@@ -82,6 +82,7 @@ struct TEvPQProxy {
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
         EvReadWindowExhausted,
+        EvDieIfAccountDisabled,
         EvEnd,
     };
 
@@ -451,6 +452,18 @@ struct TEvPQProxy {
             , ErrorCode(errorCode)
         { }
 
+        TString Reason;
+        PersQueue::ErrorCode::ErrorCode ErrorCode;
+    };
+
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
+            , ErrorCode(errorCode)
+        { }
+
+        TString Account;
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
     };

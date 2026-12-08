@@ -115,6 +115,7 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
         return;
     }
 
+    THashSet<TActorId> sessionsToDie;
     for (const auto& sessionsByPreferredCluster : SessionsByRemotePreferredCluster) {
         const auto& cluster = sessionsByPreferredCluster.first;
         if (rebalanceClusters.contains(cluster) || !remoteClusters.contains(cluster)) {
@@ -129,8 +130,29 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
                 if (createdAt <= closeUpToCreatedAt) {
                     const auto& workerID = Sessions[session.first];
                     Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason, PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED));
+                    sessionsToDie.emplace(workerID);
                 }
             }
+        }
+    }
+
+    THashSet<TString> disabledAccounts;
+    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
+        if (!LocalCluster) {
+            continue;
+        }
+        const auto weight = accountClusters.WriteWeights.find(*LocalCluster);
+        if (weight != accountClusters.WriteWeights.end() && weight->second == 0) {
+            disabledAccounts.emplace(accountName);
+        }
+    }
+
+    for (const auto& disabledAccount : disabledAccounts) {
+        for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
+            if (sessionsToDie.contains(it->second)) {
+                continue;
+            }
+            Send(it->second, new TEvPQProxy::TEvDieIfAccountDisabled(disabledAccount, "account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
         }
     }
 }

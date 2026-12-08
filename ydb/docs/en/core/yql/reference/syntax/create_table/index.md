@@ -19,8 +19,8 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
   [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])]
   [, ...],
     INDEX <index_name>
-      GLOBAL
-      [SYNC|ASYNC]
+      { GLOBAL [UNIQUE] [SYNC|ASYNC]
+      | LOCAL }
       [USING <index_type>]
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]

@@ -306,10 +306,13 @@ SELECT SetSymmetricDifference(
 
 The `DictInsert`, `DictUpsert`, `DictUpdate`, and `DictRemove` functions require the server to select YQL language version 2025.04 or later. Check the [server language setting](../types/linear.md) before running the examples.
 
+These operations also accept an optional dictionary. A present dictionary is modified and remains optional; an absent input produces an absent optional dictionary.
+
 ### Signature
 
 ```yql
 DictInsert(Dict<K,V>,K,V)->Dict<K,V>
+DictInsert(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
@@ -330,6 +333,7 @@ SELECT ListSort(DictKeys(DictInsert({'foo'}, 'bar', Void()))); -- ['bar','foo']
 
 ```yql
 DictUpsert(Dict<K,V>,K,V)->Dict<K,V>
+DictUpsert(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
@@ -348,6 +352,7 @@ SELECT DictUpsert({'foo':1}, 'foo', 2); -- {'foo':2}
 
 ```yql
 DictUpdate(Dict<K,V>,K,V)->Dict<K,V>
+DictUpdate(Dict<K,V>?,K,V)->Dict<K,V>?
 ```
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
@@ -366,6 +371,7 @@ SELECT DictUpdate({'foo':1}, 'foo', 2); -- {'foo':2}
 
 ```yql
 DictRemove(Dict<K,V>,K)->Dict<K,V>
+DictRemove(Dict<K,V>?,K)->Dict<K,V>?
 ```
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).

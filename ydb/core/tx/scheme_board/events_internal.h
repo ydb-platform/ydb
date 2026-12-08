@@ -339,7 +339,7 @@ struct TEvNotifyBuilder: public TEvNotify {
     explicit TEvNotifyBuilder(const TPathId& pathId, const bool isDeletion = false);
     explicit TEvNotifyBuilder(const TString& path, const TPathId& pathId, const bool isDeletion = false);
 
-    void SetPathDescription(const TOpaquePathDescription& pathDescription);
+    void SetPathDescription(const TOpaquePathDescription& pathDescription, bool includeDescription = true);
 };
 
 struct TEvNotifyAck: public TEventPB<TEvNotifyAck, NKikimrSchemeBoard::TEvNotifyAck, TSchemeBoardEvents::EvNotifyAck> {

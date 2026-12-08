@@ -26,6 +26,8 @@
 #include <util/string/cast.h>
 #include <util/generic/xrange.h>
 
+#include <atomic>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEME_BOARD_SUBSCRIBER
 
 namespace NKikimr {
@@ -35,6 +37,78 @@ using EDeletionPolicy = ESchemeBoardSubscriberDeletionPolicy;
 namespace NSchemeBoard {
 
 namespace {
+
+    // One subscriber actor exists per (subscription, replica). Bound the bases
+    // across all of them so large partition maps cannot grow with fan-out.
+    constexpr size_t MaxRetainedDescriptionBytes = 64 * 1024 * 1024;
+    constexpr size_t MinRetainedDescriptionBytes = 4096;
+    std::atomic<size_t> RetainedDescriptionBytes = 0;
+
+    class TNotifyDeltaBase {
+        TString Description;
+        TActorId Sender;
+        TPathId PathId;
+        ui64 Version = 0;
+
+    public:
+        TNotifyDeltaBase() = default;
+        TNotifyDeltaBase(const TNotifyDeltaBase&) = delete;
+        TNotifyDeltaBase& operator=(const TNotifyDeltaBase&) = delete;
+
+        ~TNotifyDeltaBase() {
+            Clear();
+        }
+
+        bool Restore(const TActorId& sender, NKikimrSchemeBoard::TEvNotify& record) const {
+            const auto& delta = record.GetPathDescriptionDelta();
+            TString restored;
+            if (Description.empty() || Sender != sender || !record.GetStrong() || record.GetIsDeletion()
+                || !record.HasPathOwnerId() || !record.HasLocalPathId()
+                || PathId != TPathId(record.GetPathOwnerId(), record.GetLocalPathId())
+                || !delta.HasBaseVersion() || Version != delta.GetBaseVersion() || Version >= record.GetVersion()
+                || record.HasDescribeSchemeResultSerialized()
+                || !TryApplyPathDescriptionDelta(Description, delta, restored))
+            {
+                return false;
+            }
+
+            record.ClearPathDescriptionDelta();
+            record.SetDescribeSchemeResultSerialized(std::move(restored));
+            return true;
+        }
+
+        bool Retain(const TActorId& sender, const NKikimrSchemeBoard::TEvNotify& record) {
+            Clear();
+            const auto& data = record.GetDescribeSchemeResultSerialized();
+            if (data.size() < MinRetainedDescriptionBytes || !record.GetStrong() || record.GetIsDeletion()
+                || !record.HasVersion() || !record.HasPathOwnerId() || !record.HasLocalPathId())
+            {
+                return false;
+            }
+
+            TString retained(data);
+            const size_t bytes = retained.capacity();
+            if (RetainedDescriptionBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes
+                    > MaxRetainedDescriptionBytes)
+            {
+                RetainedDescriptionBytes.fetch_sub(bytes, std::memory_order_relaxed);
+                return false;
+            }
+            Description.swap(retained);
+            Sender = sender;
+            PathId = TPathId(record.GetPathOwnerId(), record.GetLocalPathId());
+            Version = record.GetVersion();
+            return true;
+        }
+
+        void Clear() {
+            if (!Description.empty()) {
+                const size_t bytes = Description.capacity();
+                TString().swap(Description);
+                RetainedDescriptionBytes.fetch_sub(bytes, std::memory_order_relaxed);
+            }
+        }
+    };
 
     template <typename T, typename U>
     typename std::enable_if_t<!std::is_same_v<T, U>, bool> IsSame(const T&, const U&) {
@@ -355,9 +429,27 @@ class TReplicaSubscriber: public TMonitorableActor<TDerived> {
             {"ev", ev->Get()->ToString()},
             {"sender", ev->Sender});
 
-        this->Send(ev->Sender, new NInternalEvents::TEvNotifyAck(record.GetVersion()));
+        auto ack = MakeHolder<NInternalEvents::TEvNotifyAck>(record.GetVersion());
+        const bool valid = IsValidNotification(Path, record);
+        const bool deltaProtocol = ev->Cookie && Replica.NodeId() != this->SelfId().NodeId();
+        if (record.HasPathDescriptionDelta()) {
+            if (!deltaProtocol || !valid || !DeltaBase.Restore(ev->Sender, record)) {
+                DeltaBase.Clear();
+                ack->Record.SetRejectedPathDescriptionDelta(true);
+                this->Send(ev->Sender, ack.Release(), 0, ev->Cookie);
+                return;
+            }
+            ev->Get()->InvalidateCachedByteSize();
+        }
 
-        if (!IsValidNotification(Path, record)) {
+        if (deltaProtocol && valid && DeltaBase.Retain(ev->Sender, record)) {
+            TPathId(record.GetPathOwnerId(), record.GetLocalPathId()).ToProto(*ack->Record.MutableRetainedPathId());
+        } else {
+            DeltaBase.Clear();
+        }
+        this->Send(ev->Sender, ack.Release(), 0, ev->Cookie);
+
+        if (!valid) {
             YDB_LOG_ERROR("Suspicious",
                 {"path", Path},
                 {"ev", ev->Get()->ToString()},
@@ -462,7 +554,11 @@ public:
         YDB_LOG_CREATE_CONTEXT(LogPrefix());
         TMonitorableActor<TDerived>::Bootstrap();
 
-        this->Send(Replica, new NInternalEvents::TEvSubscribe(Path, DomainOwnerId),
+        auto subscribe = MakeHolder<NInternalEvents::TEvSubscribe>(Path, DomainOwnerId);
+        if (Replica.NodeId() != this->SelfId().NodeId()) {
+            subscribe->Record.MutableCapabilities()->SetSupportsPathDescriptionDelta(true);
+        }
+        this->Send(Replica, subscribe.Release(),
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
         this->Become(&TDerived::StateWork);
     }
@@ -493,6 +589,7 @@ private:
     const ui64 DomainOwnerId;
 
     ui64 CurrentSyncRequest;
+    TNotifyDeltaBase DeltaBase;
 
 }; // TReplicaSubscriber
 

@@ -420,8 +420,10 @@ class TCdcChangeSenderMain
         }
     }
 
+    static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
+
     void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        Schedule(ResolveRetryInterval, new TEvents::TEvWakeup());
     }
 
     void LogCritAndRetry(const TString& error) {
@@ -616,6 +618,9 @@ class TCdcChangeSenderMain
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
+            // PQ may have retired a partition before SchemeCache received the new layout.
+            // Recreate the writer now and space out lookups if it fails again.
+            NextLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
             return Become(&TThis::StateMain);
         }
@@ -653,6 +658,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
+        NextLayoutRefresh = TMonotonic::Zero();
         CreateSenders(shouldUseKeyRangePartitioning
             ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
             : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
@@ -670,7 +676,11 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        ResolveCdcStream();
+        if (TActivationContext::Monotonic() >= NextLayoutRefresh) {
+            return ResolveCdcStream();
+        }
+        Become(&TThis::StateResolveCdcStream);
+        Schedule(NextLayoutRefresh, new TEvents::TEvWakeup());
     }
 
     bool IsResolved() const override {
@@ -828,6 +838,7 @@ private:
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
     ui64 TopicVersion;
+    TMonotonic NextLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
 

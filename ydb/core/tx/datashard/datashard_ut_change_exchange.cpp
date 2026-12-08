@@ -15,6 +15,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -6639,6 +6640,43 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_EQUAL(parentToPartitions[NPQ::NSourceIdEncoding::EncodeSimple(ToString(parents.at(0)))], THashSet<ui32>({0}));
         UNIT_ASSERT_EQUAL(parentToPartitions[NPQ::NSourceIdEncoding::EncodeSimple(ToString(parents.at(1)))], THashSet<ui32>({1}));
         UNIT_ASSERT(!childRegisteredWithoutKeyRange);
+    }
+
+    Y_UNIT_TEST(RepeatedWriterFailureBacksOffOnUnchangedLayout) {
+        TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const auto shard = ResolveTablet(runtime, GetTableShards(server, edge, "/Root/Table").at(0));
+        TActorId sender;
+        TVector<TMonotonic> failures;
+        TVector<TMonotonic> refreshes;
+
+        auto deliveries = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRecords>([&](auto& ev) {
+            if (ev->Sender == shard) {
+                sender = ev->Recipient;
+            } else if (ev->Sender == sender && failures.size() < 2) {
+                // Disconnect two consecutive writers before they can send the same record.
+                failures.push_back(runtime.GetCurrentMonotonicTime());
+                using TWriter = NPQ::TEvPartitionWriter;
+                runtime.Send(new IEventHandle(ev->Recipient, edge,
+                                 new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+                ev.Reset();
+            }
+        });
+        auto lookups = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            if (ev->Sender == sender && ev->Get()->Request->ResultSet.at(0).Operation == NSchemeCache::TSchemeCacheNavigate::OpList) {
+                refreshes.push_back(runtime.GetCurrentMonotonicTime());
+            }
+        });
+
+        ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+        WaitForContent(server, edge, "/Root/Table/Stream", { R"({"update":{"value":10},"key":[1]})" });
+        UNIT_ASSERT_VALUES_EQUAL(failures.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 2);
+        UNIT_ASSERT_LT(refreshes[0] - failures[0], TDuration::Seconds(1));
+        UNIT_ASSERT_LT(failures[1] - refreshes[0], TDuration::Seconds(1));
+        UNIT_ASSERT_GE(refreshes[1] - refreshes[0], TDuration::Seconds(1));
     }
 
     Y_UNIT_TEST(ShouldDeliverChangesAfterPartitionWriterFailsWhenKeyRangePartitioning) {

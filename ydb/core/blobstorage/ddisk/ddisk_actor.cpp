@@ -452,7 +452,7 @@ namespace {
         while (!PendingPersistentBufferEvents.empty()) {
             auto ev = PendingPersistentBufferEvents.front().Release();
             PendingPersistentBufferEvents.pop();
-            RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+            RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
         }
 
         // Complete actor-owned fallback operations immediately. Submitted io_uring operations
@@ -592,7 +592,7 @@ namespace {
             case TEvListPersistentBuffer::EventType:
             case TEvWritePersistentBuffers::EventType:
             case TEvReadThenWritePersistentBuffers::EventType:
-                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
                 return;
             }
         }

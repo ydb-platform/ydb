@@ -2835,7 +2835,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TEvPrivate::TEvRetryListPersistentBuffer::TPtr ev) {
         if (IsBroken()) {
-            RejectQuery(*ev->Get()->Ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+            RejectQuery(*ev->Get()->Ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
             return;
         }
         ProcessListPersistentBuffer(ev->Get()->Ev, ev->Get()->RetriesLeft);

@@ -115,7 +115,7 @@ class TTypedDBLogColumn : public TEventLogColumn {
 public:
     using TValueType = T;
     using TArrowBuilderType = TArrowTypeMapper<TValueType>::TArrowBuilderType;
-    using TArrowArrayType = TArrowTypeMapper<TValueType>::TArrowArrayType;
+    
     static constexpr const char* TypeName = TArrowTypeMapper<TValueType>::TypeName;
 
     std::shared_ptr<TArrowBuilderType> Builder;

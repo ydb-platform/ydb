@@ -1,27 +1,14 @@
 #include <ydb/core/kqp/event_log/column_shard_log_writer.h>
 #include <ydb/core/kqp/event_log/log_column.h>
 
-#include <ydb/core/kqp/ut/olap/combinatory/variator.h>
-#include <ydb/core/kqp/ut/olap/helpers/get_value.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
-#include <ydb/core/kqp/ut/olap/helpers/query_executor.h>
-#include <ydb/core/kqp/ut/olap/helpers/typed_local.h>
-#include <ydb/core/kqp/ut/olap/helpers/writer.h>
 
 #include <ydb/core/audit/audit_config/audit_config.h>
 #include <ydb/core/audit/audit_log.h>
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
-#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/tx/columnshard/hooks/testing/controller.h>
-#include <ydb/core/tx/columnshard/test_helper/controllers.h>
-#include <ydb/core/protos/long_tx_service_config.pb.h>
-#include <ydb/core/wrappers/fake_storage.h>
-
-#include <ydb/core/security/login_page.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
@@ -348,10 +335,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
 
         // Fetch and check data
         env.Writer->CheckWrittenLogContent({
-            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:341")", R"(["3"])",  "[3u]"},
-            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:343")", R"(["7"])",   "[7u]"},
-            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:345")", R"(["ace"])", "#"},
-            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:346")", R"(#)",       "#"}});
+            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:328")", R"(["3"])",  "[3u]"},
+            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:330")", R"(["7"])",   "[7u]"},
+            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:332")", R"(["ace"])", "#"},
+            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:333")", R"(#)",       "#"}});
     }
 
     Y_UNIT_TEST(WriteVaryValues) {

@@ -1,17 +1,12 @@
 #include "column_shard_log_writer.h"
 
 #include <ydb/core/formats/arrow/arrow_helpers.h>
-#include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 
+#include <ydb/public/api/protos/ydb_query.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
-#include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/protos/long_tx_service_config.pb.h>
-#include <ydb/core/wrappers/fake_storage.h>
-
-#include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
+#include <ydb/core/base/appdata.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -21,18 +16,60 @@ namespace NKikimr::NKqp::NEventLog {
 
 namespace {
 
-using TEvCreateSessionRequest = NGRpcService::TGrpcRequestOperationCall<
-    Ydb::Table::CreateSessionRequest,
-    Ydb::Table::CreateSessionResponse>;
-using TEvExecuteSchemeQueryRequest = NGRpcService::TGrpcRequestOperationCall<
-    Ydb::Table::ExecuteSchemeQueryRequest,
-    Ydb::Table::ExecuteSchemeQueryResponse>;
+using TEvExecuteQueryRequest = NGRpcService::TGrpcRequestNoOperationCall<
+    Ydb::Query::ExecuteQueryRequest,
+    Ydb::Query::ExecuteQueryResponsePart>;
 using TEvDescribeTableRequest = NGRpcService::TGrpcRequestOperationCall<
     Ydb::Table::DescribeTableRequest,
     Ydb::Table::DescribeTableResponse>;
-using TEvDeleteSessionRequest = NGRpcService::TGrpcRequestOperationCall<
-    Ydb::Table::DeleteSessionRequest,
-    Ydb::Table::DeleteSessionResponse>;
+
+constexpr ui64 DefaultExecuteQueryStreamBufferBytes = 8 << 20;
+
+template <typename TRpc, typename... TRpcActorArgs>
+NRpcService::TStreamReadProcessorPtr<typename TRpc::TResponse> DoLocalRpcStream(
+    typename TRpc::TRequest&& proto,
+    const TString& database,
+    const TMaybe<TString>& token,
+    NActors::TActorSystem* actorSystem,
+    bool internalCall,
+    TRpcActorArgs... args)
+{
+    using TResponsePart = typename TRpc::TResponse;
+    using TCbWrapper = std::function<void(const TResponsePart&)>;
+    using TLocalRpcStreamCtx = NRpcService::TStreamReadProcessor<TResponsePart>;
+
+    class TLocalRpcStreamRequest final: public TRpc {
+    public:
+        TLocalRpcStreamRequest(TLocalRpcStreamCtx* ctx, bool internalCallFlag)
+            : TRpc(ctx, [](std::unique_ptr<NGRpcService::IRequestNoOpCtx>, const NGRpcService::IFacilityProvider&) {
+            })
+            , InternalCall(internalCallFlag)
+        {
+        }
+
+        bool IsInternalCall() const override {
+            return InternalCall;
+        }
+
+    private:
+        const bool InternalCall;
+    };
+
+    auto localRpcCtx = std::make_shared<NRpcService::TLocalRpcCtx<TRpc, TCbWrapper>>(
+        std::move(proto), [](const TResponsePart&) {}, database, token, Nothing(), internalCall);
+    auto localRpcStreamCtx = MakeIntrusive<TLocalRpcStreamCtx>(std::move(localRpcCtx));
+    auto localRpcRequest = std::make_unique<TLocalRpcStreamRequest>(localRpcStreamCtx.Get(), internalCall);
+    if (token && !token->empty()) {
+        localRpcRequest->SetInternalToken(MakeIntrusive<NACLib::TUserToken>(*token));
+    }
+    auto actor = TRpc::CreateRpcActor(localRpcRequest.release(), args...);
+    actorSystem->Register(
+        actor,
+        NActors::TMailboxType::HTSwap,
+        actorSystem->AppData<TAppData>()->UserPoolId);
+
+    return localRpcStreamCtx;
+}
 
 } // namespace
 
@@ -51,26 +88,9 @@ TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
     TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     TFilterFunction filter)
-    : TBaseColumnShardLogWriter(
-        ValidateSettings(std::move(settings)),
-        std::move(columns),
-        std::move(filter),
-        TValidatedSettingsTag{})
-{
-}
-
-TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
-    TDatabaseSettings settings,
-    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
-    TFilterFunction filter,
-    TValidatedSettingsTag)
     : TBaseEventLogWriter(std::move(columns), settings.MaxBatchSize, settings.FlushTimeout, std::move(filter))
-    , Settings(std::move(settings))
+    , Settings(ValidateSettings(settings))
 {
-    if (!Settings.FlushBatchSize.has_value() && !Settings.FlushTimeout) {
-        YDB_LOG_ERROR("TBaseColumnShardLogWriter: batching settings are not specified. Each record will be saved separately",
-            {"tableName", Settings.TableName});
-    }
 }
 
 void TBaseColumnShardLogWriter::Write(const NActors::NStructuredLog::TLogMessage& message) {
@@ -81,7 +101,6 @@ void TBaseColumnShardLogWriter::Write(const NActors::NStructuredLog::TLogMessage
     } else if (!Settings.FlushBatchSize.has_value() && !Settings.FlushTimeout) {
         Flush();
     }
-    return;
 }
 
 TString TBaseColumnShardLogWriter::GetCreateTableQuery() {
@@ -121,145 +140,100 @@ TString TBaseColumnShardLogWriter::GetTablePath() const {
     return TStringBuilder() << Settings.DatabasePath << "/" << Settings.TableName;
 }
 
-void TBaseColumnShardLogWriter::CreateSession() {
-    YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Create session");
-    Ydb::Table::CreateSessionRequest request;
+void TBaseColumnShardLogWriter::ExecuteQuery(
+    const TString& query,
+    std::function<void()> onSuccess)
+{
+    YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Execute query",
+        {"tableName", Settings.TableName},
+        {"query", query});
 
-    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
-    auto future = NRpcService::DoLocalRpc<TEvCreateSessionRequest>(
-        std::move(request), Settings.DatabasePath, Nothing(), TActivationContext::ActorSystem(), true);
-    future.Subscribe([pThis](const NThreading::TFuture<Ydb::Table::CreateSessionResponse> f) {
-        YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Create session response");
+    Ydb::Query::ExecuteQueryRequest request;
+    request.set_exec_mode(Ydb::Query::EXEC_MODE_EXECUTE);
+    request.mutable_query_content()->set_syntax(Ydb::Query::SYNTAX_YQL_V1);
+    request.mutable_query_content()->set_text(query);
 
-        if (pThis->State.load().Kind == TStateKind::Stop) {
-            return ;
-        }
-
-        const auto response = f.GetValueSync();
-        if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't create session",
-                {"tableName", pThis->Settings.TableName});
-            pThis->SetTryCreateAgainState(response.operation().status() != Ydb::StatusIds::OVERLOADED);
-            return;
-        }
-
-        Ydb::Table::CreateSessionResult result;
-        if (!response.operation().result().UnpackTo(&result)) {
-            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't unpack session description",
-                {"tableName", pThis->Settings.TableName});
-            pThis->SetTryCreateAgainState();
-            return;
-        }
-
-        const TString sessionId = result.session_id();
-        if (sessionId.empty()) {
-            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received empty session id",
-                {"tableName", pThis->Settings.TableName});
-            pThis->SetTryCreateAgainState();
-            return;
-        }
-
-        YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Session is created",
-            {"sessionId", sessionId});
-        pThis->CreateTable(sessionId);
-    });
+    auto stream = DoLocalRpcStream<TEvExecuteQueryRequest>(
+        std::move(request),
+        Settings.DatabasePath,
+        Nothing(),
+        TActivationContext::ActorSystem(),
+        true,
+        DefaultExecuteQueryStreamBufferBytes);
+    ReadExecuteQueryStream(std::move(stream), query, std::move(onSuccess));
 }
 
-void TBaseColumnShardLogWriter::CloseSession(const TString& sessionId) {
-    if (sessionId.empty()) {
+void TBaseColumnShardLogWriter::ReadExecuteQueryStream(
+    NRpcService::TStreamReadProcessorPtr<Ydb::Query::ExecuteQueryResponsePart> stream,
+    const TString& query,
+    std::function<void()> onSuccess)
+{
+    YDB_LOG_INFO("TBaseColumnShardLogWriter: Read execute query stream",
+        {"tableName", Settings.TableName},
+        {"query", query});
+    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
+
+    if (GetStateKind() == TStateKind::Stop) {
         return;
     }
 
-    YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Close session",
-        {"sessionId", sessionId});
-    Ydb::Table::DeleteSessionRequest request;
-    request.set_session_id(sessionId);
+    if (!stream->HasData() && stream->IsFinished()) {
+        onSuccess();
+        return;
+    }
 
-    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
-    auto future = NRpcService::DoLocalRpc<TEvDeleteSessionRequest>(
-        std::move(request), Settings.DatabasePath, Nothing(), TActivationContext::ActorSystem(), true);
-    future.Subscribe([pThis, sessionId](const NThreading::TFuture<Ydb::Table::DeleteSessionResponse> f) {
-        if (pThis->State.load().Kind == TStateKind::Stop) {
+    stream->Read([pThis, query, onSuccess = std::move(onSuccess), stream](
+        Ydb::Query::ExecuteQueryResponsePart&& part) {
+        if (pThis->GetStateKind() == TStateKind::Stop) {
             return;
         }
 
-        const auto response = f.GetValueSync();
-        if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR("TBaseColumnShardLogWriter: Can't close session",
-                {"sessionId", sessionId},
-                {"tableName", pThis->Settings.TableName},
-                {"issue", response.operation().issues()},
-                {"status", response.operation().status()});
-            return;
-        }
-
-        YDB_LOG_DEBUG("TBaseColumnShardLogWriter: Session is closed",
-            {"sessionId", sessionId});
-    });
-}
-
-void TBaseColumnShardLogWriter::ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle) {
-    Ydb::Table::ExecuteSchemeQueryRequest request;
-    request.set_session_id(sessionId);
-    request.set_yql_text(query);
-
-    auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
-    auto future = NRpcService::DoLocalRpc<TEvExecuteSchemeQueryRequest>(
-        std::move(request), Settings.DatabasePath, Nothing(), TActivationContext::ActorSystem(), true);
-    future.Subscribe([pThis, query, handle, sessionId](const NThreading::TFuture<Ydb::Table::ExecuteSchemeQueryResponse> f) {
-        if (pThis->State.load().Kind == TStateKind::Stop) {
-            return ;
-        }
-
-        const auto response = f.GetValueSync();
-        if (response.operation().status() == Ydb::StatusIds::UNAVAILABLE || response.operation().status() == Ydb::StatusIds::OVERLOADED) {
+        const auto status = part.status();
+        if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Received UNAVAILABLE status, try later",
-                {"sessionId", sessionId},
                 {"tableName", pThis->Settings.TableName},
                 {"query", query},
-                {"issue", response.operation().issues()});
-            pThis->CloseSession(sessionId);
-            pThis->SetTryCreateAgainState(response.operation().status() != Ydb::StatusIds::OVERLOADED);
-            return ;
+                {"issue", part.issues()});
+            pThis->SetTryCreateAgainState(status != Ydb::StatusIds::OVERLOADED);
+            return;
         }
 
-        if (response.operation().status() != Ydb::StatusIds::SUCCESS) {
+        if (status != Ydb::StatusIds::SUCCESS) {
             YDB_LOG_ERROR("TBaseColumnShardLogWriter: Failed to execute query",
-                {"sessionId", sessionId},
                 {"tableName", pThis->Settings.TableName},
                 {"query", query},
-                {"issue", response.operation().issues()},
-                {"status", response.operation().status()});
-            pThis->CloseSession(sessionId);
+                {"issue", part.issues()},
+                {"status", status});
             pThis->SetCreateErrorState();
             return;
         }
 
+        if (stream->HasData() || !stream->IsFinished()) {
+            pThis->ReadExecuteQueryStream(stream, query, std::move(onSuccess));
+            return;
+        }
+
         YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Success query execution",
-            {"sessionId", sessionId},
             {"tableName", pThis->Settings.TableName},
             {"query", query});
-        handle();
+        onSuccess();
     });
 }
 
-void TBaseColumnShardLogWriter::CreateTable(const TString& sessionId) {
+void TBaseColumnShardLogWriter::CreateTable() {
     YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Try to create table",
-        {"sessionId", sessionId},
         {"tableName", Settings.TableName});
 
     const auto tableQuery = GetCreateTableQuery();
     auto pThis = std::dynamic_pointer_cast<TBaseColumnShardLogWriter>(shared_from_this());
-    ExecuteSchemeQuery(sessionId, tableQuery,
-        [pThis, sessionId]() {
+    ExecuteQuery(tableQuery,
+        [pThis]() {
             if (pThis->State.load().Kind == TStateKind::Stop) {
                 return ;
             }
 
             YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Table created. Start to write log messages",
-                {"sessionId", sessionId},
                 {"tableName", pThis->Settings.TableName});
-            pThis->CloseSession(sessionId);
 
             auto oldState = pThis->State.load();
             oldState.Kind = TStateKind::StorageCreating;
@@ -297,7 +271,7 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
             YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Storage and table seem to be absent. Try create it",
                 {"issues", response.operation().issues()},
                 {"status", response.operation().status()});
-            pThis->CreateSession();
+            pThis->CreateTable();
             return;
         }
         YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Storage and table seem to be existed.");
@@ -311,7 +285,7 @@ void TBaseColumnShardLogWriter::CreateOrUpdateStorage() {
 
         if (tableDescription.columns().empty()) {
             YDB_LOG_NOTICE("TBaseColumnShardLogWriter: There are no table columns. Try create it");
-            pThis->CreateSession();
+            pThis->CreateTable();
         } else {
             YDB_LOG_NOTICE("TBaseColumnShardLogWriter: Check columns");
 

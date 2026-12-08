@@ -76,7 +76,7 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         CheckFlushActorCreate = false;
     }
 
-    TGuard<TMutex> guard(BatchMutex);
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
 
     if (CurrentBatchSize >= MaxBatchSize) {
         DropRecordCount++;
@@ -207,7 +207,7 @@ void TBaseEventLogWriter::Flush() {
 }
 
 void TBaseEventLogWriter::ResetColumns() {
-    TGuard<TMutex> guard(BatchMutex);
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
     for (auto& column : Columns) {
         column->Reset();
     }
@@ -215,7 +215,7 @@ void TBaseEventLogWriter::ResetColumns() {
 }
 
 std::shared_ptr<arrow::RecordBatch> TBaseEventLogWriter::CreateCurrentBatch() {
-    TGuard<TMutex> guard(BatchMutex);
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
     if (CurrentBatchSize == 0) {
         return nullptr;
     }

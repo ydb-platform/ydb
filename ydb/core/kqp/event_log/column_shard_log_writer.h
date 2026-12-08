@@ -2,7 +2,8 @@
 
 #include "base_event_log_writer.h"
 
-#include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/public/api/protos/ydb_query.pb.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 
@@ -25,7 +26,7 @@ public:
     struct TDatabaseSettings {
         TString DatabasePath;
         TString TableName;
-        ui32 TableShardsCount = 5;
+        ui32 TableShardsCount = 64;
         TDuration FlushTimeout;
         std::optional<ui32> FlushBatchSize;
 
@@ -51,10 +52,12 @@ protected:
     TString GetCreateTableQuery();
     TString GetTablePath() const;
 
-    void CreateSession();
-    void CloseSession(const TString& sessionId);
-    void ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle);
-    void CreateTable(const TString& sessionId);
+    void ExecuteQuery(const TString& query, std::function<void()> onSuccess);
+    void ReadExecuteQueryStream(
+        NRpcService::TStreamReadProcessorPtr<Ydb::Query::ExecuteQueryResponsePart> stream,
+        const TString& query,
+        std::function<void()> onSuccess);
+    void CreateTable();
     void CreateOrUpdateStorage() override;
     void SetTryCreateAgainState(bool nextAttempt=true);
     void SetCreateErrorState();
@@ -72,14 +75,6 @@ protected:
     static TDatabaseSettings ValidateSettings(TDatabaseSettings settings);
 
     const TDatabaseSettings Settings;
-private:
-    struct TValidatedSettingsTag {};
-
-    TBaseColumnShardLogWriter(
-        TDatabaseSettings settings,
-        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
-        TFilterFunction filter,
-        TValidatedSettingsTag);
 };
 
 template <typename TLogClass>

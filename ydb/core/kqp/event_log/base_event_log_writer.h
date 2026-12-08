@@ -10,10 +10,10 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 
 #include <util/datetime/base.h>
-#include <util/system/mutex.h>
 
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace NKikimr::NKqp::NEventLog {
 
@@ -36,7 +36,7 @@ public:
     void Stop() override {
         State.store(TState(TStateKind::Stop));
 
-        TGuard<TMutex> guard(BatchMutex);
+        std::lock_guard<std::recursive_mutex> guard(BatchMutex);
         if (CurrentBatchSize != 0 || DropRecordCount.load() !=0 ) {
             DropRecordCount += CurrentBatchSize;
             YDB_LOG_ERROR_COMP(KQP_COLUMNSHARD_LOG, "Event writer stoped and drop pending records",
@@ -47,7 +47,7 @@ public:
     virtual void Flush();
 
     unsigned GetCurrentBatchSize() const {
-        TGuard<TMutex> guard(BatchMutex);
+        std::lock_guard<std::recursive_mutex> guard(BatchMutex);
         return CurrentBatchSize;
     }
 
@@ -100,7 +100,7 @@ protected:
     std::atomic<TState> State {TState(TStateKind::Started)};
     unsigned CurrentBatchSize {0};
     bool CheckFlushActorCreate {true};
-    TMutex BatchMutex;  // Lock access to current batch
+    mutable std::recursive_mutex BatchMutex;
 
     std::atomic<ui64> DropRecordCount{0};
 };

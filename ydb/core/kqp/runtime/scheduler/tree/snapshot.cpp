@@ -61,6 +61,7 @@ void TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
         CpuBurstThrottle = 0;
         ui64 childrenMemoryUsage = 0;
         ui64 childrenMemoryDemand = 0;
+        bool hasActiveMemoryChild = false;
         ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
             child->UpdateBottomUp(totalCpuLimit, period);
             CpuMaxDemand += child->CpuMaxDemand;
@@ -70,18 +71,21 @@ void TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
             childrenMemoryUsage += Min(child->MemoryUsage, Infinity() - childrenMemoryUsage);
             if (!dynamic_cast<const TDefaultPool*>(child)) {
                 childrenMemoryDemand += Min(child->MemoryDemand, Infinity() - childrenMemoryDemand);
+                hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
             }
         });
         const ui64 localMemoryUsage = IsLeaf() && MemoryUsage > childrenMemoryUsage
             ? MemoryUsage - childrenMemoryUsage : 0;
         const ui64 localMemoryDemand = Max(LocalMemoryDemand, localMemoryUsage);
         MemoryDemand = localMemoryDemand + Min(childrenMemoryDemand, Infinity() - localMemoryDemand);
+        HasActiveMemoryConsumer = (localMemoryDemand > 0 || hasActiveMemoryChild) && GetMemoryLimit() > 0;
 
         if (CpuMaxDemand > 0) {
             PreciseCpuActualDemand = Max<ui64>(PreciseCpuActualDemand, MicroCoresPerCore);
         }
     } else {
         MemoryDemand = Max(MemoryDemand, MemoryUsage);
+        HasActiveMemoryConsumer = GetMemoryLimit() > 0;
     }
 
     CpuMaxDemand = Min<ui64>(CpuMaxDemand, GetCpuLimit());
@@ -284,9 +288,20 @@ void TTreeElement::DistributeMemoryFairShare() {
         child->MemoryFairShare = 0;
         unsatisfiedDemand.push_back(Min(child->MemoryDemand, child->GetMemoryLimit()));
     }
-    const ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, MemoryFairShare);
+    // 1st pass: satisfy declared and live memory demand first.
+    ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, MemoryFairShare);
     if (left) {
-        // Headroom for allocations before the next snapshot, up to each child's limit.
+        // 2nd pass: give headroom to active consumers first so idle pools don't lock up free memory.
+        for (size_t i = 0; i < children.size(); ++i) {
+            const auto* child = children[i];
+            unsatisfiedDemand[i] = child->HasActiveMemoryConsumer
+                ? Min(child->GetMemoryLimit() - child->MemoryFairShare, left)
+                : 0;
+        }
+        left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
+    }
+    if (left) {
+        // 3rd pass: split any leftover budget across idle children up to each child's limit.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children[i];
             unsatisfiedDemand[i] = Min(child->GetMemoryLimit() - child->MemoryFairShare, left);

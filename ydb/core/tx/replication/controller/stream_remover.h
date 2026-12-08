@@ -15,7 +15,6 @@ struct TStreamRemoverSettings {
     TRequired<TString> SrcPath;
     TRequired<TString> StreamName;
     TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
-    TString ConsumerReplicationId;
 };
 
 >>>>>>> da89d58d62c (add replication id to consumer)

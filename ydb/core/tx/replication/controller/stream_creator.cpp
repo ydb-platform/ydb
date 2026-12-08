@@ -159,9 +159,6 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         case ETopicOperation::CreateConsumer: {
             auto& consumer = settings.BeginAddConsumer(SrcConsumerName);
             if (Kind == TReplication::ETargetKind::Topic) {
-                if (!ConsumerReplicationId.empty()) {
-                    consumer.AddAttribute("_replication_id", ConsumerReplicationId);
-                }
                 consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
             }
@@ -209,9 +206,6 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         auto& result = ev->Get()->Result;
 
         if (TopicOperation == ETopicOperation::CreateConsumer && result.GetStatus() == NYdb::EStatus::ALREADY_EXISTS) {
-            if (!ConsumerReplicationId.empty()) {
-                return CheckConsumerExists();
-            }
             if (IsOwnedChangefeed()) {
                 // A previous attempt may have installed an ordinary or important
                 // consumer. Reconcile its protection before shortening retention.
@@ -287,16 +281,6 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
             return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == SrcConsumerName;
         });
-
-        if (consumer != consumers.end() && !ConsumerReplicationId.empty()) {
-            const auto& attributes = consumer->GetAttributes();
-            const auto id = attributes.find("_replication_id");
-            if (id == attributes.end() || id->second != ConsumerReplicationId) {
-                NYdb::NIssue::TIssues issues;
-                issues.AddIssue("Consumer is owned by another replication or has no replication id");
-                return Reply(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
-            }
-        }
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {
             if (consumer->GetImportant() != ConsumerImportant || consumer->GetAvailabilityPeriod() != ConsumerAvailabilityPeriod) {
@@ -462,7 +446,6 @@ public:
         , SrcPath((*settings.Config)->GetSrcPath())
         , SrcStreamPath(settings.StreamPath)
         , SrcConsumerName(settings.ConsumerName)
-        , ConsumerReplicationId(settings.ConsumerReplicationId)
         , Changefeed(MakeChangefeed(settings.StreamName, settings.RetentionPeriod, settings.ResolvedTimestamps, NJson::TJsonMap{
             {"path", (*settings.Config)->GetDstPath()},
             {"id", ToString(ReplicationId)},
@@ -518,7 +501,6 @@ private:
     const TString SrcPath;
     const TString SrcStreamPath;
     const TString SrcConsumerName;
-    const TString ConsumerReplicationId;
     const NYdb::NTable::TChangefeedDescription Changefeed;
     const TDuration StreamRetentionPeriod;
     const TDuration ConsumerAvailabilityPeriod;
@@ -534,10 +516,6 @@ private:
 IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
-    // Use the persisted replication path and target ids; no separately stored id is needed.
-    const TString consumerReplicationId = target->GetKind() == TReplication::ETargetKind::Topic
-        ? replication->GetPathId().ToString() + ":" + ToString(target->GetId())
-        : TString();
 
     const auto& config = replication->GetConfig();
     const auto& consistency = config.GetConsistencySettings();
@@ -587,7 +565,6 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         .ConsumerImportant = consumerImportant,
         .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
-        .ConsumerReplicationId = consumerReplicationId,
     });
 >>>>>>> da89d58d62c (add replication id to consumer)
 }

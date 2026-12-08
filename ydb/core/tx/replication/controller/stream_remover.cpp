@@ -11,7 +11,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
 #include <util/generic/algorithm.h>
-#include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -48,15 +47,10 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 0,
                 ProxyGeneration);
             break;
-        case TReplication::ETargetKind::Topic: {
-            NYdb::NTopic::TAlterTopicSettings settings;
-            settings.AppendDropConsumers(StreamName);
-            if (!ConsumerReplicationId.empty()) {
-                settings.BeginAlterAttributes().Add("_ydb_replication_consumer_id", ConsumerReplicationId);
-            }
-            Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath, settings), 0, ProxyGeneration);
+        case TReplication::ETargetKind::Topic:
+            Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath,
+                NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(StreamName)), 0, ProxyGeneration);
             break;
-        }
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("Unreachable");
         }
@@ -221,8 +215,11 @@ public:
         , SrcPath(settings.SrcPath)
         , StreamName(settings.StreamName)
         , SrcIdentity(settings.SrcIdentity)
+<<<<<<< HEAD
         , ConsumerReplicationId(settings.ConsumerReplicationId)
 >>>>>>> da89d58d62c (add replication id to consumer)
+=======
+>>>>>>> 71b796fa056 (better)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -260,8 +257,11 @@ private:
 <<<<<<< HEAD
 =======
     const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
+<<<<<<< HEAD
     const TString ConsumerReplicationId;
 >>>>>>> da89d58d62c (add replication id to consumer)
+=======
+>>>>>>> 71b796fa056 (better)
     TString ChildPath;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -272,10 +272,6 @@ private:
 IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
-    // Use the persisted replication path and target ids; no separately stored id is needed.
-    const TString consumerReplicationId = target->GetKind() == TReplication::ETargetKind::Topic
-        ? replication->GetPathId().ToString() + ":" + ToString(target->GetId())
-        : TString();
     auto srcPath = target->GetSrcPath();
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
@@ -294,7 +290,6 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         .SrcPath = srcPath,
         .StreamName = target->GetStreamName(),
         .SrcIdentity = srcIdentity,
-        .ConsumerReplicationId = consumerReplicationId,
     });
 >>>>>>> da89d58d62c (add replication id to consumer)
 }

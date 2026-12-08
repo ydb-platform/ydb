@@ -42,7 +42,7 @@ TDbDriverState::TDbDriverState(
     , DiscoveryMode(discoveryMode)
     , SslCredentials(sslCredentials)
     , Client(client)
-    , EndpointPool(client)
+    , EndpointPool(client, client->GetGrpcChannelCloseTimeout())
     , StatCollector(
         database,
         client->GetMetricRegistry(),

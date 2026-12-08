@@ -126,7 +126,6 @@ namespace NLongTxService {
             const auto& result = *response->Get();
             UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::SUCCESS, result.Issues.ToString());
             UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 123);
-            UNIT_ASSERT_VALUES_EQUAL(bool(result.SnapshotHandle), locking);
             const bool retry = locking && ageMs > 5000;
             UNIT_ASSERT_VALUES_EQUAL(attempts, retry ? 2 : 1);
             if (retry) {
@@ -134,6 +133,10 @@ namespace NLongTxService {
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(result.Snapshot, original);
             }
+
+            SimulateSleep(runtime, TDuration::Seconds(8));
+            const auto registry = runtime.GetAppData(0).SnapshotRegistryHolder->Get();
+            UNIT_ASSERT_VALUES_EQUAL(registry && registry->HasSnapshot(::NKikimr::TTableId(0, 1), result.Snapshot), locking);
         }
 
         void CheckBeginTransactionSnapshotFreshness(ui64 ageMs, bool locking, bool writable) {
@@ -486,7 +489,6 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         UNIT_ASSERT_GE(disconnectCount, 3);
     }
 
-    void RunSimpleSnapshotsTest(size_t nodesCount, bool hasTable, bool manySnapshots = false) {
     Y_UNIT_TEST(AutomaticSnapshotRegistrationWindow) {
         for (const ui64 ageMs : { 4999, 5000, 5001 }) {
             CheckAutomaticSnapshotRegistrationWindow(ageMs, true);
@@ -565,7 +567,6 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             UNIT_ASSERT_VALUES_EQUAL_C(result->Status, Ydb::StatusIds::SUCCESS, result->Issues.ToString());
             UNIT_ASSERT_VALUES_EQUAL(result->DatabaseName, "/dc-1");
             UNIT_ASSERT_VALUES_EQUAL(result->Snapshot, retried);
-            UNIT_ASSERT(result->SnapshotHandle);
         }
         UNIT_ASSERT_VALUES_EQUAL(attempts, 2);
         UNIT_ASSERT(retried > original);
@@ -661,7 +662,6 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 123);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, Ydb::StatusIds::UNAVAILABLE);
-        UNIT_ASSERT(!response->Get()->SnapshotHandle);
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 4);
         for (size_t i = 1; i < attempts.size(); ++i) {
             UNIT_ASSERT(attempts[i] - attempts[i - 1] >= TDuration::MilliSeconds(100));
@@ -683,155 +683,13 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         const auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(acquired->Cookie, 124);
         UNIT_ASSERT_VALUES_EQUAL_C(acquired->Get()->Status, Ydb::StatusIds::SUCCESS, acquired->Get()->Issues.ToString());
-        UNIT_ASSERT(acquired->Get()->SnapshotHandle);
+        SimulateSleep(runtime, TDuration::Seconds(8));
+        const auto refreshed = runtime.GetAppData(0).SnapshotRegistryHolder->Get();
+        UNIT_ASSERT(refreshed);
+        UNIT_ASSERT(refreshed->HasSnapshot(table, acquired->Get()->Snapshot));
     }
 
-    Y_UNIT_TEST(ExplicitSnapshotRegistrationWindow) {
-        NKikimrConfig::TAppConfig appConfig;
-        appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);
-        appConfig.MutableLongTxServiceConfig()->SetLocalSnapshotPromotionTimeSeconds(5);
-        TTenantTestRuntime runtime(MakeTenantTestConfig(false, 1), appConfig);
-        StartSchemeCache(runtime);
-        SimulateSleep(runtime, TDuration::Seconds(10));
-        const auto service = MakeLongTxServiceID(runtime.GetNodeId(0));
-
-        struct TCase {
-            ui64 AgeMs;
-            Ydb::StatusIds::StatusCode Status;
-        };
-
-        const TCase cases[] = {
-            { 5001, Ydb::StatusIds::PRECONDITION_FAILED },
-            { 5000, Ydb::StatusIds::SUCCESS },
-            { 4999, Ydb::StatusIds::SUCCESS },
-        };
-        for (const auto& test : cases) {
-            const auto sender = runtime.AllocateEdgeActor();
-            TRowVersion requested;
-            // Set the age at delivery so mailbox latency cannot shift the boundary.
-            auto observer = runtime.AddObserver<TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
-                if (ev->Sender == sender) {
-                    requested = TRowVersion(runtime.GetCurrentTime().MilliSeconds() - test.AgeMs, 123);
-                    ev->Get()->Snapshot = requested;
-                }
-            });
-            runtime.Send(
-                new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1")), 0, true);
-            const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-            const auto& result = *response->Get();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.Status, test.Status, result.Issues.ToString());
-            if (test.Status == Ydb::StatusIds::SUCCESS) {
-                UNIT_ASSERT_VALUES_EQUAL(result.Snapshot, requested);
-                UNIT_ASSERT(result.SnapshotHandle);
-            } else {
-                UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "outside the safe registration window");
-                UNIT_ASSERT(!result.SnapshotHandle);
-            }
-        }
-        for (const TRowVersion version : { TRowVersion(0, 1), TRowVersion(Max<ui64>(), 1) }) {
-            const auto sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(service, sender,
-                             new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {}, version)), 0, true);
-            const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, Ydb::StatusIds::BAD_REQUEST);
-            UNIT_ASSERT(!response->Get()->SnapshotHandle);
-        }
-    }
-
-    Y_UNIT_TEST(ExplicitSnapshotRetentionRequiresLocking) {
-        NKikimrConfig::TAppConfig appConfig;
-        appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(false);
-        TTenantTestRuntime runtime(MakeTenantTestConfig(false, 1), appConfig);
-        StartSchemeCache(runtime);
-        SimulateSleep(runtime, TDuration::Seconds(1));
-        const auto service = MakeLongTxServiceID(runtime.GetNodeId(0));
-        const auto sender = runtime.AllocateEdgeActor();
-        const TRowVersion version(runtime.GetCurrentTime().MilliSeconds(), 123);
-        runtime.Send(new IEventHandle(
-                         service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {}, version)), 0, true);
-        const auto rejected = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Status, Ydb::StatusIds::UNSUPPORTED);
-        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Issues.ToString(), "requires snapshots locking");
-        UNIT_ASSERT(!rejected->Get()->SnapshotHandle);
-
-        // Ordinary acquisition retains its existing locking-disabled behavior.
-        runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1")), 0, true);
-        const auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(acquired->Get()->Status, Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT(!acquired->Get()->SnapshotHandle);
-    }
-
-    Y_UNIT_TEST(DuplicateAcquisitionDoesNotReturnAnUnregisteredHandle) {
-        NKikimrConfig::TAppConfig appConfig;
-        appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);
-        TTenantTestRuntime runtime(MakeTenantTestConfig(false, 1), appConfig);
-        StartSchemeCache(runtime);
-        SimulateSleep(runtime, TDuration::Seconds(1));
-        const auto service = MakeLongTxServiceID(runtime.GetNodeId(0));
-        const auto sender = runtime.AllocateEdgeActor();
-        const auto otherSender = runtime.AllocateEdgeActor();
-        // Queue all requests before dispatch so they acquire the same version.
-        runtime.Send(
-            new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 11), 0, true);
-        runtime.Send(
-            new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 12), 0, true);
-        runtime.Send(new IEventHandle(
-                         service, otherSender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 13), 0, true);
-
-        auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-        auto rejected = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
-        auto other = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(otherSender);
-        UNIT_ASSERT_VALUES_EQUAL(acquired->Cookie, 11);
-        UNIT_ASSERT_VALUES_EQUAL(rejected->Cookie, 12);
-        UNIT_ASSERT_VALUES_EQUAL(other->Cookie, 13);
-        UNIT_ASSERT_VALUES_EQUAL(acquired->Get()->Status, Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT(acquired->Get()->SnapshotHandle);
-        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Status, Ydb::StatusIds::BAD_REQUEST);
-        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Issues.ToString(), "already registered");
-        UNIT_ASSERT(!rejected->Get()->SnapshotHandle);
-        UNIT_ASSERT_VALUES_EQUAL(other->Get()->Status, Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT(other->Get()->SnapshotHandle);
-        UNIT_ASSERT_VALUES_EQUAL(acquired->Get()->Snapshot, other->Get()->Snapshot);
-        acquired->Get()->SnapshotHandle.Reset();
-        UNIT_ASSERT(other->Get()->SnapshotHandle);
-    }
-
-    Y_UNIT_TEST(SnapshotHandlesFollowStorageLifetime) {
-        TLocalSnapshotsStorage storage;
-        const TRowVersion version(1000, 1);
-        const TActorId sender(1, 0, 111, 0);
-        TLocalSnapshotInfo first(version, sender, {});
-        NKqp::TSnapshotHandle original(first.AliveFlag);
-        UNIT_ASSERT(storage.Insert(std::move(first)));
-        original.Reset();
-
-        // Re-registration also replaces an inactive entry before maintenance removes it.
-        TLocalSnapshotInfo replacement(version, sender, {});
-        NKqp::TSnapshotHandle current(replacement.AliveFlag);
-        UNIT_ASSERT(storage.Insert(std::move(replacement)));
-        UNIT_ASSERT(current);
-        original.Reset();
-        UNIT_ASSERT(current);
-
-        TLocalSnapshotInfo otherInfo(version.Next(), sender, {});
-        NKqp::TSnapshotHandle other(otherInfo.AliveFlag);
-        UNIT_ASSERT(storage.Insert(std::move(otherInfo)));
-        storage.Clear();
-        UNIT_ASSERT(!current);
-        UNIT_ASSERT(!other);
-        const auto view = storage.ViewPromotedUpToStep(Max<ui64>());
-        UNIT_ASSERT(view.begin() == view.end());
-
-        TLocalSnapshotInfo restoredInfo(version, sender, {});
-        NKqp::TSnapshotHandle restored(restoredInfo.AliveFlag);
-        UNIT_ASSERT(storage.Insert(std::move(restoredInfo)));
-        current.Reset();
-        other.Reset();
-        UNIT_ASSERT(restored);
-    }
-
-    void RunSimpleSnapshotsTest(
-        size_t nodesCount, bool hasTable, bool manySnapshots = false, bool explicitVersion = false) {
+    void RunSimpleSnapshotsTest(size_t nodesCount, bool hasTable, bool manySnapshots = false) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);
         appConfig.MutableLongTxServiceConfig()->SetInsideDataCenterExchangeFanOut(2);

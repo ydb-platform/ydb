@@ -39,6 +39,8 @@ private:
         const bool DropCallbacks;
     };
 
+    const IDelayedSchedulerPtr DelayedScheduler;
+
 public:
     struct TAddHostRequest
     {
@@ -76,11 +78,10 @@ public:
     };
 
     explicit TPartitionDirectServiceMock(bool dropScheduledCallbacks = false)
-        : DropScheduledCallbacks(dropScheduledCallbacks)
+        : DelayedScheduler(std::make_shared<TScheduler>(dropScheduledCallbacks))
     {}
 
     TVolumeConfigPtr VolumeConfig;
-    bool DropScheduledCallbacks = false;
     TVector<TAddHostRequest> AddHostRequests;
     TVector<TRemoveHostRequest> RemoveHostRequests;
     ui64 LsnGenerator = 0;
@@ -102,7 +103,7 @@ public:
 
     IDelayedSchedulerPtr GetDelayedScheduler() const override
     {
-        return std::make_shared<TScheduler>(DropScheduledCallbacks);
+        return DelayedScheduler;
     }
 
     TPersistResultFuture UpdateVChunkState(

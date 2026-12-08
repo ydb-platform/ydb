@@ -16,8 +16,6 @@
 #include <util/datetime/base.h>
 #include <util/system/types.h>
 
-#include <memory>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -30,8 +28,6 @@ struct IDelayedScheduler
     virtual void
     Schedule(TExecutorPtr executor, TDuration delay, TCallback callback) = 0;
 };
-
-using IDelayedSchedulerPtr = std::shared_ptr<IDelayedScheduler>;
 
 struct IPartitionDirectService: public IDiskStateProvider
 {

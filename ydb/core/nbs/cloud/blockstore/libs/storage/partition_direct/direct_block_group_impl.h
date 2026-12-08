@@ -1,8 +1,9 @@
 #pragma once
 
+#include "public.h"
+
 #include "dbg_connections.h"
 #include "direct_block_group.h"
-#include "partition_direct_service.h"
 
 #include <ydb/core/nbs/cloud/blockstore/config/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/memory/arena_allocator_pool.h>

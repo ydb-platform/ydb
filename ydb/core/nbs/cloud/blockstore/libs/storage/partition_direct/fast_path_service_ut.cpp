@@ -1,11 +1,14 @@
 #include "fast_path_service.h"
 
 #include "direct_block_group_mock.h"
+#include "vchunk.h"
 
 #include <ydb/core/nbs/cloud/blockstore/config/config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/dirty_map.pb.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/chaos_injector_control.h>
+
+#include <ydb/core/nbs/cloud/storage/core/libs/coroutine/executor_ut.h>
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
@@ -18,6 +21,7 @@
 #include <util/generic/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <thread>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
@@ -28,22 +32,64 @@ namespace {
 
 using EChaosMode = TChaosConfig::TChaosNodeConfig::EChaosMode;
 
-// Provides an empty touched-vchunk mask for fast-path service tests.
-class TEmptyTouchedProvider final: public ITouchedProvider
+// Supplies the persisted touched state for the first region.
+class TTouchedProvider final: public ITouchedProvider
 {
 public:
-    // Implemented ITouchedProvider.
+    explicit TTouchedProvider(TRegionVChunks touched)
+        : Touched(std::move(touched))
+    {}
+
     [[nodiscard]] bool Get(ui32 vChunkIndex) const override
     {
-        Y_UNUSED(vChunkIndex);
-        return false;
+        return vChunkIndex < VChunkPerRegionCount && Touched.Get(vChunkIndex);
     }
 
     [[nodiscard]] TRegionVChunks GetTouchedVChunks(
         ui32 regionIndex) const override
     {
-        Y_UNUSED(regionIndex);
-        return {};
+        return regionIndex == 0 ? Touched : TRegionVChunks{};
+    }
+
+private:
+    const TRegionVChunks Touched;
+};
+
+// Completes persistence without a partition tablet in the fixture.
+class TFastPathServiceWithImmediatePersistence final: public TFastPathService
+{
+public:
+    using TFastPathService::TFastPathService;
+
+    TPersistResultFuture UpdateVChunkState(
+        const TVChunkConfig& config,
+        TDirtyMapStateProto state) override
+    {
+        Y_UNUSED(config);
+        Y_UNUSED(state);
+        return NThreading::MakeFuture(EPersistResult::Success);
+    }
+
+    TPersistResultFuture UpdateDirtyMapState(
+        ui32 vChunkIndex,
+        TDirtyMapStateProto state) override
+    {
+        Y_UNUSED(vChunkIndex);
+        Y_UNUSED(state);
+        return NThreading::MakeFuture(EPersistResult::Success);
+    }
+};
+
+// Records which groups the fast-path service stops.
+class TStoppingDirectBlockGroupMock final: public TDirectBlockGroupMock
+{
+public:
+    std::atomic<ui32> StopCalls{0};
+
+    NThreading::TFuture<void> Stop() override
+    {
+        ++StopCalls;
+        return TDirectBlockGroupMock::Stop();
     }
 };
 
@@ -107,6 +153,7 @@ struct TFixture: public NUnitTest::TBaseFixture
     TIntrusivePtr<NMonitoring::TDynamicCounters> Counters{
         new NMonitoring::TDynamicCounters()};
     TVector<std::shared_ptr<TChaosInjectorControlMock>> ChaosInjectorControls;
+    TVector<std::shared_ptr<TStoppingDirectBlockGroupMock>> Groups;
 
     void SetUp(NUnitTest::TTestContext& context) override
     {
@@ -122,7 +169,10 @@ struct TFixture: public NUnitTest::TBaseFixture
             .Dcb = {}});
     }
 
-    std::shared_ptr<TFastPathService> MakeService(ui64 copyRangeBandwidthMbs)
+    std::shared_ptr<TFastPathService> MakeService(
+        ui64 copyRangeBandwidthMbs,
+        ui64 blockCount = 0,
+        TRegionVChunks touched = {})
     {
         NProto::TStorageServiceConfig storageServiceConfig;
         storageServiceConfig.SetCopyRangeBandwidthMbs(copyRangeBandwidthMbs);
@@ -133,25 +183,38 @@ struct TFixture: public NUnitTest::TBaseFixture
         chaosInjectorControls.reserve(VChunkPerRegionCount);
         ChaosInjectorControls.clear();
         ChaosInjectorControls.reserve(VChunkPerRegionCount);
+        Groups.clear();
+        Groups.reserve(VChunkPerRegionCount);
 
         for (ui32 i = 0; i < VChunkPerRegionCount; ++i) {
-            directBlockGroups.push_back(
-                std::make_shared<TDirectBlockGroupMock>());
+            auto group = std::make_shared<TStoppingDirectBlockGroupMock>();
+            group->RestoreDBGPBuffersHandler = [](ui32 vChunkIndex)
+            {
+                Y_UNUSED(vChunkIndex);
+                return NThreading::MakeFuture(TDBGRestoreResponse{});
+            };
+            group->ScheduleHandler = [](TDuration delay, TCallback callback)
+            {
+                Y_UNUSED(delay);
+                Y_UNUSED(callback);
+            };
+            directBlockGroups.push_back(group);
+            Groups.push_back(std::move(group));
             auto control = std::make_shared<TChaosInjectorControlMock>();
             chaosInjectorControls.push_back(control);
             ChaosInjectorControls.push_back(std::move(control));
         }
 
-        TEmptyTouchedProvider touchedProvider;
+        TTouchedProvider touchedProvider(std::move(touched));
 
-        return std::make_shared<TFastPathService>(
+        return std::make_shared<TFastPathServiceWithImmediatePersistence>(
             Runtime->GetActorSystem(0),
             NActors::TActorId(),
             TDiskDescription{
                 .DiskId = "disk-id",
                 .TabletId = 100,
                 .Generation = 1},
-            0,
+            blockCount,
             DefaultBlockSize,
             std::move(directBlockGroups),
             std::move(chaosInjectorControls),
@@ -194,6 +257,59 @@ struct TFixture: public NUnitTest::TBaseFixture
 
 Y_UNIT_TEST_SUITE(TFastPathServiceTest)
 {
+    Y_UNIT_TEST_F(ShouldStopWhileDDiskRecoveryReadIsPending, TFixture)
+    {
+        const auto timeout = TDuration::Seconds(10);
+        TRegionVChunks touched;
+        touched.Set(0);
+        auto service = MakeService(0, MaxVChunkBlockCount, touched);
+        const auto& group = Groups.front();
+        auto readStarted = NThreading::NewPromise();
+        auto readResponse = NThreading::NewPromise<TDBGReadBlocksResponse>();
+        group->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            readStarted.TrySetValue();
+            return readResponse.GetFuture();
+        };
+        group->WriteBlocksToDDiskHandler = [](const auto&...)
+        {
+            return NThreading::MakeFuture(TDBGWriteBlocksResponse{});
+        };
+
+        service->Run().GetValue(timeout);
+        const auto executor = group->GetExecutor();
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                auto vChunk = group->VChunks.front().lock();
+                vChunk->BalanceDDisks(0, 3);
+                return true;
+            })
+            .GetValue(timeout);
+        readStarted.GetFuture().GetValue(timeout);
+
+        auto stopped = service->Stop();
+        DrainExecutor(executor, timeout);
+        const bool stoppedBeforeRead = stopped.HasValue();
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                readResponse.SetValue(TDBGReadBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+
+        UNIT_ASSERT(!stoppedBeforeRead);
+        stopped.GetValue(timeout);
+        for (const auto& directBlockGroup: Groups) {
+            UNIT_ASSERT_VALUES_EQUAL(1u, directBlockGroup->StopCalls.load());
+            DrainExecutor(directBlockGroup->GetExecutor(), timeout);
+        }
+    }
+
     Y_UNIT_TEST_F(ShouldNotThrottleCopyRangeWhenDisabled, TFixture)
     {
         auto service = MakeService(0);

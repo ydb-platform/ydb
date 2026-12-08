@@ -93,6 +93,7 @@ ui32 CheckedBlockSize(ui32 blockSize, const TStorageConfig& storageConfig)
 }
 
 TVector<TRegionPtr> CreateRegions(
+    NActors::TActorSystem* actorSystem,
     ITraceService* traceService,
     IPartitionDirectService* partitionDirectService,
     const TDiskDescription& diskDescription,
@@ -110,7 +111,7 @@ TVector<TRegionPtr> CreateRegions(
     TVector<TRegionPtr> regions(regionCount);
     for (size_t i = 0; i < regionCount; i++) {
         regions[i] = std::make_shared<TRegion>(
-            TActorContext::ActorSystem(),
+            actorSystem,
             traceService,
             partitionDirectService,
             diskDescription,
@@ -185,6 +186,7 @@ TFastPathService::TFastPathService(
           DirectBlockGroups.front()->GetArenaAllocatorPool()->GetAllocator())
     , ChaosInjectorControls(std::move(chaosInjectorControls))
     , Regions(CreateRegions(
+          actorSystem,
           this,
           this,
           DiskDescription,

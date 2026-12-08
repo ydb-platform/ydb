@@ -633,20 +633,22 @@ void TVChunk::DoStop()
         LogTitle.GetWithTime().c_str(),
         Copiers.size());
 
+    auto stoppingCopiers = std::exchange(Copiers, {});
     TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
-    for (const auto& [_, copier]: Copiers) {
+    copierStops.reserve(stoppingCopiers.size());
+    for (const auto& [_, copier]: stoppingCopiers) {
         copierStops.push_back(copier->Stop());
     }
-    Copiers.clear();
 
-    auto a = WaitAll(copierStops);
-    a.Subscribe(
-        [self = shared_from_this()]   //
-        (const auto& f)
-        {
-            Y_UNUSED(f);
-            self->OnStopped();   //
-        });
+    // In-flight copy callbacks hold weak references to their copiers.
+    WaitAll(copierStops)
+        .Subscribe(
+            [self = shared_from_this(),
+             copiers = std::move(stoppingCopiers)](const auto&)
+            {
+                Y_UNUSED(copiers);
+                self->OnStopped();
+            });
 }
 
 void TVChunk::OnStopped()

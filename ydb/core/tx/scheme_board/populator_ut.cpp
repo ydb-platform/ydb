@@ -233,17 +233,20 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         size_t deltaSize = 0;
         size_t rejections = 0;
         bool sawFullReplay = false;
-        bool retainedBase = false;
+        ui64 retainedVersion = 0;
+        bool reconnecting = false;
+        bool sawReconnectSnapshot = false;
+        bool sawDeltaAfterReconnect = false;
         auto ackObserver = runtime.AddObserver<NInternalEvents::TEvNotifyAck>([&](auto& ev) {
             if (ev->Sender != child || ev->Recipient != replica) {
                 return;
             }
 
             const auto& record = ev->Get()->Record;
-            if (record.GetVersion() == 1 && record.HasRetainedPathId()) {
+            if (record.HasRetainedPathId()) {
                 UNIT_ASSERT(ev->Cookie);
                 UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(record.GetRetainedPathId()), pathId);
-                retainedBase = true;
+                retainedVersion = record.GetVersion();
             }
             if (record.GetRejectedPathDescriptionDelta()) {
                 UNIT_ASSERT(rejectDelta);
@@ -253,11 +256,29 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
             }
         });
         auto notifyObserver = runtime.AddObserver<NInternalEvents::TEvNotify>([&](auto& ev) {
-            if (ev->Sender != replica || ev->Recipient != child || ev->Get()->GetRecord().GetVersion() != 2) {
+            if (ev->Sender != replica || ev->Recipient != child) {
                 return;
             }
 
             auto& record = *ev->Get()->MutableRecord();
+            if (reconnecting) {
+                UNIT_ASSERT(ev->Cookie);
+                if (record.GetVersion() == 2) {
+                    UNIT_ASSERT(!record.HasPathDescriptionDelta());
+                    UNIT_ASSERT(record.HasDescribeSchemeResultSerialized());
+                    sawReconnectSnapshot = true;
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetVersion(), 3);
+                    UNIT_ASSERT(sawReconnectSnapshot);
+                    UNIT_ASSERT(record.HasPathDescriptionDelta());
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetPathDescriptionDelta().GetBaseVersion(), 2);
+                    sawDeltaAfterReconnect = true;
+                }
+                return;
+            }
+            if (record.GetVersion() != 2) {
+                return;
+            }
             if (!deltaSize) {
                 UNIT_ASSERT(ev->Cookie);
                 UNIT_ASSERT(record.HasPathDescriptionDelta());
@@ -300,23 +321,50 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
             UNIT_ASSERT_VALUES_EQUAL(notify->Get()->PathId, pathId);
             UNIT_ASSERT_VALUES_EQUAL(notify->Get()->DescribeSchemeResult.SerializeAsString(),
                 DeserializeDescribeSchemeResult(serialized).SerializeAsString());
-            return serialized.size();
+            return serialized;
         };
 
         publishAndRead(1, false);
-        runtime.WaitFor("remote subscriber retained version 1", [&] { return retainedBase; }, TDuration::Seconds(10));
+        runtime.WaitFor("remote subscriber retained version 1", [&] { return retainedVersion == 1; }, TDuration::Seconds(10));
         const auto legacy = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(replica, legacy, new NInternalEvents::TEvSubscribe(pathId, owner)), 0, true);
         const auto initial = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(legacy, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(initial->Get()->GetRecord().GetVersion(), 1);
 
-        const size_t fullSize = publishAndRead(2, true);
+        const TString full = publishAndRead(2, true);
+        const size_t fullSize = full.size();
         const auto raw = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(legacy, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(raw->Get()->GetRecord().GetVersion(), 2);
         UNIT_ASSERT(!raw->Get()->GetRecord().HasPathDescriptionDelta());
         UNIT_ASSERT_VALUES_EQUAL(raw->Get()->GetRecord().GetDescribeSchemeResultSerialized().size(), fullSize);
         UNIT_ASSERT(deltaSize < fullSize / 10);
         UNIT_ASSERT_VALUES_EQUAL(sawFullReplay, rejectDelta);
+
+        const TOpaquePathDescription description{
+            .PathId = pathId,
+            .Path = "/Root/Table",
+            .PathVersion = 2,
+            .SubdomainPathId = TPathId(owner, 1),
+        };
+        NInternalEvents::TEvUpdateBuilder compressed(owner, 1, description);
+        compressed.SetDescribeSchemeResultSerialized(full);
+        UNIT_ASSERT(compressed.TryCompressPathDescription());
+        const size_t compressedSize = compressed.Record.GetDescribeSchemeResultLz4().size();
+        UNIT_ASSERT_LT(deltaSize, compressedSize);
+
+        if (!rejectDelta) {
+            const auto previousChild = child;
+            retainedVersion = 0;
+            reconnecting = true;
+            runtime.Send(new IEventHandle(previousChild, replica,
+                new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.WaitFor("new remote subscriber retained full version 2", [&] {
+                return child != previousChild && retainedVersion == 2;
+            }, TDuration::Seconds(10));
+            UNIT_ASSERT(sawReconnectSnapshot);
+            publishAndRead(3, false);
+            UNIT_ASSERT(sawDeltaAfterReconnect);
+        }
     }
 
     Y_UNIT_TEST(RemoteSubscriberRestoresDeltaAlongsideLegacySubscriber) {

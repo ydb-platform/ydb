@@ -17,10 +17,35 @@
 
 namespace NActors {
 
+    namespace {
+
+        // Reports the time spent in active wait to the pool the thread spins for
+        class TSpinningTimeGuard {
+        public:
+            TSpinningTimeGuard(NHPTimer::STime start, std::atomic<ui64>& spinningTimeTs)
+                : Start(start)
+                , SpinningTimeTs(spinningTimeTs)
+            {}
+
+            ~TSpinningTimeGuard() {
+                const NHPTimer::STime elapsed = GetCycleCountFast() - Start;
+                if (Y_LIKELY(elapsed > 0)) {
+                    SpinningTimeTs.fetch_add(elapsed, std::memory_order_relaxed);
+                }
+            }
+
+        private:
+            const NHPTimer::STime Start;
+            std::atomic<ui64>& SpinningTimeTs;
+        };
+
+    } // anonymous namespace
+
     template <typename TDerived, typename TWaitState>
-    void TGenericExecutorThreadCtx::Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag) {
+    void TGenericExecutorThreadCtx::Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *spinningTimeTs) {
         bool doSpin = true;
         NHPTimer::STime start = GetCycleCountFast();
+        TSpinningTimeGuard spinningTimeGuard(start, *spinningTimeTs);
         TInternalActorTypeGuard<EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN> activityGuard(start);
         while (true) {
             for (ui32 j = 0; doSpin && j < 12; ++j) {
@@ -77,12 +102,12 @@ namespace NActors {
         return false;
     }
 
-    bool TExecutorThreadCtx::Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag) {
+    bool TExecutorThreadCtx::Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *spinningTimeTs) {
         EThreadState state = ExchangeState<EThreadState>(EThreadState::Spin);
         Y_ABORT_UNLESS(state == EThreadState::None, "WaitingFlag# %d", int(state));
         if (spinThresholdCycles > 0) {
             // spin configured period
-            Spin(spinThresholdCycles, stopFlag);
+            Spin(spinThresholdCycles, stopFlag, spinningTimeTs);
         }
         return Sleep(stopFlag);
     }
@@ -91,10 +116,13 @@ namespace NActors {
             const std::atomic<bool>& stopFlag,
             const std::atomic<i64>& activationCredits,
             const std::atomic<ui64>& reductions,
-            ui64 wakerRequestBit) {
+            ui64 wakerRequestBit,
+            std::atomic<ui64>& spinningTimeTs) {
         EThreadState state = GetState<EThreadState>();
         if (state == EThreadState::Spin) {
-            TInternalActorTypeGuard<EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN> activityGuard;
+            NHPTimer::STime start = GetCycleCountFast();
+            TSpinningTimeGuard spinningTimeGuard(start, spinningTimeTs);
+            TInternalActorTypeGuard<EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN> activityGuard(start);
             while (state == EThreadState::Spin && !stopFlag.load(std::memory_order_relaxed)) {
                 if (activationCredits.load(std::memory_order_acquire) > 0 ||
                         (reductions.load(std::memory_order_acquire) & wakerRequestBit)) {
@@ -175,8 +203,9 @@ namespace NActors {
         return false;
     }
 
-    bool TSharedExecutorThreadCtx::Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState) {
+    bool TSharedExecutorThreadCtx::Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState, std::atomic<ui64> *spinningTimeTs) {
         NHPTimer::STime start = GetCycleCountFast();
+        TSpinningTimeGuard spinningTimeGuard(start, *spinningTimeTs);
         TInternalActorTypeGuard<EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN> activityGuard(start);
         while (true) {
             for (ui32 j = 0;j < 12; ++j) {
@@ -208,12 +237,12 @@ namespace NActors {
         return false;
     }
 
-    bool TSharedExecutorThreadCtx::Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState) {
+    bool TSharedExecutorThreadCtx::Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState, std::atomic<ui64> *spinningTimeTs) {
         EThreadState state = ExchangeState<EThreadState>(EThreadState::Spin);
         Y_ABORT_UNLESS(state == EThreadState::None, "WaitingFlag# %d", int(state));
         if (spinThresholdCycles > 0) {
             // spin configured period
-            if (Spin(spinThresholdCycles, stopFlag, localNotifications, threadsState)) {
+            if (Spin(spinThresholdCycles, stopFlag, localNotifications, threadsState, spinningTimeTs)) {
                 return false;
             }
         }

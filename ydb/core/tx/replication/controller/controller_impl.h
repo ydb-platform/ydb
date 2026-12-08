@@ -21,6 +21,7 @@
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
@@ -189,6 +190,9 @@ private:
     void Handle(TEvService::TEvSourceOffsetReport::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx);
+    std::optional<TEvPrivate::TEvRetryCommit::EKind> FindCommitKind(ui64 writeTxId) const;
+    void ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext& ctx);
 
     void CreateSession(ui32 nodeId, const TActorContext& ctx);
@@ -413,6 +417,9 @@ private:
     ui64 CommittingTxId = 0;
     THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;
     std::optional<std::pair<ui64, ui64>> ActiveSchemaTargetFlush;
+    THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
+    static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
+    static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);
 
 }; // TController
 

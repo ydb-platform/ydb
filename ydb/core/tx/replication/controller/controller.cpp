@@ -117,6 +117,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvSourceOffsetReport, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
+        HFunc(TEvPrivate::TEvRetryCommit, Handle);
         HFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
     default:
         HandleDefaultEvents(ev, SelfId());
@@ -240,6 +241,7 @@ void TController::Reset() {
     DeferredAlters.clear();
     SchemaTargetFlushes.clear();
     ActiveSchemaTargetFlush.reset();
+    WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
     IndexCommits.clear();

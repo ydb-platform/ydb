@@ -7,6 +7,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
@@ -49,6 +50,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
 
         EvEnd,
     };
@@ -208,6 +210,23 @@ struct TEvPrivate {
     };
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
+
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            TargetFlush,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };

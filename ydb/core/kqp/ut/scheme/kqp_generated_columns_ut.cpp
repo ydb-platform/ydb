@@ -12,6 +12,9 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/json/json_reader.h>
+#include <yql/essentials/public/langver/yql_langver.h>
+
+#include <util/string/subst.h>
 
 namespace NKikimr::NKqp {
 
@@ -101,8 +104,9 @@ void CheckGeneratedColumnAlterRejections(const std::string& modifier) {
     }
 }
 
-void CheckGeneratedColumnRejected(const std::string& createTable, const TString& expectedError) {
-    auto appConfig = GeneratedColumnsAppConfig();
+void CheckGeneratedColumnRejected(const std::string& createTable, const TString& expectedError,
+    const NKikimrConfig::TAppConfig& appConfig = GeneratedColumnsAppConfig())
+{
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
     auto db = kikimr.GetQueryClient();
@@ -113,21 +117,94 @@ void CheckGeneratedColumnRejected(const std::string& createTable, const TString&
     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedError);
 }
 
-std::string GeneratedColumnDDL(const std::string& expr, const std::string& prefix = "", const std::string& modifier = "STORED") {
+TString WithGeneratedColumnMode(TString sql, bool stored) {
+    SubstGlobal(sql, "{mode}", stored ? "STORED" : "VIRTUAL");
+    return sql;
+}
+
+std::string GeneratedColumnDDL(const std::string& expression, bool stored = true, const std::string& prefix = "") {
     return prefix + R"(
         CREATE TABLE TestTable (
             k Int32 NOT NULL,
             a Int32,
             s String,
             v Int32 GENERATED ALWAYS AS ()" +
-           expr + ") " + modifier + R"(,
+           expression + (stored ? ") STORED" : ") VIRTUAL") + R"(,
             PRIMARY KEY (k)
         );
     )";
 }
 
-void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TString>>& cases) {
-    auto appConfig = GeneratedColumnsAppConfig();
+// Selects the API used to submit the same test DDL.
+enum class EDdlApi {
+    Query,
+    Table,
+};
+
+void CheckGeneratedColumnAnsiIn(bool stored, EDdlApi ddlApi) {
+    TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+    auto querySession = kikimr.GetQueryClient().GetSession().ExtractValueSync().GetSession();
+    auto tableSession = kikimr.GetTableClient().CreateSession().ExtractValueSync().GetSession();
+
+    const TString ddl = WithGeneratedColumnMode(R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        CREATE TABLE TestTable (
+            k Int32 NOT NULL,
+            n Int32,
+            optional_in_type Bool GENERATED ALWAYS AS (Nothing(TypeOf(k IN (1, NULL))) IS NULL) {mode},
+            matched Bool GENERATED ALWAYS AS (k IN AsList(1, NULL)) {mode},
+            excluded Bool GENERATED ALWAYS AS (k NOT IN (1, NULL)) {mode},
+            empty_in Bool GENERATED ALWAYS AS (n IN ()) {mode},
+            empty_not_in Bool GENERATED ALWAYS AS (n NOT IN ()) {mode},
+            local_match Bool GENERATED ALWAYS AS (
+                (($x, $key) -> { RETURN $x IN AsList($key, $key + 1); })(COALESCE(n, 0), k)
+            ) {mode},
+            PRIMARY KEY (k)
+        );
+    )", stored);
+
+    if (ddlApi == EDdlApi::Table) {
+        const auto result = tableSession.ExecuteSchemeQuery(ddl).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    } else {
+        const auto result = querySession.ExecuteQuery(ddl, TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    const auto queryInsert = querySession.ExecuteQuery(R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        INSERT INTO TestTable (k, n) VALUES (1, 1);
+    )", TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(queryInsert.IsSuccess(), queryInsert.GetIssues().ToString());
+
+    const auto tableTx = NYdb::NTable::TTxControl::BeginTx().CommitTx();
+    const auto tableInsert = tableSession.ExecuteDataQuery("INSERT INTO TestTable (k, n) VALUES (2, NULL), (3, 3);",
+        tableTx).ExtractValueSync();
+    UNIT_ASSERT_C(tableInsert.IsSuccess(), tableInsert.GetIssues().ToString());
+
+    constexpr auto select = R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        SELECT k, optional_in_type, matched, excluded, empty_in, empty_not_in, local_match,
+            COALESCE(2 IN (1, NULL), TRUE) AS outer_in
+        FROM TestTable ORDER BY k;
+    )";
+    constexpr auto expected = R"([
+        [1;[%true];[%true];[%false];[%false];[%true];[%true];%false];
+        [2;[%true];#;#;[%false];[%true];[%false];%false];
+        [3;[%true];#;#;[%false];[%true];[%true];%false]
+    ])";
+
+    const auto checkSelect = [&](const auto& result) {
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+    };
+    checkSelect(querySession.ExecuteQuery(select, TTxControl::NoTx()).ExtractValueSync());
+    checkSelect(tableSession.ExecuteDataQuery(select, tableTx).ExtractValueSync());
+}
+
+void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TString>>& cases,
+    const NKikimrConfig::TAppConfig& appConfig = GeneratedColumnsAppConfig())
+{
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
     auto db = kikimr.GetQueryClient();
@@ -140,15 +217,38 @@ void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TStr
     }
 }
 
-void CheckGeneratedColumnsAccepted(const std::vector<std::pair<std::string, std::string>>& exprAndPrefix) {
+// Pairs a rejected expression with its expected diagnostic.
+struct TGeneratedExpressionError {
+    std::string Expression;
+    TString Error;
+};
+
+void CheckGeneratedExpressionsRejected(const std::vector<TGeneratedExpressionError>& cases, bool stored = true,
+    const NKikimrConfig::TAppConfig& appConfig = GeneratedColumnsAppConfig())
+{
+    std::vector<std::pair<std::string, TString>> ddlCases;
+    ddlCases.reserve(cases.size());
+    for (const auto& test : cases) {
+        ddlCases.emplace_back(GeneratedColumnDDL(test.Expression, stored), test.Error);
+    }
+    CheckGeneratedColumnsRejected(ddlCases, appConfig);
+}
+
+// A valid expression and any SQL declarations needed to compile it.
+struct TAcceptedGeneratedExpression {
+    std::string Expression;
+    std::string Prefix = {};
+};
+
+void CheckGeneratedColumnsAccepted(const std::vector<TAcceptedGeneratedExpression>& cases, bool stored = true) {
     auto appConfig = GeneratedColumnsAppConfig();
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
     auto db = kikimr.GetQueryClient();
     auto session = db.GetSession().GetValueSync().GetSession();
 
-    for (const auto& [expr, prefix] : exprAndPrefix) {
-        const std::string query = GeneratedColumnDDL(expr, prefix);
+    for (const auto& test : cases) {
+        const std::string query = GeneratedColumnDDL(test.Expression, stored, test.Prefix);
         auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), "query: " << query << "\n" << result.GetIssues().ToString());
 
@@ -157,7 +257,9 @@ void CheckGeneratedColumnsAccepted(const std::vector<std::pair<std::string, std:
     }
 }
 
-void CheckGeneratedColumnPersisted(const std::string& createTable, bool expectStored) {
+void CheckGeneratedColumnPersisted(const std::string& createTable, bool expectStored,
+    TStringBuf expectedExpr = "k + 1", std::initializer_list<TStringBuf> dependencies = {"k"})
+{
     auto appConfig = GeneratedColumnsAppConfig();
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
@@ -181,12 +283,14 @@ void CheckGeneratedColumnPersisted(const std::string& createTable, bool expectSt
         const auto& generated = col.GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), expectStored);
 
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "k + 1");
-
-        Cout << "EXPR:" << Endl << generated.GetExprText() << Endl;
-
-        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "k");
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), expectedExpr);
+        UNIT_ASSERT(generated.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), dependencies.size());
+        size_t index = 0;
+        for (const auto dependency : dependencies) {
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(index++), dependency);
+        }
     }
 
     UNIT_ASSERT_C(found, "generated column v not found in describe");
@@ -287,10 +391,12 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), "query failed: " << query << "\n" << result.GetIssues().ToString());
     }
 
-    void Rejects(const std::string& query, const TString& expectedError) {
+    TString Rejects(const std::string& query, const TString& expectedError) {
         auto result = Session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(!result.IsSuccess(), "expected the query to be rejected: " << query);
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedError);
+        const TString issues = result.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, expectedError);
+        return issues;
     }
 
     void Check(const std::string& query, const TString& expected) {
@@ -398,6 +504,31 @@ private:
     NYdb::NQuery::TQueryClient Db;
     NYdb::NQuery::TSession Session;
 };
+
+void CheckGeneratedColumnEvaluationError(TTestFixture& fixture, bool stored, i32 key, const std::string& insert,
+    const TString& expectedError)
+{
+    const TString fromRow = TStringBuilder() << " FROM TestTable WHERE k = " << key << ";";
+    if (stored) {
+        fixture.Rejects(insert, expectedError);
+        fixture.Check("SELECT k" + fromRow, "[]");
+    } else {
+        fixture.Exec(insert);
+        fixture.Check("SELECT k" + fromRow, TStringBuilder() << "[[" << key << "]]");
+        fixture.Rejects("SELECT v" + fromRow, expectedError);
+    }
+}
+
+void CheckGeneratedExpressionRuntimeErrors(const std::vector<TGeneratedExpressionError>& cases, bool stored,
+    const std::string& insertAtKey7, const std::string& insertAtKey8)
+{
+    for (const auto& test : cases) {
+        TTestFixture fixture(GeneratedColumnDDL(test.Expression, stored), insertAtKey7);
+
+        fixture.Check("SELECT v FROM TestTable WHERE k = 7;", "[[[7]]]");
+        CheckGeneratedColumnEvaluationError(fixture, stored, 8, insertAtKey8, test.Error);
+    }
+}
 
 void CollectPhysicalReadColumns(const NJson::TJsonValue& node, TStringBuf targetTable,
     const TString& inheritedTable, TVector<TVector<TString>>& result)
@@ -969,18 +1100,27 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         viaIndex("8", "[[2;[8]];[3;[8]]]");
     }
 
-    Y_UNIT_TEST(DependsOnSerial) {
+    Y_UNIT_TEST(SerialDependencyAllowedOnlyForVirtual) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
-                id Serial,
-                name String,
-                g Int32 GENERATED ALWAYS AS (id * 10) STORED,
-                PRIMARY KEY (id)
+                k Int32 NOT NULL,
+                g Int32 NOT NULL GENERATED ALWAYS AS (d * 10) VIRTUAL,
+                d Serial,
+                PRIMARY KEY (k)
             );
         )");
 
-        fixture.Exec(R"(INSERT INTO TestTable (name) VALUES ("a"), ("b");)");
-        fixture.Check("SELECT id, g FROM TestTable ORDER BY id;", "[[1;[10]];[2;[20]]]");
+        fixture.Rejects(R"(
+            CREATE TABLE StoredTable (
+                k Int32 NOT NULL,
+                g Int32 NOT NULL GENERATED ALWAYS AS (d * 10) STORED,
+                d Serial,
+                PRIMARY KEY (k)
+            );
+        )", "STORED generated column 'g' cannot depend on Serial column 'd'");
+
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (1);");
+        fixture.Check("SELECT d, g FROM TestTable;", "[[1;10]]");
     }
 
     Y_UNIT_TEST(DescribeGeneratedTableWithSetVal) {
@@ -990,7 +1130,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         auto create = querySession.ExecuteQuery(R"(
             CREATE TABLE TestTable (
                 id Serial,
-                stored Int32 GENERATED ALWAYS AS (id + 1) STORED,
+                stored Int32 GENERATED ALWAYS AS (1) STORED,
                 virtual Int32 GENERATED ALWAYS AS (id + 2) VIRTUAL,
                 PRIMARY KEY (id)
             );
@@ -1220,20 +1360,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT k, g1, g2 FROM TestTable ORDER BY k;", "[[1;12;30];[2;0;0];[3;7;0]]");
     }
 
-    Y_UNIT_TEST(NotNullDependsOnSerial) {
-        TTestFixture fixture(R"(
-            CREATE TABLE TestTable (
-                id Serial,
-                name String,
-                g Int32 NOT NULL GENERATED ALWAYS AS (id * 10) STORED,
-                PRIMARY KEY (id)
-            );
-        )");
-
-        fixture.Exec(R"(INSERT INTO TestTable (name) VALUES ("a");)");
-        fixture.Check("SELECT id, g FROM TestTable ORDER BY id;", "[[1;10]]");
-    }
-
     Y_UNIT_TEST(ShowCreateTable) {
         auto appConfig = GeneratedColumnsAppConfig();
         TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1393,12 +1519,187 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "Generated columns require EnableIndexStreamWrite");
     }
 
-    Y_UNIT_TEST(NonDeterministicAccepted) {
+    Y_UNIT_TEST_TWIN(NonDeterministicExpressionsRejected, Stored) {
+        const std::pair<const char*, const char*> expressions[] = {
+            {"CAST(YQL::RandomNumber() AS Int32)", "RandomNumber"},
+            {"k + CAST(RandomNumber(k) AS Int32)", "RandomNumber"},
+            {"IF(k IN AsList(CAST(RandomNumber(k) AS Int32)), 1, 0)", "RandomNumber"},
+            {"CAST(Random(k, a) * 100 AS Int32)", "Random"},
+            {"IF(RandomUuid(k) IS NULL, 0, 1)", "RandomUuid"},
+            {"IF(FALSE, CAST(RandomNumber(k) AS Int32), k)", "RandomNumber"},
+
+            {"IF(CurrentUtcDate() IS NULL, 0, 1)", "CurrentUtcDate"},
+            {"IF(CurrentUtcDatetime(k) IS NULL, 0, 1)", "CurrentUtcDatetime"},
+            {"IF(CurrentUtcTimestamp() IS NULL, 0, 1)", "CurrentUtcTimestamp"},
+            {"IF(CurrentTzDate('UTC') IS NULL, 0, 1)", "CurrentTzDate"},
+            {"IF(CurrentTzDatetime('UTC') IS NULL, 0, 1)", "CurrentTzDatetime"},
+            {"IF(CurrentTzTimestamp('UTC', k) IS NULL, 0, 1)", "CurrentTzTimestamp"},
+
+            {"CAST(ListLength(ListSample(AsList(k, a), 0.5)) AS Int32)", "ListSample"},
+            {"CAST(ListLength(ListSampleN(AsList(k, a), 1ul)) AS Int32)", "ListSampleN"},
+            {"CAST(ListLength(ListShuffle(AsList(k, a))) AS Int32)", "ListShuffle"},
+            {"CAST(ListSum(ListMap(AsList(k, a), ($x) -> { RETURN RandomNumber($x); })) AS Int32)", "RandomNumber"},
+            {"CAST(ListIndexOf(AsList(k, k + 1), CAST(RandomNumber(k) AS Int32)) AS Int32)", "RandomNumber"},
+
+            {"CAST(UnknownModule::Score(RandomNumber(k)) AS Int32)", "RandomNumber"},
+        };
+
+        std::vector<TGeneratedExpressionError> cases;
+        for (const auto& [expr, callable] : expressions) {
+            cases.push_back({expr, TStringBuilder() << "contains a non-repeatable operation: " << callable});
+        }
+        CheckGeneratedExpressionsRejected(cases, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(UnprovenExpressionsRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"UnknownModule::Score(42)",
+                "no determinism contract for UDF UnknownModule.Score"},
+            {"Unicode::UnknownMethod(s)",
+                "no determinism contract for UDF Unicode.UnknownMethod"},
+
+            {"IF(FALSE AND UnknownModule::Score(s) IS NOT NULL, 0, k)",
+                "no determinism contract for UDF UnknownModule.Score"},
+            {R"(
+                CAST(ListLength(ListMap(EmptyList(), ($item) -> (UnknownModule::Score(42)))) AS Int32)
+            )", "no determinism contract for UDF UnknownModule.Score"},
+            {R"(
+                IF(ListFold(EmptyList(), FALSE, ($item, $state) -> (UnknownModule::Score(42) IS NOT NULL)), k, 0)
+            )", "no determinism contract for UDF UnknownModule.Score"},
+            {R"(
+                (($key, $text) -> {
+                    RETURN (($value, $unused) -> { RETURN $value; })($key, UnknownModule::Score($text));
+                })(k, s)
+            )", "no determinism contract for UDF UnknownModule.Score"},
+
+            {"CAST(TestUdfs::RandString(3u) AS Int32)",
+                "no determinism contract for UDF TestUdfs.RandString"},
+            {R"(
+                ListLast(ListUnionAll(
+                    AsList(AsStruct(k AS x)),
+                    AsList(AsStruct(k + 1 AS x, s AS payload)),
+                    AsList(AsStruct(k + 2 AS x))
+                )).x
+            )", "no determinism contract for ListUnionAll"},
+            {"CAST(Length(StablePickle(AsTuple(k, s))) AS Int32)",
+                "no determinism contract for StablePickle"},
+
+            {"CAST(CurrentAuthenticatedUser() AS Int32)",
+                "CurrentAuthenticatedUser"},
+
+            {"k + (SELECT 1)", "subquery"},
+            {"k + (SELECT MAX(a) FROM OtherTable)", "subquery"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(ExplicitErrorRequestsAreRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"YQL::RaiseError(AsAtom('bad'))", "does not support explicit RaiseError"},
+            {"YQL::@@(FailMe 'bad)@@", "does not support explicit FailMe"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(RowDependentErrorsPropagate, Stored) {
+        CheckGeneratedExpressionRuntimeErrors({
+            {"Unwrap(a)", "Failed to unwrap empty optional"},
+            {"YQL::@@(lambda '(x) (Unwrap x))@@(a)", "Failed to unwrap empty optional"},
+
+            {"Ensure(k, a > 0, 'expected a positive value')", "expected a positive value"},
+            {"YQL::EnsureWarn(k, a > 0, 'expected a positive value')", "expected a positive value"},
+            {"YQL::@@(lambda '(x p) (Ensure x p (String 'positive)))@@(k, a > 0)", "positive"},
+
+            {"YQL::StrictFromString(s, AsAtom('Int32'))", "could not convert"},
+            {"YQL::@@(lambda '(x) (StrictFromString x 'Int32))@@(s)", "could not convert"},
+        }, Stored, "INSERT INTO TestTable (k, a, s) VALUES (7, 7, '7');",
+            "INSERT INTO TestTable (k, a, s) VALUES (8, NULL, 'invalid');");
+
+        TTestFixture fixture(GeneratedColumnDDL("YQL::Unwrap(Just(k)) + Ensure(k, k > 0)", Stored),
+            "INSERT INTO TestTable (k) VALUES (7);");
+
+        fixture.Check("SELECT v FROM TestTable WHERE k = 7;", "[[[14]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(EmbeddedYqlCanUseRowValues, Stored) {
         CheckGeneratedColumnsAccepted({
-            {"CAST(RandomNumber(k) AS Int32)", ""},
-            {"CAST(Random(k) * 100 AS Int32)", ""},
-            {"k + CAST(RandomNumber(k) AS Int32)", ""},
-        });
+            {"YQL::@@(lambda '(x) (+ x (Int32 '1)))@@(k)"},
+            {"YQL::@@(lambda '(Unwrap) Unwrap)@@(k)"},
+            {"YQL::@@(lambda '(PgCall) PgCall)@@(k)"},
+            {"CAST(YQL::@@(Size (String 'Unwrap))@@ AS Int32)"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(ExplicitCompilerHelpersRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"YQL::AssumeStrict(k)", "does not support explicit AssumeStrict"},
+            {"YQL::@@(AssumeNonStrict (Int32 '1))@@", "does not support explicit AssumeNonStrict"},
+            {"YQL::WithSideEffectsMode(k, AsAtom('None'))",
+                "does not support explicit WithSideEffectsMode"},
+            {"CAST(ListLength(YQL::StructTypeComponents(YQL::TypeHandle(Int32))) AS Int32)",
+                "does not support explicit TypeHandle"},
+
+            {"EvaluateExpr(k + 1)", "does not support explicit EvaluateExpr"},
+            {"YQL::EvaluateCode(YQL::QuoteCode(k))", "does not support explicit EvaluateCode"},
+            {"YQL::@@(EvaluateCode (QuoteCode (Int32 '1)))@@", "does not support explicit EvaluateCode"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(JsonErrorHandlersPropagate, Stored) {
+        CheckGeneratedExpressionRuntimeErrors({
+            {"JSON_VALUE(CAST(s AS Json), 'lax $.a[0]' RETURNING Int32 ERROR ON EMPTY)", "Result is empty"},
+            {"JSON_VALUE(CAST(s AS Json), 'strict $.a[0]' RETURNING Int32 ERROR ON ERROR)", "Error executing jsonpath"},
+            {"IF(JSON_QUERY(CAST(s AS Json), 'lax $.a' ERROR ON EMPTY) IS NULL, 0, 7)", "Empty result"},
+            {"IF(JSON_QUERY(CAST(s AS Json), 'strict $.a' ERROR ON ERROR) IS NULL, 0, 7)", "Error executing jsonpath"},
+            {"IF(JSON_EXISTS(CAST(s AS Json), 'strict $.a' ERROR ON ERROR), 7, 0)", "Error executing jsonpath"},
+        }, Stored, R"(INSERT INTO TestTable (k, s) VALUES (7, '{"a":[7]}');)",
+            "INSERT INTO TestTable (k, s) VALUES (8, '{}');");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonValueNullOnErrorReturnsNull, Stored) {
+        TTestFixture fixture(GeneratedColumnDDL(
+            "JSON_VALUE(CAST(s AS Json), 'strict $.a[0]' RETURNING Int32 NULL ON ERROR)", Stored),
+            "INSERT INTO TestTable (k, s) VALUES (8, '{}');");
+
+        fixture.Check("SELECT v FROM TestTable WHERE k = 8;", "[[#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonValueRejectsNonDeterministicPassingAndDefaults, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                JSON_VALUE(CAST(s AS Json), '$x' PASSING RandomNumber(k) AS x RETURNING Int32 ERROR ON ERROR)
+            )", "RandomNumber"},
+            {R"(
+                JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT CAST(RandomNumber(k) AS Int32) ON EMPTY)
+            )", "RandomNumber"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(StrictAndTryDecompressionKeepTheirRuntimeBehavior, Stored) {
+        const auto checkCodec = [&](TStringBuf codec, TStringBuf compressedPayload, const TString& expectedError) {
+            const TString strict = TStringBuilder() << "CAST(LENGTH(Decompress::" << codec << "(s)) AS Int32)";
+            const TString safe = TStringBuilder() << "COALESCE(CAST(LENGTH(TryDecompress::" << codec << "(s)) AS Int32), -1)";
+            const TString seed = TStringBuilder() << "INSERT INTO TestTable (k, s) VALUES (7, " << compressedPayload << ");";
+
+            TTestFixture strictFixture(GeneratedColumnDDL(strict, Stored), seed);
+
+            strictFixture.Check("SELECT v FROM TestTable WHERE k = 7;", "[[[7]]]");
+            CheckGeneratedColumnEvaluationError(strictFixture, Stored, 8, "INSERT INTO TestTable (k, s) VALUES (8, 'invalid');",
+                expectedError);
+
+            TTestFixture safeFixture(GeneratedColumnDDL(safe, Stored), seed);
+            safeFixture.Exec("INSERT INTO TestTable (k, s) VALUES (8, 'invalid');");
+
+            safeFixture.Check("SELECT v FROM TestTable ORDER BY k;", "[[[7]];[[-1]]]");
+        };
+        checkCodec("Snappy", "Compress::Snappy('payload')", "failed to decompress message with snappy");
+        checkCodec("Gzip", "Compress::Gzip('payload', 5)", "inflate error");
+    }
+
+    Y_UNIT_TEST_TWIN(AnsiInWithQueryApiDdl, Stored) {
+        CheckGeneratedColumnAnsiIn(Stored, EDdlApi::Query);
+    }
+
+    Y_UNIT_TEST_TWIN(AnsiInWithTableApiDdl, Stored) {
+        CheckGeneratedColumnAnsiIn(Stored, EDdlApi::Table);
     }
 
     Y_UNIT_TEST(SelfReferenceRejected) {
@@ -1460,10 +1761,21 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(TypeOfRejectsSubqueriesAndIO, Stored) {
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+        CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf((SELECT a FROM OtherTable))) IS NULL, 0, k)", "uses a subquery"},
+            {"IF(FormatType(TypeOf((SELECT 1 AS x))) IS NULL, 0, k)", "uses a subquery"},
+            {"IF(FormatType(TypeOf(YQL::@@(Commit! (World) (DataSink 'kikimr 'cluster))@@)) IS NULL, 0, k)",
+                "uses a subquery"},
+        }, Stored, config);
+    }
+
     Y_UNIT_TEST(NamedExpressionWithReadRejected) {
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("k + $x", "$x = SELECT MAX(a) FROM OtherTable;\n"), "Unknown name: $x"},
-            {GeneratedColumnDDL("k + (SELECT COUNT(*) FROM $s())",
+            {GeneratedColumnDDL("k + $x", true, "$x = SELECT MAX(a) FROM OtherTable;\n"), "Unknown name: $x"},
+            {GeneratedColumnDDL("k + (SELECT COUNT(*) FROM $s())", true,
                 "DEFINE SUBQUERY $s() AS SELECT * FROM OtherTable; END DEFINE;\n"),
                 "Failed to compile the expression of generated column v"},
         });
@@ -1471,7 +1783,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(ParameterRejected) {
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("k + $p", "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
+            {GeneratedColumnDDL("k + $p", true, "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
         });
     }
 
@@ -1482,61 +1794,76 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST(NonRowDependentRejected) {
-        CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("CAST(TablePath() AS Int32)"), "TablePath"},
-            {GeneratedColumnDDL("CAST(TableName() AS Int32)"), "TableName"},
-            {GeneratedColumnDDL("CAST(TableRecordIndex() AS Int32)"), "TableRecord"},
-            {GeneratedColumnDDL("CAST(FileContent(\"f\") AS Int32)"), "FileContent"},
-            {GeneratedColumnDDL("EvaluateExpr(1 + 2)"), "EvaluateExpr"},
-            {GeneratedColumnDDL("CAST(CurrentAuthenticatedUser() AS Int32)"), "CurrentAuthenticatedUser"},
-            {GeneratedColumnDDL("CAST(SecureParam(\"token\") AS Int32)"), "SecureParam"},
-            {GeneratedColumnDDL("CAST(ApplyRemoteEmbedder(CAST(k AS String), 'model', 'https://example.com', 'token').Status AS Int32)"), "Unknown builtin: ApplyRemoteEmbedder"},
-            {GeneratedColumnDDL("CAST(Knn::ApplyRemoteEmbedder(CAST(k AS String), 'model', 'https://example.com', 'token').Status AS Int32)"), "Knn::ApplyRemoteEmbedder"},
+        CheckGeneratedExpressionsRejected({
+            {"CAST(TablePath() AS Int32)", "TablePath"},
+            {"CAST(TableName() AS Int32)", "TableName"},
+            {"CAST(TableRecordIndex() AS Int32)", "TableRecord"},
+            {"CAST(FileContent(\"f\") AS Int32)", "FileContent"},
+            {"EvaluateExpr(1 + 2)", "EvaluateExpr"},
+            {"CAST(CurrentAuthenticatedUser() AS Int32)", "CurrentAuthenticatedUser"},
+            {"CAST(SecureParam(\"token\") AS Int32)", "SecureParam"},
+            {"CAST(ApplyRemoteEmbedder(CAST(k AS String), 'model', 'https://example.com', 'token').Status AS Int32)",
+                "Unknown builtin: ApplyRemoteEmbedder"},
+            {"CAST(Knn::ApplyRemoteEmbedder(CAST(k AS String), 'model', 'https://example.com', 'token').Status AS Int32)",
+                "Knn::ApplyRemoteEmbedder"},
         });
     }
 
-    Y_UNIT_TEST(WholeRowReferenceRejected) {
-        CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("TableRow().a"), "uses the whole row"},
-            {GeneratedColumnDDL("TableRow().a * 10"), "uses the whole row"},
-            {GeneratedColumnDDL("JoinTableRow().a"), "uses the whole row"},
-            {GeneratedColumnDDL("k + TableRow().a"), "uses the whole row"},
-            {GeneratedColumnDDL("TableRow().a", "PRAGMA EnableSystemColumns='false';\n"), "uses the whole row"},
-            {GeneratedColumnDDL("CAST(TableRow() AS String)"), "uses the whole row"},
-            {GeneratedColumnDDL("CAST(ListLength(StructMembers(TableRow())) AS Int32)"), "uses the whole row"},
-            {GeneratedColumnDDL("CAST(Yson::SerializeText(Yson::From(TableRow())) AS Int32)"), "uses the whole row"},
-        });
+    Y_UNIT_TEST_TWIN(TableRowFieldReferencesRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"TableRow().a + k", "uses the whole row"},
+            {"COALESCE(Nothing(TypeOf(TableRow().a)), 42)", "uses the whole row"},
+        }, Stored);
     }
 
-    Y_UNIT_TEST(WholeRowSelfReferenceRejected) {
-        CheckGeneratedColumnsRejected({
+    Y_UNIT_TEST_TWIN(TypeOfNamedColumnKeepsDependency, Stored) {
+        const auto ddl = GeneratedColumnDDL("COALESCE(Nothing(TypeOf(a)), 42)", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1);");
+
+        fixture.Check("SELECT v FROM TestTable;", "[[[42]]]");
+        fixture.Rejects("ALTER TABLE TestTable DROP COLUMN a;", "used by generated column");
+    }
+
+    Y_UNIT_TEST_TWIN(TableRowRejectsWholeRowAndInvalidDependencies, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"TableRow()", "uses the whole row"},
+            {"CAST(TableRow() AS String)", "uses the whole row"},
+            {"JoinTableRow().a", "uses the whole row"},
+            {"CAST(ListLength(StructMembers(TableRow())) AS Int32)", "uses the whole row"},
+            {"CAST(Yson::SerializeText(Yson::From(TableRow())) AS String)", "uses the whole row"},
+
+            {"TableRow().missing", "uses the whole row"},
+            {"TableRow().v", "uses the whole row"},
+        }, Stored);
+
+        CheckGeneratedColumnRejected(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                g1 Int32 GENERATED ALWAYS AS (k + 1) {mode},
+                g2 Int32 GENERATED ALWAYS AS (TableRow().g1 + k) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "uses the whole row");
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOfRejectsWholeRow, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf(TableRow())) IS NOT NULL, k, 0)", "uses the whole row"},
+            {"IF(FormatType(TypeOf(ChooseMembers(TableRow(), ['a']))) IS NOT NULL, k, 0)", "uses the whole row"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(EmbeddedFieldAccessKeepsOrdinaryTypeChecks, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"YQL::@@(SqlAccess 'struct row 'k '('bad))@@", "uses the whole row"},
             {R"(
-                CREATE TABLE TestTable (
-                    k Int32,
-                    v Int32 GENERATED ALWAYS AS (TableRow().v) STORED,
-                    PRIMARY KEY (k)
-                );
-            )",
-                "uses the whole row"},
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (AsStruct '('k (Int32 '1))) 'k '('bad)))@@) == 'Int32', k, 0)
+            )", "Unknown SqlAccess option: bad"},
             {R"(
-                CREATE TABLE TestTable (
-                    k Int32,
-                    g1 Int32 GENERATED ALWAYS AS (k + 1) STORED,
-                    g2 Int32 GENERATED ALWAYS AS (TableRow().g1 + 1) STORED,
-                    PRIMARY KEY (k)
-                );
-            )",
-                "uses the whole row"},
-            {R"(
-                CREATE TABLE TestTable (
-                    k Int32,
-                    a Int32,
-                    v Int32 GENERATED ALWAYS AS (TableRow().a) VIRTUAL,
-                    PRIMARY KEY (k)
-                );
-            )",
-                "uses the whole row"},
-        });
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (RemovePrefixMembers (AsStruct '('k (Int32 '1))) '('k)) 'k))@@)
+                    == 'Int32', k, 0)
+            )", "Member not found: k"},
+        }, Stored);
     }
 
     Y_UNIT_TEST(AggregateFunctionVariantsRejected) {
@@ -1579,8 +1906,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(NamedExpressionSubqueryVariantsRejected) {
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("IF(k IN $ids, 1, 0)", "$ids = SELECT a FROM OtherTable;\n"), "Unknown name: $ids"},
-            {GeneratedColumnDDL("k + $doubled",
+            {GeneratedColumnDDL("IF(k IN $ids, 1, 0)", true, "$ids = SELECT a FROM OtherTable;\n"), "Unknown name: $ids"},
+            {GeneratedColumnDDL("k + $doubled", true,
                  "$base = SELECT MAX(a) FROM OtherTable;\n$doubled = $base * 2;\n"),
                 "Unknown name: $doubled"},
         });
@@ -1588,28 +1915,1232 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(ParameterVariantsRejected) {
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("$p * a", "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
-            {GeneratedColumnDDL("COALESCE($p, k)", "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
-            {GeneratedColumnDDL("k + $p + $q", "DECLARE $p AS Int32;\nDECLARE $q AS Int32;\n"), "Unknown name"},
+            {GeneratedColumnDDL("$p * a", true, "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
+            {GeneratedColumnDDL("COALESCE($p, k)", true, "DECLARE $p AS Int32;\n"), "Unknown name: $p"},
+            {GeneratedColumnDDL("k + $p + $q", true, "DECLARE $p AS Int32;\nDECLARE $q AS Int32;\n"), "Unknown name"},
         });
     }
 
     Y_UNIT_TEST(NamedExpressionRejected) {
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("k + $c", "$c = 5;\n"), "Unknown name: $c"},
-            {GeneratedColumnDDL("k + $c", "$c = 5;\n", "VIRTUAL"), "Unknown name: $c"},
+            {GeneratedColumnDDL("k + $c", true, "$c = 5;\n"), "Unknown name: $c"},
+            {GeneratedColumnDDL("k + $c", false, "$c = 5;\n"), "Unknown name: $c"},
         });
     }
 
-    Y_UNIT_TEST(SingleRowExpressionsAccepted) {
+    Y_UNIT_TEST_TWIN(SingleRowExpressionsAccepted, Stored) {
         CheckGeneratedColumnsAccepted({
-            {"k + 1", ""},
-            {"CASE WHEN k > 0 THEN COALESCE(a, 0) ELSE -1 END", ""},
-            {"CAST(ListLength(ListMap(AsList(k, k + 1), ($e) -> { RETURN $e * 2 })) AS Int32)", ""},
-            {"CAST(Unicode::ToLower(CAST(s AS Utf8)) AS Int32)", ""},
+            {"42"},
+            {"a"},
+            {"k + 1"},
+            {"-((k * 5 + a) / 2 % 3)"},
+            {"CAST((CAST(k AS Uint32) << Uint8('1')) | (CAST(COALESCE(a, 0) AS Uint32) & 7u) AS Int32)"},
+            {"CASE WHEN k > 0 THEN COALESCE(a, 0) ELSE -1 END"},
+            {"k / a"},
+            {"EnsureType(k, Int32)"},
+            {"JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT k ON ERROR)"},
+            {"IF(JSON_QUERY(CAST(s AS Json), '$.a' NULL ON EMPTY NULL ON ERROR) IS NULL, 0, 1)"},
+            {"IF(a BETWEEN 1 AND 3 AND k != 2 AND k != 4, k, 0)"},
+            {"COALESCE(Just(k), 0)"},
+            {"(($x, $offset) -> { RETURN (($x) -> { RETURN $x + $offset; })($x + 1); })(COALESCE(a, 0), k)"},
+            {"CAST(Length(Substring(s || 'x', 0u, 3u)) AS Int32)"},
+            {"IF(s = 'IN', 1, 0)"},
+            {"CAST(Unicode::ToLower(CAST(s AS Utf8)) AS Int32)"},
             {"k + 1", "PRAGMA AnsiInForEmptyOrNullableItemsCollections;\n"},
             {"k + 1", "$unused = SELECT MAX(a) FROM OtherTable;\n"},
-        });
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyLikeChecksItsUnderlyingOperation, Stored) {
+        TTestFixture fixture(GeneratedColumnDDL("IF(s LIKE 'a%', k, 0)", Stored),
+            "INSERT INTO TestTable (k, s) VALUES (1, 'alpha'), (2, 'beta');");
+        fixture.Check("SELECT v FROM TestTable ORDER BY k;", "[[[1]];[[0]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {"IF(s LIKE '_id%000_', k, 0)", "determinism contract for UDF Re2.Match"},
+            {"IF(s LIKE CAST(k AS String), k, 0)", "determinism contract for UDF Re2.Match"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyRawRegexCannotDependOnEnvironment, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"IF(s MATCH CAST(k AS String), k, 0)", "no determinism contract for UDF Re2.Match"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(LexicographicNextValueIsRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s String NOT NULL, u Utf8 NOT NULL,
+                next_bytes String GENERATED ALWAYS AS (YQL::NextValue(s)) {mode},
+                next_chars Utf8 GENERATED ALWAYS AS (YQL::NextValue(u)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, s, u) VALUES (1, 'az', 'ёж'u), (2, '', ''u);
+        )", GeneratedColumnsPgAppConfig());
+
+        fixture.Check("SELECT k, next_bytes, next_chars FROM TestTable ORDER BY k;",
+            R"([[1;["a{"];["ёз"]];[2;#;#]])");
+
+        fixture.Rejects(WithGeneratedColumnMode(R"(
+            CREATE TABLE SequenceDependent (
+                k Int32 NOT NULL,
+                g Int64 GENERATED ALWAYS AS (CAST(Pg::nextval('/Root/seq'p) AS Int64)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "nextval");
+    }
+
+    Y_UNIT_TEST_TWIN(LocalVectorAndFusionFunctionsAreRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                r Uint64 NOT NULL, embedding String,
+                x Float NOT NULL, y Float NOT NULL,
+                keyword_rank Uint64 NOT NULL, vector_rank Uint64 NOT NULL,
+                vector_head Float GENERATED ALWAYS AS (
+                    ListHead(Knn::FloatFromBinaryString(Knn::ToBinaryStringFloat(AsList(x, y))))
+                ) {mode},
+                valid_vector Bool GENERATED ALWAYS AS (
+                    Knn::VectorFormatError(COALESCE(embedding, ''), 1ut, 2u) IS NULL
+                ) {mode},
+                score Double GENERATED ALWAYS AS (
+                    HybridSearch::RRF(AsList(keyword_rank, vector_rank), AsList(1.0, 2.0), 0.0)
+                ) {mode},
+                PRIMARY KEY (r)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (r, embedding, x, y, keyword_rank, vector_rank) VALUES
+                (1ul, Untag(Knn::ToBinaryStringFloat(AsList(1.0f, 3.0f)), 'FloatVector'), 1.0f, 3.0f, 1ul, 2ul),
+                (2ul, 'invalid', 2.0f, 4.0f, 2ul, 4ul);
+        )");
+        fixture.Check("SELECT r, CAST(vector_head AS Int32), valid_vector, CAST(score AS Int32) FROM TestTable ORDER BY r;",
+            "[[1u;[1];[%true];[2]];[2u;[2];[%false];[1]]]");
+
+        fixture.Rejects(WithGeneratedColumnMode(R"(
+            CREATE TABLE RemoteEmbedding (
+                k Int32 NOT NULL, text String NOT NULL,
+                status Uint32 GENERATED ALWAYS AS (
+                    Knn::ApplyRemoteEmbedder(text, 'model', 'https://example.com', 'token').Status
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "ApplyRemoteEmbedder");
+    }
+
+    Y_UNIT_TEST_TWIN(VectorMetricsWithWorkerDependentFloatArithmeticRejected, Stored) {
+        std::vector<TGeneratedExpressionError> cases;
+        for (const TStringBuf function : {"InnerProductSimilarity", "CosineSimilarity", "CosineDistance",
+                "ManhattanDistance", "EuclideanDistance"})
+        {
+            const TString expr = TStringBuilder() << "CAST(Knn::" << function << R"((
+                Knn::ToBinaryStringFloat(AsList(CAST(k AS Float), 0.0f)),
+                Knn::ToBinaryStringFloat(AsList(1.0f, 1.0f))
+            ) AS Int32))";
+            cases.push_back({expr, TStringBuilder() << "no determinism contract for UDF Knn." << function});
+        }
+        CheckGeneratedExpressionsRejected(cases, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(DateTimeParseChecksFormatForSharedState, Stored) {
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 5));
+
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s String NOT NULL,
+                day Uint8 GENERATED ALWAYS AS (
+                    DateTime::GetDayOfMonth(DateTime::Parse('%%z %Y-%m-%d')(s))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, s) VALUES (1, '%z 2024-01-02');", config);
+
+        fixture.Check("SELECT k, day FROM TestTable;", "[[1;[2u]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                CAST(DateTime::GetDayOfMonth(DateTime::Parse('%Y-%m-%dT%H:%M:%S%z')(s)) AS Int32)
+            )", "no determinism contract for UDF DateTime2.Parse"},
+            {R"(
+                CAST(DateTime::GetDayOfMonth(DateTime::Parse64('%Y-%m-%dT%H:%M:%S%z')(s)) AS Int32)
+            )", "no determinism contract for UDF DateTime2.Parse64"},
+            {R"(
+                CAST(DateTime::GetDayOfMonth(
+                    DateTime::Parse(COALESCE(s, '%Y-%m-%d'))('2024-01-02')
+                ) AS Int32)
+            )", "no determinism contract for UDF DateTime2.Parse"},
+        }, Stored, config);
+    }
+
+    Y_UNIT_TEST_TWIN(BitmapOperationsCheckInPlaceOption, Stored) {
+        const auto makeTable = [&](TStringBuf name, TStringBuf inPlace) -> TString {
+            return WithGeneratedColumnMode(TStringBuilder() << "CREATE TABLE " << name << R"((
+                k Uint32 NOT NULL, left_bitmap String NOT NULL, right_bitmap String NOT NULL,
+                cardinality Uint32 GENERATED ALWAYS AS (
+                    Roaring::Cardinality(Roaring::Or(
+                        Roaring::Deserialize(left_bitmap),
+                        Roaring::Deserialize(right_bitmap), )" << inPlace << R"(
+                    ))
+                ) {mode},
+                PRIMARY KEY (k)
+            );)", Stored);
+        };
+        TTestFixture fixture(makeTable("TestTable", "FALSE"), R"(
+            $first = Roaring::Serialize(Roaring::FromUint32List(AsList(10u, 20u)));
+            $second = Roaring::Serialize(Roaring::FromUint32List(AsList(20u, 30u)));
+            INSERT INTO TestTable (k, left_bitmap, right_bitmap) VALUES (1u, $first, $first), (2u, $first, $second);
+        )");
+        fixture.Check("SELECT k, cardinality FROM TestTable ORDER BY k;", "[[1u;[2u]];[2u;[3u]]]");
+        fixture.Rejects(makeTable("InPlaceBitmap", "TRUE"), "no determinism contract for UDF Roaring.Or");
+    }
+
+    Y_UNIT_TEST_TWIN(PureBuiltinsAndTypeOfAccepted, Stored) {
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                s String,
+                first_byte Uint8 GENERATED ALWAYS AS (ByteAt(s, 0u)) {mode},
+                x_position Uint32 GENERATED ALWAYS AS (Find(s, 'x')) {mode},
+                last_x Uint32 GENERATED ALWAYS AS (RFIND(s, 'x')) {mode},
+                has_zone Bool GENERATED ALWAYS AS (
+                    AddTimezone(CAST(k AS Datetime), 'Europe/Moscow') IS NOT NULL
+                ) {mode},
+                has_prefix Bool GENERATED ALWAYS AS (s LIKE 'a%') {mode},
+                nonzero Int32 GENERATED ALWAYS AS (NULLIF(k, 0)) {mode},
+                type_only Uint64 GENERATED ALWAYS AS (
+                    COALESCE(Nothing(OptionalType(TypeOf(RandomNumber(k)))), 42ul)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "", config);
+
+        fixture.Exec("UPSERT INTO TestTable (k, s) VALUES (0, 'axbx'), (1, '');");
+
+        fixture.Check(R"(
+            SELECT k, first_byte, x_position, last_x, has_zone, has_prefix, nonzero, type_only
+            FROM TestTable ORDER BY k;
+        )", R"([
+            [0;[97u];[1u];[3u];[%true];[%true];#;[42u]];
+            [1;#;#;#;[%true];[%false];[1];[42u]]
+        ])");
+    }
+
+    Y_UNIT_TEST_TWIN(StaticUdfsUseRowValuesAndHandleNulls, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                s String,
+                u Utf8,
+                d Double,
+                ts Timestamp,
+                ascii_lower String GENERATED ALWAYS AS (String::AsciiToLower(s)) {mode},
+                unicode_upper Utf8 GENERATED ALWAYS AS (Unicode::ToUpper(u)) {mode},
+                checksum Uint32 GENERATED ALWAYS AS (Digest::Crc32c(s)) {mode},
+                finite Bool GENERATED ALWAYS AS (Math::IsFinite(d)) {mode},
+                seconds Uint32 GENERATED ALWAYS AS (DateTime::ToSeconds(ts)) {mode},
+                valid_pattern Bool GENERATED ALWAYS AS (Re2::IsValidRegexp(s)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl);
+
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, s, u, d, ts) VALUES
+                (1, '[A-Z]+', 'ёж'u, 1.0, Timestamp('1970-01-01T00:00:02Z')),
+                (2, '[', NULL, NULL, NULL);
+        )");
+
+        fixture.Check(R"(
+            SELECT k, ascii_lower, unicode_upper, valid_pattern FROM TestTable ORDER BY k;
+        )", R"([
+            [1;["[a-z]+"];["ЁЖ"];[%true]];
+            [2;["["];#;[%false]]
+        ])");
+        fixture.Check("SELECT k, checksum = Digest::Crc32c(s) FROM TestTable ORDER BY k;", "[[1;[%true]];[2;[%true]]]");
+        fixture.Check("SELECT k, finite, seconds FROM TestTable ORDER BY k;", "[[1;[%true];[2u]];[2;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(StringDigestAndFloatUdfsHandleSpecialValues, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                s String,
+                u Utf8,
+                d Double,
+                upper String GENERATED ALWAYS AS (String::AsciiToUpper(s)) {mode},
+                unicode_length Uint64 GENERATED ALWAYS AS (Unicode::GetLength(u)) {mode},
+
+                is_nan Bool GENERATED ALWAYS AS (Math::IsNaN(d)) {mode},
+                is_inf Bool GENERATED ALWAYS AS (Math::IsInf(d)) {mode},
+                sqrt_is_nan Bool GENERATED ALWAYS AS (Math::IsNaN(Math::Sqrt(d))) {mode},
+
+                sha String GENERATED ALWAYS AS (Digest::Sha256(s)) {mode},
+                md5 String GENERATED ALWAYS AS (Digest::Md5Hex(s)) {mode},
+                city Uint64 GENERATED ALWAYS AS (Digest::CityHash(s, CAST(k AS Uint64))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, s, u, d) VALUES
+                (1, 'aBc', 'ёж'u, -1.0),
+                (2, '', ''u, CAST('nan' AS Double)),
+                (3, 'z', NULL, CAST('inf' AS Double)),
+                (4, NULL, NULL, NULL);
+        )");
+
+        fixture.Check("SELECT k, upper, unicode_length FROM TestTable ORDER BY k;", R"([
+            [1;["ABC"];[2u]];
+            [2;[""];[0u]];
+            [3;["Z"];#];
+            [4;#;#]
+        ])");
+        fixture.Check("SELECT k, is_nan, is_inf, sqrt_is_nan FROM TestTable ORDER BY k;", R"([
+            [1;[%false];[%false];[%true]];
+            [2;[%true];[%false];[%true]];
+            [3;[%false];[%true];[%false]];
+            [4;#;#;#]
+        ])");
+        fixture.Check(R"(
+            SELECT k, sha = Digest::Sha256(s), md5 = Digest::Md5Hex(s), city = Digest::CityHash(s, CAST(k AS Uint64))
+            FROM TestTable ORDER BY k;
+        )", R"([
+            [1;[%true];[%true];[%true]];
+            [2;[%true];[%true];[%true]];
+            [3;[%true];[%true];[%true]];
+            [4;#;#;#]
+        ])");
+    }
+
+    Y_UNIT_TEST_TWIN(TemporalUdfsHandleTimezonesAndTimestampPrecision, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                ts Timestamp,
+                utc Timestamp GENERATED ALWAYS AS (RemoveTimezone(AddTimezone(ts, 'UTC'))) {mode},
+                year Uint16 GENERATED ALWAYS AS (DateTime::GetYear(ts)) {mode},
+                local_year Uint16 GENERATED ALWAYS AS (
+                    DateTime::GetYear(AddTimezone(ts, 'America/Los_Angeles'))
+                ) {mode},
+                millis Uint64 GENERATED ALWAYS AS (DateTime::ToMilliseconds(ts)) {mode},
+                micros Uint64 GENERATED ALWAYS AS (DateTime::ToMicroseconds(ts)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, ts) VALUES (1, Timestamp('1970-01-02T00:00:02.123456Z')), (2, NULL);
+        )");
+
+        fixture.Check("SELECT k, utc = ts, year, millis, micros FROM TestTable ORDER BY k;",
+            "[[1;[%true];[1970u];[86402123u];[86402123456u]];[2;#;#;#;#]]");
+
+        fixture.Exec("INSERT INTO TestTable (k, ts) VALUES (3, Timestamp('2000-01-01T04:05:06Z'));");
+
+        fixture.Check("SELECT year, local_year FROM TestTable WHERE k = 3;", "[[[2000u];[1999u]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(YsonPredicatesAndConversionsAreRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                is_dict Bool GENERATED ALWAYS AS (Yson::IsDict(Yson2::ParseJson(doc))) {mode},
+                is_list Bool GENERATED ALWAYS AS (Yson::IsList(Yson2::ParseJson(doc))) {mode},
+                is_entity Bool GENERATED ALWAYS AS (Yson::IsEntity(Yson2::ParseJson(doc))) {mode},
+                is_scalar Bool GENERATED ALWAYS AS (
+                    (($v) -> {
+                        RETURN Yson::IsString($v) OR Yson::IsBool($v) OR Yson::IsInt64($v)
+                            OR Yson::IsUint64($v) OR Yson::IsDouble($v);
+                    })(Yson2::ParseJson(doc))
+                ) {mode},
+                as_int Int64 GENERATED ALWAYS AS (Yson::TryAsInt64(Yson2::ParseJson(doc))) {mode},
+                as_string String GENERATED ALWAYS AS (Yson::TryAsString(Yson2::ParseJson(doc))) {mode},
+                as_bool Bool GENERATED ALWAYS AS (Yson::TryAsBool(Yson2::ParseJson(doc))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, doc) VALUES (1, Json('{}')), (2, Json('[]')), (3, Json('null')),
+                (4, Json('-7')), (5, Json(@@"str"@@)), (6, Json('true')), (7, NULL);
+        )");
+
+        fixture.Check("SELECT k, is_dict, is_list, is_entity, is_scalar, as_int, as_string, as_bool FROM TestTable ORDER BY k;",
+            R"([
+                [1;[%true];[%false];[%false];[%false];#;#;#];
+                [2;[%false];[%true];[%false];[%false];#;#;#];
+                [3;[%false];[%false];[%true];[%false];#;#;#];
+                [4;[%false];[%false];[%false];[%true];[-7];#;#];
+                [5;[%false];[%false];[%false];[%true];#;["str"];#];
+                [6;[%false];[%false];[%false];[%true];#;#;[%true]];
+                [7;#;#;#;#;#;#;#]
+            ])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedDecimalExpressionsWithExplicitCommonType, Stored) {
+        constexpr TStringBuf legacyMode = R"(
+            PRAGMA config.flags("DecimalCommonTypeConversionMode", "without_common_type_fixup");
+        )";
+        const TString ddl = WithGeneratedColumnMode(TString(legacyMode) + R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                a Decimal(4,3) NOT NULL,
+                b Decimal(9,2) NOT NULL,
+                total String GENERATED ALWAYS AS (CAST(CAST(a AS Decimal(12,3)) + CAST(b AS Decimal(12,3)) AS String)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl);
+
+        fixture.Exec("INSERT INTO TestTable (k, a, b) VALUES (1, Decimal('1.234',4,3), Decimal('1234567.89',9,2));");
+        fixture.Exec(TStringBuilder() << legacyMode <<
+            "INSERT INTO TestTable (k, a, b) VALUES (2, Decimal('1.234',4,3), Decimal('1234567.89',9,2));");
+
+        constexpr TStringBuf select = "SELECT k, total FROM TestTable ORDER BY k;";
+        constexpr TStringBuf expected = R"([[1;["1234569.124"]];[2;["1234569.124"]]])";
+        fixture.Check(TString(select), TString(expected));
+        fixture.Check(TStringBuilder() << legacyMode << select, TString(expected));
+        fixture.Rejects(TStringBuilder() << legacyMode << "SELECT a + b FROM TestTable;",
+            "Decimal common type fix must be enabled");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedExpressionsWithExplicitIntegralTypes, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32 NOT NULL, b Uint32 NOT NULL,
+                g Int64 GENERATED ALWAYS AS (CAST(a AS Int64) + CAST(b AS Int64)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a, b) VALUES (1, -1, 2u);");
+        const TString pragma = R"(PRAGMA warning("error", "1107"); )";
+
+        fixture.Exec(pragma + "INSERT INTO TestTable (k, a, b) VALUES (2, -1, 2u);");
+
+        fixture.Check(pragma + "SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
+        fixture.Check(pragma + "SELECT k, g FROM TestTable ORDER BY k;", "[[1;[1]];[2;[1]]]");
+        fixture.Rejects(pragma + "SELECT a + b FROM TestTable;", "Integral type implicit bitcast");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedIdentitySortAcceptsIntegralItems, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, u Uint64 NOT NULL,
+                smallest Int32 GENERATED ALWAYS AS (ListHead(ListSort(AsList(k, 0)))) {mode},
+                largest Uint64 GENERATED ALWAYS AS (ListHead(ListTopSortDesc(AsList(u, 1ul), 1ul))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, u) VALUES (-2, 0ul), (0, 1ul), (4, 9ul);");
+        fixture.Check("SELECT k, smallest, largest FROM TestTable ORDER BY k;",
+            "[[-2;[-2];[1u]];[0;[0];[1u]];[4;[0];[9u]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedIdentitySortAcceptsExactScalarAndTupleItems, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                first_flag Bool GENERATED ALWAYS AS (ListHead(ListSort(AsList(k > 0, k < 0)))) {mode},
+                first_key Int32 GENERATED ALWAYS AS (ListHead(ListSort(AsList(
+                    AsTuple(AsTuple(Date('2025-01-01'), Datetime('2025-01-01T00:00:00Z')), Timestamp('2025-01-01T00:00:00Z'),
+                        Interval('P1D'), Uuid('00000000-0000-0000-0000-000000000001'), k),
+                    AsTuple(AsTuple(Date('2025-01-01'), Datetime('2025-01-01T00:00:00Z')), Timestamp('2025-01-01T00:00:00Z'),
+                        Interval('P1D'), Uuid('00000000-0000-0000-0000-000000000001'), -k)
+                ))).4) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k) VALUES (3);");
+        fixture.Check("SELECT first_flag, first_key FROM TestTable;", "[[[%false];[-3]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {"ListHead(ListSort(AsList(AsTuple(k, 0.0), AsTuple(k, -0.0)))).0", "unspecified tie order"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedSortCardinalityIgnoresTies, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, n Uint64 NOT NULL,
+                size Uint64 GENERATED ALWAYS AS (ListLength(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))) {mode},
+                nonempty Bool GENERATED ALWAYS AS (ListHasItems(ListTopSort(AsList(k, k + 4), n, ($x) -> ($x % 2)))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, n) VALUES (1, 1ul), (2, 0ul);");
+        fixture.Check("SELECT k, size, nonempty FROM TestTable ORDER BY k;",
+            "[[1;[2u];[%true]];[2;[2u];[%false]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedSortWithUnspecifiedTieOrderRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"ListLength(ListSort(AsList(k, CAST(RandomNumber(k) AS Int32)), ($x) -> ($x % 2)))", "RandomNumber"},
+            {"ListLength(ListSort(AsList(k, k + 4), ($x) -> (RandomNumber($x))))", "RandomNumber"},
+            {"ListHasItems(ListTopSort(AsList(k, k + 4), RandomNumber(k), ($x) -> ($x % 2)))", "RandomNumber"},
+            {"ListHead(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))", "unspecified tie order"},
+            {"ListHead(ListTopSort(AsList(k, k + 4), 1ul, ($x) -> ($x % 2)))", "unspecified tie order"},
+            {"CAST(Length(ListHead(ListSort(String::SplitToList(s, ','), ($x) -> (Length($x))))) AS Int32)", "unspecified tie order"},
+            {"CAST(ListHead(ListSort(AsList(CAST(k AS Float), 0.0f))) AS Int32)", "unspecified tie order"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOfChecksTypesWithoutEvaluatingValues, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32,
+                random_type Uint64 GENERATED ALWAYS AS (
+                    COALESCE(Nothing(OptionalType(TypeOf(RandomNumber(k)))), 42ul)
+                ) {mode},
+                unwrapped_type Int32 GENERATED ALWAYS AS (
+                    COALESCE(Nothing(OptionalType(TypeOf(Unwrap(a)))), k)
+                ) {mode},
+                instance_type Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(TypeOf(InstanceOf(Int32))) == 'Int32', k, 0)
+                ) {mode},
+                embedded_type Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(YQL::@@(TypeOf (AssumeStrict (Int32 '1)))@@) == 'Int32', k, 0)
+                ) {mode},
+                failme_type Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(YQL::@@(TypeOf (FailMe 'expr))@@) == 'String', k, 0)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (9, NULL);");
+        fixture.Check("SELECT random_type, unwrapped_type, instance_type, embedded_type, failme_type FROM TestTable;",
+            "[[[42u];[9];[9];[9];[9]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {"CAST(RandomNumber(k) AS Int32)", "RandomNumber"},
+            {"k + InstanceOf(Int32)", "InstanceOf used as a value"},
+            {R"(
+                (($row) -> {
+                    $value = RandomNumber($row);
+                    RETURN IF(FormatType(TypeOf($value)) == 'Uint64', CAST($value AS Int32), 0);
+                })(k)
+            )", "RandomNumber"},
+            {"IF(FormatType(TypeOf(MissingFunction(k))) == 'Int32', k, 0)",
+                "Unknown builtin"},
+            {"IF(FormatType(TypeOf(Unwrap(a, a))) == 'Int32', k, 0)",
+                "String"},
+            {"IF(FormatType(YQL::@@(TypeOf (FailMe 'exception))@@) == 'String', k, 0)",
+                "cannot be type-checked without executing it"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOfPreservesTheLocalAggregateOverload, Stored) {
+        TTestFixture fixture(GeneratedColumnDDL(R"(
+            IF(String::Contains(
+                FormatType(TypeOf(ListAggregate(AsList(CAST(k AS Double)), AggregationFactory('Sum')))), 'Double'), k, 0)
+        )", Stored), "INSERT INTO TestTable (k) VALUES (9);");
+        fixture.Check("SELECT v FROM TestTable;", "[[[9]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                CAST(ListAggregate(AsList(CAST(k AS Double)), AggregationFactory('Sum')) AS Int32)
+            )", "uses an aggregate function"},
+            {R"(
+                (($key) -> {
+                    $sum = ListAggregate(AsList(CAST($key AS Double)), AggregationFactory('Sum'));
+                    RETURN IF(String::Contains(FormatType(TypeOf($sum)), 'Double'), CAST($sum AS Int32), 0);
+                })(k)
+            )", "uses an aggregate function"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOnlyContextFollowsLetBindings, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                embedded Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(YQL::@@(block '(
+                        (let original (FailMe 'expr))
+                        (let alias original)
+                        (return (TypeOf alias))
+                    ))@@) == 'String', k, 0)
+                ) {mode},
+                yql_type Int32 GENERATED ALWAYS AS (
+                    (($key) -> {
+                        $value = YQL::FailMe(AsAtom('expr'));
+                        RETURN IF(FormatType(TypeOf($value)) == 'String', $key, 0);
+                    })(k)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (9);");
+
+        fixture.Check("SELECT embedded, yql_type FROM TestTable;", "[[[9];[9]]]");
+
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                CAST(Length(YQL::@@(block '(
+                    (let value (FailMe 'expr))
+                    (return (If (== (FormatType (TypeOf value)) (String 'String)) value (String 'fallback)))
+                ))@@) AS Int32)
+            )", "does not support explicit FailMe"},
+            {R"(
+                YQL::@@(block '(
+                    (let value (FailMe 'expr))
+                    (return (Int32 '1))
+                ))@@
+            )", "does not support explicit FailMe"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(StaticStructAndVariantOperations, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32 NOT NULL,
+                mapped Int32 GENERATED ALWAYS AS (
+                    StaticMap(AsStruct(k AS id), ($value) -> ($value + 1)).id
+                ) {mode},
+                unioned Int32 GENERATED ALWAYS AS (
+                    StructUnion(AsStruct(k AS id), AsStruct(a AS value)).value
+                ) {mode},
+                intersected Int32 GENERATED ALWAYS AS (
+                    StructIntersection(AsStruct(k AS id, a AS value), AsStruct(a AS value)).value
+                ) {mode},
+                casted Int32 GENERATED ALWAYS AS (
+                    YQL::CastStruct(AsStruct(k AS id, a AS other), TypeOf(AsStruct(k AS id))).id
+                ) {mode},
+                variant_value Int32 GENERATED ALWAYS AS (
+                    VariantItem(Variant(k, '0', VariantType(TupleType(Int32, Int32))))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (1, 5), (2, 8);");
+
+        fixture.Check(R"(
+            SELECT k, mapped, unioned, intersected, casted,
+                variant_value FROM TestTable ORDER BY k;
+        )", R"([
+            [1;[2];[5];[5];[1];[1]];
+            [2;[3];[8];[8];[2];[2]]
+        ])");
+
+        CheckGeneratedExpressionsRejected({
+            {"ChooseMembers(AsStruct(k AS id), ['id']).id", "EvaluateCode"},
+            {"ChooseMembers(AsStruct(k AS id), AsList(s)).id", "EvaluateCode"},
+            {"CAST(ListLength(GatherMembers(AsStruct(k AS id))) AS Int32)", "EvaluateCode"},
+            {"ListHead(ListFromTuple(AsTuple(k, k + 1)))", "EvaluateCode"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(DatePartsStringTransformsMathAndYsonConversions, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, ts Timestamp, s String, u Utf8, dc Double, j Json,
+                year Uint16 GENERATED ALWAYS AS (DateTime::GetYear(DateTime::Split(ts))) {mode},
+                month Uint8 GENERATED ALWAYS AS (DateTime::GetMonth(ts)) {mode},
+                day Uint8 GENERATED ALWAYS AS (DateTime::GetDayOfMonth(ts)) {mode},
+
+                trimmed String GENERATED ALWAYS AS (String::Strip(s)) {mode},
+                contains Bool GENERATED ALWAYS AS (String::AsciiContainsIgnoreCase(s, 'Be')) {mode},
+                reversed Utf8 GENERATED ALWAYS AS (Unicode::Reverse(u)) {mode},
+                bytes_reversed String GENERATED ALWAYS AS (String::Reverse(s)) {mode},
+
+                rounded Double GENERATED ALWAYS AS (Math::Floor(dc) + Math::Ceil(dc) + Math::Abs(dc)) {mode},
+
+                parsed_u Uint64 GENERATED ALWAYS AS (Yson::TryAsUint64(Yson2::ParseJson(j))) {mode},
+                parsed_d Double GENERATED ALWAYS AS (Yson::TryAsDouble(Yson2::ParseJson(j))) {mode},
+                parsed_s Utf8 GENERATED ALWAYS AS (Yson::TryAsUtf8(Yson2::ParseJson(j))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, ts, s, u, dc, j) VALUES
+                (1, Timestamp('2001-02-03T00:00:00Z'), ' aBe ', 'ёж'u, -1.5, Json(@@"test"@@)),
+                (2, NULL, NULL, NULL, NULL, Json('18446744073709551615')),
+                (3, NULL, NULL, NULL, NULL, Json('1.5'));
+        )");
+
+        fixture.Check("SELECT k, year, month, day FROM TestTable ORDER BY k;", R"([
+            [1;[2001u];[2u];[3u]];
+            [2;#;#;#];
+            [3;#;#;#]
+        ])");
+        fixture.Check("SELECT k, trimmed, contains, reversed, bytes_reversed FROM TestTable ORDER BY k;", R"([
+            [1;["aBe"];[%true];["жё"];[" eBa "]];
+            [2;#;[%false];#;#];
+            [3;#;[%false];#;#]
+        ])");
+        fixture.Check("SELECT k, CAST(rounded AS String) FROM TestTable ORDER BY k;", R"([
+            [1;["-1.5"]];
+            [2;#];
+            [3;#]
+        ])");
+        fixture.Check(R"(
+            SELECT k, parsed_u, CAST(parsed_d AS String), parsed_s FROM TestTable ORDER BY k;
+        )", R"([
+            [1;#;#;["test"]];
+            [2;[18446744073709551615u];#;#];
+            [3;#;["1.5"];#]
+        ])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedTimestampChecksImplicitConversionAtCreate, Stored) {
+        const auto makeTable = [&](TStringBuf name, TStringBuf expression) -> TString {
+            return WithGeneratedColumnMode(TStringBuilder() << "CREATE TABLE " << name << R"((
+                k Uint64 NOT NULL,
+                g Timestamp GENERATED ALWAYS AS ()" << expression << R"() {mode},
+                PRIMARY KEY (k)
+            );)", Stored);
+        };
+        TTestFixture fixture(makeTable("TestTable", "CAST(k AS Timestamp)"),
+            "INSERT INTO TestTable (k) VALUES (42ul);");
+        fixture.Check("SELECT k, CAST(g AS Uint64) FROM TestTable;", "[[42u;[42u]]]");
+        fixture.Rejects(makeTable("ImplicitTimestamp", "k"), "Unsafe timestamp cast restricted from SQL v1");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedImplicitUtf8ToStringSurvivesShowCreate, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s Utf8 NOT NULL, opt Utf8,
+                g String NOT NULL GENERATED ALWAYS AS (s) {mode},
+                g_opt String GENERATED ALWAYS AS (opt) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored));
+        const auto ddl = fixture.ShowCreateTable("/Root/TestTable");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "GENERATED ALWAYS AS (s)");
+        fixture.Exec("DROP TABLE TestTable;");
+        fixture.Exec(ddl);
+        fixture.Exec("INSERT INTO TestTable (k, s, opt) VALUES (1, 'ёж'u, 'oak'u), (2, 'fir'u, NULL);");
+        fixture.Check("SELECT k, g, g_opt FROM TestTable ORDER BY k;", R"([[1;"ёж";["oak"]];[2;"fir";#]])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedCollectionsFromStringColumns, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, tags String NOT NULL, query_string String NOT NULL,
+                tag_count Uint64 GENERATED ALWAYS AS (
+                    ListLength(ListUniqStable(String::SplitToList(tags, ',')))
+                ) {mode},
+                first_tag String GENERATED ALWAYS AS (ListHead(ListSort(String::SplitToList(tags, ',')))) {mode},
+                rebuilt String GENERATED ALWAYS AS (Url::BuildQueryString(Url::QueryStringToList(query_string))) {mode},
+                selected String GENERATED ALWAYS AS (Url::BuildQueryString(IF(k == 1,
+                    Url::QueryStringToList(query_string), AsList(AsTuple('tag', tags))))) {mode},
+                medium String GENERATED ALWAYS AS (
+                    ListHead(DictLookup(Url::QueryStringToDict(query_string), 'utm_medium'))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, tags, query_string) VALUES
+                (1, 'green,blue,blue', 'utm_medium=email&campaign=spring&utm_medium=print'),
+                (2, 'red', 'campaign=summer');
+        )");
+        fixture.Check("SELECT k, tag_count, medium FROM TestTable ORDER BY k;",
+            R"([[1;[2u];["email"]];[2;[1u];#]])");
+        fixture.Check("SELECT first_tag, rebuilt, selected FROM TestTable ORDER BY k;",
+            R"([[["blue"];["utm_medium=email&campaign=spring&utm_medium=print"];["utm_medium=email&campaign=spring&utm_medium=print"]];
+                [["red"];["campaign=summer"];["tag=red"]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedListOperationsRequireOrder, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, tags String NOT NULL,
+                normalized_tag String GENERATED ALWAYS AS (
+                    ListLast(ListMap(String::SplitToList(tags, ','), ($tag) -> (String::AsciiToLower($tag))))
+                ) {mode},
+                campaign String GENERATED ALWAYS AS (
+                    ListLast(ListFilter(String::SplitToList(tags, ','), ($tag) -> (StartsWith($tag, 'campaign='))))
+                ) {mode},
+                last_token String GENERATED ALWAYS AS (
+                    ListLast(ListFlatMap(String::SplitToList(tags, ','), ($tag) -> (String::SplitToList($tag, '='))))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, tags) VALUES
+                (1, 'source=Email,campaign=Summer'), (2, 'source=Web,campaign=Winter');
+        )");
+        fixture.Check("SELECT k, normalized_tag, campaign, last_token FROM TestTable ORDER BY k;",
+            R"([[1;["campaign=summer"];["campaign=Summer"];["Summer"]];
+                [2;["campaign=winter"];["campaign=Winter"];["Winter"]]])");
+
+        CheckGeneratedExpressionsRejected({
+            {"ListHead(ListReverse(YQL::Map(AsList(k, k + 1), ($x) -> ($x + 10))))",
+                "list operation with unspecified order"},
+            {"ListHead(ListReverse(YQL::Filter(AsList(k, k + 1), ($x) -> ($x != 2))))",
+                "list operation with unspecified order"},
+            {"ListHead(ListReverse(YQL::FlatMap(a, ($x) -> (AsList($x, $x + 1)))))",
+                "list operation with unspecified order"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedLookupWithPotentiallyDuplicateKeysRejected, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"DictLookup(AsDict(AsTuple(k, 10), AsTuple(k + 1, 20)), k)", "potentially duplicate"},
+            {"DictLookup(YQL::Dict(DictType(Int32, Int32), (k, 10), (k, 20)), k)", "potentially duplicate"},
+            {R"(DictLookup(YQL::@@(lambda '(key)
+                (ToDict (AsList key key) (lambda '(x) x) (lambda '(x) (Int32 '1)) '('Sorted 'Hashed 'One)))
+                @@(a), a))", "potentially duplicate"},
+            {R"(DictLookup(YQL::@@(lambda '(key)
+                (ToDict (AsList key key) (lambda '(x) x) (lambda '(x) (Int32 '1)) '('Hashed 'Many 'One)))
+                @@(a), a))", "potentially duplicate"},
+            {"DictLookup(ToHashedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", "potentially duplicate"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(OrderedCollectionsAndLocalAggregatesAreRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, copies Uint64 NOT NULL,
+                first_sorted Int32 GENERATED ALWAYS AS (
+                    ListHead(DictKeys(ToSortedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
+                ) {mode},
+                hashed_count Uint64 GENERATED ALWAYS AS (
+                    ListLength(DictKeys(ToHashedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
+                ) {mode},
+                lookup_one Int32 GENERATED ALWAYS AS (DictLookup(AsDict(AsTuple(1, k)), 1)) {mode},
+
+                repeated_sum Int32 GENERATED ALWAYS AS (CAST(ListSum(ListReplicate(k, copies)) AS Int32)) {mode},
+                set_size Uint64 GENERATED ALWAYS AS (DictLength(ToSet(AsList(k, k, k + 1)))) {mode},
+                literal_set_size Uint64 GENERATED ALWAYS AS (DictLength(AsSet(k, k, k + 1))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, copies) VALUES (1, 3ul), (2, 1ul);");
+
+        fixture.Check("SELECT k, first_sorted, hashed_count, lookup_one FROM TestTable ORDER BY k;", R"([
+            [1;[1];[2u];[1]];
+            [2;[2];[2u];[2]]
+        ])");
+        fixture.Rejects(WithGeneratedColumnMode(R"(
+            CREATE TABLE HashIteration (
+                k Int32 NOT NULL,
+                first_key Int32 GENERATED ALWAYS AS (
+                    ListHead(DictKeys(ToHashedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "DictKeys");
+
+        fixture.Rejects(GeneratedColumnDDL(R"(
+            YQL::@@(lambda '(key)
+                (Head (DictKeys (ToDict (AsList key (+ key (Int32 '1)))
+                    (lambda '(item) item) (lambda '(item) (Void)) '('Sorted 'Hashed 'One))))
+            )@@(k)
+        )", Stored), "DictKeys with unspecified order");
+
+        fixture.Check("SELECT k, repeated_sum FROM TestTable ORDER BY k;", "[[1;[3]];[2;[2]]]");
+        CheckGeneratedExpressionsRejected({
+            {"CAST(ListAggregate(AsList(k, k + 1), AggregationFactory('Sum')) AS Int32)", "uses an aggregate function"},
+            {"CAST(ListIndexOf(AsList(k + 1, k, k + 2, k), k) AS Int32)", "unspecified order"},
+        }, Stored);
+        fixture.Check("SELECT k, set_size, literal_set_size FROM TestTable ORDER BY k;", "[[1;[2u];[2u]];[2;[2u];[2u]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedListReducersUseMultipleColumns, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, online Int32 NOT NULL, retail Int32 NOT NULL,
+                total Int32 GENERATED ALWAYS AS (CAST(ListSum(AsList(online, retail)) AS Int32)) {mode},
+                minimum Int32 GENERATED ALWAYS AS (ListMin(AsList(online, retail))) {mode},
+                maximum Int32 GENERATED ALWAYS AS (ListMax(AsList(online, retail))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, online, retail) VALUES (1, 8, 3), (2, 0, 4);");
+        fixture.Check("SELECT k, total, minimum, maximum FROM TestTable ORDER BY k;",
+            "[[1;[11];[3];[8]];[2;[4];[0];[4]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(FloatingPointMinMax, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, f Float NOT NULL, d Double NOT NULL,
+                scalar_min Float GENERATED ALWAYS AS (YQL::Min(f, 1.5f)) {mode},
+                scalar_max Double GENERATED ALWAYS AS (YQL::Max(d, 1.5)) {mode},
+                aggr_min Float GENERATED ALWAYS AS (YQL::AggrMin(f, 1.5f)) {mode},
+                aggr_max Double GENERATED ALWAYS AS (YQL::AggrMax(d, 1.5)) {mode},
+                list_min Double GENERATED ALWAYS AS (ListMin(AsList(d, 1.5))) {mode},
+                list_max Float GENERATED ALWAYS AS (ListMax(AsList(f, 1.5f))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, f, d) VALUES (1, -2.5f, 4.5), (2, 4.5f, -2.5);");
+        fixture.Check("SELECT scalar_min, scalar_max, aggr_min, aggr_max, list_min, list_max FROM TestTable ORDER BY k;",
+            "[[[-2.5];[4.5];[-2.5];[4.5];[1.5];[1.5]];[[1.5];[1.5];[1.5];[1.5];[-2.5];[4.5]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s String,
+                equals_ignore_case Bool GENERATED ALWAYS AS (String::AsciiEqualsIgnoreCase(s, 'abc')) {mode},
+                starts_ignore_case Bool GENERATED ALWAYS AS (String::AsciiStartsWithIgnoreCase(s, 'ab')) {mode},
+                replaced String GENERATED ALWAYS AS (String::ReplaceAll(s, 'A', 'x')) {mode},
+                hex String GENERATED ALWAYS AS (String::HexEncode(s)) {mode},
+                base64 String GENERATED ALWAYS AS (String::Base64Encode(s)) {mode},
+                md5 String GENERATED ALWAYS AS (Digest::Md5Raw(s)) {mode},
+                sha1 String GENERATED ALWAYS AS (Digest::Sha1(s)) {mode},
+                sha512 String GENERATED ALWAYS AS (Digest::Sha512(s)) {mode},
+                fingerprint Uint64 GENERATED ALWAYS AS (Digest::FarmHashFingerprint64(s)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, s) VALUES (1, 'ABC'), (2, 'z');");
+
+        fixture.Check(R"(
+            SELECT k, equals_ignore_case, starts_ignore_case, replaced, hex, base64,
+                md5 = Digest::Md5Raw(s), sha1 = Digest::Sha1(s), sha512 = Digest::Sha512(s),
+                fingerprint = Digest::FarmHashFingerprint64(s) FROM TestTable ORDER BY k;
+        )", R"([
+            [1;[%true];[%true];["xBC"];["414243"];["QUJD"];[%true];[%true];[%true];[%true]];
+            [2;[%false];[%false];["z"];["7A"];["eg=="];[%true];[%true];[%true];[%true]]
+        ])");
+    }
+
+    Y_UNIT_TEST_TWIN(DatePartsAndYsonContainerAccessUseRowValues, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, ts Timestamp, doc Json,
+                hour_of_day Uint8 GENERATED ALWAYS AS (DateTime::GetHour(ts)) {mode},
+                weekday Uint8 GENERATED ALWAYS AS (DateTime::GetDayOfWeek(ts)) {mode},
+                week Uint8 GENERATED ALWAYS AS (DateTime::GetWeekOfYear(ts)) {mode},
+
+                list_size Uint64 GENERATED ALWAYS AS (ListLength(Yson::TryAsList(Yson2::ParseJson(doc)))) {mode},
+                dict_size Uint64 GENERATED ALWAYS AS (DictLength(Yson::TryAsDict(Yson2::ParseJson(doc)))) {mode},
+                first_tag String GENERATED ALWAYS AS (
+                    ListHead(ListMap(Yson::TryAsList(Yson2::ParseJson(doc)), ($tag) -> (Yson2::AsString($tag))))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, ts, doc) VALUES
+                (1, Timestamp('2001-02-03T04:05:06Z'), Json('["blue","green"]')),
+                (2, NULL, Json(@@{"a":1}@@)),
+                (3, NULL, Json('42'));
+        )");
+
+        fixture.Check("SELECT k, hour_of_day, weekday, week FROM TestTable ORDER BY k;", R"([
+            [1;[4u];[6u];[5u]];
+            [2;#;#;#];
+            [3;#;#;#]
+        ])");
+        fixture.Check("SELECT k, list_size, dict_size, first_tag FROM TestTable ORDER BY k;", R"([
+            [1;[2u];#;["blue"]];
+            [2;#;[1u];#];
+            [3;#;#;#]
+        ])");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonQueryAcceptsBinaryDocumentInput, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, doc JsonDocument,
+                g JsonDocument GENERATED ALWAYS AS (JSON_QUERY(doc, '$' NULL ON ERROR)) {mode},
+                checked JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(YQL::FromBytes(ToBytes(doc), AsAtom('JsonDocument')), '$' NULL ON ERROR)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, doc) VALUES (1, JsonDocument('[1]')), (2, NULL);");
+
+        fixture.Check("SELECT k, CAST(g AS String), CAST(checked AS String) FROM TestTable ORDER BY k;",
+            R"([[1;["[1]"];["[1]"]];[2;#;#]])");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonExpressionsWithDomainErrorsAreAllowed, Stored) {
+        CheckGeneratedColumnsAccepted({
+            {R"(
+                IF(JSON_QUERY(CAST(s AS Json), 'strict $v' PASSING CAST(s AS Float) AS v
+                    WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR) IS NULL, 0, 1)
+            )"},
+            {R"(
+                IF(JSON_QUERY(CAST(s AS Json), 'strict $v' PASSING Double('nan') AS v
+                    WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR) IS NULL, 0, 1)
+            )"},
+            {"CAST(JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Uint8 DEFAULT 256 ON ERROR) AS Int32)"},
+            {"CAST(JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Uint8 DEFAULT -1 ON ERROR) AS Int32)"},
+            {"JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT s ON ERROR)"},
+            {R"(
+                IF(YQL::JsonExists(CAST(s AS Json), COALESCE(CAST(s AS Utf8), '$'u), EmptyDict(), Just(FALSE)), 1, 0)
+            )"},
+            {"IF(Json2::CompilePath(COALESCE(CAST(s AS Utf8), '$'u)) IS NULL, 0, 1)"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(JsonQueryAcceptsRowPassingValues, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                d Double,
+                g JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING k AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) {mode},
+                fractional JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING d AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) {mode},
+                negative JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING -2.5 AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) {mode},
+                float_literal JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING Float('3.5') AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "UPSERT INTO TestTable (k, doc, d) VALUES (1, Json('{}'), 1.5);");
+        fixture.Check(R"(
+            SELECT CAST(FromBytes(ToBytes(g), JsonDocument) AS String), CAST(fractional AS String),
+                CAST(negative AS String), CAST(float_literal AS String) FROM TestTable;
+        )", R"([[["[1]"];["[1.5]"];["[-2.5]"];["[3.5]"]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonAccessIsRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                has_key Bool GENERATED ALWAYS AS (doc['a'] IS NOT NULL) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl);
+
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, doc) VALUES
+                (1, Json(@@{"a":1}@@)),
+                (2, Json(@@{"b":2}@@)),
+                (3, NULL);
+        )");
+
+        fixture.Check("SELECT k, has_key FROM TestTable ORDER BY k;", "[[1;[%true]];[2;[%false]];[3;[%false]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(ParseJsonAcceptsJsonAndStringArguments, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, doc Json, raw String,
+                has_document Bool GENERATED ALWAYS AS (Yson2::ParseJson(doc) IS NOT NULL) {mode},
+                has_valid_text Bool GENERATED ALWAYS AS (Yson2::ParseJson(CAST(raw AS Json)) IS NOT NULL) {mode},
+                has_raw_document Bool GENERATED ALWAYS AS (Yson2::ParseJson(raw) IS NOT NULL) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        const TString seed = R"(
+            UPSERT INTO TestTable (k, doc, raw) VALUES (1, Json(@@{"a":1}@@), '{"a":1}'), (2, NULL, NULL);
+        )";
+
+        for (const bool disablePgCompatibility : {false, true}) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(disablePgCompatibility);
+            TTestFixture fixture(ddl, seed, appConfig);
+
+            fixture.Check("SELECT k, has_document, has_valid_text, has_raw_document FROM TestTable ORDER BY k;",
+                "[[1;[%true];[%true];[%true]];[2;[%false];[%false];[%false]]]");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedQueryAndJsonPayloadsUseRowColumns, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, locale String NOT NULL,
+                query_string String GENERATED ALWAYS AS (
+                    Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String)), AsTuple('locale', locale)))
+                ) {mode},
+                payload Json GENERATED ALWAYS AS (
+                    Yson2::SerializeJson(Yson2::From(AsStruct(k AS id, locale AS locale)))
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, locale) VALUES (1, 'en'), (2, 'fr');");
+        fixture.Check(R"(
+            SELECT k, query_string, JSON_VALUE(payload, '$.id' RETURNING Int32), JSON_VALUE(payload, '$.locale')
+            FROM TestTable ORDER BY k;
+        )", R"([[1;["id=1&locale=en"];[1];["en"]];[2;["id=2&locale=fr"];[2];["fr"]]])");
+
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                CAST(Length(Url::BuildQueryString(
+                    Url::QueryStringToDict(COALESCE(s, ''))
+                )) AS Int32)
+            )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                (($unused) -> (0))(Url::BuildQueryString(Url::QueryStringToDict(COALESCE(s, ''))))
+            )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                (($text) -> {
+                    $encode = ($pairs) -> (Url::BuildQueryString($pairs));
+                    RETURN CAST(Length($encode(Url::QueryStringToList($text))) AS Int32)
+                        + (($unused) -> (0))($encode(Url::QueryStringToDict($text)));
+                })(COALESCE(s, ''))
+            )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                CAST(Length(Url::BuildQueryString(Url::QueryStringToList(CAST(RandomNumber(k) AS String)))) AS Int32)
+            )", "non-repeatable operation: RandomNumber"},
+        }, Stored);
+    }
+
+    Y_UNIT_TEST_TWIN(JsonValueAcceptsNullAndDefaultHandlers, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                zero_fallback Uint8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Uint8 DEFAULT 0 ON ERROR)
+                ) {mode},
+                max_fallback Uint8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Uint8 DEFAULT 255 ON ERROR)
+                ) {mode},
+                min_fallback Int8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Int8 DEFAULT -128 ON ERROR)
+                ) {mode},
+                row_fallback Uint8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Uint8 DEFAULT k ON ERROR)
+                ) {mode},
+                matched Int32 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a ? (@ == $x)' PASSING k AS x RETURNING Int32 NULL ON EMPTY DEFAULT k ON ERROR)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, doc) VALUES
+                (1, Json(@@{"a":"bad"}@@)),
+                (2, Json(@@{"a":3}@@)),
+                (3, Json(@@{"a":3}@@));
+        )");
+
+        fixture.Check("SELECT k, zero_fallback, max_fallback, min_fallback, row_fallback FROM TestTable ORDER BY k;", R"([
+            [1;[0u];[255u];[-128];[1u]];
+            [2;[3u];[3u];[3];[3u]];
+            [3;[3u];[3u];[3];[3u]]
+        ])");
+        fixture.Check("SELECT k, matched FROM TestTable WHERE k >= 2 ORDER BY k;", "[[2;#];[3;[3]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonExistsIsRowDeterministic, Stored) {
+        const TString ddl = WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                binary_doc JsonDocument,
+                a Bool GENERATED ALWAYS AS (
+                    JSON_EXISTS(doc, '$.n ? (@ == $x)' PASSING k AS x UNKNOWN ON ERROR)
+                ) {mode},
+                b Bool GENERATED ALWAYS AS (
+                    JSON_EXISTS(binary_doc, '$.n ? (@ == $x)' PASSING k AS x FALSE ON ERROR)
+                ) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored);
+        TTestFixture fixture(ddl);
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, doc, binary_doc) VALUES
+                (1, Json(@@{"n":1}@@), JsonDocument(@@{"n":1}@@)),
+                (2, Json(@@{"n":1}@@), JsonDocument(@@{"n":1}@@)),
+                (3, NULL, NULL);
+        )");
+        fixture.Check("SELECT k, a, b FROM TestTable ORDER BY k;",
+            "[[1;[%true];[%true]];[2;[%false];[%false]];[3;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(PgFunctionsAreRejectedInGeneratedColumns, Stored) {
+        const auto config = GeneratedColumnsPgAppConfig();
+        CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf(Pg::abs(ToPg(k)))) IS NULL, 0, k)", "does not support PostgreSQL function abs"},
+            {R"(
+                (($key) -> {
+                    $number = PgProc::abs(ToPg($key));
+                    RETURN IF(FormatType(TypeOf($number)) IS NULL, 0, $key);
+                })(k)
+            )", "does not support PostgreSQL function abs"},
+            {"IF(FormatType(TypeOf(SimplePg::round(CAST(k AS Double)))) IS NULL, 0, k)",
+                "does not support PostgreSQL function round"},
+            {"IF(FormatType(TypeOf(PgAgg::count())) IS NULL, 0, 1)", "does not support PostgreSQL function count"},
+            {"IF(FormatType(TypeOf(ListAggregate(AsList(ToPg(k)), AggregationFactory('Pg::max')))) IS NULL, 0, k)",
+                "does not support PostgreSQL function max"},
+            {R"(
+                IF(FormatType(YQL::@@(block '(
+                    (let f 'SimplePg.round)
+                    (return (TypeOf (Udf f)))
+                ))@@) IS NULL, 0, k)
+            )", "does not support PostgreSQL function round"},
+            {"FromPg(Pg::abs(ToPg(k)))", "does not support PostgreSQL function abs"},
+            {"FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))", "no determinism contract"},
+            {"FromPg(PgCall('abs', ToPg(k)))", "does not support PostgreSQL function abs"},
+            {"CAST(SimplePg::round(CAST(k AS Double)) AS Int32)",
+                "does not support PostgreSQL function round"},
+            {"(($value, $unused) -> ($value))(k, Pg::abs(ToPg(k)))",
+                "does not support PostgreSQL function abs"},
+            {"(($value) -> { $_unused = Pg::random(); RETURN $value; })(k)",
+                "does not support PostgreSQL function random"},
+            {R"(
+                YQL::@@(block '(
+                    (let f 'random)
+                    (let unused (PgCall f '()))
+                    (return (Int32 '1))
+                ))@@
+            )", "does not support PostgreSQL function PgCall"},
+            {R"(
+                YQL::IfPresent(NULL, ($unused) -> (IF(Pg::clock_timestamp() IS NOT NULL, 1, 0)), k)
+            )", "does not support PostgreSQL function clock_timestamp"},
+        }, Stored, config);
+
+        CheckGeneratedColumnRejected(WithGeneratedColumnMode(R"(
+            CREATE TABLE RandomDependent (
+                k Int32 NOT NULL,
+                g Int32 GENERATED ALWAYS AS (CAST(Pg::random() AS Int32)) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "random", config);
+    }
+
+    Y_UNIT_TEST_TWIN(CreateValidatesEachGeneratedExpression, Stored) {
+        TTestFixture fixture("CREATE TABLE Seed (k Uint64, PRIMARY KEY (k));");
+        const auto ddl = [&](TStringBuf secondExpression) {
+            return WithGeneratedColumnMode(TStringBuilder() << "CREATE TABLE TestTable (k Uint64 NOT NULL, "
+                << "first_generated Uint64 AS (k + 1ul) {mode}, second_generated Uint64 AS ("
+                << secondExpression << ") {mode}, PRIMARY KEY (k));", Stored);
+        };
+
+        const auto unknown = fixture.Rejects(ddl("NoSuchGeneratedFunction(k)"), "Unknown builtin: NoSuchGeneratedFunction");
+        UNIT_ASSERT_STRING_CONTAINS(unknown, "generated column second_generated");
+
+        const auto badType = fixture.Rejects(ddl("ListLength(k)"), "Expected (optional) list or dict type, but got: Uint64");
+        UNIT_ASSERT_STRING_CONTAINS(badType, "generated column second_generated");
+
+        fixture.Rejects(ddl("RandomNumber(k)"), "Generated column second_generated expression must be deterministic, "
+            "but it contains a non-repeatable operation: RandomNumber");
+        fixture.Exec(ddl("k + 2ul"));
+    }
+
+    Y_UNIT_TEST(DeterminismErrorNamesColumnAndFunction) {
+        const TString ddl = R"(--!ansi_lexer
+CREATE TABLE TestTable (
+    k Int32 NOT NULL,
+    "первый" Int32 AS (k +
+        CAST(RandomNumber(k) AS Int32)) STORED,
+    PRIMARY KEY (k)
+);)";
+        CheckGeneratedColumnRejected(ddl,
+            "Generated column первый expression must be deterministic, but it contains a non-repeatable operation: RandomNumber");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonExistsChecksPassingExpressions, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {R"(
+                IF(JSON_EXISTS(CAST(s AS Json), '$.n ? (@ == $x)' PASSING RandomNumber(k) AS x), 1, 0)
+            )", "contains a non-repeatable operation: RandomNumber"},
+            {R"(
+                IF(JSON_EXISTS(CAST(s AS JsonDocument), '$.n ? (@ == $x)' PASSING UnknownModule::Score(k) AS x), 1, 0)
+            )", "no determinism contract for UDF UnknownModule.Score"},
+        }, Stored);
     }
 
     Y_UNIT_TEST(TypeMismatchRejected) {
@@ -2622,12 +4153,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT a, g FROM TestTable VIEW idx_a ORDER BY a;", "[[[10];[510]];[[25];[225]]]");
     }
 
-    Y_UNIT_TEST(RandomGeneratedConsistentWithIndex) {
+    Y_UNIT_TEST(GeneratedConsistentWithIndex) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 a Int32,
-                r Uint64 GENERATED ALWAYS AS (RandomNumber(1)) STORED,
+                r Int32 GENERATED ALWAYS AS (k * COALESCE(a, 0)) STORED,
                 PRIMARY KEY (k),
                 INDEX idx_a GLOBAL SYNC ON (a) COVER (r)
             );
@@ -2635,12 +4166,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         fixture.Exec("INSERT INTO TestTable (k, a) VALUES (1, 10), (2, 20), (3, 30);");
 
-        const TString fromTable = fixture.QueryYson("SELECT a, r FROM TestTable ORDER BY a;");
-        const TString fromIndex = fixture.QueryYson("SELECT a, r FROM TestTable VIEW idx_a ORDER BY a;");
-
-        UNIT_ASSERT_C(!fromTable.Contains("#"), "random generated column is NULL in base table: " << fromTable);
-        UNIT_ASSERT_VALUES_EQUAL_C(fromIndex, fromTable,
-            "non-deterministic generated value diverged between the base table and the covering index");
+        const TString expected = "[[[10];[10]];[[20];[40]];[[30];[90]]]";
+        fixture.Check("SELECT a, r FROM TestTable ORDER BY a;", expected);
+        fixture.Check("SELECT a, r FROM TestTable VIEW idx_a ORDER BY a;", expected);
     }
 
     Y_UNIT_TEST(GeneratedInPrimaryKeyRejected) {
@@ -3061,7 +4589,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT k, dep, g FROM TestTable ORDER BY k;", "[[1;#;1];[2;[40];41];[3;#;1]]");
     }
 
-    Y_UNIT_TEST(CompileTimeDefaultsNonKeySerialDependency) {
+    Y_UNIT_TEST(CompileTimeDefaultsNonKeyVirtualSerialDependency) {
         auto appConfig = GeneratedColumnsAppConfig();
         appConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
 
@@ -3069,7 +4597,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 dep Serial,
-                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) STORED,
+                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) VIRTUAL,
                 PRIMARY KEY (k)
             );
         )", "UPSERT INTO TestTable (k, dep) VALUES (1, 50);", appConfig);
@@ -4295,6 +5823,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 n Int32 NOT NULL,
+                adjustment Int32 NOT NULL,
                 utf8_value Utf8 NOT NULL,
                 g_case Int32 NOT NULL GENERATED ALWAYS AS (
                     CASE WHEN n > 0 THEN n * 10 ELSE -1 END
@@ -4302,7 +5831,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 g_unicode Utf8 NOT NULL GENERATED ALWAYS AS (Unicode::ToLower(utf8_value)) STORED,
                 g_list Int32 NOT NULL GENERATED ALWAYS AS (
                     COALESCE(
-                        ListSum(ListMap(AsList(n, n + 1), ($item) -> {
+                        ListSum(ListMap(AsList(n, adjustment), ($item) -> {
                             RETURN $item * 2;
                         })),
                         0
@@ -4313,14 +5842,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )");
 
         fixture.Exec(R"(
-            INSERT INTO TestTable (k, n, utf8_value) VALUES (1, 2, Utf8("MiXeD"));
+            INSERT INTO TestTable (k, n, adjustment, utf8_value) VALUES (1, 2, 3, Utf8("MiXeD"));
         )");
         fixture.Check(R"(
             SELECT n, g_case, g_unicode, g_list FROM TestTable;
         )", R"([[2;20;"mixed";10]])");
 
         fixture.Exec(R"(
-            UPDATE TestTable SET n = -1, utf8_value = Utf8("UPdAtEd") WHERE k = 1;
+            UPDATE TestTable SET n = -1, adjustment = 0, utf8_value = Utf8("UPdAtEd") WHERE k = 1;
         )");
         fixture.Check(R"(
             SELECT n, g_case, g_unicode, g_list FROM TestTable;

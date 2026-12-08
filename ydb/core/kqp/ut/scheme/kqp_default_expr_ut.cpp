@@ -316,15 +316,30 @@ private:
     NYdb::NQuery::TSession Session;
 };
 
-std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "") {
+// Controls whether the test DDL declares the column referenced by a DEFAULT.
+enum class EOtherColumn {
+    Include,
+    Omit,
+};
+
+std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "", EOtherColumn other = EOtherColumn::Include) {
     return prefix + R"(
         CREATE TABLE TestTable (
             k Int32 NOT NULL,
-            other Int32,
-            )" + columnDef + R"(,
+            )" + (other == EOtherColumn::Include ? "other Int32,\n            " : "") + columnDef + R"(,
             PRIMARY KEY (k)
         );
     )";
+}
+
+template <bool ThroughTableApi>
+void ExecuteDdlThroughApi(TTestFixture& fixture, const TString& query, auto&& getTableSession) {
+    if constexpr (ThroughTableApi) {
+        const auto result = getTableSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    } else {
+        fixture.Exec(query);
+    }
 }
 
 // The table the value tests use: `v` is filled by DefaultExpr when it is absent from the write
@@ -338,6 +353,8 @@ void AssertFromExpression(const NKikimrSchemeOp::TColumnDescription& col, const 
     UNIT_ASSERT(defaultExpression.GetStored());
     UNIT_ASSERT(defaultExpression.GetWritable());
     UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprText(), exprText);
+    UNIT_ASSERT(defaultExpression.HasExprTextVersion());
+    UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprTextVersion(), 1u);
     UNIT_ASSERT_VALUES_EQUAL_C(defaultExpression.DependencyColumnNamesSize(), 0u,
         "a DEFAULT expression must not have dependencies: " << defaultExpression.ShortDebugString());
 }
@@ -598,20 +615,23 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST_TWIN(DefaultDialectIsStableAcrossApis, CreateThroughTableApi) {
         TTestFixture fixture;
         const TString expression = "(RandomNumber(1) * 0ul + 2ul) IN AsList(1ul, NULL)";
-        const auto ddl = DefaultExprDDL(TStringBuilder() << "v Bool DEFAULT " << expression);
+        const TString ddl = DefaultExprDDL(TStringBuilder()
+            << "nullable_in Bool DEFAULT 2 IN (1, NULL),\n"
+            << "nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),\n"
+            << "v Bool DEFAULT " << expression, "", EOtherColumn::Omit);
         auto tableClient = fixture.Runner().GetTableClient();
-        if (CreateThroughTableApi) {
-            auto schemeSession = tableClient.CreateSession().ExtractValueSync().GetSession();
-            auto result = schemeSession.ExecuteSchemeQuery(ddl).ExtractValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        } else {
-            fixture.Exec(ddl);
-        }
+        ExecuteDdlThroughApi<CreateThroughTableApi>(fixture, ddl, [&] {
+            return tableClient.CreateSession().ExtractValueSync().GetSession();
+        });
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_in"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_not_in"), "2 NOT IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
 
-        // The unmatched value is NULL under the canonical Query dialect. The legacy
-        // Table dialect would produce false, even though both fit the nullable column.
-        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(R"(
+            PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+            INSERT INTO TestTable (k) VALUES (1);
+        )");
         auto dataSession = tableClient.CreateSession().ExtractValueSync().GetSession();
         auto dataResult = dataSession.ExecuteDataQuery(
             "INSERT INTO `/Root/TestTable` (k) VALUES (2);",
@@ -630,7 +650,64 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
         UNIT_ASSERT_C(preparedResult.IsSuccess(), preparedResult.GetIssues().ToString());
 
-        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;#];[2;#];[3;#]]");
+        fixture.Check("SELECT k, nullable_in, nullable_not_in, v FROM TestTable ORDER BY k;",
+            "[[1;#;#;#];[2;#;#;#];[3;#;#;#]]");
+
+        const auto legacyIn = dataSession.ExecuteDataQuery("SELECT 2 IN (1, NULL) AS matched;",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(legacyIn.IsSuccess(), legacyIn.GetIssues().ToString());
+        TResultSetParser parser(legacyIn.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT(!parser.ColumnParser("matched").GetBool());
+    }
+
+    Y_UNIT_TEST_TWIN(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT true, empty_in Bool DEFAULT true"));
+
+        auto tableClient = fixture.Runner().GetTableClient();
+        auto session = tableClient.CreateSession().ExtractValueSync().GetSession();
+        const auto alter = [&](const TString& query) {
+            ExecuteDdlThroughApi<AlterThroughTableApi>(fixture, query, [&]() -> auto& { return session; });
+        };
+
+        alter("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 2 IN (1, NULL);");
+        const TString emptyIn = "IF(RandomNumber(1) * 0ul = 0ul, NULL, 2) IN ()";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT " << emptyIn << ";");
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "empty_in"), emptyIn);
+
+        auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT k, v, empty_in FROM TestTable;", "[[1;#;[%false]]]");
+
+        const TString expression = "(RandomNumber(1) * 0ul + 2ul) NOT IN AsList(1ul, NULL)";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";");
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, empty_in;", "[[2;#;[%false]]]");
+    }
+
+    Y_UNIT_TEST(FoldedDefaultInUsesDdlDialect) {
+        TTestFixture fixture;
+        const TString legacyIn = "PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;\n";
+        const auto assertDefault = [&](bool expected) {
+            const auto column = fixture.ColumnDesc("/Root/TestTable", "v");
+            UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromLiteral().value().bool_value(), expected);
+        };
+
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT EvaluateExpr(2 IN (1, NULL))", legacyIn));
+        assertDefault(false);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        fixture.Exec(legacyIn + "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT EvaluateExpr(2 NOT IN (1, NULL));");
+        assertDefault(true);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
+
+        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[%false]];[2;[%true]]]");
     }
 
     Y_UNIT_TEST(CreateCommitAndWriteNullableDefaultsInScript) {
@@ -683,6 +760,56 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
         fixture.Check("SELECT k, r IS NOT NULL FROM TestTable;", "[[1;%true]]");
+    }
+
+    Y_UNIT_TEST(CreateValidatesEachDefaultExpression) {
+        TTestFixture fixture(TFixtureOptions{.GeneratedStored = true});
+        const auto ddl = [](TStringBuf secondDefault) {
+            return TStringBuilder() << "CREATE TABLE TestTable ("
+                << "k Uint64 NOT NULL, first_default Uint64 DEFAULT RandomNumber(1), "
+                << "derived Uint64 AS (k + 1ul) STORED, "
+                << "second_default Uint64 DEFAULT " << secondDefault << ", PRIMARY KEY (k));";
+        };
+
+        fixture.Rejects(ddl("NoSuchDefaultFunction()"), "Unknown builtin: NoSuchDefaultFunction");
+
+        const auto badType = fixture.Rejects(ddl("ListLength(RandomNumber(2))"),
+            "Expected (optional) list or dict type, but got: Uint64");
+        UNIT_ASSERT_STRING_CONTAINS(badType, "DEFAULT expression of column second_default");
+
+        fixture.Rejects(ddl("1ul + EvaluateExpr(ListLength(1))"),
+            "Expected (optional) list or dict type, but got: Int32");
+
+        const auto unbound = fixture.Rejects(TStringBuilder() << "$factor = 0ul;\n"
+            << ddl("RandomNumber(2) * $factor"), "Unknown name: $factor");
+        UNIT_ASSERT_STRING_CONTAINS(unbound, "Compiling DEFAULT expression of column second_default");
+
+        fixture.Exec(ddl("RandomNumber(2)"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (10ul);");
+        fixture.Check("SELECT first_default IS NOT NULL, second_default IS NOT NULL, derived "
+            "FROM TestTable;", "[[%true;%true;[11u]]]");
+    }
+
+    Y_UNIT_TEST(StoredDefaultIsNotRevalidatedOnWrite) {
+        TTestFixture fixture;
+        // Install an expression accepted by the compiler but disallowed in new SQL definitions.
+        const TString expression = "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)";
+        fixture.Rejects(DefaultExprDDL(TStringBuilder() << "v String DEFAULT " << expression), "uses CurrentLanguageVersion");
+        const auto created = fixture.Runner().GetTestClient().CreateTable("/Root", TStringBuilder() << R"pb(
+            Name: "TestTable"
+            Columns { Name: "k" Type: "Int32" NotNull: true }
+            Columns { Name: "v" Type: "String" DefaultFromExpression {
+                Writable: true Stored: true ExprText: ")pb" << expression << R"pb("
+            } }
+            KeyColumnNames: "k"
+        )pb");
+        UNIT_ASSERT_VALUES_EQUAL(created, NMsgBusProxy::MSTATUS_OK);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (2);");
+        fixture.Check("SELECT k, COALESCE(v, 'missing') = (CurrentLanguageVersion() || '0') FROM TestTable ORDER BY k;",
+            "[[1;%true];[2;%true]]");
+        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression,
+            "uses CurrentLanguageVersion");
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {
@@ -1215,6 +1342,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
         fixture.Check("SELECT k, FromPg(v) FROM TestTable ORDER BY k;", "[[1;[42]];[2;[42]]]");
+    }
+
+    Y_UNIT_TEST(TableApiRecompilesDefaultWithTheCreationDialect) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT (ToPg(CAST(RandomNumber(1) AS String)) LIKE '1%')"));
+        auto session = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync().GetSession();
+        const auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT v IS NOT NULL FROM TestTable;", "[[%true]]");
     }
 
     Y_UNIT_TEST(PersistedPgDefaultUsesCurrentCompatibilityPolicy) {

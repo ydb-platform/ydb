@@ -8,4 +8,8 @@ DEPENDS(
     yql/essentials/udfs/common/ip_base/impl
 )
 
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
+
 END()

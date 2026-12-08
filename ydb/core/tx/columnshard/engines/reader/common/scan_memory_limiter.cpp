@@ -18,7 +18,7 @@ std::shared_ptr<NGroupedMemoryManager::TProcessGuard> BuildScanProcessGuard(ESca
     const ui64 externalProcessId, const std::vector<std::shared_ptr<NGroupedMemoryManager::TStageFeatures>>& stages) {
     switch (operatorType) {
         case EScanGroupedMemoryLimiterOperator::Deduplication:
-            return NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages);
+            return NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages, true);
         case EScanGroupedMemoryLimiterOperator::Scan:
             return NGroupedMemoryManager::TScanMemoryLimiterOperator::BuildProcessGuard(externalProcessId, stages);
     }

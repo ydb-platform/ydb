@@ -923,6 +923,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId Sender;
         TActorId Registrar;
         ui64 ReportedCpuMaximum = 0;
+        std::function<void(NKikimrWhiteboard::TSystemStateInfo&)> AdjustSystemState;
         TVector<TPacket> Packets;
         THashSet<IEventHandle*> InjectedAcks;
         TBlockEvents<TEvLocal::TEvTabletMetricsAck> Acks;
@@ -952,6 +953,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                         for (auto& pool : *info.MutablePoolStats()) {
                             pool.set_limit(16);
                             pool.set_usage(0);
+                        }
+                        if (AdjustSystemState) {
+                            AdjustSystemState(info);
                         }
                     }
                 }
@@ -1533,6 +1537,37 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Advance(TDuration::Seconds(12));
         test.CheckCPU(200);
         UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalNodeCpuUsageDenominator) {
+        TLocalMetricsSnapshotTest test(false, 0, false);
+        auto reported = [&](ui32 numberOfCpus, ui32 coresTotal) {
+            test.AdjustSystemState = [=](NKikimrWhiteboard::TSystemStateInfo& info) {
+                info.SetNumberOfCpus(numberOfCpus);
+                info.ClearPoolStats();
+                if (coresTotal != 0) {
+                    info.SetCoresTotal(coresTotal);
+                    info.SetCoresUsed(12);
+                } else {
+                    info.ClearCoresTotal();
+                    info.ClearCoresUsed();
+                    auto* pool = info.AddPoolStats();
+                    pool->SetUsage(0.5);
+                    pool->SetLimit(24);
+                }
+            };
+            test.Advance(TDuration::Seconds(3));
+            test.Packets.clear();
+            test.Advance(TDuration::Seconds(15));
+            UNIT_ASSERT(!test.Packets.empty());
+            return test.Packets.back().Record.GetTotalNodeCpuUsage();
+        };
+        // no visible cgroup quota: the machine has far more CPUs than the actor system is configured to use
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(384, 24), 0.5, 1e-9);
+        // more threads than CPUs
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(16, 24), 0.75, 1e-9);
+        // no aggregated cores in the whiteboard
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(48, 0), 0.25, 1e-9);
     }
 
     Y_UNIT_TEST(TestLocalMetricsSnapshotKeepsNodeHeartbeat) {
@@ -8124,6 +8159,69 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.WaitFor("queue usage was not reported to hive again", [&] { return test.GetUsage() == 3 && test.HasMaximum(); });
     }
 
+    Y_UNIT_TEST(TestExcludeSharedCacheFromNodeMemoryUsage) {
+        constexpr ui64 allocated = 10ull << 30;
+        constexpr ui64 sharedCache = 4ull << 30;
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(1, false);
+        THashSet<TActorId> localActors;
+        NHive::TTestHive* liveHive = nullptr;
+        ui64 reportedMemory = 0;
+        double reportedNodeUsage = 0;
+        auto systemUsage = runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([&](auto& ev) {
+            for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                info.SetMemoryUsedInAlloc(allocated);
+                info.SetMemoryLimit(64ull << 30);
+                info.MutableSharedCacheStats()->SetUsedBytes(sharedCache);
+                for (auto& pool : *info.MutablePoolStats()) {
+                    pool.set_usage(0);
+                }
+            }
+        });
+        auto capture = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            reportedMemory = ev->Get()->Record.GetTotalResourceUsage().GetMemory();
+            reportedNodeUsage = ev->Get()->Record.GetTotalNodeUsage();
+        });
+        // see TestNamedResourcesReportedByLocal
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Setup(runtime, true, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                liveHive = new NHive::TTestHive(info, tablet);
+                return liveHive;
+            });
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        auto setExclude = [&](bool exclude) {
+            runtime.RunCall([&] {
+                liveHive->UpdateConfig([&](auto& config) { config.SetExcludeSharedCacheFromNodeMemoryUsage(exclude); });
+                return 0;
+            });
+        };
+        auto waitFor = [&](ui64 memory) {
+            for (int i = 0; i < 30 && reportedMemory != memory; ++i) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(reportedMemory, memory);
+            UNIT_ASSERT_DOUBLES_EQUAL(reportedNodeUsage, static_cast<double>(memory) / (64ull << 30), 1e-9);
+        };
+
+        waitFor(allocated);
+        setExclude(true);
+        waitFor(allocated - sharedCache);
+        setExclude(false);
+        waitFor(allocated);
+    }
+
     Y_UNIT_TEST(TestNamedResourcesIgnoredFromOtherNode) {
         const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
         TTestBasicRuntime runtime(2, false);
@@ -14124,6 +14222,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.SetDown(1, false);
         UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
             "pile drain did not resume after its target became Up");
+    }
+
+    Y_UNIT_TEST(TestBridgePileDrainMovesTabletAboveOverloadThreshold) {
+        TBridgeDrainTest test(2, [](NKikimrConfig::THiveConfig& config) {
+            config.SetMaxNodeUsageToKick(0.5);
+            config.SetMetricsWindowSize(1);
+        });
+        const ui64 tabletId = test.CreateTablet();
+        TBlockEvents<TEvLocal::TEvStatus> blockNodeStatus(test.Runtime);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        SendTabletCpuMetrics(test.Runtime, test.HiveTablet, tabletId, 750'000, test.Sender, 0);
+        const TActorId targetSender = test.Runtime.AllocateEdgeActor(1);
+        auto metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+        metrics->Record.MutableResourceMaximum()->SetCPU(1'000'000);
+        test.Runtime.SendToPipe(test.HiveTablet, targetSender, metrics.Release(), 1);
+        TAutoPtr<IEventHandle> handle;
+        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+
+        test.Bridge.Promote(1);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
+            "pile drain did not move the tablet when its projected CPU usage exceeded the move threshold");
     }
 
     Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterResourcesBecomeAvailable) {

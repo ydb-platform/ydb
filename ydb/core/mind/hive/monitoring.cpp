@@ -1016,6 +1016,7 @@ public:
         UpdateConfig(db, "NodeEventHistorySize", configUpdates);
         UpdateConfig(db, "CountersExportMode", configUpdates);
         UpdateConfig(db, "BridgeTabletPlacement", configUpdates);
+        UpdateConfig(db, "ExcludeSharedCacheFromNodeMemoryUsage", configUpdates);
 
         if (params.contains("BalancerIgnoreTabletTypes")) {
             auto value = params.Get("BalancerIgnoreTabletTypes");
@@ -1476,6 +1477,7 @@ public:
         ShowConfig(out, "NodeEventHistorySize");
         ShowConfig(out, "CountersExportMode");
         ShowConfig(out, "BridgeTabletPlacement");
+        ShowConfig(out, "ExcludeSharedCacheFromNodeMemoryUsage");
 
         out << "<div class='row' style='margin-top:40px'>";
         bool allowedMetricsLocalOverridden = !Self->TabletTypeAllowedMetrics.empty();

@@ -3898,6 +3898,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-convert_to_lambda_optional_args_/sql.yql"
         }
     ],
+    "test_sql2yql.test[expr-core_func_test_bit]": [
+        {
+            "checksum": "55102e7380b9c4e090b3c6f1fd937382",
+            "size": 3013,
+            "uri": "https://{canondata_backend}/1903280/2fbe8ec7e39c2e541af384ee62087960519d93af/resource.tar.gz#test_sql2yql.test_expr-core_func_test_bit_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[expr-current_op]": [
         {
             "checksum": "a1dc136c7cc38f00c8b50715c89b9656",
@@ -4911,6 +4918,20 @@
             "checksum": "23eca92c148f9e2f55012169bff06ab9",
             "size": 4674,
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-tagged_nth_no_optional_no_cache_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[expr-test_bit_string_semantics_fail]": [
+        {
+            "checksum": "57a6701c933a5dcb85f8ed1f9cf6ee3d",
+            "size": 1088,
+            "uri": "https://{canondata_backend}/1903280/2fbe8ec7e39c2e541af384ee62087960519d93af/resource.tar.gz#test_sql2yql.test_expr-test_bit_string_semantics_fail_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[expr-test_bit_string_semantics_fail_integer]": [
+        {
+            "checksum": "45a7f0cc7a3a03af3d9a2d445d6513eb",
+            "size": 1762,
+            "uri": "https://{canondata_backend}/1903280/2fbe8ec7e39c2e541af384ee62087960519d93af/resource.tar.gz#test_sql2yql.test_expr-test_bit_string_semantics_fail_integer_/sql.yql"
         }
     ],
     "test_sql2yql.test[expr-to_dict_from_nothing]": [
@@ -9692,13 +9713,6 @@
             "checksum": "48fce6be80cdce5e3bd5c7674dd35df4",
             "size": 2362,
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_select-bin_ops_long_concat_/sql.yql"
-        }
-    ],
-    "test_sql2yql.test[select-core_func_test_bit]": [
-        {
-            "checksum": "222b355a20ce4046ccfb181169be1951",
-            "size": 1229,
-            "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_select-core_func_test_bit_/sql.yql"
         }
     ],
     "test_sql2yql.test[select-data_instance]": [
@@ -16630,6 +16644,11 @@
             "uri": "file://test_sql_format.test_expr-convert_to_lambda_optional_args_/formatted.sql"
         }
     ],
+    "test_sql_format.test[expr-core_func_test_bit]": [
+        {
+            "uri": "file://test_sql_format.test_expr-core_func_test_bit_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[expr-current_op]": [
         {
             "uri": "file://test_sql_format.test_expr-current_op_/formatted.sql"
@@ -17353,6 +17372,16 @@
     "test_sql_format.test[expr-tagged_nth_no_optional_no_cache]": [
         {
             "uri": "file://test_sql_format.test_expr-tagged_nth_no_optional_no_cache_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[expr-test_bit_string_semantics_fail]": [
+        {
+            "uri": "file://test_sql_format.test_expr-test_bit_string_semantics_fail_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[expr-test_bit_string_semantics_fail_integer]": [
+        {
+            "uri": "file://test_sql_format.test_expr-test_bit_string_semantics_fail_integer_/formatted.sql"
         }
     ],
     "test_sql_format.test[expr-to_dict_from_nothing]": [
@@ -19258,11 +19287,6 @@
     "test_sql_format.test[select-bin_ops_long_concat]": [
         {
             "uri": "file://test_sql_format.test_select-bin_ops_long_concat_/formatted.sql"
-        }
-    ],
-    "test_sql_format.test[select-core_func_test_bit]": [
-        {
-            "uri": "file://test_sql_format.test_select-core_func_test_bit_/formatted.sql"
         }
     ],
     "test_sql_format.test[select-data_instance]": [

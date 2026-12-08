@@ -591,8 +591,11 @@ message TStorageGroupInfo {
     optional uint64 BridgeSyncLastErrorTimestamp = 39; // last failure report observed by BSC, in Unix microseconds
     optional uint32 BridgeSyncErrorCount = 40; // reported failures on the current stage
     optional NKikimrBridge.ESynchronizationStatus BridgeSyncStatus = 41;
-    optional bool BridgeMode = 42; // belongs to a bridge group; omitted without BSC data
-    repeated TBridgeGroupLink BridgeGroups = 43; // other physical parts of the same bridge group, excluding this group
+    // Whether the group belongs to a bridge group. If the logical group's pool is ordinary and only one physical part
+    // remains, both IDs report false, even when the part belongs to another pool. Omitted without BSC data.
+    optional bool BridgeMode = 42;
+    // Other physical parts of the same logical group. A proxy in an ordinary pool still links to its retained part.
+    repeated TBridgeGroupLink BridgeGroups = 43;
     optional uint64 BridgeSyncSecondsLeft = 44; // estimated from a complete remaining-byte estimate and a positive copy rate
 }
 
@@ -672,6 +675,7 @@ message TNodeInfo {
     optional uint64 ReceiveThroughput = 11;
     optional uint64 SendThroughput = 12;
     optional string PileName = 13;
+    optional bool ResponseTimeout = 14; // the node was asked (directly or through a proxy) and did not answer in time, so its real state is unknown
     optional float NetworkUtilization = 20; // Avg
     optional float NetworkUtilizationMin = 21;
     optional float NetworkUtilizationMax = 22;
@@ -875,6 +879,8 @@ message TEvViewerRequest {
 
 message TEvViewerResponse {
     TNodeLocation LocationResponded = 2;
+    TNodeLocation LocationTimedOut = 3; // nodes that did not answer before the request timeout
+    uint32 AnsweredRequest = 4; // the field number of TEvViewerRequest.Request this is the answer to; set even when there is no data for Response
     oneof Response {
         NKikimrWhiteboard.TEvTabletStateResponse TabletResponse = 11;
         NKikimrWhiteboard.TEvSystemStateResponse SystemResponse = 12;

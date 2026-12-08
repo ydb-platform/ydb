@@ -3269,7 +3269,10 @@ namespace NKikimr {
             VPatchCtx = nullptr;
 
             // send command to Synclog
-            ctx.Send(Db->SyncLogID, ev->Get()->Clone());
+            if (Db->SyncLogID) {
+                ctx.Send(Db->SyncLogID, new TEvVGenerationChange(SelfVDiskId, GInfo,
+                    Db->LsnMngr->GetLastAllocatedLsnForSyncLog()));
+            }
             // send command to Syncer
             ctx.Send(Db->SyncerID, ev->Get()->Clone());
             // send command to Repl

@@ -1018,6 +1018,9 @@ const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
 const std::string PartitionSessionCountMetric = "ydb.topic.reader.partition_session.count";
 const std::string CommitOffsetLagMaxMetric = "ydb.topic.reader.commit_offset.lag.max";
+const std::string LocalBufferMessagesMetric = "ydb.topic.reader.local_buffer.messages";
+const std::string LocalBufferMessageAgeMaxMetric = "ydb.topic.reader.local_buffer.message_age.max";
+const std::string CreditBalanceBytesMetric = "ydb.topic.reader.credit_balance_bytes";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
 // A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
@@ -1138,37 +1141,20 @@ public:
     enum class EFailure { Connect, Read, Start, Reconnect };
 
     static void CheckDirectReadCredit() {
-        const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
-        const NMetrics::TLabels labels{{"reader.name", "direct-reader"}};
-        const auto exporter = std::make_shared<NObservability::TMetricExporter>(
-            NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
-        exporter->Start();
-        Y_DEFER { exporter->Stop(); };
-        const auto metrics = TReaderMetrics::Create(exporter, registry, labels);
-        auto& buffer = metrics->GetBufferMetrics();
-        buffer.StartCreditStream(1);
-        buffer.AdjustCredit(1, 120);
-        const auto credit = [&](double value) {
-            return registry->WaitUntil([&] {
-                const auto gauge = registry->GetGauge("ydb.topic.reader.credit_balance_bytes", labels);
-                return gauge && gauge->Get() == value;
-            });
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        const auto credit = [&] {
+            const auto gauge = reader.Registry->GetGauge(CreditBalanceBytesMetric, {});
+            return gauge ? gauge->Get() : 0.0;
         };
-        UNIT_ASSERT(credit(120));
+        // The read request sent after the init response granted the whole budget.
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() > 0; }));
+        const auto granted = credit();
+        // An accepted empty response would grant its bytes again in a new read request.
+        reader.Context->TryGet()->StopReadingData();
 
-        TReadSessionSettings settings;
-        settings.Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
-        auto parentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
-            settings, "", "", "", TLog{}, nullptr, std::make_shared<TReadSessionEventsQueue<false>>(settings),
-            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
-        Y_DEFER { parentContext->Cancel(); };
-        const auto parent = parentContext->TryGet();
-        parent->ReaderMetrics = metrics;
-        parent->ConnectionGeneration = 1;
-        parent->PartitionStreams[1] = MakeIntrusive<TPartitionStreamImpl<false>>(
-            ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
-        auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(parentContext);
-        TDirectReadSession session(0, "", settings, callbacks, nullptr, nullptr, TLog{}, nullptr);
+        auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(reader.Context);
+        TDirectReadSession session(0, "", reader.Settings, callbacks, nullptr, nullptr, TLog{}, nullptr);
         session.PartitionSessions.try_emplace(1, TDirectReadPartitionSession{
             .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
         const auto receiveEmpty = [&](i64 id, i64 bytes) {
@@ -1185,69 +1171,37 @@ public:
             callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
         };
         receiveEmpty(1, 20);
-        UNIT_ASSERT(credit(100));
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() == granted - 20; }));
         receiveEmpty(1, 20);
-        UNIT_ASSERT(credit(100));
         receiveEmpty(2, 30);
-        UNIT_ASSERT(credit(70));
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() == granted - 50; }));
     }
 
     static void CheckBufferAcrossGracefulStopAndReconnect() {
-        const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
-        const NMetrics::TLabels labels{{"reader.name", "buffer-reader"}};
-        const auto exporter = std::make_shared<NObservability::TMetricExporter>(
-            NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
-        exporter->Start();
-        Y_DEFER { exporter->Stop(); };
-        const auto metrics = TReaderMetrics::Create(exporter, registry, labels);
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
         const auto buffered = [&](double value) {
-            return registry->WaitUntil([&] {
-                const auto gauge = registry->GetGauge("ydb.topic.reader.local_buffer.messages", labels);
-                return gauge && gauge->Get() == value;
+            return reader.Registry->WaitUntil([&] {
+                const auto gauge = reader.Registry->GetGauge(LocalBufferMessagesMetric, {});
+                return gauge && gauge->Get() == value && reader.Registry->HasGauge(LocalBufferMessageAgeMaxMetric, {});
             });
         };
-
-        TReadSessionSettings settings;
-        settings.DecompressionExecutor(CreateSyncExecutor())
-            .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
-        auto parentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
-            settings, "", "", "", TLog{}, nullptr, std::make_shared<TReadSessionEventsQueue<false>>(settings),
-            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
-        Y_DEFER { parentContext->Cancel(); };
-        const auto parent = parentContext->TryGet();
-        parent->ReaderMetrics = metrics;
-        const auto stream = MakeIntrusive<TPartitionStreamImpl<false>>(
-            ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
-        stream->SetMetricsTopic(metrics->GetTopic("topic"));
-        parent->PartitionStreams[1] = stream;
-
-        Ydb::Topic::StreamReadMessage::ReadResponse response;
-        auto* partitionData = response.add_partition_data();
-        partitionData->set_partition_session_id(1);
-        auto* batch = partitionData->add_batches();
-        batch->set_codec(Ydb::Topic::CODEC_RAW);
-        for (i64 offset = 0; offset < 3; ++offset) {
-            auto* message = batch->add_message_data();
-            message->set_offset(offset);
-            message->set_seq_no(offset + 1);
-            message->set_data("message");
-        }
-        {
-            // Decompression runs inline when the deferred actions run, after the session lock is released.
-            TDeferredActions<false> deferred;
-            with_lock (parent->Lock) {
-                parent->OnReadDoneImpl(std::move(response), deferred);
-            }
-        }
+        // The age reads the oldest receipt at once, so a release by the steps below would show here without a pass.
+        const auto stillBuffered = [&] {
+            return reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0;
+        };
         UNIT_ASSERT(buffered(3));
 
+        const auto parent = reader.Context->TryGet();
+        const auto stream = parent->PartitionStreams[1];
         {
             TDeferredActions<false> deferred;
             with_lock (parent->Lock) {
                 parent->StopPartitionSessionImpl(stream, true, deferred);
             }
         }
-        UNIT_ASSERT(buffered(3));
+        UNIT_ASSERT(stillBuffered());
 
         {
             TDeferredActions<false> deferred;
@@ -1255,9 +1209,10 @@ public:
                 parent->DestroyAllPartitionStreamsImpl(deferred);
             }
         }
+        UNIT_ASSERT(stillBuffered());
         UNIT_ASSERT(buffered(3));
 
-        const auto event = parent->GetEventsQueue()->GetEvent(false);
+        const auto event = reader.Events->GetEvent(false);
         UNIT_ASSERT(event);
         UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
         UNIT_ASSERT(buffered(0));

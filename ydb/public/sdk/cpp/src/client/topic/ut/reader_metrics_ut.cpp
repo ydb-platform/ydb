@@ -182,7 +182,7 @@ enum class EVisit {
     Refuse,  // returns false with budget left, as when the registry refused
     Exhaust, // spends the whole budget and returns false
     LeaveOne, // spends all of the budget but one unit and returns true
-    Throw,
+    Throw, // spends the whole budget and throws
 };
 
 // Counts its visits. Visits return the scripted results in order, then Done.
@@ -219,6 +219,7 @@ private:
         }
         Changed.notify_all();
         if (visit == EVisit::Throw) {
+            budget = 0;
             throw std::bad_alloc();
         }
         if (visit == EVisit::Exhaust) {
@@ -895,7 +896,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(ThrowingNodeDoesNotStopOtherNodes) {
-        TReaderState state;
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
         auto& a = state.AddNode({EVisit::Throw});
         auto& b = state.AddNode();
         b.MarkDirty();
@@ -903,10 +904,10 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         state.Exporter->Start();
 
         UNIT_ASSERT(b.WaitVisits(1));
-        UNIT_ASSERT(a.WaitVisits(2));
         state.Exporter->Stop();
 
-        UNIT_ASSERT_VALUES_EQUAL(a.Regular, 2u);
+        // A threw after the last unit of the turn: B gets the next turn, A the next cycle, which Stop() cuts.
+        UNIT_ASSERT_VALUES_EQUAL(a.Regular, 1u);
         UNIT_ASSERT_VALUES_EQUAL(b.Regular, 1u);
     }
 

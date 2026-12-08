@@ -226,7 +226,8 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
     if (!budget) {
         return false;
     }
-    // One unit per item: a registry without an O(1) Add calls Inc() for each. The rest waits for the next turn.
+    // One unit per item for every counter: an O(1) Add cannot be told from ICounter's default Add, which calls Inc()
+    // for each, so all counters get this conservative bound. The rest waits for the next turn.
     const auto delta = std::min<std::uint64_t>(pending, budget);
     counter.Pending.fetch_sub(delta); // hooks only add, so Pending still holds at least `pending`
     budget -= delta;

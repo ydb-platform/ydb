@@ -3651,6 +3651,138 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
+    Y_UNIT_TEST(MemoryDemandIncludesActualUsage) {
+        /*
+            Scenario:
+            - A query with a small declared demand grows via allocations while alone, then a sibling arrives
+              with a large declared demand: the grown query keeps a fair share based on Max(usage, demand)
+              instead of collapsing to its small declared demand.
+            - The same holds across sibling pools, and snapshots capture live MemoryUsage at every tree level.
+            - Once usage shrinks, effective demand drops back down to Max(usage, declared demand).
+        */
+        auto scheduler = MakeScheduler(600);
+        scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 600});
+        auto query1 = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
+        scheduler->UpdateFairShare();
+
+        TSchedulableMemory memory1(query1);
+        memory1.SetDemand(10);
+        UNIT_ASSERT(memory1.TryIncreaseUsage(400));
+
+        auto query2 = scheduler->AddOrUpdateQuery("db1", "pool1", 2);
+        TSchedulableMemory memory2(query2);
+        memory2.SetDemand(600);
+
+        scheduler->UpdateFairShare();
+
+        const auto snap1 = query1->GetSnapshot();
+        const auto snap2 = query2->GetSnapshot();
+        const auto* pool1Snap = snap1->GetParent();
+        const auto* dbSnap = pool1Snap->GetParent();
+        const auto* rootSnap = dbSnap->GetParent();
+
+        UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryDemand, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryUsage, 0);
+        UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryDemand, 600); // clamped by pool1 limit
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryFairShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryFairShare, 300);
+
+        // Read-only query stays at zero demand and share.
+        const auto readSnap = scheduler->GetReadQuery("db1", "pool1")->GetSnapshot();
+        UNIT_ASSERT_VALUES_EQUAL(readSnap->MemoryDemand, 0);
+        UNIT_ASSERT_VALUES_EQUAL(readSnap->MemoryFairShare, 0);
+
+        // Shrinking query1 reduces its effective demand accordingly.
+        memory1.DecreaseUsage(350);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryUsage, 50);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryDemand, 50);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 50);
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryFairShare, 550);
+
+        // Cross-pool: pool1 holds 400 (declared 10) vs pool2 declaring 600 under total 600 -> 300 / 300.
+        memory2.SetDemand(0);
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT(memory1.TryIncreaseUsage(350));
+
+        scheduler->AddOrUpdatePool("db1", "pool2", {.MemoryLimit = 600});
+        auto query3 = scheduler->AddOrUpdateQuery("db1", "pool2", 3);
+        TSchedulableMemory memory3(query3);
+        memory3.SetDemand(600);
+        scheduler->UpdateFairShare();
+
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->GetParent()->MemoryDemand, 400);
+        UNIT_ASSERT_VALUES_EQUAL(query3->GetSnapshot()->GetParent()->MemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->GetParent()->MemoryFairShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(query3->GetSnapshot()->GetParent()->MemoryFairShare, 300);
+
+        memory1.DecreaseUsage(400);
+        memory1.SetDemand(0);
+        memory3.SetDemand(0);
+    }
+
+    Y_UNIT_TEST(TotalMemoryDemandCombinesPerConsumerUsageAndDeclaredDemand) {
+        /*
+            Scenario:
+            - Query 1 holds 500 with declared demand 10; query 2 holds 10 with declared demand 500;
+              default pool holds 200 with declared demand 50.
+            - Live total demand is per-leaf Max(usage, demand) summed: 500 + 500 + 200 = 1200,
+              not Max(totalUsage=710, totalDeclared=560) = 710.
+            - Default pool usage does not leak into database snapshot MemoryDemand, while pool-local
+              usage (e.g., a removed query still releasing memory) stays accounted on its pool.
+        */
+        auto scheduler = MakeScheduler(2'000);
+        scheduler->AddOrUpdatePool("db1", "pool1", {});
+        auto query1 = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
+        auto query2 = scheduler->AddOrUpdateQuery("db1", "pool1", 2);
+        auto defaultPool = scheduler->GetOrCreateMemoryPool("db1", "");
+        scheduler->UpdateFairShare();
+
+        TSchedulableMemory memory1(query1);
+        TSchedulableMemory memory2(query2);
+        TSchedulableMemory defaultMemory(defaultPool);
+
+        memory1.SetDemand(10);
+        UNIT_ASSERT(memory1.TryIncreaseUsage(500));
+        memory2.SetDemand(500);
+        UNIT_ASSERT(memory2.TryIncreaseUsage(10));
+        defaultMemory.SetDemand(50);
+        UNIT_ASSERT(defaultMemory.TryIncreaseUsage(200));
+
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 710);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
+
+        scheduler->UpdateFairShare();
+        const auto* poolSnap = query1->GetSnapshot()->GetParent();
+        const auto* dbSnap = poolSnap->GetParent();
+        const auto* rootSnap = dbSnap->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(poolSnap->MemoryDemand, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryDemand, 1'000); // default pool excluded from db demand
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 710);    // default pool included in db usage
+        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 710);
+
+        // Removing query1 while its memory is still held keeps those 500 bytes in pool-local demand.
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->GetParent()->MemoryDemand, 1'000);
+
+        memory1.DecreaseUsage(500);
+        memory2.DecreaseUsage(10);
+        defaultMemory.DecreaseUsage(200);
+        memory1.SetDemand(0);
+        memory2.SetDemand(0);
+        defaultMemory.SetDemand(0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
+    }
+
     Y_UNIT_TEST(MemoryPoolGetsReadQueryWithConfig) {
         /*
             Scenario:

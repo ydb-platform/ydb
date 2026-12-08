@@ -161,6 +161,19 @@ class TestSimulator(unittest.TestCase):
             ("query_end 2", "ok"), ("update", "ok"), ("avail 1", "600"),
         ])
 
+    def test_memory_usage_floors_demand(self):
+        self.check_transcript([
+            ("limits 1 600", "ok"), ("pool batch 600", "ok"),
+            ("query 1 batch 100", "ok"), ("update", "ok"),
+            ("demand 1 10", "ok"), ("mem 1 400 0", "ok"),
+            ("query 2 batch 100", "ok"), ("demand 2 600", "ok"), ("update", "ok"),
+            # query 1 holds 400 -> effective demand is 400, so both queries split 600 as 300 / 300
+            ("avail 1", "-100"), ("avail 2", "200"),
+            ("free 1 350", "ok"), ("update", "ok"),
+            # query 1 shrunk to 50 -> gets 50, query 2 gets 550
+            ("avail 1", "0"), ("avail 2", "550"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

@@ -302,8 +302,8 @@ public:
         ExecutionUnits.fetch_add(executionUnits);
         ExternalMemory.fetch_add(externalMemory);
         ElasticMemory.fetch_add(elasticMemory);
-        PublishDemand();
         Allocated(externalMemory);
+        PublishDemand();
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
     }
@@ -362,6 +362,7 @@ public:
         }
 
         Allocated(memorySize);
+        PublishDemand();
         Tx->Counters->RmMemory->Add(memorySize);
         Tx->Counters->RmExtraMemAllocs->Inc();
         AckAllocation(memorySize);
@@ -374,6 +375,7 @@ public:
         Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
             Tx->TxId, memorySize, prev);
         DecreaseUsage(memorySize);
+        PublishDemand();
         Tx->Counters->RmMemory->Sub(memorySize);
         Tx->Counters->RmExtraMemFree->Inc();
     }
@@ -439,7 +441,8 @@ private:
         if (Memory) {
             // Serialize read + publish: a delayed publisher must not overwrite a newer value.
             std::lock_guard lock(PublishDemandMutex);
-            Memory->SetDemand(ExternalMemory.load() + ElasticMemory.load() + ExtraDemand.load());
+            const ui64 expected = ExternalMemory.load() + ElasticMemory.load() + ExtraDemand.load();
+            Memory->SetDemand(Max(AllocatedMemory.load(), expected));
         }
     }
 

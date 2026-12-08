@@ -582,7 +582,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
                 runtime->Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, error.release()), 0, true);
             });
 
-        const auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
+        auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(partialResults, 2);
         UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{6, 4, 2}));

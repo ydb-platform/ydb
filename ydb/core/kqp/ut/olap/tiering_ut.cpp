@@ -1222,6 +1222,10 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, value Utf8, PRIMARY KEY(id)) "
             << "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1);").GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+
+        // The two portions must survive until `ts` and its index exist: compaction merging them earlier would leave
+        // nothing for the later compaction to index.
+        controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
         for (ui32 i = 1; i <= 2; ++i) {
             helper.ExecuteQuery(TStringBuilder() << "UPSERT INTO `" << path << "` (id, value) VALUES (" << i << "ul, \"v" << i << "\");");
         }
@@ -1232,6 +1236,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), NYdb::EStatus::SUCCESS, alter.GetIssues().ToString());
         }
 
+        controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
         CompactColumnTable(helper.GetKikimr(), path);
 
         const TString indexChunksQuery = TStringBuilder()
@@ -1246,10 +1251,15 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             UNIT_ASSERT_VALUES_EQUAL(GetUint64(indexChunks[0].at("BlobRangeSize")), 1);
         }
 
-        // TTL on `ts` makes the tiering actualizer parse the min_max chunk of every portion.
+        // TTL on `ts` makes the tiering actualizer parse the min_max chunk of every portion. The actualizer reports
+        // the index it picked (OnStatisticsUsage) right before parsing it, so the counter proves the chunk was read.
+        const i64 statisticsUsage = controller->GetStatisticsUsageCount().Val();
         const auto ttl = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
             << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT1S\") ON ts;").GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(ttl.GetStatus(), NYdb::EStatus::SUCCESS, ttl.GetIssues().ToString());
+        controller->WaitCondition(TDuration::Seconds(30), [&]() {
+            return controller->GetStatisticsUsageCount().Val() > statisticsUsage;
+        });
         controller->WaitTtl(TDuration::Seconds(5));
 
         // `ts` is null in every row: nothing expires.

@@ -176,7 +176,8 @@ jobs:
         env:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
         shell: bash
-        run: |          set -euo pipefail
+        run: |
+          set -euo pipefail
           proxy_url="${GH_PROXY_URL:-}"
           proxy_url="${proxy_url%/}"
           if [ -z "$proxy_url" ]; then

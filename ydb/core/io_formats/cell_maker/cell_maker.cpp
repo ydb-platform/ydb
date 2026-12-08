@@ -22,6 +22,7 @@
 #include <util/datetime/base.h>
 #include <util/string/cast.h>
 
+#include <cmath>
 #include <limits>
 #include <typeinfo>
 
@@ -291,6 +292,18 @@ namespace {
         return value.GetDoubleSafe();
     }
 
+    template <typename T>
+    bool MakeDoubleFromInteger(TCell& cell, T integer, TMemoryPool& pool, TString& err) {
+        const double value = static_cast<double>(integer);
+        // The largest 64-bit integers can round up past the range of T.
+        // Check the exclusive upper bound before casting back.
+        if (value >= std::ldexp(1.0, std::numeric_limits<T>::digits) || static_cast<T>(value) != integer) {
+            err = "Integer cannot be represented exactly as Double";
+            return false;
+        }
+        return TCellMaker<double>::MakeDirect(cell, value, pool, err);
+    }
+
 } // anonymous
 
 bool CanAddCells(NScheme::TTypeId typeId) {
@@ -458,6 +471,12 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
         case NScheme::NTypeIds::Float:
             return TCellMaker<float>::MakeDirect(cell, GetDoubleSafeWithNanInf(value), pool, err);
         case NScheme::NTypeIds::Double:
+            if (value.GetType() == NJson::JSON_INTEGER) {
+                return MakeDoubleFromInteger(cell, value.GetInteger(), pool, err);
+            }
+            if (value.GetType() == NJson::JSON_UINTEGER) {
+                return MakeDoubleFromInteger(cell, value.GetUInteger(), pool, err);
+            }
             return TCellMaker<double>::MakeDirect(cell, GetDoubleSafeWithNanInf(value), pool, err);
         case NScheme::NTypeIds::Date:
             return TCellMaker<TInstant, ui16>::Make(cell, value.GetStringSafe(), pool, err, &Days);

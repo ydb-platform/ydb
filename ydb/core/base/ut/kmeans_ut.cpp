@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <cmath>
+#include <limits>
 #include <util/stream/str.h>
 #include <util/generic/xrange.h>
 
@@ -70,6 +71,27 @@ Y_UNIT_TEST_SUITE(NKMeans) {
         recompute->AggregateToCluster(0, {first.data(), first.size()});
         UNIT_ASSERT_VALUES_EQUAL(recompute->GetNextClusterSizes()[0], 1);
         recompute->RecomputeClusters();
+    }
+
+    Y_UNIT_TEST(IgnoresZeroWeightContribution) {
+        TString error;
+        const auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 3);
+        auto clusters = CreateClusters(settings, 1, error);
+        UNIT_ASSERT_C(clusters, error);
+        const auto initial = SerializeVector<float>({1, 0, 0});
+        const auto contribution = SerializeVector<float>({0, 1, 0});
+        UNIT_ASSERT(clusters->SetClusters({initial}));
+
+        UNIT_ASSERT_EXCEPTION(clusters->AggregateToCluster(0, {}, 0), yexception);
+        // A zero-weight contribution must bypass normalization even for non-finite coordinates.
+        const auto zeroWeight = SerializeVector<float>({std::numeric_limits<float>::infinity(), 0, 0});
+        clusters->AggregateToCluster(0, zeroWeight, 0);
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes()[0], 0);
+
+        clusters->AggregateToCluster(0, contribution);
+        clusters->RecomputeClusters();
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetNextClusterSizes()[0], 1);
+        UNIT_ASSERT_VALUES_EQUAL(clusters->GetClusters()[0], contribution);
     }
 
     Y_UNIT_TEST(SparseRecomputeRounds) {

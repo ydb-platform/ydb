@@ -1016,6 +1016,7 @@ namespace NYdb::inline Dev::NTopic::NTests {
 
 const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string PartitionSessionCountMetric = "ydb.topic.reader.partition_session.count";
 const std::string CommitOffsetLagMaxMetric = "ydb.topic.reader.commit_offset.lag.max";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
@@ -1250,6 +1251,35 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         committed->set_committed_offset(15);
         reader.Respond(std::move(response));
         UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+    }
+
+    Y_UNIT_TEST(ReplacedPartitionSessionIsCountedOnce) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] {
+            return reader.Registry->HasGauge(PartitionSessionCountMetric, MockedTopicLabels)
+                && reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels);
+        }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        // The server starts partition session 1 again without stopping it.
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* start = response.mutable_start_partition_session_request();
+        start->mutable_partition_session()->set_partition_session_id(1);
+        start->mutable_partition_session()->set_path("TestTopic");
+        start->set_committed_offset(20);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels) == 1.0);
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+
+        response.Clear();
+        auto* stop = response.mutable_stop_partition_session_request();
+        stop->set_partition_session_id(1);
+        stop->set_graceful(false);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(!reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels));
+        UNIT_ASSERT(!reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels));
     }
 
     Y_UNIT_TEST(ReceivedMessagesComeFromThePartitionData) {

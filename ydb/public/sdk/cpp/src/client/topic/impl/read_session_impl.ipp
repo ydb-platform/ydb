@@ -1716,8 +1716,11 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         SelfContext);
     if (ReaderMetrics) {
         partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
-        partitionStream->GetMetricsTopic()->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
-            partitionStreamIt == PartitionStreams.end() ? nullptr : partitionStreamIt->second->GetMetricsTopic().get());
+        if (const auto& topic = partitionStream->GetMetricsTopic()) {
+            topic->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
+                partitionStreamIt == PartitionStreams.end() ? nullptr : partitionStreamIt->second->GetMetricsTopic().get(),
+                partitionStreamIt == PartitionStreams.end() ? 0 : GetPartitionStreamId(partitionStreamIt->second.Get()));
+        }
     }
 
     NextPartitionStreamId += PartitionStreamIdStep;

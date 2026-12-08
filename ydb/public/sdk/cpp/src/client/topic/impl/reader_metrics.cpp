@@ -46,11 +46,11 @@ std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
     return Acknowledged && RequestedEnd > *Acknowledged ? RequestedEnd - *Acknowledged : 0;
 }
 
-void TReaderMetrics::TTopic::StartPartitionAssignment(
-    std::uint64_t incarnationId, std::int64_t committedOffset, TTopic* renewed) noexcept
+void TReaderMetrics::TTopic::StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
+    TTopic* replacedTopic, std::uint64_t replacedId) noexcept
 {
-    if (renewed && renewed != this) {
-        renewed->RemovePartitionAssignment(incarnationId);
+    if (replacedTopic && replacedTopic != this) {
+        replacedTopic->RemovePartitionAssignment(replacedId);
     }
     if (!Owner.GaugeRegistry) {
         return;
@@ -58,8 +58,8 @@ void TReaderMetrics::TTopic::StartPartitionAssignment(
     bool activityChanged = false;
     {
         std::lock_guard guard(AssignmentLock);
-        if (renewed == this) {
-            RemovePartitionAssignmentLocked(incarnationId);
+        if (replacedTopic == this) {
+            RemovePartitionAssignmentLocked(replacedId);
         }
         try {
             TPartitionOffsets offsets;

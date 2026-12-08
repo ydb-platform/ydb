@@ -22,11 +22,6 @@ namespace NActors {
     };
 
     namespace NEventBundle {
-        // The caller transfers ownership of an already constructed event.
-        IEventHandle* CreateEnvelope(const TActorId& recipient, const TActorId& sender, IEventBase* event,
-            IEventHandle::TEventFlags flags = 0, ui64 cookie = 0, const TActorId* forwardOnNondelivery = nullptr,
-            NWilson::TTraceId traceId = {});
-
         struct TAllocation {
             enum ESlot : unsigned {
                 Handle = 1 << 0,
@@ -37,6 +32,7 @@ namespace NActors {
             static TAllocation* Allocate(size_t size, size_t alignment);
             static TAllocation* FromHandle(IEventHandle* handle) noexcept;
             void* Payload() noexcept;
+            bool OwnsPayload(IEventBase* event) noexcept;
             bool HasEmbeddedPayload() const noexcept { return Live.load(std::memory_order_relaxed) & Event; }
             void RegisterDetachedPayload() noexcept;
             void AddBeforePublish(ESlot slot) noexcept;
@@ -46,15 +42,15 @@ namespace NActors {
         private:
             friend bool ReleasePayload(void*) noexcept;
             TAllocation* Next = nullptr;
-            TAllocation(size_t alignment, ui16 pageBlockSize) noexcept
+            TAllocation(size_t alignment, size_t size) noexcept
                 : AlignmentShift(std::countr_zero(alignment))
-                , PageBlockSize(pageBlockSize)
+                , Size(size)
             {}
 
             // The handle bit also pins storage while the factory constructs the objects.
             std::atomic<unsigned> Live{Handle};
             const ui8 AlignmentShift;
-            const ui16 PageBlockSize; // Zero for standalone allocations.
+            const size_t Size;
             size_t Alignment() const noexcept { return size_t(1) << AlignmentShift; }
         };
 
@@ -75,7 +71,9 @@ namespace NActors {
 
         inline constexpr size_t HandleOffset = AlignOffset(sizeof(TAllocation), alignof(IEventHandle));
 
-        struct TFactory;
+        constexpr size_t PayloadOffset(size_t alignment) noexcept {
+            return AlignOffset(HandleOffset + sizeof(IEventHandle), alignment);
+        }
     }
 
     struct TBundledScheduledEvent {
@@ -92,10 +90,12 @@ namespace NActors {
                 static_assert(std::is_base_of_v<TBase, TEv>,
                     "MakeBundled requires a TEventLocal event");
 
-                using TDelete = void (*)(void*) noexcept;
-                using TAlignedDelete = void (*)(void*, std::align_val_t) noexcept;
+                using TDelete = void (*)(void*, size_t) noexcept;
+                using TAlignedDelete = void (*)(void*, size_t, std::align_val_t) noexcept;
                 static_assert(static_cast<TDelete>(&TEv::operator delete) == static_cast<TDelete>(&TBase::operator delete)
                     && static_cast<TAlignedDelete>(&TEv::operator delete) == static_cast<TAlignedDelete>(&TBase::operator delete)
+                    && !requires(void* p) { TEv::operator delete(p); }
+                    && !requires(void* p, std::align_val_t a) { TEv::operator delete(p, a); }
                     && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t); }
                     && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, size_t{}); }
                     && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, std::align_val_t{}); }
@@ -105,7 +105,7 @@ namespace NActors {
                 constexpr size_t alignment = std::max({
                     alignof(TAllocation), alignof(IEventHandle), alignof(TEv),
                     WithCookie ? alignof(TCookie) : size_t(1)});
-                constexpr size_t eventOffset = AlignOffset(HandleOffset + sizeof(IEventHandle), alignment);
+                constexpr size_t eventOffset = PayloadOffset(alignment);
                 constexpr size_t eventEnd = eventOffset + sizeof(TEv);
                 constexpr size_t cookieOffset = AlignOffset(eventEnd, alignof(TCookie));
                 constexpr size_t size = WithCookie ? cookieOffset + sizeof(TCookie) : eventEnd;

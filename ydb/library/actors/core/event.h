@@ -267,12 +267,12 @@ namespace NActors {
         }
 #endif
 
-        static void operator delete(IEventHandle* event, std::destroying_delete_t) noexcept {
+        static void operator delete(IEventHandle* event, std::destroying_delete_t, size_t size) noexcept {
             if (Y_UNLIKELY(event->Bundled)) {
                 DestroyBundled(event);
             } else {
                 event->~IEventHandle();
-                ::operator delete(event);
+                ::operator delete(event, size);
             }
         }
 
@@ -280,9 +280,9 @@ namespace NActors {
             ::operator delete(event);
         }
 
-        static void operator delete(IEventHandle* event, std::destroying_delete_t, std::align_val_t alignment) noexcept {
+        static void operator delete(IEventHandle* event, std::destroying_delete_t, size_t size, std::align_val_t alignment) noexcept {
             event->~IEventHandle();
-            ::operator delete(event, alignment);
+            ::operator delete(event, size, alignment);
         }
 
         static void operator delete(void* event, std::align_val_t alignment) noexcept {

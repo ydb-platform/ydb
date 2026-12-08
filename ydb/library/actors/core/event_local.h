@@ -19,15 +19,15 @@ namespace NActors {
         static inline constinit std::atomic<bool> HasBundledInstances{false};
 
     public:
-        static void operator delete(void* payload) noexcept {
+        static void operator delete(void* payload, size_t size) noexcept {
             if (!HasBundledInstances.load(std::memory_order_relaxed) || !NEventBundle::ReleasePayload(payload)) {
-                ::operator delete(payload);
+                ::operator delete(payload, size);
             }
         }
 
-        static void operator delete(void* payload, std::align_val_t alignment) noexcept {
+        static void operator delete(void* payload, size_t size, std::align_val_t alignment) noexcept {
             if (!HasBundledInstances.load(std::memory_order_relaxed) || !NEventBundle::ReleasePayload(payload)) {
-                ::operator delete(payload, alignment);
+                ::operator delete(payload, size, alignment);
             }
         }
 

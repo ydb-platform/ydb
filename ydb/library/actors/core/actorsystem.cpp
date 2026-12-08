@@ -1,5 +1,4 @@
 #include "defs.h"
-#include <ydb/library/actors/core/event_bundle.h>
 #include "subsystems/allocation_cache.h"
 #include <ydb/library/actors/core/subsystems/async_frame_cache.h>
 #include "debug.h"
@@ -416,7 +415,7 @@ namespace NActors {
     bool TActorSystem::GenericSend<&IExecutorPool::SpecificSend>(std::unique_ptr<IEventHandle>&& ev) const;
 
     bool TActorSystem::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie) const {
-        return this->Send(NEventBundle::CreateEnvelope(recipient, DefSelfID, ev, flags, cookie));
+        return this->Send(new IEventHandle(recipient, DefSelfID, ev, flags, cookie));
     }
 
     bool TActorSystem::SpecificSend(std::unique_ptr<IEventHandle>&& ev) const {

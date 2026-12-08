@@ -242,6 +242,7 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
     YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "Received TEvFetcherFinished",
         {"sender", ev->Sender});
     Y_ABORT_UNLESS(Fetchers.erase(ev->Sender) == 1);
+    // TODO: Aggregate and store ev->Get()->CsScanStats for task statistics.
     if (Fetchers.size() == 0) {
         ScanData->Finish();
         DoExecute();

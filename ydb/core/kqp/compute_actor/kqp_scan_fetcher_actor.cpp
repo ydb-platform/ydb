@@ -23,6 +23,7 @@ using namespace NKikimr::NKqp::NComputeActor;
 
 constexpr TDuration REGISTRATION_TIMEOUT = TDuration::Seconds(60);
 constexpr TDuration PING_PERIOD = TDuration::Seconds(30);
+constexpr size_t CS_STATS_RECIPIENT_INDEX = 0;
 
 }   // anonymous namespace
 
@@ -512,8 +513,12 @@ bool TKqpScanFetcherActor::SendGlobalFail(
 
 bool TKqpScanFetcherActor::SendScanFinished() {
     EndQueryTraceSpan(ScanSpan, Ydb::StatusIds::SUCCESS);
-    for (auto&& i : ComputeActorIds) {
-        Sender<TEvScanExchange::TEvFetcherFinished>().SendTo(i);
+    for (size_t i = 0; i < ComputeActorIds.size(); ++i) {
+        auto event = MakeHolder<TEvScanExchange::TEvFetcherFinished>();
+        if (Y_UNLIKELY(i == CS_STATS_RECIPIENT_INDEX)) {
+            event->CsScanStats = std::move(CsScanStats);
+        }
+        Send(ComputeActorIds[i], event.Release());
     }
     return true;
 }
@@ -633,7 +638,9 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
-    // TODO: Consume the ColumnShard scan statistics from msg.CsScanStats.
+    if (msg.CsScanStats) {
+        CsScanStats.push_back(std::move(*msg.CsScanStats));
+    }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {

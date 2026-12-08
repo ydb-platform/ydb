@@ -2257,7 +2257,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Ydb::Topic::DescribeTopicResult topic;
         (*topic.mutable_attributes())["_federation_account"] = "account";
         if (feed != ECdcFeed::None) {
-            topic.add_partitions()->set_active(true);
             topic.mutable_partitioning_settings()->mutable_auto_partitioning_settings()
                 ->set_strategy(Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
         }

@@ -579,7 +579,7 @@ not-base64
     }
 
     Y_UNIT_TEST(DiscoveryLongPolling) {
-        const auto check = [](TDriverConfig config, bool advertiseHash, TDuration expectedPollTimeout) {
+        const auto check = [](bool advertiseHash) {
             TPortManager ports;
             TMockDiscoveryService service;
             const auto port = ports.GetPort();
@@ -615,9 +615,6 @@ not-base64
                         pollTimeoutSeconds = std::chrono::duration<double>(context.deadline() - std::chrono::system_clock::now()).count();
                         firstPoll = now;
                     }
-                    if (poll % 2 == 1) {
-                        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
-                    }
                     if (poll == expectedPolls) {
                         pollSpan = now - firstPoll.load();
                         snapshot.clear_snapshot_hash();
@@ -629,11 +626,11 @@ not-base64
                 return grpc::Status::OK;
             };
             auto server = StartGrpcServer(address, service);
-            TDriver driver(config.SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync));
-            const bool expectPoll = expectedPollTimeout != TDuration::Zero();
+            TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync));
+            const bool expectPoll = advertiseHash;
             UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(expectPoll ? 10 : 1)), expectPoll);
             if (expectPoll) {
-                UNIT_ASSERT_DOUBLES_EQUAL(pollTimeoutSeconds.load(), expectedPollTimeout.Seconds(), 5);
+                UNIT_ASSERT_DOUBLES_EQUAL(pollTimeoutSeconds.load(), 60.0, 5.0);
                 // Five 250 ms start intervals, with slack for transport and scheduling jitter.
                 UNIT_ASSERT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(pollSpan.load()).count(), 1100);
                 UNIT_ASSERT(!afterWithdrawal.WaitT(TDuration::Seconds(1)));
@@ -641,11 +638,8 @@ not-base64
             UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(polls.load(), expectPoll ? expectedPolls : 0u);
         };
-        check({}, true, TDuration::Minutes(1));
-        check({}, false, TDuration::Zero());
-        check(TDriverConfig().SetDiscoveryLongPolling(false), true, TDuration::Zero());
-        const auto timeout = TDuration::Seconds(20);
-        check(TDriverConfig().SetDiscoveryLongPolling(true, timeout), true, timeout);
+        check(true);
+        check(false);
     }
 
     Y_UNIT_TEST(LongPollRecoveryWithEmptyPool) {
@@ -653,7 +647,7 @@ not-base64
         TMockTableService table;
         const auto tablePort = ports.GetPort();
         auto tableServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << tablePort, table);
-        TManualEvent pollStarted, releasePoll, refreshStarted, releaseRefresh, secondFailure, unexpectedRequest;
+        TManualEvent pollStarted, releasePoll, refreshStarted, releaseRefresh, secondFailure, unexpectedRequest, sessionCompleted;
         std::atomic_uint fullRequests = 0, polls = 0;
         TMockDiscoveryService discovery;
         auto& snapshot = discovery.MockResults["/Root"];
@@ -669,55 +663,109 @@ not-base64
                         break;
                     case 3:
                         secondFailure.Signal();
-                        break;
+                        return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "early proxy deadline");
                     default:
                         unexpectedRequest.Signal();
                 }
-                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
+                return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "early proxy deadline");
             }
             const auto fullRequest = ++fullRequests;
             if (fullRequest == 2) {
                 refreshStarted.Signal();
                 releaseRefresh.WaitI();
-                snapshot.set_snapshot_hash("restored");
+            }
+            if (fullRequest == 3) {
+                sessionCompleted.WaitI();
+                snapshot.clear_endpoints();
+            } else if (fullRequest == 2 || fullRequest == 4) {
+                snapshot.set_snapshot_hash(fullRequest == 2 ? "restored" : "");
                 auto* endpoint = snapshot.add_endpoints();
                 endpoint->set_address("127.0.0.1");
                 endpoint->set_port(tablePort);
-            } else if (fullRequest > 3) {
+            } else if (fullRequest > 4) {
                 unexpectedRequest.Signal();
             }
             return grpc::Status::OK;
         };
         const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
         auto server = StartGrpcServer(address, discovery);
-        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
-            .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(1)
-            .SetDiscoveryLongPolling(true, TDuration::Minutes(5)));
+        static thread_local bool submittingToFullQueue = false;
+        struct TProbeExecutor : IExecutor {
+            IExecutor::TPtr Pool = CreateThreadPoolExecutor(1, 1);
+            void DoStart() override { Pool->Start(); }
+            void Stop() override { Pool->Stop(); }
+            bool IsAsync() const override { return true; }
+            void Post(TFunction&& f) override {
+                Y_ENSURE(!submittingToFullQueue, "Response worker posted to its own full queue");
+                Pool->Post(std::move(f));
+            }
+        };
+        auto executor = std::make_shared<TProbeExecutor>();
+        TDriver driver(TDriverConfig().SetExecutor(executor).SetEndpoint(address).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(1));
         TTableClient client(driver);
         const auto connections = CreateInternalInterface(driver);
         const auto state = connections->GetDriverState({}, {}, {}, {}, {});
         Y_DEFER {
             releasePoll.Signal();
             releaseRefresh.Signal();
+            sessionCompleted.Signal();
         };
         UNIT_ASSERT(pollStarted.WaitT(TDuration::Seconds(10)));
-        for (int i = 0; i < 2; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        UNIT_ASSERT(state->DiscoveryCompleted().Wait(TDuration::Seconds(3)));
+        auto submit = std::make_shared<std::packaged_task<std::array<TAsyncCreateSessionResult, 2>()>>(
+            [client, executor]() mutable {
+                executor->Post([] {}); // Occupy the only queue slot until this callback returns.
+                submittingToFullQueue = true;
+                Y_DEFER { submittingToFullQueue = false; };
+                return std::array{client.CreateSession(), client.CreateSession()};
+            });
+        auto submitted = submit->get_future();
+        executor->Post([submit] { (*submit)(); });
+        UNIT_ASSERT(submitted.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        for (auto& result : submitted.get()) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
         }
 
         state->RefreshDiscovery();
         UNIT_ASSERT(refreshStarted.WaitT(TDuration::Seconds(10)));
         releasePoll.Signal();
-        const auto [refresh, started] = state->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
+        const auto refresh = state->RequestDiscovery();
         UNIT_ASSERT(refresh.Initialized());
-        UNIT_ASSERT(!started);
         auto session = client.CreateSession();
         releaseRefresh.Signal();
         UNIT_ASSERT(session.GetValue(TDuration::Seconds(3)).IsSuccess());
+        sessionCompleted.Signal();
         UNIT_ASSERT(secondFailure.WaitT(TDuration::Seconds(10)));
         UNIT_ASSERT(!unexpectedRequest.WaitT(TDuration::Seconds(2)));
-        UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 3u);
+        UNIT_ASSERT(client.CreateSession().GetValue(TDuration::Seconds(3)).IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(polls.load(), 3u);
+    }
+
+    Y_UNIT_TEST(NestedRequestAfterFailedDiscovery) {
+        TPortManager ports;
+        TManualEvent started, release;
+        TMockDiscoveryService discovery;
+        discovery.MockResults["/Root"];
+        discovery.OnListEndpoints = [&](const auto&, const auto&) {
+            started.Signal();
+            release.WaitI();
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
+        };
+        const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        auto server = StartGrpcServer(address, discovery);
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Async).SetClientThreadsNum(2));
+        TTableClient client(driver);
+        Y_DEFER { release.Signal(); };
+        UNIT_ASSERT(started.WaitT(TDuration::Seconds(5)));
+        auto nested = client.CreateSession().Apply([client](const auto& result) mutable {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStatus(), EStatus::TRANSPORT_UNAVAILABLE);
+            return client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus();
+        });
+        release.Signal();
+        UNIT_ASSERT_VALUES_EQUAL(nested.GetValue(TDuration::Seconds(5)), EStatus::TRANSPORT_UNAVAILABLE);
     }
 
     Y_UNIT_TEST(UsingIpAddresses) {

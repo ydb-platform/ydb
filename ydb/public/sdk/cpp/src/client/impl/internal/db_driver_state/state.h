@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/ssl_credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 
@@ -41,7 +42,9 @@ public:
     NThreading::TFuture<void> DiscoveryCompleted() const;
     void RefreshDiscovery();
 
-    void SignalDiscoveryCompleted();
+    NThreading::TFuture<TPlainStatus> RequestDiscovery(bool force = false);
+    void StartDiscovery();
+    void StopDiscovery();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);
     std::shared_ptr<ICredentialsProvider> GetCredentialsProvider() const;
 
@@ -74,6 +77,15 @@ public:
     NThreading::TPromise<void> DiscoveryCompletedPromise;
 
 private:
+    void RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifetime);
+    void WakeDiscovery();
+
+    std::mutex DiscoveryMutex_;
+    std::condition_variable DiscoveryWake_;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> DiscoveryContext_;
+    NThreading::TPromise<TPlainStatus> DiscoveryRequest_;
+    TDeadline::TimePoint NextDemandAt_ = TDeadline::TimePoint::min();
+
     struct TCredentials {
         std::shared_ptr<ICredentialsProvider> Provider;
     };
@@ -101,7 +113,7 @@ class TDbDriverStateTracker {
         }
     };
 public:
-    TDbDriverStateTracker(IInternalClient* client, bool discoveryLongPolling = false);
+    explicit TDbDriverStateTracker(IInternalClient* client);
     using TNotificationCbRunner = std::function<NThreading::TFuture<void>(TDbDriverState::TCb& cb)>;
 
     TDbDriverState::TPtr GetDriverState(
@@ -117,7 +129,6 @@ public:
     void SetMetricRegistry(::NMonitoring::TMetricRegistry *sensorsRegistry);
 private:
     IInternalClient* DiscoveryClient_;
-    const bool DiscoveryLongPolling_;
     std::unordered_map<TStateKey, std::weak_ptr<TDbDriverState>, TStateKeyHash> States_;
     std::shared_mutex Lock_;
     std::condition_variable_any Notify_;

@@ -25,11 +25,13 @@ View command help:
 #|
 || Name | Description ||
 || `--format <pretty, json, csv>` | Output format. Valid values: `pretty`, `json`, `csv`. Default: `pretty`. ||
-|| `--detailed` | Show additional information: database counts for `piles`, group counts and the last error for `databases`, and physical IDs, phases, and the last error for `groups`. The `databases` and `groups` JSON output includes available details by default. ||
+|| `-A`, `--all` | Show all columns, or node IDs before conversion and after storage rollback. ||
+|| `--columns <name,...>` | Select columns in order for `pretty` or `csv`. Run `list -hh` for the column names. Mutually exclusive with `-A` and `--detailed`. ||
+|| `--detailed` | Alias for `--all`. ||
 || `--pile <name>` | Show only the specified pile. An empty name is valid. ||
 || `--database-path <path>` | Only for `databases` and `groups`: select a database by its absolute path. A serverless database path selects its shared storage. ||
 || `--not-synced` | Only for `databases` and `groups`: show only incomplete required synchronization, including unknown states. ||
-|| `--mode <mode>` | Only for `databases`: filter by the mode of all database pools: `bridged`, `ordinary`, or `mixed`. ||
+|| `--mode <mode>` | Only for `databases`: filter by storage mode (`bridged`, `non-bridged`, or `mixed`). `ordinary` is an alias for `non-bridged`. ||
 || `--pool <name>` | Only for `groups`: select a uniquely named storage pool. Mutually exclusive with `--database-path` and `--pool-id`. ||
 || `--pool-id <box:pool>` | Only for `groups`: select a storage pool by its `BOX:POOL` IDs. Mutually exclusive with `--database-path` and `--pool`. ||
 |#
@@ -38,15 +40,15 @@ View command help:
 
 ### piles {#piles}
 
-The state of each pile, conversion or rollback progress, and pending pile operations. This is the default view. With `--detailed`, it also shows a database synchronization summary by pile.
+The state of each pile, conversion or rollback progress, and pending pile operations. This is the default view. By default, the view requests database synchronization counts in every output format. Reading these counts requires administrator privileges. `DatabasesSync` shows the number of synchronized databases out of the reported total. If the summary cannot be read, the command prints the available pile state and returns a nonzero exit code. On a bridged cluster, use `--columns Pile,PileState` to read just the pile state with ordinary read access.
 
 ### databases {#databases}
 
-Storage mode and group synchronization summary for each database and pile. The `mixed` mode means that the database has both ordinary and bridged storage pools. With `--detailed`, the view shows synchronization counters and the last error. For output states and completion criteria, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
+Storage mode and group synchronization summary for each database and pile. The `mixed` mode means that the database has both ordinary and bridged storage pools. The table shows the last error. `-A` adds pools, synchronization counters, and the time of the error. For output states and completion criteria, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
 
 ### groups {#groups}
 
-Synchronization state of storage-group parts by pile. With `--detailed`, it shows physical group IDs, synchronization phases, and the last error. For output states and completion criteria, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
+Synchronization state of storage-group parts by pile. The table shows the synchronization phase and last error. `-A` adds physical group IDs, pool IDs, and the time of the error. For output states and completion criteria, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
 
 ## Examples {#examples}
 
@@ -57,19 +59,21 @@ List piles in human-readable format:
 ```
 
 ```text
-Pile pile-a: PRIMARY
-Pile pile-b: SYNCHRONIZED
+┌────────┬──────────────┬───────────────┬──────────────────┬───────────┐
+│ Pile   │ PileState    │ DatabasesSync │ CurrentOperation │ LastError │
+├────────┼──────────────┼───────────────┼──────────────────┼───────────┤
+│ pile-a │ PRIMARY      │ 3/3           │ —                │ —         │
+│ pile-b │ SYNCHRONIZED │ 2/3           │ —                │ —         │
+└────────┴──────────────┴───────────────┴──────────────────┴───────────┘
+
 Generation: 4
 ```
 
-During conversion, the output also contains `Conversion from non-bridged cluster is in progress, piles can't be added yet`. During [rollback to ordinary mode](rollback.md), it contains `Rollback: storage in progress`; after storage rollback completes, it reports `Bridge configuration still in use` until the nodes are restarted without `bridge_config`. During pile provisioning or removal, it contains the pending operation and, after a failed attempt, its error:
+During conversion, the table is followed by `Conversion: storage in progress; piles cannot be provisioned yet`. During [rollback](rollback.md), it shows `Rollback: storage in progress`. After storage rollback, the output shows `Cluster mode: non-bridged` and reports any nodes still running with `bridge_config`.
 
-```text
-Pending operation on pile pile-b: ADD
-Last attempt has failed (being retried): <error>
-```
+While a pile is being prepared or removed, `CurrentOperation` shows `provision-pile` or `destroy-pile`. `LastError` shows the error from the last failed attempt.
 
-Output state in JSON format:
+Output state in JSON format. The example shows the base fields. The full response also contains `synchronization_summary`.
 
 ```bash
 {{ ydb-cli }} admin cluster bridge list --format json
@@ -92,7 +96,7 @@ Output state in JSON format:
 }
 ```
 
-If a pile operation is pending, the JSON output additionally contains `pending_pile_operation` with `pile_name`, `kind`, and `error_reason` fields.
+If a pile operation is pending, the JSON output additionally contains `pending_pile_operation` with `pile_name`, `kind`, and `error_reason` fields. All formats use the same names for states, storage modes, and synchronization phases. CSV uses the table column names and includes `Generation` for `piles`. Full CSV includes `PileNamePresent` to distinguish a pile with an empty name from unknown placement.
 
 Output state in CSV format:
 
@@ -101,15 +105,15 @@ Output state in CSV format:
 ```
 
 ```csv
-pile_name,state,generation
-pile-a,PRIMARY,4
-pile-b,SYNCHRONIZED,4
+Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation
+pile-a,PRIMARY,3/3,,,4
+pile-b,SYNCHRONIZED,2/3,,,4
 ```
 
 Show a detailed synchronization summary for database `/Root/db1` by pile:
 
 ```bash
-{{ ydb-cli }} admin cluster bridge list databases --database-path /Root/db1 --detailed
+{{ ydb-cli }} admin cluster bridge list databases --database-path /Root/db1 -A
 ```
 
 Show only this database's group parts with incomplete synchronization:

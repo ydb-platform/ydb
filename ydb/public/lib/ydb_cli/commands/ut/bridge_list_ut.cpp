@@ -125,7 +125,9 @@ private:
         if (status == Ydb::StatusIds::SUCCESS) {
             operation->mutable_result()->PackFrom(result);
         } else {
-            operation->add_issues()->set_message("diagnostic result exceeds API limit");
+            operation->add_issues()->set_message(status == Ydb::StatusIds::UNAUTHORIZED
+                ? "Storage diagnostics require administrator privileges"
+                : "diagnostic result exceeds API limit");
         }
         return grpc::Status::OK;
     }
@@ -188,12 +190,13 @@ void CheckInvalidColumns(TVector<TString> args, const TString& error) {
 Y_UNIT_TEST_SUITE(BridgeList) {
     Y_UNIT_TEST(DefaultPilesIncludeSynchronization) {
         TBridgeListService service;
-        const auto result = RunList(service, {"piles", "--format", "csv"});
+        const auto result = RunList(service, {"piles"});
         UNIT_ASSERT_VALUES_EQUAL(result.Code, EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(service.SummaryCalls.load(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(result.Text,
-                                 "Pile,PileState,DatabasesSync,Operation,LastError\n"
-                                 "dc1,PRIMARY,1/3,,\ndc2,SYNCHRONIZED,1/3,,\n");
+        UNIT_ASSERT_STRING_CONTAINS(result.Text, "DatabasesSync");
+        UNIT_ASSERT_STRING_CONTAINS(result.Text, "CurrentOperation");
+        UNIT_ASSERT_STRING_CONTAINS(result.Text, "1/3");
+        UNIT_ASSERT_STRING_CONTAINS(result.Text, "Generation: 118");
     }
 
     Y_UNIT_TEST(SelectedColumnsSkipSummaryAndKeepPileRows) {
@@ -207,12 +210,20 @@ Y_UNIT_TEST_SUITE(BridgeList) {
 
     Y_UNIT_TEST(AllColumnsAndPileFilter) {
         TBridgeListService service;
+        service.Summary.set_unattributed_storage_pools(2);
+        auto* unplaced = service.Summary.add_piles()->mutable_databases();
+        unplaced->set_total(1);
+        unplaced->set_not_required(1);
         const auto result = RunList(service, {"piles", "-A", "--pile", "dc2", "--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(result.Code, EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(result.Text,
                                  "Pile,PileState,DatabasesSync,DatabasesSyncing,DatabasesPending,"
-                                 "DatabasesStatusUnavailable,DatabasesNotApplicable,Operation,LastError\n"
-                                 "dc2,SYNCHRONIZED,1/3,1,1,0,0,,\n");
+                                 "DatabasesStatusUnavailable,DatabasesNotApplicable,CurrentOperation,LastError,"
+                                 "PileNamePresent,ClusterUnattributedStoragePools,Generation\n"
+                                 "dc2,SYNCHRONIZED,1/3,1,1,0,0,,,true,2,118\n");
+        const auto allPiles = RunList(service, {"piles", "-A", "--format", "csv"});
+        UNIT_ASSERT_VALUES_EQUAL(allPiles.Code, EXIT_SUCCESS);
+        UNIT_ASSERT_STRING_CONTAINS(allPiles.Text, ",,0/1,0,0,0,1,,,false,2,118\n");
     }
 
     Y_UNIT_TEST(PileOperationAndErrorStayInRow) {
@@ -222,11 +233,12 @@ Y_UNIT_TEST_SUITE(BridgeList) {
         operation->set_pile_name("dc2");
         operation->set_kind(Ydb::Bridge::PendingPileOperation::ADD);
         operation->set_error_reason("disk, unavailable");
-        const auto result = RunList(service, {"piles", "--format", "csv"});
+        const auto result = RunList(service,
+                                    {"piles", "--format", "csv", "--columns", "Pile,PileState,DatabasesSync,CurrentOperation,LastError"});
         UNIT_ASSERT_VALUES_EQUAL(result.Text,
-                                 "Pile,PileState,DatabasesSync,Operation,LastError\n"
+                                 "Pile,PileState,DatabasesSync,CurrentOperation,LastError\n"
                                  "dc1,PRIMARY,1/3,,\n"
-                                 "dc2,NOT_PROVISIONED,,provision-pile (in_progress),\"disk, unavailable\"\n");
+                                 "dc2,NOT_PROVISIONED,,provision-pile,\"disk, unavailable\"\n");
     }
 
     Y_UNIT_TEST(RollbackAndGenerationFollowTable) {
@@ -244,17 +256,40 @@ Y_UNIT_TEST_SUITE(BridgeList) {
     Y_UNIT_TEST(GenerationMismatchDoesNotShowStaleCounts) {
         TBridgeListService service;
         service.Summary.set_cluster_state_generation(117);
-        const auto result = RunList(service, {"piles", "--format", "csv"});
+        const auto result = RunList(service,
+                                    {"piles", "--format", "csv", "--columns", "Pile,PileState,DatabasesSync,CurrentOperation,LastError"});
         UNIT_ASSERT_VALUES_EQUAL(result.Code, EXIT_FAILURE);
         UNIT_ASSERT_VALUES_EQUAL(result.Text,
-                                 "Pile,PileState,DatabasesSync,Operation,LastError\n"
+                                 "Pile,PileState,DatabasesSync,CurrentOperation,LastError\n"
                                  "dc1,PRIMARY,,,\ndc2,SYNCHRONIZED,,,\n");
     }
 
-    Y_UNIT_TEST(UnavailableSummaryFails) {
+    Y_UNIT_TEST(DefaultPileSummaryRequiresAuthorizationInAllFormats) {
         TBridgeListService service;
-        service.SummaryStatus = Ydb::StatusIds::UNAVAILABLE;
-        UNIT_ASSERT_VALUES_EQUAL(RunList(service, {}).Code, EXIT_FAILURE);
+        service.SummaryStatus = Ydb::StatusIds::UNAUTHORIZED;
+        service.Cluster.mutable_pile_states(1)->set_state(Ydb::Bridge::PileState::INACTIVE);
+
+        const auto json = RunList(service, {"--format", "json"});
+        UNIT_ASSERT_VALUES_EQUAL(json.Code, EXIT_FAILURE);
+        UNIT_ASSERT_STRING_CONTAINS(json.Text, "NOT_PROVISIONED");
+        UNIT_ASSERT_STRING_CONTAINS(json.Text, "incomplete_reason");
+        UNIT_ASSERT_STRING_CONTAINS(json.Text, "Storage diagnostics require administrator privileges");
+        UNIT_ASSERT(!json.Text.Contains("synchronization_summary"));
+        const auto csv = RunList(service, {"--format", "csv"});
+        UNIT_ASSERT_VALUES_EQUAL(csv.Code, EXIT_FAILURE);
+        UNIT_ASSERT_VALUES_EQUAL(csv.Text,
+                                 "Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation\n"
+                                 "dc1,PRIMARY,,,,118\ndc2,NOT_PROVISIONED,,,,118\n");
+
+        const auto pretty = RunList(service, {});
+        UNIT_ASSERT_VALUES_EQUAL(pretty.Code, EXIT_FAILURE);
+        UNIT_ASSERT_STRING_CONTAINS(pretty.Text, "NOT_PROVISIONED");
+        UNIT_ASSERT(!pretty.Text.Contains("1/3"));
+        UNIT_ASSERT_VALUES_EQUAL(service.SummaryCalls.load(), 3);
+
+        const auto stateOnly = RunList(service, {"piles", "--columns", "Pile,PileState"});
+        UNIT_ASSERT_VALUES_EQUAL(stateOnly.Code, EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(service.SummaryCalls.load(), 3);
     }
 
     Y_UNIT_TEST(NonBridgedClusterWithPreparedConfiguration) {
@@ -271,7 +306,8 @@ Y_UNIT_TEST_SUITE(BridgeList) {
 
     Y_UNIT_TEST(DatabaseConnectionIsNotAFilter) {
         TBridgeListService service;
-        const auto result = RunList(service, {"databases", "--format", "csv"});
+        const auto result = RunList(service,
+                                    {"databases", "--format", "csv", "--columns", "Database,Mode,Pile,DataSync,GroupsSync,LastError"});
         UNIT_ASSERT_VALUES_EQUAL(result.Text,
                                  "Database,Mode,Pile,DataSync,GroupsSync,LastError\n"
                                  "/Root/db1,bridged,dc2,SYNCING,1/2,VDisk unavailable\n");
@@ -315,18 +351,18 @@ Y_UNIT_TEST_SUITE(BridgeList) {
     Y_UNIT_TEST(NotApplicableAndUnavailableStatusLabels) {
         TBridgeListService service;
         service.Groups.mutable_groups(0)->set_sync_status(Ydb::Bridge::NOT_REQUIRED);
-        auto result = RunList(service, {"groups", "--format", "csv"});
+        auto result = RunList(service, {"groups", "--format", "csv", "--columns", "DataSync"});
         UNIT_ASSERT_STRING_CONTAINS(result.Text, "NOT_APPLICABLE");
         service.Groups.mutable_groups(0)->set_sync_status(Ydb::Bridge::UNKNOWN);
-        result = RunList(service, {"groups", "--format", "csv"});
+        result = RunList(service, {"groups", "--format", "csv", "--columns", "DataSync"});
         UNIT_ASSERT_STRING_CONTAINS(result.Text, "STATUS_UNAVAILABLE");
         auto* database = service.Databases.mutable_databases(0);
         database->clear_groups();
         database->clear_last_sync_error();
-        result = RunList(service, {"databases", "--format", "csv"});
+        result = RunList(service, {"databases", "--format", "csv", "--columns", "Database,Mode,Pile,DataSync,GroupsSync,LastError"});
         UNIT_ASSERT_STRING_CONTAINS(result.Text, "/Root/db1,bridged,dc2,NOT_APPLICABLE,,\n");
         database->set_storage_mode(Ydb::Bridge::ORDINARY);
-        result = RunList(service, {"databases", "--format", "csv"});
+        result = RunList(service, {"databases", "--format", "csv", "--columns", "Database,Mode,Pile,DataSync,GroupsSync,LastError"});
         UNIT_ASSERT_STRING_CONTAINS(result.Text, "/Root/db1,non-bridged,dc2,NOT_APPLICABLE,,\n");
     }
 

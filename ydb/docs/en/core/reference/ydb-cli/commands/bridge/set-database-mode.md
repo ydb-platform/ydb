@@ -13,7 +13,7 @@ General command syntax:
 ```
 
 - `global options` — [global parameters](../global-options.md) for the CLI;
-- `<mode>` — `bridged` to enable bridge replication or `ordinary` to disable it;
+- `<mode>` — `bridged` to enable bridge replication or `non-bridged` to disable it (`ordinary` is an alias);
 - `<path>` — absolute path of the database to change;
 - `options` — [subcommand parameters](#options).
 
@@ -28,7 +28,7 @@ View command help:
 | Name | Description |
 | --- | --- |
 | `--database-path <path>` | Required absolute path of the database to change. It does not change the connection or authentication database set by the global `--database` option. |
-| `--retain-pile <pile>` | Only when switching to `ordinary`: retain parts of all converted groups in the specified pile. For details, see [Choosing retained copies](#retain-pile). |
+| `--retain-pile <pile>` | Only when switching to `non-bridged`: retain parts of all converted groups in the specified pile. For details, see [Choosing retained copies](#retain-pile). |
 
 ## Requirements {#requirements}
 
@@ -36,18 +36,18 @@ View command help:
 - `bridge_config.enable_non_uniform_storage: true` must be set.
 - No pile addition or removal can be in progress.
 - When switching to `bridged`, every existing group must reside within a single pile. Groups spanning several piles cannot be converted directly.
-- `--retain-pile` can be used only with `ordinary`.
-- The pile selected with `--retain-pile` must contain synchronized parts of every group being converted to `ordinary`.
+- `--retain-pile` can be used only with `non-bridged`.
+- The pile selected with `--retain-pile` must contain synchronized parts of every group being converted to `non-bridged`.
 
 For a serverless database, specify its shared database as `--database-path`. The change applies to the shared database and all its serverless databases.
 
-All database pools are switched atomically: if validation fails, no pool mode is changed. After a successful switch to `ordinary`, group parts outside the retained piles are deleted in the background.
+All database pools are switched atomically: if validation fails, no pool mode is changed. After a successful switch to `non-bridged`, group parts outside the retained piles are deleted in the background.
 
 For the complete procedure, see [Switching a database storage mode](../../../../devops/deployment-options/manual/bridge-management.md#database-mode).
 
 ## Choosing retained copies when switching to ordinary storage {#retain-pile}
 
-Each bridged group has one part in every participating pile. When switching to `ordinary`, one part is selected for each such group; this part is retained and becomes an ordinary group. The other parts are deleted in the background. Pools already using ordinary storage are not changed: the command does not relocate their data to another pile.
+Each bridged group has one part in every participating pile. When switching to `non-bridged`, one part is selected for each such group; this part is retained and becomes an ordinary group. The other parts are deleted in the background. Pools already using ordinary storage are not changed: the command does not relocate their data to another pile.
 
 With `--retain-pile <pile>`, all converted groups in all database pools retain their parts in the single specified pile. You can select `PRIMARY` or another pile in the `SYNCHRONIZED` state; its role does not change. The selected pile must contain a `SYNCED` part of every group being converted. If this condition is not met for even one group, the command returns an error and no pool's mode changes. Use this option when data placement must be explicit, for example before removing another pile.
 
@@ -66,7 +66,7 @@ Switch database `/Root/db1` to bridged storage:
 Switch database `/Root/db1` to ordinary storage and retain data in `pile-a`:
 
 ```bash
-{{ ydb-cli }} -y admin cluster bridge set-database-mode ordinary --database-path /Root/db1 --retain-pile pile-a
+{{ ydb-cli }} -y admin cluster bridge set-database-mode non-bridged --database-path /Root/db1 --retain-pile pile-a
 ```
 
 ### Verifying the result {#verify}
@@ -76,13 +76,13 @@ Successful completion of the command confirms the atomic mode change of all data
 To view the storage mode and synchronization summary by pile, use [list databases](list.md#databases):
 
 ```bash
-{{ ydb-cli }} admin cluster bridge list databases --database-path /Root/db1 --detailed
+{{ ydb-cli }} admin cluster bridge list databases --database-path /Root/db1 -A
 ```
 
 To inspect individual group parts, use [list groups](list.md#groups):
 
 ```bash
-{{ ydb-cli }} admin cluster bridge list groups --database-path /Root/db1 --detailed
+{{ ydb-cli }} admin cluster bridge list groups --database-path /Root/db1 -A
 ```
 
-Use `--not-synced` instead of `--detailed` to show only incomplete synchronization. After switching to ordinary storage, `NOT_REQUIRED` confirms the mode and retained placement, not deletion of redundant physical groups. For verification criteria and the physical-group cleanup check, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
+Use `--not-synced` instead of `-A` to show only incomplete synchronization. After switching to ordinary storage, `NOT_APPLICABLE` confirms the mode and retained placement, not deletion of redundant physical groups. For verification criteria and the physical-group cleanup check, see [Verifying a database mode change](../../../../devops/deployment-options/manual/bridge-management.md#verify-database-mode).

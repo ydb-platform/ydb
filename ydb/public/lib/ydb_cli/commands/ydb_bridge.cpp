@@ -74,10 +74,11 @@ void TCommandBridgeSetDatabaseMode::Config(TConfig& config) {
     config.SetFreeArgsNum(1);
     SetFreeArgTitle(0, "<mode>", "bridged: enable bridge replication across all provisioned piles; "
         "data synchronization continues in the background.\n"
-        "non-bridged: disable bridge replication; redundant copies are deleted in the background.");
+        "non-bridged (alias: ordinary): disable bridge replication; redundant copies are deleted in the background.");
     config.Opts->GetOpts().GetFreeArgSpec(0)
         .Completer(NLastGetopt::NComp::Choice({{"bridged", "Enable bridge replication"},
-                                             {"non-bridged", "Disable bridge replication"}}));
+                                             {"non-bridged", "Disable bridge replication"},
+                                             {"ordinary", "Alias for non-bridged"}}));
     config.Opts->AddLongOption("database-path", "Absolute path of the database to change. "
             "The global --database option selects the connection database.")
         .Required().RequiredArgument("PATH").StoreResult(&DatabasePath);
@@ -89,7 +90,7 @@ void TCommandBridgeSetDatabaseMode::Config(TConfig& config) {
 void TCommandBridgeSetDatabaseMode::Parse(TConfig& config) {
     TYdbCommand::Parse(config);
     const auto mode = config.ParseResult->GetFreeArgs()[0];
-    if (mode != "bridged" && mode != "non-bridged") {
+    if (mode != "bridged" && mode != "non-bridged" && mode != "ordinary") {
         throw TMisuseException() << "Invalid mode \"" << mode << "\". Use bridged or non-bridged.";
     }
     Bridged = mode == "bridged";

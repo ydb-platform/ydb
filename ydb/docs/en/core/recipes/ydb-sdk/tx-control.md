@@ -769,7 +769,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - userver
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -804,7 +804,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - database/sql
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -833,7 +833,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - JDBC
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -877,7 +877,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - SQLAlchemy
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -908,25 +908,25 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - Entity Framework
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   - linq2db
 
-    Example pending.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
 - JavaScript
 
-  Example pending.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Rust
 
-  Example pending.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - PHP
 
-  Example pending.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
 

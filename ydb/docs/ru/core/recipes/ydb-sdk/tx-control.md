@@ -770,7 +770,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - userver
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -805,7 +805,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - database/sql
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -834,7 +834,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - JDBC
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -878,7 +878,7 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - SQLAlchemy
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
@@ -909,25 +909,25 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
   - Entity Framework
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   - linq2db
 
-    Пример готовится.
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
   {% endlist %}
 
 - JavaScript
 
-  Пример готовится.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - Rust
 
-  Пример готовится.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 - PHP
 
-  Пример готовится.
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
 

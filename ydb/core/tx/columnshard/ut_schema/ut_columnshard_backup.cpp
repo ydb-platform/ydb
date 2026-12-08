@@ -148,12 +148,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -220,9 +217,7 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         NKikimrTxColumnShard::TBackupTxBody txBody;
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(planStep.Val());
-        backupTask.SetSnapshotTxId(txId);
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -323,12 +318,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -410,12 +402,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -484,12 +473,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -549,12 +535,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("test_table");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -627,12 +610,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
         }
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("complex_table");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -721,12 +701,9 @@ Y_UNIT_TEST_SUITE(BackupWithRestart) {
 
         // Create backup transaction
         NKikimrTxColumnShard::TBackupTxBody txBody;
-        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("test_table");
-        backupTask.SetTableId(tableId);
-        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 

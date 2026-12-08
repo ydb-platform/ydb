@@ -528,6 +528,9 @@ ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId = TTestTxConfig::
 // nullopt when the counter row does not exist
 std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId);
 
+void CreateBackupCopy(
+    TTestBasicRuntime& runtime, TActorId& sender, ui64 sourceTableId, ui64 copyTableId, ui64 txId, NKikimrSchemeOp::TBackupTask& backupTask);
+
 void VerifyNoBackupOrRestoreArtifacts(
     TTestBasicRuntime& runtime, const NYDBTest::NColumnShard::TController* csController, ui64 tabletId = TTestTxConfig::TxTablet0);
 

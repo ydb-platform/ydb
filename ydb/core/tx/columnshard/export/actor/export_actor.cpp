@@ -391,8 +391,6 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TActor::BuildRequestInitiator
         TSerializedTableRange(TSerializedCellVec::Serialize(*cursor.GetLastKey()), {}, false, false).Serialize(*newRange);
     }
 
-    ev->Record.MutableSnapshot()->SetStep(backupTask.GetSnapshotStep());
-    ev->Record.MutableSnapshot()->SetTxId(backupTask.GetSnapshotTxId());
     ev->Record.SetScanId(tablePathId.GetRawValue());
     const auto txId = ExportSession->GetTxId();
     YDB_LOG_VERIFY(txId,

@@ -734,6 +734,14 @@ ui64 CountBackgroundSessionsRows(TTestBasicRuntime& runtime, ui64 tabletId) {
     return NClient::TValue::Create(result)[0]["List"].Size();
 }
 
+void CreateBackupCopy(
+    TTestBasicRuntime& runtime, TActorId& sender, ui64 sourceTableId, ui64 copyTableId, ui64 txId, NKikimrSchemeOp::TBackupTask& backupTask) {
+    const auto step = SetupSchema(runtime, sender, TTestSchema::CopyTableTxBody(sourceTableId, copyTableId, 1), txId);
+    backupTask.SetTableId(copyTableId);
+    backupTask.SetSnapshotStep(step.Val());
+    backupTask.SetSnapshotTxId(txId);
+}
+
 void VerifyNoBackupOrRestoreArtifacts(TTestBasicRuntime& runtime, const NYDBTest::NColumnShard::TController* csController, ui64 tabletId) {
     UNIT_ASSERT(csController);
     UNIT_ASSERT_VALUES_EQUAL(NColumnShard::TBackupTransactionOperator::GetCounter().Val(), 0);

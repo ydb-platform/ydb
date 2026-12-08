@@ -76,6 +76,7 @@ private:
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev);
     void HandleRediscovery(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+        DiscoveryPollStart.reset();
         if (DiscoveryCacheActorID) {
             TActivationContext::Send(ev->Forward(DiscoveryCacheActorID));
         } else {
@@ -152,7 +153,10 @@ private:
         if (request.AllowLongPolling && !request.PollStart && !proto.snapshot_hash().empty()) {
             request.AllowLongPolling = IsDiscoveryLongPollingEnabled() && request.GetEndpointId().empty() && proto.service().empty();
             if (request.AllowLongPolling) {
-                request.PollStart = NDiscovery::BeginDiscoveryPoll(DiscoveryCacheActorID);
+                if (!DiscoveryPollStart) {
+                    DiscoveryPollStart = NDiscovery::BeginDiscoveryPoll(DiscoveryCacheActorID);
+                }
+                request.PollStart = DiscoveryPollStart;
             }
         }
         PreHandle(event, ctx);
@@ -374,6 +378,7 @@ private:
     THashSet<TSubDomainKey> SubDomainKeys;
     bool AllowYdbRequestsWithoutDatabase = true;
     std::atomic<ui64> ChannelBufferSize;
+    std::shared_ptr<NDiscovery::TDiscoveryPollStart> DiscoveryPollStart;
     TActorId SchemeCache;
     bool DynamicNode = false;
     TString RootDatabase;

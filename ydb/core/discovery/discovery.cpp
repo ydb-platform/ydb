@@ -320,6 +320,7 @@ namespace NDiscoveryPrivate {
             const TString Database;
             bool ReturnSerializedMessage = true;
             TPendingPoll Poll;
+            std::shared_ptr<NDiscovery::TDiscoveryPollStart> Start;
 
             TEvRequest(const TString& db, bool returnSerializedMessage, TPendingPoll poll)
                 : Database(db)
@@ -351,6 +352,7 @@ namespace NDiscoveryPrivate {
             ui64 Cookie;
             bool ReturnSerializedMessage;
             TPendingPoll Poll;
+            bool PrefetchOnly;
             std::shared_ptr<TDatabasePolls> DatabasePolls;
             ui64 StartGeneration = 0;
 
@@ -359,12 +361,12 @@ namespace NDiscoveryPrivate {
                 , Cookie(ev->Cookie)
                 , ReturnSerializedMessage(ev->Get()->ReturnSerializedMessage)
                 , Poll(std::move(ev->Get()->Poll))
+                , PrefetchOnly(ReturnSerializedMessage && Poll && !ev->Get()->Start)
             {
                 const auto poll = Poll ? Poll->lock() : nullptr;
-                if (ReturnSerializedMessage && poll && poll->DatabaseId) {
+                if (ev->Get()->Start && poll && poll->DatabaseId) {
                     DatabasePolls = cache.GetDatabasePolls(poll->DatabaseId);
-                    StartGeneration = *poll->Start->Generation;
-                    poll->Start->Generation.reset();
+                    StartGeneration = *ev->Get()->Start->Generation;
                 }
             }
 
@@ -412,7 +414,9 @@ namespace NDiscoveryPrivate {
 
         void Request(const TString& database, TWaiter&& waiter) {
             auto it = Request(database);
-            it->second.push_back(std::move(waiter));
+            if (!waiter.PrefetchOnly) {
+                it->second.push_back(std::move(waiter));
+            }
         }
 
         bool LongPolling() const {
@@ -639,6 +643,9 @@ namespace NDiscoveryPrivate {
                 }
             }
 
+            if (waiter.PrefetchOnly) {
+                return;
+            }
             const bool longPolling = LongPolling();
             if ((*cachedData)->BridgeInfo != BridgeInfo || (*cachedData)->LongPollingEnabled != longPolling) {
                 // A pile can stop serving requests without changing its endpoint-board entries.
@@ -956,11 +963,14 @@ public:
         const auto reqPath = MakeLookupPath(database);
 
         NDiscoveryPrivate::TPendingPoll pending;
+        auto start = IsLongPoll() && SchemeCacheResponse ? std::move(Poll.Start) : nullptr;
         if (!Poll.SnapshotHash.empty()) {
             ActivePoll = std::make_shared<const NDiscovery::TDiscoveryPoll>(Poll);
             pending = ActivePoll;
         }
-        Send(CacheId, new NDiscoveryPrivate::TEvPrivate::TEvRequest(reqPath, ReturnSerializedMessage, std::move(pending)), 0, ++LookupCookie);
+        auto request = MakeHolder<NDiscoveryPrivate::TEvPrivate::TEvRequest>(reqPath, ReturnSerializedMessage, std::move(pending));
+        request->Start = std::move(start);
+        Send(CacheId, request.Release(), 0, ++LookupCookie);
         LookupResponse.Reset();
     }
 

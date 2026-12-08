@@ -7,7 +7,7 @@ import "ydb/public/api/protos/draft/ydb_database_management.proto";
 
 service DatabaseManagementService {
     // On each target node, add database_management to the gRPC listener's services_enabled.
-    // Call one enabled listener once per node with x-ydb-database and a gRPC deadline.
+    // Call one enabled listener once per node with x-ydb-database. Set a gRPC deadline to bound the wait.
     // ListEndpoints can wait on a matching hash when enable_discovery_long_polling and
     // enable_subscriptions_in_discovery are enabled. This call releases those polls on the receiving node.
     // SUCCESS acknowledges the local reset, including when there are no pending polls.

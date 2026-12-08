@@ -3204,6 +3204,7 @@ public:
         , Callbacks(args.Callback)
         , Counters(counters)
         , Alloc(args.Alloc)
+        , EnableStreamingQueriesCounters(AppData()->FeatureFlags.GetEnableStreamingQueriesCounters())
         , TableId(
             Settings.GetTable().GetOwnerId(),
             Settings.GetTable().GetTableId(),
@@ -3213,18 +3214,18 @@ public:
     {
         EgressStats.Level = args.StatsLevel;
 
-        if (AppData()->FeatureFlags.GetEnableStreamingQueriesCounters()) {
+        if (EnableStreamingQueriesCounters) {
+            SinkCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             if (const auto it = args.TaskParams.find("query_path"); it != args.TaskParams.end() && !it->second.empty()) {
                 QueryPath = it->second;
                 SinkCounters = Counters->GetKqpCounters()
                     ->GetSubgroup("subsystem", "DqSinkTracker")
                     ->GetSubgroup("sink", "TableSink");
             }
+            const auto queryCounters = QueryPath.empty() ? SinkCounters : SinkCounters->GetSubgroup("path", QueryPath);
+            InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
+            EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
         }
-
-        const auto queryCounters = QueryPath.empty() ? SinkCounters : SinkCounters->GetSubgroup("path", QueryPath);
-        InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
-        EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
 
         TVector<NKikimrKqp::TKqpColumnMetadataProto> columnsMetadata(
             Settings.GetColumns().begin(),
@@ -3319,7 +3320,9 @@ public:
 
 private:
     virtual ~TKqpDirectWriteActor() {
-        SinkCounters->RemoveSubgroup("path", QueryPath);
+        if (EnableStreamingQueriesCounters) {
+            SinkCounters->RemoveSubgroup("path", QueryPath);
+        }
     }
 
     void CommitState(const NYql::NDqProto::TCheckpoint& checkpoint) final {
@@ -3419,7 +3422,9 @@ private:
                     WriteTableActor->Write(WriteToken, std::move(data));
                 } else if (std::holds_alternative<NYql::NDqProto::TCheckpoint>(variant)) {
                     CheckpointInProgress = std::get<NYql::NDqProto::TCheckpoint>(std::move(variant));
-                    InFlyCheckpoints->Inc();
+                    if (EnableStreamingQueriesCounters) {
+                        InFlyCheckpoints->Inc();
+                    }
                     WriteTableActor->FlushBuffers();
                     if (WriteTableActor->IsEmpty()) {
                         DoCheckpoint();
@@ -3511,7 +3516,9 @@ private:
 
     void PassAway() override {
         if (CheckpointInProgress) {
-            InFlyCheckpoints->Dec();
+            if (EnableStreamingQueriesCounters) {
+                InFlyCheckpoints->Dec();
+            }
             CheckpointInProgress = std::nullopt;
         }
         if (WriteTableActor) {
@@ -3541,7 +3548,9 @@ private:
 
     void OnMessageAcknowledged(TKqpTableWriteActor&, ui64,
             const IShardedWriteController::TMessageAcknowledgedResult& result) override {
-        EgressDataRate->Add(result.DataSize);
+        if (EnableStreamingQueriesCounters) {
+            EgressDataRate->Add(result.DataSize);
+        }
         EgressStats.Bytes += result.DataSize;
         EgressStats.Chunks++;
         EgressStats.Splits++;
@@ -3569,7 +3578,9 @@ private:
         YQL_ENSURE(CheckpointInProgress);
         Callbacks->OnAsyncOutputStateSaved({}, OutputIndex, *CheckpointInProgress);
         CheckpointInProgress = std::nullopt;
-        InFlyCheckpoints->Dec();
+        if (EnableStreamingQueriesCounters) {
+            InFlyCheckpoints->Dec();
+        }
     }
 
     TString LogPrefix;
@@ -3582,7 +3593,8 @@ private:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     IDataBatcherPtr Batcher;
 
-    NMonitoring::TDynamicCounterPtr SinkCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    const bool EnableStreamingQueriesCounters;
+    NMonitoring::TDynamicCounterPtr SinkCounters;
     TString QueryPath;
     NMonitoring::TDynamicCounters::TCounterPtr InFlyCheckpoints;
     NMonitoring::TDynamicCounters::TCounterPtr EgressDataRate;

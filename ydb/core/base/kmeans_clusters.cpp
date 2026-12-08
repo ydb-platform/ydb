@@ -440,6 +440,9 @@ public:
         Y_ENSURE(Mode == EClustersMode::Accumulate, "Assignment-only clusters cannot accumulate vectors");
         auto& aggregate = NextClusters.at(pos);
         Y_ENSURE(IsExpectedFormat(embedding));
+        if (weight == 0) {
+            return;
+        }
         if (aggregate.empty()) {
             aggregate.resize(Dimensions, 0);
         }

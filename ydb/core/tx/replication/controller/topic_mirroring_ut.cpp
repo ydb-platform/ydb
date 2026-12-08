@@ -518,6 +518,71 @@ public:
         ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
     }
 
+    void CheckSwitchbackAfterRetirement(bool force) {
+        const auto startSwitchover = [&](TEnv<>& source, TEnv<>& destination, const TString& controller,
+            const TString& sourceTopic, const TString& destinationTopic)
+        {
+            const auto endpoint = "[::1]" + source.GetEndpoint().substr(source.GetEndpoint().rfind(':'));
+            AdminExec(destination, Sprintf(R"(CREATE ASYNC REPLICATION `%s` FOR `%s` AS `%s`
+                WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                    CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)",
+                controller.c_str(), sourceTopic.c_str(), destinationTopic.c_str(), endpoint.c_str()));
+        };
+        const auto checkData = [&](const TVector<TString>& payloads, ui64 commit) {
+            Wait([&] {
+                const auto source = GetOffsets(Source, SourceTopic, Consumer);
+                const auto destination = GetOffsets(Destination, DestinationTopic, Consumer);
+                return source.End == payloads.size() && destination.End == payloads.size()
+                    && source.Committed == commit && destination.Committed == commit;
+            });
+            ReadBack(Source, SourceTopic, payloads, 0, nullptr);
+            ReadBack(Destination, DestinationTopic, payloads, 0, nullptr);
+        };
+
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        WaitForDone();
+        startSwitchover(Destination, Source, "/Root/reverse", DestinationTopic, SourceTopic);
+        Wait([&] {
+            return Source.GetDescription(SourceTopic).GetPathDescription().GetPersQueueGroup()
+                .GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "reverse topic mirror to attach");
+        WriteDestination({"after-switchover"});
+        const auto destinationCommit = CommitDestinationConsumerOffset(1);
+        UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
+        checkData({"first", "after-switchover"}, 1);
+
+        AdminExec(Destination, force ? "DROP ASYNC REPLICATION `/Root/replication` FORCE;"
+                                     : "DROP ASYNC REPLICATION `/Root/replication`;");
+        Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        AdminExec(Source, "ALTER ASYNC REPLICATION `/Root/reverse` SET (STATE = 'DONE');");
+        Wait([&] {
+            return Source.GetDescription("/Root/reverse")
+                .GetPathDescription().GetReplicationDescription().GetState().HasDone();
+        }, "reverse controller to reach DONE");
+        startSwitchover(Source, Destination, "/Root/switchback", SourceTopic, DestinationTopic);
+        if (force) {
+            Wait([&] {
+                const auto state = Destination.GetDescription("/Root/switchback")
+                    .GetPathDescription().GetReplicationDescription().GetState();
+                if (!state.HasError()) {
+                    return false;
+                }
+                UNIT_ASSERT_STRING_CONTAINS(state.GetError().ShortDebugString(),
+                    "Topic already has a replication consumer");
+                return true;
+            }, "switchback to reject the retained source consumer");
+            return;
+        }
+
+        Wait([&] { return Config().GetPartitionConfig().HasMirrorFrom(); }, "switchback topic mirror to attach");
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(true);
+        Write({"after-switchback"});
+        const auto sourceCommit = CommitSourceConsumerOffset(2);
+        UNIT_ASSERT_C(sourceCommit.IsSuccess(), sourceCommit.GetIssues().ToString());
+        checkData({"first", "after-switchover", "after-switchback"}, 2);
+    }
+
     void WriteAndReadBack(const TString& payload, ui64 offset) {
         Write({payload});
         ReadBack({payload}, offset);
@@ -929,6 +994,12 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirroringFixture test("[::1]");
         test.ReplicateFirstMessage();
         test.CheckReverseSwitchover();
+    }
+
+    Y_UNIT_TEST_TWIN(SwitchbackAfterControllerRetirement, Force) {
+        TTopicMirroringFixture test("[::1]");
+        test.ReplicateFirstMessage();
+        test.CheckSwitchbackAfterRetirement(Force);
     }
 
     Y_UNIT_TEST(TopicFailoverAcrossPartitions) {

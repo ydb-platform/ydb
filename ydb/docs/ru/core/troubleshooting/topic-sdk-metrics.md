@@ -10,7 +10,7 @@
 
 ## Reader читает медленно {#reader-slow}
 
-1. Проверьте отставание на сервере по метрике [`topic.partition.read.lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions). Если значение равно `0`, непрочитанных сообщений на сервере нет. Если оно растёт, Reader отстаёт — перейдите к метрикам SDK.
+1. Проверьте отставание на сервере по метрике [`topic.partition.lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions). Если значение равно `0`, непрочитанных сообщений на сервере нет. Если оно растёт, Reader отстаёт — перейдите к метрикам SDK.
 1. Проверьте `rate(delivered.messages)` — скорость, с которой SDK отдаёт сообщения приложению.
 1. Проверьте `local_buffer.messages` и `local_buffer.message_age.max`. Если в буфере есть сообщения и их возраст растёт, данные задерживаются между приёмом SDK и выдачей приложению. Проверьте, как приложение вызывает чтение, и работу декомпрессии. Если возраст не растёт, буфер движется.
 1. Сравните `rate(received.messages)`, просуммированный по топикам, с `rate(received.bytes)`:

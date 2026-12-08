@@ -47,36 +47,28 @@ std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
 }
 
 void TReaderMetrics::TTopic::StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
-    TTopic* replacedTopic, std::uint64_t replacedId) noexcept
+    std::optional<std::uint64_t> replacedId) noexcept
 {
-    if (replacedTopic && replacedTopic != this) {
-        replacedTopic->RemovePartitionAssignment(replacedId);
-    }
-    if (!Owner.GaugeRegistry) {
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
         return;
+    }
+    TPartitionOffsets offsets;
+    if (committedOffset >= 0) {
+        offsets.RequestedEnd = static_cast<std::uint64_t>(committedOffset);
+        offsets.Acknowledged = offsets.RequestedEnd;
     }
     bool activityChanged = false;
     {
         std::lock_guard guard(AssignmentLock);
-        if (replacedTopic == this) {
-            RemovePartitionAssignmentLocked(replacedId);
+        if (replacedId) {
+            RemovePartitionAssignmentLocked(*replacedId);
         }
         try {
-            TPartitionOffsets offsets;
-            if (committedOffset >= 0) {
-                offsets.RequestedEnd = static_cast<std::uint64_t>(committedOffset);
-                offsets.Acknowledged = offsets.RequestedEnd;
-            }
-            const auto lag = PartitionLags.insert(0);
-            bool inserted = false;
-            try {
-                inserted = PartitionOffsets.try_emplace(incarnationId, offsets).second;
-            } catch (...) {
-            }
-            if (!inserted) {
-                PartitionLags.erase(lag);
+            if (PartitionOffsets.try_emplace(incarnationId, offsets).second) {
+                PartitionLags.insert(0); // a new assignment has no lag
             }
         } catch (...) {
+            PartitionOffsets.erase(incarnationId); // out of memory: this partition session is not counted
         }
         activityChanged = PublishLocked();
     }
@@ -101,7 +93,8 @@ void TReaderMetrics::TTopic::ClearPartitionAssignments() noexcept {
 bool TReaderMetrics::TTopic::PublishLocked() noexcept {
     const bool wasActive = Snapshot->Count.load(std::memory_order_relaxed) != 0;
     Snapshot->Lag.store(PartitionLags.empty() ? 0 : *PartitionLags.rbegin(), std::memory_order_relaxed);
-    Snapshot->Count.store(PartitionOffsets.size(), std::memory_order_release);
+    // seq_cst, as Dirty: the hook stores Count and then reads Dirty, the pass clears Dirty and then reads Count.
+    Snapshot->Count.store(PartitionOffsets.size());
     return wasActive == PartitionOffsets.empty();
 }
 
@@ -122,7 +115,7 @@ void TReaderMetrics::TTopic::UpdateCommitOffsetLagMaxAcknowledged(
 void TReaderMetrics::TTopic::UpdatePartitionOffsets(std::uint64_t incarnationId,
     std::optional<std::uint64_t> requested, std::optional<std::uint64_t> acknowledged) noexcept
 {
-    if (!Owner.GaugeRegistry) {
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
         return;
     }
     std::lock_guard guard(AssignmentLock);
@@ -139,13 +132,13 @@ void TReaderMetrics::TTopic::UpdatePartitionOffsets(std::uint64_t incarnationId,
             auto node = PartitionLags.extract(PartitionLags.find(previousLag));
             node.value() = lag;
             PartitionLags.insert(std::move(node));
+            PublishLocked(); // the lag alone never changes whether the topic is active
         }
     }
-    PublishLocked(); // the lag alone never changes whether the topic is active
 }
 
 void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnationId) noexcept {
-    if (!Owner.GaugeRegistry) {
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
         return;
     }
     bool activityChanged = false;
@@ -235,7 +228,7 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
 }
 
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
-    if (!GaugeRegistry) {
+    if (!GaugeRegistry || GaugesRefused.load(std::memory_order_relaxed)) {
         return;
     }
     std::lock_guard guard(TopicsLock);
@@ -276,7 +269,7 @@ TReaderMetrics::EPass TReaderMetrics::Export(size_t budget) {
         try {
             done = node.Export(budget, final);
         } catch (...) {
-            // The node keeps what it has not published.
+            node.MarkDirty(); // it keeps what it has not published; a failure goes to the next cycle, like a refusal
         }
         if (!done && !node.Dirty.exchange(true)) {
             if (budget) {
@@ -320,7 +313,7 @@ bool TReaderMetrics::TTopic::Export(size_t& budget, bool final) {
     }
     if (Owner.GaugeRegistry) {
         // A final visit drops both handles, whether the topic is active or not.
-        const bool active = !final && Snapshot->Count.load(std::memory_order_acquire) != 0;
+        const bool active = !final && Snapshot->Count.load() != 0;
         done = ExportGauge(CountGauge, active, false, NObs::MetricName::kTopicReaderPartitionSessionCount,
             NObs::MetricDescription::kTopicReaderPartitionSessionCount, NObs::MetricUnit::kSession, budget) && done;
         done = ExportGauge(LagGauge, active, true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
@@ -340,7 +333,7 @@ void TReaderMetrics::TTopic::Release() noexcept {
 bool TReaderMetrics::TTopic::ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active, bool lag,
     std::string_view name, std::string_view description, std::string_view unit, size_t& budget)
 {
-    if (active == static_cast<bool>(gauge) || (active && Owner.GaugesRefused)) {
+    if (active == static_cast<bool>(gauge) || (active && Owner.GaugesRefused.load(std::memory_order_relaxed))) {
         return true;
     }
     if (!budget) {
@@ -361,9 +354,10 @@ bool TReaderMetrics::TTopic::ExportGauge(std::shared_ptr<NMetrics::IObservableGa
                 return static_cast<double>(lag ? snapshot->Lag.load(std::memory_order_relaxed) : count);
             }, Labels, std::string(description), std::string(unit));
     } catch (...) {
-        return false; // transient: retried next cycle
+        MarkDirty(); // transient: the node is visited next cycle
+        return false;
     }
-    Owner.GaugesRefused = !gauge; // null: the registry cannot observe gauges
+    Owner.GaugesRefused.store(!gauge, std::memory_order_relaxed); // null: the registry cannot observe gauges
     return true;
 }
 
@@ -385,8 +379,10 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         } catch (...) {
             if (final) {
                 counter.Pending.store(0); // never published, and no later pass will retry
+            } else {
+                MarkDirty(); // transient: the delta stays pending; the node is visited next cycle
             }
-            return final; // transient: the delta stays pending for the next cycle
+            return final;
         }
     }
     if (counter.Refused) {

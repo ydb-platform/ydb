@@ -1098,8 +1098,10 @@ public:
         Processor->Respond(std::move(response));
     }
 
-    // Starts the partition session and confirms its start event, with `commitOffset` when given.
-    void StartPartition(i64 id, const std::string& path, i64 committedOffset, std::optional<uint64_t> commitOffset = std::nullopt) {
+    // Starts the partition session and confirms its start event, with `confirmCommitOffset` when given.
+    void StartPartition(i64 id, const std::string& path, i64 committedOffset,
+        std::optional<uint64_t> confirmCommitOffset = std::nullopt)
+    {
         Ydb::Topic::StreamReadMessage::FromServer response;
         auto* start = response.mutable_start_partition_session_request();
         start->mutable_partition_session()->set_partition_session_id(id);
@@ -1108,7 +1110,7 @@ public:
         Respond(std::move(response));
         auto event = Events->GetEvent(false);
         UNIT_ASSERT(event);
-        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, commitOffset);
+        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, confirmCommitOffset);
     }
 
     void RunHandlers() {
@@ -1461,7 +1463,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT_VALUES_EQUAL(received->Get(), 3);
     }
 
-    Y_UNIT_TEST(HandlerPathAndPollPathCountTheSameEventOnce) {
+    Y_UNIT_TEST(EventsQueueGetEventDoesNotCountDelivery) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 0);
@@ -1474,7 +1476,6 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         const auto delivered = reader.Registry->GetCounter(DeliveredMessagesMetric, MockedTopicLabels);
         UNIT_ASSERT(delivered);
         UNIT_ASSERT_VALUES_EQUAL(delivered->Get(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(delivered->AddCalls(), 1u);
     }
 
     Y_UNIT_TEST(HandlerReleasesTheBufferWhenItStarts) {

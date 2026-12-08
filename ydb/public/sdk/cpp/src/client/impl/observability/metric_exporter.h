@@ -86,7 +86,9 @@ public:
 
     explicit TMetricExporter(TScope scope = {}, std::chrono::milliseconds interval = std::chrono::seconds(1));
 
-    // Stops the thread if the owner has not. No source exists by now: each one holds the exporter.
+    // The owner calls Stop() before it lets go while sources may exist. The export thread deletes sources
+    // only before Stop() returns, and the caller of Stop() holds a reference, so this never runs on the
+    // export thread. It may run on another thread, in the deleter of a source that outlived the owner.
     ~TMetricExporter();
 
     // Starts the export thread. Once, by the owner. Throws if the thread cannot be created.

@@ -17,6 +17,7 @@
 #include <ydb/core/tablet_flat/flat_table_key_blocks.h>
 
 #include <ydb/library/actors/core/monotonic_provider.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/system/hp_timer.h>
 #include <util/generic/scope.h>
@@ -2744,6 +2745,7 @@ public:
                     << " node# " << Self->SelfId().NodeId()
                     << " state# " << DatashardStateName(Self->State) << ")"
             );
+            Result->Record.MutableStatus()->MutableIssues(0)->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
             return;
         }
 
@@ -4410,13 +4412,16 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         return;
     }
 
-    auto replyWithError = [&] (auto code, const auto& msg) {
+    auto replyWithError = [&] (auto code, const auto& msg, ui32 issueCode = 0) {
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
 
         SetStatusError(
             result->Record,
             code,
             msg);
+        if (issueCode) {
+            result->Record.MutableStatus()->MutableIssues(0)->set_issue_code(issueCode);
+        }
         result->Record.SetReadId(readId.ReadId);
         if (record.HasSampling() && (code == Ydb::StatusIds::OVERLOADED || code == Ydb::StatusIds::NOT_FOUND)) {
             // The request was rejected before creating a reader, so it has no
@@ -4479,7 +4484,8 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         replyWithError(
             Ydb::StatusIds::INTERNAL_ERROR,
             TStringBuilder() << "Request " << readId.ReadId << " rejected, because pipeline is in process of drop"
-                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")");
+                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")",
+            NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
         return;
     }
 

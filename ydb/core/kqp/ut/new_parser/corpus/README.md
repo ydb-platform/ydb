@@ -139,7 +139,7 @@ are not copied.
 ## Controlled frontend import
 
 The imported frontend lives in `ydb/core/kqp/host/new_parser`: default and ANSI
-ANTLR parsers, the owning AST (`TScriptAST`, `TypeSyntax`), name resolution,
+ANTLR parsers, the owning AST (`TScriptAST`, `TTypeSyntax`), name resolution,
 YQL scalar lowering/type annotation and direct RBO lowering. Host integration
 loads metadata and explicitly retries unsupported constructs through the legacy
 frontend. Syntax, name-resolution and type errors remain diagnostics.

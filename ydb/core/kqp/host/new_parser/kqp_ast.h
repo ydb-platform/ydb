@@ -206,9 +206,9 @@ struct TTypeMember;
 // This recursive syntax also represents types not yet accepted by scalar
 // lowering. OptionalDepth preserves repeated suffixes; Parameters retain
 // Decimal arguments as text until the existing YQL type rules validate them.
-struct TypeSyntax {
+struct TTypeSyntax {
     TIdentifier Name;
-    TVector<TypeSyntax> Arguments;
+    TVector<TTypeSyntax> Arguments;
     TVector<TString> Parameters; // For example, Decimal precision and scale.
     ui32 OptionalDepth = 0;
     bool Binding = false; // Name contains a '$'-prefixed type reference.
@@ -218,12 +218,12 @@ struct TypeSyntax {
 
 struct TTypeMember {
     std::optional<TTypeTag> Name; // Absent for positional Variant alternatives.
-    TypeSyntax Type;
+    TTypeSyntax Type;
 };
 
 struct TCast {
     TExpressionPtr Value;
-    TypeSyntax Type;
+    TTypeSyntax Type;
     bool Bitcast = false;
 };
 
@@ -317,14 +317,14 @@ enum class EColumnNullability { Default, Nullable, NotNull };
 struct TSchemaColumn {
     TSourceRange Range;
     TTypeTag Name;
-    TypeSyntax Type;
+    TTypeSyntax Type;
     EColumnNullability Nullability = EColumnNullability::Default;
 };
 
 enum class ESchemaHintKind { Schema, Columns };
 struct TSchemaHint {
     ESchemaHintKind Kind = ESchemaHintKind::Schema;
-    std::variant<TypeSyntax, TVector<TSchemaColumn>> Value;
+    std::variant<TTypeSyntax, TVector<TSchemaColumn>> Value;
 };
 
 struct TWatermarkHint {
@@ -411,7 +411,7 @@ struct TQueryStatement {
 
 struct TDeclareStatement {
     TParameter Name;
-    TypeSyntax Type;
+    TTypeSyntax Type;
 };
 
 enum class EWriteKind { Insert, Upsert, Replace, Update, Delete };

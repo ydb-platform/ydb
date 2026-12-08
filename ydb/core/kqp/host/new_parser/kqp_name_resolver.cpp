@@ -910,7 +910,7 @@ private:
     const TTableLookup& Lookup;
     TResolvedNames Result;
     THashMap<TString, const TParameter*> NamedValues;
-    THashMap<TString, const TypeSyntax*> DeclaredTypes;
+    THashMap<TString, const TTypeSyntax*> DeclaredTypes;
     size_t LambdaDepth = 0;
     THashSet<std::pair<TString, TString>> SeenTables;
     TVector<std::pair<TString, TString>> TableReferences;

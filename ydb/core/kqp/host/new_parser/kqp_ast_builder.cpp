@@ -463,12 +463,12 @@ private:
     // Unwrap grammar scaffolding while preserving recursive type structure.
     // Do not resolve aliases or validate Decimal bounds here; existing YQL type
     // annotation will do that for the subset accepted by expression lowering.
-    TypeSyntax Type(TContext* context) {
+    TTypeSyntax Type(TContext* context) {
         const auto rule = context->getRuleIndex();
         if (rule == P::RuleType_name_or_bind) {
             auto* type = Child(context, P::RuleType_name);
             if (!type) {
-                TypeSyntax result;
+                TTypeSyntax result;
                 result.Name = Identifier(Child(context, P::RuleBind_parameter));
                 result.Binding = true;
                 return result;
@@ -486,7 +486,7 @@ private:
             }
             return result;
         }
-        TypeSyntax result;
+        TTypeSyntax result;
         if (rule == P::RuleType_name_simple || rule == P::RuleType_name_null) {
             result.Name = Identifier(context);
             return result;

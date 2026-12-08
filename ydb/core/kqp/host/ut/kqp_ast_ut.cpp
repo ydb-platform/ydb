@@ -490,15 +490,15 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
             SELECT * FROM t WITH SCHEMA (id Int64 NOT NULL, name String NULL, Int32 AS old, raw $type);
             SELECT * FROM t WITH SCHEMA ();)");
         const auto& hints = Select(*ast).From->Hints;
-        const auto& schema = std::get<TypeSyntax>(std::get<TSchemaHint>(hints[0].Value).Value);
+        const auto& schema = std::get<TTypeSyntax>(std::get<TSchemaHint>(hints[0].Value).Value);
         UNIT_ASSERT_VALUES_EQUAL(schema.Name.Spelling, "Struct");
         UNIT_ASSERT_VALUES_EQUAL(schema.Members.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TIdentifier>(schema.Members[0].Name->Value).Spelling, "id");
         UNIT_ASSERT_VALUES_EQUAL(schema.Members[1].Type.OptionalDepth, 1);
         const auto& columns = std::get<TSchemaHint>(hints[1].Value);
         UNIT_ASSERT(columns.Kind == ESchemaHintKind::Columns);
-        UNIT_ASSERT(std::get<TypeSyntax>(columns.Value).Binding);
-        UNIT_ASSERT_VALUES_EQUAL(std::get<TypeSyntax>(columns.Value).Name.Spelling, "$columns");
+        UNIT_ASSERT(std::get<TTypeSyntax>(columns.Value).Binding);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TTypeSyntax>(columns.Value).Name.Spelling, "$columns");
         UNIT_ASSERT(As<TBinary>(std::get<TWatermarkHint>(hints[2].Value).Expression).Op == EBinaryOp::Subtract);
         const auto& positional = std::get<TVector<TSchemaColumn>>(std::get<TSchemaHint>(Select(*ast, 1).From->Hints[0].Value).Value);
         UNIT_ASSERT_VALUES_EQUAL(positional.size(), 4);
@@ -516,7 +516,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
         auto ast = Parse(R"(SELECT * FROM t WITH SCHEMA Struct<
             a:Variant<Int32, String>, b:Variant<x:Int32, y:$type>,
             c:Tagged<List<Int32>, 'tag'>, d:Enum<red, $blue>, e:Resource<'handle'>>;)");
-        const auto& members = std::get<TypeSyntax>(std::get<TSchemaHint>(Select(*ast).From->Hints[0].Value).Value).Members;
+        const auto& members = std::get<TTypeSyntax>(std::get<TSchemaHint>(Select(*ast).From->Hints[0].Value).Value).Members;
         UNIT_ASSERT_VALUES_EQUAL(members[0].Type.Members.size(), 2);
         UNIT_ASSERT(!members[0].Type.Members[0].Name);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TIdentifier>(members[1].Type.Members[0].Name->Value).Spelling, "x");

@@ -37,7 +37,7 @@ public:
         : Script(script), Bindings(bindings), Ctx(ctx), Settings(settings)
     {}
 
-    TNode TypeExpression(const TypeSyntax& type) { return Type(type); }
+    TNode TypeExpression(const TTypeSyntax& type) { return Type(type); }
 
     TNode Expression(const TExpression& expression) {
         const auto pos = Pos(expression.Range);
@@ -483,7 +483,7 @@ private:
     // Build type expressions rather than assigning type annotations manually.
     // This reuses the existing validation for aliases, Decimal parameters and
     // container nesting through the shared callable type rules.
-    TNode Type(const TypeSyntax& type) {
+    TNode Type(const TTypeSyntax& type) {
         const auto pos = Pos(type.Name.Range);
         if (type.Binding) { Unsupported(type.Name.Range, "bound type expressions"); }
         const auto name = to_lower(Identifier(type.Name));
@@ -669,7 +669,7 @@ TExprNode::TPtr LowerExpression(const TExpression& expression, const TScriptAST&
     }
 }
 
-TExprNode::TPtr LowerType(const TypeSyntax& type, const TScriptAST& script,
+TExprNode::TPtr LowerType(const TTypeSyntax& type, const TScriptAST& script,
     TExprContext& ctx, const TExpressionLoweringSettings& settings)
 {
     try {

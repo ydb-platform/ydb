@@ -115,9 +115,7 @@ bool IsEqual(
     const std::vector<ui32>& oldIndexes,
     TConstArrayRef<NScheme::TTypeInfo> types);
 
-std::vector<TConstArrayRef<TCell>> GetRows(
-    const NKikimr::NKqp::IDataBatchPtr& batch,
-    const size_t offset = 0);
+TRowsRef GetRows(const IDataBatchPtr& batch);
 
 std::vector<TConstArrayRef<TCell>> CutColumns(
     const std::vector<TConstArrayRef<TCell>>& rows, const ui32 columnsCount);

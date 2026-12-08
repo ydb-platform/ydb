@@ -3068,5 +3068,101 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         truncateTableBlocker.Unblock();
         env.TestWaitNotification(runtime, truncateTxId);
     }
+
+    NKikimrSetColumnConstraint::TEvGetResponse DoGetResponse(
+        ui64 setConstraintTxId,
+        TTestActorRuntime& runtime,
+        const TString& root)
+    {
+        auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+            new TEvSetColumnConstraint::TEvGetRequest(root, setConstraintTxId));
+
+        TAutoPtr<IEventHandle> handle;
+        auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvGetResponse>(handle);
+        UNIT_ASSERT(event);
+
+        return event->Record;
+    }
+
+    Y_UNIT_TEST(ShouldCancelSetNotNullWhenTableHasSchemaReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              SchemaChanges: true
+              UserAttributes { Key: "__async_replication" Value: "{}" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const ui64 setConstraintTxId = ++txId;
+        TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            static_cast<int>(response.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED),
+            response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(),
+            "Cannot alter column defaults or NOT NULL on replicated table");
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
+    }
+
+    Y_UNIT_TEST(ShouldCancelSetNotNullWhenColumnIsSerial) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+              TableDescription {
+                  Name: "Table"
+                  Columns { Name: "key"   Type: "Uint64" DefaultFromSequence: "myseq" }
+                  Columns { Name: "value" Type: "Utf8" }
+                  KeyColumnNames: ["key"]
+              }
+              SequenceDescription {
+                  Name: "myseq"
+              }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const ui64 setConstraintTxId = ++txId;
+        TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"key"});
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            static_cast<int>(response.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED),
+            response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(), "Cannot alter serial column 'key'");
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"key", false}});
+    }
 } // Y_UNIT_TEST_SUITE(SetNotNullTest)
 

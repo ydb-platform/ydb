@@ -35,7 +35,7 @@ public:
     // logical messages in its first i blobs; it is set only for data delivered compressed that holds Kafka batches.
     void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
         std::vector<std::uint64_t> blobEnds = {}) noexcept;
-    // Once per handled event or GetEvent(s) call, outside every SDK lock.
+    // Once per handled event or GetEvent(s) call; under at most the partition lock (inline handlers executor).
     template <class TAccumulator>
     void ReleaseDelivered(const TAccumulator& accumulator) noexcept;
     // Decompression thread: a blob of `codec` failed to decompress and is delivered as one message.
@@ -153,13 +153,11 @@ void ReleaseLocalBufferOf(const TStreamPtr& stream, const TAccumulator& accumula
     }
 }
 
-// Handler thread, as the data handler starts. TStream is TPartitionStreamImpl<false>, named by the caller because
-// this header cannot name it.
+// Handler thread, as the handler starts. TStream is TPartitionStreamImpl<false>, named by the caller because this
+// header cannot name it.
 template <class TStream, class TEvent, class TAccumulator>
-void ReleaseLocalBuffer(const TEvent& event, const TAccumulator& accumulator) noexcept {
-    if (const auto& topic = static_cast<const TStream&>(*event.GetPartitionSession()).GetMetricsTopic()) {
-        topic->GetBufferMetrics().ReleaseDelivered(accumulator);
-    }
+void ReleaseHandledBuffer(const TEvent& event, const TAccumulator& accumulator) noexcept {
+    ReleaseLocalBufferOf(&static_cast<const TStream&>(*event.GetPartitionSession()), accumulator);
 }
 
 // GetEvent and GetEvents, after the events queue lock is released. Every partition stream of one events queue

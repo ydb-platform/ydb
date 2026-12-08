@@ -199,13 +199,6 @@ public:
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
 
-    // Reader threads, under the session lock.
-    void ResetPartitionAssignments() noexcept;
-
-    TReaderBufferMetrics& GetBufferMetrics() noexcept {
-        return *Buffer;
-    }
-
     // Session lock. Direct Read: the control session hands over the time the subsession stamped.
     void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {
         DirectReceivedAt = receivedAt;
@@ -216,6 +209,13 @@ public:
     std::chrono::steady_clock::time_point ResponseReceivedAt() noexcept {
         const auto direct = std::exchange(DirectReceivedAt, {});
         return direct == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : direct;
+    }
+
+    // Reader threads, under the session lock.
+    void ResetPartitionAssignments() noexcept;
+
+    TReaderBufferMetrics& GetBufferMetrics() noexcept {
+        return *Buffer;
     }
 
 private:

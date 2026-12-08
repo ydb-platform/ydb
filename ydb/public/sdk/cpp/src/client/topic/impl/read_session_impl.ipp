@@ -3106,7 +3106,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
                 CountDeliveredMessages(data);
-                ReleaseLocalBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
+                ReleaseHandledBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
@@ -3119,7 +3119,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
                 CountDeliveredMessages(data);
-                ReleaseLocalBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
+                ReleaseHandledBuffer<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             typename TParent::TEvent event(std::move(data));
 

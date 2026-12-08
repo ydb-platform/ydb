@@ -12,6 +12,7 @@ namespace NKikimr {
         struct TState : TThrRefBase {
             ui64 CurrentStep = 5000000;
             ui64 FrontStep = 0;
+            TMap<ui64, ui64> LastPlannedStepByTablet;
             TMap<std::pair<ui64, ui64>, TVector<TAutoPtr<TEvTxProcessing::TEvPlanStep>>> QueuedPlans; // shard+step->event
             TMap<ui64, TSet<ui64>> TxIds; // txid -> list of shards
 
@@ -102,6 +103,7 @@ namespace NKikimr {
             State->TxIds.insert(std::make_pair(tx.GetTxId(), shards));
             Cerr << "FAKE_COORDINATOR: Add transaction: " << tx.GetTxId() << " at step: " << State->CurrentStep << "\n";
             for (ui64 shard : shards) {
+                State->LastPlannedStepByTablet[shard] = State->CurrentStep;
                 auto evPlan = new TEvTxProcessing::TEvPlanStep(State->CurrentStep, 0, shard);
                 auto planTx = evPlan->Record.AddTransactions();
                 planTx->SetCoordinator(TabletID());

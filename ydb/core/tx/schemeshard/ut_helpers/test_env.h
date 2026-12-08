@@ -145,6 +145,7 @@ namespace NSchemeShardUT_Private {
 
         TFakeHiveState::TPtr GetHiveState() const;
         ui64 GetCoordinatorStep() const { return CoordinatorState->CurrentStep; }
+        ui64 GetLastPlannedStep(ui64 tabletId) const { return CoordinatorState->LastPlannedStepByTablet.at(tabletId); }
         TAutoPtr<ITabletScheduledEventsGuard> EnableSchemeshardPipeRetries(TTestActorRuntime& runtime);
         ui32 ReliablePropose(TTestActorRuntime& runtime, TEvSchemeShard::TEvModifySchemeTransaction* evTx, const TVector<TEvSchemeShard::EStatus>& expectedResults = {NKikimrScheme::StatusAccepted});
         ui32 ReliablePropose(TTestActorRuntime& runtime, TEvSchemeShard::TEvCancelTx* evTx, const TVector<TEvSchemeShard::EStatus>& expectedResults = {NKikimrScheme::StatusAccepted});

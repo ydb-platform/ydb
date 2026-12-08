@@ -105,10 +105,14 @@ private:
         ui64 RequestId;
         TRetryPolicy::IRetryState::TPtr RetryState;
         TMonotonic Deadline = TMonotonic::Max();
+
+        void StartRetries(ERetryPolicy policy, TMonotonic now);
     };
 
     struct TSchemeShardGroup {
         using TPtr = std::shared_ptr<TSchemeShardGroup>;
+
+        enum class EState { FirstRead, Backoff, RetryRead };
 
         TSecretRevision Revision;
         ERetryPolicy Policy;
@@ -120,7 +124,7 @@ private:
         THashSet<ui64> AttemptIds;
         ui64 CurrentAttemptId = 0;
         TMonotonic ActionAt;
-        bool AwaitingReply = false;
+        EState State = EState::FirstRead;
     };
 
     struct TVersionedSecret {
@@ -231,8 +235,7 @@ private:
     ui64 LastRequestId = 0;
     ui64 NextSchemeShardAttemptId = 0;
     THashMap<ui64, TSchemeShardGroup::TPtr> SchemeShardAttempts;
-    // First reads are independent. Groups enter this index on their first retry.
-    THashMultiMap<TSecretRevision, TSchemeShardGroup::TPtr, TSecretRevision::THasher> SchemeShardRetries;
+    THashMultiMap<TSecretRevision, TSchemeShardGroup::TPtr, TSecretRevision::THasher> SchemeShardGroups;
     THashMap<ui64, TRequestContext> RequestsInFlight;
     THashMap<ui64, TResponseContext> ResolveInFlight;
     THashMap<TString, TVersionedSecret> VersionedSecrets;

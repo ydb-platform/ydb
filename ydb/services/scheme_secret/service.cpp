@@ -299,10 +299,11 @@ void TDescribeSchemaSecretsService::HandleSchemeShardWakeup(TEvSchemeShardWakeup
     } else if (now < group->ActionAt) {
         // Only a waiter's deadline elapsed. Others keep the original backoff or timeout.
         ScheduleSchemeShardWakeup(*group);
-    } else if (group->AwaitingReply) {
+    } else if (group->State != TSchemeShardGroup::EState::Backoff) {
         // Keep the cookie registered. This send can still succeed after a retry is scheduled.
         HandleSchemeShardFailure(group, NKikimrScheme::StatusNotAvailable, now);
     } else {
+        group->State = TSchemeShardGroup::EState::RetryRead;
         SendSchemeShardRequest(*group);
     }
 }
@@ -336,12 +337,30 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
             continue;
         }
 
+        const auto policy = initial.Settings.RetryPolicy;
+        const auto [first, last] = SchemeShardGroups.equal_range(revision);
+        const auto it = std::find_if(first, last, [&](const auto& item) {
+            const auto& group = *item.second;
+            return group.Database == initial.Database && group.Path == path && group.Policy == policy;
+        });
+        if (it != last) {
+            auto& group = *it->second;
+            TSchemeShardWaiter waiter{requestId, nullptr};
+            if (group.State != TSchemeShardGroup::EState::FirstRead) {
+                waiter.StartRetries(policy, TActivationContext::Monotonic());
+            }
+            Y_DEBUG_ABORT_UNLESS(group.Waiters.back().Deadline <= waiter.Deadline);
+            group.Waiters.push(std::move(waiter));
+            continue;
+        }
+
         auto group = std::make_shared<TSchemeShardGroup>();
         group->Revision = revision;
-        group->Policy = initial.Settings.RetryPolicy;
+        group->Policy = policy;
         group->Database = initial.Database;
         group->Path = path;
         group->Waiters.push({requestId, nullptr});
+        SchemeShardGroups.emplace(revision, group);
         RegisterSchemeShardAttempt(group);
         SendSchemeShardRequest(*group);
     }
@@ -357,7 +376,6 @@ bool TDescribeSchemaSecretsService::HasCachedSecret(const TString& path, const T
 
 void TDescribeSchemaSecretsService::RegisterSchemeShardAttempt(const TSchemeShardGroup::TPtr& group) {
     group->CurrentAttemptId = NextSchemeShardAttemptId++;
-    group->AwaitingReply = false;
     group->AttemptIds.insert(group->CurrentAttemptId);
     SchemeShardAttempts.emplace(group->CurrentAttemptId, group);
 }
@@ -369,7 +387,6 @@ void TDescribeSchemaSecretsService::SendSchemeShardRequest(TSchemeShardGroup& gr
     describe->SetPath(group.Path);
     describe->MutableOptions()->SetReturnSecretValue(true);
 
-    group.AwaitingReply = true;
     group.ActionAt = TActivationContext::Monotonic() + SchemeShardAttemptTimeout;
     Send(MakeTxProxyID(), request.Release(), 0, group.CurrentAttemptId);
     ScheduleSchemeShardWakeup(group);
@@ -388,7 +405,7 @@ void TDescribeSchemaSecretsService::HandleSchemeShardResponse(NSchemeShard::TEvS
     }
     const auto group = it->second;
     const bool current = group->CurrentAttemptId == attemptId;
-    if (current && !group->AwaitingReply) {
+    if (current && group->State == TSchemeShardGroup::EState::Backoff) {
         return;
     }
     SchemeShardAttempts.erase(it);
@@ -433,10 +450,10 @@ void TDescribeSchemaSecretsService::FinishSchemeShardGroup(TSchemeShardGroup& gr
     for (ui64 attemptId : group.AttemptIds) {
         SchemeShardAttempts.erase(attemptId);
     }
-    auto [first, last] = SchemeShardRetries.equal_range(group.Revision);
+    auto [first, last] = SchemeShardGroups.equal_range(group.Revision);
     for (auto it = first; it != last; ++it) {
         if (it->second.get() == &group) {
-            SchemeShardRetries.erase(it);
+            SchemeShardGroups.erase(it);
             break;
         }
     }
@@ -478,11 +495,11 @@ void TDescribeSchemaSecretsService::PublishSchemeShardResult(TSchemeShardGroup& 
     };
 
     FinishSchemeShardGroup(source, NKikimrScheme::StatusSuccess, now);
-    auto [it, end] = SchemeShardRetries.equal_range(source.Revision);
+    auto [it, end] = SchemeShardGroups.equal_range(source.Revision);
     while (it != end) {
         // Finishing a group erases its entry from this range.
         auto peer = (it++)->second;
-        if (peer->Path == source.Path) {
+        if (peer->Database == source.Database && peer->Path == source.Path) {
             FinishSchemeShardGroup(*peer, NKikimrScheme::StatusSuccess, now);
         }
     }
@@ -670,6 +687,11 @@ void TDescribeSchemaSecretsService::RemoveFinishedWaitersFromFront(TSchemeShardG
     }
 }
 
+void TDescribeSchemaSecretsService::TSchemeShardWaiter::StartRetries(ERetryPolicy policy, TMonotonic now) {
+    RetryState = ConvertEnumToRetryPolicy(policy)->CreateRetryState();
+    Deadline = now + (policy == ERetryPolicy::ShortRetries ? ShortRetryBudget : LongRetryBudget);
+}
+
 void TDescribeSchemaSecretsService::RetrySchemeShardGroup(const TSchemeShardGroup::TPtr& group, TMonotonic now) {
     RemoveFinishedWaitersFromFront(*group, now);
     std::optional<TDuration> delay;
@@ -680,8 +702,7 @@ void TDescribeSchemaSecretsService::RetrySchemeShardGroup(const TSchemeShardGrou
             continue;
         }
         if (!waiter.RetryState) {
-            waiter.RetryState = ConvertEnumToRetryPolicy(group->Policy)->CreateRetryState();
-            waiter.Deadline = now + (group->Policy == ERetryPolicy::ShortRetries ? ShortRetryBudget : LongRetryBudget);
+            waiter.StartRetries(group->Policy, now);
         }
         const auto next = waiter.RetryState->GetNextRetryDelay();
         if (!next) {
@@ -702,24 +723,7 @@ void TDescribeSchemaSecretsService::RetrySchemeShardGroup(const TSchemeShardGrou
         return;
     }
 
-    const auto [first, last] = SchemeShardRetries.equal_range(group->Revision);
-    const auto it = std::find_if(first, last, [&](const auto& entry) {
-        return entry.second->Policy == group->Policy && entry.second->Path == group->Path;
-    });
-    if (it == last) {
-        SchemeShardRetries.emplace(group->Revision, group);
-    } else if (const auto& peer = it->second; peer != group) {
-        Y_DEBUG_ABORT_UNLESS(peer->Waiters.back().Deadline <= group->Waiters.front().Deadline);
-        while (!group->Waiters.empty()) {
-            peer->Waiters.push(std::move(group->Waiters.front()));
-            group->Waiters.pop();
-        }
-        for (ui64 id : group->AttemptIds) {
-            SchemeShardAttempts.at(id) = peer;
-            peer->AttemptIds.insert(id);
-        }
-        return;
-    }
+    group->State = TSchemeShardGroup::EState::Backoff;
     RegisterSchemeShardAttempt(group);
     group->ActionAt = now + *delay;
     YDB_LOG_NOTICE("Secret is unavailable. Scheduling a shared retry",

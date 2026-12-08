@@ -489,6 +489,8 @@ PEERDIR(
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme/table_digest
+    ydb/library/yql/providers/pq/common
     ydb/core/split
     ydb/core/tablet
     ydb/core/tablet_flat

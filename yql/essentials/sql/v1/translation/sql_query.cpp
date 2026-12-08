@@ -667,8 +667,9 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             }
 
             if (tr.Service == YtProviderName) {
-                Error() << "ALTER TABLE is not supported for " << tr.Service << " provider.";
-                return false;
+                if (!Ctx_.EnsureAvailable(Ctx_.Pos(), NYql::NFeature::YtAlterTable)) {
+                    return false;
+                }
             }
 
             TAlterTableParameters params;
@@ -2807,6 +2808,7 @@ const THashSet<TStringBuf> LexicalScopePragmas = {
     "strictjoinkeytypes",
     "disablestrictjoinkeytypes",
     "checkedops",
+    "testbitstringsemantics",
     "unicodeliterals",
     "disableunicodeliterals",
     "warnuntypedstringliterals",
@@ -3383,6 +3385,29 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return {};
             }
             return TNodePtr{};
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "TestBitStringSemantics",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            static const THashMap<TStringBuf, TStringBuf> Bindings = {
+                {"legacy", "TestBitLegacy"},
+                {"new", "TestBitNew"},
+                {"fail", "TestBitFailOnString"},
+            };
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
+                if (const auto* binding = Bindings.FindPtr(mode)) {
+                    ctx.Scoped->TestBitImplementation = *binding;
+                    return TNodePtr{};
+                }
+            }
+
+            query.Error() << "Expected `legacy|new|fail' argument for: " << pragma;
+            return {};
         },
     }),
     TableElemExt({

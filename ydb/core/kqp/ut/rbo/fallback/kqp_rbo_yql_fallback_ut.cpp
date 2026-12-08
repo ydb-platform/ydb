@@ -733,6 +733,30 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                           expectedResult, NQuery::EExecMode::Execute);
     }
 
+    Y_UNIT_TEST(LeftSemiJoinWithNewRBODisabled) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        // The legacy pipeline must report the missing column without attempting
+        // NewRBO or reporting YqlSelect's unsupported LEFT SEMI JOIN diagnostic.
+        auto result = session.ExecuteQuery(R"(
+            SELECT l.missing_column
+            FROM `/Root/t1` AS l
+            LEFT SEMI JOIN `/Root/t1` AS r ON l.b = r.c;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        const TString issues = result.GetIssues().ToString();
+        UNIT_ASSERT_C(!result.IsSuccess(), issues);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Member not found");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "missing_column");
+        UNIT_ASSERT_C(!issues.Contains("RBO"), issues);
+        UNIT_ASSERT_C(!issues.Contains("YqlSelect"), issues);
+        UNIT_ASSERT_VALUES_EQUAL(GetNewRBOCompileCounters(kikimr), before);
+    }
+
     Y_UNIT_TEST(NewRBORolloutRatioOneAlwaysUsesNewRBO) {
         UNIT_ASSERT_VALUES_EQUAL(CountNewRBOCompilations(/*enableNewRbo=*/true, /*newRboRolloutRatio=*/1.0, 8), 8);
     }

@@ -5,6 +5,7 @@
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -13,6 +14,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -180,7 +182,7 @@ public:
         Deferred,
     };
 
-    // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
+    // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1)
@@ -746,6 +748,84 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
+        // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 3);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+
+        NYdb::NTopic::TAlterTopicSettings enable;
+        enable.BeginAlterPartitioningSettings()
+            .MinActivePartitions(3)
+            .MaxActivePartitions(8)
+            .BeginAlterAutoPartitioningSettings()
+                .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings();
+        const auto enabled = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", enable).GetValueSync();
+        });
+        UNIT_ASSERT_C(enabled.IsSuccess(), enabled.GetIssues().ToString());
+
+        const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum, ui64 maximum) {
+            const auto& settings = description.GetPartitioningSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMinActivePartitions(), minimum);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxActivePartitions(), maximum);
+            UNIT_ASSERT(settings.GetAutoPartitioningSettings().GetStrategy()
+                == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+            TVector<ui64> ids;
+            for (const auto& partition : description.GetPartitions()) {
+                UNIT_ASSERT(partition.GetParentPartitionIds().empty());
+                UNIT_ASSERT(partition.GetChildPartitionIds().empty());
+                UNIT_ASSERT(partition.GetActive());
+                ids.push_back(partition.GetPartitionId());
+            }
+            Sort(ids);
+            UNIT_ASSERT_VALUES_EQUAL(ids.size(), 3);
+            for (ui64 id = 0; id < ids.size(); ++id) {
+                UNIT_ASSERT_VALUES_EQUAL(ids[id], id);
+            }
+        };
+        const auto initial = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
+        checkRoots(initial.GetTopicDescription(), 3, 8);
+
+        NYdb::NTopic::TAlterTopicSettings decrease;
+        decrease.BeginAlterPartitioningSettings().MinActivePartitions(1).EndAlterTopicPartitioningSettings();
+        const auto altered = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", decrease).GetValueSync();
+        });
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        const auto source = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
+        checkRoots(source.GetTopicDescription(), 1, 8);
+
+        // Check the initial creation too: later graph reconciliation must not hide a wrong root count.
+        ui32 createdRootCount = 0;
+        auto observer = test.Destination.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(
+            [&](auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup
+                        && tx.GetWorkingDir() == "/Root" && tx.GetCreatePersQueueGroup().GetName() == "topic") {
+                        createdRootCount = tx.GetCreatePersQueueGroup().GetTotalGroupCount();
+                    }
+                }
+            });
+        test.Start("localhost");
+        UNIT_ASSERT_VALUES_EQUAL(createdRootCount, 3);
+
+        NYdb::NTopic::TTopicClient destinationClient(test.Destination.GetDriver());
+        const auto destination = test.Destination.RunCall([&] {
+            return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
+        checkRoots(destination.GetTopicDescription(), 3, 8);
+    }
+
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
@@ -984,6 +1064,42 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
         test.WriteDestination({"after-failover"});
         test.ReadDestinationAsConsumer({"after-failover"}, end);
+    }
+
+    Y_UNIT_TEST(CleanSwitchoverSkipsOwnershipLookup) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto allocator = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), allocator);
+
+        const TPathId destination(1, 2);
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("mirror");
+        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
+            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = pipeCache;
+        runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
+
+        const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvDescribeScheme::EventType);
+        const auto& request = static_cast<NSchemeShard::TEvSchemeShard::TEvDescribeScheme&>(*describe->Get()->Ev);
+        UNIT_ASSERT(!request.Record.GetOptions().GetReturnSoleTopicReplication());
+
+        auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        response->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        response->Record.SetPath("/Root/topic");
+        auto& description = *response->Record.MutablePathDescription();
+        description.MutableSelf()->SetName("topic");
+        description.MutablePersQueueGroup()->MutablePQTabletConfig();
+        runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+        const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

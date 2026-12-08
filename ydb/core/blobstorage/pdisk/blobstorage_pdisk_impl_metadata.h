@@ -105,6 +105,10 @@ namespace NKikimr::NPDisk::NMeta {
         bool ScanHasUnknownSequence = false;
         std::optional<ui64> UnconfirmedSequence;
         ui64 NextSequenceNumber = 1;
+
+        bool IsUncertain() const {
+            return ScanHasUnknownSequence || UnconfirmedSequence.has_value();
+        }
     };
 
 } // NKikimr::NPDisk::NMeta

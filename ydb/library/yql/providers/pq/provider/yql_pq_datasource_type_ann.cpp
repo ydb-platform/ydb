@@ -224,8 +224,7 @@ public:
             return TStatus::Error;
         }
 
-        if (!State_->IsRtmrMode() &&
-            !NCommon::ValidateFormatForInput(   // Rtmr has 3 field (key/subkey/value).
+        if (!NCommon::ValidateFormatForInput(
                 format->Content(), schema->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>(), [this](TStringBuf fieldName) {
                     return GetPqMetaFieldDescriptorBySysColumn(TString(fieldName), State_->EnableUserAttributesInTopicQuery).has_value();
                 }, ctx)) {
@@ -491,10 +490,6 @@ public:
     }
 
     TStatus HandleTopic(const TExprNode::TPtr& input, TExprContext& ctx) {
-        if (State_->IsRtmrMode()) {
-            return HandleTopicInRtmrMode(input, ctx);
-        }
-
         const auto metadata = input->Child(TPqTopic::idx_Metadata);
         const auto rowSpec = input->Child(TPqTopic::idx_RowSpec);
 
@@ -784,19 +779,6 @@ public:
             outputPayloadType = ctx.MakeType<TOptionalExprType>(outputPayloadType);
         }
         input->SetTypeAnn(MakeSequenceType(lambda->GetTypeAnn()->GetKind(), *outputPayloadType, ctx));
-        return TStatus::Ok;
-    }
-
-private:
-    TStatus HandleTopicInRtmrMode(const TExprNode::TPtr& input, TExprContext& ctx) {
-        TVector<const TItemExprType*> items;
-        auto stringType = ctx.MakeType<TDataExprType>(EDataSlot::String);
-        items.push_back(ctx.MakeType<TItemExprType>("key", stringType));
-        items.push_back(ctx.MakeType<TItemExprType>("subkey", stringType));
-        items.push_back(ctx.MakeType<TItemExprType>("value", stringType));
-        auto itemType = ctx.MakeType<TStructExprType>(items);
-
-        input->SetTypeAnn(ctx.MakeType<TListExprType>(itemType));
         return TStatus::Ok;
     }
 

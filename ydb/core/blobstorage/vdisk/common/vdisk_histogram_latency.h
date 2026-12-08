@@ -24,11 +24,13 @@ namespace NKikimr {
         class TLtcHisto {
         public:
             TLtcHisto(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                    const TIntrusivePtr<::NMonitoring::TDynamicCounters>& extendedCounters,
                     const TString &name,
                     const TString &value,
                     NPDisk::EDeviceType type);
 
             TLtcHisto(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                    const TIntrusivePtr<::NMonitoring::TDynamicCounters>& extendedCounters,
                     const TString &name,
                     const TString &value,
                     NMonitoring::TBucketBounds bounds);

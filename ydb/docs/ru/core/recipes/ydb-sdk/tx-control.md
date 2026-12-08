@@ -743,30 +743,100 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Передайте сессию Query Service. `CommitTx()` фиксирует транзакцию в том же запросе. Получите метку из готового результата методом `GetCommitTimestamp()`.
+
+    ```cpp
+    #include <optional>
+    #include <ydb-cpp-sdk/client/query/client.h>
+    #include <ydb-cpp-sdk/client/types/status/status.h>
+
+    std::optional<NYdb::NScheme::TVirtualTimestamp> WriteWithTimestamp(NYdb::NQuery::TSession session) {
+        auto result = session.ExecuteQuery(
+            "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StrictSerializableRW()).CommitTx()
+        ).GetValueSync();
+        NYdb::NStatusHelpers::ThrowOnError(result);
+        return result.GetCommitTimestamp();
+    }
+    ```
+
+    При явной фиксации вызовите `GetCommitTimestamp()` у результата успешного `TTransaction::Commit()`.
+
+  - userver
+
+    Пример готовится.
+
+  {% endlist %}
+
 - Go
 
-  Передайте в функцию `query.Client`, который возвращает `db.Query()`. Опция `query.CommitTx()` фиксирует транзакцию в том же запросе. `query.WithCommitTimestamp` передаёт метку в функцию обратного вызова после того, как `Exec` успешно дочитает поток ответов с меткой коммита. Если метки нет, `writeWithTimestamp` возвращает `nil` вместо неё.
+  {% list tabs %}
 
-  ```go
-  import (
-      "context"
+  - Native SDK
 
-      "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
+    Передайте в функцию `query.Client`, который возвращает `db.Query()`. Опция `query.CommitTx()` фиксирует транзакцию в том же запросе. `query.WithCommitTimestamp` передаёт метку в функцию обратного вызова после того, как `Exec` успешно дочитает поток ответов с меткой коммита. Если метки нет, `writeWithTimestamp` возвращает `nil` вместо неё.
 
-  func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
-      var timestamp *query.VirtualTimestamp
-      err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
-          query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
-          query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
-              timestamp = value
-          }),
-      )
-      return timestamp, err
-  }
-  ```
+    ```go
+    import (
+        "context"
 
-  Для явной фиксации начните транзакцию вызовом `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. После успешного `tx.CommitTx(ctx)` получите метку вызовом `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Метод `Compare` сравнивает метки, полученные через один Query-клиент. Для меток от разных клиентов он возвращает ошибку.
+        "github.com/ydb-platform/ydb-go-sdk/v3/query"
+    )
+
+    func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
+        var timestamp *query.VirtualTimestamp
+        err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+            query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
+                timestamp = value
+            }),
+        )
+        return timestamp, err
+    }
+    ```
+
+    Для явной фиксации начните транзакцию вызовом `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. После успешного `tx.CommitTx(ctx)` получите метку вызовом `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Метод `Compare` сравнивает метки, полученные через один Query-клиент. Для меток от разных клиентов он возвращает ошибку.
+
+  - database/sql
+
+    Пример готовится.
+
+  {% endlist %}
+
+- Java
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Передайте сессию Query Service. Вызов `createQuery` с `TxMode.STRICT_SERIALIZABLE_RW` фиксирует транзакцию в том же запросе. После успешного выполнения `getCommitTimestamp()` у `QueryInfo` возвращает метку или `null`. При явной фиксации прочитайте метку из `QueryInfo`, который возвращает `QueryTransaction.commit()`. Сравнивайте поля методом `Long.compareUnsigned`.
+
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.common.transaction.VirtualTimestamp;
+    import tech.ydb.query.QuerySession;
+
+    public class StrictSerializableExample {
+        public static VirtualTimestamp writeWithTimestamp(QuerySession session) {
+            return session.createQuery(
+                "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                TxMode.STRICT_SERIALIZABLE_RW
+            ).execute().join().getValue().getCommitTimestamp();
+        }
+    }
+    ```
+
+  - JDBC
+
+    Пример готовится.
+
+  {% endlist %}
 
 - Python
 
@@ -806,7 +876,58 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
                 return tx.commit_timestamp
     ```
 
+  - SQLAlchemy
+
+    Пример готовится.
+
   {% endlist %}
+
+- C#
+
+  {% list tabs %}
+
+  - ADO.NET
+
+    Передайте открытое подключение `YdbConnection`. После успешного `CommitAsync()` свойство `YdbTransaction.CommitTimestamp` содержит метку, если сервер её передал. Сравнивайте метки из одной базы методом `CompareTo`.
+
+    ```csharp
+    using System.Threading.Tasks;
+    using Ydb.Sdk.Ado;
+
+    static async Task<YdbVirtualTimestamp?> WriteWithTimestamp(YdbConnection connection)
+    {
+        await using var tx = connection.BeginTransaction(TransactionMode.StrictSerializableRw);
+        await using var command = new YdbCommand("UPSERT INTO commit_order (id, value) VALUES (1, 42)", connection)
+        {
+            Transaction = tx
+        };
+        await command.ExecuteNonQueryAsync();
+        await tx.CommitAsync();
+        return tx.CommitTimestamp;
+    }
+    ```
+
+  - Entity Framework
+
+    Пример готовится.
+
+  - linq2db
+
+    Пример готовится.
+
+  {% endlist %}
+
+- JavaScript
+
+  Пример готовится.
+
+- Rust
+
+  Пример готовится.
+
+- PHP
+
+  Пример готовится.
 
 {% endlist %}
 

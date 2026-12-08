@@ -742,30 +742,100 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
 
 {% list tabs group=lang %}
 
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Pass a Query Service session. `CommitTx()` commits in the same request. Read the optional timestamp from the buffered result with `GetCommitTimestamp()`.
+
+    ```cpp
+    #include <optional>
+    #include <ydb-cpp-sdk/client/query/client.h>
+    #include <ydb-cpp-sdk/client/types/status/status.h>
+
+    std::optional<NYdb::NScheme::TVirtualTimestamp> WriteWithTimestamp(NYdb::NQuery::TSession session) {
+        auto result = session.ExecuteQuery(
+            "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StrictSerializableRW()).CommitTx()
+        ).GetValueSync();
+        NYdb::NStatusHelpers::ThrowOnError(result);
+        return result.GetCommitTimestamp();
+    }
+    ```
+
+    For an explicit commit, read the timestamp with `GetCommitTimestamp()` on the successful result of `TTransaction::Commit()`.
+
+  - userver
+
+    Example pending.
+
+  {% endlist %}
+
 - Go
 
-  Pass the `query.Client` returned by `db.Query()` to the function. `query.CommitTx()` commits in the same request. `query.WithCommitTimestamp` calls the callback after `Exec` successfully consumes a response stream containing a commit timestamp. If the timestamp is absent, `writeWithTimestamp` returns `nil` for it.
+  {% list tabs %}
 
-  ```go
-  import (
-      "context"
+  - Native SDK
 
-      "github.com/ydb-platform/ydb-go-sdk/v3/query"
-  )
+    Pass the `query.Client` returned by `db.Query()` to the function. `query.CommitTx()` commits in the same request. `query.WithCommitTimestamp` calls the callback after `Exec` successfully consumes a response stream containing a commit timestamp. If the timestamp is absent, `writeWithTimestamp` returns `nil` for it.
 
-  func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
-      var timestamp *query.VirtualTimestamp
-      err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
-          query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
-          query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
-              timestamp = value
-          }),
-      )
-      return timestamp, err
-  }
-  ```
+    ```go
+    import (
+        "context"
 
-  To commit explicitly, begin the transaction with `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. After `tx.CommitTx(ctx)` succeeds, use `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Use `Compare` for timestamps obtained through the same Query client. It returns an error for timestamps from different clients.
+        "github.com/ydb-platform/ydb-go-sdk/v3/query"
+    )
+
+    func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
+        var timestamp *query.VirtualTimestamp
+        err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+            query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
+                timestamp = value
+            }),
+        )
+        return timestamp, err
+    }
+    ```
+
+    To commit explicitly, begin the transaction with `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. After `tx.CommitTx(ctx)` succeeds, use `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Use `Compare` for timestamps obtained through the same Query client. It returns an error for timestamps from different clients.
+
+  - database/sql
+
+    Example pending.
+
+  {% endlist %}
+
+- Java
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Pass a Query Service session. `createQuery` with `TxMode.STRICT_SERIALIZABLE_RW` commits in the same request. `getCommitTimestamp()` on the successful `QueryInfo` returns the timestamp or `null`. For an explicit commit, read it from the `QueryInfo` returned by `QueryTransaction.commit()`. Use `Long.compareUnsigned` to compare each field.
+
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.common.transaction.VirtualTimestamp;
+    import tech.ydb.query.QuerySession;
+
+    public class StrictSerializableExample {
+        public static VirtualTimestamp writeWithTimestamp(QuerySession session) {
+            return session.createQuery(
+                "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                TxMode.STRICT_SERIALIZABLE_RW
+            ).execute().join().getValue().getCommitTimestamp();
+        }
+    }
+    ```
+
+  - JDBC
+
+    Example pending.
+
+  {% endlist %}
 
 - Python
 
@@ -805,7 +875,58 @@ CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
                 return tx.commit_timestamp
     ```
 
+  - SQLAlchemy
+
+    Example pending.
+
   {% endlist %}
+
+- C#
+
+  {% list tabs %}
+
+  - ADO.NET
+
+    Pass an open `YdbConnection`. After `CommitAsync()` succeeds, `YdbTransaction.CommitTimestamp` contains the timestamp if the server provided one. Use `CompareTo` for timestamps from one database.
+
+    ```csharp
+    using System.Threading.Tasks;
+    using Ydb.Sdk.Ado;
+
+    static async Task<YdbVirtualTimestamp?> WriteWithTimestamp(YdbConnection connection)
+    {
+        await using var tx = connection.BeginTransaction(TransactionMode.StrictSerializableRw);
+        await using var command = new YdbCommand("UPSERT INTO commit_order (id, value) VALUES (1, 42)", connection)
+        {
+            Transaction = tx
+        };
+        await command.ExecuteNonQueryAsync();
+        await tx.CommitAsync();
+        return tx.CommitTimestamp;
+    }
+    ```
+
+  - Entity Framework
+
+    Example pending.
+
+  - linq2db
+
+    Example pending.
+
+  {% endlist %}
+
+- JavaScript
+
+  Example pending.
+
+- Rust
+
+  Example pending.
+
+- PHP
+
+  Example pending.
 
 {% endlist %}
 

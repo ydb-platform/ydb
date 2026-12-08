@@ -52,13 +52,25 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         UNIT_ASSERT_GT_C(response->WaitDuration, TDuration::Zero(), LabeledOutput(response->WaitDuration));
     }
 
-    Y_UNIT_TEST(WaitDurationUntilMessageArrives) {
+    Y_UNIT_TEST(WaitDurationUntilMessageUnlocked) {
         auto setup = CreateSetup();
 
         CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+        setup->Write("/Root/topic1", "msg-1", 0);
 
-        const TInstant startTime = TInstant::Now();
         auto& runtime = setup->GetRuntime();
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(5),
+            .ProcessingTimeout = TDuration::Seconds(2),
+            .MaxNumberOfMessage = 1,
+        });
+        UNIT_ASSERT_VALUES_EQUAL(GetReadResponse(runtime)->Messages.size(), 1);
+
+        // The only message is locked, so the second read waits in the consumer until the lock expires.
+        const TInstant startTime = TInstant::Now();
         CreateReaderActor(runtime, {
             .DatabasePath = "/Root",
             .TopicName = "/Root/topic1",
@@ -67,9 +79,6 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
             .ProcessingTimeout = TDuration::Seconds(30),
             .MaxNumberOfMessage = 1,
         });
-
-        Sleep(TDuration::Seconds(1));
-        setup->Write("/Root/topic1", "msg-1", 0);
 
         auto response = GetReadResponse(runtime, TDuration::Seconds(10));
         const TInstant endTime = TInstant::Now();

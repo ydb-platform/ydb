@@ -26,6 +26,13 @@ protected:
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const = 0;
 
+    // Index payload for rows that hold no value of the indexed column (the column was added to the table after the
+    // rows were written and has no default). Every index class has its own binary format, so the payload must be
+    // what the class's own reader accepts for "no values". Bit-set filters are all-zero bits: the single zero byte.
+    virtual TString DoBuildAbsentColumnIndexData(const ui32 /*columnId*/, const TIndexInfo& /*indexInfo*/) const {
+        return TString(1, '\0');
+    }
+
     virtual TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> DoBuildIndexOptional(
         const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data, const ui32 recordsCount,
         const TIndexInfo& indexInfo) const override final;

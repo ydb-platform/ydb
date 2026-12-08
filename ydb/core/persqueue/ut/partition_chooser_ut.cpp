@@ -845,4 +845,67 @@ Y_UNIT_TEST(TPartitionChooserActor_TopicId_FlagOff_UsesLegacyNameKey_Test) {
     AssertTableEmpty(server, "Id_Source_5", TestTopicKey); // no id-keyed row was written
 }
 
+
+Y_UNIT_TEST(TPartitionChooserActor_MigrationPhase1_RealTables) {
+    auto server = CreateServer();
+    auto& app = server.CleverServer->GetRuntime()->GetAppData();
+    app.PQConfig.SetTopicsAreFirstClassCitizen(false);
+    app.FeatureFlags.SetEnableTopicSourceIdMappingById(true);
+    app.FeatureFlags.SetEnablePartitionMappingTableMigrationPhase1(true);
+
+    auto config = CreateConfig0(false);
+    config.MutablePQTabletConfig()->SetYdbDatabasePath("/Root");
+    config.MutablePQTabletConfig()->MutableId()->SetId(TestTopicId);
+    config.MutablePQTabletConfig()->MutableId()->SetOwnerId(TestOwnerId);
+    config.MutablePQTabletConfig()->MutableId()->SetTxStep(0);
+    AddPartition(config, 0);
+    AddPartition(config, 1);
+
+    const TString source = "Phase1_SharedRow";
+    WriteToTable(server, source, 1, 17, TestTopicKey);
+    auto* result = ChoosePartition(server, config, source);
+    UNIT_ASSERT_C(result->Result, (result->Error ? result->Error->Get()->ErrorMessage : "No result"));
+    UNIT_ASSERT_VALUES_EQUAL(result->Result->Get()->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(*result->Result->Get()->SeqNo, 17);
+
+    const auto encoded = NSourceIdEncoding::EncodeSrcId(TestTopicKey, source, ESourceIdTableGeneration::SrcIdMeta2);
+    auto local = server.AnnoyingClient->RunYqlDataQuery(TStringBuilder()
+        << "SELECT Partition, SeqNo FROM `/Root/.metadata/SourceIdMeta2` WHERE Hash = "
+        << encoded.Hash << "u AND Topic = \"" << TestTopicKey
+        << "\" AND SourceId = \"" << encoded.EscapedSourceId << "\";");
+    UNIT_ASSERT(local);
+    NYdb::TResultSetParser parser(*local);
+    UNIT_ASSERT(parser.TryNextRow());
+    UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Partition").GetOptionalUint32().value(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("SeqNo").GetOptionalUint64().value(), 17);
+
+    // An existing T1 row wins even when the shared table contains a different binding.
+    WriteToTable(server, source, 0, 3, TestTopicKey);
+    result = ChoosePartition(server, config, source);
+    UNIT_ASSERT(result->Result);
+    UNIT_ASSERT_VALUES_EQUAL(result->Result->Get()->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(*result->Result->Get()->SeqNo, 17);
+
+    const TString newSource = "Phase1_NewRow";
+    result = ChoosePartition(server, config, newSource, 0);
+    UNIT_ASSERT(result->Result);
+    const auto oldKey = NSourceIdEncoding::EncodeSrcId(TestTopicKey, newSource, ESourceIdTableGeneration::SrcIdMeta2);
+    const auto newKey = NSourceIdEncoding::EncodeSrcId(TestTopicKey, newSource, ESourceIdTableGeneration::SrcIdMeta2);
+    auto timestamps = server.AnnoyingClient->RunYqlDataQuery(TStringBuilder()
+        << "SELECT CreateTime, AccessTime FROM `/Root/PQ/SourceIdMeta2` WHERE Hash = " << oldKey.Hash
+        << "u AND Topic = \"" << TestTopicKey << "\" AND SourceId = \"" << oldKey.EscapedSourceId << "\" "
+        << "UNION ALL SELECT CreateTime, AccessTime FROM `/Root/.metadata/SourceIdMeta2` WHERE Hash = "
+        << newKey.Hash << "u AND Topic = \"" << TestTopicKey
+        << "\" AND SourceId = \"" << newKey.EscapedSourceId << "\";");
+    UNIT_ASSERT(timestamps);
+    UNIT_ASSERT_VALUES_EQUAL(timestamps->RowsCount(), 2);
+    NYdb::TResultSetParser times(*timestamps);
+    UNIT_ASSERT(times.TryNextRow());
+    const auto created = times.ColumnParser("CreateTime").GetOptionalUint64();
+    const auto accessed = times.ColumnParser("AccessTime").GetOptionalUint64();
+    UNIT_ASSERT(times.TryNextRow());
+    UNIT_ASSERT_VALUES_EQUAL(times.ColumnParser("CreateTime").GetOptionalUint64().value(), created.value());
+    UNIT_ASSERT_VALUES_EQUAL(times.ColumnParser("AccessTime").GetOptionalUint64().value(), accessed.value());
+}
+
 }

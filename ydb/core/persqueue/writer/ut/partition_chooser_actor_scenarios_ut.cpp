@@ -206,6 +206,14 @@ struct TKqpSettings {
     std::optional<ui32> SelectPartition;
     std::optional<ui64> SelectSeqNo;
     bool HoldCreateSession = false;
+    bool Migration = false;
+    std::optional<ui32> SharedPartition;
+    std::optional<ui64> SharedSeqNo;
+    std::optional<ui32> NameKeyPartition;
+    std::optional<ui32> SharedNameKeyPartition;
+    Ydb::StatusIds::StatusCode SharedStatus = Ydb::StatusIds::SUCCESS;
+    std::optional<ui32> PartitionAfterAbort;
+
 };
 
 class TKqpMock: public TActor<TKqpMock> {
@@ -216,6 +224,18 @@ public:
     {
     }
 
+    struct TQuery {
+        TString Database;
+        TString Query;
+        TString Session;
+        TString Tx;
+        ui64 AccessTime = 0;
+        ui64 CreateTime = 0;
+        bool Commit = false;
+        TString Topic;
+        ui64 Hash = 0;
+    };
+    TVector<TQuery> Queries;
     ui32 CreateSessionRequests = 0;
     ui32 SelectRequests = 0;
     ui32 UpdateRequests = 0;
@@ -250,30 +270,63 @@ private:
         auto response = MakeHolder<NKqp::TEvKqp::TEvCreateSessionResponse>();
         response->Record.SetYdbStatus(Settings.CreateSessionStatus);
         if (Settings.CreateSessionStatus == Ydb::StatusIds::SUCCESS) {
-            response->Record.MutableResponse()->SetSessionId("session-1");
+            response->Record.MutableResponse()->SetSessionId(ev->Get()->Record.GetRequest().GetDatabase() + "-session");
         }
         ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev, const TActorContext& ctx) {
-        const bool isUpdate = ev->Get()->Record.GetRequest().GetTxControl().commit_tx();
+        const auto& request = ev->Get()->Record.GetRequest();
+        const bool isUpdate = request.GetTxControl().commit_tx();
+        const bool shared = Settings.Migration && request.GetDatabase() == "/Root/shared";
+        TQuery query;
+        query.Database = request.GetDatabase();
+        query.Query = request.GetQuery();
+        query.Session = request.GetSessionId();
+        query.Tx = request.GetTxControl().tx_id();
+        query.Commit = isUpdate;
+        if (auto it = request.GetYdbParameters().find("$AccessTime"); it != request.GetYdbParameters().end()) {
+            query.AccessTime = it->second.value().uint64_value();
+        }
+        if (auto it = request.GetYdbParameters().find("$CreateTime"); it != request.GetYdbParameters().end()) {
+            query.CreateTime = it->second.value().uint64_value();
+        }
+        if (auto it = request.GetYdbParameters().find("$Topic"); it != request.GetYdbParameters().end()) {
+            query.Topic = it->second.value().text_value();
+        }
+        if (auto it = request.GetYdbParameters().find("$Hash"); it != request.GetYdbParameters().end()) {
+            query.Hash = Settings.Migration ? it->second.value().uint32_value() : it->second.value().uint64_value();
+        }
+        const bool nameKey = Settings.Migration && query.Topic != "0+42";
+        Queries.push_back(std::move(query));
         auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
 
-        if (isUpdate) {
+        if (request.GetType() == NKikimrKqp::QUERY_TYPE_SQL_DDL) {
+            response->Record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
+        } else if (shared && Settings.SharedStatus != Ydb::StatusIds::SUCCESS) {
+            response->Record.SetYdbStatus(Settings.SharedStatus);
+        } else if (isUpdate) {
             ++UpdateRequests;
             auto status = Settings.UpdateStatus;
-            if (Settings.UpdateAbortsBeforeSuccess > 0) {
+            if (!shared && Settings.UpdateAbortsBeforeSuccess > 0) {
                 --Settings.UpdateAbortsBeforeSuccess;
                 status = Ydb::StatusIds::ABORTED;
+                if (Settings.PartitionAfterAbort) {
+                    Settings.SelectPartition = Settings.PartitionAfterAbort;
+                }
             }
             response->Record.SetYdbStatus(status);
         } else {
             ++SelectRequests;
             response->Record.SetYdbStatus(Settings.SelectStatus);
             if (Settings.SelectStatus == Ydb::StatusIds::SUCCESS) {
-                response->Record.MutableResponse()->MutableTxMeta()->set_id("tx-1");
+                response->Record.MutableResponse()->MutableTxMeta()->set_id(request.GetDatabase() + "-tx");
                 *response->Record.MutableResponse()->AddYdbResults() =
-                    MakeSelectResultSet(Settings.SelectPartition, Settings.SelectSeqNo);
+                    MakeSelectResultSet(nameKey
+                        && (shared ? Settings.SharedNameKeyPartition.has_value() : Settings.NameKeyPartition.has_value())
+                        ? (shared ? Settings.SharedNameKeyPartition : Settings.NameKeyPartition)
+                        : (shared ? Settings.SharedPartition : Settings.SelectPartition),
+                        shared ? Settings.SharedSeqNo : Settings.SelectSeqNo);
             }
         }
         ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
@@ -420,6 +473,12 @@ struct TEnv {
         app.PQConfig.SetTopicsAreFirstClassCitizen(firstClassCitizen);
         app.PQConfig.SetUseSrcIdMetaMappingInFirstClass(useSrcIdMapping);
         app.PQConfig.SetSourceIdTablePath("/Root/.metadata/TopicPartitionsMapping");
+        if (kqpSettings.Migration) {
+            app.FeatureFlags.SetEnableTopicSourceIdMappingById(true);
+            app.FeatureFlags.SetEnablePartitionMappingTableMigrationPhase1(true);
+            app.PQConfig.SetDatabase("/Root/shared");
+            app.PQConfig.SetSourceIdTablePath("/Root/shared/PQ/SourceIdMeta2");
+        }
         Runtime.Initialize(app.Unwrap());
         Runtime.GetAppData().TenantName = "/Root";
 
@@ -985,6 +1044,249 @@ Y_UNIT_TEST(RegisteredSourceId_PersistsSeqNo) {
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 0);
     UNIT_ASSERT(result->SeqNo);
     UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
+}
+
+
+void SetupMigration(TEnv& env, bool split = false) {
+    auto config = split ? MakeSmConfig() : MakeOldConfig();
+    config.MutablePQTabletConfig()->SetYdbDatabasePath("/Root/local");
+    config.MutablePQTabletConfig()->SetTopicPath("/Root/local/topic-1");
+    config.MutablePQTabletConfig()->MutableId()->SetId(42);
+    config.MutablePQTabletConfig()->MutableId()->SetTxStep(0);
+    AddPartition(config, 0, {}, split ? std::optional<TString>("M") : std::nullopt);
+    AddPartition(config, 1, split ? std::optional<TString>("M") : std::nullopt, {});
+    if (split) {
+        env.SetupSm(std::move(config));
+    } else {
+        env.SetupOld(std::move(config));
+    }
+    env.RegisterTablet(0, new TTabletMock());
+    env.RegisterTablet(1, new TTabletMock());
+    env.RegisterBalancer(new TTabletMock());
+}
+
+Y_UNIT_TEST(MigrationPhase1_LocalHitDoesNotAccessSharedDatabase) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    settings.SelectSeqNo = 17;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    const auto actor = env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 3); // DDL, SELECT, UPSERT
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("/Root/local/.metadata/SourceIdMeta2"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("Hash Uint32"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("SourceId Utf8"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("PRIMARY KEY (Hash, SourceId, Topic)"));
+    UNIT_ASSERT(!env.Kqp->Queries[0].Query.Contains("ProducerId"));
+    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("DECLARE $Hash AS Uint32"));
+    for (const auto& query : env.Kqp->Queries) {
+        UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/local");
+    }
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Tx, "/Root/local-tx");
+    const ui32 updatesBeforeRefresh = env.Kqp->UpdateRequests;
+    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&]() {
+        return env.Kqp->UpdateRequests > updatesBeforeRefresh;
+    };
+    env.Runtime.DispatchEvents(options, TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->UpdateRequests, updatesBeforeRefresh + 1);
+    UNIT_ASSERT(env.Kqp->Queries.back().Query.Contains("SET AccessTime"));
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Database, "/Root/local");
+}
+
+Y_UNIT_TEST(MigrationPhase1_CopiesSharedRowWithoutUpdatingIt) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedPartition = 1;
+    settings.SharedSeqNo = 23;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    // The shared row has AccessTime = 2 ms; copy it at a later test time.
+    env.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+    const ui64 expectedAccessTime = env.Runtime.GetCurrentTime().MilliSeconds();
+    env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 23);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Database, "/Root/shared");
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Query, "SELECT 1;");
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/shared-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Tx, "/Root/local-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].CreateTime, 1);
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].AccessTime, expectedAccessTime);
+}
+
+Y_UNIT_TEST(MigrationPhase1_CreatesBothRowsWithSameTimestamps) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.StartOld("source", 0);
+    UNIT_ASSERT(env.WaitResult());
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 5);
+    UNIT_ASSERT(queries[3].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Database, "/Root/shared");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Database, "/Root/local");
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Hash, queries[4].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Topic, queries[4].Topic);
+    UNIT_ASSERT(queries[4].Query.Contains("/Root/local/.metadata/SourceIdMeta2"));
+    UNIT_ASSERT(!queries[4].Query.Contains("ProducerId"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].AccessTime, queries[4].AccessTime);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].CreateTime, queries[4].CreateTime);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/shared-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Tx, "/Root/local-tx");
+}
+
+Y_UNIT_TEST(MigrationPhase1_LocalConflictRereadsWinningPartition) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedPartition = 0;
+    settings.UpdateAbortsBeforeSuccess = 1;
+    settings.PartitionAfterAbort = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 7);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[5].Database, "/Root/local");
+    UNIT_ASSERT(!env.Kqp->Queries[5].Commit);
+}
+
+Y_UNIT_TEST(MigrationPhase1_SharedErrorDoesNotCreateLocalBinding) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedStatus = Ydb::StatusIds::UNAVAILABLE;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.StartOld("source");
+    UNIT_ASSERT(env.WaitError());
+    for (const auto& query : env.Kqp->Queries) {
+        UNIT_ASSERT(!query.Commit);
+    }
+}
+
+Y_UNIT_TEST(MigrationPhase1_SplitChooserUsesLocalMapping) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env, true);
+    env.StartSm("A_source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 3);
+}
+
+
+Y_UNIT_TEST(MigrationPhase1_WithoutTopicId) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedPartition = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.Config.MutablePQTabletConfig()->ClearId();
+    env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Topic, env.Converter->GetClientsideName());
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, queries[1].Topic);
+    const auto key = NSourceIdEncoding::EncodeSrcId(env.Converter->GetTopicForSrcIdHash(),
+        "source", ESourceIdTableGeneration::SrcIdMeta2);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Hash, key.Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries.back().Hash, key.Hash);
+}
+
+Y_UNIT_TEST(MigrationPhase1_TopicIdFlagDisabled) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedPartition = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.Runtime.GetAppData().FeatureFlags.SetEnableTopicSourceIdMappingById(false);
+    env.StartOld("source");
+    UNIT_ASSERT(env.WaitResult());
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2); // SELECT and UPSERT in T0, no local DDL.
+    for (const auto& query : env.Kqp->Queries) {
+        UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/shared");
+        UNIT_ASSERT(query.Query.Contains("/Root/shared/PQ/SourceIdMeta2"));
+    }
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Topic, env.Converter->GetClientsideName());
+}
+
+Y_UNIT_TEST(MigrationPhase1_DoesNotReadLocalNameKey) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.NameKeyPartition = 1;
+    settings.SharedPartition = 0;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    // TxStep == 0 disables the legacy-key fallback; enter the migration window.
+    env.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+    env.Config.MutablePQTabletConfig()->MutableId()->SetTxStep(TAppData::TimeProvider->Now().MilliSeconds());
+    env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 0);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/local");
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Topic, "0+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Database, "/Root/shared");
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, "0+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries.back().Database, "/Root/local");
+    UNIT_ASSERT_VALUES_EQUAL(queries.back().Topic, "0+42");
+}
+
+Y_UNIT_TEST(MigrationPhase1_SharedNameFallbackDuringTopicIdMigration) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedNameKeyPartition = 1;
+    settings.SharedSeqNo = 29;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    // TxStep == 0 disables the legacy-key fallback; enter the migration window.
+    env.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+    env.Config.MutablePQTabletConfig()->MutableId()->SetTxStep(TAppData::TimeProvider->Now().MilliSeconds());
+    env.StartOld("source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 29);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 6);
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Database, "/Root/shared");
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, "0+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Topic, env.Converter->GetClientsideName());
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/shared-tx");
+    const auto key = NSourceIdEncoding::EncodeSrcId(env.Converter->GetTopicForSrcIdHash(),
+        "source", ESourceIdTableGeneration::SrcIdMeta2);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Hash, key.Hash);
+    UNIT_ASSERT(queries[4].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Database, "/Root/shared");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Topic, "0+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Tx, "/Root/shared-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].CreateTime, 1);
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].CreateTime, queries[5].CreateTime);
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].AccessTime, queries[5].AccessTime);
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Hash, queries[5].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[5].Topic, "0+42");
+    UNIT_ASSERT_VALUES_EQUAL(queries[5].Tx, "/Root/local-tx");
 }
 
 } // Y_UNIT_TEST_SUITE(TPartitionChooserActorScenarios)

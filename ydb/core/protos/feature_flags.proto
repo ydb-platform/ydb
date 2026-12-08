@@ -533,4 +533,5 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexTtl = 418 [default = true];
     // Logical table checksums for server-side S3 and FS export/import
     optional bool EnableBackupTableChecksum = 419 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 420 [default = false];
 }

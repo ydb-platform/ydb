@@ -1364,8 +1364,12 @@ public:
     }
 
     // `cancelled`: the connect fails because the driver stops, which is not a session error.
-    static void CheckFailedFirstConnect(bool cancelled) {
-        TMockedTopicReader reader({}, true, false, cancelled);
+    // `direct`: the reader connects, and the connect of its Direct Read stream fails instead.
+    static void CheckFailedFirstConnect(bool cancelled, bool direct = false) {
+        TMockedTopicReader reader({}, true, direct, cancelled);
+        if (direct) {
+            TDirectReadFixture(reader).Factory->FailCreation(EStatus::UNAVAILABLE, {}, true);
+        }
         reader.StopExport();
 
         auto stop = reader.Registry->GetCounter("ydb.topic.reader.session.errors",
@@ -1484,6 +1488,10 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
 
     Y_UNIT_TEST(CancelledFirstConnectRecordsNoSessionError) {
         NTopic::NTests::TDirectReadSessionImplTestSetup::CheckFailedFirstConnect(true);
+    }
+
+    Y_UNIT_TEST(CancelledDirectReadConnectRecordsNoSessionError) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckFailedFirstConnect(true, true);
     }
 
     Y_UNIT_TEST(CountsExactReaderBytesFromControlAndDirectStreams) {

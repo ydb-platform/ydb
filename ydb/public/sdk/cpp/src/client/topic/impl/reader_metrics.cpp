@@ -56,15 +56,19 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
         return nullptr;
     }
 
-    NMetrics::TLabels labels{
-        {std::string(NObs::MetricLabel::kEndpoint), endpoint},
-        {std::string(NObs::MetricLabel::kDatabase), database},
-        {std::string(NObs::MetricLabel::kReaderName), settings.ReaderName_},
-    };
-    if (!settings.WithoutConsumer_) {
-        labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
+    try {
+        NMetrics::TLabels labels{
+            {std::string(NObs::MetricLabel::kEndpoint), endpoint},
+            {std::string(NObs::MetricLabel::kDatabase), database},
+            {std::string(NObs::MetricLabel::kReaderName), settings.ReaderName_},
+        };
+        if (!settings.WithoutConsumer_) {
+            labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
+        }
+        return Create(connections->GetMetricExporter(), std::move(registry), std::move(labels));
+    } catch (...) {
+        return nullptr; // out of memory: the reader works without metrics
     }
-    return Create(connections->GetMetricExporter(), std::move(registry), std::move(labels));
 }
 
 std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(

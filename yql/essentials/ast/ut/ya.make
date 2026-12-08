@@ -13,7 +13,6 @@ SRCS(
 
 PEERDIR(
     library/cpp/yson/node
-    yql/essentials/ast/serialize
     yql/essentials/ast/test_support
 )
 

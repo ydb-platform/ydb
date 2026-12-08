@@ -574,9 +574,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
         checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
         checkQuery(single("_pool_1"), EHit::Miss, "[[11u]]", {"_pool_1"});
-        // SQL comments do not contribute to the generic plan key.
+        // Moving the SELECT gives it a new source position. Other pool tables
+        // can reuse either layout, including the one with a large leading comment.
         const TString padding = TStringBuilder() << "/*" << TString(70 * 1024, 'x') << "*/ ";
-        checkQuery(padding + single(poolD), EHit::GenericPlan, "[[44u]]", {poolD});
+        checkQuery(padding + single(poolD), EHit::Miss, "[[44u]]", {poolD});
+        checkQuery(padding + single("_pool_2"), EHit::GenericPlan, "[[22u]]", {"_pool_2"});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
         // A whole executable can have multiple results reading the same table slot.

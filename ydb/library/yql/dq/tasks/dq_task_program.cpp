@@ -67,8 +67,7 @@ const TStructExprType* CollectParameters(NNodes::TCoLambda program, TExprContext
 
 TString BuildProgram(NNodes::TCoLambda program, const TStructExprType& paramsType,
                      const NCommon::IMkqlCallableCompiler& compiler, const TTypeEnvironment& typeEnv,
-                     const IFunctionRegistry& funcRegistry, TExprContext& exprCtx, const TVector<TExprBase>& reads, const TSpillingSettings& spillingSettings,
-                     TVector<TPositionHandle>* embeddedPositions)
+                     const IFunctionRegistry& funcRegistry, TExprContext& exprCtx, const TVector<TExprBase>& reads, const TSpillingSettings& spillingSettings)
 {
     TProgramBuilder pgmBuilder(typeEnv, funcRegistry);
 
@@ -87,7 +86,6 @@ TString BuildProgram(NNodes::TCoLambda program, const TStructExprType& paramsTyp
 
     NYql::NCommon::TMkqlBuildContext ctx(compiler, pgmBuilder, exprCtx, program.Ref().UniqueId(), std::move(arguments));
     ctx.Parameters = paramsNode;
-    ctx.EmbeddedPositions = embeddedPositions;
 
     TRuntimeNode rootNode = MkqlBuildExpr(program.Body().Ref(), ctx);
 

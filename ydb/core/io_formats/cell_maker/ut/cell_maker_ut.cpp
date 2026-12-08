@@ -5,8 +5,30 @@
 
 namespace NKikimr::NFormats {
 
-Y_UNIT_TEST_SUITE(JsonDoubleCell) {
-    Y_UNIT_TEST(IntegerTokens) {
+namespace {
+
+template <typename T>
+void CheckIntegerToken(TStringBuf text, NScheme::TTypeId typeId, T expected) {
+    NJson::TJsonValue json;
+    UNIT_ASSERT_C(NJson::ReadJsonTree(text, &json), text);
+    TMemoryPool pool(256);
+    TCell cell;
+    TString error;
+    UNIT_ASSERT_C(MakeCell(cell, json, NScheme::TTypeInfo(typeId), pool, error), text << ": " << error);
+    UNIT_ASSERT_VALUES_EQUAL_C(cell.AsValue<T>(), expected, text);
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(JsonFloatingPointCell) {
+    Y_UNIT_TEST(FloatFromIntegerTokens) {
+        CheckIntegerToken("18014398509481984", NScheme::NTypeIds::Float, 0x1p54f);
+        CheckIntegerToken("-18014398509481984", NScheme::NTypeIds::Float, -0x1p54f);
+        // Just above the midpoint between two floats. Rounding via double would round down.
+        CheckIntegerToken("9223372586610589697", NScheme::NTypeIds::Float, 0x1.000002p63f);
+    }
+
+    Y_UNIT_TEST(DoubleFromIntegerTokens) {
         const std::pair<TStringBuf, double> cases[] = {
             {"9007199254740992", 0x1p53},
             {"9007199254740993", 0x1p53},
@@ -18,13 +40,7 @@ Y_UNIT_TEST_SUITE(JsonDoubleCell) {
             {"18446744073709551615", 0x1p64},
         };
         for (const auto& [text, expected] : cases) {
-            NJson::TJsonValue json;
-            UNIT_ASSERT_C(NJson::ReadJsonTree(text, &json), text);
-            TMemoryPool pool(256);
-            TCell cell;
-            TString error;
-            UNIT_ASSERT_C(MakeCell(cell, json, NScheme::TTypeInfo(NScheme::NTypeIds::Double), pool, error), text << ": " << error);
-            UNIT_ASSERT_VALUES_EQUAL_C(cell.AsValue<double>(), expected, text);
+            CheckIntegerToken(text, NScheme::NTypeIds::Double, expected);
         }
     }
 }

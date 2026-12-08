@@ -43,6 +43,9 @@ public:
 
     void AddTask(const TTask& task, std::optional<TNodeId> node);
 
+    void DeferPlacementGroups();
+    void ResolveMapInputs(TKqpTasksGraph& graph);
+
     void EstimateTasksResources();
 
     void DistributeTasksToNodes(const TPlacementParams& params = {});
@@ -157,6 +160,19 @@ private:
     THashMap<TStageId, TStageIdx> StageIds; // TStageId -> TStageIdx
     std::vector<TStage> Stages;             // TStageIdx -> TStage
     std::vector<TGroup> Groups;             // TGroupIdx -> TGroup
+
+    struct TStageDraft {
+        TStageInfo* Info;
+        EStageType Type;
+        std::list<TStageId> Inputs;
+        std::optional<TStageId> CopyInput;
+        std::vector<std::pair<ui64, std::optional<TNodeId>>> Tasks;
+    };
+
+    bool DeferGroups = false;
+    bool ResolvedMapInputs = false;
+    THashMap<TStageId, TStageIdx> DraftIds;
+    std::vector<TStageDraft> Drafts;
 
     mutable std::vector<TColumnsPerNode> LastFeasible; // last feasible per-group column distribution found by Shrink.
 };

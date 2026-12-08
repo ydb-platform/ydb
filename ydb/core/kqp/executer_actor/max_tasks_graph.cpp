@@ -57,6 +57,12 @@ void TMaxTasksGraph::AddNode(TNodeId node) {
 }
 
 void TMaxTasksGraph::AddStage(TStageInfo& stageInfo, EStageType type, const std::list<TStageId>& inputs, std::optional<TStageId> copyInput) {
+    if (DeferGroups) {
+        Y_ENSURE(DraftIds.emplace(stageInfo.Id, Drafts.size()).second);
+        Drafts.push_back({&stageInfo, type, inputs, copyInput, {}});
+        return;
+    }
+
     TStage newStage;
     newStage.Info = &stageInfo;
     newStage.Type = type;
@@ -109,6 +115,11 @@ TMaxTasksGraph::TNodeIdx TMaxTasksGraph::ResolveNodeIdx(TNodeId node) const {
 }
 
 void TMaxTasksGraph::AddTask(const TTask& task, std::optional<TNodeId> node) {
+    if (DeferGroups) {
+        Drafts.at(DraftIds.at(task.StageId)).Tasks.emplace_back(task.Id, node);
+        return;
+    }
+
     const TStageIdx stageIdx = StageIds.at(task.StageId);
     auto& stage = Stages.at(stageIdx);
     auto& group = Groups.at(stage.Group);
@@ -141,6 +152,362 @@ void TMaxTasksGraph::AddTask(const TTask& task, std::optional<TNodeId> node) {
     }
 
     CheckInvariants();
+}
+
+void TMaxTasksGraph::DeferPlacementGroups() {
+    DeferGroups = true;
+}
+
+void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
+    if (!DeferGroups) {
+        return;
+    }
+
+    using TConnection = NKqpProto::TKqpPhyConnection;
+    using TShuffle = NKqpProto::TKqpPhyCnHashShuffle;
+
+    const auto physicalStage = [&](TStageIdx stage) -> const NKqpProto::TKqpPhyStage& {
+        const auto& info = *Drafts[stage].Info;
+        return info.Meta.GetStage(info.Id);
+    };
+    const auto producer = [&](TStageIdx consumer, const TConnection& edge) {
+        const auto id = graph.MakeStageId(Drafts[consumer].Info->Id.TxId, edge.GetStageIndex());
+        return DraftIds.at(id);
+    };
+    const auto isLookupMap = [](const TConnection& edge) {
+        return edge.HasDqSourceStreamLookup() &&
+            edge.GetDqSourceStreamLookup().GetShuffleMode() == NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_MAP;
+    };
+    std::vector<THashMap<ui32, size_t>> outputUses(Drafts.size());
+    for (TStageIdx stage = 0; stage < Drafts.size(); ++stage) {
+        for (const auto& edge : physicalStage(stage).GetInputs()) {
+            ++outputUses[producer(stage, edge)][edge.GetOutputIndex()];
+        }
+        const auto& info = *Drafts[stage].Info;
+        if (stage == 0 || info.Id.TxId != Drafts[stage - 1].Info->Id.TxId) {
+            for (ui32 i = 0; i < info.Meta.Tx.Body->ResultsSize(); ++i) {
+                const auto& edge = info.Meta.Tx.Body->GetResults(i).GetConnection();
+                ++outputUses[producer(stage, edge)][edge.GetOutputIndex()];
+            }
+        }
+    }
+
+    struct TScanLayout {
+        std::vector<std::optional<std::pair<TNodeId, size_t>>> Buckets;
+        std::vector<ui32> KeyTypes;
+        bool operator==(const TScanLayout&) const = default;
+    };
+    const size_t stageCount = Drafts.size();
+    std::vector<std::optional<TScanLayout>> scans(stageCount);
+    std::vector<bool> columnReads(stageCount);
+    std::vector<bool> fixed(stageCount);
+    std::vector<std::optional<size_t>> externalCapacity(stageCount);
+    std::vector<std::vector<std::optional<TNodeId>>> pins(stageCount);
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        const auto& draft = Drafts[stage];
+        const auto& meta = draft.Info->Meta;
+        const auto& physical = physicalStage(stage);
+        const bool hardConstraint = physical.GetIsSinglePartition() || physical.GetIsEffectsStage() || meta.IsCsWriteAffinitySink();
+        if (!hardConstraint && physical.SourcesSize() == 1 && physical.GetSources(0).HasExternalSource()) {
+            externalCapacity[stage] = physical.GetSources(0).GetExternalSource().GetPartitionedTaskParams().size();
+        }
+        fixed[stage] = hardConstraint || (meta.TasksType != TStageInfoMeta::COMPUTE_TASKS && !externalCapacity[stage]);
+        if (std::ranges::any_of(draft.Tasks, [](const auto& task) { return task.second.has_value(); })) {
+            for (const auto& task : draft.Tasks) {
+                pins[stage].push_back(task.second);
+            }
+            std::ranges::sort(pins[stage]);
+        }
+        columnReads[stage] = meta.TasksType == TStageInfoMeta::SCAN_TASKS && meta.ColumnTableInfoPtr != nullptr;
+        if (!columnReads[stage] || !physical.GetIsShuffleEliminated() || !meta.Tx.Body->EnableShuffleElimination()) {
+            continue;
+        }
+        const auto& table = meta.ColumnTableInfoPtr->Description;
+        const auto& sharding = table.GetSharding();
+        if (!sharding.HasHashSharding() || !sharding.ColumnShardsSize() ||
+            sharding.GetHashSharding().GetFunction() != NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64 ||
+            sharding.GetHashSharding().TabletsForConsistencySize() ||
+            sharding.ColumnShardsSize() != table.GetColumnShardCount()) {
+            continue;
+        }
+
+        auto& layout = scans[stage].emplace();
+        layout.Buckets.resize(sharding.ColumnShardsSize());
+        for (const auto& column : sharding.GetHashSharding().GetColumns()) {
+            layout.KeyTypes.push_back(meta.TableConstInfo->Columns.at(column).Type.GetTypeId());
+        }
+        THashMap<ui64, size_t> bucketByShard;
+        for (size_t bucket = 0; bucket < layout.Buckets.size(); ++bucket) {
+            bucketByShard.emplace(sharding.GetColumnShards(bucket), bucket);
+        }
+        THashMap<TNodeId, size_t> slotsPerNode;
+        for (const auto& [id, node] : draft.Tasks) {
+            Y_ENSURE(node, "ColumnShard scan task has no node");
+            ++slotsPerNode[*node];
+        }
+        THashMap<TNodeId, size_t> nextShard;
+        for (const auto& [shard, partition] : meta.PrunedPartitions.at(0)) {
+            const auto node = graph.GetMeta().ShardIdToNodeId.at(shard);
+            layout.Buckets.at(bucketByShard.at(shard)) = std::pair{node, nextShard[node]++ % slotsPerNode.at(node)};
+        }
+    }
+
+    struct TTarget {
+        size_t Count = 0;
+        std::optional<TStageIdx> Anchor;
+        std::optional<TStageIdx> Placement;
+        TShuffle::HashKindCase Hash = TShuffle::kHashV1;
+    };
+    std::vector<std::optional<TTarget>> targets(stageCount);
+    const auto canResize = [&](TStageIdx stage, size_t count) {
+        if (externalCapacity[stage]) {
+            return count <= *externalCapacity[stage] && (count || !*externalCapacity[stage]);
+        }
+        return !fixed[stage] || Drafts[stage].Tasks.size() == count;
+    };
+    const auto mapInput = [&](TStageIdx stage, const TConnection& edge) {
+        return edge.HasMap() && !Drafts[stage].Info->Meta.RepartitionedInputs.contains(edge.GetInputIndex());
+    };
+    const auto compatibleTargets = [&](const TTarget& left, const TTarget& right) {
+        if (left.Count != right.Count || left.Hash != right.Hash) {
+            return false;
+        }
+        if (left.Anchor && right.Anchor) {
+            return *scans[*left.Anchor] == *scans[*right.Anchor];
+        }
+        if (left.Anchor || right.Anchor) {
+            return false;
+        }
+        return left.Placement == right.Placement || (left.Placement && right.Placement &&
+            pins[*left.Placement] == pins[*right.Placement]);
+    };
+    const auto placementConflicts = [&](TStageIdx stage, const TTarget& target) {
+        if (pins[stage].empty() || !target.Placement) {
+            return false;
+        }
+        const auto& actual = pins[stage];
+        const auto& required = pins[*target.Placement];
+        const bool resize = actual.size() != target.Count;
+        if (resize && actual.front() != actual.back()) {
+            return true;
+        }
+        for (size_t i = 0; i < required.size(); ++i) {
+            const auto pin = actual[resize ? 0 : i];
+            if (pin && required[i] && pin != required[i]) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto setShuffle = [&](TStageIdx stage, const TConnection& edge, const TTarget& target) {
+        const auto source = producer(stage, edge);
+        const auto& from = Drafts[source];
+        const bool empty = targets[source] ? !targets[source]->Count
+            : from.Tasks.empty() && (fixed[source] || externalCapacity[source] == 0);
+        Y_ENSURE(empty || outputUses[source].at(edge.GetOutputIndex()) == 1,
+            "Cannot repartition shared output " << edge.GetOutputIndex() << " of stage " << from.Info->Id.StageId
+            << " into stage " << Drafts[stage].Info->Id.StageId);
+        auto copy = edge;
+        auto& shuffle = *copy.MutableHashShuffle();
+        if (edge.HasMap()) {
+            const auto& map = edge.GetMap();
+            Y_ENSURE(empty || (map.RepartitionKeyColumnsSize() > 0 &&
+                    map.RepartitionKeyColumnsSize() == map.RepartitionKeyColumnTypesSize()),
+                "Cannot repartition map input " << edge.GetInputIndex() << " from stage " << from.Info->Id.StageId
+                << " into stage " << Drafts[stage].Info->Id.StageId << ": no verified repartition keys");
+            *shuffle.MutableKeyColumns() = map.GetRepartitionKeyColumns();
+            if (target.Anchor) {
+                *shuffle.MutableColumnShardHashV1()->MutableKeyColumnTypes() = map.GetRepartitionKeyColumnTypes();
+            }
+            shuffle.SetUseSpilling(true);
+        }
+        if (target.Anchor) {
+            const auto& expected = scans[*target.Anchor]->KeyTypes;
+            const auto& keyTypes = shuffle.GetColumnShardHashV1().GetKeyColumnTypes();
+            Y_ENSURE((empty && edge.HasMap()) || std::ranges::equal(keyTypes, expected),
+                "Cannot align shuffle from stage " << from.Info->Id.StageId << " into stage "
+                << Drafts[stage].Info->Id.StageId << ": incompatible ColumnShard partition keys");
+        } else if (target.Hash == TShuffle::kHashV2) {
+            shuffle.MutableHashV2();
+        } else {
+            shuffle.MutableHashV1();
+        }
+        Drafts[stage].Info->Meta.RepartitionedInputs.insert_or_assign(edge.GetInputIndex(), std::move(copy));
+    };
+
+    // Resolve downstream consumers first. A shared producer retains the first layout
+    // assigned to it, and an incompatible use gets its own shuffle.
+    for (TStageIdx stage = stageCount; stage-- > 0;) {
+        const auto& inputs = physicalStage(stage).GetInputs();
+        if (targets[stage] || std::ranges::count_if(inputs, [&](const auto& edge) { return edge.HasMap() || isLookupMap(edge); }) < 2) {
+            continue;
+        }
+
+        TTarget target;
+        std::optional<TShuffle::HashKindCase> frontierHash;
+        std::vector<bool> visited(stageCount);
+        std::vector<TStageIdx> pending{stage};
+        while (!pending.empty()) {
+            const auto current = pending.back();
+            pending.pop_back();
+            if (visited[current]) {
+                continue;
+            }
+            visited[current] = true;
+            const auto count = Drafts[current].Tasks.size();
+            if (current != stage) {
+                target.Count = std::max(target.Count, count);
+            }
+            if (scans[current] && count && (!target.Anchor ||
+                count > Drafts[*target.Anchor].Tasks.size() ||
+                (count == Drafts[*target.Anchor].Tasks.size() && current < *target.Anchor))) {
+                target.Anchor = current;
+            }
+            for (const auto& edge : physicalStage(current).GetInputs()) {
+                if (mapInput(current, edge) || isLookupMap(edge)) {
+                    pending.push_back(producer(current, edge));
+                } else if (edge.HasHashShuffle() && !frontierHash) {
+                    frontierHash = edge.GetHashShuffle().GetHashKindCase();
+                }
+            }
+        }
+        if (target.Anchor) {
+            target.Count = Drafts[*target.Anchor].Tasks.size();
+            target.Placement = target.Anchor;
+            target.Hash = TShuffle::kColumnShardHashV1;
+        } else if (frontierHash == TShuffle::kHashV2) {
+            target.Hash = TShuffle::kHashV2;
+        }
+        if (!target.Placement) {
+            for (TStageIdx candidate = 0; candidate <= stage; ++candidate) {
+                if (visited[candidate] && !pins[candidate].empty() && pins[candidate].size() == target.Count) {
+                    target.Placement = candidate;
+                    break;
+                }
+            }
+        }
+        Y_ENSURE(canResize(stage, target.Count), "Cannot align map inputs of fixed stage " << Drafts[stage].Info->Id.StageId);
+        Y_ENSURE(!placementConflicts(stage, target), "Cannot align pinned map consumer stage " << Drafts[stage].Info->Id.StageId);
+
+        std::fill(visited.begin(), visited.end(), false);
+        pending.push_back(stage);
+        while (!pending.empty()) {
+            const auto current = pending.back();
+            pending.pop_back();
+            if (visited[current]) {
+                continue;
+            }
+            visited[current] = true;
+            targets[current] = target;
+            auto& meta = Drafts[current].Info->Meta;
+            if (target.Anchor) {
+                meta.MapAlignmentAnchor = Drafts[*target.Anchor].Info->Id;
+            }
+
+            for (const auto& edge : physicalStage(current).GetInputs()) {
+                const auto source = producer(current, edge);
+                if (mapInput(current, edge) || isLookupMap(edge)) {
+                    const bool differentScan = columnReads[source] && target.Count &&
+                        (!scans[source] || !target.Anchor || *scans[source] != *scans[*target.Anchor]);
+                    const bool sharedConflict = targets[source] && !compatibleTargets(*targets[source], target);
+                    const bool incompatible = differentScan || sharedConflict ||
+                        !canResize(source, target.Count) || placementConflicts(source, target);
+                    if (incompatible) {
+                        Y_ENSURE(edge.HasMap(), "Cannot repartition stream lookup input of stage " << Drafts[current].Info->Id.StageId);
+                        setShuffle(current, edge, target);
+                    } else if (!targets[source]) {
+                        pending.push_back(source);
+                    }
+                } else if (edge.HasHashShuffle() && edge.GetHashShuffle().GetHashKindCase() != target.Hash) {
+                    // Without optimizer-provided ColumnShard keys the hash frontier cannot
+                    // be redirected into a table layout safely.
+                    setShuffle(current, edge, target);
+                }
+            }
+        }
+    }
+
+    std::vector<TStageIdx> parent(stageCount);
+    std::iota(parent.begin(), parent.end(), 0);
+    const auto rootOf = [&](TStageIdx stage) {
+        while (parent[stage] != stage) {
+            parent[stage] = parent[parent[stage]];
+            stage = parent[stage];
+        }
+        return stage;
+    };
+    const auto merge = [&](TStageIdx left, TStageIdx right) {
+        left = rootOf(left);
+        right = rootOf(right);
+        parent[std::max(left, right)] = std::min(left, right);
+    };
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        for (const auto& edge : physicalStage(stage).GetInputs()) {
+            if (mapInput(stage, edge) || isLookupMap(edge)) {
+                merge(stage, producer(stage, edge));
+            }
+        }
+        if (Drafts[stage].CopyInput) {
+            const auto source = DraftIds.at(*Drafts[stage].CopyInput);
+            for (const auto& edge : physicalStage(stage).GetInputs()) {
+                if ((edge.HasStreamLookup() || edge.HasVectorResolve() || edge.HasSequencer()) &&
+                    producer(stage, edge) == source) {
+                    merge(stage, source);
+                }
+            }
+        }
+    }
+
+    struct TPlacementGroup {
+        std::optional<size_t> Count;
+        bool Fixed = false;
+    };
+    std::vector<TPlacementGroup> groups(stageCount);
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        auto& group = groups[rootOf(stage)];
+        if (targets[stage] || fixed[stage]) {
+            const auto count = targets[stage] ? targets[stage]->Count : Drafts[stage].Tasks.size();
+            Y_ENSURE(!group.Count || *group.Count == count, "Incompatible map task counts at stage " << Drafts[stage].Info->Id.StageId);
+            group.Count = count;
+        }
+        group.Fixed |= Drafts[stage].Type == FIXED || (targets[stage] && fixed[stage]);
+    }
+
+    DeferGroups = false;
+    ResolvedMapInputs = true;
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        auto& draft = Drafts[stage];
+        const auto root = rootOf(stage);
+        const auto& group = groups[root];
+        const auto count = group.Count.value_or(Drafts[root].Tasks.size());
+        Y_ENSURE(canResize(stage, count), "Cannot resize fixed stage " << draft.Info->Id.StageId);
+
+        // Align slot order across independently counted branches before adding their pins.
+        if (targets[stage] && !pins[stage].empty()) {
+            std::ranges::stable_sort(draft.Tasks, {}, [](const auto& task) { return task.second; });
+        }
+        const auto node = draft.Tasks.empty() ? std::nullopt : draft.Tasks.front().second;
+        if (draft.Tasks.size() > count) {
+            draft.Tasks.resize(count);
+        }
+        while (draft.Tasks.size() < count) {
+            auto& task = graph.AddTask(*draft.Info, TTask::UNKNOWN);
+            draft.Tasks.emplace_back(task.Id, node);
+        }
+
+        if (root == stage) {
+            AddStage(*draft.Info, group.Fixed ? FIXED : ANY, draft.Inputs);
+        } else {
+            AddStage(*draft.Info, COPY, draft.Inputs, Drafts[root].Info->Id);
+        }
+        for (const auto& [id, pin] : draft.Tasks) {
+            AddTask(graph.GetTask(id), pin);
+        }
+    }
+
+    Drafts.clear();
+    DraftIds.clear();
 }
 
 // static
@@ -606,6 +973,9 @@ size_t TMaxTasksGraph::GetStageTasksCount(const TStageId& stage, TNodeId node) c
 }
 
 size_t TMaxTasksGraph::GetStageTasksCount(const TStageId& stage) const {
+    if (DeferGroups) {
+        return Drafts.at(DraftIds.at(stage)).Tasks.size();
+    }
     return Stages.at(StageIds.at(stage)).Tasks.size();
 }
 
@@ -688,6 +1058,26 @@ size_t TMaxTasksGraph::CountChannelsOnNode(const std::vector<TColumnsPerNode>& c
     }
 
     ui64 totalChannels = 0;
+    if (ResolvedMapInputs) {
+        for (const auto& stage : Stages) {
+            const auto& physical = stage.Info->Meta.GetStage(stage.Info->Id);
+            auto inputStage = stage.Inputs.begin();
+            for (const auto& input : physical.GetInputs()) {
+                const auto inputGroup = Stages[*inputStage++].Group;
+                const bool shuffle = input.HasHashShuffle() || stage.Info->Meta.RepartitionedInputs.contains(input.GetInputIndex()) ||
+                    (input.HasDqSourceStreamLookup() &&
+                     input.GetDqSourceStreamLookup().GetShuffleMode() != NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_MAP);
+                const bool copy = !shuffle && inputGroup == stage.Group &&
+                    (input.HasMap() || input.HasDqSourceStreamLookup() || input.HasStreamLookup() ||
+                     input.HasSequencer() || input.HasVectorResolve());
+                const auto sourceTasks = columns[inputGroup][nodeIdx];
+                const auto targetTasks = columns[stage.Group][nodeIdx];
+                totalChannels += copy ? sourceTasks + targetTasks
+                    : sourceTasks * groupTotal[stage.Group] + targetTasks * groupTotal[inputGroup];
+            }
+        }
+        return totalChannels;
+    }
 
     for (TStageIdx stageIdx = 0; stageIdx < Stages.size(); ++stageIdx) {
         const auto& stage = Stages[stageIdx];

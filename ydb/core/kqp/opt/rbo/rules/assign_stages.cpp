@@ -40,11 +40,22 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     }
 }
 
-TIntrusivePtr<TConnection> MakeReplicateOutputConnection(const IOperator& replicateOutput, ui32 outputIndex) {
+TOrderedIUs<> GetMapRepartitionKeys(IOperator& input) {
+    if (!input.Props.Metadata) {
+        return {};
+    }
+    const auto& shuffle = input.Props.Metadata->ShuffledByColumns;
+    if (shuffle && shuffle->Unordered().IsSubsetOf(input.GetOutputIUs())) {
+        return *shuffle;
+    }
+    return {};
+}
+
+TIntrusivePtr<TConnection> MakeReplicateOutputConnection(IOperator& replicateOutput, ui32 outputIndex) {
     if (IsReplicatedRead(replicateOutput)) {
         return MakeIntrusive<TUnionAllConnection>(outputIndex);
     }
-    return MakeIntrusive<TMapConnection>(outputIndex);
+    return MakeIntrusive<TMapConnection>(outputIndex, GetMapRepartitionKeys(replicateOutput));
 }
 
 ui32 OutputIndex(const IOperator& input, TStageGraph& graph) {
@@ -287,7 +298,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             const auto connect = [&](ui32 index, ui32 output, TOrderedIUs<> keys, bool reuse) {
                 TIntrusivePtr<TConnection> connection;
                 if (reuse) {
-                    connection = MakeIntrusive<TMapConnection>(output);
+                    connection = MakeIntrusive<TMapConnection>(output, std::move(keys));
                 } else {
                     connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
                 }
@@ -300,7 +311,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto& op = CastOperator<IUnaryOperator>(*input);
-        const auto& child = *op.GetInput();
+        auto& child = *op.GetInput();
         if (IsMaterializedReplicateOutput(child) || TShareTableReadsStage::CanFuseWithInput(op, ctx, props)) {
             op.Props.StageId = child.Props.StageId;
         } else {
@@ -356,7 +367,8 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto& newStage = props.StageGraph.AddStage();
         aggregate->Props.StageId = newStage.Id();
         if (CanEliminateAggregateShuffle(*aggregate, ctx)) {
-            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TMapConnection>(output)));
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage,
+                MakeIntrusive<TMapConnection>(output, GetMapRepartitionKeys(*aggregate->GetInput()))));
         } else if (!aggregate->GetKeyColumns().Items().empty()) {
             props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TShuffleConnection>(GetAggregateInputShuffle(*aggregate), output)));
         } else {

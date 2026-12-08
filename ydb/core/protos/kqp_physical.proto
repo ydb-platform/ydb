@@ -247,6 +247,9 @@ message TKqpPhyCnParallelUnionAll {
 }
 
 message TKqpPhyCnMap {
+    // Ordered producer keys, present when the optimizer can repartition this edge.
+    repeated string RepartitionKeyColumns = 1;
+    repeated uint32 RepartitionKeyColumnTypes = 2;
 }
 
 message THashV1 {

@@ -1065,6 +1065,10 @@ public:
         return Ctx_->GetPeerName();
     }
 
+    TString GetAuthority() const override {
+        return Ctx_->GetAuthority();
+    }
+
     bool Validate(TString&) override {
         return true;
     }

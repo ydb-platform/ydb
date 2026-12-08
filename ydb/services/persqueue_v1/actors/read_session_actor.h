@@ -418,6 +418,7 @@ private:
     TString ClientPath;
     TString Session;
     TString PeerName;
+    TString Authority;
 
     bool ReadWithoutConsumer;
 

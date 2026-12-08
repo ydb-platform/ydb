@@ -6,14 +6,13 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
-#include <util/string/join.h>
-
 #include <library/cpp/digest/old_crc/crc.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <util/random/shuffle.h>
 
+#include <ydb/core/base/bootstrapper_tablet_type.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
@@ -136,6 +135,7 @@ public:
         PDiskSpace,
         ComputeState,
         TabletState,
+        BootstrapTabletState,
         SystemTabletState,
         OverloadState,
         NodeClockSkew,
@@ -2409,31 +2409,55 @@ public:
     Ydb::Monitoring::StatusFlag::Status FillBootstrapTablets(TSelfCheckContext context) {
         using TFlag = Ydb::Monitoring::StatusFlag;
         if (BootstrapConfigSnapshot && NodesInfo->IsOk() && context.Location.database().name() == DomainPath) {
+            const auto* bridge = GetBridgeInfo();
+            const auto* primary = bridge ? bridge->PrimaryPile : nullptr;
             for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
                 TVector<TNodeId> nodes(tablet.GetNode().begin(), tablet.GetNode().end());
                 SortUnique(nodes);
-                TVector<TNodeId> missing;
+                size_t reachable = 0;
+                bool primaryReachable = false;
                 for (auto nodeId : nodes) {
                     const auto it = NodeSystemState.find(nodeId);
-                    if (it == NodeSystemState.end() || !it->second.IsOk()) {
-                        missing.push_back(nodeId);
+                    if (it != NodeSystemState.end() && it->second.IsOk()) {
+                        ++reachable;
+                        if (primary && bridge->GetPileForNode(nodeId) == primary) {
+                            primaryReachable = true;
+                        }
                     }
                 }
-                if (missing.empty()) {
+                const bool missingPrimary = primary && !primaryReachable;
+                if (nodes.empty() || (reachable == nodes.size() && !missingPrimary)) {
                     continue;
                 }
 
-                const size_t reachable = nodes.size() - missing.size();
-                const auto status = reachable == 0 ? TFlag::RED : reachable == 1 ? TFlag::ORANGE : TFlag::BLUE;
+                // CheckBootPermitted uses the participating majority, capped at three.
+                // Whiteboard only reports node reachability, so use the configured participant count.
+                const size_t immediateBootQuorum = Min<size_t>(nodes.size() / 2 + 1, 3);
+                auto status = TFlag::BLUE;
+                if (reachable == 0 || missingPrimary) {
+                    status = TFlag::RED;
+                } else if (reachable == 1) {
+                    status = TFlag::ORANGE;
+                } else if (reachable < immediateBootQuorum) {
+                    status = TFlag::YELLOW;
+                }
                 TSelfCheckContext tabletContext(&context, "TABLET");
                 auto* location = tabletContext.Location.mutable_compute()->mutable_tablet();
                 const auto& info = tablet.GetInfo();
-                location->set_type(info.HasTabletType() ? TTabletTypes::EType_Name(info.GetTabletType())
-                    : NKikimrConfig::TBootstrap::ETabletType_Name(tablet.GetType()));
+                const auto type = TryBootstrapperTypeToTabletType(tablet.GetType());
+                location->set_type(type == TTabletTypes::TypeInvalid
+                    ? NKikimrConfig::TBootstrap::ETabletType_Name(tablet.GetType())
+                    : TTabletTypes::EType_Name(type));
                 location->set_count(1);
                 location->add_id(ToString(info.GetTabletID()));
+                if (missingPrimary) {
+                    tabletContext.Location.mutable_compute()->mutable_pile()->set_name(primary->Name);
+                    tabletContext.ReportStatus(status, TStringBuilder() << "No reachable bootstrap nodes in the primary pile for tablet "
+                        << info.GetTabletID(), ETags::BootstrapTabletState);
+                    continue;
+                }
                 tabletContext.ReportStatus(status, TStringBuilder() << "Bootstrap nodes reachable for tablet " << info.GetTabletID()
-                    << ": " << reachable << " of " << nodes.size() << " (unreachable: " << JoinSeq(", ", missing) << ")", ETags::TabletState);
+                    << ": " << reachable << " of " << nodes.size(), ETags::BootstrapTabletState);
             }
         }
         return context.GetOverallStatus();
@@ -2505,7 +2529,7 @@ public:
             tabletsStatus = MaxStatus(tabletsStatus, FillTablets(databaseState, nodeId, *computeStatus.mutable_tablets(), context));
         }
         if (tabletsStatus != Ydb::Monitoring::StatusFlag::GREEN) {
-            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState});
+            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState, ETags::BootstrapTabletState});
         }
         if (ReturnHints) {
             auto schemeShardId = databaseState.SchemeShardId;
@@ -3938,7 +3962,7 @@ public:
         databaseStatus.set_overall(dbContext.GetOverallStatus());
         context.UpdateMaxStatus(dbContext.GetOverallStatus());
         context.AddIssues(dbContext.IssueRecords);
-        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState})) {
+        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState, ETags::BootstrapTabletState})) {
             context.HasDegraded = true;
         }
     }

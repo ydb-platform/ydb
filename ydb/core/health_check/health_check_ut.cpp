@@ -65,12 +65,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
     Y_UNIT_TEST(BootstrapTabletReachability) {
         TPortManager ports;
-        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(3).SetUseRealThreads(false).SetDomainName("Root");
+        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(4).SetUseRealThreads(false).SetDomainName("Root");
         TServer server(settings);
         auto& runtime = *server.GetRuntime();
         const auto first = runtime.GetNodeId(0);
         const auto second = runtime.GetNodeId(1);
         const auto offline = runtime.GetNodeId(2);
+        const auto third = runtime.GetNodeId(3);
         const auto absent = offline + 100;
 
         auto config = std::make_shared<NKikimrConfig::TAppConfig>();
@@ -78,7 +79,6 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             auto* tablet = config->MutableBootstrapConfig()->AddTablet();
             tablet->SetType(NKikimrConfig::TBootstrap::NODE_BROKER);
             tablet->MutableInfo()->SetTabletID(id);
-            tablet->MutableInfo()->SetTabletType(TTabletTypes::NodeBroker);
             for (ui32 node : nodes) {
                 tablet->AddNode(node);
             }
@@ -88,6 +88,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         addTablet(102, {second, first, offline, first});
         addTablet(103, {second, offline});
         addTablet(104, {absent, offline});
+        addTablet(105, {first, second, offline, absent});
+        addTablet(106, {first, second, third, offline, absent, absent + 1});
 
         TActorId selfCheck;
         auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
@@ -112,32 +114,65 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TAutoPtr<IEventHandle> handle;
         const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
         using TFlag = Ydb::Monitoring::StatusFlag;
-        THashMap<TString, TFlag::Status> expected{{"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED}};
-        bool computeRed = false;
+        THashMap<TString, TFlag::Status> expected{
+            {"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED},
+            {"105", TFlag::YELLOW}, {"106", TFlag::BLUE}};
+        TString redTabletIssueId;
         for (const auto& issue : result.issue_log()) {
-            if (issue.type() == "COMPUTE" && issue.message() == "Compute has issues with tablets") {
-                computeRed |= issue.status() == TFlag::RED;
-            }
-            if (!issue.message().StartsWith("Bootstrap nodes reachable")) {
+            const auto& location = issue.location().compute().tablet();
+            if (issue.type() != "TABLET" || location.type() != "NodeBroker") {
                 continue;
             }
-            UNIT_ASSERT_VALUES_EQUAL(issue.type(), "TABLET");
-            const auto& location = issue.location().compute().tablet();
-            UNIT_ASSERT_VALUES_EQUAL(location.type(), "NodeBroker");
             UNIT_ASSERT_VALUES_EQUAL(location.id_size(), 1);
             const auto it = expected.find(location.id(0));
             UNIT_ASSERT(it != expected.end());
             UNIT_ASSERT_VALUES_EQUAL(issue.status(), it->second);
-            const TString counts = location.id(0) == "102" ? "2 of 3" : location.id(0) == "103" ? "1 of 2" : "0 of 2";
-            TString missing = ToString(offline);
-            if (location.id(0) == "104") {
-                missing += ", " + ToString(absent);
+            if (issue.status() == TFlag::RED) {
+                redTabletIssueId = issue.id();
             }
-            UNIT_ASSERT_STRING_CONTAINS(issue.message(), TStringBuilder() << counts << " (unreachable: " << missing << ")");
             expected.erase(it);
         }
         UNIT_ASSERT_C(expected.empty(), result.ShortDebugString());
-        UNIT_ASSERT(computeRed);
+        UNIT_ASSERT(AnyOf(result.issue_log(), [&](const auto& issue) {
+            return issue.type() == "COMPUTE" && issue.status() == TFlag::RED && IsIn(issue.reason(), redTabletIssueId);
+        }));
+
+        nodeObserver.Remove();
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(105, {first, second, absent, absent + 1});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto quorumLoss = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        UNIT_ASSERT_VALUES_EQUAL_C(quorumLoss.self_check_result(), Ydb::Monitoring::SelfCheck::DEGRADED, quorumLoss.ShortDebugString());
+
+        auto bridge = std::make_shared<TBridgeInfo>();
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "secondary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(1), .Name = "primary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED, .IsPrimary = true});
+        bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->PrimaryPile = &bridge->Piles[1];
+        bridge->StaticNodeIdToPile[first] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[second] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[third] = bridge->PrimaryPile;
+        bridge->StaticNodeIdToPile[absent] = bridge->PrimaryPile;
+        auto bridgeObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](auto&& ev) {
+            ev->Get()->BridgeInfo = bridge;
+        });
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(107, {first, second});
+        addTablet(108, {first, second, absent});
+        addTablet(109, {first, second, third});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto bridgeResult = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        THashSet<TString> missingPrimary{"107", "108"};
+        for (const auto& issue : bridgeResult.issue_log()) {
+            const auto& compute = issue.location().compute();
+            if (issue.type() == "TABLET" && compute.tablet().type() == "NodeBroker") {
+                UNIT_ASSERT_VALUES_EQUAL(issue.status(), TFlag::RED);
+                UNIT_ASSERT_VALUES_EQUAL(compute.pile().name(), "primary");
+                UNIT_ASSERT_VALUES_EQUAL(compute.tablet().id_size(), 1);
+                UNIT_ASSERT(missingPrimary.erase(compute.tablet().id(0)));
+            }
+        }
+        UNIT_ASSERT_C(missingPrimary.empty(), bridgeResult.ShortDebugString());
     }
 
     Y_UNIT_TEST(BasicNodeCheckRequest) {

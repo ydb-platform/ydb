@@ -18,6 +18,8 @@ SRCS(
     board_replica.cpp
     boot_type.cpp
     boot_type.h
+    bootstrapper_tablet_type.cpp
+    bootstrapper_tablet_type.h
     bridge.cpp
     bridge.h
     channel_profiles.h

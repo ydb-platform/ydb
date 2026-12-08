@@ -27,15 +27,15 @@ namespace NWriter {
 
         using TResult = TWrittenPageCollection;
 
-        TBlocks(ICone *cone, ui8 channel, ECache cache, ECacheMode cacheMode, ui32 block, bool stickyFlatIndex, bool isOuter = false, bool v2Only = false)
+        TBlocks(ICone *cone, ui8 channel, ui8 pageTableChannel, ECache cache, ECacheMode cacheMode, ui32 block, bool stickyFlatIndex, bool isOuter = false, bool v2Only = false)
             : Cone(cone)
-            , Channel(channel)
+            , PageTableChannel(pageTableChannel)
             , Cache(cache)
             , CacheMode(cacheMode)
             , StickyFlatIndex(stickyFlatIndex)
             , IsOuter(isOuter)
             , V2OnlyMode(v2Only && !isOuter)
-            , Writer(Cone->CookieRange(1), Channel, block, V2OnlyMode)
+            , Writer(Cone->CookieRange(1), channel, block, V2OnlyMode)
         {
         }
 
@@ -48,7 +48,7 @@ namespace NWriter {
         {
             Writer.PushSkipEntry();
 
-            if (auto meta = Writer.Finish(false /* omit empty page collection */)) {
+            if (auto meta = Writer.Finish(false /* omit empty page collection */, Cone->CookieRange(0).GroupBy(PageTableChannel))) {
                 for (auto &glob : Writer.Grab()) {
                     Cone->Put(std::move(glob));
                 }
@@ -124,12 +124,12 @@ namespace NWriter {
     private:
         NPageCollection::TLargeGlobId CutToChunks(TArrayRef<const char> body)
         {
-            return Cone->Put(0, Channel, body, Writer.MaxBlobSize);
+            return Cone->Put(0, PageTableChannel, body, Writer.MaxBlobSize);
         }
 
     private:
         ICone * const Cone = nullptr;
-        const ui8 Channel = Max<ui8>();
+        const ui8 PageTableChannel;
         const ECache Cache = ECache::None;
         const ECacheMode CacheMode = ECacheMode::Regular;
         const bool StickyFlatIndex;

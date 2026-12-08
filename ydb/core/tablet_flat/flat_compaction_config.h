@@ -170,6 +170,9 @@ namespace NKikimr::NTabletFlatExecutor {
             if (NWriter::ApplyDescriptorChannel(output.Layout, output.Writer, descriptorChannel)) {
                 addChannel(descriptorChannel);
             }
+            if (tier) {
+                output.Writer.VirtualGroupPageTableChannel = descriptorChannel;
+            }
         }
     }
 

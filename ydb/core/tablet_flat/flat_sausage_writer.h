@@ -5,6 +5,8 @@
 #include "flat_page_iface.h"
 #include "util_basics.h"
 
+#include <optional>
+
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -70,7 +72,7 @@ namespace NPageCollection {
             Record.PushInplace(page, body);
         }
 
-        TSharedData Finish(bool empty)
+        TSharedData Finish(bool empty, std::optional<ui32> pageTableGroup = {})
         {
             Y_ENSURE(SkippedBytes == 0, "PushSkipEntry not called before Finish");
             Flush();
@@ -78,7 +80,7 @@ namespace NPageCollection {
             TSharedData meta;
 
             if (Record.Pages() || empty) {
-                meta = Record.Finish();
+                meta = Record.Finish(pageTableGroup && *pageTableGroup != Record.Group);
             }
 
             return meta;

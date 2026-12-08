@@ -506,6 +506,7 @@ public:
         const NKikimrDataEvents::ELockMode lockMode,
         const bool collectAffectedRows,
         const IKqpTransactionManagerPtr& txManager,
+        const ui64 dataShardMaxWritePayloadBytes,
         const TActorId sessionActorId,
         TIntrusivePtr<TKqpCounters> counters,
         TIntrusivePtr<NACLib::TUserContext> userCtx)
@@ -536,6 +537,7 @@ public:
             TShardedWriteControllerSettings {
                 .MemoryLimitTotal = MessageSettings.InFlightMemoryLimitPerActorBytes,
                 .ColumnShardMaxOperationBytes = MessageSettings.ColumnShardMaxOperationBytes,
+                .DataShardMaxWritePayloadBytes = dataShardMaxWritePayloadBytes,
                 .Inconsistent = InconsistentTx,
                 .EnableWriteSeqNum = AttachWriteSeqNum,
                 .WriterIndex = WriterIndex,
@@ -921,13 +923,17 @@ public:
             {"tableId", TableId},
             {"partitionsCount", Partitioning->Size()});
 
+        const bool repeatResolve = bool(ShardedWriteController->GetPartitioning());
         if (!Prepare()) {
             return;
         }
 
-        // Flush old data to new shards
         UpdateShards();
-        FlushToShards();
+        // OnReady handles flush triggers, including on the first resolve. Only a
+        // routing refresh can leave an earlier flush waiting to resume.
+        if (repeatResolve) {
+            SendToShards(ShardedWriteController->GetPendingFlushShards());
+        }
     }
 
     void OnOverloadReady(const ui64 shardId, const ui64 seqNo) {
@@ -1437,10 +1443,20 @@ public:
         UpdateShards();
     }
 
-    bool FlushToShards() {
+    bool FlushToShards(bool limitPayload) {
+        try {
+            return SendToShards(ShardedWriteController->StartFlush(limitPayload));
+        } catch (const TDataShardRowTooLarge& e) {
+            RuntimeError(NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
+                NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, e.what());
+            return false;
+        }
+    }
+
+    bool SendToShards(TVector<ui64> shards) {
         // A synchronous error may destroy the controller. Own the candidate IDs
         // and return before touching any more writer state in that case.
-        for (const auto shardId : ShardedWriteController->GetPendingShardIds()) {
+        for (const auto shardId : shards) {
             if (!SendDataToShard(shardId)) {
                 return false;
             }
@@ -1634,7 +1650,7 @@ public:
         YDB_LOG_ENSURE(InconsistentTx || AttachWriteSeqNum);
         const auto metadata = ShardedWriteController->GetMessageMetadata(shardId);
         if (!metadata) {
-            YDB_LOG_INFO("Shard retry skipped because metadata was not found.",
+            YDB_LOG_INFO("Shard retry skipped because there is no write in flight.",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", shardId});
             return;
@@ -3259,6 +3275,7 @@ public:
                 Settings.GetLockMode(),
                 Settings.GetCollectAffectedRows(),
                 nullptr,
+                /* dataShardMaxWritePayloadBytes */ 0,
                 TActorId{},
                 Counters,
                 UserCtx);
@@ -3443,7 +3460,7 @@ private:
             }
 
             if (Closed || outOfMemory || CheckpointInProgress) {
-                if (!WriteTableActor->FlushToShards()) {
+                if (!WriteTableActor->FlushToShards(/*limitPayload=*/false)) {
                     return false;
                 }
             }
@@ -3966,6 +3983,8 @@ public:
         }
 
         auto keyColumnTypes = BuildKeyColumnTypes(keyColumns);
+        const ui64 payloadLimit = MessageSettings.EnableDataShardWritePayloadLimit
+            ? MessageSettings.DataShardMaxWritePayloadBytes : 0;
         TKqpTableWriteActor* ptr = new TKqpTableWriteActor(
             this,
             settings.Database,
@@ -3983,6 +4002,7 @@ public:
             settings.TransactionSettings.LockMode,
             settings.TransactionSettings.CollectAffectedRows,
             TxManager,
+            payloadLimit,
             SessionActorId,
             Counters,
             UserCtx);
@@ -4859,17 +4879,18 @@ public:
         }
 
         YDB_LOG_DEBUG("Flush data", {"logPrefix", this->LogPrefix});
-        auto flushWriter = [&](TKqpTableWriteActor* actor) {
+        auto flushWriter = [&](TKqpTableWriteActor* actor, bool limitPayload) {
             if (IsFlushParticipant(*actor) && actor->IsReady()) {
                 actor->FlushBuffers();
-                return actor->FlushToShards();
+                return actor->FlushToShards(limitPayload);
             }
             return true;
         };
         if (CurrentStateFunc() == &TThis::StateFlush) {
             WritersToFlush.clear();
             for (auto* actor : WritersSinceLastFlush) {
-                if (!flushWriter(actor)) {
+                // TxId is set for a flush required by commit.
+                if (!flushWriter(actor, /*limitPayload=*/!TxId)) {
                     return false;
                 }
             }
@@ -4880,7 +4901,7 @@ public:
             WritersToFlush.clear();
             for (const auto& [_, info] : WriteInfos) {
                 for (const auto& [pathId, actor] : info.Actors) {
-                    if (!flushWriter(actor.WriteActor)) {
+                    if (!flushWriter(actor.WriteActor, /*limitPayload=*/false)) {
                         // A synchronous error may already have cleared WriteInfos.
                         return false;
                     }
@@ -4892,7 +4913,7 @@ public:
         // opening its shard queue, or a resolve that makes it ready to send.
         auto writers = std::exchange(WritersToFlush, {});
         for (auto* writer : writers) {
-            if (!flushWriter(writer)) {
+            if (!flushWriter(writer, /*limitPayload=*/true)) {
                 return false;
             }
         }
@@ -6243,7 +6264,7 @@ public:
         YDB_LOG_ENSURE(writer.IsReady());
         if (IsFlushParticipant(writer)) {
             writer.FlushBuffers();
-            if (!writer.FlushToShards()) {
+            if (!writer.FlushToShards(/*limitPayload=*/!TxId)) {
                 return false;
             }
         }
@@ -6349,6 +6370,11 @@ public:
     void OnMessageAcknowledged(TKqpTableWriteActor& writer, ui64 shardId,
             const IShardedWriteController::TMessageAcknowledgedResult& result) override {
         if (CurrentStateFunc() != &TThis::StateFlush || !PendingFlushWriters) {
+            // The first ACK can relieve memory pressure. Finish the previously selected
+            // flush even if the buffer now has room for more incoming data.
+            if (result.HasNextData && !writer.SendDataToShard(shardId)) {
+                return;
+            }
             Process();
             return;
         }

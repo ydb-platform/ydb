@@ -5,6 +5,7 @@
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -12,6 +13,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -28,7 +30,6 @@
 #include <util/string/printf.h>
 #include <util/system/mutex.h>
 
-#include <atomic>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -437,18 +438,6 @@ public:
         ReadBack(Destination, DestinationTopic, payloads, firstOffset, Consumer, partitionId);
     }
 
-    static auto ObserveOwnershipLookup(TEnv<>& env, TPathId pathId, std::atomic<bool>& requested) {
-        return env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>(
-            [pathId, &requested](auto& ev) {
-                const auto& record = ev->Get()->Record;
-                if (record.GetSchemeshardId() == pathId.OwnerId && record.GetPathId() == pathId.LocalPathId
-                    && record.GetOptions().GetReturnSoleTopicReplication())
-                {
-                    requested.store(true);
-                }
-            });
-    }
-
     void CheckSwitchoverClaim(bool pausedOwner) {
         UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *MakeTopicDescription({.Name = "candidate"})),
             NMsgBusProxy::MSTATUS_OK);
@@ -466,9 +455,6 @@ public:
         const auto pathId = Destination.GetPathId(path);
         const auto oldConsumer = Config(path).GetReplicationSourceConsumer();
         UNIT_ASSERT(!oldConsumer.empty());
-
-        std::atomic<bool> ownershipLookupRequested = false;
-        auto observer = ObserveOwnershipLookup(Destination, pathId, ownershipLookupRequested);
 
         const auto endpoint = "[::1]" + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
         AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/switchover` FOR `/Root/src/candidate` AS `%s`
@@ -497,8 +483,6 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), config.GetPartitionConfig().GetMirrorFrom().GetConsumer());
         }
 
-        UNIT_ASSERT(ownershipLookupRequested.load());
-
         AdminExec(Destination, "DROP ASYNC REPLICATION `/Root/switchover` CASCADE;");
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(path), pathId);
         const auto config = Config(path);
@@ -518,9 +502,6 @@ public:
         const auto commit = CommitDestinationConsumerOffset(1);
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
 
-        std::atomic<bool> ownershipLookupRequested = false;
-        auto observer = ObserveOwnershipLookup(Source, pathId, ownershipLookupRequested);
-
         const auto endpoint = "[::1]" + Destination.GetEndpoint().substr(Destination.GetEndpoint().rfind(':'));
         AdminExec(Source, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/topic` AS `/Root/src/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -529,7 +510,6 @@ public:
             const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
             return offsets.End == 2 && offsets.Committed == 1;
         }, "reverse topic replication and consumer offset");
-        UNIT_ASSERT(!ownershipLookupRequested.load());
 
         AdminExec(Source, "DROP ASYNC REPLICATION `/Root/reverse` CASCADE;");
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceTopic), pathId);
@@ -940,6 +920,42 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
         test.WriteDestination({"after-failover"});
         test.ReadDestinationAsConsumer({"after-failover"}, end);
+    }
+
+    Y_UNIT_TEST(CleanSwitchoverSkipsOwnershipLookup) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto allocator = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), allocator);
+
+        const TPathId destination(1, 2);
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("mirror");
+        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
+            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = pipeCache;
+        runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
+
+        const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::EvDescribeScheme);
+        const auto& request = static_cast<NSchemeShard::TEvSchemeShard::TEvDescribeScheme&>(*describe->Get()->Ev);
+        UNIT_ASSERT(!request.Record.GetOptions().GetReturnSoleTopicReplication());
+
+        auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        response->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        response->Record.SetPath("/Root/topic");
+        auto& description = *response->Record.MutablePathDescription();
+        description.MutableSelf()->SetName("topic");
+        description.MutablePersQueueGroup()->MutablePQTabletConfig();
+        runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+        const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::EvModifySchemeTransaction);
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

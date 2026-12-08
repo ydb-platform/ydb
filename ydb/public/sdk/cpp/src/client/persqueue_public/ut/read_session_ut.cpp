@@ -1213,7 +1213,8 @@ public:
     static TDirectReadResponse ReceiveResponse(std::shared_ptr<TReaderMetrics> metrics) {
         TDirectReadSession session(0, "", TReadSessionSettings(), std::make_shared<IDirectReadSessionControlCallbacks>(),
             nullptr, nullptr, TLog{}, std::move(metrics));
-        session.PartitionSessions.emplace(1, TDirectReadPartitionSession{.PartitionSessionId = 1});
+        session.PartitionSessions.emplace(1, TDirectReadPartitionSession{
+            .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
         response.set_partition_session_id(1);
         response.mutable_partition_data()->set_partition_session_id(1);

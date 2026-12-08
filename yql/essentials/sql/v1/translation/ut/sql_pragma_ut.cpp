@@ -3,24 +3,26 @@
 #include <yql/essentials/sql/v1/translation/sql.h>
 #include <yql/essentials/sql/v1/translation/sql_query.h>
 
+#include <array>
+
 using namespace NSQLTranslationV1;
 
 Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma) {
 
 Y_UNIT_TEST(LowersCallsInBothLanguageVersions) {
-    const std::pair<NYql::TLangVersion, TStringBuf> defaults[] = {
+    const std::array<std::pair<NYql::TLangVersion, TStringBuf>, 2> defaults = {{
         {NYql::MakeLangVersion(2026, 2), "TestBitLegacy"},
         {NYql::MakeLangVersion(2026, 3), "TestBitNew"},
-    };
+    }};
     for (const auto& [version, defaultImplementation] : defaults) {
         NSQLTranslation::TTranslationSettings settings;
         settings.LangVer = version;
-        const std::pair<TStringBuf, TStringBuf> cases[] = {
+        const std::array<std::pair<TStringBuf, TStringBuf>, 4> cases = {{
             {"", defaultImplementation},
             {"legacy", "TestBitLegacy"},
             {"new", "TestBitNew"},
             {"fail", "TestBitFailOnString"},
-        };
+        }};
         for (const auto& [mode, binding] : cases) {
             TStringBuilder query;
             if (mode) {

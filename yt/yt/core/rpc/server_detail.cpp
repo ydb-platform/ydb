@@ -230,6 +230,11 @@ TSharedRefArray TServiceContextBase::BuildResponseMessage()
     ToProto(header.mutable_service(), ServiceName_);
     ToProto(header.mutable_method(), MethodName_);
 
+    auto arriveInstant = GetArriveInstant();
+    if (auto startTime = GetStartTime(); startTime && arriveInstant != TInstant::Zero()) {
+        header.set_server_remote_wait_time(ToProto(arriveInstant - *startTime));
+    }
+
     if (RequestHeader_->has_response_format()) {
         header.set_format(RequestHeader_->response_format());
     }

@@ -451,7 +451,11 @@ private:
             return;
         }
 
-        auto& response = *ev->Get()->Arena->Allocate<Ydb::Query::ExecuteQueryResponsePart>();
+        Ydb::Query::ExecuteQueryResponsePart localResponse;
+        // Swapping a result set across arenas would copy its rows and columns.
+        auto& response = kqpResponse.GetYdbResults().empty()
+            ? localResponse
+            : *ev->Get()->Arena->Allocate<Ydb::Query::ExecuteQueryResponsePart>();
 
         if (NeedReportStats(*Request_->GetProtoRequest())) {
             hasTrailingMessage = true;

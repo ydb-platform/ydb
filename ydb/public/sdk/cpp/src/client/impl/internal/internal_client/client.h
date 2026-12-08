@@ -23,6 +23,8 @@ namespace NYdb::inline Dev::NMetrics {
 namespace NYdb::inline Dev {
 
 class TDbDriverState;
+struct TEndpointChannelSettings;
+struct TSslCredentials;
 struct TListEndpointsResult;
 
 class IInternalClient {
@@ -33,6 +35,7 @@ public:
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     virtual void DeleteChannels(const std::vector<std::string>& endpoints) = 0;
 #endif
+    virtual TEndpointChannelSettings GetEndpointChannelSettings(const TSslCredentials&, const std::string&) const = 0;
     virtual TBalancingPolicy::TImpl GetBalancingSettings() const = 0;
     virtual bool StartStatCollecting(::NMonitoring::IMetricRegistry* sensorsRegistry) = 0;
     virtual ::NMonitoring::TMetricRegistry* GetMetricRegistry() = 0;

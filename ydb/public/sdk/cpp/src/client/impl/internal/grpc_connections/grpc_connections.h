@@ -150,6 +150,7 @@ public:
 
         SetGrpcCompressionAlgorithm(clientConfig, GRpcCompressionAlgorithm_);
 
+        TEndpointRecord endpoint;
         if (dbState->DiscoveryMode != EDiscoveryMode::Off) {
             if (std::is_same<TService,Ydb::Discovery::V1::DiscoveryService>()
                 || dbState->Database.empty()
@@ -157,7 +158,7 @@ public:
             {
                 SetGrpcKeepAlive(clientConfig, GRPC_KEEP_ALIVE_TIMEOUT_FOR_DISCOVERY, GRpcKeepAlivePermitWithoutCalls_);
             } else {
-                auto endpoint = dbState->EndpointPool.GetEndpoint(preferredEndpoint, endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
+                endpoint = dbState->EndpointPool.GetEndpoint(preferredEndpoint, endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
                 if (!endpoint) {
                     return {nullptr, TEndpointKey()};
                 }
@@ -169,20 +170,29 @@ public:
             }
         }
 
+        const auto* transport = endpoint.Transport ? endpoint.Transport.get() : dbState->EndpointPool.GetBootstrapBinding();
+        if (transport) {
+            clientConfig.EndpointGeneration = *transport;
+            clientConfig.Bootstrap = !endpoint.Transport;
+        }
         if (UsePerChannelTcpConnection_) {
             clientConfig.IntChannelParams[GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL] = 1;
         }
 
         std::unique_ptr<TServiceConnection<TService>> conn;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-        ChannelPool_.GetStubsHolderLocked(
-            clientConfig.Locator, clientConfig, [&conn, this](NYdbGrpc::TStubsHolder& holder) mutable {
+        ChannelPool_->GetStubsHolderLocked(
+            transport ? transport->Key : clientConfig.Locator, clientConfig, [&conn, this](NYdbGrpc::TStubsHolder& holder) mutable {
             conn.reset(GRpcClientLow_.CreateGRpcServiceConnection<TService>(holder).release());
         });
 #else
         conn = std::move(GRpcClientLow_.CreateGRpcServiceConnection<TService>(clientConfig));
 #endif
-        return {std::move(conn), TEndpointKey(clientConfig.Locator, 0)};
+        conn->Transport = endpoint.Transport;
+        if (endpoint.Channel) {
+            conn->RpcStop = {endpoint.Channel, &endpoint.Channel->Stop};
+        }
+        return {std::move(conn), TEndpointKey(std::move(clientConfig.Locator), 0, std::move(endpoint.Channel), std::move(endpoint.SslTargetNameOverride), std::move(endpoint.Transport))};
     }
 
     template<class TService, class TRequest, class TResponse>
@@ -403,7 +413,7 @@ public:
                                 if (!pollEnded) {
                                     dbState->StatCollector.IncReqFailDueTransportError();
                                     dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
@@ -620,7 +630,7 @@ public:
                             Y_ABORT_UNLESS(processor);
                             auto finishedCallback = [dbState, endpoint] (TGrpcStatus grpcStatus) {
                                 if (!grpcStatus.Ok() && grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
                             };
                             processor->AddFinishedCallback(std::move(finishedCallback));
@@ -632,7 +642,7 @@ public:
                             dbState->StatCollector.IncReqFailDueTransportError();
                             dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
                             if (grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                dbState->EndpointPool.BanEndpoint(endpoint);
                             }
                             TPlainStatus status(std::move(grpcStatus), endpoint.GetEndpoint(), {});
                             driverScope->RunGuarded(
@@ -729,7 +739,7 @@ public:
                                 Y_ABORT_UNLESS(processor);
                                 auto finishedCallback = [dbState, endpoint] (TGrpcStatus grpcStatus) {
                                     if (!grpcStatus.Ok() && grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                        dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                        dbState->EndpointPool.BanEndpoint(endpoint);
                                     }
                                 };
                                 processor->AddFinishedCallback(std::move(finishedCallback));
@@ -741,7 +751,7 @@ public:
                                 dbState->StatCollector.IncReqFailDueTransportError();
                                 dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
                                 if (grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
                                 TPlainStatus status(std::move(grpcStatus), endpoint.GetEndpoint(), {});
                                 driverScope->RunGuarded(
@@ -764,10 +774,13 @@ public:
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     void DeleteChannels(const std::vector<std::string>& endpoints) override {
         for (const auto& endpoint : endpoints) {
-            ChannelPool_.DeleteChannel(endpoint);
+            ChannelPool_->DeleteChannel(endpoint);
         }
     }
 #endif
+
+    TEndpointChannelSettings GetEndpointChannelSettings(const TSslCredentials&, const std::string&) const override;
+    TDuration GetGrpcChannelCloseTimeout() const { return GrpcChannelCloseTimeout_; }
 
     bool GetDrainOnDtors() const;
     TBalancingPolicy::TImpl GetBalancingSettings() const override;
@@ -945,9 +958,8 @@ private:
     const NYdbGrpc::TTcpKeepAliveSettings TcpKeepAliveSettings_;
     const bool TcpNoDelay_;
     const TDeadline::Duration SocketIdleTimeout_;
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-    NYdbGrpc::TChannelPool ChannelPool_;
-#endif
+    const TDuration GrpcChannelCloseTimeout_;
+    const std::shared_ptr<NYdbGrpc::TChannelPool> ChannelPool_;
     // State for default database, token pair
     TDbDriverStatePtr DefaultState_;
 

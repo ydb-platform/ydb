@@ -20,6 +20,8 @@ PEERDIR(
 )
 
 SRCS(
+    channel_retirement_ut.cpp
+    discovery_ut.cpp
     driver_ut.cpp
 )
 

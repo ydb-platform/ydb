@@ -40,6 +40,15 @@ TCredentialsWaitResult ReadyResult(NThreading::TFuture<void> future) {
 
 } // anonymous namespace
 
+TEndpointChannelSettings TGRpcConnectionsImpl::GetEndpointChannelSettings(const TSslCredentials& ssl, const std::string& discoveryEndpoint) const {
+    const bool useXds = NYdbGrpc::TGRpcClientConfig(discoveryEndpoint).UseXds;
+    auto pem = ssl.IsEnabled || !ssl.CaCert.empty() ? std::make_shared<grpc::SslCredentialsOptions>(TStringType{ssl.CaCert}, TStringType{ssl.PrivateKey}, TStringType{ssl.Cert}) : nullptr;
+    return {GrpcChannelCloseTimeout_, [pool = std::weak_ptr(ChannelPool_), pem, useXds](const TEndpointRecord& record, bool afterWithdrawal) {
+        auto generation = NYdbGrpc::TEndpointGeneration::Get(record.Endpoint, record.SslTargetNameOverride, useXds, pem);
+        return NYdbGrpc::TChannelPool::Bind(pool, std::move(generation), afterWithdrawal);
+    }, NYdbGrpc::TEndpointBinding::Bootstrap(NYdbGrpc::TEndpointGeneration::Get(discoveryEndpoint, {}, useXds, std::move(pem)))};
+}
+
 NThreading::TFuture<void> TGRpcConnectionsImpl::CredentialsReadyToWaitFor(
     const TDbDriverStatePtr& dbState,
     const TRpcRequestSettings& requestSettings,
@@ -326,9 +335,8 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpKeepAliveSettings_(params->GetTcpKeepAliveSettings())
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-    , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
-#endif
+    , GrpcChannelCloseTimeout_(params->GetGrpcChannelCloseTimeout())
+    , ChannelPool_(std::make_shared<NYdbGrpc::TChannelPool>(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_))
     , MetricRegistry_(params->GetExternalMetricRegistry())
     , TraceProvider_(params->GetTraceProvider())
     , BuildInfoWithoutObservability_(BuildFullBuildInfo(*params, false))
@@ -348,7 +356,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
                 return false;
             }
 
-            ChannelPool_.DeleteExpiredStubsHolders();
+            ChannelPool_->DeleteExpiredStubsHolders();
             return true;
         };
         AddPeriodicTask(channelPoolUpdateWrapper, SocketIdleTimeout_ / 10);

@@ -157,46 +157,120 @@ void TChannelPool::GetStubsHolderLocked(
     const TGRpcClientConfig& config,
     std::function<void(TStubsHolder&)> cb)
 {
+    const auto& ssl = config.SslCredentials;
+    const auto key = std::tie(channelId, config.SslTargetNameOverride, config.UseXds, config.EnableSsl,
+        ssl.pem_root_certs, ssl.pem_private_key, ssl.pem_cert_chain);
     {
-        std::shared_lock readGuard(RWMutex_);
-        const auto it = Pool_.find(channelId);
-        if (it != Pool_.end()) {
-            if (!it->second.IsChannelBroken() && !(Now() > it->second.GetLastUseTime() + UpdateReUseTime_)) {
-                return cb(it->second);
-            }
+        std::shared_lock guard(RWMutex_);
+        auto it = Pool_.find(key);
+        if (it != Pool_.end() && (!config.Bootstrap || it->second.Bootstrap_) && !it->second.IsChannelBroken() && Now() <= it->second.GetLastUseTime() + UpdateReUseTime_) {
+            return cb(it->second);
         }
     }
-    {
-        std::unique_lock writeGuard(RWMutex_);
-        {
-            auto it = Pool_.find(channelId);
-            if (it != Pool_.end()) {
-                if (!it->second.IsChannelBroken()) {
-                    EraseFromQueueByTime(it->second.GetLastUseTime(), channelId);
-                    auto now = Now();
-                    LastUsedQueue_.emplace(now, channelId);
-                    it->second.SetLastUseTime(now);
-                    return cb(it->second);
-                } else {
-                    // This channel can't be used. Remove from pool to create new one
-                    EraseFromQueueByTime(it->second.GetLastUseTime(), channelId);
-                    Pool_.erase(it);
-                }
-            }
+
+    std::unique_lock guard(RWMutex_);
+    auto it = Pool_.find(key);
+    if (it != Pool_.end()) {
+        EraseFromQueue(it);
+        if (it->second.IsChannelBroken()) {
+            Pool_.erase(it);
+            it = Pool_.end();
         }
+    }
+    if (it == Pool_.end()) {
         auto mutator = NImpl::CreateGRpcSocketMutator(TcpKeepAliveSettings_, TcpNoDelay_);
-        // will be destroyed inside grpc
-        cb(Pool_.emplace(channelId, CreateChannelInterface(config, mutator)).first->second);
-        LastUsedQueue_.emplace(Pool_.at(channelId).GetLastUseTime(), channelId);
+        it = Pool_.try_emplace(key, CreateChannelInterface(config, mutator), config.Bootstrap).first;
+    }
+    it->second.Bootstrap_ |= config.Bootstrap;
+    it->second.SetLastUseTime(Now());
+    LastUsedQueue_.emplace(it->second.GetLastUseTime(), it);
+    cb(it->second);
+}
+
+void TEndpointBinding::Retire() const {
+    TEndpointGeneration::Retire();
+    if (auto owner = Pool.lock()) {
+        std::unique_lock lock(owner->RWMutex_);
+        if (auto it = owner->Bindings_.find(Key); it != owner->Bindings_.end()) {
+            it->second.Withdrawn = true;
+        }
     }
 }
 
-void TChannelPool::DeleteChannel(const std::string& channelId) {
+TEndpointBinding::~TEndpointBinding() {
+    if (auto owner = Pool.lock()) {
+        owner->DeleteChannel(Key, this);
+    }
+}
+
+std::shared_ptr<TEndpointBinding> TChannelPool::Bind(std::weak_ptr<TChannelPool> pool, TEndpointGeneration generation, bool afterWithdrawal) {
+    auto owner = pool.lock();
+    if (!owner) {
+        return std::make_shared<TEndpointBinding>(std::move(generation), std::move(pool), std::string{});
+    }
+    std::unique_lock guard(owner->RWMutex_);
+    generation = generation.Latest();
+    const auto prefix = generation.AddressKey();
+    std::weak_ptr<TEndpointBinding> preferred;
+    auto preferredId = std::numeric_limits<uint64_t>::max();
+    TEndpointGeneration warm;
+    for (auto it = owner->Bindings_.lower_bound(prefix); it != owner->Bindings_.end() && it->first.starts_with(prefix);) {
+        const auto& [transport, removals, binding, withdrawn] = it->second;
+        const bool sameRoute = transport.Route == generation.Route;
+        if (binding.expired() && (withdrawn || (!sameRoute && removals != transport.RemovalCount()))) {
+            owner->EraseChannelLocked(it->first);
+            it = owner->Bindings_.erase(it);
+            continue;
+        }
+        if (sameRoute && (!afterWithdrawal || transport.Id == generation.Id)) {
+            if (!binding.expired() && transport.Id < preferredId) {
+                preferred = binding;
+                preferredId = transport.Id;
+            } else if (binding.expired() && !warm.Route) {
+                warm = transport;
+            }
+        }
+        ++it;
+    }
+    if (auto binding = preferred.lock()) {
+        return binding;
+    }
+    if (warm.Route) {
+        generation = std::move(warm);
+    }
+    auto key = generation.PoolKey();
+    auto& entry = owner->Bindings_.try_emplace(key, TBindingEntry{generation, generation.RemovalCount(), {}}).first->second;
+    auto binding = std::make_shared<TEndpointBinding>(std::move(generation), std::move(pool), std::move(key));
+    entry.Binding = binding;
+    return binding;
+}
+
+void TChannelPool::DeleteChannel(const std::string& channelId, const TEndpointGeneration* generation) {
     std::unique_lock writeLock(RWMutex_);
-    auto poolIt = Pool_.find(channelId);
-    if (poolIt != Pool_.end()) {
-        EraseFromQueueByTime(poolIt->second.GetLastUseTime(), channelId);
-        Pool_.erase(poolIt);
+    TKey first;
+    std::get<0>(first) = channelId;
+    const auto channel = Pool_.lower_bound(first);
+    const bool warm = channel != Pool_.end() && std::get<0>(channel->first) == channelId;
+    if (auto it = Bindings_.find(channelId); it != Bindings_.end()) {
+        if (!it->second.Binding.expired() || (generation && !it->second.Withdrawn && warm)) {
+            return;
+        }
+        Bindings_.erase(it);
+    }
+    EraseChannelLocked(channelId);
+}
+
+void TChannelPool::EraseChannelLocked(const std::string& channelId) {
+    TKey first;
+    std::get<0>(first) = channelId;
+    auto it = Pool_.lower_bound(first);
+    while (it != Pool_.end() && std::get<0>(it->first) == channelId) {
+        if (it->second.Bootstrap_) {
+            ++it;
+        } else {
+            EraseFromQueue(it);
+            it = Pool_.erase(it);
+        }
     }
 }
 
@@ -204,15 +278,19 @@ void TChannelPool::DeleteExpiredStubsHolders() {
     std::unique_lock writeLock(RWMutex_);
     auto lastExpired = LastUsedQueue_.lower_bound(Now() - ExpireTime_);
     for (auto i = LastUsedQueue_.begin(); i != lastExpired; ++i){
+        auto it = Bindings_.find(std::get<0>(i->second->first));
+        if (it != Bindings_.end() && it->second.Binding.expired()) {
+            Bindings_.erase(it);
+        }
         Pool_.erase(i->second);
     }
     LastUsedQueue_.erase(LastUsedQueue_.begin(), lastExpired);
 }
 
-void TChannelPool::EraseFromQueueByTime(const TInstant& lastUseTime, const std::string& channelId) {
-    auto [begin, end] = LastUsedQueue_.equal_range(lastUseTime);
-    auto pos = std::find_if(begin, end, [&](auto a){return a.second == channelId;});
-    Y_ABORT_UNLESS(pos != LastUsedQueue_.end(), "data corruption at TChannelPool");
+void TChannelPool::EraseFromQueue(TPool::iterator channel) {
+    auto [begin, end] = LastUsedQueue_.equal_range(channel->second.GetLastUseTime());
+    auto pos = std::find_if(begin, end, [&](const auto& entry) { return entry.second == channel; });
+    Y_ABORT_UNLESS(pos != end, "data corruption at TChannelPool");
     LastUsedQueue_.erase(pos);
 }
 

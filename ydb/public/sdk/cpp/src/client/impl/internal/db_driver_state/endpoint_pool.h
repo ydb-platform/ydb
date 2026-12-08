@@ -34,7 +34,8 @@ struct TEndpointUpdateResult {
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client, TEndpointChannelSettings channels);
+    const NYdbGrpc::TEndpointBinding* GetBootstrapBinding() const { return Channels_.Bootstrap.get(); }
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
@@ -46,7 +47,7 @@ public:
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
-    void BanEndpoint(const std::string& endpoint);
+    void BanEndpoint(const TEndpointKey& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
@@ -68,6 +69,7 @@ private:
 
 private:
     TListEndpointsResultProvider Provider_;
+    const TEndpointChannelSettings Channels_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

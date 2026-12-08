@@ -155,6 +155,78 @@ Y_UNIT_TEST_SUITE(StreamWriteTests) {
 }
 
 Y_UNIT_TEST_SUITE(ChannelPoolTests) {
+    Y_UNIT_TEST(AnotherDriverWithdrawalKeepsWarmTransport) {
+        const std::string address = "localhost:1";
+        auto primary = std::make_shared<TChannelPool>(TTcpKeepAliveSettings{}, TDuration::Max());
+        auto secondary = std::make_shared<TChannelPool>(TTcpKeepAliveSettings{}, TDuration::Max());
+        auto original = TEndpointGeneration::Get(address, {}, false, {});
+        auto first = TChannelPool::Bind(primary, original);
+        auto second = TChannelPool::Bind(secondary, original);
+        TGRpcClientConfig config(address);
+        config.EndpointGeneration = *second;
+        std::weak_ptr<TTestStub> warm;
+        secondary->GetStubsHolderLocked(second->Key, config, [&](auto& holder) {
+            warm = holder.template GetOrCreateStub<TTestStub>();
+        });
+        second.reset();
+        first->Retire();
+
+        auto next = TChannelPool::Bind(secondary, original.Latest());
+        UNIT_ASSERT_VALUES_EQUAL(next->Id, original.Id);
+        UNIT_ASSERT(!warm.expired());
+    }
+
+    Y_UNIT_TEST(DiscardsWarmRetiredSniAcrossDrivers) {
+        const std::string address = "localhost:1";
+        auto primary = std::make_shared<TChannelPool>(TTcpKeepAliveSettings{}, TDuration::Max());
+        auto secondary = std::make_shared<TChannelPool>(TTcpKeepAliveSettings{}, TDuration::Max());
+        auto original = TEndpointGeneration::Get(address, "original.example", false, {});
+        auto first = TChannelPool::Bind(primary, original);
+        auto second = TChannelPool::Bind(secondary, original);
+        TGRpcClientConfig config(address);
+        config.SslTargetNameOverride = "original.example";
+        config.EndpointGeneration = *second;
+        std::weak_ptr<TTestStub> warm;
+        secondary->GetStubsHolderLocked(second->Key, config, [&](auto& holder) {
+            warm = holder.template GetOrCreateStub<TTestStub>();
+        });
+        second.reset();
+        UNIT_ASSERT(!warm.expired());
+
+        first->Retire();
+        auto replacement = TEndpointGeneration::Get(address, "new.example", false, {});
+        auto next = TChannelPool::Bind(secondary, replacement);
+        UNIT_ASSERT(next->Key != first->Key);
+        UNIT_ASSERT(warm.expired());
+    }
+
+    Y_UNIT_TEST(ReuseRequiresCompatibleCredentials) {
+        TChannelPool pool({});
+        TGRpcClientConfig config("localhost:12345");
+        auto get = [&] {
+            std::shared_ptr<TTestStub> stub;
+            pool.GetStubsHolderLocked(config.Locator, config, [&](TStubsHolder& holder) {
+                stub = holder.GetOrCreateStub<TTestStub>();
+            });
+            return stub;
+        };
+        auto plain = get();
+        UNIT_ASSERT(plain == get());
+        config.EnableSsl = true;
+        auto tls = get();
+        UNIT_ASSERT(plain != tls);
+        config.SslTargetNameOverride = "other.example";
+        auto other = get();
+        UNIT_ASSERT(tls != other);
+        UNIT_ASSERT(other == get());
+        config.SslTargetNameOverride.clear();
+        UNIT_ASSERT(tls == get());
+        pool.DeleteChannel(config.Locator);
+        UNIT_ASSERT(tls != get());
+        config.SslTargetNameOverride = "other.example";
+        UNIT_ASSERT(other != get());
+    }
+
     Y_UNIT_TEST(UnusedStubsHoldersDeletion) {
         TGRpcClientConfig clientConfig("invalid_host:invalid_port");
         TTcpKeepAliveSettings tcpKeepAliveSettings =

@@ -1,4 +1,5 @@
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
@@ -130,11 +131,87 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
 
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
-        auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
-        UNIT_ASSERT_VALUES_EQUAL(removed.size(), 0);
-        removed = elector.SetNewState(std::vector<TEndpointRecord>{{"One", 1}});
-        UNIT_ASSERT_VALUES_EQUAL(removed.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
+        const auto grace = TDuration::Hours(1);
+        UNIT_ASSERT(elector.SetNewState({{"Two", 2}, {"One", 1}}).empty());
+        auto removed = elector.SetNewState({{"One", 1}});
+        UNIT_ASSERT_VALUES_EQUAL(removed, std::vector<std::string>{"Two"});
+        elector.SetNewState({{"Two", 2, "old", 1}}, grace);
+        auto channel = elector.GetEndpoint(1, true).Channel;
+        elector.SetNewState({{"Two", 2, "old", 2}}, grace);
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Channel == channel);
+        elector.SetNewState({{"Two", 2, "new", 3}}, grace);
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(!elector.GetEndpoint(2, true));
+        elector.PessimizeEndpoint("Two", channel.get(), "old");
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        UNIT_ASSERT(elector.GetEndpoint(3, true).Channel == channel);
+        UNIT_ASSERT_VALUES_EQUAL(elector.SetNewState({}, grace), std::vector<std::string>{"Two"});
+        std::weak_ptr alarm = channel->Alarm;
+        UNIT_ASSERT(!alarm.expired());
+        elector.SetNewState({{"Two", 2, "", 2}}, grace);
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Channel != channel);
+        elector.PessimizeEndpoint("Two", channel.get());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 0);
+        elector.PessimizeEndpoint("Two", elector.GetEndpoint(2, true).Channel.get());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetPessimizationRatio(), 100);
+        channel.reset();
+        UNIT_ASSERT(alarm.expired());
+    }
+
+    Y_UNIT_TEST(RepeatedWithdrawalDoesNotRestoreTheOriginalTransport) {
+        auto pool = std::make_shared<NYdbGrpc::TChannelPool>(NYdbGrpc::TTcpKeepAliveSettings{});
+        TEndpointChannelSettings channels;
+        channels.GetTransport = [pool](const TEndpointRecord& record, bool withdrawn) {
+            return NYdbGrpc::TChannelPool::Bind(pool,
+                NYdbGrpc::TEndpointGeneration::Get(record.Endpoint, {}, false, {}), withdrawn);
+        };
+        TEndpointElectorSafe changing, stable;
+        auto update = [&](TEndpointElectorSafe& elector, bool present) {
+            std::vector<TEndpointRecord> records;
+            if (present) {
+                records.emplace_back("A", 0);
+            }
+            elector.SetNewState(std::move(records), channels.CloseTimeout, &channels);
+        };
+        auto id = [](const TEndpointElectorSafe& elector) {
+            return elector.GetEndpoint({}).Transport->Id;
+        };
+        update(changing, true);
+        update(stable, true);
+        const auto original = id(stable);
+        UNIT_ASSERT_VALUES_EQUAL(id(changing), original);
+        update(changing, false);
+        update(changing, true);
+        const auto replacement = id(changing);
+        UNIT_ASSERT_GT(replacement, original);
+
+        update(changing, false);
+        update(changing, false);
+        update(changing, true);
+        UNIT_ASSERT_GT(id(changing), replacement);
+        UNIT_ASSERT_VALUES_EQUAL(id(stable), original);
+    }
+
+    Y_UNIT_TEST(SharedAddressKeepsCallsButDropsOldNode) {
+        TEndpointElectorSafe elector;
+        const auto grace = TDuration::Zero();
+        elector.SetNewState({{"A", 0, "server", 1}}, grace);
+        auto channel = elector.GetEndpoint(1, true).Channel;
+
+        UNIT_ASSERT(elector.SetNewState({{"A", 0, "server", 2}}, grace).empty());
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT(elector.GetEndpoint(2, true).Channel == channel);
+        UNIT_ASSERT(!channel->Stop.stop_requested());
+    }
+
+    Y_UNIT_TEST(RemovingAliasDropsReassignedNode) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"A", 2, "", 1}, {"B", 1, "", 1}});
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint(1, true).Endpoint, "A");
+        elector.SetNewState({{"A", 2, "", 2}});
+        UNIT_ASSERT(!elector.GetEndpoint(1, true));
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint(2, true).Endpoint, "A");
     }
 
     Y_UNIT_TEST(Pessimization) {

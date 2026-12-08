@@ -15,7 +15,10 @@
 #include <deque>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
+#include <stop_token>
+#include <tuple>
 #include <typeinfo>
 #include <variant>
 #include <vector>
@@ -314,9 +317,7 @@ private:
         return this;
     }
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, const IQueueClientContextPtr& context) {
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
@@ -401,9 +402,7 @@ private:
         return this;
     }
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, const IQueueClientContextPtr& context) {
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
@@ -529,8 +528,9 @@ class TStubsHolder : public TNonCopyable {
         }
     };
 public:
-    TStubsHolder(std::shared_ptr<grpc::ChannelInterface> channel)
+    TStubsHolder(std::shared_ptr<grpc::ChannelInterface> channel, bool bootstrap = false)
         : ChannelInterface_(channel)
+        , Bootstrap_(bootstrap)
     {}
 
     // Returns true if channel can't be used to perform request now
@@ -574,25 +574,40 @@ private:
     std::shared_mutex RWMutex_;
     std::unordered_map<TypeInfoRef, std::shared_ptr<void>, THasher, TEqualTo> Stubs_;
     std::shared_ptr<grpc::ChannelInterface> ChannelInterface_;
+    friend class TChannelPool;
+    bool Bootstrap_;
 };
 
 class TChannelPool {
 public:
     TChannelPool(const TTcpKeepAliveSettings& tcpKeepAliveSettings, const TDuration& expireTime = TDuration::Minutes(6), bool tcpNoDelay = true);
+    static std::shared_ptr<TEndpointBinding> Bind(std::weak_ptr<TChannelPool> pool, TEndpointGeneration generation, bool afterWithdrawal = false);
     //Allows to CreateStub from TStubsHolder under lock
     //The callback will be called just during GetStubsHolderLocked call
     void GetStubsHolderLocked(const std::string& channelId, const TGRpcClientConfig& config, std::function<void(TStubsHolder&)> cb);
-    void DeleteChannel(const std::string& channelId);
+    void DeleteChannel(const std::string& channelId, const TEndpointGeneration* generation = nullptr);
     void DeleteExpiredStubsHolders();
 private:
     std::shared_mutex RWMutex_;
-    std::unordered_map<std::string, TStubsHolder> Pool_;
-    std::multimap<TInstant, std::string> LastUsedQueue_;
+    // Address, SNI, xDS, TLS and the three PEM credentials.
+    using TKey = std::tuple<std::string, std::string, bool, bool, NYdb::TStringType, NYdb::TStringType, NYdb::TStringType>;
+    using TPool = std::map<TKey, TStubsHolder, std::less<>>;
+    TPool Pool_;
+    std::multimap<TInstant, TPool::iterator> LastUsedQueue_;
     [[maybe_unused]] TTcpKeepAliveSettings TcpKeepAliveSettings_;
     [[maybe_unused]] bool TcpNoDelay_;
     TDuration ExpireTime_;
     TDuration UpdateReUseTime_;
-    void EraseFromQueueByTime(const TInstant& lastUseTime, const std::string& channelId);
+    void EraseFromQueue(TPool::iterator channel);
+    void EraseChannelLocked(const std::string& channelId);
+    friend struct TEndpointBinding;
+    struct TBindingEntry {
+        TEndpointGeneration Generation;
+        uint64_t Removals;
+        std::weak_ptr<TEndpointBinding> Binding;
+        bool Withdrawn = false;
+    };
+    std::map<std::string, TBindingEntry> Bindings_;
 };
 
 template<class TResponse>
@@ -707,8 +722,8 @@ public:
                 FinishCallback = std::move(callback);
                 if (!ReadFinished) {
                     ReadFinished = true;
+                    Stream->Finish(&Status, OnFinishedTag.Prepare());
                 }
-                Stream->Finish(&Status, OnFinishedTag.Prepare());
                 return;
             }
             if (FinishedOk) {
@@ -750,9 +765,7 @@ public:
     }
 
 private:
-    void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, const IQueueClientContextPtr& context) {
         if (!context) {
             auto callback = std::move(Callback);
             TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
@@ -1157,9 +1170,7 @@ private:
     template<typename> friend class TServiceConnection;
     friend struct TStreamRequestReadWriteProcessorTestAccess;
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const IQueueClientContextPtr& context) {
         if (!context) {
             auto callback = std::move(ConnectedCallback);
             TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
@@ -1439,6 +1450,9 @@ class TServiceConnection {
     friend class TGRpcClientLow;
 
 public:
+    std::shared_ptr<std::stop_source> RpcStop;
+    std::shared_ptr<const TEndpointBinding> Transport;
+
     /*
      * Start simple request
      */
@@ -1451,7 +1465,7 @@ public:
     {
         auto processor = MakeIntrusive<TSimpleRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
+        Start(processor, provider, [](auto& self) { self.Stop(); }, asyncRequest, request);
     }
 
     /*
@@ -1466,7 +1480,7 @@ public:
     {
         auto processor = MakeIntrusive<TAdvancedRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
+        Start(processor, provider, [](auto& self) { self.Stop(); }, asyncRequest, request);
     }
 
     /*
@@ -1480,7 +1494,7 @@ public:
     {
         auto processor = MakeIntrusive<TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, std::move(asyncRequest), provider ? provider : Provider_);
+        Start(processor, provider, [](auto& self) { self.Cancel(); }, std::move(asyncRequest));
     }
 
     /*
@@ -1495,10 +1509,31 @@ public:
     {
         auto processor = MakeIntrusive<TStreamRequestReadProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, request, std::move(asyncRequest), provider ? provider : Provider_);
+        Start(processor, provider, [](auto& self) { self.Cancel(); }, request, std::move(asyncRequest));
     }
 
 private:
+    template<typename TProcessor, typename TCancel, typename... TArgs>
+    void Start(const TIntrusivePtr<TProcessor>& processor, IQueueClientContextProvider* provider, TCancel cancel, TArgs&&... args) {
+        provider = provider ? provider : Provider_;
+        processor->InitCallbackGuard(provider);
+        auto context = provider->CreateContext();
+        // The local registration also covers cancellation before native dispatch.
+        std::shared_ptr<void> subscription;
+        if (context && RpcStop) {
+            auto stop = [weak = std::weak_ptr(context), processor, cancel, source = RpcStop] {
+                if (auto active = weak.lock()) {
+                    cancel(*processor);
+                }
+            };
+            subscription = std::make_shared<std::stop_callback<decltype(stop)>>(RpcStop->get_token(), std::move(stop));
+        }
+        processor->Start(*Stub_, std::forward<TArgs>(args)..., context);
+        if (subscription || (context && Transport)) {
+            context->SubscribeCancel([subscription = std::move(subscription), transport = Transport] {});
+        }
+    }
+
     TServiceConnection(std::shared_ptr<grpc::ChannelInterface> ci,
                        IQueueClientContextProvider* provider)
         : Stub_(TGRpcService::NewStub(ci))

@@ -7,8 +7,9 @@ namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client, TEndpointChannelSettings channels)
     : Provider_(provider)
+    , Channels_(std::move(channels))
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -150,7 +151,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            removed = Elector_.SetNewState(std::move(records));
+            removed = Elector_.SetNewState(std::move(records), Channels_.CloseTimeout, &Channels_);
         }
         TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
         if (onUpdate) {
@@ -263,8 +264,10 @@ TDuration TEndpointPool::TimeSinceLastUpdate() const {
     return TDuration::MicroSeconds(now - LastUpdateTime_.load());
 }
 
-void TEndpointPool::BanEndpoint(const std::string& endpoint) {
-    Elector_.PessimizeEndpoint(endpoint);
+void TEndpointPool::BanEndpoint(const TEndpointKey& endpoint) {
+    if (endpoint.Transport) {
+        Elector_.PessimizeEndpoint(endpoint.Endpoint, endpoint.Channel.get(), endpoint.SslTargetNameOverride, endpoint.Transport.get());
+    }
 }
 
 void TEndpointPool::BanNodeId(std::uint64_t nodeId) {

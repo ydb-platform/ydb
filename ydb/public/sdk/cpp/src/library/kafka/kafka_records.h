@@ -673,6 +673,10 @@ std::optional<TKafkaBatchHeader> ReadKafkaBatchHeader(
     TStringBuf data,
     TKafkaVersion version = 2);
 
+// RecordsCount of ReadKafkaBatchHeader(data), nullopt where it returns none. A v2 batch is read in place, without a
+// copy; a legacy one (magic 0 or 1) has no count in its header and goes through ReadKafkaBatchHeader.
+std::optional<TKafkaInt32> ReadKafkaBatchRecordsCount(TStringBuf data);
+
 TKafkaBatchHeader ReadLegacyRecordBatchHeader(
     TKafkaReadable& readable,
     TKafkaVersion magic,

@@ -730,6 +730,37 @@ Y_UNIT_TEST_SUITE(KafkaRecords) {
         UNIT_ASSERT(!ReadKafkaBatchHeader(data));
     }
 
+    Y_UNIT_TEST(ReadKafkaBatchRecordsCountAgreesWithTheHeader) {
+        const auto check = [](TStringBuf data, std::optional<TKafkaInt32> expected) {
+            UNIT_ASSERT(ReadKafkaBatchRecordsCount(data) == expected);
+            const auto header = ReadKafkaBatchHeader(data);
+            UNIT_ASSERT(header ? std::optional(header->RecordsCount) == expected : !expected);
+        };
+        const TString v2 = WriteKafkaRecordBatch(MakeRecordBatch(ECompressionType::GZIP));
+        check(v2, 2);
+        check(KafkaLegacyProducerBatchBytes(0, ECompressionType::NONE), 2);
+        check(KafkaLegacyProducerBatchBytes(1, ECompressionType::GZIP), 2);
+
+        TKafkaRecordBatch empty = MakeRecordBatch(ECompressionType::NONE);
+        empty.Records.clear();
+        check(WriteKafkaRecordBatch(empty), 0);
+
+        // Truncated: before the magic, inside the header with a BatchLength that ends there, or before BatchLength ends.
+        check(TStringBuf(v2.data(), 16), std::nullopt);
+        TString header(v2.data(), 60);
+        header[8] = header[9] = header[10] = 0;
+        header[11] = 60 - 12;
+        check(header, std::nullopt);
+        check(TStringBuf(v2.data(), v2.size() - 1), std::nullopt);
+
+        // A BatchLength that does not fit: past the end, or negative.
+        TString length = v2;
+        length[8] = 0x7F;
+        check(length, std::nullopt);
+        length[8] = static_cast<char>(0xFF);
+        check(length, std::nullopt);
+    }
+
     Y_UNIT_TEST(WriteKafkaRecordBatchOverridesStaleBatchLength) {
         TKafkaRecordBatch batch = MakeRecordBatch(ECompressionType::ZSTD);
         batch.BatchLength = 1;

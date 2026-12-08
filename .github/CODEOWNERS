@@ -51,6 +51,9 @@
 /ydb/library/yql/providers/dq @ydb-platform/yt
 /ydb/library/yql/udfs/common/knn @ydb-platform/datashard
 
+/ydb/tools/query_replay/ @ydb-platform/qp
+/ydb/tools/query_replay_yt/ @ydb-platform/qp
+
 /ydb/core/http_proxy @ydb-platform/Topics
 /ydb/core/kafka_proxy @ydb-platform/Topics
 /ydb/core/persqueue @ydb-platform/Topics
@@ -151,6 +154,7 @@
 /ydb/core/ydb_convert/external_table_description.* @ydb-platform/fq
 /ydb/library/db_pool/ @ydb-platform/fq
 /ydb/library/query_actor/ @ydb-platform/fq
+/ydb/library/sql_identifier/ @ydb-platform/fq
 /ydb/library/testlib/common/ @ydb-platform/fq
 /ydb/library/testlib/pq_helpers/ @ydb-platform/fq
 /ydb/library/testlib/s3_recipe_helper/ @ydb-platform/fq
@@ -200,6 +204,7 @@
 /ydb/services/workload_manager/ @ydb-platform/fq
 /ydb/services/ydb/ydb_udf.* @ydb-platform/fq
 /ydb/tests/compatibility/federated_queries/ @ydb-platform/fq
+/ydb/tests/compatibility/fq_streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/workloads/test_workload_manager.py @ydb-platform/fq
 /ydb/tests/fq/ @ydb-platform/fq

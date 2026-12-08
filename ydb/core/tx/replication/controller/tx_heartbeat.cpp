@@ -125,12 +125,14 @@ public:
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 
         auto replication = Self->GetSingle();
         if (!replication) {
             YDB_LOG_ERROR_CTX(ctx, "Ambiguous replication instance");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 
@@ -296,9 +298,8 @@ public:
             return true;
         }
 
-        const auto committingWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
+        const auto committingWriteTx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
         Y_ABORT_UNLESS(committingWriteTx);
-        Y_ABORT_UNLESS(committingWriteTx->WriteTxId == Self->CommittingTxId);
         const auto writeTxEnd = committingWriteTx->Version;
 
         const auto& record = Status->Get()->Record;
@@ -312,6 +313,7 @@ public:
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
+                Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
             }
             return true;
@@ -379,6 +381,7 @@ public:
         Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+            Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
             Self->CommittingTxId = 0;
             CommitProposal.Reset();
         }
@@ -406,8 +409,58 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
 
+    const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    const auto kind = FindCommitKind(ev->Cookie);
+    if (!kind) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    auto& backoff = WriteTxIdToCommitBackoff.try_emplace(ev->Cookie, CommitRetryInitialDelay, CommitRetryMaxDelay)
+        .first->second;
+    const auto delay = Min(backoff.Next(), CommitRetryMaxDelay);
+    YDB_LOG_WARN_CTX(ctx, "Delay commit retry",
+        {"writeTxId", ev->Cookie},
+        {"status", static_cast<ui32>(status)},
+        {"iteration", backoff.GetIteration()},
+        {"delayMs", delay.MilliSeconds()});
+    ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
+}
+
+void TController::Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx) {
+    auto& status = ev->Get()->Status;
+    if (FindCommitKind(status->Cookie) != ev->Get()->Kind) {
+        WriteTxIdToCommitBackoff.erase(status->Cookie);
+        return;
+    }
+
+    ProcessCommitStatus(status, ctx);
+}
+
+std::optional<TEvPrivate::TEvRetryCommit::EKind> TController::FindCommitKind(ui64 writeTxId) const {
+    if (IndexCommits.contains(writeTxId)) {
+        return TEvPrivate::TEvRetryCommit::EKind::Index;
+    }
+    if (writeTxId == CommittingTxId) {
+        return TEvPrivate::TEvRetryCommit::EKind::Global;
+    }
+    return std::nullopt;
+}
+
+void TController::ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     if (auto commit = IndexCommits.find(ev->Cookie); commit != IndexCommits.end()) {
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+        const auto build = IndexBuilds.find(commit->second);
+        if (build == IndexBuilds.end() || IsCancelledIndexBuild(build->second)) {
+            WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        }
         IndexCommits.erase(commit);
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             // Completion is persisted by the next index-build transaction.

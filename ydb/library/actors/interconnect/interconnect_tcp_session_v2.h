@@ -111,6 +111,9 @@ namespace NActors {
         void AddSubscriber(const TActorId& actorId, ui64 cookie, ui32 activityIndex = Max<ui32>());
         IEventBase* MakeNodeConnectedEvent() const;
 
+        // Negotiated compression as passed to the engine: XDC compression needs the XDC socket in use.
+        TV2CompressionMode GetCompressionMode() const;
+
     private:
         TInterconnectProxyTCP* const Proxy;
         TSessionParams Params;

@@ -19,7 +19,7 @@ using namespace NActors;
 using namespace NExportScan;
 using namespace NTable;
 
-class TExportScan: private NActors::IActorCallback, public IActorExceptionHandler, public NTable::IScan {
+class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCallback>, public NTable::IScan {
     enum EStateBits {
         ES_REGISTERED = 0, // Actor is registered
         ES_INITIALIZED, // Seek(...) was called
@@ -144,6 +144,7 @@ class TExportScan: private NActors::IActorCallback, public IActorExceptionHandle
 
         Success = ev->Get()->Success;
         Error = ev->Get()->Error;
+        DataDigest = std::move(ev->Get()->DataDigest);
         Driver->Touch(EScan::Final);
     }
 
@@ -156,7 +157,7 @@ public:
     }
 
     explicit TExportScan(std::function<IActor*()>&& createUploaderFn, IBuffer::TPtr buffer)
-        : IActorCallback(static_cast<TReceiveFunc>(&TExportScan::StateWork), NKikimrServices::TActivity::EXPORT_SCAN_ACTOR)
+        : TActorWithExceptionHandler(static_cast<TReceiveFunc>(&TExportScan::StateWork), NKikimrServices::TActivity::EXPORT_SCAN_ACTOR)
         , CreateUploaderFn(std::move(createUploaderFn))
         , Buffer(std::move(buffer))
         , Stats(new TStats)
@@ -231,7 +232,8 @@ public:
         }
 
         PassAway();
-        return new TExportScanProduct(outcome, Error, Stats->BytesRead, Stats->Rows);
+        return new TExportScanProduct(
+            outcome, Error, Stats->BytesRead, Stats->Rows, std::move(DataDigest));
     }
 
     bool OnUnhandledException(const std::exception& exc) override {
@@ -273,6 +275,7 @@ private:
     TBitMap<EStateBits::ES_COUNT> State;
     bool Success;
     TString Error;
+    TString DataDigest;
 
 }; // TExportScan
 

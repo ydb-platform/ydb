@@ -152,12 +152,6 @@ using TScheduledFieldLoadHandler = std::function<void(TThis*, TContext&)>;
 template <class TThis, class TContext>
 using TFieldMissingHandler = void (*)(TThis*, TContext&);
 
-template <class TThis, class TContext>
-using TFieldLoadHandler = void (*)(TThis*, TContext&);
-
-template <class TThis, class TContext>
-using TFieldSaveHandler = void (*)(const TThis*, TContext&);
-
 //! Resets a field skipped on load (by its version range) unless it has a missing handler.
 template <auto Member, class TThis>
 void ResetMissingField(TThis* this_)
@@ -194,10 +188,10 @@ struct TPropertySetterTraits<TResult (TCallable::*)(TThis*, TArg) const noexcept
     using TValueArg = TArg;
 };
 
-template <auto Getter, auto Setter, class TSerializer>
+template <class TGetter, class TSetter, class TSerializer>
 struct TPropertyFieldHandlers
 {
-    using TValueArg = typename TPropertySetterTraits<decltype(Setter)>::TValueArg;
+    using TValueArg = typename TPropertySetterTraits<TSetter>::TValueArg;
     using TValue = std::remove_cvref_t<TValueArg>;
 
     static_assert(
@@ -205,20 +199,24 @@ struct TPropertyFieldHandlers
         "Property setter must take its value by value, by rvalue reference or by const reference");
 
     template <class TThis, class TContext>
-    static void Load(TThis* this_, TContext& context)
+    static auto MakeLoadHandler(TSetter setter)
     {
-        TValue value;
-        TSerializer::Load(context, value);
-        std::invoke(Setter, this_, std::move(value));
+        return [setter = std::move(setter)] (TThis* this_, TContext& context) {
+            TValue value;
+            TSerializer::Load(context, value);
+            std::invoke(setter, this_, std::move(value));
+        };
     }
 
     template <class TThis, class TContext>
-    static void Save(const TThis* this_, TContext& context)
+    static auto MakeSaveHandler(TGetter getter)
     {
         static_assert(
-            std::is_same_v<std::remove_cvref_t<std::invoke_result_t<decltype(Getter), const TThis*>>, TValue>,
+            std::is_same_v<std::remove_cvref_t<std::invoke_result_t<TGetter, const TThis*>>, TValue>,
             "Property getter must return the type taken by its setter");
-        TSerializer::Save(context, std::invoke(Getter, this_));
+        return [getter = std::move(getter)] (const TThis* this_, TContext& context) {
+            TSerializer::Save(context, std::invoke(getter, this_));
+        };
     }
 };
 
@@ -290,51 +288,67 @@ constexpr TVersion GetPreviousVersion(TVersion version)
 
 #define PHOENIX_REGISTRAR_NODISCARD [[nodiscard("Did you forget to call operator()?")]]
 
-class PHOENIX_REGISTRAR_NODISCARD TDummyFieldRegistrar
+template <class TDerived>
+class TFieldRegistrarBase
 {
 public:
     auto SinceVersion(auto /*version*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto BeforeVersion(auto /*version*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto InVersions(auto /*filter*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto WhenMissing(auto&& /*handler*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     //! Keeps the current value (e.g. its in-class default) of a field skipped on load,
     //! instead of resetting it to |{}|.
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis().WhenMissing(nullptr);
     }
 
     template <class TSerializer>
     auto Serializer() &&
     {
-        return std::move(*this);
+        return this->MoveThis();
+    }
+
+    auto YsonDumper(auto&& /*handler*/) &&
+    {
+        return this->MoveThis();
     }
 
     void operator()() &&
     { }
+
+protected:
+    TDerived&& MoveThis()
+    {
+        return std::move(static_cast<TDerived&>(*this));
+    }
 };
+
+class PHOENIX_REGISTRAR_NODISCARD TDummyFieldRegistrar
+    : public TFieldRegistrarBase<TDummyFieldRegistrar>
+{ };
 
 class TTypeRegistrarBase
 {
 public:
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    TDummyFieldRegistrar Field(auto&& /*name*/)
+    template <auto Member>
+    TDummyFieldRegistrar Field(TFieldTag::TUnderlying /*tag*/, auto&& /*name*/)
     {
         return {};
     }
@@ -342,26 +356,26 @@ public:
     //! Registers a virtual field persisted via a getter and a setter.
     //! The persisted type is deduced from the setter's value parameter, and the getter must return
     //! the same type (modulo cv-ref). Setters should take the value by value; it is always moved in.
-    template <
-        TFieldTag::TUnderlying TagValue,
-        auto Getter,
-        auto Setter,
-        class TSerializer = TDefaultSerializer>
-    TDummyFieldRegistrar PropertyField(auto&& /*name*/)
+    template <class TSerializer = TDefaultSerializer>
+    TDummyFieldRegistrar PropertyField(
+        TFieldTag::TUnderlying /*tag*/,
+        auto&& /*name*/,
+        auto&& /*getter*/,
+        auto&& /*setter*/)
     {
         return {};
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     TDummyFieldRegistrar VirtualField(
+        TFieldTag::TUnderlying /*tag*/,
         auto&& /*name*/,
         auto&& /*loadHandler*/)
     {
         return {};
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     TDummyFieldRegistrar VirtualField(
+        TFieldTag::TUnderlying /*tag*/,
         auto&& /*name*/,
         auto&& /*loadHandler*/,
         auto&& /*saveHandler*/)
@@ -403,37 +417,40 @@ public:
         TPolymorphicConstructor polymorphicConstructor,
         TConcreteConstructor concreteConstructor);
 
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    auto Field(std::string name)
+    template <auto Member>
+    auto Field(TFieldTag::TUnderlying tag, std::string name)
     {
-        return DoField<TagValue>(std::move(name));
+        return DoField(tag, std::move(name));
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying tag,
         std::string name,
         auto&& /*loadHandler*/)
     {
-        return DoField<TagValue>(std::move(name));
+        return DoField(tag, std::move(name));
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying tag,
         std::string name,
         auto&& loadHandler,
         auto&& /*saveHandler*/)
     {
-        return VirtualField<TagValue>(std::move(name), loadHandler);
+        return VirtualField(
+            tag,
+            std::move(name),
+            loadHandler);
     }
 
-    template <
-        TFieldTag::TUnderlying TagValue,
-        auto Getter,
-        auto Setter,
-        class TSerializer = TDefaultSerializer>
-    auto PropertyField(std::string name)
+    template <class TSerializer = TDefaultSerializer>
+    auto PropertyField(
+        TFieldTag::TUnderlying tag,
+        std::string name,
+        auto&& /*getter*/,
+        auto&& /*setter*/)
     {
-        return DoField<TagValue>(std::move(name));
+        return DoField(tag, std::move(name));
     }
 
     template <class TBase>
@@ -447,12 +464,11 @@ public:
 private:
     std::unique_ptr<TTypeDescriptor> TypeDescriptor_ = std::make_unique<TTypeDescriptor>();
 
-    template <TFieldTag::TUnderlying TagValue>
-    auto DoField(std::string name)
+    TDummyFieldRegistrar DoField(TFieldTag::TUnderlying tag, std::string name)
     {
         auto fieldDescriptor = std::make_unique<TFieldDescriptor>();
         fieldDescriptor->Name_ = std::move(name);
-        fieldDescriptor->Tag_ = TFieldTag(TagValue);
+        fieldDescriptor->Tag_ = TFieldTag(tag);
         TypeDescriptor_->Fields_.push_back(std::move(fieldDescriptor));
         return TDummyFieldRegistrar();
     }
@@ -519,6 +535,7 @@ private:
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TFieldSaveRegistrar
+    : public TFieldRegistrarBase<TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     using TVersion = typename TTraits<TThis>::TVersion;
@@ -536,37 +553,22 @@ public:
         , MaxVersion_(other.MaxVersion_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TFieldSaveRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto WhenMissing(auto&& /*handler*/) &&
-    {
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto KeepWhenMissing() &&
-    {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis();
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -588,8 +590,9 @@ private:
     TVersion MaxVersion_ = static_cast<TVersion>(std::numeric_limits<int>::max());
 };
 
-template <class TThis, class TContext>
+template <class TThis, class TContext, class THandler>
 class PHOENIX_REGISTRAR_NODISCARD TVirtualFieldSaveRegistrar
+    : public TFieldRegistrarBase<TVirtualFieldSaveRegistrar<TThis, TContext, THandler>>
 {
 public:
     using TVersion = typename TTraits<TThis>::TVersion;
@@ -597,45 +600,30 @@ public:
     TVirtualFieldSaveRegistrar(
         const TThis* this_,
         TContext& context,
-        TFieldSaveHandler<TThis, TContext> saveHandler)
+        THandler saveHandler)
         : This_(this_)
         , Context_(context)
-        , SaveHandler_(saveHandler)
+        , SaveHandler_(std::move(saveHandler))
     { }
 
-    TVirtualFieldSaveRegistrar(TVirtualFieldSaveRegistrar<TThis, TContext>&& other) noexcept
+    TVirtualFieldSaveRegistrar(TVirtualFieldSaveRegistrar&& other) noexcept(std::is_nothrow_move_constructible_v<THandler>)
         : This_(other.This_)
         , Context_(other.Context_)
-        , SaveHandler_(other.SaveHandler_)
+        , SaveHandler_(std::move(other.SaveHandler_))
         , VersionFilter_(other.VersionFilter_)
         , MaxVersion_(other.MaxVersion_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TVirtualFieldSaveRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto WhenMissing(auto&& /*handler*/) &&
-    {
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto KeepWhenMissing() &&
-    {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis();
     }
 
     void operator()() &&
@@ -648,7 +636,7 @@ public:
 private:
     const TThis* const This_;
     TContext& Context_;
-    const TFieldSaveHandler<TThis, TContext> SaveHandler_;
+    THandler SaveHandler_;
 
     TVersionFilter<TThis> VersionFilter_ = nullptr;
     //! Inclusive: the default comparison is then a tautology the optimizer drops.
@@ -665,45 +653,46 @@ public:
         , Context_(context)
     { }
 
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    auto Field(auto&& /*name*/)
+    template <auto Member>
+    auto Field(TFieldTag::TUnderlying /*tag*/, auto&& /*name*/)
     {
         return TFieldSaveRegistrar<Member, TThis, TContext, TDefaultSerializer>(
             This_,
             Context_);
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying /*tag*/,
         auto&& /*name*/,
         auto&& /*loadHandler*/)
     {
         return TDummyFieldRegistrar();
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying /*tag*/,
         auto&& /*name*/,
         auto&& /*loadHandler*/,
-        TFieldSaveHandler<TThis, TContext> saveHandler)
+        auto saveHandler)
     {
-        return TVirtualFieldSaveRegistrar<TThis, TContext>(
+        return TVirtualFieldSaveRegistrar(
             This_,
             Context_,
-            saveHandler);
+            std::move(saveHandler));
     }
 
-    template <
-        TFieldTag::TUnderlying TagValue,
-        auto Getter,
-        auto Setter,
-        class TSerializer = TDefaultSerializer>
-    auto PropertyField(auto&& /*name*/)
+    template <class TSerializer = TDefaultSerializer>
+    auto PropertyField(
+        TFieldTag::TUnderlying /*tag*/,
+        auto&& /*name*/,
+        auto getter,
+        auto setter)
     {
-        return TVirtualFieldSaveRegistrar<TThis, TContext>(
+        using THandlers = TPropertyFieldHandlers<decltype(getter), decltype(setter), TSerializer>;
+        return TVirtualFieldSaveRegistrar(
             This_,
             Context_,
-            &TPropertyFieldHandlers<Getter, Setter, TSerializer>::template Save<TThis, TContext>);
+            THandlers::template MakeSaveHandler<TThis, TContext>(std::move(getter)));
     }
 
 private:
@@ -766,6 +755,7 @@ private:
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TFieldLoadRegistrar
+    : public TFieldRegistrarBase<TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     TFieldLoadRegistrar(
@@ -793,36 +783,36 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         MissingHandler_ = handler;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -852,26 +842,27 @@ private:
     TFieldMissingHandler<TThis, TContext> MissingHandler_ = nullptr;
 };
 
-template <class TThis, class TContext>
+template <class TThis, class TContext, class THandler>
 class PHOENIX_REGISTRAR_NODISCARD TVirtualFieldLoadRegistrar
+    : public TFieldRegistrarBase<TVirtualFieldLoadRegistrar<TThis, TContext, THandler>>
 {
 public:
     TVirtualFieldLoadRegistrar(
         TThis* this_,
         TContext& context,
         const char* name,
-        TFieldLoadHandler<TThis, TContext> loadHandler)
+        THandler loadHandler)
         : This_(this_)
         , Context_(context)
         , Name_(name)
-        , LoadHandler_(loadHandler)
+        , LoadHandler_(std::move(loadHandler))
     { }
 
-    TVirtualFieldLoadRegistrar(TVirtualFieldLoadRegistrar&& other) noexcept
+    TVirtualFieldLoadRegistrar(TVirtualFieldLoadRegistrar&& other) noexcept(std::is_nothrow_move_constructible_v<THandler>)
         : This_(other.This_)
         , Context_(other.Context_)
         , Name_(other.Name_)
-        , LoadHandler_(other.LoadHandler_)
+        , LoadHandler_(std::move(other.LoadHandler_))
         , MinVersion_(other.MinVersion_)
         , MaxVersion_(other.MaxVersion_)
         , VersionFilter_(other.VersionFilter_)
@@ -883,24 +874,24 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         MissingHandler_ = handler;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     using TVersionFilter = bool (*)(TVersion version);
@@ -908,7 +899,7 @@ public:
     auto InVersions(TVersionFilter filter) &&
     {
         VersionFilter_ = filter;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     void operator()() &&
@@ -925,7 +916,7 @@ private:
     TThis* const This_;
     TContext& Context_;
     const char* const Name_;
-    const TFieldLoadHandler<TThis, TContext> LoadHandler_;
+    THandler LoadHandler_;
 
     TVersion MinVersion_ = static_cast<TVersion>(std::numeric_limits<int>::min());
     //! Inclusive: the default comparison is then a tautology the optimizer drops.
@@ -944,8 +935,8 @@ public:
         , Context_(context)
     { }
 
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    auto Field(const char* name)
+    template <auto Member>
+    auto Field(TFieldTag::TUnderlying /*tag*/, const char* name)
     {
         return TFieldLoadRegistrar<Member, TThis, TContext, TDefaultSerializer>(
             This_,
@@ -953,37 +944,42 @@ public:
             name);
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying /*tag*/,
         const char* name,
-        TFieldLoadHandler<TThis, TContext> loadHandler)
+        auto loadHandler)
     {
-        return TVirtualFieldLoadRegistrar<TThis, TContext>(
+        return TVirtualFieldLoadRegistrar(
             This_,
             Context_,
             name,
-            loadHandler);
+            std::move(loadHandler));
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying tag,
         const char* name,
-        TFieldLoadHandler<TThis, TContext> loadHandler,
+        auto loadHandler,
         auto&& /*saveHandler*/)
     {
-        return VirtualField<TagValue>(name, loadHandler);
+        return VirtualField(
+            tag,
+            name,
+            std::move(loadHandler));
     }
 
-    template <
-        TFieldTag::TUnderlying TagValue,
-        auto Getter,
-        auto Setter,
-        class TSerializer = TDefaultSerializer>
-    auto PropertyField(const char* name)
+    template <class TSerializer = TDefaultSerializer>
+    auto PropertyField(
+        TFieldTag::TUnderlying tag,
+        const char* name,
+        auto getter,
+        auto setter)
     {
-        return VirtualField<TagValue>(
+        using THandlers = TPropertyFieldHandlers<decltype(getter), decltype(setter), TSerializer>;
+        return VirtualField(
+            tag,
             name,
-            &TPropertyFieldHandlers<Getter, Setter, TSerializer>::template Load<TThis, TContext>);
+            THandlers::template MakeLoadHandler<TThis, TContext>(std::move(setter)));
     }
 
 private:
@@ -1044,6 +1040,7 @@ struct TRuntimeFieldDescriptor
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TRuntimeFieldDescriptorBuilderRegistrar
+    : public TFieldRegistrarBase<TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     using TRuntimeFieldDescriptor = NPhoenix::NDetail::TRuntimeFieldDescriptor<TThis, TContext>;
@@ -1057,36 +1054,21 @@ public:
         : Descriptor_(other.Descriptor_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return std::move(*this);
-    }
-
-    auto BeforeVersion(auto /*version*/) &&
-    {
-        return std::move(*this);
-    }
-
-    auto InVersions(auto /*filter*/) &&
-    {
-        return std::move(*this);
-    }
-
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         Descriptor_->MissingHandler = handler;
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -1105,6 +1087,7 @@ private:
 
 template <class TThis, class TContext>
 class TRuntimeVirtualFieldDescriptorBuilderRegistrar
+    : public TFieldRegistrarBase<TRuntimeVirtualFieldDescriptorBuilderRegistrar<TThis, TContext>>
 {
 public:
     using TRuntimeFieldDescriptor = NPhoenix::NDetail::TRuntimeFieldDescriptor<TThis, TContext>;
@@ -1118,36 +1101,30 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return *this;
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         BeforeVersion_ = version;
-        return *this;
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return *this;
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         Descriptor_->MissingHandler = handler;
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
-    }
-
-    template <class TFieldSerializer_>
-    auto Serializer() &&
-    {
-        return std::move(*this);
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     void operator()() &&
@@ -1187,45 +1164,50 @@ class TRuntimeFieldDescriptorMapBuilderRegistrar
 public:
     using TRuntimeFieldDescriptor = NDetail::TRuntimeFieldDescriptor<TThis, TContext>;
 
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    auto Field(auto&& /*name*/)
+    template <auto Member>
+    auto Field(TFieldTag::TUnderlying tag, auto&& /*name*/)
     {
-        auto* descriptor = AddField<TagValue>();
+        auto* descriptor = AddField(tag);
         descriptor->MissingHandler = [] (TThis* this_, TContext& /*context*/) {
             ResetMissingField<Member>(this_);
         };
         return TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TDefaultSerializer>(descriptor);
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying tag,
         auto&& /*name*/,
-        TFieldLoadHandler<TThis, TContext> loadHandler)
+        auto loadHandler)
     {
-        auto* descriptor = AddField<TagValue>();
-        descriptor->LoadHandler = loadHandler;
+        auto* descriptor = AddField(tag);
+        descriptor->LoadHandler = std::move(loadHandler);
         return TRuntimeVirtualFieldDescriptorBuilderRegistrar<TThis, TContext>(descriptor);
     }
 
-    template <TFieldTag::TUnderlying TagValue>
     auto VirtualField(
+        TFieldTag::TUnderlying tag,
         auto&& name,
-        TFieldLoadHandler<TThis, TContext> loadHandler,
+        auto loadHandler,
         auto&& /*saveHandler*/)
     {
-        return VirtualField<TagValue>(name, loadHandler);
+        return VirtualField(
+            tag,
+            name,
+            std::move(loadHandler));
     }
 
-    template <
-        TFieldTag::TUnderlying TagValue,
-        auto Getter,
-        auto Setter,
-        class TSerializer = TDefaultSerializer>
-    auto PropertyField(auto&& name)
+    template <class TSerializer = TDefaultSerializer>
+    auto PropertyField(
+        TFieldTag::TUnderlying tag,
+        auto&& name,
+        auto getter,
+        auto setter)
     {
-        return VirtualField<TagValue>(
+        using THandlers = TPropertyFieldHandlers<decltype(getter), decltype(setter), TSerializer>;
+        return VirtualField(
+            tag,
             name,
-            &TPropertyFieldHandlers<Getter, Setter, TSerializer>::template Load<TThis, TContext>);
+            THandlers::template MakeLoadHandler<TThis, TContext>(std::move(setter)));
     }
 
     auto operator()() &&
@@ -1236,10 +1218,9 @@ public:
 private:
     TRuntimeFieldDescriptorMap<TThis, TContext> Map_;
 
-    template <TFieldTag::TUnderlying TagValue>
-    TRuntimeFieldDescriptor* AddField()
+    TRuntimeFieldDescriptor* AddField(TFieldTag::TUnderlying tag)
     {
-        auto it = EmplaceOrCrash(Map_, TFieldTag(TagValue), TRuntimeFieldDescriptor());
+        auto it = EmplaceOrCrash(Map_, TFieldTag(tag), TRuntimeFieldDescriptor());
         return &it->second;
     }
 };

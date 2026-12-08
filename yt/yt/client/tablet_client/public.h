@@ -36,6 +36,8 @@ DEFINE_ENUM(ETabletState,
 constexpr ETabletState MinValidTabletState = ETabletState::Mounting;
 constexpr ETabletState MaxValidTabletState = ETabletState::FrozenMounting;
 
+constexpr int MaxTabletCount = 10'000;
+
 // Keep in sync with NRpcProxy::NProto::ETableReplicaMode.
 DEFINE_ENUM(ETableReplicaMode,
     ((Sync)           (0))

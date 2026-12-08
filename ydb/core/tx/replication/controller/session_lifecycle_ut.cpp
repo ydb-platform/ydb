@@ -943,6 +943,30 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.Sync();
     }
 
+    Y_UNIT_TEST(ShouldDropLateHeartbeatWhenReplicationHasNoWorkers) {
+        // given
+        TSetup s(1, false, false, true);
+        s.AlterState("Paused");
+        s.ProcessQueues();
+        StopWorker(s, s.Worker);
+        UNIT_ASSERT(!s.HasWorkerRow());
+
+        // when
+        SendHeartbeat(s, s.Worker, TRowVersion(10, 1));
+
+        // then
+        const auto response = s.Env.Send<TEvTablet::TEvGetCountersResponse>(
+            s.ControllerId, new TEvTablet::TEvGetCounters());
+        std::optional<ui64> pending;
+        for (const auto& counter : response->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
+            if (counter.GetName() == "ReplicationController/WorkersPendingHeartbeat") {
+                pending = counter.GetValue();
+            }
+        }
+        UNIT_ASSERT(pending);
+        UNIT_ASSERT_VALUES_EQUAL_C(*pending, 0, "A heartbeat without workers keeps the heartbeat transaction looping");
+    }
+
     TWorkerId RemoveParentAfterChildHeartbeat(TSetup& s) {
         const auto child = EndWorkerWithChild(s);
         SendHeartbeat(s, child, TRowVersion(10, 1));

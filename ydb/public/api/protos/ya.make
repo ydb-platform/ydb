@@ -15,6 +15,11 @@ SRCS(
     draft/persqueue_error_codes.proto
     draft/ydb_backup.proto
     draft/ydb_bridge.proto
+<<<<<<< HEAD
+=======
+    draft/ydb_distributed_storage.proto
+    draft/ydb_database_management.proto
+>>>>>>> 293142fd6fb (Add node-local DatabaseManagement.TriggerRediscovery (#62127))
     draft/ydb_dynamic_config.proto
     draft/ydb_logstore.proto
     draft/ydb_maintenance.proto

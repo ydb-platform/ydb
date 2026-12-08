@@ -172,6 +172,9 @@ namespace NKikimr {
                         OutputCollapsible(str, "vdisk-counters", "Show/Hide counters", [&] {
                             Db->VCtx->VDiskCounters->OutputHtml(str);
                         });
+                        OutputCollapsible(str, "vdisk-extended-counters", "Show/Hide extended counters", [&] {
+                            Db->VCtx->VDiskExtendedCounters->OutputHtml(str);
+                        });
                     }
                     DIV_CLASS("col-md-6") {
                         OutputCollapsible(str, "vdisk-skeleton-state", "Show/Hide Skeleton State", [&] {

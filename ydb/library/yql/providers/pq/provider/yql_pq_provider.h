@@ -42,13 +42,11 @@ public:
         return FindTopicMeta(topic.Cluster().StringValue(), topic.Path().StringValue());
     }
 
-    bool IsRtmrMode() const;
     bool IsYtflowEngine() const;
     bool AllowYdbSysColumns() const;
     bool ShouldAddTransparentPrefixToTransparentSystemColumns() const;
 
 public:
-    bool SupportRtmrMode = false;
     bool UseActorSystemThreadsInTopicClient = true;
     bool AddTransparentPrefixToTransparentSystemColumns = true;
     bool EnableUserAttributesInTopicQuery = false;
@@ -83,7 +81,7 @@ public:
     THashSet<TString> DatabasePathsToAdjust;
 };
 
-TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, bool supportRtmrMode = false,
+TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway,
     std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver = nullptr, const NPq::NProto::StreamingDisposition& disposition = {},
     const std::vector<std::pair<TString, TString>>& taskSensorLabels = {}, const std::vector<ui64>& nodeIds = {},
     bool useActorSystemThreadsInTopicClient = true, bool allowYtflowEngine = false, bool addTransparentPrefixToTransparentSystemColumns = true,

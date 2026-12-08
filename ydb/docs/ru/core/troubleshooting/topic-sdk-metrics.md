@@ -36,7 +36,7 @@ SDK не измеряет время обработки сообщения в к
 Сравните скорость роста счётчиков в цепочке `delivered.messages` → `commit.queued` → `commit.acknowledged`:
 
 - `delivered.messages` растёт, а `commit.queued` нет — приложение не вызывает commit или вызывает его реже ожидаемого;
-- `commit.queued` растёт быстрее `commit.acknowledged` — commit может ждать отправки или подтверждения сервера. Чтобы подтвердить задержку, проверьте `commit_offset.lag.max`: если он не растёт, подтверждения успевают за запросами;
+- `commit.queued` растёт быстрее `commit.acknowledged` — commit может ждать отправки или подтверждения сервера. Проверьте `commit_offset.lag.max`: ненулевое значение означает, что запрошенный offset ещё не подтверждён сервером. Отсутствие роста этой метрики само по себе не доказывает продвижение подтверждений;
 - `commit_offset.lag.max` растёт — запрошенный offset партиции ещё не подтверждён сервером.
 
 На стороне сервера число незакоммиченных сообщений показывает метрика [`topic.partition.committed_lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions).

@@ -401,7 +401,8 @@ jobs:
             rm -f "$proxy_out"
             proxy_bytes=${proxy_bytes:-0}
             proxy_tail=${proxy_tail:-0}
-            if [ "$proxy_bytes" -gt 0 ]; then
+            # Require a real pack sample from the proxy (same 1 MB gate as the speed window).
+            if [ "$proxy_bytes" -gt "$min_pack" ]; then
               use_proxy=true
             fi
           fi

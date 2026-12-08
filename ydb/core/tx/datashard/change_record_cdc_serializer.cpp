@@ -27,8 +27,6 @@
 #include <util/stream/str.h>
 #include <util/string/printf.h>
 
-#include <cmath>
-
 namespace NKikimr::NDataShard {
 
 constexpr int DEFAULT_ZSTD_COMPRESSION_LEVEL = 3;
@@ -121,8 +119,16 @@ class TJsonSerializer: public TBaseSerializer {
 protected:
     static NJson::TJsonValue StringToJson(TStringBuf in) {
         NJson::TJsonValue result;
-        Y_ENSURE(NJson::ReadJsonTree(in, &result));
+        NJson::TParserCallbacks parser(result);
+        Y_ENSURE(NFormats::ReadJsonWithFullPrecision(in, parser));
         return result;
+    }
+
+    static NJson::TJsonValue BinaryJsonToJson(TStringBuf in) {
+        auto config = NFormats::DefaultJsonWriterConfig();
+        // BinaryJson stores numbers as doubles. Keep -0.0 when reparsing the intermediate JSON.
+        config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
+        return StringToJson(NBinaryJson::SerializeToJson(in, config));
     }
 
     static NJson::TJsonValue YsonToJson(TStringBuf in) {
@@ -195,7 +201,7 @@ protected:
         case NScheme::NTypeIds::Json:
             return StringToJson(cell.AsBuf());
         case NScheme::NTypeIds::JsonDocument:
-            return StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+            return BinaryJsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Yson:
             return YsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Pg:
@@ -303,34 +309,8 @@ protected:
         }
     }
 
-    static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value) {
-        if (value.IsMap()) {
-            writer.OpenMap();
-            for (const auto& [key, item] : value.GetMap()) {
-                writer.WriteKey(key);
-                WriteJson(writer, item);
-            }
-            writer.CloseMap();
-        } else if (value.IsArray()) {
-            writer.OpenArray();
-            for (const auto& item : value.GetArray()) {
-                WriteJson(writer, item);
-            }
-            writer.CloseArray();
-        } else if (value.GetType() == NJson::JSON_DOUBLE && value.GetDouble() == 0.0 && std::signbit(value.GetDouble())) {
-            // Integer parsing of "-0" loses its sign during replication.
-            writer.UnsafeWrite("-0.0");
-        } else {
-            writer.Write(value);
-        }
-    }
-
     TString JsonToString(const NJson::TJsonValue& json) const {
-        TStringStream str;
-        NJson::TJsonWriter writer(&str, JsonConfig, true);
-        WriteJson(writer, json);
-        writer.Flush();
-        return str.Str();
+        return NFormats::WriteChangeRecordJson(json, JsonConfig);
     }
 
     void SetJsonData(NKikimrPQClient::TDataChunk& data, TString json) const {
@@ -626,7 +606,7 @@ class TDynamoDBStreamsJsonSerializer: public TJsonSerializer {
                 }
             } else if (name == "__RowData") {
                 Y_DEBUG_ABORT_UNLESS(type == NScheme::NTypeIds::JsonDocument);
-                const auto rowData = StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+                const auto rowData = BinaryJsonToJson(cell.AsBuf());
                 if (rowData.GetType() == NJson::JSON_MAP) {
                     auto map = rowData.GetMapSafe().find("M");
                     if (map != rowData.GetMapSafe().end()) {

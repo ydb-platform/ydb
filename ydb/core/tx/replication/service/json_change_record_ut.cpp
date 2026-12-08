@@ -11,6 +11,7 @@
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
+#include <yql/essentials/types/binary_json/write.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -22,6 +23,7 @@
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -134,6 +136,57 @@ void CheckFloatingPointRoundTrip(bool reset) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(JsonChangeRecord) {
+    Y_UNIT_TEST_TWIN(NestedDoubleRoundTrip, JsonDocument) {
+        const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint32);
+        const NScheme::TTypeInfo type(JsonDocument ? NScheme::NTypeIds::JsonDocument : NScheme::NTypeIds::Json);
+        auto sourceSchema = MakeIntrusive<NDataShard::TUserTable>();
+        sourceSchema->KeyColumnIds = {1};
+        sourceSchema->KeyColumnTypes = {keyType};
+        sourceSchema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "key", true));
+        sourceSchema->Columns.emplace(2, NDataShard::TUserTable::TUserColumn(type, "", "doc"));
+        auto destinationSchema = MakeIntrusive<TLightweightSchema>();
+        destinationSchema->KeyColumns = {keyType};
+        destinationSchema->ValueColumns = {{"doc", {2, type}}};
+
+        const TStringBuf text = R"([{"n":[93.829127966695111,-0.0,1.0000000000000002,10000000000000002,18446744073709551616,9.101436451756661e18]}])";
+        const auto binary = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(text));
+        const TStringBuf input = JsonDocument ? TStringBuf(binary.Data(), binary.Size()) : text;
+        NKikimrChangeExchange::TDataChange body;
+        body.MutableKey()->AddTags(1);
+        body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
+        body.MutableUpsert()->AddTags(2);
+        body.MutableUpsert()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell(input.data(), input.size())}));
+        auto source = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+            .WithOrder(1).WithSchema(sourceSchema).WithBody(body.SerializeAsString()).Build();
+        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+            .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+        }));
+        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+        serializer->Serialize(command, *source);
+        NKikimrPQClient::TDataChunk chunk;
+        UNIT_ASSERT(chunk.ParseFromString(command.GetData()));
+        auto destination = TChangeRecordBuilder().WithSchema(destinationSchema).WithBody(chunk.GetData()).Build();
+        TMemoryPool pool(256);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+        destination->Serialize(change, pool);
+        const TSerializedCellVec cells(change.GetUpsert().GetData());
+        const auto output = cells.GetCells().at(0).AsBuf();
+        if (!JsonDocument) {
+            UNIT_ASSERT_STRING_CONTAINS(output, "93.829127966695111,-0.0,");
+        }
+        const auto result = JsonDocument ? NBinaryJson::TBinaryJson(output.data(), output.size())
+            : std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(output));
+        auto numbers = NBinaryJson::TBinaryJsonReader::Make(result)->GetRootCursor()
+            .GetElement(0).GetContainer().Lookup("n")->GetContainer().GetArrayIterator();
+        for (double expected : {93.829127966695111, -0.0, 1.0000000000000002, 10000000000000002.0,
+                                18446744073709551616.0, 9.101436451756661e18}) {
+            UNIT_ASSERT(numbers.HasNext());
+            UNIT_ASSERT_VALUES_EQUAL_C(std::bit_cast<ui64>(numbers.Next().GetNumber()), std::bit_cast<ui64>(expected), chunk.GetData());
+        }
+        UNIT_ASSERT(!numbers.HasNext());
+    }
+
     Y_UNIT_TEST(FloatingPointRoundTripUpdate) {
         CheckFloatingPointRoundTrip(false);
     }

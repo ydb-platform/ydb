@@ -417,6 +417,7 @@ public:
             const auto version = TRowVersion::FromProto(v);
             if (auto it = TxIds.upper_bound(version);
                 it != TxIds.end()
+                && it->second.HasBegin()
                 && TRowVersion::FromProto(it->second.GetBegin()) <= version)
             {
                 result[it->first] = it->second;
@@ -474,6 +475,10 @@ public:
             }
         }
 
+        while (TxIds.size() > MaxCachedTxIdsPerSession) {
+            TxIds.erase(TxIds.begin());
+        }
+
         for (const auto& [actorId, result] : results) {
             SendTxIdResult(ops, actorId, result);
         }
@@ -508,7 +513,7 @@ public:
         WorkersByHeartbeat[version].insert(id);
 
         if (Workers.size() - IndexBuildWorkers.size() == WorkersWithHeartbeat.size()) {
-            while (!TxIds.empty() && WorkersByHeartbeat.begin()->first < TxIds.begin()->first) {
+            while (!TxIds.empty() && TxIds.begin()->first <= WorkersByHeartbeat.begin()->first) {
                 TxIds.erase(TxIds.begin());
             }
         }

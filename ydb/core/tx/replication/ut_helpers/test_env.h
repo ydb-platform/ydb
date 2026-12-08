@@ -109,7 +109,7 @@ class TEnv {
         ).ExtractValueSync();
 
         const auto& operation = result.operation();
-        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.issues(0).message());
+        UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
 
         Ydb::Auth::LoginResult loginResult;
         operation.result().UnpackTo(&loginResult);

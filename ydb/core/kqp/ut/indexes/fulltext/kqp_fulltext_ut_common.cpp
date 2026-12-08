@@ -26,6 +26,7 @@ TKikimrRunner Kikimr(bool enableIndexStreamWrite) {
 TKikimrRunner Kikimr() {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
+    featureFlags.SetEnableFulltextIndexTtl(true);
     featureFlags.SetEnableFulltextIndexRowId(true);
     featureFlags.SetEnableAddUniqueIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(false);

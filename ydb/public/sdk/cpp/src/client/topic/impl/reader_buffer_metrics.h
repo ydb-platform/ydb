@@ -64,8 +64,8 @@ private:
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
 
-    // The records the receipt counted for one blob, as GetReadMessageCount does, but without the copy of the blob
-    // that NKafka::ReadKafkaBatchHeader makes. A legacy Kafka batch (magic 0 or 1) counts as 1 here.
+    // The records the receipt counted for one blob, as GetReadMessageCount does. A v2 Kafka batch is read without the
+    // copy of the blob that NKafka::ReadKafkaBatchHeader makes; only a legacy one (magic 0 or 1) goes through it.
     static std::uint64_t AnnouncedRecords(int codec, const std::string& blob) noexcept;
     bool TakeLocked(TReceiptsByResponse::iterator receipt, std::uint64_t records) noexcept;
     void Erase(TReceiptsByResponse::iterator receipt) noexcept;

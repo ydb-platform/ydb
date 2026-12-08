@@ -1223,6 +1223,26 @@ std::string KafkaBatch(int records) {
     return std::string(bytes.data(), bytes.size());
 }
 
+// A Kafka `batch` that the reader counts as `records` messages and fails to decompress, followed by a RAW message:
+// only the message that carries the error and the RAW message stay buffered, and the error event takes one of them.
+void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::string& batch, int records) {
+    const auto decompression = CreateSyncManagedExecutor();
+    TMockedTopicReader reader({}, [&](TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, batch}, {Ydb::Topic::CODEC_RAW, records, "message"}}));
+    UNIT_ASSERT(WaitBuffered(reader, records + 1));
+    decompression->RunAllTasks();
+
+    const auto error = reader.Events->GetEvent(false, 1);
+    UNIT_ASSERT(error);
+    const auto& messages = std::get<TReadSessionEvent::TDataReceivedEvent>(*error).GetMessages();
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
+    UNIT_ASSERT(messages.front().HasException());
+    UNIT_ASSERT(WaitBuffered(reader, 1));
+    UNIT_ASSERT(reader.Events->GetEvent(false));
+    UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
 class TDirectReadSessionImplTestSetup {
 public:
     enum class EFailure { Connect, Read, Start, Reconnect };
@@ -1555,27 +1575,29 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
 
     Y_UNIT_TEST(CorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
         using namespace NTopic::NTests;
-        const auto decompression = CreateSyncManagedExecutor();
-        TMockedTopicReader reader({}, [&](NTopic::TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
-        reader.StartPartition(1, "TestTopic", 0);
-        // The header announces 10 records and a length that ends with the blob, but the records are cut off after
-        // their count: the batch fails to decompress.
+        // Cut after RecordsCount, the batch keeps a BatchLength past its end: the reader counts it as one message,
+        // although bytes 57-60 still read 10.
         auto corrupt = KafkaBatch(10).substr(0, 65);
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 1);
+        // With a BatchLength that ends with the blob, the header announces 10 records whose bodies are cut off.
         corrupt[8] = corrupt[9] = corrupt[10] = 0;
         corrupt[11] = 65 - 12; // BatchLength
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, corrupt}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
-        UNIT_ASSERT(WaitBuffered(reader, 11));
-        decompression->RunAllTasks();
-        UNIT_ASSERT(WaitBuffered(reader, 2));
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 10);
+    }
 
-        const auto error = reader.Events->GetEvent(false, 1);
-        UNIT_ASSERT(error);
-        const auto& messages = std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*error).GetMessages();
-        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
-        UNIT_ASSERT(messages.front().HasException());
-        UNIT_ASSERT(WaitBuffered(reader, 1));
-        UNIT_ASSERT(reader.Events->GetEvent(false));
-        UNIT_ASSERT(WaitBuffered(reader, 0));
+    Y_UNIT_TEST(LegacyKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        // Two uncompressed magic 1 records (src/library/kafka/ut/kafka_records_ut.cpp): the reader counts them by walking
+        // them, and the Kafka codec decompresses magic 2 only.
+        const unsigned char legacy[] = {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x22, 0x54, 0x45, 0x73, 0x90,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xEF, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65,
+            0x79, 0x2D, 0x30, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x22, 0x5B, 0xD2, 0x93, 0xD6, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF2, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65, 0x79, 0x2D,
+            0x31, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x31,
+        };
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(
+            std::string(std::begin(legacy), std::end(legacy)), 2);
     }
 
     Y_UNIT_TEST(KafkaRecordsSkippedAsCommittedLeaveTheBufferWithTheEvent) {

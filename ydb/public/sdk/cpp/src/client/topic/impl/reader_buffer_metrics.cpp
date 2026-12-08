@@ -1,6 +1,7 @@
 #include "reader_buffer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <algorithm>
 #include <iterator>
@@ -64,9 +65,22 @@ bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std
 }
 
 std::uint64_t TReaderBufferMetrics::AnnouncedRecords(int codec, const std::string& blob) noexcept {
+    if (codec != Ydb::Topic::CODEC_KAFKA_BATCH || blob.size() <= 16) {
+        return 1;
+    }
+    if (static_cast<std::uint8_t>(blob[16]) < 2) {
+        // A legacy batch (magic 0 or 1) has no record count in its header: the library walks its records.
+        try {
+            const auto header = NKafka::ReadKafkaBatchHeader(blob);
+            return header ? static_cast<std::uint64_t>(header->RecordsCount) : 1;
+        } catch (...) {
+            return 1; // out of memory
+        }
+    }
     // A v2 batch starts with BaseOffset (8 bytes) and BatchLength (4); the 49 bytes from PartitionLeaderEpoch to
-    // RecordsCount follow, with Magic at 16 and RecordsCount at 57. The terms are those of ReadKafkaBatchHeader.
-    if (codec != Ydb::Topic::CODEC_KAFKA_BATCH || blob.size() < 61 || static_cast<std::uint8_t>(blob[16]) < 2) {
+    // RecordsCount follow, with Magic at 16 and RecordsCount at 57. They are read in place, on the terms on which
+    // ReadKafkaBatchHeader reads RecordsCount.
+    if (blob.size() < 61) {
         return 1;
     }
     const auto int32 = [&blob](std::size_t at) {
@@ -85,7 +99,7 @@ std::uint64_t TReaderBufferMetrics::AnnouncedRecords(int codec, const std::strin
 void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const std::string& blob) noexcept {
     const auto announced = AnnouncedRecords(codec, blob);
     if (announced <= 1) {
-        return; // not a Kafka batch, or its header was unreadable and the receipt counted 1
+        return; // the receipt counted this blob as at most the one message that carries the error
     }
     bool changed = false;
     {

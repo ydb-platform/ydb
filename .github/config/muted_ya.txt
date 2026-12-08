@@ -1,5 +1,6 @@
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
 ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
+ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.DiskScopeUniformDistribution
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.HalfRacks
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown

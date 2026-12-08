@@ -275,6 +275,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildLastKeyAckTests) {
         auto scanObserver = runtime.AddObserver<TEvDataShard::TEvLocalKMeansRequest>([&](const auto& ev) {
             const auto& record = ev->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetScanSettings().GetMaxBatchBytes(), 2_MB);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetScanSettings().GetMaxPrefixCacheBytes(), 8_MB);
             if (checkpointGeneration && record.GetSeqNoGeneration() != *checkpointGeneration && !sawResumedScan) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetKeyRange().GetFrom(), checkpointKey);
                 UNIT_ASSERT(!record.GetKeyRange().GetFromInclusive());

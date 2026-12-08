@@ -23,6 +23,11 @@ TTableRange CreateRangeFrom(const TUserTable& table, TClusterId parent, TCell& f
 
 NTable::TLead CreateLeadFrom(const TTableRange& range);
 
+inline bool HasReachedPrefixCacheLimits(const TBufferData& rows, const TIndexBuildScanSettings& settings) {
+    const ui64 maxBytes = settings.HasMaxPrefixCacheBytes() ? settings.GetMaxPrefixCacheBytes() : settings.GetMaxBatchBytes();
+    return rows.GetRows() > settings.GetMaxBatchRows() || rows.GetBufferBytes() > maxBytes;
+}
+
 bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
     TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
 

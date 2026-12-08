@@ -25,6 +25,8 @@
 
 #include <util/stream/str.h>
 
+#include <type_traits>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -406,7 +408,9 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         settings->set_vector_dimension(2);
         bool sawLocalScan = false;
         auto scanObserver = runtime.AddObserver<TEvDataShard::TEvLocalKMeansRequest>([&](const auto& ev) {
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetScanSettings().GetMaxBatchBytes(), SmallBatch ? 1_MB : 2_MB);
+            const auto& scanSettings = ev->Get()->Record.GetScanSettings();
+            UNIT_ASSERT_VALUES_EQUAL(scanSettings.GetMaxBatchBytes(), SmallBatch ? 1_MB : 2_MB);
+            UNIT_ASSERT_VALUES_EQUAL(scanSettings.GetMaxPrefixCacheBytes(), SmallBatch ? 1_MB : 8_MB);
             sawLocalScan = true;
         });
         auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/KeyVectors", index);
@@ -478,14 +482,27 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
             {1, 2, 3}, TSerializedCellMatrix(cells, rows, 3), true);
 
-        THashMap<ui64, TVector<ui64>> uploadBytes;
+        using TScanResponse = std::conditional_t<Prefixed, TEvDataShard::TEvPrefixKMeansResponse, TEvDataShard::TEvLocalKMeansResponse>;
+        ui64 readRows = 0;
+        auto scanReads = runtime.AddObserver<TScanResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrIndexBuilder::DONE) {
+                readRows += record.GetMeteringStats().GetReadRows();
+            }
+        });
+
+        struct TUploadBatch {
+            ui64 Bytes = 0;
+            ui64 LastRowBytes = 0;
+        };
+        THashMap<ui64, TVector<TUploadBatch>> uploadBatches;
         auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
             const auto& record = ev->Get()->Record;
-            ui64 bytes = 0;
+            auto& batch = uploadBatches[record.GetTableId()].emplace_back();
             for (const auto& row : record.GetRows()) {
-                bytes += row.GetKeyColumns().size() + row.GetValueColumns().size();
+                batch.LastRowBytes = row.GetKeyColumns().size() + row.GetValueColumns().size();
+                batch.Bytes += batch.LastRowBytes;
             }
-            uploadBytes[record.GetTableId()].push_back(bytes);
         });
 
         Ydb::Table::TableIndex index;
@@ -494,6 +511,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             index.add_index_columns("prefix");
         }
         index.add_index_columns("embedding");
+        index.add_data_columns("embedding");
         auto* tree = index.mutable_global_vector_kmeans_tree_index()->mutable_vector_settings();
         tree->set_clusters(clusters);
         tree->set_levels(1);
@@ -509,15 +527,28 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             build.DebugString());
 
+        // The large prefix fits the replay cache. A seek after upload backpressure can reread the next prefix's first row.
+        UNIT_ASSERT_GE(readRows, rows);
+        UNIT_ASSERT_LE(readRows, rows + (Prefixed ? 1 : 0));
+
         const TString levelPath = "/MyRoot/Vectors/idx/indexImplLevelTable";
         const auto level = DescribePath(runtime, levelPath, true, true, true);
         TestDescribeResult(level, {NLs::PathExist});
-        const auto& batches = uploadBytes.at(level.GetPathDescription().GetSelf().GetPathId());
-        UNIT_ASSERT_GT(batches.size(), 1);
-        for (const ui64 bytes : batches) {
-            UNIT_ASSERT_LE(bytes, 2_MB);
+        const auto& levelBatches = uploadBatches.at(level.GetPathDescription().GetSelf().GetPathId());
+        UNIT_ASSERT_GT(levelBatches.size(), 1);
+        for (const auto& batch : levelBatches) {
+            UNIT_ASSERT_LE(batch.Bytes, 2_MB);
         }
+
         const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
+        const auto posting = DescribePath(runtime, postingPath, true, true, true);
+        TestDescribeResult(posting, {NLs::PathExist});
+        const auto& postingBatches = uploadBatches.at(posting.GetPathDescription().GetSelf().GetPathId());
+        UNIT_ASSERT_GT(postingBatches.size(), 1);
+        for (const auto& batch : postingBatches) {
+            // Posting uploads check the limit after appending a row.
+            UNIT_ASSERT_LE(batch.Bytes - batch.LastRowBytes, 2_MB);
+        }
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, levelPath), rows);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rows);
     }

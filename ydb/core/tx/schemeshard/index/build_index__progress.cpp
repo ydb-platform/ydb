@@ -30,6 +30,8 @@
 
 #include <util/generic/size_literals.h>
 
+#include <type_traits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
 namespace NKikimr {
@@ -1374,7 +1376,12 @@ private:
         if constexpr (requires { request.MutableScanSettings(); }) {
             auto& settings = *request.MutableScanSettings();
             settings.CopyFrom(buildInfo.ScanSettings);
+            settings.ClearMaxPrefixCacheBytes();
             if (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                if constexpr (std::is_same_v<TRequest, NKikimrTxDataShard::TEvLocalKMeansRequest>
+                        || std::is_same_v<TRequest, NKikimrTxDataShard::TEvPrefixKMeansRequest>) {
+                    settings.SetMaxPrefixCacheBytes(settings.GetMaxBatchBytes());
+                }
                 settings.SetMaxBatchBytes(Min<ui64>(settings.GetMaxBatchBytes(), 2_MB));
             }
         }

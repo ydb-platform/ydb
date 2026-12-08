@@ -216,18 +216,40 @@ a smaller value means greater urgency. The calculation accounts for the erasure
 scheme and failure-domain/failure-realm layout, not only the raw number of failed
 VDisks.
 
+Priority ordering is strict and has no aging or bounded-wait guarantee. Priority 0
+means that the group is already outside its failure model and it continues to take
+precedence over groups that are one additional failure away from violation whenever
+their requests are queued together. A full pass that leaves unresolved blobs still
+releases its token and waits for `ReplTimeInterval` before retrying. This pause may
+let less urgent work run, but it is not a fairness guarantee: continuous
+higher-priority replication can indefinitely delay lower-priority replication.
+Balancing uses the default, lowest token priority and can likewise wait indefinitely
+under continuous prioritized replication demand.
+
 The tracker waits up to three seconds for a poll and starts the next poll five
 seconds after completing the current one. It sends only changed priorities to its
 scheduler. The broker stores an arbitrary number of priority levels and uses FIFO
 within each level. If a higher-priority request appears, a holder that declared
 yield support receives `TEvYieldReplToken`; active replication yields after its
-current quantum, while a scheduler waiting for peer queues can release immediately.
+current quantum, while a scheduler waiting for peer queues can yield immediately.
+`TEvYieldReplToken` is a bidirectional handshake: the broker sends the yield request,
+and the holder sends the same event back after reaching a safe boundary. The broker
+then atomically requeues the holder and selects the next request using current priorities.
 
 The tracker is bound to a destination scheduler, not shared by the group. If two
 VDisks of the same group replicate concurrently, both poll the group and compute
 their priorities independently, potentially on different nodes. The broker is
 also node-local, so priority orders only token contenders sharing a PDisk on that
 node; it does not form a cluster-wide replication queue.
+
+Enabling the feature also changes replication-start latency and control traffic.
+The first token request waits for the first group-status result; when a peer does
+not respond, this can add the full three-second poll timeout. Every active tracker
+then performs its own group-wide poll, so concurrent replication of multiple VDisks
+from one group duplicates these requests. Poll traffic scales with the number of
+active destination schedulers and the group width. Rollout should therefore monitor
+token priority, token preemptions, token waiting/holding state, replication start
+latency, and VStatus traffic, especially in clusters with unavailable peers.
 
 ## Rate and resource controls
 

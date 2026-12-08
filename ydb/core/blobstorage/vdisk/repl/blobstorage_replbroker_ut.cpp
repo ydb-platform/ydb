@@ -24,6 +24,10 @@ void Release(TTestActorRuntime& runtime, const TActorId& brokerId, const TActorI
     runtime.Send(brokerId, clientId, new TEvReleaseReplToken);
 }
 
+void CommitYield(TTestActorRuntime& runtime, const TActorId& brokerId, const TActorId& clientId) {
+    runtime.Send(brokerId, clientId, new TEvYieldReplToken);
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
@@ -87,6 +91,28 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         runtime.GrabEdgeEventRethrow<TEvReplToken>(promoted);
         Release(runtime, brokerId, promoted);
         runtime.GrabEdgeEventRethrow<TEvReplToken>(first);
+    }
+
+    Y_UNIT_TEST(PriorityUpdateRechecksPendingYieldAtomically) {
+        TTestActorRuntime runtime;
+        const TActorId brokerId = StartReplBroker(runtime);
+        const TActorId holder = runtime.AllocateEdgeActor();
+        const TActorId waiter = runtime.AllocateEdgeActor();
+
+        Query(runtime, brokerId, holder, 1, 2);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
+        Query(runtime, brokerId, waiter, 1, 1);
+        runtime.GrabEdgeEventRethrow<TEvYieldReplToken>(holder);
+
+        // A yield request is advisory until the holder reaches a safe boundary. Its priority may change in the
+        // meantime. Committing the yield must compare the existing waiter with the holder's latest priority in one
+        // broker operation; a Release followed by a new Query would incorrectly grant the token to the waiter first.
+        runtime.Send(brokerId, holder, new TEvUpdateReplTokenPriority(0));
+        CommitYield(runtime, brokerId, holder);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
+
+        Release(runtime, brokerId, holder);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(waiter);
     }
 
     Y_UNIT_TEST(EqualPriorityPreservesFifo) {

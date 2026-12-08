@@ -28,7 +28,7 @@ VALUE_SIZE = 512 << 10
 VALUES_PER_REQUEST = 8
 PARTITIONS = 8
 DATA_PER_PARTITION = 512 * MIB
-REPLICATION_RATE = 16 * MIB
+REPLICATION_RATE = 8 * MIB
 REPLICATION_QUANTUM = 384 * MIB
 
 logger = logging.getLogger(__name__)
@@ -38,8 +38,9 @@ logger = logging.getLogger(__name__)
 def cluster():
     configurator = KikimrConfigGenerator(
         erasure=Erasure.BLOCK_4_2,
-        # Two 4+2 block groups occupy at most 16 nodes, so node 17 guarantees a PDisk outside both groups.
-        nodes=17,
+        # Two 4+2 block groups occupy at most 16 nodes. Two additional nodes guarantee a spare even when node 1, which
+        # hosts the control endpoint used throughout the test, is the other node outside both groups.
+        nodes=18,
         tiny_mode=True,
         dynamic_storage_pools=[{
             "name": "dynamic_storage_pool:1",
@@ -207,17 +208,35 @@ def vdisk_position(vdisk):
     )
 
 
+def vdisk_location(vdisk):
+    return vdisk_position(vdisk) + (
+        vdisk.slot_id.node_id,
+        vdisk.slot_id.pdisk_id,
+        vdisk.slot_id.vslot_id,
+    )
+
+
 def find_vdisk(info, vdisk):
-    expected = vdisk_position(vdisk)
+    expected_position = vdisk_position(vdisk)
+    expected_slot = (
+        vdisk.slot_id.node_id,
+        vdisk.slot_id.pdisk_id,
+        vdisk.slot_id.vslot_id,
+    )
     for item in info:
         vdisk_id = item.get("VDiskId", {})
-        actual = (
+        actual_position = (
             vdisk_id.get("GroupID"),
             vdisk_id.get("Ring", 0),
             vdisk_id.get("Domain", 0),
             vdisk_id.get("VDisk", 0),
         )
-        if actual == expected:
+        actual_slot = (
+            item.get("NodeId"),
+            item.get("PDiskId"),
+            item.get("VDiskSlotId"),
+        )
+        if actual_position == expected_position and actual_slot == expected_slot:
             return item
     return None
 
@@ -230,6 +249,10 @@ def replication_status(vdisk):
         2: "InProgress",
         3: "PhantomsOnly",
     }.get(status, status)
+
+
+def allocated_size(vdisk):
+    return int(vdisk.get("AllocatedSize", 0))
 
 
 def wait_for_target_states(node, regular_vdisk, urgent_vdisk, predicate, description, timeout=300):
@@ -250,12 +273,14 @@ def wait_for_target_states(node, regular_vdisk, urgent_vdisk, predicate, descrip
                 regular.get("Replicated", False),
                 replication_status(regular),
                 regular.get("ReplicationProgress"),
+                allocated_size(regular),
                 urgent.get("Replicated", False),
                 replication_status(urgent),
                 urgent.get("ReplicationProgress"),
+                allocated_size(urgent),
             )
             if statuses != last_statuses:
-                logger.info("Replication states: regular=%s urgent=%s", statuses[:3], statuses[3:])
+                logger.info("Replication states: regular=%s urgent=%s", statuses[:4], statuses[4:])
                 last_statuses = statuses
         if regular and urgent and predicate(regular, urgent):
             logger.info("Reached %s: regular=%s urgent=%s", description, regular, urgent)
@@ -264,24 +289,52 @@ def wait_for_target_states(node, regular_vdisk, urgent_vdisk, predicate, descrip
     raise TimeoutError("Did not reach %s within %s seconds; last states: %s" % (description, timeout, last))
 
 
-def wait_for_all_ready(stub, positions, timeout=300):
+def wait_for_target_state(node, vdisk, predicate, description, timeout=300):
+    deadline = time.monotonic() + timeout
+    last = None
+    last_status = None
+    while time.monotonic() < deadline:
+        try:
+            item = find_vdisk(read_vdisk_info(node), vdisk)
+        except (OSError, TimeoutError, ConnectionError):
+            time.sleep(1)
+            continue
+        last = item
+        if item:
+            status = (
+                item.get("Replicated", False),
+                replication_status(item),
+                item.get("ReplicationProgress"),
+                allocated_size(item),
+            )
+            if status != last_status:
+                logger.info("Replication state: %s", status)
+                last_status = status
+        if item and predicate(item):
+            logger.info("Reached %s: %s", description, item)
+            return item
+        time.sleep(1)
+    raise TimeoutError("Did not reach %s within %s seconds; last state: %s" % (description, timeout, last))
+
+
+def wait_for_all_ready(stub, locations, timeout=300):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        ready = {
-            (vdisk.id.group_id, vdisk.id.fail_realm_idx, vdisk.id.fail_domain_idx, vdisk.id.vdisk_idx)
+        ready_locations = {
+            vdisk_location(vdisk)
             for vdisk in stream_vdisks(stub)
             if vdisk.ready
         }
-        if positions <= ready:
+        if locations <= ready_locations:
             return
         time.sleep(1)
     raise TimeoutError("Reassigned VDisks did not finish replication within %s seconds" % timeout)
 
 
 def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
-    # End-to-end contract: both real VDisk schedulers recover onto one PDisk and one group is additionally made -2.
-    # Once the target process restarts, the -2 scheduler must hold the single PDisk token while the -1 scheduler reports
-    # WaitingForToken. After the urgent VDisk completes, the regular VDisk may continue.
+    # End-to-end contract: first observe a real regular VDisk scheduler holding the shared-PDisk token. Then queue a
+    # second scheduler and make its group -2. The urgent scheduler must preempt the still-active regular scheduler at a
+    # quantum boundary; merely granting an initially free token to the urgent scheduler is not sufficient.
     api_node = cluster.nodes[1]
     dynconfig_client = DynConfigClient(api_node.host, api_node.grpc_port)
     try:
@@ -304,25 +357,54 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
         )
         # Yield is cooperative at the 384 MiB production quantum boundary. More work than one quantum is required to
         # distinguish preemption from the regular VDisk simply finishing and releasing its token.
-        assert regular_source.allocated_size >= REPLICATION_QUANTUM + 32 * MIB
+        assert regular_source.allocated_size >= REPLICATION_QUANTUM + 16 * MIB
         assert urgent_source.allocated_size >= 32 * MIB
 
-        reassign_vdisk(stub, regular_source, target_pdisk)
-        reassign_vdisk(stub, urgent_source, target_pdisk)
         target_node = cluster.nodes[target_pdisk[0]]
         urgent_only_node = cluster.nodes[urgent_only_node_id]
-        target_stopped = False
         urgent_only_stopped = False
         try:
-            # Restarting the common target makes both schedulers compete from a comparable startup point instead of
-            # depending on the duration of the two sequential ReassignVDisk RPCs.
-            target_node.stop()
-            target_stopped = True
+            regular_source.slot_id.CopyFrom(reassign_vdisk(stub, regular_source, target_pdisk))
+            wait_for_target_state(
+                target_node,
+                regular_source,
+                lambda regular: (
+                    not regular.get("Replicated", False)
+                    and replication_status(regular) == "InProgress"
+                ),
+                "regular replication holding the token before urgent replication is queued",
+            )
+
+            urgent_source.slot_id.CopyFrom(reassign_vdisk(stub, urgent_source, target_pdisk))
+            wait_for_target_states(
+                target_node,
+                regular_source,
+                urgent_source,
+                lambda regular, urgent: (
+                    not regular.get("Replicated", False)
+                    and replication_status(regular) == "InProgress"
+                    and not urgent.get("Replicated", False)
+                    and replication_status(urgent) == "WaitingForToken"
+                ),
+                "regular replication holding the token while equally urgent replication waits",
+            )
+
+            # Only after observing the regular holder and urgent waiter do we introduce the second failure. Therefore
+            # the following handoff cannot be explained by the urgent scheduler receiving an initially free token.
             urgent_only_node.stop()
             urgent_only_stopped = True
-            target_node.start()
-            target_stopped = False
-
+            _, urgent_waiting = wait_for_target_states(
+                target_node,
+                regular_source,
+                urgent_source,
+                lambda regular, urgent: (
+                    not regular.get("Replicated", False)
+                    and replication_status(regular) == "WaitingForToken"
+                    and not urgent.get("Replicated", False)
+                ),
+                "regular replication yielding the token while it still has work",
+            )
+            urgent_size_before_handoff = allocated_size(urgent_waiting)
             wait_for_target_states(
                 target_node,
                 regular_source,
@@ -331,9 +413,9 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                     not regular.get("Replicated", False)
                     and replication_status(regular) == "WaitingForToken"
                     and not urgent.get("Replicated", False)
-                    and replication_status(urgent) == "InProgress"
+                    and allocated_size(urgent) >= urgent_size_before_handoff + MIB
                 ),
-                "urgent replication owning the token while regular replication waits",
+                "urgent replication making progress while regular replication waits",
             )
             wait_for_target_states(
                 target_node,
@@ -351,21 +433,10 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                 "regular replication resumed after urgent replication",
             )
         finally:
-            if target_stopped:
-                target_node.start()
             if urgent_only_stopped:
                 urgent_only_node.start()
 
-        positions = {
-            (
-                source.id.group_id,
-                source.id.fail_realm_idx,
-                source.id.fail_domain_idx,
-                source.id.vdisk_idx,
-            )
-            for source in (regular_source, urgent_source)
-        }
-        wait_for_all_ready(stub, positions)
+        wait_for_all_ready(stub, {vdisk_location(source) for source in (regular_source, urgent_source)})
 
     for partition_id in range(PARTITIONS):
         key = "p%02d-key-%06d" % (partition_id, 0)

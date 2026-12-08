@@ -160,6 +160,30 @@ namespace NKikimr {
             }
         }
 
+        void Handle(TEvYieldReplToken::TPtr& ev) {
+            auto requestIt = Requests.find(ev->Sender);
+            Y_ABORT_UNLESS(requestIt != Requests.end());
+            auto& request = requestIt->second;
+            Y_ABORT_UNLESS(request.SupportsYield);
+            Y_ABORT_UNLESS(request.HoldingToken);
+
+            auto queueIt = VDiskQ.find(request.PDiskId);
+            Y_ABORT_UNLESS(queueIt != VDiskQ.end());
+            auto& queue = queueIt->second;
+            Y_ABORT_UNLESS(queue.Holder == ev->Sender);
+
+            // Requeue the holder before selecting the next request, so priority changes received while the cooperative
+            // yield was pending participate in the same atomic decision as all existing waiters. A holder may also
+            // commit a voluntary yield when no broker request is pending; in that case it normally receives the token
+            // back immediately unless a better waiter has appeared.
+            request.HoldingToken = false;
+            queue.Holder = {};
+            queue.HolderPriority = DefaultReplTokenPriority;
+            queue.YieldRequested = false;
+            queue.Waiting[request.Priority].push_back(ev->Sender);
+            ProcessQueue(request.PDiskId, queue);
+        }
+
         void Handle(TEvUpdateReplTokenPriority::TPtr& ev) {
             auto requestIt = Requests.find(ev->Sender);
             Y_ABORT_UNLESS(requestIt != Requests.end());
@@ -258,6 +282,7 @@ namespace NKikimr {
             hFunc(TEvQueryReplToken, Handle)
             hFunc(TEvReleaseReplToken, Handle)
             hFunc(TEvUpdateReplTokenPriority, Handle)
+            hFunc(TEvYieldReplToken, Handle)
             hFunc(TEvQueryReplMemToken, Handle)
             hFunc(TEvUpdateReplMemToken, Handle)
             hFunc(TEvReleaseReplMemToken, Handle)

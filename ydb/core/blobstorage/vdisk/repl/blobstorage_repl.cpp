@@ -494,6 +494,22 @@ namespace NKikimr {
             }
         }
 
+        void CommitReplicationTokenYield() {
+            Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
+            Y_VERIFY_S(!RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
+            Y_VERIFY_S(YieldRequested, ReplCtx->VCtx->VDiskLogPrefix);
+
+            // TEvYieldReplToken travels in both directions: this is the holder's acknowledgement that it has reached a
+            // safe boundary. The broker atomically requeues this request and chooses the next holder using current
+            // priorities, then acknowledges the result with the usual TEvReplToken grant.
+            Send(MakeBlobStorageReplBrokerID(), new TEvYieldReplToken);
+            HoldingReplicationToken = false;
+            RequestedReplicationToken = true;
+            YieldRequested = false;
+            ReplCtx->MonGroup.ReplIsHoldingToken() = false;
+            State = AwaitToken;
+        }
+
         void StartGroupStatusTracking() {
             Y_VERIFY_S(!GroupStatusTrackerId, ReplCtx->VCtx->VDiskLogPrefix);
             TokenPriority.reset();
@@ -575,13 +591,8 @@ namespace NKikimr {
 
                 case Replication:
                     // this is successive quantum, so we just continue as we have the token
-                    if (std::exchange(YieldRequested, false)) {
-                        Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
-                        Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
-                        HoldingReplicationToken = false;
-                        ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-                        State = Plan;
-                        RequestReplicationToken();
+                    if (YieldRequested) {
+                        CommitReplicationTokenYield();
                     } else {
                         Send(ev->Sender, new TEvReplResume);
                     }
@@ -637,11 +648,8 @@ namespace NKikimr {
             if (State == WaitQueues) {
                 ++ReplCtx->MonGroup.ReplTokenPreemptions();
                 ResumeForceToken = nullptr;
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
-                HoldingReplicationToken = false;
-                ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-                State = Plan;
-                RequestReplicationToken();
+                YieldRequested = true;
+                CommitReplicationTokenYield();
             } else if (State == Replication) {
                 // Count one logical preemption even if the broker repeats the yield request before this quantum ends.
                 if (!std::exchange(YieldRequested, true)) {
@@ -808,13 +816,9 @@ namespace NKikimr {
             } else {
                 YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"),
                     {"marker", "BSVR18"});
-                if (std::exchange(YieldRequested, false)) {
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
-                    Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
-                    HoldingReplicationToken = false;
-                    ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-                    State = Plan;
-                }
+                // Keep the Replication state while the token is still held. The next TEvReplStarted commits a pending
+                // yield, so shutdown before that event follows the normal holder-release path.
+                Y_VERIFY_S(!YieldRequested || HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
                 RunRepl(info->KeyPos);
                 timeRemaining = EstimateTimeOfArrival();
             }

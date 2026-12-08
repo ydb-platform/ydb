@@ -384,35 +384,11 @@ public:
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
 
-<<<<<<< HEAD
-        const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
         const bool prefixHostnamesEnabled = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
->>>>>>> a69b69d52a7 (new way to split clients)
         const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
         const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
             return balancer == Authority;
         });
-<<<<<<< HEAD
-        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
-=======
-        const auto& badBalancers = AppData(ctx)->PQConfig.GetBadBalancers();
-        const bool usedBadBalancer = std::any_of(badBalancers.begin(), badBalancers.end(), [this](const auto& balancer) {
-            return balancer == Authority;
-        });
-        const ui32 nodeIdParity = usedBadBalancer ? 0 : 1;
->>>>>>> abc65730fe1 (split clients by balancers)
-=======
-        const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
-        const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
-            return balancer == Authority;
-        });
-        const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
->>>>>>> a4d01f52ac0 (fix after review)
-=======
->>>>>>> a69b69d52a7 (new way to split clients)
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {

@@ -1030,22 +1030,7 @@ void TWriteSessionActor<UseMigrationProtocol>::MakeAndSendInitResponse(
         return;
     }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
     LogSession(ctx);
-=======
-    LOG_I("Write session initialized",
-        {"accountName", FullConverter->GetAccount()},
-        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
-        {"topicPath", FullConverter->GetPrimaryPath()},
-        {"nodeId", ctx.SelfID.NodeId()},
-        {"partition", Partition},
-        {"ipaddress", PeerName},
-        {"maxSeqNo", maxSeqNo});
->>>>>>> abc65730fe1 (split clients by balancers)
-=======
-    LogSession(ctx);
->>>>>>> 9fbf0a793b2 (fix)
 }
 
 template<bool UseMigrationProtocol>
@@ -1779,13 +1764,9 @@ void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& c
     if (DiscoveryConverter && DiscoveryConverter->IsValid()) {
         topic_path = DiscoveryConverter->GetPrintableString();
     }
-<<<<<<< HEAD
     YDB_LOG_INFO_CTX(ctx, "Write session",
         {"cookie", Cookie},
         {"sessionId", OwnerCookie},
-=======
-    LOG_I("Write session",
->>>>>>> 9fbf0a793b2 (fix)
         {"userAgent", UserAgent},
         {"ipaddress", PeerName},
         {"proto", ProtoName},

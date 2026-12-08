@@ -370,39 +370,7 @@ message TFeatureFlags {
     // the legacy zeroing behaviour that undercounted the consumed
     // write quota.
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
-<<<<<<< HEAD
-    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
-=======
-    optional bool EnableColumnShardStats = 395 [default = false];
-    optional bool EnableTopicReplication = 396 [default = false];
-    optional bool EnableRebuildIndex = 397 [default = false];
-    optional bool EnableDefaultFromExpression = 398 [default = false];
-    optional bool ShareShardedMkqlProgram = 399 [default = false];
-    // Disables client access to built-in PostgreSQL compatibility in YDB.
-    optional bool DisablePgCompatibility = 400 [default = true];
-    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
-    optional bool EnableChecksumTable = 402 [default = false];
-    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
-    optional bool EnableBlobDepotDataCooling = 403 [default = false];
-    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
-    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
-    optional bool EnableReadSecretRpcHandler = 406 [default = false];
-    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
-    optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    // Preparation only: unused until the lock-free page cache is integrated.
-    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
-    optional bool EnableVectorIndexTtl = 410 [default = true];
-<<<<<<< HEAD
-<<<<<<< HEAD
-    // ChooseProxy and ListEndpoints route PQConfig.BadBalancers clients to even node IDs,
->>>>>>> abc65730fe1 (split clients by balancers)
-=======
-    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
->>>>>>> 8f81a84f2d7 (fix)
-    // and all other clients to odd node IDs.
-=======
     // ChooseProxy and ListEndpoints prefix hostnames with "new-" for clients whose
     // authority is not in PQConfig.GoodBalancers. All node IDs remain available.
->>>>>>> a69b69d52a7 (new way to split clients)
     optional bool EnableBalancerNodeSplit = 411 [default = false];
 }

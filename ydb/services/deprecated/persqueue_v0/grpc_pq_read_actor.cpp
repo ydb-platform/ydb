@@ -888,20 +888,7 @@ void TReadSessionActor::RegisterSession(const TActorId& pipe, const TString& top
 void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
     InitDone = true;
 
-<<<<<<< HEAD
-<<<<<<< HEAD
     LogSession(ctx);
-=======
-    YDB_LOG_INFO_CTX(ctx, "Read session initialized",
-        {PQ_LOG_PREFIX},
-        {"database", Database},
-        {"ipaddress", PeerName},
-        {"consumerName", ClientPath},
-        {"nodeId", ctx.SelfID.NodeId()});
->>>>>>> a4d01f52ac0 (fix after review)
-=======
-    LogSession(ctx);
->>>>>>> 9fbf0a793b2 (fix)
 
     for (auto& t : Topics) {
         auto& topic = t.first;
@@ -1925,11 +1912,7 @@ void TReadSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const 
 
 void TReadSessionActor::LogSession(const TActorContext& ctx) {
     YDB_LOG_INFO_CTX(ctx, "Read session",
-<<<<<<< HEAD
         {"PQLOGPREFIX", PQ_LOG_PREFIX},
-=======
-        {PQ_LOG_PREFIX},
->>>>>>> 9fbf0a793b2 (fix)
         {"userAgent", UserAgent},
         {"proto", "v0"},
         {"user", Token ? Token->GetUserSID() : "-"},

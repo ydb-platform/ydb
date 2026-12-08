@@ -13,6 +13,7 @@ message TEvHandshake {
     optional uint64 Generation = 2;
     // Advertised by the replica in its response.
     optional bool SupportsLz4Update = 3;
+    optional bool SupportsPathDescriptionDelta = 4;
 }
 
 // Here and below.
@@ -28,6 +29,7 @@ message TPathDescriptionDelta {
     repeated TPart Parts = 1;
     optional fixed64 ResultHash = 2;
     optional uint32 ResultSize = 3;
+    optional uint64 BaseVersion = 4;
 }
 
 // TEvUpdate.DescribeSchemeResultSerialized is a NKikimrScheme.TEvDescribeSchemeResult
@@ -99,6 +101,8 @@ message TEvUpdate {
 
     // An LZ4 block replacing DescribeSchemeResultSerialized for a capable replica.
     optional bytes DescribeSchemeResultLz4 = 15;
+    // Replaces the full description in an acknowledged incremental update.
+    optional TPathDescriptionDelta PathDescriptionDelta = 16;
 }
 
 message TEvUpdateAck {
@@ -109,6 +113,7 @@ message TEvUpdateAck {
     optional uint64 PathOwnerId = 5;
     // A compressed update was rejected before it was applied.
     optional bool RejectedLz4 = 6;
+    optional bool RejectedPathDescriptionDelta = 7;
 }
 
 message TEvCommitGeneration {

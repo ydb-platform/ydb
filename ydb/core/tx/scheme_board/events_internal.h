@@ -11,6 +11,8 @@
 #include <util/generic/string.h>
 #include <util/string/builder.h>
 
+#include <memory>
+
 namespace NKikimr::NSchemeBoard {
 
 namespace NInternalEvents {
@@ -208,6 +210,8 @@ struct TEvUpdate: public TEventPreSerializedPB<TEvUpdate, NKikimrSchemeBoard::TE
 
     bool TryCompressPathDescription();
     bool TryDecompressPathDescription();
+    bool TryRestorePathDescription(TStringBuf base);
+    void PreferPathDescriptionDelta(const NKikimrSchemeBoard::TPathDescriptionDelta& delta, size_t fullWireSize);
     TOpaquePathDescription ExtractPathDescription();
 
     TString ToString() const override {
@@ -217,6 +221,9 @@ struct TEvUpdate: public TEventPreSerializedPB<TEvUpdate, NKikimrSchemeBoard::TE
 
 struct TEvUpdateBuilder: public TEvUpdate {
     using TBase::Record;
+
+    // Used between the parent and replica populator on the same node.
+    std::shared_ptr<const NKikimrSchemeBoard::TPathDescriptionDelta> Delta;
 
     TEvUpdateBuilder() = default;
 

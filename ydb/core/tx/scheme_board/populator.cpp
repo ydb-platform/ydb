@@ -91,8 +91,16 @@ bool IsMajorityReached(const TStateStorageInfo::TRingGroup& ringGroup, ui32 ring
 
 class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     void SendUpdate(THolder<NInternalEvents::TEvUpdateBuilder> update, ui64 cookie) {
+        auto delta = std::move(update->Delta);
+        const auto* acknowledged = AcknowledgedVersions.FindPtr(update->GetPathId());
+        const bool canSendDelta = SendDeltas && delta && acknowledged
+            && *acknowledged == delta->GetBaseVersion();
+        const size_t fullWireSize = canSendDelta ? update->CalculateSerializedSize() : 0;
         if (CompressUpdates) {
             update->TryCompressPathDescription();
+        }
+        if (canSendDelta) {
+            update->PreferPathDescriptionDelta(*delta, fullWireSize);
         }
         Send(Replica, std::move(update), IEventHandle::FlagTrackDelivery, cookie);
     }
@@ -189,7 +197,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             if (needSend) {
                 // Publication cookies are retained in UpdatesInFlight. The
                 // replica only needs to echo the kind of update being ACKed.
-                SendUpdate(std::move(update), IncrementalUpdateCookie);
+                SendUpdate(std::move(update), HandshakeCookie);
             }
         } else {
             auto it = UpdatesRequested.find(pathId);
@@ -326,8 +334,10 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
                 {"selfId", SelfId()},
                 {"replica", ev->Sender});
 
-            CompressUpdates = !CompressionRejected && Replica.NodeId() != SelfId().NodeId()
-                && record.GetSupportsLz4Update();
+            const bool remote = Replica.NodeId() != SelfId().NodeId();
+            CompressUpdates = !CompressionRejected && remote && record.GetSupportsLz4Update();
+            SendDeltas = remote && record.GetSupportsPathDescriptionDelta();
+            ConnectedReplica = ev->Sender;
 
             if (generation < Generation) {
                 YDB_LOG_NOTICE("Start full sync",
@@ -373,11 +383,23 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             {"sender", ev->Sender},
             {"cookie", ev->Cookie});
 
-        if (!CheckOwner(ev) || !CheckGeneration(ev)) {
+        if (!CheckOwner(ev) || !CheckGeneration(ev)
+            || (ev->Cookie != FullSyncCookie && ev->Cookie != HandshakeCookie))
+        {
             return;
         }
 
-        if (ev->Get()->Record.GetRejectedLz4()) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetRejectedPathDescriptionDelta()) {
+            if (SendDeltas && ev->Sender == ConnectedReplica && ev->Cookie == HandshakeCookie) {
+                // The replica expects a new handshake. Pending publications will
+                // be refreshed from the parent without a delta candidate.
+                SomeSleep();
+            }
+            return;
+        }
+
+        if (record.GetRejectedLz4()) {
             if (ev->Sender.NodeId() == Replica.NodeId()) {
                 CompressionRejected = true;
                 CompressUpdates = false;
@@ -393,6 +415,21 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             Send(Parent, new NInternalEvents::TEvRequestDescribe(CurPathId, Replica));
         }
 
+        if (SendDeltas && ev->Sender == ConnectedReplica && ev->Cookie == HandshakeCookie) {
+            const TPathId pathId = ev->Get()->GetPathId();
+            const ui64 version = record.GetVersion();
+            if (version && version != Max<ui64>()) {
+                if (AcknowledgedVersions.size() >= MaxAcknowledgedVersions
+                    && !AcknowledgedVersions.contains(pathId))
+                {
+                    // Forgetting a base only makes the next update use a full description.
+                    AcknowledgedVersions.clear();
+                }
+                AcknowledgedVersions[pathId] = version;
+            } else {
+                AcknowledgedVersions.erase(pathId);
+            }
+        }
         DequeueUpdate(ev);
     }
 
@@ -507,6 +544,7 @@ public:
     void Bootstrap() {
         TMonitorableActor::Bootstrap();
 
+        AcknowledgedVersions.clear();
         auto handshake = MakeHolder<NInternalEvents::TEvHandshakeRequest>(Owner, Generation);
         Send(Replica, std::move(handshake),
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, ++HandshakeCookie);
@@ -615,11 +653,13 @@ private:
     THashMap<TPathId, TPendingUpdate> UpdatesRequested;
     THashMap<TPathId, TPendingUpdate> UpdatesInFlight;
 
-    // Transport cookies distinguish full-sync ACKs from live/catch-up ACKs.
-    // They are independent of the original publication cookie (which may be zero).
+    // Incremental ACKs echo the handshake cookie and cannot confirm a base
+    // from an earlier connection. Full sync retains its separate cursor.
     static constexpr ui64 FullSyncCookie = 0;
-    static constexpr ui64 IncrementalUpdateCookie = 1;
-
+    static constexpr size_t MaxAcknowledgedVersions = 256;
+    THashMap<TPathId, ui64> AcknowledgedVersions;
+    TActorId ConnectedReplica;
+    bool SendDeltas = false;
     ui64 HandshakeCookie = 0;
     bool CompressUpdates = false;
     bool CompressionRejected = false;
@@ -663,7 +703,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
     }
 
-    void Update(const TPathId pathId, const bool isDeletion, const ui64 cookie, TStringBuf path) {
+    void Update(const TPathId pathId, const bool isDeletion, const ui64 cookie, TStringBuf path,
+                const TOpaquePathDescription* previous = nullptr) {
         const auto* desc = Descriptions.FindPtr(pathId);
         Y_ABORT_UNLESS(desc || isDeletion);
 
@@ -684,6 +725,20 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             }
         }
         TConstArrayRef<TActorId> replicas = SelectReplicas(pathId, route.Path);
+        std::shared_ptr<const NKikimrSchemeBoard::TPathDescriptionDelta> delta;
+        if (previous && previous->Path == desc->Path && previous->PathVersion < desc->PathVersion
+            && desc->SubdomainPathId && AnyOf(replicas, [&](const auto& replica) {
+                return replica.NodeId() != SelfId().NodeId();
+            }))
+        {
+            NKikimrSchemeBoard::TPathDescriptionDelta candidate;
+            if (TryBuildPathDescriptionDelta(previous->DescribeSchemeResultSerialized,
+                    desc->DescribeSchemeResultSerialized, candidate))
+            {
+                candidate.SetBaseVersion(previous->PathVersion);
+                delta = std::make_shared<NKikimrSchemeBoard::TPathDescriptionDelta>(std::move(candidate));
+            }
+        }
         for (const auto& replica : replicas) {
             const TActorId* replicaPopulator = ReplicaToReplicaPopulator.FindPtr(replica);
             Y_ABORT_UNLESS(replicaPopulator != nullptr);
@@ -693,6 +748,9 @@ class TPopulator: public TMonitorableActor<TPopulator> {
                 : MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
             if (!isDeletion) {
                 update->SetDescribeSchemeResultSerialized(desc->DescribeSchemeResultSerialized);
+                if (replica.NodeId() != SelfId().NodeId()) {
+                    update->Delta = delta;
+                }
             }
             update->Record.SetNeedAck(true);
 
@@ -867,6 +925,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             {"isDeletion", (isDeletion ? "true" : "false")},
             {"version", (isDeletion ? 0 : version)});
 
+        TMaybe<TOpaquePathDescription> previous;
         if (isDeletion) {
             if (!Descriptions.contains(pathId) && record.GetPath().empty()) {
                 YDB_LOG_NOTICE("Immediate ack for deleted path",
@@ -880,7 +939,11 @@ class TPopulator: public TMonitorableActor<TPopulator> {
                 return;
             }
         } else {
-            Descriptions[pathId] = MakeOpaquePathDescription(msg->PreSerializedData, record);
+            auto& desc = Descriptions[pathId];
+            if (!desc.IsEmpty()) {
+                previous = std::move(desc);
+            }
+            desc = MakeOpaquePathDescription(msg->PreSerializedData, record);
             MaxPathId = Max(MaxPathId, pathId.NextId());
         }
 
@@ -893,7 +956,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         it->second.PathAcks.emplace(std::make_pair(pathId, version), THashSet<TActorId>{});
 
         it->second.Paths.try_emplace(pathId);
-        Update(pathId, isDeletion, ev->Cookie, record.GetPath());
+        Update(pathId, isDeletion, ev->Cookie, record.GetPath(), previous.Get());
 
         if (isDeletion) {
             Descriptions.erase(pathId);

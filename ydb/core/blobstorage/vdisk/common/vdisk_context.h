@@ -4,6 +4,7 @@
 #include "memusage.h"
 #include "vdisk_config.h"
 #include "vdisk_costmodel.h"
+#include "vdisk_counter_groups.h"
 #include "vdisk_log.h"
 #include "vdisk_pdisk_error.h"
 #include "vdisk_outofspace.h"
@@ -41,6 +42,7 @@ namespace NKikimr {
         const TActorId VDiskActorId;
         const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
+        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskExtendedCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskMemCounters;
@@ -106,7 +108,12 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeRequestQuoter = nullptr,
                 TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters = nullptr);
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters = nullptr,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
+
+        NMonGroup::TCounterGroups GetCounterGroups() const {
+            return {VDiskCounters, VDiskExtendedCounters};
+        }
 
         // The function checks response from PDisk. Normally, it's OK.
         // Other alternatives are: 1) shutdown; 2) FAIL

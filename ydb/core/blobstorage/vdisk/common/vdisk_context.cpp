@@ -35,11 +35,13 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeRequestQuoter,
                 TReplQuoter::TPtr replNodeResponseQuoter,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters,
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters)
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters)
         : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , VDiskActorId(vdiskActorId)
         , Top(std::move(top))
         , VDiskCounters(vdiskCounters)
+        , VDiskExtendedCounters(std::move(vdiskExtendedCounters))
         , VDiskAsyncCounters(vdiskAsyncCounters ? std::move(vdiskAsyncCounters) : vdiskCounters)
         , VDiskSpaceReportCounters(std::move(vdiskSpaceReportCounters))
         , VDiskMemCounters(vdiskCounters->GetSubgroup("subsystem", "memhull"))

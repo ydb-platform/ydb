@@ -38,7 +38,38 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
         WRITE_STATE_COOKIE  = 4,
         WRITE_TX_COOKIE = 5,
         READ_TXS_COOKIE = 6,
+        WRITE_DATABASE_READ_ONLY_COOKIE = 7,
     };
+
+    NKikimrPQ::TDatabaseReadOnly DatabaseReadOnly;
+    TMaybe<NKikimrPQ::TDatabaseReadOnly> DatabaseReadOnlyPending;
+    ui64 DatabaseReadOnlyResolvedOwner = 0;
+    TInstant DatabaseReadOnlyIdentityRetry;
+    bool CheckDatabaseReadOnlyIdentity(ui64 owner, const TString& database, const TActorContext& ctx);
+    bool HandleDatabaseReadOnlyProposeRetry(const NKikimrPQ::TEvProposeTransaction& event, const TActorContext& ctx);
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx);
+    TString DatabaseReadOnlyIssue;
+    bool DatabaseReadOnlyPersisting = false;
+    THashSet<TActorId> DatabaseReadOnlyPendingPartitions;
+    THashSet<TPartitionId> DatabaseReadOnlyPendingPartitionCreations;
+    bool IsDatabaseReadOnlyAppliedToPartitions() const;
+    void NotifyPartitionDatabaseReadOnly(const TPartitionId& partitionId, const TActorContext& ctx);
+    void TryResumeDatabaseReadOnly(const TActorContext& ctx);
+    bool IsDatabaseReadOnlyCommitAllowed(const TString& consumer, bool kafkaApi = false) const;
+    bool ApplyDatabaseReadOnly(TDistributedTransaction& tx, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvDatabaseReadOnlyApplied::TPtr& ev, const TActorContext& ctx);
+    THashSet<ui64> ClientMutationCookies;
+    THashSet<ui64> DatabaseReadOnlyPendingCookies;
+    struct TResetOffsetReply {
+        TActorId ReplyTo;
+        TActorId PartitionActor;
+        ui64 Cookie;
+    };
+    THashMap<ui64, TResetOffsetReply> ResetOffsetReplies;
+    void Handle(TEvPersQueue::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    bool ReadDatabaseReadOnly(const NKikimrClient::TKeyValueResponse::TReadResult& read, const TActorContext& ctx);
+    void EndWriteDatabaseReadOnly(const NKikimrClient::TResponse& response, const TActorContext& ctx);
+    void NotifyPartitionsDatabaseReadOnly(const TActorContext& ctx);
 
     void CreatedHook(const TActorContext& ctx) override;
     bool HandleHook(STFUNC_SIG) override;
@@ -105,6 +136,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void Handle(TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId::TPtr&);
     void Handle(NKikimr::TEvPersQueue::TEvCheckMessageDeduplicationRequest::TPtr&);
     void Handle(TEvPQ::TEvResetOffsetRequest::TPtr&);
+    void Handle(TEvPQ::TEvResetOffsetResponse::TPtr&);
 
     template<typename TEventHandle>
     bool ForwardToPartition(ui32 partitionId, TAutoPtr<TEventHandle>& ev);

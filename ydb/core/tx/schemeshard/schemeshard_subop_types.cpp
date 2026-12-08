@@ -186,6 +186,7 @@ bool IsCreate(ETxType t) {
             return true; // IsCreate
         case TxRotateCdcStreamAtTable:
             return false; // IsCreate
+        case TxSetDatabaseReadOnly:
         case TxTruncateTable:
             return false; // IsCreate
         case TxInvalid:
@@ -330,6 +331,7 @@ bool IsDrop(ETxType t) {
         case TxMoveLocalIndex:
         case TxMoveSequence:
             return false; // IsDrop
+        case TxSetDatabaseReadOnly:
         case TxTruncateTable:
             return false; // IsDrop
         case TxInvalid:
@@ -471,6 +473,7 @@ bool CanDeleteParts(ETxType t) {
         case TxAlterSecret:
         case TxAlterStreamingQuery:
         case TxIncrementalRestoreFinalize:
+        case TxSetDatabaseReadOnly:
         case TxTruncateTable:
             return false; // CanDeleteParts
         case TxInvalid:
@@ -608,6 +611,7 @@ ETxType ConvertToTxType(NKikimrSchemeOp::EOperationType opType) {
         case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery: return TxCreateStreamingQuery;
         case NKikimrSchemeOp::ESchemeOpAlterStreamingQuery: return TxAlterStreamingQuery;
         case NKikimrSchemeOp::ESchemeOpDropStreamingQuery: return TxDropStreamingQuery;
+        case NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly: return TxSetDatabaseReadOnly;
         case NKikimrSchemeOp::ESchemeOpTruncateTable: return TxTruncateTable;
         case NKikimrSchemeOp::ESchemeOpPrepareIndexValidation: return TxPrepareIndexValidation;
         case NKikimrSchemeOp::ESchemeOpPrepareVectorIndex: return TxPrepareVectorIndex;

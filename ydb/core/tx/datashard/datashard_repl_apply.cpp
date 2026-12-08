@@ -221,7 +221,7 @@ public:
         TDataShardLocksDb locksDb(*Self, txc);
         TSetupSysLocks guardLocks(*Self, &locksDb);
 
-        if (Self->State != TShardState::Ready || Self->IsDatabaseFrozen()) {
+        if (Self->State != TShardState::Ready || Self->IsDatabaseReadOnly()) {
             Result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
                 NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED,
                 NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_WRONG_STATE,

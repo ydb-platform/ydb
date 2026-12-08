@@ -1,8 +1,10 @@
+#include <ydb/library/testlib/helpers.h>
 #include "datashard_impl.h"
 #include "change_exchange_impl.h"
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/blobstorage.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/writer/writer.h>
@@ -10,7 +12,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tx_helpers.h>
-#include <ydb/core/tx/datashard/ut_common/database_freeze.h>
+#include <ydb/core/tx/datashard/ut_common/database_read_only.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -37,7 +39,7 @@ using namespace Tests;
 
 namespace {
 
-using TStage = NKikimrTxDataShard::TDatabaseFreezeState;
+using TStage = NKikimrTxDataShard::TDatabaseReadOnlyState;
 
 struct TFreezeEnv {
     TPortManager Ports;
@@ -59,12 +61,12 @@ struct TFreezeEnv {
 
     TPathId Domain() const { return TPathId(TableId.PathId.OwnerId, 1); }
 
-    void Freeze(ui64 epoch = 1) {
-        FreezeDatabaseShard(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), epoch);
+    void Freeze(ui64 version = 1) {
+        FreezeDatabaseShard(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), version);
     }
 
-    void Thaw(ui64 epoch = 2) {
-        WaitDatabaseFreezeStage(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), epoch, TStage::OPEN);
+    void Thaw(ui64 version = 2) {
+        WaitDatabaseReadOnlyStage(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), version, TStage::OPEN);
     }
 
     auto Write(ui32 key, ui32 value, NKikimrDataEvents::TEvWrite::ETxMode mode = NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE) {
@@ -179,24 +181,24 @@ struct TCdcFreezeEnv : TFreezeEnv {
         TableId = ResolveTableId(Server, Sender, "/Root/Table");
     }
 
-    auto Stage(TStage::EStage stage, ui64 epoch = 1) {
-        return SendDatabaseFreeze(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), epoch, stage);
+    auto Stage(TStage::EStage stage, ui64 version = 1) {
+        return SendDatabaseReadOnly(Runtime, Shards.at(0), TableId.PathId.OwnerId, Domain(), version, stage);
     }
 
-    void WaitStage(TStage::EStage stage, ui64 epoch = 1) {
+    void WaitStage(TStage::EStage stage, ui64 version = 1) {
         for (const auto shard : Shards) {
-            WaitDatabaseFreezeStage(Runtime, shard, TableId.PathId.OwnerId, Domain(), epoch, stage);
+            WaitDatabaseReadOnlyStage(Runtime, shard, TableId.PathId.OwnerId, Domain(), version, stage);
         }
     }
 
-    void Freeze(ui64 epoch = 1) {
-        for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_INDEXES, TStage::DRAIN_CDC}) {
-            WaitStage(stage, epoch);
+    void Freeze(ui64 version = 1) {
+        for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_CDC}) {
+            WaitStage(stage, version);
         }
     }
 
-    void Thaw(ui64 epoch = 2) {
-        WaitStage(TStage::OPEN, epoch);
+    void Thaw(ui64 version = 2) {
+        WaitStage(TStage::OPEN, version);
     }
 };
 
@@ -240,9 +242,9 @@ auto SendFreezeTestWrite(TFreezeEnv& env, ui64 shard, ui64 txId, ui32 key, ui32 
 }
 
 void FinishFreezeTestDrain(TFreezeEnv& env) {
-    for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_INDEXES, TStage::DRAIN_CDC}) {
+    for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_CDC}) {
         for (const auto shard : env.Shards) {
-            WaitDatabaseFreezeStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, stage);
+            WaitDatabaseReadOnlyStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, stage);
         }
     }
 }
@@ -259,7 +261,7 @@ void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = fal
     UNIT_ASSERT_VALUES_EQUAL(first.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
     UNIT_ASSERT_VALUES_EQUAL(second.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
     for (const auto shard : env.Shards) {
-        const auto fence = SendDatabaseFreeze(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
+        const auto fence = SendDatabaseReadOnly(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
         UNIT_ASSERT_VALUES_EQUAL(fence.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
         UNIT_ASSERT(!fence.GetReady());
     }
@@ -286,7 +288,7 @@ void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = fal
             }, TDuration::Seconds(10));
             // The same-stage read-only response waits behind earlier local
             // commits, including persistence of the volatile transaction.
-            const auto durable = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+            const auto durable = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
                 env.Domain(), 1, TStage::FENCE_WRITES);
             UNIT_ASSERT_VALUES_EQUAL(durable.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
             UNIT_ASSERT(!durable.GetReady());
@@ -294,7 +296,7 @@ void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = fal
     }
 
     RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
-    const auto pending = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+    const auto pending = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
         env.Domain(), 1, TStage::FENCE_WRITES);
     UNIT_ASSERT_VALUES_EQUAL_C(pending.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), pending.ShortDebugString());
     UNIT_ASSERT_C(!pending.GetReady(), "Freeze lost an in-flight transaction during restart: " << pending.ShortDebugString());
@@ -318,7 +320,7 @@ void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = fal
     const auto rejected = SendFreezeTestWrite(env, env.Shards.at(0), 1003, 3, 30, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
     UNIT_ASSERT_VALUES_EQUAL(rejected.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
     for (const auto shard : env.Shards) {
-        WaitDatabaseFreezeStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 2, TStage::OPEN);
+        WaitDatabaseReadOnlyStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 2, TStage::OPEN);
     }
     UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
 }
@@ -374,7 +376,7 @@ void CheckPreparedFinalResolvedAfterWriterDisconnect(ui32 partitions) {
     ack.pop_front();
 
     env.WaitStage(TStage::FENCE_WRITES);
-    env.WaitStage(TStage::DRAIN_INDEXES);
+
     const auto draining = env.Stage(TStage::DRAIN_CDC);
     UNIT_ASSERT_VALUES_EQUAL(draining.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
     UNIT_ASSERT(!draining.GetReady());
@@ -527,7 +529,7 @@ void CheckFinalResolvedAfterTopicSplit(bool restartDataShard) {
         return partitionId != 0;
     });
     env.WaitStage(TStage::FENCE_WRITES);
-    env.WaitStage(TStage::DRAIN_INDEXES);
+
     const auto draining = env.Stage(TStage::DRAIN_CDC);
     UNIT_ASSERT_VALUES_EQUAL(draining.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
     UNIT_ASSERT(!draining.GetReady());
@@ -587,7 +589,48 @@ void CheckFinalResolvedAfterTopicSplit(bool restartDataShard) {
 
 } // anonymous namespace
 
-Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
+THolder<TEvDataShard::TEvProposeTransaction> MakeReadOnlyModeProposal(TFreezeEnv& env, ui64 txId,
+        ui64 version, TStage::EStage stage, bool composite = false) {
+    const auto actor = ResolveTablet(env.Runtime, env.Shards.front());
+    auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+    UNIT_ASSERT(tablet);
+    NKikimrTxDataShard::TFlatSchemeTransaction body;
+    const auto seq = tablet->GetLastSchemeOpSeqNo();
+    body.MutableSeqNo()->SetGeneration(seq.Generation);
+    body.MutableSeqNo()->SetRound(seq.Round);
+    auto& mode = *body.MutableSetDatabaseReadOnly();
+    mode.SetVersion(version);
+    mode.SetSchemeShardId(env.TableId.PathId.OwnerId);
+    mode.SetDomainOwnerId(env.Domain().OwnerId);
+    mode.SetDomainLocalPathId(env.Domain().LocalPathId);
+    mode.SetStage(stage);
+    if (composite) {
+        body.MutableDropTable()->SetId(env.TableId.PathId.LocalPathId);
+    }
+    return MakeHolder<TEvDataShard::TEvProposeTransaction>(NKikimrTxDataShard::TX_KIND_SCHEME,
+        env.TableId.PathId.OwnerId, env.Sender, txId, body.SerializeAsString(), NKikimrSubDomains::TProcessingParams());
+}
+
+NKikimrTxDataShard::TEvProposeTransactionResult PrepareReadOnlyMode(TFreezeEnv& env, ui64 txId,
+        ui64 version, TStage::EStage stage, bool composite = false) {
+    auto request = MakeReadOnlyModeProposal(env, txId, version, stage, composite);
+    env.Runtime.SendToPipe(env.Shards.front(), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+    return env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(env.Sender)->Get()->Record;
+}
+
+void PlanReadOnlyMode(TFreezeEnv& env, ui64 txId, ui64 step) {
+    auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(step, 0, env.Shards.front());
+    auto* transaction = plan->Record.AddTransactions();
+    transaction->SetTxId(txId);
+    ActorIdToProto(env.Sender, transaction->MutableAckTo());
+    env.Runtime.SendToPipe(env.Shards.front(), env.Sender, plan.Release(), 0, GetPipeConfigWithRetries());
+    const auto complete = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(env.Sender);
+    UNIT_ASSERT_VALUES_EQUAL_C(complete->Get()->Record.GetStatus(),
+        NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE, complete->Get()->Record.ShortDebugString());
+}
+
+Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
+
     Y_UNIT_TEST(CdcDrainWaitsForTopicAcknowledgementAndThawResumesWrites) {
         TCdcFreezeEnv env;
         env.AddStream();
@@ -595,7 +638,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Runtime.WaitFor("CDC topic write acknowledgement", [&] { return !ack.empty(); });
         env.WaitStage(TStage::FENCE_WRITES);
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         const auto pending = env.Stage(TStage::DRAIN_CDC);
         UNIT_ASSERT_VALUES_EQUAL(pending.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
         UNIT_ASSERT(!pending.GetReady());
@@ -609,7 +652,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Runtime.WaitFor("CDC write after thaw", [&] { return !resumed.empty(); });
         env.WaitStage(TStage::FENCE_WRITES, 3);
-        env.WaitStage(TStage::DRAIN_INDEXES, 3);
+
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC, 3).GetReady());
         resumed.Stop().Unblock();
         env.WaitStage(TStage::DRAIN_CDC, 3);
@@ -621,7 +664,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         env.AddStream(true, false, 2);
         TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
         env.WaitStage(TStage::FENCE_WRITES);
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         env.Runtime.WaitFor("final resolved ACKs from both topic partitions", [&] { return ack.size() >= 2; });
         UNIT_ASSERT_VALUES_EQUAL(ack.size(), 2);
@@ -671,7 +714,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Runtime.WaitFor("unconfirmed CDC write before restart", [&] { return !ack.empty(); });
         env.WaitStage(TStage::FENCE_WRITES);
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         TBlockEvents<NPQ::TEvPartitionWriter::TEvInitResult> recovered(env.Runtime);
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
@@ -705,7 +748,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Runtime.WaitFor("CDC write before reaching the topic", [&] { return !writes.empty(); });
         env.WaitStage(TStage::FENCE_WRITES);
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         const auto oldRequests = writes.size();
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
@@ -757,7 +800,6 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         });
 
         env.WaitStage(TStage::FENCE_WRITES);
-        const auto pendingIndexes = env.Stage(TStage::DRAIN_INDEXES);
         const auto pendingCdc = env.Stage(TStage::DRAIN_CDC);
 
         // Restore the real table before delivery can remove the queue entry and
@@ -774,16 +816,16 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
             return true;
         });
 
-        // The same undelivered record is now recognizable as CDC, so it must
-        // no longer block DRAIN_INDEXES.
-        const auto resumedIndexes = env.Stage(TStage::DRAIN_INDEXES);
-        UNIT_ASSERT_VALUES_EQUAL_C(resumedIndexes.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), resumedIndexes.ShortDebugString());
-        UNIT_ASSERT_C(resumedIndexes.GetReady(), resumedIndexes.ShortDebugString());
-        UNIT_ASSERT_C(resumedIndexes.GetIssue().empty(), resumedIndexes.ShortDebugString());
+        // Restoring metadata removes the unknown-table diagnostic, but the
+        // undelivered CDC record still prevents completion.
+        const auto resumed = env.Stage(TStage::DRAIN_CDC);
+        UNIT_ASSERT_VALUES_EQUAL_C(resumed.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), resumed.ShortDebugString());
+        UNIT_ASSERT(!resumed.GetReady());
+        UNIT_ASSERT_C(resumed.GetIssue().empty(), resumed.ShortDebugString());
         enqueued.Stop().Unblock();
         env.WaitStage(TStage::DRAIN_CDC);
 
-        for (const auto* result : {&pendingIndexes, &pendingCdc}) {
+        for (const auto* result : {&pendingCdc}) {
             UNIT_ASSERT_VALUES_EQUAL_C(result->GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result->ShortDebugString());
             UNIT_ASSERT_C(!result->GetReady(), result->ShortDebugString());
             UNIT_ASSERT_C(!result->GetIssue().empty(),
@@ -802,7 +844,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Runtime.WaitFor("unconfirmed CDC write", [&] { return !ack.empty(); });
         env.WaitStage(TStage::FENCE_WRITES);
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         env.Thaw();
         UNIT_ASSERT_VALUES_EQUAL(env.Stage(TStage::DRAIN_CDC).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
@@ -823,10 +865,10 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         env.AddStream(false, true);
         env.Runtime.WaitFor("initial CDC scan completion", [&] { return !scan.empty(); });
         env.WaitStage(TStage::FENCE_WRITES);
-        UNIT_ASSERT(!env.Stage(TStage::DRAIN_INDEXES).GetReady());
+        UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         scan.Stop().Unblock();
-        env.WaitStage(TStage::DRAIN_INDEXES);
+
         env.Runtime.WaitFor("initial CDC scan topic ACK", [&] { return !ack.empty(); });
         UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
         ack.Stop().Unblock();
@@ -1019,14 +1061,14 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         // Queue both public requests before dispatch. The write handler appends its
         // delayed proposal after the fence that is already in the same mailbox.
         env.Runtime.Send(new IEventHandle(shardActor, env.Sender, request.release()), 0, true);
-        auto fence = MakeHolder<TEvDataShard::TEvDatabaseFreeze>();
-        fence->Record.SetEpoch(1);
+        auto fence = MakeHolder<TEvDataShard::TEvDatabaseReadOnly>();
+        fence->Record.SetVersion(1);
         fence->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
         fence->Record.SetDomainOwnerId(env.Domain().OwnerId);
         fence->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
         fence->Record.SetStage(TStage::FENCE_WRITES);
         env.Runtime.Send(new IEventHandle(shardActor, env.Sender, fence.Release()), 0, true);
-        auto frozen = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseFreezeResult>(env.Sender);
+        auto frozen = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseReadOnlyResult>(env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(frozen->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
         auto result = env.Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
@@ -1048,7 +1090,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
             return true;
         });
         env.Runtime.WaitFor("subdomain discovery held before freeze", [&] { return !discovery.empty(); }, TDuration::Seconds(10));
-        const auto pending = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+        const auto pending = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
             env.Domain(), 1, TStage::FENCE_WRITES);
         discovery.Stop().Unblock();
         env.Freeze();
@@ -1062,7 +1104,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         TFreezeEnv env;
         SetFreezeTestSys(env, {{11, InvalidId ? INVALID_TABLET_ID : 0}});
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
-        const auto pending = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+        const auto pending = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
             env.Domain(), 1, TStage::FENCE_WRITES);
         SetFreezeTestSys(env, {{11, env.TableId.PathId.OwnerId}});
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
@@ -1091,12 +1133,12 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(SendFreezeTestWrite(env, env.Shards.at(1), txId, 2147483648u, 20, mode).GetStatus(),
             NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
         for (const auto shard : env.Shards) {
-            const auto fence = SendDatabaseFreeze(env.Runtime, shard, env.TableId.PathId.OwnerId,
+            const auto fence = SendDatabaseReadOnly(env.Runtime, shard, env.TableId.PathId.OwnerId,
                 env.Domain(), 1, TStage::FENCE_WRITES);
             UNIT_ASSERT_VALUES_EQUAL(fence.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
             UNIT_ASSERT(!fence.GetReady());
         }
-        // Volatile prepares have no durable body before plan. The epoch retains
+        // Volatile prepares have no durable body before plan. The version retains
         // their accepted txIds, but the operations themselves disappear.
         for (const auto shard : env.Shards) {
             RebootTablet(env.Runtime, shard, env.Sender);
@@ -1109,7 +1151,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         FinishFreezeTestDrain(env);
         UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId), "");
         for (const auto shard : env.Shards) {
-            WaitDatabaseFreezeStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 2, TStage::OPEN);
+            WaitDatabaseReadOnlyStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 2, TStage::OPEN);
         }
         UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
@@ -1131,7 +1173,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         env.Runtime.WaitFor("split request before database fence", [&] { return !split.empty(); }, TDuration::Seconds(10));
         const auto splitRecord = split.front()->Get()->Record;
         const auto proposer = split.front()->Sender;
-        WaitDatabaseFreezeStage(env.Runtime, shardId, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
+        WaitDatabaseReadOnlyStage(env.Runtime, shardId, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
         if (Reboot) {
             RebootTablet(env.Runtime, shardId, env.Sender);
         }
@@ -1159,7 +1201,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         env.Runtime.WaitFor("split protocol violation restarting the frozen shard", [&] {
             return restarted && alerts->Val() == initialAlerts + 1;
         }, TDuration::Seconds(10));
-        WaitDatabaseFreezeStage(env.Runtime, shardId, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
+        WaitDatabaseReadOnlyStage(env.Runtime, shardId, env.TableId.PathId.OwnerId, env.Domain(), 1, TStage::FENCE_WRITES);
         UNIT_ASSERT_VALUES_EQUAL(splitAcks, 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
         const auto actor = ResolveTablet(env.Runtime, shardId);
@@ -1167,7 +1209,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
             auto* shard = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
             UNIT_ASSERT(shard);
             UNIT_ASSERT_VALUES_EQUAL(shard->GetState(), ui32(TShardState::Ready));
-            UNIT_ASSERT(shard->IsDatabaseFrozen());
+            UNIT_ASSERT(shard->IsDatabaseReadOnly());
             return true;
         });
         boots.Remove();
@@ -1183,99 +1225,6 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         WaitTxNotification(env.Server, env.Sender, splitTxId);
         UNIT_ASSERT_VALUES_EQUAL(GetTableShards(env.Server, env.Sender, "/Root/Table").size(), 2);
         ExecSQL(env.Server, env.Sender, "UPSERT INTO `/Root/Table` (key, value) VALUES (2, 20);");
-    }
-
-    Y_UNIT_TEST_TWIN(DatabaseFreezeRejectsStartedSplit, Reboot) {
-        TFreezeEnv env;
-        SetSplitMergePartCountLimit(&env.Runtime, -1);
-        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
-        const auto shardId = env.Shards.at(0);
-        const ui64 txId = 1001;
-        const auto prepared = SendFreezeTestWrite(env, shardId, txId, 1, 10,
-            NKikimrDataEvents::TEvWrite::MODE_PREPARE);
-        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
-        NKikimrTxDataShard::TEvSplit splitRecord;
-        auto splits = env.Runtime.AddObserver<TEvDataShard::TEvSplit>([&](auto& ev) {
-            splitRecord.CopyFrom(ev->Get()->Record);
-        });
-        const auto actor = ResolveTablet(env.Runtime, shardId);
-        auto* shard = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
-        UNIT_ASSERT(shard);
-        const auto splitTxId = AsyncSplitTable(env.Server, env.Sender, "/Root/Table", shardId, 2);
-        env.Runtime.WaitFor("split waiting for the prepared transaction", [&] {
-            return shard->GetState() == TShardState::SplitSrcWaitForNoTxInFlight;
-        }, TDuration::Seconds(10));
-        UNIT_ASSERT(splitRecord.HasOperationCookie());
-        splits.Remove();
-        if (Reboot) {
-            RebootTablet(env.Runtime, shardId, env.Sender);
-        }
-        const auto checkRejected = [&] {
-            const auto result = SendDatabaseFreeze(env.Runtime, shardId, env.TableId.PathId.OwnerId,
-                env.Domain(), 1, TStage::FENCE_WRITES);
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED), result.ShortDebugString());
-            UNIT_ASSERT(result.GetReady());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssue(), "stable shard topology");
-            const auto current = ResolveTablet(env.Runtime, shardId);
-            env.Runtime.RunCall([&] {
-                auto* source = dynamic_cast<TDataShard*>(env.Runtime.FindActor(current));
-                UNIT_ASSERT(source);
-                UNIT_ASSERT(!source->IsDatabaseFrozen());
-                return true;
-            });
-        };
-        checkRejected();
-        // Retrying an already accepted split is still allowed.
-        auto retry = MakeHolder<TEvDataShard::TEvSplit>();
-        retry->Record.CopyFrom(splitRecord);
-        env.Runtime.SendToPipe(shardId, env.Sender, retry.Release(), 0, GetPipeConfigWithRetries());
-        checkRejected();
-        SendProposeToCoordinator(env.Runtime, env.Sender, {shardId}, {
-            .TxId = txId,
-            .Coordinator = prepared.GetDomainCoordinators(0),
-            .MinStep = prepared.GetMinStep(),
-            .MaxStep = prepared.GetMaxStep(),
-        });
-        WaitTxNotification(env.Server, env.Sender, splitTxId);
-        const auto children = GetTableShards(env.Server, env.Sender, "/Root/Table");
-        UNIT_ASSERT_VALUES_EQUAL(children.size(), 2);
-        for (const auto child : children) {
-            FreezeDatabaseShard(env.Runtime, child, env.TableId.PathId.OwnerId, env.Domain(), 1);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, children, env.TableId), "key = 1, value = 10\n");
-    }
-
-    Y_UNIT_TEST(DatabaseFreezeRejectsReceivingSplitDestination) {
-        TFreezeEnv env;
-        SetSplitMergePartCountLimit(&env.Runtime, -1);
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        THashSet<ui64> destinations;
-        auto inits = env.Runtime.AddObserver<TEvDataShard::TEvInitSplitMergeDestination>([&](auto& ev) {
-            for (const auto& range : ev->Get()->Record.GetSplitDescription().GetDestinationRanges()) {
-                destinations.insert(range.GetTabletID());
-            }
-        });
-        TBlockEvents<TEvDataShard::TEvSplitTransferSnapshot> snapshots(env.Runtime);
-        const auto splitTxId = AsyncSplitTable(env.Server, env.Sender, "/Root/Table", env.Shards.at(0), 2);
-        env.Runtime.WaitFor("split snapshots withheld from the destinations", [&] {
-            return snapshots.size() == 2;
-        }, TDuration::Seconds(10));
-        UNIT_ASSERT_VALUES_EQUAL(destinations.size(), 2);
-        for (const auto child : destinations) {
-            const auto result = SendDatabaseFreeze(env.Runtime, child, env.TableId.PathId.OwnerId,
-                env.Domain(), 1, TStage::FENCE_WRITES);
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED), result.ShortDebugString());
-            UNIT_ASSERT(result.GetReady());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssue(), "stable shard topology");
-        }
-        inits.Remove();
-        snapshots.Stop().Unblock();
-        WaitTxNotification(env.Server, env.Sender, splitTxId);
-        for (const auto child : destinations) {
-            FreezeDatabaseShard(env.Runtime, child, env.TableId.PathId.OwnerId, env.Domain(), 1);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, GetTableShards(env.Server, env.Sender, "/Root/Table"), env.TableId),
-            "key = 1, value = 10\n");
     }
 
     Y_UNIT_TEST_TWIN(LargeAcceptedTxIdsSurviveRestart, MaxConfiguredLimit) {
@@ -1300,7 +1249,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         // Exercise the actual Sys cell without starting thousands of user
         // transactions. All IDs need ten varint bytes, the worst case for uint64.
         TStage state;
-        state.SetEpoch(1);
+        state.SetVersion(1);
         state.SetStage(TStage::FENCE_WRITES);
         for (ui64 i = 0; i < txCount; ++i) {
             state.AddAcceptedTxIds(Max<ui64>() - i);
@@ -1318,7 +1267,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
                 response->Get()->Record.ShortDebugString());
             return response->Get()->Record.GetExecutionEngineEvaluatedResponse();
         };
-        // Sys_DatabaseFreeze = 49; store the same Bytes cell as PersistSys.
+        // Sys_DatabaseReadOnly = 49; store the same Bytes cell as PersistSys.
         TStringStream literal;
         NYql::EscapeArbitraryAtom(serialized, '"', &literal);
         query(Sprintf(R"(
@@ -1342,7 +1291,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         };
         const auto checkState = [&](TStage::EStage stage) {
             const auto restored = readState();
-            UNIT_ASSERT_VALUES_EQUAL(restored.GetEpoch(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetVersion(), 1);
             UNIT_ASSERT_VALUES_EQUAL(ui32(restored.GetStage()), ui32(stage));
             UNIT_ASSERT_VALUES_EQUAL(ui64(restored.AcceptedTxIdsSize()), txCount);
             for (size_t i = 0; i < restored.AcceptedTxIdsSize(); ++i) {
@@ -1364,7 +1313,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         env.Thaw();
         const auto opened = readState();
         UNIT_ASSERT_VALUES_EQUAL(ui32(opened.GetStage()), ui32(TStage::OPEN));
-        UNIT_ASSERT_VALUES_EQUAL(opened.GetEpoch(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(opened.GetVersion(), 2);
         UNIT_ASSERT_VALUES_EQUAL(opened.AcceptedTxIdsSize(), 0);
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
@@ -1388,111 +1337,16 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
             UNIT_ASSERT_VALUES_EQUAL(unknown.field(0).varint(), Max<ui32>());
         };
         check(TStage{});
-        check(NKikimrTxDataShard::TEvDatabaseFreeze{});
-        check(NKikimrTxDataShard::TEvDatabaseFreezeResult{});
-    }
-
-    Y_UNIT_TEST(InvalidFreezeStageCannotThawOrAdvanceEpoch) {
-        TFreezeEnv env;
-        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        env.Freeze(10);
-
-        // Cover a missing stage, explicit UNKNOWN, and an unsupported wire value.
-        TVector<NKikimrTxDataShard::TEvDatabaseFreeze> invalid(3);
-        invalid[1].SetStage(TStage::UNKNOWN);
-        invalid[2].GetReflection()->MutableUnknownFields(&invalid[2])->AddVarint(
-            NKikimrTxDataShard::TEvDatabaseFreeze::kStageFieldNumber, Max<ui32>());
-        for (const auto& value : invalid) {
-            auto request = MakeHolder<TEvDataShard::TEvDatabaseFreeze>();
-            UNIT_ASSERT(request->Record.ParseFromString(value.SerializeAsString()));
-            UNIT_ASSERT_VALUES_EQUAL(ui32(request->Record.GetStage()), ui32(TStage::UNKNOWN));
-            request->Record.SetEpoch(11);
-            request->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
-            request->Record.SetDomainOwnerId(env.Domain().OwnerId);
-            request->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
-            env.Runtime.SendToPipe(env.Shards.at(0), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
-            const auto response = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseFreezeResult>(env.Sender);
-            const auto& result = response->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST), result.ShortDebugString());
-            UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
-            const auto current = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
-                env.Domain(), 10, TStage::DRAIN_CDC);
-            UNIT_ASSERT_VALUES_EQUAL_C(current.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), current.ShortDebugString());
-            UNIT_ASSERT(current.GetReady());
-        }
-
-        // OPEN must be persisted explicitly and survive recovery from storage.
-        env.Thaw(11);
-        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-    }
-
-    Y_UNIT_TEST(RestartAndStaleEpoch) {
-        TFreezeEnv env;
-        env.Freeze(10);
-        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
-        const auto stale = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
-            env.Domain(), 9, TStage::OPEN);
-        UNIT_ASSERT_VALUES_EQUAL(stale.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
-        env.Thaw(11);
-        const auto late = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
-            env.Domain(), 10, TStage::DRAIN_CDC);
-        UNIT_ASSERT_VALUES_EQUAL(late.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        check(NKikimrTxDataShard::TEvDatabaseReadOnly{});
+        check(NKikimrTxDataShard::TEvDatabaseReadOnlyResult{});
     }
 
     Y_UNIT_TEST(CannotSkipFenceStage) {
         TFreezeEnv env;
-        const auto result = SendDatabaseFreeze(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+        const auto result = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
             env.Domain(), 1, TStage::DRAIN_CDC);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED));
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-    }
-
-    Y_UNIT_TEST(LegacyTableThawPreservesDatabaseFreeze) {
-        TFreezeEnv env;
-        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
-        env.LegacyFreeze(true);
-        env.Freeze();
-
-        // SchemeShard retries rejected proposals. Check the first rejection so
-        // a regression fails here instead of timing out in WaitTxNotification.
-        TString unfreezeBody;
-        auto proposals = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
-            if (ev->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
-                unfreezeBody = ev->Get()->Record.GetTxBody();
-            }
-        });
-        auto results = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& ev) {
-            const auto& record = ev->Get()->Record;
-            if (record.GetOrigin() == env.Shards.at(0) && record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
-                NKikimrTxDataShard::TFlatSchemeTransaction tx;
-                UNIT_ASSERT(tx.ParseFromString(unfreezeBody));
-                UNIT_ASSERT_C(record.GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
-                    "Legacy table unfreeze must be admitted while the database remains frozen: "
-                    << record.ShortDebugString() << "; proposal: " << tx.ShortDebugString());
-            }
-        });
-        env.LegacyFreeze(false);
-        proposals.Remove();
-        results.Remove();
-
-        const auto shardActor = ResolveTablet(env.Runtime, env.Shards.at(0));
-        env.Runtime.RunCall([&] {
-            auto* shard = dynamic_cast<TDataShard*>(env.Runtime.FindActor(shardActor));
-            UNIT_ASSERT(shard);
-            UNIT_ASSERT(!shard->IsStateFrozen());
-            UNIT_ASSERT(shard->IsDatabaseFrozen());
-            return true;
-        });
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
-        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
-        env.Thaw();
-        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId), "key = 1, value = 10\n");
     }
 
     Y_UNIT_TEST(LegacyUnfreezeWithOtherAlterOptionsIsFenced) {
@@ -1560,7 +1414,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         const auto second = prepare(env.Shards.at(1), 2147483648u, 20);
         UNIT_ASSERT_VALUES_EQUAL(second.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
         for (const auto shard : env.Shards) {
-            const auto pending = SendDatabaseFreeze(env.Runtime, shard, env.TableId.PathId.OwnerId,
+            const auto pending = SendDatabaseReadOnly(env.Runtime, shard, env.TableId.PathId.OwnerId,
                 env.Domain(), 1, TStage::FENCE_WRITES);
             UNIT_ASSERT_VALUES_EQUAL(pending.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
             UNIT_ASSERT(!pending.GetReady());
@@ -1575,20 +1429,542 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         });
         env.Runtime.WaitFor("distributed transaction readsets", [&] { return !readSets.empty(); });
         for (const auto shard : env.Shards) {
-            UNIT_ASSERT(!SendDatabaseFreeze(env.Runtime, shard, env.TableId.PathId.OwnerId,
+            UNIT_ASSERT(!SendDatabaseReadOnly(env.Runtime, shard, env.TableId.PathId.OwnerId,
                 env.Domain(), 1, TStage::FENCE_WRITES).GetReady());
         }
         readSets.Stop().Unblock();
         for (size_t i = 0; i < env.Shards.size(); ++i) {
             WaitForWriteCompleted(env.Runtime, env.Sender);
         }
-        for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_INDEXES, TStage::DRAIN_CDC}) {
+        for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_CDC}) {
             for (const auto shard : env.Shards) {
-                WaitDatabaseFreezeStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, stage);
+                WaitDatabaseReadOnlyStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 1, stage);
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId),
             "key = 1, value = 10\nkey = 2147483648, value = 20\n");
+    }
+
+    Y_UNIT_TEST(PreparedReadOnlyHasNoEffectAndRecoversBeforePlan) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        constexpr ui64 txId = 900001;
+        const auto prepared = PrepareReadOnlyMode(env, txId, 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        PlanReadOnlyMode(env, txId, prepared.GetMinStep());
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        // The mode's own scheme transaction must not keep the finite drain busy.
+        FinishFreezeTestDrain(env);
+        env.Thaw();
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(ReadOnlyCannotBeCombinedWithAnotherPrimarySchemeOperation) {
+        TFreezeEnv env;
+        const auto result = PrepareReadOnlyMode(env, 900002, 1, TStage::FENCE_WRITES, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::ERROR, result.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST_TWIN(CancelledReadOnlyPrepareCannotBeRevivedAfterRestart, BeforeStorageWrite) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        constexpr ui64 txId = 900003;
+        TBlockEvents<TEvBlobStorage::TEvPut> writes(env.Runtime, [&](const auto& event) {
+            return BeforeStorageWrite && event->Get()->Id.TabletID() == env.Shards.front();
+        });
+        TBlockEvents<TEvBlobStorage::TEvPutResult> commits(env.Runtime, [&](const auto& event) {
+            return !BeforeStorageWrite && event->Get()->Id.TabletID() == env.Shards.front();
+        });
+        auto cancel = MakeHolder<TEvDataShard::TEvCancelTransactionProposal>(txId);
+        cancel->Record.SetDatabaseReadOnlyVersion(1);
+        cancel->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
+        cancel->Record.SetDomainOwnerId(env.Domain().OwnerId);
+        cancel->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
+        env.Runtime.SendToPipe(env.Shards.front(), env.Sender, cancel.Release(), 0, GetPipeConfigWithRetries());
+        env.Runtime.WaitFor("cancellation local commit", [&] { return !writes.empty() || !commits.empty(); });
+        auto earlyAttach = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
+        earlyAttach->Record.SetTxId(txId);
+        earlyAttach->Record.SetTabletId(env.Shards.front());
+        env.Runtime.SendToPipe(env.Shards.front(), env.Sender, earlyAttach.Release(), 0, GetPipeConfigWithRetries());
+        const auto earlyProof = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionAttachResult>(env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(earlyProof->Get()->Record.GetDatabaseReadOnlyCancelledVersion(), 0);
+        // Neither local database commit nor a sent blob-storage request is
+        // sufficient proof for SchemeShard. Only persistence may publish it.
+        writes.Stop().Unblock();
+        commits.Stop().Unblock();
+        bool committed = false;
+        for (size_t attempt = 0; attempt < 300; ++attempt) {
+            auto attach = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
+            attach->Record.SetTxId(txId);
+            attach->Record.SetTabletId(env.Shards.front());
+            env.Runtime.SendToPipe(env.Shards.front(), env.Sender, attach.Release(), 0, GetPipeConfigWithRetries());
+            const auto result = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionAttachResult>(env.Sender);
+            if (result->Get()->Record.GetDatabaseReadOnlyCancelledVersion() == 1) {
+                committed = true;
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::NODATA);
+                break;
+            }
+            env.Runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        }
+        UNIT_ASSERT(committed);
+        RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+        const auto stale = PrepareReadOnlyMode(env, txId, 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL(stale.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        env.Freeze(2);
+        env.Thaw(3);
+    }
+
+    Y_UNIT_TEST(ConcurrentCdcDrainWaitsForFinalResolvedLocalCommit) {
+        TCdcFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        env.AddStream(true);
+        env.WaitStage(TStage::FENCE_WRITES);
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> acknowledgements(env.Runtime);
+        TBlockEvents<TEvBlobStorage::TEvPutResult> commits(env.Runtime, [&](const auto& event) {
+            return event->Get()->Id.TabletID() == env.Shards.front();
+        });
+        auto sendDrain = [&](TActorId sender) {
+            auto request = MakeHolder<TEvDataShard::TEvDatabaseReadOnly>();
+            request->Record.SetVersion(1);
+            request->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
+            request->Record.SetDomainOwnerId(env.Domain().OwnerId);
+            request->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
+            request->Record.SetStage(TStage::DRAIN_CDC);
+            env.Runtime.SendToPipe(env.Shards.front(), sender, request.Release(), 0, GetPipeConfigWithRetries());
+        };
+        const auto first = env.Runtime.AllocateEdgeActor();
+        const auto second = env.Runtime.AllocateEdgeActor();
+        sendDrain(first);
+        env.Runtime.WaitFor("final resolved local commit", [&] { return !commits.empty(); });
+        // FinalHeartbeatsEmitted is already set, but the persisted heartbeat
+        // has not entered ChangesQueue in Complete. An empty queue at this
+        // point must not let a concurrent poll report successful delivery.
+        sendDrain(second);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        commits.Stop().Unblock();
+        for (const auto sender : {first, second}) {
+            const auto response = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseReadOnlyResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::SUCCESS),
+                response->Get()->Record.ShortDebugString());
+            UNIT_ASSERT_C(!response->Get()->Record.GetReady(), response->Get()->Record.ShortDebugString());
+        }
+        env.Runtime.WaitFor("final resolved topic acknowledgement", [&] { return !acknowledgements.empty(); });
+        UNIT_ASSERT(!env.Stage(TStage::DRAIN_CDC).GetReady());
+        acknowledgements.Stop().Unblock();
+        env.WaitStage(TStage::DRAIN_CDC);
+        env.Thaw();
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST_TWIN(DatabaseReadOnlyRejectsStartedSplit, Reboot) {
+        TFreezeEnv env;
+        SetSplitMergePartCountLimit(&env.Runtime, -1);
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        const auto shardId = env.Shards.at(0);
+        const ui64 txId = 1001;
+        const auto prepared = SendFreezeTestWrite(env, shardId, txId, 1, 10,
+            NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        NKikimrTxDataShard::TEvSplit splitRecord;
+        auto splits = env.Runtime.AddObserver<TEvDataShard::TEvSplit>([&](auto& ev) {
+            splitRecord.CopyFrom(ev->Get()->Record);
+        });
+        const auto actor = ResolveTablet(env.Runtime, shardId);
+        auto* shard = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+        UNIT_ASSERT(shard);
+        const auto splitTxId = AsyncSplitTable(env.Server, env.Sender, "/Root/Table", shardId, 2);
+        env.Runtime.WaitFor("split waiting for the prepared transaction", [&] {
+            return shard->GetState() == TShardState::SplitSrcWaitForNoTxInFlight;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(splitRecord.HasOperationCookie());
+        splits.Remove();
+        if (Reboot) {
+            RebootTablet(env.Runtime, shardId, env.Sender);
+        }
+        const auto checkRejected = [&] {
+            const auto result = SendDatabaseReadOnly(env.Runtime, shardId, env.TableId.PathId.OwnerId,
+                env.Domain(), 1, TStage::FENCE_WRITES);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED), result.ShortDebugString());
+            UNIT_ASSERT(result.GetReady());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssue(), "stable shard topology");
+            const auto current = ResolveTablet(env.Runtime, shardId);
+            env.Runtime.RunCall([&] {
+                auto* source = dynamic_cast<TDataShard*>(env.Runtime.FindActor(current));
+                UNIT_ASSERT(source);
+                UNIT_ASSERT(!source->IsDatabaseReadOnly());
+                return true;
+            });
+        };
+        checkRejected();
+        // Retrying an already accepted split is still allowed.
+        auto retry = MakeHolder<TEvDataShard::TEvSplit>();
+        retry->Record.CopyFrom(splitRecord);
+        env.Runtime.SendToPipe(shardId, env.Sender, retry.Release(), 0, GetPipeConfigWithRetries());
+        checkRejected();
+        SendProposeToCoordinator(env.Runtime, env.Sender, {shardId}, {
+            .TxId = txId,
+            .Coordinator = prepared.GetDomainCoordinators(0),
+            .MinStep = prepared.GetMinStep(),
+            .MaxStep = prepared.GetMaxStep(),
+        });
+        WaitTxNotification(env.Server, env.Sender, splitTxId);
+        const auto children = GetTableShards(env.Server, env.Sender, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(children.size(), 2);
+        for (const auto child : children) {
+            FreezeDatabaseShard(env.Runtime, child, env.TableId.PathId.OwnerId, env.Domain(), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, children, env.TableId), "key = 1, value = 10\n");
+    }
+
+    Y_UNIT_TEST(DatabaseReadOnlyRejectsReceivingSplitDestination) {
+        TFreezeEnv env;
+        SetSplitMergePartCountLimit(&env.Runtime, -1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        THashSet<ui64> destinations;
+        auto inits = env.Runtime.AddObserver<TEvDataShard::TEvInitSplitMergeDestination>([&](auto& ev) {
+            for (const auto& range : ev->Get()->Record.GetSplitDescription().GetDestinationRanges()) {
+                destinations.insert(range.GetTabletID());
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvSplitTransferSnapshot> snapshots(env.Runtime);
+        const auto splitTxId = AsyncSplitTable(env.Server, env.Sender, "/Root/Table", env.Shards.at(0), 2);
+        env.Runtime.WaitFor("split snapshots withheld from the destinations", [&] {
+            return snapshots.size() == 2;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(destinations.size(), 2);
+        for (const auto child : destinations) {
+            const auto result = SendDatabaseReadOnly(env.Runtime, child, env.TableId.PathId.OwnerId,
+                env.Domain(), 1, TStage::FENCE_WRITES);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED), result.ShortDebugString());
+            UNIT_ASSERT(result.GetReady());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssue(), "stable shard topology");
+        }
+        inits.Remove();
+        snapshots.Stop().Unblock();
+        WaitTxNotification(env.Server, env.Sender, splitTxId);
+        for (const auto child : destinations) {
+            FreezeDatabaseShard(env.Runtime, child, env.TableId.PathId.OwnerId, env.Domain(), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, GetTableShards(env.Server, env.Sender, "/Root/Table"), env.TableId),
+            "key = 1, value = 10\n");
+    }
+
+    Y_UNIT_TEST(InvalidFreezeStageCannotThawOrAdvanceVersion) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        env.Freeze(10);
+
+        // Cover a missing stage, explicit UNKNOWN, and an unsupported wire value.
+        TVector<NKikimrTxDataShard::TEvDatabaseReadOnly> invalid(3);
+        invalid[1].SetStage(TStage::UNKNOWN);
+        invalid[2].GetReflection()->MutableUnknownFields(&invalid[2])->AddVarint(
+            NKikimrTxDataShard::TEvDatabaseReadOnly::kStageFieldNumber, Max<ui32>());
+        for (const auto& value : invalid) {
+            auto request = MakeHolder<TEvDataShard::TEvDatabaseReadOnly>();
+            UNIT_ASSERT(request->Record.ParseFromString(value.SerializeAsString()));
+            UNIT_ASSERT_VALUES_EQUAL(ui32(request->Record.GetStage()), ui32(TStage::UNKNOWN));
+            request->Record.SetVersion(11);
+            request->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
+            request->Record.SetDomainOwnerId(env.Domain().OwnerId);
+            request->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
+            env.Runtime.SendToPipe(env.Shards.at(0), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseReadOnlyResult>(env.Sender);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST), result.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+            const auto current = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+                env.Domain(), 10, TStage::DRAIN_CDC);
+            UNIT_ASSERT_VALUES_EQUAL_C(current.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), current.ShortDebugString());
+            UNIT_ASSERT(current.GetReady());
+        }
+
+        // OPEN must be persisted explicitly and survive recovery from storage.
+        env.Thaw(11);
+        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(RestartAndStaleVersion) {
+        TFreezeEnv env;
+        env.Freeze(10);
+        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        const auto stale = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+            env.Domain(), 9, TStage::OPEN);
+        UNIT_ASSERT_VALUES_EQUAL(stale.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+        env.Thaw(11);
+        const auto late = SendDatabaseReadOnly(env.Runtime, env.Shards.at(0), env.TableId.PathId.OwnerId,
+            env.Domain(), 10, TStage::DRAIN_CDC);
+        UNIT_ASSERT_VALUES_EQUAL(late.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(LegacyTableThawPreservesDatabaseReadOnly) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        env.LegacyFreeze(true);
+        env.Freeze();
+
+        // SchemeShard retries rejected proposals. Check the first rejection so
+        // a regression fails here instead of timing out in WaitTxNotification.
+        TString unfreezeBody;
+        auto proposals = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                unfreezeBody = ev->Get()->Record.GetTxBody();
+            }
+        });
+        auto results = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetOrigin() == env.Shards.at(0) && record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                UNIT_ASSERT(tx.ParseFromString(unfreezeBody));
+                UNIT_ASSERT_C(record.GetStatus() != NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
+                    "Legacy table unfreeze must be admitted while the database remains frozen: "
+                    << record.ShortDebugString() << "; proposal: " << tx.ShortDebugString());
+            }
+        });
+        env.LegacyFreeze(false);
+        proposals.Remove();
+        results.Remove();
+
+        const auto shardActor = ResolveTablet(env.Runtime, env.Shards.at(0));
+        env.Runtime.RunCall([&] {
+            auto* shard = dynamic_cast<TDataShard*>(env.Runtime.FindActor(shardActor));
+            UNIT_ASSERT(shard);
+            UNIT_ASSERT(!shard->IsStateFrozen());
+            UNIT_ASSERT(shard->IsDatabaseReadOnly());
+            return true;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        env.Thaw();
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId), "key = 1, value = 10\n");
+    }
+
+    Y_UNIT_TEST_QUAD(ModeTransactionCompletesOnIdleShard, readOnly, restart) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        if (!readOnly) {
+            env.Freeze();
+        }
+        const ui64 version = readOnly ? 1 : 2;
+        const auto stage = readOnly ? TStage::FENCE_WRITES : TStage::OPEN;
+        constexpr ui64 txId = 900100;
+        const auto prepared = PrepareReadOnlyMode(env, txId, version, stage);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED);
+        if (restart) {
+            RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+        }
+        PlanReadOnlyMode(env, txId, prepared.GetMinStep());
+        const auto actor = ResolveTablet(env.Runtime, env.Shards.front());
+        env.Runtime.RunCall([&] {
+            auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+            UNIT_ASSERT(tablet);
+            UNIT_ASSERT_VALUES_EQUAL(tablet->TxInFly(), 0);
+            UNIT_ASSERT(tablet->LastCompleteTxVersion() == TRowVersion(prepared.GetMinStep(), txId));
+            UNIT_ASSERT_VALUES_EQUAL(tablet->IsDatabaseReadOnly(), readOnly);
+            return true;
+        });
+        if (restart) {
+            RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+        }
+        const auto result = env.Write(1, 10);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), readOnly
+            ? NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE
+            : NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        if (readOnly) {
+            FinishFreezeTestDrain(env);
+            env.Thaw();
+            UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ModeTransactionDoesNotWaitForAcceptedDistributedWrite, Volatile) {
+        TFreezeEnv env(TShardedTableOptions().Shards(2));
+        const auto mode = Volatile
+            ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE
+            : NKikimrDataEvents::TEvWrite::MODE_PREPARE;
+        const auto first = SendFreezeTestWrite(env, env.Shards.front(), 1001, 1, 10, mode, env.Sender);
+        const auto second = SendFreezeTestWrite(env, env.Shards.back(), 1001, 2147483648u, 20, mode, env.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(env.Runtime);
+        SendProposeToCoordinator(env.Runtime, env.Sender, env.Shards, {
+            .TxId = first.GetTxId(),
+            .Coordinator = first.GetDomainCoordinators(0),
+            .MinStep = Max(first.GetMinStep(), second.GetMinStep()),
+            .MaxStep = Min(first.GetMaxStep(), second.GetMaxStep()),
+            .Volatile = Volatile,
+        });
+        env.Runtime.WaitFor("accepted transaction waiting for peer readsets", [&] { return !readSets.empty(); });
+
+        constexpr ui64 modeTxId = 900101;
+        const auto prepared = PrepareReadOnlyMode(env, modeTxId, 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED);
+        // Installing admission must complete despite the earlier active write.
+        PlanReadOnlyMode(env, modeTxId, prepared.GetMinStep());
+        const auto pending = SendDatabaseReadOnly(env.Runtime, env.Shards.front(), env.TableId.PathId.OwnerId,
+            env.Domain(), 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL(pending.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
+        UNIT_ASSERT(!pending.GetReady());
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+        readSets.Stop().Unblock();
+        for (size_t i = 0; i < env.Shards.size(); ++i) {
+            WaitForWriteCompleted(env.Runtime, env.Sender);
+        }
+        FinishFreezeTestDrain(env);
+        for (const auto shard : env.Shards) {
+            WaitDatabaseReadOnlyStage(env.Runtime, shard, env.TableId.PathId.OwnerId, env.Domain(), 2, TStage::OPEN);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId),
+            "key = 1, value = 10\nkey = 2147483648, value = 20\n");
+    }
+
+    void CheckModeCdcSerialization(bool modeFirst, bool restart, bool cancelMode = false) {
+        UNIT_ASSERT(!cancelMode || modeFirst);
+        TCdcFreezeEnv env;
+        env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scan(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
+        });
+        env.AddStream(false, true);
+        env.Runtime.WaitFor("completed initial scan", [&] { return !scan.empty(); });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> cdcProposals(env.Runtime, [](const auto& event) {
+            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(event->Get()->Record.GetTxBody()));
+            return body.HasAlterCdcStreamNotice()
+                && body.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+        });
+        scan.Stop().Unblock();
+        env.Runtime.WaitFor("CDC finalization proposal", [&] { return !cdcProposals.empty(); });
+        const auto cdcRecord = cdcProposals.front()->Get()->Record;
+        const auto cdcSender = cdcProposals.front()->Sender;
+        const auto cdcTxId = cdcRecord.GetTxId();
+        constexpr ui64 modeTxId = 900102;
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> cdcPrepared(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == cdcTxId
+                && event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> modePrepared(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId
+                && event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        bool preparing = true;
+        auto results = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            const auto& result = event->Get()->Record;
+            if (preparing && (result.GetTxId() == modeTxId || result.GetTxId() == cdcTxId)) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(),
+                    NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED, result.ShortDebugString());
+            }
+        });
+
+        if (!modeFirst) {
+            cdcProposals.Stop().Unblock();
+            env.Runtime.WaitFor("CDC prepare stored", [&] { return !cdcPrepared.empty(); });
+        }
+        auto modeProposal = MakeReadOnlyModeProposal(env, modeTxId, 1, TStage::FENCE_WRITES);
+        if (!modeFirst) {
+            // CDC ProtectSchemeEchoes advances its SeqNo at plan. The next
+            // operation must use a newer round, as a real SchemeShard does.
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(modeProposal->Record.GetTxBody()));
+            auto seq = TSchemeOpSeqNo(body.GetSeqNo());
+            ++seq;
+            body.MutableSeqNo()->SetGeneration(seq.Generation);
+            body.MutableSeqNo()->SetRound(seq.Round);
+            modeProposal->Record.SetTxBody(body.SerializeAsString());
+        }
+        const auto modeRecord = modeProposal->Record;
+        env.Runtime.SendToPipe(env.Shards.front(), env.Sender, modeProposal.Release(), 0, GetPipeConfigWithRetries());
+        if (modeFirst) {
+            env.Runtime.WaitFor("READ_ONLY prepare stored", [&] { return !modePrepared.empty(); });
+            cdcProposals.Stop().Unblock();
+        }
+        auto checkWaiting = [&] {
+            env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT(modeFirst ? cdcPrepared.empty() : modePrepared.empty());
+            const auto actor = ResolveTablet(env.Runtime, env.Shards.front());
+            env.Runtime.RunCall([&] {
+                auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+                UNIT_ASSERT(tablet);
+                UNIT_ASSERT_VALUES_EQUAL(tablet->TxInFly(), 1);
+                UNIT_ASSERT(!tablet->IsDatabaseReadOnly());
+                // A waiting proposal must not supersede the prepared one's SeqNo.
+                NKikimrTxDataShard::TFlatSchemeTransaction body;
+                UNIT_ASSERT(body.ParseFromString(modeFirst ? modeRecord.GetTxBody() : cdcRecord.GetTxBody()));
+                UNIT_ASSERT_VALUES_EQUAL(tablet->GetLastSchemeOpSeqNo().Generation, body.GetSeqNo().GetGeneration());
+                UNIT_ASSERT_VALUES_EQUAL(tablet->GetLastSchemeOpSeqNo().Round, body.GetSeqNo().GetRound());
+                return true;
+            });
+        };
+        checkWaiting();
+        if (restart) {
+            RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+            // Prepared work is durable; the waiting, unprepared proposal is
+            // replayed by its owner after pipe reconnection.
+            auto modeRetry = MakeHolder<TEvDataShard::TEvProposeTransaction>();
+            modeRetry->Record.CopyFrom(modeRecord);
+            env.Runtime.SendToPipe(env.Shards.front(), env.Sender, modeRetry.Release(), 0, GetPipeConfigWithRetries());
+            auto cdcRetry = MakeHolder<TEvDataShard::TEvProposeTransaction>();
+            cdcRetry->Record.CopyFrom(cdcRecord);
+            env.Runtime.SendToPipe(env.Shards.front(), cdcSender, cdcRetry.Release(), 0, GetPipeConfigWithRetries());
+            checkWaiting();
+        }
+        preparing = false;
+        if (cancelMode) {
+            auto cancel = MakeHolder<TEvDataShard::TEvCancelTransactionProposal>(modeTxId);
+            cancel->Record.SetDatabaseReadOnlyVersion(1);
+            cancel->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
+            cancel->Record.SetDomainOwnerId(env.Domain().OwnerId);
+            cancel->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
+            env.Runtime.SendToPipe(env.Shards.front(), env.Sender, cancel.Release(), 0, GetPipeConfigWithRetries());
+        } else if (modeFirst) {
+            PlanReadOnlyMode(env, modeTxId, modePrepared.front()->Get()->Record.GetMinStep());
+        }
+        if (modeFirst) {
+            env.Runtime.WaitFor("CDC prepare after the mode releases its schema slot", [&] { return !cdcPrepared.empty(); });
+        }
+        cdcPrepared.Stop().Unblock();
+        WaitTxNotification(env.Server, env.Sender, cdcTxId);
+        env.TableId = ResolveTableId(env.Server, env.Sender, "/Root/Table");
+        if (!modeFirst) {
+            env.Runtime.WaitFor("READ_ONLY prepare after CDC releases its schema slot", [&] { return !modePrepared.empty(); });
+            PlanReadOnlyMode(env, modeTxId, modePrepared.front()->Get()->Record.GetMinStep());
+        }
+        modePrepared.Stop();
+        results.Remove();
+        if (cancelMode) {
+            UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            // The cancelled schema row must not reappear after recovery.
+            RebootTablet(env.Runtime, env.Shards.front(), env.Runtime.AllocateEdgeActor());
+            env.Freeze(2);
+            env.Thaw(3);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(env.Write(2, 20).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+            FinishFreezeTestDrain(env);
+            env.Thaw();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Write(3, 30).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST_QUAD(ReadOnlyModeAndCdcFinalizationAreSerialized, modeFirst, restart) {
+        CheckModeCdcSerialization(modeFirst, restart);
+    }
+
+    Y_UNIT_TEST_TWIN(CancelledReadOnlyPrepareUnblocksCdcFinalization, restart) {
+        CheckModeCdcSerialization(true, restart, true);
     }
 }
 

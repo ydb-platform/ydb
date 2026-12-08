@@ -229,6 +229,7 @@ enum EOperationType {
 
     // Vector index consistent build: take a main table snapshot and switch the index to WriteOnly
     ESchemeOpPrepareVectorIndex = 141;
+    ESchemeOpSetDatabaseReadOnly = 142;
 
     // Some entries are grouped by semantics, so are out of order
 }

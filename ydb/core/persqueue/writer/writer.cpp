@@ -388,6 +388,7 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
         SetWriteId(request);
         SetTopic(request);
         SetNeedSupportivePartition(request, true);
+        request.SetFromCdc(Opts.FromCdc);
 
         NTabletPipe::SendData(SelfId(), PipeClient, ev.Release());
         Become(&TThis::StateGetOwnership);
@@ -899,6 +900,7 @@ class TPartitionWriter : public TBaseActor<TPartitionWriter>
         SetWriteId(request);
         SetTopic(request);
         SetNeedSupportivePartition(request, true);
+        request.SetFromCdc(Opts.FromCdc);
 
         if (!Opts.UseDeduplication) {
             request.SetPartition(PartitionId);

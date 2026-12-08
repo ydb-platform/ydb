@@ -257,6 +257,7 @@ struct TEvPQ {
         EvEmitHeartbeat,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvDatabaseReadOnlyApplied,
         EvEnd,
     };
 
@@ -1135,6 +1136,12 @@ struct TEvPQ {
         NPQ::TPartitionId Partition;
 
         NWilson::TSpan Span;
+    };
+
+    struct TEvDatabaseReadOnlyApplied : TEventLocal<TEvDatabaseReadOnlyApplied, EvDatabaseReadOnlyApplied> {
+        const ui64 Version;
+        const bool ReadOnly;
+        TEvDatabaseReadOnlyApplied(ui64 version, bool readOnly) : Version(version), ReadOnly(readOnly) {}
     };
 
     struct TEvSubDomainStatus : public TEventPB<TEvSubDomainStatus, NKikimrPQ::TEvSubDomainStatus, EvSubDomainStatus> {

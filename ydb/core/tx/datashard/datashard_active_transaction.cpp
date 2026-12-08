@@ -442,6 +442,10 @@ bool TActiveTransaction::BuildSchemeTx()
         count++;
     }
 
+    if (SchemeTx->HasSetDatabaseReadOnly()) {
+        SchemeTxType = TSchemaOperation::ETypeSetDatabaseReadOnly;
+        count++;
+    }
     return count == 1;
 }
 
@@ -802,6 +806,23 @@ void TActiveTransaction::BuildExecutionPlan(bool loaded)
             plan.push_back(EExecutionUnitKind::ExecuteCommitWritesTx);
             plan.push_back(EExecutionUnitKind::CompleteOperation);
         }
+        plan.push_back(EExecutionUnitKind::CompletedOperations);
+    } else if (IsSchemeTx() && SchemeTxType == TSchemaOperation::ETypeSetDatabaseReadOnly) {
+        if (!loaded) {
+            plan.push_back(EExecutionUnitKind::CheckSchemeTx);
+            plan.push_back(EExecutionUnitKind::StoreSchemeTx);
+            plan.push_back(EExecutionUnitKind::FinishPropose);
+        }
+        if (!GetStep()) {
+            plan.push_back(EExecutionUnitKind::WaitForPlan);
+        }
+        plan.push_back(EExecutionUnitKind::PlanQueue);
+        plan.push_back(EExecutionUnitKind::LoadTxDetails);
+        // Keep normal pipeline registration without waiting for earlier data
+        // transactions: they may need another participant to finish preparing.
+        plan.push_back(EExecutionUnitKind::BuildAndWaitDependencies);
+        plan.push_back(EExecutionUnitKind::SetDatabaseReadOnly);
+        plan.push_back(EExecutionUnitKind::CompleteOperation);
         plan.push_back(EExecutionUnitKind::CompletedOperations);
     } else if (IsSchemeTx()) {
         if (!loaded) {

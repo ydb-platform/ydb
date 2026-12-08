@@ -282,6 +282,7 @@ void TKafkaOffsetCommitActor::SendCommits(const TActorContext& ctx) {
             request.MutablePartitionRequest()->SetTopic(topicIt->second.TopicNameConverter->GetPrimaryPath());
             request.MutablePartitionRequest()->SetPartition(partitionRequest.PartitionIndex);
             request.MutablePartitionRequest()->SetCookie(NextCookie);
+            request.MutablePartitionRequest()->SetKafkaApi(true);
 
             TRequestInfo info(topicReq.Name.value(), partitionRequest.PartitionIndex);
 
@@ -350,6 +351,10 @@ void TKafkaOffsetCommitActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const 
             {"reason", ev->Get()->Record.GetErrorReason()});
     }
 
+    if (pqError == NPersQueue::NErrorCode::PRECONDITION_FAILED) {
+        AddPartitionResponse(POLICY_VIOLATION, requestInfo->second.TopicName, requestInfo->second.PartitionId, ctx);
+        return;
+    }
     AddPartitionResponse(ConvertErrorCode(NGRpcProxy::V1::ConvertOldCode(pqError)), requestInfo->second.TopicName, requestInfo->second.PartitionId, ctx);
 }
 

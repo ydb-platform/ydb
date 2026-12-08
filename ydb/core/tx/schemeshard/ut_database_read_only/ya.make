@@ -27,7 +27,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
-    ut_database_freeze.cpp
+    ut_database_read_only.cpp
 )
 
 END()

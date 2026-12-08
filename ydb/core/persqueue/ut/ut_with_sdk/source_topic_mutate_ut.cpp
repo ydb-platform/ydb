@@ -48,6 +48,15 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    void SetDataReadOnly(bool readOnly) {
+        NYdb::NQuery::TQueryClient queries(Driver);
+        const auto result = queries.ExecuteQuery(TStringBuilder()
+            << "ALTER DATABASE `/Root` SET (READ_ONLY = " << (readOnly ? "TRUE" : "FALSE") << ")",
+            NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
     void SetRestricted(bool restricted) {
         auto& runtime = Setup.GetRuntime();
         for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
@@ -98,6 +107,7 @@ private:
     static Tests::TServerSettings MakeSettings() {
         auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
         settings.FeatureFlags.SetEnableSourceTopicMutateRestricted(false);
+        settings.FeatureFlags.SetEnableAlterDatabase(true);
         return settings;
     }
 };
@@ -197,7 +207,7 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
         env.AssertOffsets(2, 2, CONSUMER);
     }
 
-    Y_UNIT_TEST_TWIN(ReplicationConsumerCommitsWithClientModificationsDisabled, largeMessage) {
+    Y_UNIT_TEST_QUAD(ReplicationConsumerCommitsWithClientModificationsDisabled, largeMessage, databaseReadOnly) {
         TSourceTopicMutateEnv env(true);
         auto writer = env.Client.CreateSimpleBlockingWriteSession(env.WriteSettings());
         const TString data(largeMessage ? 600 * 1024 : 16, 'x');
@@ -206,8 +216,12 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
         UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
 
         auto& runtime = env.Setup.GetRuntime();
-        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
-            runtime.GetAppData(node).FeatureFlags.SetEnableClientModifications(false);
+        if (databaseReadOnly) {
+            env.SetDataReadOnly(true);
+        } else {
+            for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+                runtime.GetAppData(node).FeatureFlags.SetEnableClientModifications(false);
+            }
         }
 
         const auto settings = TCommitOffsetSettings().ClientTimeout(TDuration::Seconds(10));
@@ -274,6 +288,121 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
         UNIT_ASSERT_STRING_CONTAINS(aborted.GetIssues().ToString(), RESTRICTION_REASON);
         env.AssertOffsets(0, 1);
     }
+    Y_UNIT_TEST_QUAD(ClientProducerReadOnlyAndThaw, databaseReadOnly, largeMessage) {
+        TSourceTopicMutateEnv env;
+        auto writer = env.Client.CreateWriteSession(env.WriteSettings());
+        const TString data(largeMessage ? 600 * 1024 : 16, 'x');
+        writer->Write(WaitReady(writer), data, 1);
+        auto flushed = writer->Flush();
+        UNIT_ASSERT(flushed.Wait(TDuration::Seconds(30)));
+        UNIT_ASSERT(flushed.GetValue());
+        auto token = WaitReady(writer);
+        if (databaseReadOnly) {
+            env.SetDataReadOnly(true);
+        } else {
+            auto& runtime = env.Setup.GetRuntime();
+            for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+                runtime.GetAppData(node).FeatureFlags.SetEnableClientModifications(false);
+            }
+        }
+        // A session and continuation token obtained before the fence cannot bypass it.
+        writer->Write(std::move(token), data, 2);
+        bool closed = false;
+        while (!closed) {
+            auto event = WaitWriteEvent(writer);
+            if (auto* result = std::get_if<TSessionClosedEvent>(&event)) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result->GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, result->DebugString());
+                closed = true;
+            } else if (auto* acks = std::get_if<TWriteSessionEvent::TAcksEvent>(&event)) {
+                for (const auto& ack : acks->Acks) {
+                    UNIT_ASSERT_C(ack.SeqNo != 2 || ack.State == TWriteSessionEvent::TWriteAck::EES_DISCARDED,
+                        "Read-only write was acknowledged");
+                }
+            }
+        }
+        env.AssertOffsets(0, 1);
+        const auto commitSettings = TCommitOffsetSettings().ClientTimeout(TDuration::Seconds(10));
+        const auto rejected = env.Client.CommitOffset(TOPIC, 0, CONSUMER, 1, commitSettings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, rejected.GetIssues().ToString());
+        if (databaseReadOnly) {
+            env.SetDataReadOnly(false);
+        } else {
+            auto& runtime = env.Setup.GetRuntime();
+            for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+                runtime.GetAppData(node).FeatureFlags.SetEnableClientModifications(true);
+            }
+        }
+        env.Write(2);
+        const auto committed = env.Client.CommitOffset(TOPIC, 0, CONSUMER, 2, commitSettings).GetValueSync();
+        UNIT_ASSERT_C(committed.IsSuccess(), committed.GetIssues().ToString());
+        env.AssertOffsets(2, 2);
+    }
+
+    Y_UNIT_TEST_TWIN(TransactionalOffsetsCommitIsBlockedByReadOnly, readBeforeFence) {
+        TSourceTopicMutateEnv env;
+        env.Write(1);
+        env.Write(2);
+        NYdb::NQuery::TQueryClient queryClient(env.Driver);
+        const auto sessionResult = queryClient.GetSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto begin = [&] {
+            const auto result = session.BeginTransaction(NYdb::NQuery::TTxSettings()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result.GetTransaction();
+        };
+        auto read = [&](NYdb::NQuery::TTransaction& tx) {
+            auto reader = env.Client.CreateReadSession(TReadSessionSettings()
+                .ConsumerName(CONSUMER).AppendTopics(TTopicReadSettings(TOPIC))
+                .RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            size_t messages = 0;
+            while (messages < 2 && TInstant::Now() < deadline) {
+                UNIT_ASSERT_C(reader->WaitEvent().Wait(deadline - TInstant::Now()), "Timed out reading in transaction");
+                auto event = reader->GetEvent(TReadSessionGetEventSettings().Tx(tx));
+                UNIT_ASSERT(event);
+                if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                    UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), 0);
+                    start->Confirm();
+                } else if (auto* received = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                    messages += received->GetMessages().size();
+                } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL(closed->DebugString());
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(messages, 2);
+            return reader;
+        };
+
+        if (!readBeforeFence) {
+            env.SetDataReadOnly(true);
+        }
+        auto tx = begin();
+        auto reader = read(tx);
+        if (readBeforeFence) {
+            env.SetDataReadOnly(true);
+        }
+        // The SDK stages offsets through UpdateOffsetsInTransaction at precommit.
+        // Staging succeeds; the actual PQ prepare must reject the transaction.
+        auto pending = tx.Commit(NYdb::NQuery::TCommitTxSettings().ClientTimeout(TDuration::Seconds(30)));
+        UNIT_ASSERT_C(pending.Wait(TDuration::Seconds(30)), "Read-only commit did not complete");
+        const auto rejected = pending.GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NYdb::EStatus::ABORTED, rejected.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), RESTRICTION_REASON);
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+        env.AssertOffsets(0, 2);
+
+        env.SetDataReadOnly(false);
+        auto afterThaw = begin();
+        auto afterThawReader = read(afterThaw);
+        auto commit = afterThaw.Commit(NYdb::NQuery::TCommitTxSettings().ClientTimeout(TDuration::Seconds(30)));
+        UNIT_ASSERT_C(commit.Wait(TDuration::Seconds(30)), "Commit after thaw did not complete");
+        const auto committed = commit.GetValueSync();
+        UNIT_ASSERT_C(committed.IsSuccess(), committed.GetIssues().ToString());
+        UNIT_ASSERT(afterThawReader->Close(TDuration::Seconds(10)));
+        env.AssertOffsets(2, 2);
+    }
+
 }
 
 } // namespace NKikimr::NPersQueueTests

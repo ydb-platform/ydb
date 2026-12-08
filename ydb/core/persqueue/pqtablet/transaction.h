@@ -72,6 +72,7 @@ struct TDistributedTransaction : TLogPrefix {
 
     THashMap<NActors::TActorId, std::unique_ptr<TEvTxProcessing::TEvReadSetAck>> ReadSetAcks;
 
+    NKikimrPQ::TDatabaseReadOnly DatabaseReadOnly;
     NKikimrPQ::TPQTabletConfig TabletConfig;
     NKikimrPQ::TBootstrapConfig BootstrapConfig;
     NPersQueue::TTopicConverterPtr TopicConverter;

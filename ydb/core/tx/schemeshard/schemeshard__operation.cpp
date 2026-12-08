@@ -312,7 +312,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     TOperation::TPtr operation = new TOperation(txId);
 
     for (const auto& transaction : record.GetTransaction()) {
-        if (IsDatabaseFreezeBlocking(transaction)) {
+        if (IsDatabaseReadOnlyBlocking(transaction, context.UserToken)) {
             return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
                 NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database is frozen for schema changes");
         }
@@ -1462,6 +1462,8 @@ ISubOperation::TPtr TOperation::RestorePart(TTxState::ETxType txType, TTxState::
     case TTxState::ETxType::TxAlterStreamingQuery:
         return CreateAlterStreamingQuery(NextPartId(), txState);
 
+    case TTxState::ETxType::TxSetDatabaseReadOnly:
+        return CreateSetDatabaseReadOnly(NextPartId(), txState);
     case TTxState::ETxType::TxTruncateTable:
         return CreateTruncateTable(NextPartId(), txState);
 
@@ -1539,22 +1541,6 @@ bool TOperation::IsReadyToNotify() const {
 void TOperation::AddNotifySubscriber(const TActorId& actorId) {
     Y_ABORT_UNLESS(!IsReadyToNotify());
     Subscribers.insert(actorId);
-}
-
-void TOperation::DoNotify(TSchemeShard*, TSideEffects& sideEffects, const TActorContext& ctx) {
-    Y_ABORT_UNLESS(IsReadyToNotify());
-
-    for (auto& subscriber: Subscribers) {
-        THolder<TEvSchemeShard::TEvNotifyTxCompletionResult> msg = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(ui64(TxId));
-        YDB_LOG_DEBUG_CTX(ctx, "TOperation DoNotify: send TEvNotifyTxCompletionResult",
-            {"actorId", subscriber},
-            {"message", msg->Record.ShortDebugString()},
-        );
-
-        sideEffects.Send(subscriber, msg.Release(), ui64(TxId));
-    }
-
-    Subscribers.clear();
 }
 
 bool TOperation::IsReadyToDone(const TActorContext& ctx) const {
@@ -1787,6 +1773,22 @@ ui64 TOperation::CountWaitPublication(TOperationId opId) const {
     return it->second.size();
 }
 
+void TOperation::DoNotify(TSchemeShard* ss, TSideEffects& sideEffects, const TActorContext& ctx) {
+    Y_ABORT_UNLESS(IsReadyToNotify());
+
+    for (auto& subscriber: Subscribers) {
+        THolder<TEvSchemeShard::TEvNotifyTxCompletionResult> msg = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(ui64(TxId));
+        ss->FillDatabaseReadOnlyResult(ui64(TxId), msg->Record);
+        YDB_LOG_DEBUG_CTX(ctx, "TOperation DoNotify: send TEvNotifyTxCompletionResult",
+            {"actorId", subscriber},
+            {"message", msg->Record.ShortDebugString()},
+        );
+
+        sideEffects.Send(subscriber, msg.Release(), ui64(TxId));
+    }
+
+    Subscribers.clear();
+}
 }
 
 #undef YDB_LOG_THIS_FILE_COMPONENT

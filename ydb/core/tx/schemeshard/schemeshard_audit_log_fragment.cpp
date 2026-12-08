@@ -82,6 +82,7 @@ TString DefineUserOperationName(const NKikimrSchemeOp::TModifyScheme& tx) {
     case NKikimrSchemeOp::EOperationType::ESchemeOpCreateSubDomain:
     case NKikimrSchemeOp::EOperationType::ESchemeOpCreateExtSubDomain:
         return "CREATE DATABASE";
+    case NKikimrSchemeOp::EOperationType::ESchemeOpSetDatabaseReadOnly:
     case NKikimrSchemeOp::EOperationType::ESchemeOpAlterSubDomain:
     case NKikimrSchemeOp::EOperationType::ESchemeOpAlterExtSubDomain:
     case NKikimrSchemeOp::EOperationType::ESchemeOpAlterExtSubDomainCreateHive:
@@ -332,6 +333,9 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
     TVector<TString> result;
 
     switch (tx.GetOperationType()) {
+    case NKikimrSchemeOp::EOperationType::ESchemeOpSetDatabaseReadOnly:
+        result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetSetDatabaseReadOnly().GetName()}));
+        break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpMkDir:
         result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetMkDir().GetName()}));
         break;

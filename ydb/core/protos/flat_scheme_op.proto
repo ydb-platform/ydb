@@ -2151,8 +2151,8 @@ message TSetColumnConstraintSettings {
 
 // End Set Column Constraints
 
-// Request for scheme modification
-// Has only one of the operations
+
+// Request for scheme modification; has only one primary operation.
 message TModifyScheme {
     optional string WorkingDir = 1;
     optional EOperationType OperationType = 2;
@@ -2295,6 +2295,7 @@ message TModifyScheme {
     optional TPrepareVectorIndex PrepareVectorIndex = 98;
 
     // Some entries are grouped by semantics, so are out of order
+    optional TSetDatabaseReadOnly SetDatabaseReadOnly = 99;
 }
 
 message TCopySequence {
@@ -2818,4 +2819,9 @@ message TStreamingQueryDescription {
     optional string Name = 1;
     optional TStreamingQueryProperties Properties = 2;
     optional NActorsProto.TActorId OperationOwnerActorId = 3;
+}
+
+message TSetDatabaseReadOnly {
+    optional string Name = 1;
+    optional bool ReadOnly = 2;
 }

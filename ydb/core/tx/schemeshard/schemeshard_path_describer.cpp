@@ -1334,6 +1334,18 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
         entry->MutableDatabaseQuotas()->CopyFrom(*databaseQuotas);
     }
 
+    if (const auto freeze = Self->DatabaseReadOnlyStates.find(pathEl->PathId);
+        freeze != Self->DatabaseReadOnlyStates.end())
+    {
+        auto* state = entry->MutableDomainState();
+        state->SetDataReadOnly(freeze->second.GetReadOnly()
+            || (!freeze->second.GetReady() && freeze->second.GetPreviousReadOnly()));
+        state->SetDataReadOnlyVersion(freeze->second.GetVersion());
+        state->SetDataReadOnlyReady(freeze->second.GetReady());
+        state->SetDataReadOnlyStatus(freeze->second.GetStatus());
+        state->SetDataReadOnlyIssue(freeze->second.GetIssue());
+    }
+
     // exhausted storage blocks user writes through the same flag as the exceeded disk quota
     if (subDomainInfo->GetDiskQuotaExceeded() || subDomainInfo->GetStorageSpaceExhausted()) {
         entry->MutableDomainState()->SetDiskQuotaExceeded(true);

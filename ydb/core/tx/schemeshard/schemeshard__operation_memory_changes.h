@@ -1,4 +1,5 @@
 #pragma once
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 
 #include "schemeshard_identificators.h"
 #include "schemeshard_info_types.h"
@@ -53,6 +54,7 @@ class TMemoryChanges: public TSimpleRefCount<TMemoryChanges> {
     // But just to be on the safe side (migrated paths, anyone?) we allow several
     // subdomains to be grabbed.
     THashMap<TPathId, TSubDomainInfo::TPtr> SubDomains;
+    THashMap<TPathId, TMaybe<NKikimrScheme::TDatabaseReadOnlyState>> DatabaseReadOnlyStates;
 
     using TTxState = std::pair<TOperationId, THolder<TTxState>>;
     TStack<TTxState> TxStates;
@@ -107,6 +109,7 @@ class TMemoryChanges: public TSimpleRefCount<TMemoryChanges> {
 public:
     ~TMemoryChanges() = default;
 
+    void GrabDatabaseReadOnlyState(TSchemeShard* ss, const TPathId& pathId);
     void GrabNewTxState(TSchemeShard* ss, const TOperationId& op);
     void GrabReplicationSourceCleanup(TSchemeShard* ss, const TOperationId& op);
 

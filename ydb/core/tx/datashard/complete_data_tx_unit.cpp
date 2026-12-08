@@ -127,8 +127,12 @@ void TCompleteOperationUnit::Complete(TOperation::TPtr op,
         CompleteOperation(op, ctx);
 
     DataShard.SendDelayedAcks(ctx, op->DelayedAcks());
-    if (op->IsSchemeTx())
+    if (op->IsSchemeTx()) {
         DataShard.NotifySchemeshard(ctx, op->GetTxId());
+        // RemoveTx above releases the schema slot only after durable completion.
+        // An earlier wakeup from CompleteTx may still have seen it occupied.
+        Pipeline.MaybeActivateWaitingSchemeOps(ctx);
+    }
 
     DataShard.EnqueueChangeRecords(std::move(op->ChangeRecords()));
     DataShard.EmitHeartbeats();

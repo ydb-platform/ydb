@@ -196,6 +196,7 @@ message TEvListUsersResult {
 // Sending actor registers itself to be notified when tx completes
 message TEvNotifyTxCompletion {
     optional uint64 TxId = 1;
+    optional bool RequireResult = 2;
 }
 
 message TEvNotifyTxCompletionRegistered {
@@ -204,6 +205,8 @@ message TEvNotifyTxCompletionRegistered {
 
 message TEvNotifyTxCompletionResult {
     optional uint64 TxId = 1;
+    optional uint32 Status = 2; // Ydb.StatusIds.StatusCode; absent for legacy DDL
+    optional string Issue = 3;
 }
 
 message TEvInitTenantSchemeShard {
@@ -475,25 +478,30 @@ message TEvShredInfoResponse {
 message TEvShredManualStartupRequest {
 }
 
-message TDatabaseFreezeState {
-    optional uint64 Epoch = 1;
-    optional bool Freeze = 2;
+message TDatabaseReadOnlyState {
+    optional uint64 Version = 1;
+    optional bool ReadOnly = 2;
     optional bool Ready = 3;
     optional uint32 Status = 4; // Ydb.StatusIds.StatusCode
     optional string Issue = 5;
     repeated uint64 Shards = 6;
     optional bool ParticipantsFixed = 7;
+    repeated uint64 PqShards = 8;
+    optional uint64 OperationTxId = 9;
+    optional bool PreviousReadOnly = 10;
 }
 
-message TEvDatabaseFreeze {
+message TEvDatabaseReadOnly {
     optional uint64 PathId = 1;
-    optional uint64 Epoch = 2;
-    optional bool Freeze = 3;
+    optional uint64 Version = 2;
+    optional bool ReadOnly = 3;
+    // Drain-only poll; installing the mode requires SetDatabaseReadOnly.
 }
 
-message TEvDatabaseFreezeResult {
+message TEvDatabaseReadOnlyResult {
+    optional bool ReadOnly = 6;
     optional uint64 PathId = 1;
-    optional uint64 Epoch = 2;
+    optional uint64 Version = 2;
     optional bool Ready = 3;
     optional uint32 Status = 4; // Ydb.StatusIds.StatusCode
     optional string Issue = 5;

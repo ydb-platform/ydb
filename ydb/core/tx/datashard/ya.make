@@ -62,12 +62,13 @@ SRCS(
     datashard__init.cpp
     datashard_active_transaction.cpp
     datashard_change_sending.cpp
-    datashard_database_freeze.cpp
+    datashard_database_read_only.cpp
     datashard_outreadset.cpp
     datashard_s3_uploads.cpp
     datashard_snapshots.cpp
     truncate_unit.cpp
     validate_row_condition.cpp
+    set_database_read_only_unit.cpp
 )
 
 JOIN_SRCS(
@@ -560,7 +561,7 @@ RECURSE_FOR_TESTS(
     ut_change_collector
     ut_change_exchange
     ut_compaction
-    ut_database_freeze
+    ut_database_read_only
     ut_disk_quotas
     ut_direct_restore
     ut_erase_rows

@@ -248,7 +248,7 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& ev = *Request->Get();
-        if (Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+        if (Self->DatabaseReadOnly.GetStage() >= NKikimrTxDataShard::TDatabaseReadOnlyState::DRAIN_CDC) {
             return true;
         }
         const auto& tablePathId = ev.TablePathId;
@@ -298,7 +298,12 @@ public:
             return true;
         }
 
-        if (Self->CheckChangesQueueOverflow(ev.ReservationCookie)) {
+        // Index delivery is intentionally stopped by READ_ONLY. Its backlog
+        // must not consume the bounded capacity reserved for the finite CDC scan.
+        const bool overflow = Self->IsDatabaseReadOnly()
+            ? Self->GetDatabaseReadOnlyCdcQueueUsage().second >= AppData()->DataShardConfig.GetChangesQueueBytesLimit()
+            : Self->CheckChangesQueueOverflow(ev.ReservationCookie);
+        if (overflow) {
             YDB_LOG_INFO_CTX(ctx, "[CdcStreamScan] CDC stream scan rescheduled: change queue overflow",
                 {"tabletId", TabletID()});
             Reschedule = true;
@@ -580,7 +585,7 @@ public:
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         const auto& record = Request->Get()->Record;
-        if (Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+        if (Self->DatabaseReadOnly.GetStage() >= NKikimrTxDataShard::TDatabaseReadOnlyState::DRAIN_CDC) {
             Response = MakeResponse(ctx, NKikimrTxDataShard::TEvCdcStreamScanResponse::BAD_REQUEST,
                 "Database is frozen for CDC scan generation");
             return true;

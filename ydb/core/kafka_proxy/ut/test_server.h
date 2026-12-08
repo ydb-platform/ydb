@@ -50,6 +50,7 @@ struct TTestServerSettings {
     TString AuthRefreshTime;
     ui32 ACLRetryTimeoutSec = 0;
     bool EnableMtls = false;
+    bool EnableAlterDatabase = false;
 };
 
 template <class TKikimr, bool secure>

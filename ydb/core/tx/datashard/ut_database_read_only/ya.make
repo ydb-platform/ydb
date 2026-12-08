@@ -28,7 +28,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
-    datashard_ut_database_freeze.cpp
+    datashard_ut_database_read_only.cpp
 )
 
 END()

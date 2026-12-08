@@ -209,7 +209,9 @@ private:
                 {"actorId", subscriber},
             );
 
-            SideEffects.Send(subscriber, new TEvSchemeShard::TEvNotifyTxCompletionResult(ui64(txId)), ui64(txId));
+            auto reply = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(ui64(txId));
+            Self->FillDatabaseReadOnlyResult(ui64(txId), reply->Record);
+            SideEffects.Send(subscriber, reply.Release(), ui64(txId));
         }
     }
 

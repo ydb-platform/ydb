@@ -46,6 +46,7 @@ namespace NKafka {
             Send(ev->Get()->ConnectionId, new TEvKafka::TEvResponse(ev->Get()->CorrelationId, response, EKafkaErrors::POLICY_VIOLATION));
             return;
         }
+        // Offsets are staged here; PQ enforces READ_ONLY at EndTxn(commit).
         HandleTransactionalRequest<TTxnOffsetCommitResponseData>(ev, ctx);
     };
 

@@ -16,6 +16,7 @@
 
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/api/grpc/draft/ydb_datastreams_v1.grpc.pb.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -6745,4 +6746,153 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
             UNIT_ASSERT_VALUES_EQUAL(getCounterValue("unknown", "api.kafka.produce.total_messages"), 1);
         }
     } // Y_UNIT_TEST(ProduceScenario)
+
+    Y_UNIT_TEST_TWIN(ReadOnlyPreservesLazyKafkaGroupInitializationAndHeartbeats, serverlessMetadata) {
+        TInsecureTestServer server(TTestServerSettings{.KafkaApiMode = "2", .EnableAlterDatabase = true});
+        server.KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableKafkaServerlessTransactions(serverlessMetadata);
+        NYdb::NTopic::TTopicClient topics(*server.Driver);
+        TString topic = "/Root/ReadOnlyGroups";
+        TString group = "readonly-reader";
+        CreateTopic(topics, topic, 1, {group});
+        TKafkaTestClient client(server.Port);
+        client.PlainAuthenticateToKafka();
+        const auto written = client.Produce({topic, 0}, {{"key", "value"}});
+        UNIT_ASSERT_VALUES_EQUAL(written->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        NYdb::NQuery::TQueryClient query(*server.Driver);
+        const auto readonly = query.ExecuteQuery("ALTER DATABASE `/Root` SET (READ_ONLY = TRUE)",
+            NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+        UNIT_ASSERT_C(readonly.IsSuccess(), readonly.GetIssues().ToString());
+        std::vector<TString> paths{topic};
+        TString protocol = "roundrobin";
+        auto joined = client.JoinAndSyncGroupAndWaitPartitions(paths, group, 1, protocol);
+        const auto heartbeat = client.Heartbeat(joined.MemberId, joined.GenerationId, group);
+        UNIT_ASSERT_VALUES_EQUAL(heartbeat->ErrorCode, EKafkaErrors::NONE_ERROR);
+        const auto fetched = client.Fetch({{topic, {0}}});
+        UNIT_ASSERT_VALUES_EQUAL(fetched->Responses[0].Partitions[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        const auto denied = client.Produce({topic, 0}, {{"key", "denied"}});
+        UNIT_ASSERT_VALUES_EQUAL(denied->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        const auto ddl = query.ExecuteQuery("CREATE TABLE `/Root/Forbidden` (Key Uint64, PRIMARY KEY(Key))",
+            NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(ddl.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(DataReadOnlyKafkaProduceOffsetCommitAndThaw) {
+        TInsecureTestServer server(TTestServerSettings{.KafkaApiMode = "2", .EnableAlterDatabase = true});
+        NYdb::NTopic::TTopicClient topics(*server.Driver);
+        TString topic = "/Root/ReadOnlyTopic";
+        CreateTopic(topics, topic, 2, {"reader"});
+        TKafkaTestClient client(server.Port);
+        client.PlainAuthenticateToKafka();
+        for (ui32 partition : {0u, 1u}) {
+            const auto before = client.Produce({topic, partition}, {{"key", "one"}, {"key", "two"}});
+            UNIT_ASSERT_VALUES_EQUAL(before->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        }
+        NYdb::NQuery::TQueryClient queries(*server.Driver);
+        auto alter = [&](bool readOnly) {
+            const auto result = queries.ExecuteQuery(TStringBuilder()
+                << "ALTER DATABASE `/Root` SET (READ_ONLY = " << (readOnly ? "TRUE" : "FALSE") << ")",
+                NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        alter(true);
+        for (ui32 partition : {0u, 1u}) {
+            const auto rejected = client.Produce({topic, partition}, {{"key", "rejected"}});
+            UNIT_ASSERT_VALUES_EQUAL(rejected->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        }
+        const std::unordered_map<TString, std::vector<NKafka::TEvKafka::PartitionConsumerOffset>> offsets{
+            {topic, {{0, 1, "metadata"}, {1, 1, "metadata"}}}};
+        const auto commit = client.OffsetCommit("reader", offsets);
+        for (const auto& partition : commit->Topics[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::POLICY_VIOLATION);
+        }
+        const auto fetch = client.Fetch({{topic, {0, 1}}});
+        UNIT_ASSERT_VALUES_EQUAL(fetch->ErrorCode, EKafkaErrors::NONE_ERROR);
+        for (const auto& partition : fetch->Responses[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::NONE_ERROR);
+            UNIT_ASSERT(partition.Records.has_value());
+        }
+        alter(false);
+        const auto after = client.Produce({topic, 0}, {{"key", "after"}});
+        UNIT_ASSERT_VALUES_EQUAL(after->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        const auto committed = client.OffsetCommit("reader", offsets);
+        for (const auto& partition : committed->Topics[0].Partitions) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::NONE_ERROR);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(DataReadOnlyKafkaTransactionalOffsetCommitAndThaw, stageBeforeReadOnly) {
+        TInsecureTestServer server(TTestServerSettings{.KafkaApiMode = "2", .EnableAlterDatabase = true});
+        NYdb::NTopic::TTopicClient topics(*server.Driver);
+        TString topic = "/Root/ReadOnlyTransactionalOffsets";
+        TString consumer = "reader";
+        CreateTopic(topics, topic, 2, {consumer});
+        TKafkaTestClient client(server.Port);
+        client.PlainAuthenticateToKafka();
+        for (ui32 partition : {0u, 1u}) {
+            const auto produced = client.Produce({topic, partition}, {{"key", "one"}, {"key", "two"}});
+            UNIT_ASSERT_VALUES_EQUAL(produced->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR);
+        }
+        std::vector<TString> subscription{topic};
+        TString protocol = "range";
+        const auto membership = client.JoinAndSyncGroupAndWaitPartitions(subscription, consumer, 2, protocol, 2);
+        const auto transactionTimeout = server.KikimrServer->GetRuntime()->GetAppData().KafkaProxyConfig.GetTransactionTimeoutMs();
+        auto initialize = [&](const TString& transaction) {
+            const auto result = client.InitProducerId(transaction, transactionTimeout);
+            UNIT_ASSERT_VALUES_EQUAL(result->ErrorCode, EKafkaErrors::NONE_ERROR);
+            return TProducerInstanceId(result->ProducerId, result->ProducerEpoch);
+        };
+        auto stage = [&](const TString& transaction, const TProducerInstanceId& producer, ui64 offset) {
+            const auto added = client.AddOffsetsToTxn(transaction, producer, consumer);
+            UNIT_ASSERT_VALUES_EQUAL(added->ErrorCode, EKafkaErrors::NONE_ERROR);
+            // TxnOffsetCommit only stages offsets; EndTxn persists them at PQ.
+            const auto result = client.TxnOffsetCommit(transaction, producer, consumer, membership.GenerationId,
+                {{topic, {{0, offset}, {1, offset}}}});
+            UNIT_ASSERT_VALUES_EQUAL(result->Topics.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Topics[0].Partitions.size(), 2);
+            for (const auto& partition : result->Topics[0].Partitions) {
+                UNIT_ASSERT_VALUES_EQUAL(partition.ErrorCode, EKafkaErrors::NONE_ERROR);
+            }
+        };
+        auto assertOffsets = [&](i64 offset) {
+            for (i32 partition : {0, 1}) {
+                UNIT_ASSERT_VALUES_EQUAL(FetchCommittedOffset(client, consumer, topic, partition), offset);
+            }
+        };
+        NYdb::NQuery::TQueryClient queries(*server.Driver);
+        auto alter = [&](bool readOnly) {
+            const auto result = queries.ExecuteQuery(TStringBuilder()
+                << "ALTER DATABASE `/Root` SET (READ_ONLY = " << (readOnly ? "TRUE" : "FALSE") << ")",
+                NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        // Prove the consumer generation and transaction setup can commit before the fence.
+        const TString warmup = "read-only-offsets-warmup";
+        const auto warmupProducer = initialize(warmup);
+        stage(warmup, warmupProducer, 1);
+        UNIT_ASSERT_VALUES_EQUAL(client.EndTxn(warmup, warmupProducer, true)->ErrorCode, EKafkaErrors::NONE_ERROR);
+        assertOffsets(1);
+
+        const TString transaction = "read-only-offsets-transaction";
+        const auto producer = initialize(transaction);
+        if (stageBeforeReadOnly) {
+            stage(transaction, producer, 2);
+        }
+        alter(true);
+        if (!stageBeforeReadOnly) {
+            stage(transaction, producer, 2);
+        }
+        const auto rejected = client.EndTxn(transaction, producer, true);
+        // PQ rejects prepare with ABORTED; the Kafka transaction actor maps it to PRODUCER_FENCED.
+        UNIT_ASSERT_VALUES_EQUAL(rejected->ErrorCode, EKafkaErrors::PRODUCER_FENCED);
+        assertOffsets(1);
+
+        alter(false);
+        const auto afterThaw = initialize(transaction);
+        stage(transaction, afterThaw, 2);
+        UNIT_ASSERT_VALUES_EQUAL(client.EndTxn(transaction, afterThaw, true)->ErrorCode, EKafkaErrors::NONE_ERROR);
+        assertOffsets(2);
+    }
 } // Y_UNIT_TEST_SUITE(KafkaProtocol)

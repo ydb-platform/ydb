@@ -101,6 +101,7 @@ SRCS(
     tx_processing.h
     user_registry.h
     wilson_tracing_control.cpp
+    metadata.cpp
 )
 
 PEERDIR(

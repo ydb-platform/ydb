@@ -70,7 +70,7 @@ public:
         }
 
         auto subDomainPathId = domainPath.GetPathIdForDomain();
-        if (Self->IsDatabaseFreezeBlocking(subDomainPathId) && !IsImportContinuation(request, subDomainPathId)) {
+        if (Self->IsDatabaseReadOnlyBlocking(subDomainPathId) && !IsImportContinuation(request, subDomainPathId)) {
             return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for index builds");
         }
         auto subDomainInfo = domainPath.DomainInfo();
@@ -418,8 +418,8 @@ private:
         if (!request.GetInternal() || !request.GetSettings().has_index()) {
             return false;
         }
-        const auto freeze = Self->DatabaseFreezeStates.find(domainId);
-        if (freeze == Self->DatabaseFreezeStates.end() || freeze->second.GetParticipantsFixed()) {
+        const auto freeze = Self->DatabaseReadOnlyStates.find(domainId);
+        if (freeze == Self->DatabaseReadOnlyStates.end() || freeze->second.GetParticipantsFixed()) {
             return false;
         }
         const auto importTx = Self->TxIdToImport.find(TTxId(request.GetTxId()));

@@ -12,6 +12,7 @@
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
 
@@ -5853,6 +5854,71 @@ Y_UNIT_TEST_F(Comprehensive_Test_Set_For_Complete_CollectTransactions_Testing, T
     EnsureTransactionPlanned(106);    // tx 106: 1/3 партиций записали -> PLANNED
 }
 
+Y_UNIT_TEST(ReadOnlyModeTransactionRecoversWithoutPartitionSubtransactions) {
+    for (auto state : {NKikimrPQ::TTransaction::PREPARED, NKikimrPQ::TTransaction::CALCULATED,
+            NKikimrPQ::TTransaction::EXECUTED}) {
+        NKikimrPQ::TTransaction transaction;
+        transaction.SetKind(NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY);
+        transaction.SetState(state);
+        transaction.SetTxId(123);
+        transaction.MutableDatabaseReadOnly()->SetVersion(7);
+        transaction.MutableDatabaseReadOnly()->SetReadOnly(true);
+        NKikimrClient::TKeyValueResponse::TReadRangeResult range;
+        range.SetStatus(NKikimrProto::OK);
+        auto* pair = range.AddPair();
+        pair->SetKey(GetTxKey(123));
+        pair->SetValue(transaction.SerializeAsString());
+        const auto restored = CollectTransactions({range});
+        UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.at(123).GetDatabaseReadOnly().GetVersion(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(restored.at(123).GetState(), state == NKikimrPQ::TTransaction::CALCULATED
+            ? NKikimrPQ::TTransaction::PLANNED : state);
+    }
+}
+
+Y_UNIT_TEST_TWIN(ReadOnlyModeRestoresPlanOnlyFromMatchingDurableMode, readOnly) {
+    NKikimrPQ::TTransaction transaction;
+    transaction.SetKind(NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY);
+    transaction.SetState(NKikimrPQ::TTransaction::PREPARED);
+    transaction.SetTxId(123);
+    auto& proposed = *transaction.MutableDatabaseReadOnly();
+    proposed.SetVersion(7);
+    proposed.SetReadOnly(readOnly);
+    proposed.SetSchemeShardId(100);
+    proposed.SetDomainPathId(1);
+    proposed.SetDatabasePath("/Root/PQ");
+    NKikimrClient::TKeyValueResponse::TReadRangeResult range;
+    range.SetStatus(NKikimrProto::OK);
+    auto* pair = range.AddPair();
+    pair->SetKey(GetTxKey(123));
+    pair->SetValue(transaction.SerializeAsString());
+    auto durable = proposed;
+    durable.SetModeTxId(123);
+    durable.SetModeStep(789);
+    const auto recovered = CollectTransactions({range}, durable);
+    UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetState(), NKikimrPQ::TTransaction::PLANNED);
+    UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetStep(), 789);
+    UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetDatabaseReadOnly().GetReadOnly(), readOnly);
+    // A previous transition or a record without a committed plan must not
+    // turn an unrelated prepared request into a committed mode change.
+    for (ui32 mismatch = 0; mismatch < 9; ++mismatch) {
+        auto other = durable;
+        switch (mismatch) {
+        case 0: other.SetModeTxId(124); break;
+        case 1: other.SetVersion(6); break;
+        case 2: other.SetReadOnly(!readOnly); break;
+        case 3: other.SetSchemeShardId(101); break;
+        case 4: other.SetDomainPathId(2); break;
+        case 5: other.SetDatabasePath("/Root/Other"); break;
+        case 6: other.ClearModeStep(); break;
+        case 7: other.SetModeStep(Max<ui64>()); break;
+        case 8: other.SetModeStep(0); break;
+        }
+        const auto unchanged = CollectTransactions({range}, other);
+        UNIT_ASSERT_VALUES_EQUAL_C(unchanged.at(123).GetState(), NKikimrPQ::TTransaction::PREPARED, mismatch);
+        UNIT_ASSERT_C(!unchanged.at(123).HasStep(), mismatch);
+    }
+}
 }
 
 }

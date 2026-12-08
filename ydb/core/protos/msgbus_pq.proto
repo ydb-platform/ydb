@@ -134,6 +134,10 @@ message TPersQueuePartitionRequest {
         repeated bytes SourceId = 2; //list of sourceIds to request
     }
 
+    // Set only by the internal CDC partition writer, never from a public request.
+    optional bool FromCdc = 100;
+    optional bool KafkaApi = 101;
+
     message TCmdGetOwnership { // get write ownership for partition
         optional string Owner = 1 [default = "default"];
         optional bool Force = 2 [ default = true];

@@ -213,6 +213,7 @@ struct TPartitionWriterOpts {
     };
 
     bool CheckState = false;
+    bool FromCdc = false;
     bool AutoRegister = false;
     bool UseDeduplication = true;
     bool TrackProducerId = true;
@@ -240,6 +241,7 @@ struct TPartitionWriterOpts {
 
     bool CheckRequestUnits() const { return RlCtx; }
 
+    TPartitionWriterOpts& WithFromCdc(bool value) { FromCdc = value; return *this; }
     TPartitionWriterOpts& WithCheckState(bool value) { CheckState = value; return *this; }
     TPartitionWriterOpts& WithAutoRegister(bool value) { AutoRegister = value; return *this; }
     TPartitionWriterOpts& WithDeduplication(bool value) { UseDeduplication = value; return *this; }

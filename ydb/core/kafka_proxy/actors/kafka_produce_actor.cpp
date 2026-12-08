@@ -952,7 +952,11 @@ void TKafkaProduceActor::SendResults(const TActorContext& ctx) {
                             {"fromWriter", static_cast<int>(msg->Record.GetErrorCode())});
                         SendMetrics(TStringBuilder() << topicData.Name, recordsCount, "failed_messages", ctx);
 
-                        if (msg->Record.GetErrorCode() == NPersQueue::NErrorCode::KAFKA_INVALID_PRODUCER_EPOCH) {
+                        if (msg->Record.GetErrorCode() == NPersQueue::NErrorCode::PRECONDITION_FAILED) {
+                            partitionResponse.ErrorCode = EKafkaErrors::POLICY_VIOLATION;
+                            metricsErrorCode = EKafkaErrors::POLICY_VIOLATION;
+                            partitionResponse.ErrorMessage = msg->Record.GetErrorReason();
+                        } else if (msg->Record.GetErrorCode() == NPersQueue::NErrorCode::KAFKA_INVALID_PRODUCER_EPOCH) {
                             partitionResponse.ErrorCode = EKafkaErrors::INVALID_PRODUCER_EPOCH;
                             metricsErrorCode = EKafkaErrors::INVALID_PRODUCER_EPOCH;
                             partitionResponse.ErrorMessage = msg->Record.GetErrorReason();

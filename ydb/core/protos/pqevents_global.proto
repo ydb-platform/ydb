@@ -208,6 +208,7 @@ message TEvProposeTransaction {
     oneof TxBody {
         TDataTransaction Data = 3;
         TConfigTransaction Config = 4;
+        TDatabaseReadOnly DatabaseReadOnly = 6;
     }
     optional NActorsProto.TActorId SupportivePartitionActor = 5;
 };
@@ -333,4 +334,17 @@ message TEvReplicationData {
     optional uint64 PartitionSessionId = 6;
     reserved 7;
     reserved "PipeClient";
+}
+
+// Completion of an owning SchemeShard database transition, independent of
+// the topic configuration version.
+message TDatabaseReadOnlyResult {
+    optional uint64 TabletId = 1;
+    optional uint64 Version = 2;
+    optional bool ReadOnly = 3;
+    optional bool Ready = 4;
+    optional uint32 Status = 5; // Ydb.StatusIds.StatusCode
+    optional string Issue = 6;
+    optional bool ModeApplied = 7;
+    optional uint64 TxId = 8;
 }

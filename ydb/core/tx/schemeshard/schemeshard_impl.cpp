@@ -2210,6 +2210,9 @@ TPathElement::EPathState TSchemeShard::CalcPathState(TTxState::ETxType txType, T
         // EPathStateCreate; concurrent-backup exclusion is enforced via
         // BCPathToFullBackup, not path-state.
         return oldState;
+    case TTxState::TxSetDatabaseReadOnly:
+        // Admission is fenced by DatabaseReadOnlyStates, not by PathState.
+        return oldState;
     }
     return oldState;
 }
@@ -2873,12 +2876,21 @@ void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPath
 void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
-    db.Table<Schema::DatabaseFreezes>().Key(pathId.LocalPathId).Delete();
-    DatabaseFreezeStates.erase(pathId);
-    DatabaseFreezeProgress.erase(pathId);
-    if (const auto worker = DatabaseFreezeWorkers.find(pathId); worker != DatabaseFreezeWorkers.end()) {
+    for (auto it = DatabaseReadOnlyHistory.begin(); it != DatabaseReadOnlyHistory.end();) {
+        if (it->first.first == pathId) {
+            db.Table<Schema::DatabaseReadOnlyHistory>().Key(pathId.LocalPathId, it->first.second).Delete();
+            DatabaseReadOnlyResults.erase(it->first.second);
+            DatabaseReadOnlyHistory.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+    db.Table<Schema::DatabaseReadOnlyStates>().Key(pathId.LocalPathId).Delete();
+    DatabaseReadOnlyStates.erase(pathId);
+    DatabaseReadOnlyProgress.erase(pathId);
+    if (const auto worker = DatabaseReadOnlyWorkers.find(pathId); worker != DatabaseReadOnlyWorkers.end()) {
         Send(worker->second, new TEvents::TEvPoisonPill);
-        DatabaseFreezeWorkers.erase(worker);
+        DatabaseReadOnlyWorkers.erase(worker);
     }
 
     auto it = SubDomains.find(pathId);
@@ -6063,11 +6075,11 @@ void TSchemeShard::DefaultSignalTabletActive(const TActorContext &ctx) {
 }
 
 void TSchemeShard::Cleanup(const TActorContext &ctx) {
-    for (const auto& [_, worker] : DatabaseFreezeWorkers) {
+    for (const auto& [_, worker] : DatabaseReadOnlyWorkers) {
         ctx.Send(worker, new TEvents::TEvPoisonPill);
     }
-    DatabaseFreezeWorkers.clear();
-    DatabaseFreezeProgress.clear();
+    DatabaseReadOnlyWorkers.clear();
+    DatabaseReadOnlyProgress.clear();
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -6229,8 +6241,9 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
+        HFuncTraced(TEvPersQueue::TEvDatabaseReadOnlyResult, Handle);
+        HFuncTraced(TEvSchemeShard::TEvDatabaseReadOnly, Handle);
+        HFuncTraced(TEvSchemeShard::TEvDatabaseReadOnlyResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -10053,6 +10066,12 @@ void TSchemeShard::RunRootShred() {
     Execute(CreateTxRunShred(), this->ActorContext());
 }
 
+void TSchemeShard::Handle(TEvPersQueue::TEvDatabaseReadOnlyResult::TPtr& ev, const TActorContext& ctx) {
+    const auto txId = TTxId(ev->Get()->Record.GetTxId());
+    if (Operations.contains(txId)) {
+        Execute(CreateTxOperationReply(TOperationId(txId, 0), ev), ctx);
+    }
+}
 } // namespace NSchemeShard
 } // namespace NKikimr
 

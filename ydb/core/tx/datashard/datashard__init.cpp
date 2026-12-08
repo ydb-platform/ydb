@@ -61,10 +61,11 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
 
     try {
         Self->State = TShardState::Unknown;
-        Self->DatabaseFreeze.Clear();
-        Self->DatabaseFreeze.SetStage(NKikimrTxDataShard::TDatabaseFreezeState::OPEN);
-        Self->DatabaseFreezeAcceptedTxIds.clear();
-        Self->DatabaseFreezeLocalWrites = 0;
+        Self->DatabaseReadOnly.Clear();
+        Self->DatabaseReadOnly.SetStage(NKikimrTxDataShard::TDatabaseReadOnlyState::OPEN);
+        Self->DatabaseReadOnlyAcceptedTxIds.clear();
+        Self->DatabaseReadOnlyCancellationPending = 0;
+        Self->DatabaseReadOnlyLocalWrites = 0;
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -372,14 +373,14 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     LOAD_SYS_UI64(db, Schema::Sys_State, Self->State);
     {
         TString data;
-        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseFreeze, data);
+        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseReadOnly, data);
         if (data) {
-            Y_ENSURE(Self->DatabaseFreeze.ParseFromString(data),
-                "Cannot parse Sys_DatabaseFreeze"
+            Y_ENSURE(Self->DatabaseReadOnly.ParseFromString(data),
+                "Cannot parse Sys_DatabaseReadOnly"
                 << ": tabletId# " << Self->TabletID()
                 << " bytes# " << data.size());
-            for (const auto txId : Self->DatabaseFreeze.GetAcceptedTxIds()) {
-                Self->DatabaseFreezeAcceptedTxIds.insert(txId);
+            for (const auto txId : Self->DatabaseReadOnly.GetAcceptedTxIds()) {
+                Self->DatabaseReadOnlyAcceptedTxIds.insert(txId);
             }
         }
     }

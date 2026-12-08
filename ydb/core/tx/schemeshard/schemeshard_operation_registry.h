@@ -143,6 +143,7 @@ TSchemeOperationFactory MakeDropSecret;
 TSchemeOperationFactory MakeCreateStreamingQuery;
 TSchemeOperationFactory MakeDropStreamingQuery;
 TSchemeOperationFactory MakeAlterStreamingQuery;
+TSchemeOperationFactory MakeSetDatabaseReadOnly;
 TSchemeOperationFactory MakeTruncateTable;
 TSchemeOperationFactory MakeCreateTestShardSet;
 TSchemeOperationFactory MakeDropTestShardSet;
@@ -310,6 +311,7 @@ inline constexpr TSchemeOperationInfo SchemeOperations[] = {
     {NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, &NOperationFactories::MakeCreateStreamingQuery},
     {NKikimrSchemeOp::ESchemeOpDropStreamingQuery, &NOperationFactories::MakeDropStreamingQuery},
     {NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, &NOperationFactories::MakeAlterStreamingQuery},
+    {NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly, &NOperationFactories::MakeSetDatabaseReadOnly},
     {NKikimrSchemeOp::ESchemeOpTruncateTable, &NOperationFactories::MakeTruncateTable},
     {NKikimrSchemeOp::ESchemeOpCreateTestShardSet, &NOperationFactories::MakeCreateTestShardSet},
     {NKikimrSchemeOp::ESchemeOpDropTestShardSet, &NOperationFactories::MakeDropTestShardSet},

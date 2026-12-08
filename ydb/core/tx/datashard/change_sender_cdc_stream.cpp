@@ -87,6 +87,7 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
 
     void Init() {
         auto opts = TPartitionWriterOpts()
+            .WithFromCdc(true)
             .WithCheckState(true)
             .WithAutoRegister(true)
             .WithSourceId(SourceId);

@@ -70,7 +70,7 @@ public:
         }
 
         auto subDomainPathId = domainPath.GetPathIdForDomain();
-        if (Self->IsDatabaseFreezeBlocking(subDomainPathId)) {
+        if (Self->IsDatabaseReadOnlyBlocking(subDomainPathId)) {
             return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for schema changes");
         }
         auto subDomainInfo = domainPath.DomainInfo();

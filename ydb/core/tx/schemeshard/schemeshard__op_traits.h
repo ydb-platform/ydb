@@ -33,6 +33,13 @@ template <NKikimrSchemeOp::EOperationType opType>
 struct TSchemeTxTraits : public TSchemeTxTraitsFallback {};
 
 template <>
+struct TSchemeTxTraits<NKikimrSchemeOp::EOperationType::ESchemeOpSetDatabaseReadOnly>
+    : public TSchemeTxTraitsFallback
+{
+    constexpr inline static bool RequiresSinglePartTransaction = true;
+};
+
+template <>
 struct TSchemeTxTraits<NKikimrSchemeOp::EOperationType::ESchemeOpMkDir>
     : public TSchemeTxTraitsFallback
 {

@@ -76,6 +76,7 @@ THolder<TExecutionUnit> CreateDropCdcStreamUnit(TDataShard &dataShard, TPipeline
 THolder<TExecutionUnit> CreateRotateCdcStreamUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreateCheckReadUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreateReadUnit(TDataShard &dataShard, TPipeline &pipeline);
+THolder<TExecutionUnit> CreateSetDatabaseReadOnlyUnit(TDataShard&, TPipeline&);
 THolder<TExecutionUnit> CreateTruncateUnit(TDataShard &dataShard, TPipeline &pipeline);
 
 } // namespace NDataShard

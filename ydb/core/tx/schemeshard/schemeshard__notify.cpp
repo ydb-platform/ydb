@@ -24,6 +24,23 @@ struct TSchemeShard::TTxNotifyCompletion : public TSchemeShard::TRwTxBase {
         Y_UNUSED(ctx);
         auto rawTxId = Ev->Get()->Record.GetTxId();
 
+        if (Ev->Get()->Record.GetRequireResult()) {
+            auto reply = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(rawTxId);
+            if (!Self->Operations.contains(TTxId(rawTxId))
+                && !Self->Publications.contains(TTxId(rawTxId))
+                && Self->FillDatabaseReadOnlyResult(rawTxId, reply->Record)) {
+                Result = reply.Release();
+                return;
+            }
+            if (!Self->Operations.contains(TTxId(rawTxId))
+                && !Self->Publications.contains(TTxId(rawTxId))) {
+                reply->Record.SetStatus(Ydb::StatusIds::NOT_FOUND);
+                reply->Record.SetIssue("READ_ONLY operation result is unavailable or has expired");
+                Result = reply.Release();
+                return;
+            }
+        }
+
         if (Self->Operations.contains(TTxId(rawTxId))) {
             auto txId = TTxId(rawTxId);
             YDB_LOG_DEBUG_CTX(ctx, "NotifyTxCompletion: operation in-flight",
@@ -37,7 +54,9 @@ struct TSchemeShard::TTxNotifyCompletion : public TSchemeShard::TRwTxBase {
                     {"txId", txId},
                     {"schemeshard", Self->TabletID()},
                 );
-                Result = new TEvSchemeShard::TEvNotifyTxCompletionResult(ui64(txId));
+                auto reply = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletionResult>(ui64(txId));
+                Self->FillDatabaseReadOnlyResult(ui64(txId), reply->Record);
+                Result = reply.Release();
                 return;
             }
 

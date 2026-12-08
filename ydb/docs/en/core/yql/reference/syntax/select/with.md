@@ -4,7 +4,7 @@ It's set after the data source in `FROM` and is used for additional hints for ta
 
 {% if backend_name == "YDB" %}
 
-In {{ backend_name }}, the available `WITH` parameters depend on the data source type. Format and schema parameters apply when reading external files and topic messages. They do not change the schema of a row-oriented or column-oriented table: use [ALTER TABLE](../alter_table/index.md) for that.
+In {{ backend_name }}, the available `WITH` parameters depend on the data source type. Format and schema parameters apply when reading external data sources. They do not change the schema of a row-oriented or column-oriented table: use [ALTER TABLE](../alter_table/index.md) for that.
 
 {% else %}
 

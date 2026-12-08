@@ -10,7 +10,7 @@ The `Ip::Ipv4FromUint32` and `Ip::Ipv4ToUint32` functions are available since ve
 * `Ip::Ipv4FromUint32(Uint32{Flags:AutoMap}) -> String` - From a Uint32 to a binary representation. Integer `A << 24 | B << 16 | C << 8 | D` corresponds to address `A.B.C.D`.
 * `Ip::SubnetFromString(String{Flags:AutoMap}) -> String?` - From a human-readable representation of subnet to a binary representation.
 * `Ip::ToString(String{Flags:AutoMap}) -> String` - From a binary representation to a human-readable representation.
-* `Ip::Ipv4ToUint32(String{Flags:AutoMap}) -> Uint32?` - From a binary representation of IPv4 to a Uint32. Address `A.B.C.D` corresponds to integer `A << 24 | B << 16 | C << 8 | D`. IPv6 is not supported.
+* `Ip::Ipv4ToUint32(String{Flags:AutoMap}) -> Uint32?` - From a binary representation of IPv4 to a Uint32. Address `A.B.C.D` corresponds to integer `A << 24 | B << 16 | C << 8 | D`. IPv6 is not supported. A valid binary IPv6 address returns `NULL`; an input whose length is neither 4 nor 16 bytes fails the query. For a textual address, use `Ip::Ipv4ToUint32(Ip::FromString(value))`: a text parsing failure produces `NULL`.
 * `Ip::SubnetToString(String{Flags:AutoMap}) -> String` - From a binary representation of subnet to a human-readable representation.
 * `Ip::IsIPv4(String?) -> Bool`
 * `Ip::IsIPv6(String?) -> Bool`

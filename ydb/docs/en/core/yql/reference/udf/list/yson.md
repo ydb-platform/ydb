@@ -238,6 +238,8 @@ In most cases, instead of multiple `Yson::Lookup` functions, consider converting
 
 {% endnote %}
 
+With the default conversion options, when replacing `Lookup` with `ConvertTo`, declare potentially missing struct fields as optional: converting `'{a=1}'y` to `Struct<a:Int64,b:Int64?>` produces `NULL` for `b`, whereas required `b:Int64` causes an error.
+
 ## Yson::YPath {#ysonypath}
 
 ```yql

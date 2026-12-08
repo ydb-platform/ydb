@@ -130,12 +130,14 @@ public:
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 
         auto replication = Self->GetSingle();
         if (!replication) {
             YDB_LOG_ERROR_CTX(ctx, "Ambiguous replication instance");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 

@@ -4,6 +4,7 @@
 
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -64,7 +65,7 @@ private:
     struct TGauge {
         std::shared_ptr<NMetrics::IGauge> Instrument;
         std::optional<std::int64_t> Published; // nullopt: no value is known to be in the registry
-        bool Sent = false; // a Set was called, so the series may have a point
+        bool Sent = false; // a Set was called after the series was claimed, so the series may have a point
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
 
@@ -91,7 +92,7 @@ private:
     const std::shared_ptr<TOldest> Oldest_ = std::make_shared<TOldest>(TClock::time_point::max());
 
     // Export thread only.
-    std::uint64_t SeriesClaim = 0; // taken by the first Set
+    const std::uint64_t SeriesGeneration; // taken at creation: readers that write the same series are ordered by it
     TGauge CountGauge_;
     TGauge CreditGauge_;
     std::shared_ptr<NMetrics::IObservableGauge> AgeGauge_;
@@ -204,7 +205,7 @@ void ReleaseDataEvent(const TEventInfo& info, const TRelease& release) {
 }
 
 // GetEvent and GetEvents, after the events queue lock is released. Every partition stream of one events queue
-// belongs to the same session, so the first event that has one leads to the reader state.
+// belongs to the same session, so any stream that has a metrics topic leads to the reader state.
 template <class TEventInfo, class TAccumulator>
 void ReleaseLocalBuffer(const std::optional<TEventInfo>& info, const TAccumulator& accumulator) noexcept {
     if (info) {
@@ -215,9 +216,11 @@ void ReleaseLocalBuffer(const std::optional<TEventInfo>& info, const TAccumulato
 
 template <class TEventInfo, class TAccumulator>
 void ReleaseLocalBuffer(const std::vector<TEventInfo>& infos, const TAccumulator& accumulator) noexcept {
-    // Only the session-closed event, which is always last, has no partition stream.
-    if (!infos.empty()) {
-        ReleaseLocalBufferOf(infos.front().PartitionStream, accumulator, [&infos](const auto& release) {
+    // The first such stream: the topic of another may have failed to build, and the session-closed event has no stream.
+    const auto owner = std::find_if(infos.begin(), infos.end(),
+        [](const TEventInfo& info) { return info.PartitionStream && info.PartitionStream->GetMetricsTopic(); });
+    if (owner != infos.end()) {
+        ReleaseLocalBufferOf(owner->PartitionStream, accumulator, [&infos](const auto& release) {
             for (const auto& info : infos) {
                 ReleaseDataEvent(info, release);
             }

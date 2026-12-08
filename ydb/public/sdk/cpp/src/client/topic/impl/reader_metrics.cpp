@@ -191,7 +191,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
         delete state; // the driver is stopping: this reader has no metrics
         return nullptr;
     }
-    state->GetBufferMetrics().MarkDirty(); // the first pass gives the buffer series their zero point
+    state->GetBufferMetrics().MarkDirty(); // schedules a first snapshot of the buffer series, whatever they hold by then
     // If the control block cannot be allocated, shared_ptr calls the deleter, which retires the state.
     return std::shared_ptr<TReaderMetrics>(state, [](TReaderMetrics* self) {
         if (!self->Retire()) {

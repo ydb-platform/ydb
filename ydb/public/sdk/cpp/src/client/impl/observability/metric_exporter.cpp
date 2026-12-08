@@ -2,6 +2,7 @@
 
 #include <util/system/thread.h>
 
+#include <string>
 #include <utility>
 
 namespace NYdb::inline Dev::NObservability {
@@ -93,22 +94,26 @@ void TMetricExporter::Stop() noexcept {
     }
 }
 
-std::uint64_t TMetricExporter::ClaimSeries(const NMetrics::TLabels& labels) {
+bool TMetricExporter::ClaimSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) {
     std::lock_guard guard(SeriesLock);
-    SeriesOwners.insert_or_assign(labels, ++LastClaim);
-    return LastClaim;
+    auto series = SeriesWriters.find(name);
+    if (series == SeriesWriters.end()) {
+        series = SeriesWriters.try_emplace(std::string(name)).first;
+    }
+    auto& writer = series->second.try_emplace(labels, generation).first->second;
+    if (writer > generation) {
+        return false;
+    }
+    writer = generation;
+    return true;
 }
 
-bool TMetricExporter::OwnsSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
+void TMetricExporter::ReleaseSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
     std::lock_guard guard(SeriesLock);
-    const auto owner = SeriesOwners.find(labels);
-    return owner == SeriesOwners.end() || owner->second == generation;
-}
-
-void TMetricExporter::ReleaseSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
-    std::lock_guard guard(SeriesLock);
-    if (const auto owner = SeriesOwners.find(labels); owner != SeriesOwners.end() && owner->second == generation) {
-        SeriesOwners.erase(owner);
+    if (const auto series = SeriesWriters.find(name); series != SeriesWriters.end()) {
+        if (const auto writer = series->second.find(labels); writer != series->second.end() && writer->second == generation) {
+            series->second.erase(writer);
+        }
     }
 }
 

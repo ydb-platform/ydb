@@ -98,6 +98,9 @@ public:
     std::shared_ptr<NMetrics::IGauge> Gauge(
         const std::string& name, const NMetrics::TLabels& labels, const std::string&, const std::string&) override
     {
+        if (OnGaugeRequest) {
+            OnGaugeRequest(name);
+        }
         std::lock_guard guard(Log_->Lock);
         ++Log_->Requests[name];
         if (Log_->Refused.contains(name)) {
@@ -132,6 +135,8 @@ public:
 
     // Runs after each Set is logged. Set before the registry is shared.
     std::function<void(const std::string&, double)> OnSet;
+    // Runs first in each Gauge() call: a throw registers nothing. Set before the registry is shared.
+    std::function<void(const std::string&)> OnGaugeRequest;
 
 private:
     const std::shared_ptr<TLog> Log_ = std::make_shared<TLog>();
@@ -514,6 +519,80 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         TReaderMetrics::Create(state.Exporter, registry, labels);
         release.SetValue();
         UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 0; }));
+    }
+
+    Y_UNIT_TEST(SuccessorThatWroteOnlyTheCreditLeavesTheCountToTheOldZero) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto release = NThreading::NewPromise();
+        registry->OnSet = HoldCountSet(entered, release.GetFuture());
+        auto requested = NThreading::NewPromise();
+        auto retired = NThreading::NewPromise();
+        // The second registration of the count is the successor's, in the cycle in which the old state's zero failed.
+        // It fails once the successor is retired, so the successor never sends its count.
+        registry->OnGaugeRequest = [requested, successorRetired = retired.GetFuture(), requests = 0](const std::string& name) mutable {
+            if (name == CountName && ++requests == 2) {
+                requested.SetValue();
+                successorRetired.Wait(Wait);
+                throw std::runtime_error("Gauge failed");
+            }
+        };
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        const int response = 0;
+        state.Metrics->GetBufferMetrics().Receive(&response, 3, TClock::now());
+        state.Exporter->Start();
+        UNIT_ASSERT(entered.GetFuture().Wait(Wait));
+        registry->FailNextSets(CountName, 0, 1);
+        state.Metrics->GetBufferMetrics().Clear();
+        state.Metrics.reset();
+        auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
+        release.SetValue();
+        UNIT_ASSERT(requested.GetFuture().Wait(Wait));
+        successor.reset();
+        retired.SetValue();
+        // The successor still sends its credit in that pass. The old state sends its zero of the count again next cycle.
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 0; }));
+        state.Exporter->Stop();
+
+        const auto credits = registry->Sets(CreditName);
+        UNIT_ASSERT_VALUES_EQUAL(credits.size(), 2u);
+        UNIT_ASSERT(credits[1].Registration != credits[0].Registration && !credits[1].Failed);
+    }
+
+    Y_UNIT_TEST(OldReaderPublishingLateDoesNotOverwriteItsSuccessor) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        // The first two registrations are the old reader's count and credit: its first pass sends neither.
+        registry->OnGaugeRequest = [requests = 0](const std::string&) mutable {
+            if (++requests <= 2) {
+                throw std::runtime_error("Gauge failed");
+            }
+        };
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        const NMetrics::TLabels other{{"reader.name", "other"}};
+        // The old reader's session is gone, but an event that the application keeps holds its state.
+        TReaderState state(registry, labels);
+        const auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
+        auto& buffer = successor->GetBufferMetrics();
+        const int response = 0;
+        buffer.Receive(&response, 5, TClock::now());
+        buffer.StartCreditStream(1);
+        buffer.AdjustCredit(1, 10);
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return Published(*registry, CountName, labels) == 5 && Published(*registry, CreditName, labels) == 10;
+        }));
+        // The old reader registers again in the next cycle, before a reader that receives now.
+        const auto later = TReaderMetrics::Create(state.Exporter, registry, other);
+        const int laterResponse = 0;
+        later->GetBufferMetrics().Receive(&laterResponse, 1, TClock::now());
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, other) == 1; }));
+
+        // The successor, the old reader's second attempt and the later reader registered the count.
+        UNIT_ASSERT_VALUES_EQUAL(registry->Requests(CountName), 3);
+        UNIT_ASSERT(Published(*registry, CountName, labels) == 5);
+        UNIT_ASSERT(Published(*registry, CreditName, labels) == 10);
+        state.Exporter->Stop();
     }
 
     Y_UNIT_TEST(GaugeRegistrationAndItsSetAreChargedSeparately) {

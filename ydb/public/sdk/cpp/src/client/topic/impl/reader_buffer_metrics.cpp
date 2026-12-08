@@ -13,12 +13,19 @@ namespace NObs = NObservability;
 
 TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     : TNode(owner)
+    , SeriesGeneration(owner.GetExporter().NewGeneration())
 {
     Enlist();
 }
 
 TReaderBufferMetrics::~TReaderBufferMetrics() {
-    Owner.GetExporter().ReleaseSeries(Owner.Labels, SeriesClaim);
+    // A series this reader never sent was never claimed by it.
+    if (CountGauge_.Sent) {
+        Owner.GetExporter().ReleaseSeries(NObs::MetricName::kTopicReaderLocalBufferMessages, Owner.Labels, SeriesGeneration);
+    }
+    if (CreditGauge_.Sent) {
+        Owner.GetExporter().ReleaseSeries(NObs::MetricName::kTopicReaderCreditBalanceBytes, Owner.Labels, SeriesGeneration);
+    }
 }
 
 void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt,
@@ -204,11 +211,8 @@ bool TReaderBufferMetrics::Export(size_t& budget, bool final) {
 bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::string_view name,
     std::string_view description, std::string_view unit, size_t& budget, bool final)
 {
-    // A final pass brings a series back to zero; one that was never sent stays absent. Once a successor with the
-    // same labels has published, what is left here would only write over its values.
-    if (gauge.Refused || gauge.Published == value || (final && !gauge.Sent)
-        || (SeriesClaim && !Owner.GetExporter().OwnsSeries(Owner.Labels, SeriesClaim)))
-    {
+    // A final pass brings a series back to zero; one that was never sent stays absent.
+    if (gauge.Refused || gauge.Published == value || (final && !gauge.Sent)) {
         return true;
     }
     if (!gauge.Instrument) {
@@ -230,11 +234,12 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
     if (!budget) {
         return false;
     }
-    --budget;
-    // Claimed by the first Set, not before: a successor that never writes leaves the series to its predecessor's zero.
-    if (!SeriesClaim) {
-        SeriesClaim = Owner.GetExporter().ClaimSeries(Owner.Labels);
+    // Once a reader created later with the same labels has written this series, what is left here would only write
+    // over its values. Claimed by a write, not before: a successor that never writes it leaves it to this zero.
+    if (!Owner.GetExporter().ClaimSeries(name, Owner.Labels, SeriesGeneration)) {
+        return true;
     }
+    --budget;
     // A Set that throws may have written: until one returns, the next pass sends the current value again.
     gauge.Sent = true;
     gauge.Published.reset();

@@ -1099,7 +1099,7 @@ public:
     }
 
     // Starts the partition session and confirms its start event, with `confirmCommitOffset` when given.
-    void StartPartition(i64 id, const std::string& path, i64 committedOffset,
+    TPartitionSession::TPtr StartPartition(i64 id, const std::string& path, i64 committedOffset,
         std::optional<uint64_t> confirmCommitOffset = std::nullopt)
     {
         Ydb::Topic::StreamReadMessage::FromServer response;
@@ -1110,7 +1110,9 @@ public:
         Respond(std::move(response));
         auto event = Events->GetEvent(false);
         UNIT_ASSERT(event);
-        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, confirmCommitOffset);
+        auto& started = std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event);
+        started.Confirm(std::nullopt, confirmCommitOffset);
+        return started.GetPartitionSession();
     }
 
     void RunHandlers() {
@@ -1261,6 +1263,26 @@ void CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(bool rawFirst) {
     UNIT_ASSERT(WaitBuffered(reader, rawFirst ? 10 : 1));
     reader.Executor->StartFuncs({1 - first});
     UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
+// One response holds two messages of partition 1 and two of partition 2. Without metrics for partition 1, as when
+// building its topic ran out of memory, only partition 2 is counted.
+void CheckGetEventsReleasesEveryResponseOfTheCall(bool firstHasMetrics) {
+    TMockedTopicReader reader;
+    const auto first = reader.StartPartition(1, "TestTopic", 0);
+    if (!firstHasMetrics) {
+        static_cast<TPartitionStreamImpl<false>&>(*first).SetMetricsTopic(nullptr);
+    }
+    reader.StartPartition(2, "TestTopic", 0);
+    auto response = TMockedTopicReader::MakeReadResponse({2});
+    auto data = response.read_response().partition_data(0);
+    data.set_partition_session_id(2);
+    *response.mutable_read_response()->add_partition_data() = std::move(data);
+    reader.Respond(std::move(response));
+    UNIT_ASSERT(WaitBuffered(reader, firstHasMetrics ? 4 : 2));
+    // A byte budget of 21 takes both 7-byte messages of partition 1 and one of partition 2, whose response stays alive.
+    UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false, std::nullopt, 21).size(), 2u);
+    UNIT_ASSERT(WaitBuffered(reader, 1));
 }
 
 class TDirectReadSessionImplTestSetup {
@@ -1549,19 +1571,11 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
     }
 
     Y_UNIT_TEST(GetEventsReleasesEveryResponseOfTheCall) {
-        using namespace NTopic::NTests;
-        TMockedTopicReader reader;
-        reader.StartPartition(1, "TestTopic", 0);
-        reader.StartPartition(2, "TestTopic", 0);
-        auto response = TMockedTopicReader::MakeReadResponse({2});
-        auto data = response.read_response().partition_data(0);
-        data.set_partition_session_id(2);
-        *response.mutable_read_response()->add_partition_data() = std::move(data);
-        reader.Respond(std::move(response));
-        UNIT_ASSERT(WaitBuffered(reader, 4));
-        // A byte budget of 21 takes both 7-byte messages of partition 1 and one of partition 2, whose response stays alive.
-        UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false, std::nullopt, 21).size(), 2u);
-        UNIT_ASSERT(WaitBuffered(reader, 1));
+        NTopic::NTests::CheckGetEventsReleasesEveryResponseOfTheCall(true);
+    }
+
+    Y_UNIT_TEST(GetEventsReleasesTheBufferWhenTheFirstStreamHasNoMetrics) {
+        NTopic::NTests::CheckGetEventsReleasesEveryResponseOfTheCall(false);
     }
 
     Y_UNIT_TEST(CompressedKafkaBatchLeavesTheBufferByItsRecordCount) {

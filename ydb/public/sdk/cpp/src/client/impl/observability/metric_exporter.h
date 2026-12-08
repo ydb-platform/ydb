@@ -11,6 +11,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace NYdb::inline Dev::NObservability {
@@ -107,13 +109,15 @@ public:
     // and nothing is exported.
     void Stop() noexcept;
 
-    // Any thread. The series of one label set belong to the source that claimed them last, so a source does not write
-    // over the values a successor on this exporter publishes. Returns the generation of the claim.
-    std::uint64_t ClaimSeries(const NMetrics::TLabels& labels);
-    // True unless a newer claim owns the series.
-    bool OwnsSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
-    // Drops the claim if it is still the newest one.
-    void ReleaseSeries(const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
+    // Any thread. Orders the sources that write one series by the time they are created.
+    std::uint64_t NewGeneration() noexcept {
+        return ++LastGeneration;
+    }
+    // Before a write of `generation` to a series. False when a newer generation has written the series; otherwise
+    // the series is the writer's from now on, so an older source does not write over a successor's values.
+    bool ClaimSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation);
+    // Forgets the series unless a newer generation has written it.
+    void ReleaseSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
 
 private:
     struct TQueue {
@@ -151,9 +155,10 @@ private:
     std::mutex JoinMutex; // serializes Stop() callers around the join
     std::thread Thread;
 
+    std::atomic<std::uint64_t> LastGeneration = 0;
     std::mutex SeriesLock; // leaf
-    std::map<NMetrics::TLabels, std::uint64_t> SeriesOwners; // under SeriesLock: the newest claim per label set
-    std::uint64_t LastClaim = 0; // under SeriesLock
+    // Under SeriesLock: the newest generation that wrote each series, by name and labels.
+    std::map<std::string, std::map<NMetrics::TLabels, std::uint64_t>, std::less<>> SeriesWriters;
 };
 
 } // namespace NYdb::NObservability

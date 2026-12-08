@@ -102,6 +102,7 @@ struct TEvPQProxy {
         EvMoveTopic,
         EvReadingStarted,
         EvReadingFinished,
+        EvDieIfAccountDisabled,
         EvEnd,
     };
 
@@ -336,6 +337,18 @@ struct TEvPQProxy {
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
     };
 
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
+            , ErrorCode(errorCode)
+        { }
+
+        TString Account;
+        TString Reason;
+        NPersQueue::NErrorCode::EErrorCode ErrorCode;
+    };
+
     struct TEvPartitionStatus : public NActors::TEventLocal<TEvPartitionStatus, EvPartitionStatus> {
         TEvPartitionStatus(const NPersQueue::TTopicConverterPtr& topic, const ui32 partition, const ui64 offset,
                            const ui64 endOffset, ui64 writeTimestampEstimateMs, bool init = true)
@@ -415,6 +428,7 @@ private:
             HFunc(TEvTicketParser::TEvAuthorizeTicketResult, Handle);
 
             HFunc(TEvPQProxy::TEvDieCommand, HandlePoison)
+            HFunc(TEvPQProxy::TEvDieIfAccountDisabled, Handle)
             HFunc(TEvPQProxy::TEvWriteInit,  Handle)
             HFunc(TEvPQProxy::TEvWrite, Handle)
             HFunc(TEvPQProxy::TEvDone, Handle)
@@ -462,6 +476,7 @@ private:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext& ctx);
 
     void HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleWakeup(const NActors::TActorContext& ctx);
 
     void CloseSession(const TString& errorReason, const NPersQueue::NErrorCode::EErrorCode errorCode, const NActors::TActorContext& ctx);

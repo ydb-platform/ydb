@@ -101,6 +101,11 @@ void TPQWriteServiceImpl::TSession::DestroyStream(const TString& reason, const N
     Proxy->ReleaseSession(this);
 }
 
+void TPQWriteServiceImpl::TSession::NotifyAccountDisabled(const TString& account) {
+    SendEvent(new TEvPQProxy::TEvDieIfAccountDisabled(
+        account, "account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED));
+}
+
 bool TPQWriteServiceImpl::TSession::IsShuttingDown() const {
     return Proxy->IsShuttingDown();
 }
@@ -230,6 +235,18 @@ void TPQWriteServiceImpl::CheckClusterChange(const TString &localCluster, const 
                 auto jt = it++;
                 jt->second->DestroyStream("cluster disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED);
             }
+        }
+    }
+}
+
+void TPQWriteServiceImpl::CheckAccountChange(const TString& account, const bool enabled) {
+    if (enabled) {
+        return;
+    }
+    with_lock (Lock) {
+        for (auto& [cookie, session] : Sessions) {
+            Y_UNUSED(cookie);
+            session->NotifyAccountDisabled(account);
         }
     }
 }

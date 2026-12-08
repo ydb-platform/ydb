@@ -1,6 +1,7 @@
 #include "kqp_schedulable_task.h"
 
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
+#include <ydb/library/actors/core/actor.h>
 
 namespace NKikimr::NKqp::NScheduler {
 
@@ -17,14 +18,24 @@ TSchedulableTask::~TSchedulableTask() {
     --Query->CpuMaxDemand;
 }
 
-void TSchedulableTask::RegisterForResume(const TActorId& actorId) {
+void TSchedulableTask::RegisterForResume(const NActors::TActorId& actorId) {
     Y_ENSURE(!Iterator);
-    Iterator = Query->AddTask(shared_from_this());
     ActorId = actorId;
+    Iterator = Query->AddTask(shared_from_this());
 }
 
-void TSchedulableTask::Resume() {
-    NActors::TActivationContext::Send(ActorId, GetResumeEvent());
+void TSchedulableTask::RegisterForResume(std::function<void()> resume) {
+    Y_ENSURE(!Iterator && resume);
+    ResumeCallback = std::move(resume);
+    Iterator = Query->AddTask(shared_from_this());
+}
+
+bool TSchedulableTask::TryResume() {
+    if (ResumeCallback) {
+        ResumeCallback();
+        return true;
+    }
+    return NActors::TlsActivationContext && NActors::TActivationContext::Send(ActorId, GetResumeEvent());
 }
 
 bool TSchedulableTask::TryIncreaseUsage() {
@@ -33,18 +44,18 @@ bool TSchedulableTask::TryIncreaseUsage() {
     NHdrf::NDynamic::TTreeElement* poolOrQuery = nullptr;
 
     if (const auto snapshot = Query->GetSnapshot()) {
-        fairShare = snapshot->FairShare;
+        fairShare = snapshot->CpuFairShare;
         poolOrQuery = Query->GetParent();
 
         // Special case for zero max demand and zero fair-share - there are pending tasks but snapshot is not updated yet.
         if (fairShare == 0 && snapshot->CpuMaxDemand == 0) {
             auto prevMaxDemand = snapshot->CpuMaxDemand.fetch_add(1);
             if (prevMaxDemand == 0) {
-                fairShare = Query->AllowMinFairShare;
+                fairShare = Query->GetAllowMinFairShare();
             }
         }
-    } else { // TODO: check directly for the pool snapshot - even if there is no query snapshot yet.
-        fairShare = Query->AllowMinFairShare;
+    } else { // The pool of the query is not in the snapshot yet - see TQuery::InitSnapshot().
+        fairShare = Query->GetAllowMinFairShare();
         poolOrQuery = Query.get();
     }
 
@@ -94,7 +105,7 @@ void TSchedulableTask::DecreaseUsage(TDuration burstUsage, EUsageType usageType)
 size_t TSchedulableTask::GetSpareUsage() const {
     if (const auto snapshot = Query->GetSnapshot()) {
         auto usage = Query->GetParent()->CpuUsage.load(std::memory_order_relaxed);
-        auto fairShare = snapshot->FairShare;
+        auto fairShare = snapshot->CpuFairShare;
         return fairShare >= usage ? (fairShare - usage) : 0;
     }
 

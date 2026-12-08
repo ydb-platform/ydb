@@ -126,6 +126,10 @@ namespace {
             return data.size() == location.Size;
         }
 
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TTestPartPageCollection);
+        }
+
         size_t BackingSize() const noexcept override
         {
             return Part->Store->PageCollectionBytes(Room);
@@ -175,7 +179,7 @@ namespace {
         TCheckResult result;
 
         TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection = new TTestPartPageCollection(part, 0);
-        NTable::TLoader::TLoaderEnv env(new TPageCollection(pageCollection));
+        NTable::TLoader::TLoaderEnv env({ new TPageCollection(pageCollection) }, part->Slots);
         env.ProvidePart(part.Get());
         TKeysLoader loader(part.Get(), &env);
 

@@ -4,14 +4,24 @@
 
 namespace NKikimr::NStorage {
 
+    namespace {
+        bool IsTimedScatterRequest(const NKikimrBlobStorage::TEvNodeConfigScatter& request) {
+            return request.HasCollectConfigs() || request.HasProposeStorageConfig() || request.HasCollectBridgeCapability();
+        }
+    }
+
     void TDistributedConfigKeeper::IssueScatterTask(TScatterTaskOrigin&& origin, TEvScatter&& request,
-            std::span<const TNodeIdentifier> targetedNodes) {
+            std::span<const TNodeIdentifier> targetedNodes, TMonotonic gatherDeadline) {
         ui64 cookie = NextScatterCookie++;
         if (cookie == 0) {
             cookie = NextScatterCookie++;
         }
         if (std::holds_alternative<TActorId>(origin)) {
             Y_ABORT_UNLESS(std::get<TActorId>(origin));
+        }
+        const bool timed = IsTimedScatterRequest(request);
+        if (timed) {
+            request.SetTimeoutUs(Min<ui64>(request.HasTimeoutUs() ? request.GetTimeoutUs() : 20'000'000, 20'000'000));
         }
         YDB_LOG_DEBUG("IssueScatterTask",
             {"marker", "NWDC21"},
@@ -25,6 +35,20 @@ namespace NKikimr::NStorage {
             TActivationContext::Monotonic());
         Y_ABORT_UNLESS(inserted);
         TScatterTask& task = it->second;
+        if (std::holds_alternative<TScatterTaskOriginFsm>(task.Origin) && task.Request.HasProposeStorageConfig()) {
+            CurrentProposition->ScatterCookie = cookie;
+        }
+        if (timed && (!task.Request.GetTimeoutUs() || gatherDeadline <= task.StartTimestamp)) {
+            CheckCompleteScatterTask(it);
+            return;
+        }
+        if (timed) {
+            const ui64 timeoutUs = task.Request.GetTimeoutUs();
+            Schedule(TDuration::MicroSeconds(Min<ui64>(10'000'000, timeoutUs / 2)),
+                     new TEvPrivate::TEvScatterTaskTimeout(cookie, true));
+            Schedule(Min(gatherDeadline, task.GetRequestDeadline()),
+                     new TEvPrivate::TEvScatterTaskTimeout(cookie, false));
+        }
         PrepareScatterTask(cookie, task);
         if (!std::holds_alternative<TScatterTaskOriginTargeted>(task.Origin)) { // issue scatter task downward unless this one is targeted
             for (auto& [nodeId, info] : DirectBoundNodes) {
@@ -40,10 +64,23 @@ namespace NKikimr::NStorage {
         CheckCompleteScatterTask(it);
     }
 
+    void TDistributedConfigKeeper::PrepareScatterTaskRequest(ui64 cookie, const TScatterTask& task,
+            ui32 subtreeHeight, TEvScatter& request) {
+        request.CopyFrom(task.Request);
+        request.SetCookie(cookie);
+        if (IsTimedScatterRequest(task.Request)) {
+            const TMonotonic deadline = task.GetRequestDeadline();
+            const TMonotonic now = TActivationContext::Monotonic();
+            const ui64 remainingUs = now < deadline ? (deadline - now).MicroSeconds() : 0;
+            const ui64 height = ui64(subtreeHeight) + 1;
+            const ui64 localBudgetUs = remainingUs > 10'000'000 ? 10'000'000 : 0;
+            request.SetTimeoutUs(localBudgetUs + (remainingUs - localBudgetUs) * height / (height + 1));
+        }
+    }
+
     void TDistributedConfigKeeper::IssueAddedNodeScatterTask(ui32 nodeId, ui64 cookie, TScatterTask& task) {
         auto ev = std::make_unique<TEvNodeConfigScatter>();
-        ev->Record.CopyFrom(task.Request);
-        ev->Record.SetCookie(cookie);
+        PrepareScatterTaskRequest(cookie, task, 0, ev->Record);
         ev->Record.SetTargeted(true);
         auto interconnectSessionId = SubscribeToPeerNode(nodeId, TActorId());
         auto handle = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, 0);
@@ -72,10 +109,73 @@ namespace NKikimr::NStorage {
         }
     }
 
+    void TDistributedConfigKeeper::ExpireScatterTaskLocalContribution(TScatterTask& task) {
+        task.LocalContributionExpired = true;
+        task.AsyncOperationsPending = 0;
+        if (const ui64 cookie = std::exchange(task.PersistCookie, 0)) {
+            CancelPersistConfig(cookie);
+        }
+        if (const TActorId actorId = std::exchange(task.ConfigReaderActor, {})) {
+            Send(actorId, new TEvents::TEvPoison);
+        }
+        if (const TActorId actorId = std::exchange(task.TargetedPropositionValidationActor, {})) {
+            Send(actorId, new TEvents::TEvPoison);
+        }
+    }
+
+    void TDistributedConfigKeeper::Handle(TEvPrivate::TEvScatterTaskTimeout::TPtr ev) {
+        ExpireScatterTask(ev->Get()->Cookie, ev->Get()->LocalOnly);
+    }
+
+    void TDistributedConfigKeeper::ExpireScatterTask(ui64 cookie, bool localOnly, const NKikimrBridge::TClusterState* failover) {
+        const auto it = ScatterTasks.find(cookie);
+        if (it == ScatterTasks.end()) {
+            return;
+        }
+        TScatterTask& task = it->second;
+        const auto disconnecting = [&](ui32 nodeId) {
+            const auto* pile = failover ? BridgeInfo->GetPileForNode(nodeId) : nullptr;
+            return pile && pile->State != NKikimrBridge::TClusterState::DISCONNECTED &&
+                NBridge::GetPileState(*failover, pile->BridgePileId) == NKikimrBridge::TClusterState::DISCONNECTED;
+        };
+        if (!failover || disconnecting(SelfId().NodeId())) {
+            ExpireScatterTaskLocalContribution(task);
+        }
+        if (!localOnly) {
+            for (auto node = task.PendingNodes.begin(); node != task.PendingNodes.end();) {
+                const ui32 nodeId = *node++;
+                const auto jt = DirectBoundNodes.find(nodeId);
+                if (failover && (!disconnecting(nodeId) || (jt != DirectBoundNodes.end() &&
+                        !std::ranges::all_of(jt->second.BoundNodeIds, disconnecting, &TNodeIdentifier::NodeId)))) {
+                    continue;
+                }
+                task.PendingNodes.erase(nodeId);
+                if (jt != DirectBoundNodes.end()) {
+                    Y_ABORT_UNLESS(jt->second.ScatterTasks.erase(it->first) == 1);
+                    if (!jt->second.ReportedSubtreeHeight) {
+                        jt->second.ExpiredScatterTasks.emplace(it->first, task.GetRequestDeadline());
+                    }
+                } else {
+                    Y_ABORT_UNLESS(AddedNodesScatterTasks.erase({nodeId, it->first}) == 1);
+                    UnsubscribeQueue.insert(nodeId);
+                }
+            }
+        }
+        CheckCompleteScatterTask(it);
+    }
+
     void TDistributedConfigKeeper::IssueScatterTaskForNode(ui32 nodeId, TBoundNode& info, ui64 cookie, TScatterTask& task) {
+        if (!info.ReportedSubtreeHeight && IsTimedScatterRequest(task.Request)
+                && std::ranges::any_of(info.ExpiredScatterTasks, [](const auto& item) {
+                    return item.second <= TActivationContext::Monotonic();
+                })) {
+            return;
+        }
         auto ev = std::make_unique<TEvNodeConfigScatter>();
-        ev->Record.CopyFrom(task.Request);
-        ev->Record.SetCookie(cookie);
+        PrepareScatterTaskRequest(cookie, task, info.GetSubtreeHeight(), ev->Record);
+        if (ev->Record.HasCollectConfigs() && !info.SupportsMetadataOnlyCollect) {
+            ev->Record.MutableCollectConfigs()->SetMetadataOnly(false);
+        }
         SendEvent(nodeId, info, std::move(ev));
         info.ScatterTasks.insert(cookie);
         task.PendingNodes.insert(nodeId);
@@ -139,6 +239,7 @@ namespace NKikimr::NStorage {
             {"binding", binding});
 
         for (auto& [cookie, task] : std::exchange(ScatterTasks, {})) {
+            ExpireScatterTaskLocalContribution(task);
             auto getAborted = [&] {
                 auto ev = std::make_unique<TEvNodeConfigGather>();
                 task.Response.SetAborted(true);
@@ -168,9 +269,13 @@ namespace NKikimr::NStorage {
                     TBoundNode& info = it->second;
                     const size_t n = info.ScatterTasks.erase(cookie);
                     Y_ABORT_UNLESS(n == 1);
+                    if (!info.ReportedSubtreeHeight && IsTimedScatterRequest(task.Request)) {
+                        info.ExpiredScatterTasks.emplace(cookie, TMonotonic::Zero());
+                    }
                 } else {
                     const size_t n = AddedNodesScatterTasks.erase({nodeId, cookie});
                     Y_ABORT_UNLESS(n == 1);
+                    UnsubscribeQueue.insert(nodeId);
                 }
             }
         }
@@ -209,14 +314,22 @@ namespace NKikimr::NStorage {
         const auto it = DirectBoundNodes.find(senderNodeId);
 
         if (it != DirectBoundNodes.end() ? it->second.Expected(*ev) : AddedNodesScatterTasks.erase({senderNodeId, cookie})) {
-            if (const auto jt = ScatterTasks.find(cookie); jt != ScatterTasks.end()) {
+            if (it != DirectBoundNodes.end() && it->second.ExpiredScatterTasks.erase(cookie)) {
+                return;
+            }
+            if (const auto jt = ScatterTasks.find(cookie); jt != ScatterTasks.end() && jt->second.PendingNodes.contains(senderNodeId)) {
                 if (it != DirectBoundNodes.end()) {
                     const size_t n = it->second.ScatterTasks.erase(cookie);
                     Y_ABORT_UNLESS(n == 1);
                 }
 
                 TScatterTask& task = jt->second;
-                record.Swap(&task.CollectedResponses.emplace_back());
+                const bool unexpectedMetadata = record.HasCollectConfigs() && record.GetCollectConfigs().GetMetadataOnly()
+                    && (!task.Request.HasCollectConfigs() || !task.Request.GetCollectConfigs().GetMetadataOnly()
+                        || it == DirectBoundNodes.end() || !it->second.SupportsMetadataOnlyCollect);
+                if (!unexpectedMetadata) {
+                    record.Swap(&task.CollectedResponses.emplace_back());
+                }
                 const size_t m = task.PendingNodes.erase(senderNodeId);
                 Y_ABORT_UNLESS(m == 1);
                 CheckCompleteScatterTask(jt);

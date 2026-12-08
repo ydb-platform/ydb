@@ -27,6 +27,7 @@
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
 #include <util/generic/set.h>
@@ -364,6 +365,8 @@ public:
         }
     }
 
+    bool HasCompleteVDiskState() const;
+
     void MigrateOldInfo(const TLockableItem &old) override;
 
     ui32 NodeId = 0;
@@ -375,6 +378,8 @@ public:
     TSet<ui64> Tablets;
     TSet<TPDiskID> PDisks;
     TSet<TVDiskID> VDisks;
+    TSet<TVDiskID> DonorVDisks;
+    std::optional<TSet<TVDiskID>> WhiteboardVDisks;
     bool HasTenantInfo = false;
     TString Tenant;
     TString PreviousTenant;
@@ -402,6 +407,7 @@ struct TTabletInfo {
     TTabletInfo &operator=(TTabletInfo &&other) = default;
 
     ui64 TabletId = 0;
+    TString NbsDiskId;
     EType Type = TTabletTypes::Unknown;
     EState State = NKikimrWhiteboard::TTabletStateInfo::Created;
     bool Leader = false;
@@ -575,6 +581,9 @@ public:
             case Locked:
                 return "Locked";
                 break;
+            case Disabled:
+                return "Disabled";
+                break;
             case Restart:
                 return "Restart";
                 break;
@@ -595,11 +604,11 @@ public:
         IsDisabled = true;
     }
 
-    RingState CountState(TInstant now, TDuration retryTime, TDuration duration, const TString &requestId) const;
+    RingState CountState(TInstant now, TDuration retryTime, TDuration duration, const TString &requestId,
+                         TDuration restartCooldown) const;
 
     ui32 RingId = 0;
     bool IsDisabled = false;
-    const TDuration Timeout = TDuration::Minutes(2);
 
     TVector<TNodeInfoPtr> Replicas;
 };
@@ -728,7 +737,7 @@ public:
     TOperationLogManager LogManager;
     TOperationLogManager ScheduledLogManager;
 
-    void ApplyActionWithoutLog(const NKikimrCms::TAction &action, i32 priority, const TString &requestId);
+    void ApplyActionWithoutLog(const NKikimrCms::TAction &action, const TNodeLockContext &ctx);
     void ApplyNodeLimits(ui32 clusterLimit, ui32 clusterRatioLimit, ui32 tenantLimit, ui32 tenantRatioLimit);
 
     TClusterInfo() = default;
@@ -744,17 +753,18 @@ public:
     void GenerateSysTabletsNodesCheckers();
     void GenerateClusterNodesCheckers();
 
+    using TStateStorageReplicaRings = TMap<ui32, ui32>;
+
     bool IsStateStorageReplicaNode(ui32 nodeId) const {
-        return StateStorageReplicas.contains(nodeId);
+        return StateStorageNodeToRings.contains(nodeId);
     }
 
     bool IsStateStorageinfoReceived() {
         return StateStorageInfoReceived;
     }
 
-    ui32 GetRingId(ui32 nodeId) {
-        Y_ABORT_UNLESS(IsStateStorageReplicaNode(nodeId));
-        return StateStorageNodeToRingId[nodeId];
+    const TStateStorageReplicaRings* FindStateStorageReplicaRings(ui32 nodeId) const {
+        return StateStorageNodeToRings.FindPtr(nodeId);
     }
 
     void CheckNodeExistenceWithVerify(ui32 nodeId) const {
@@ -952,6 +962,43 @@ public:
         return BSGroups;
     }
 
+    void SetHasDDiskPools(bool value) {
+        HasDDiskPools = value;
+    }
+
+    std::optional<bool> GetHasDDiskPools() const {
+        return HasDDiskPools;
+    }
+
+    void SetSupportsStaticGroupDonorReporting(bool value) {
+        SupportsStaticGroupDonorReporting = value;
+    }
+
+    bool GetSupportsStaticGroupDonorReporting() const {
+        return SupportsStaticGroupDonorReporting;
+    }
+
+    void AddDDiskSlot(const NKikimrBlobStorage::TVSlotId& slot) {
+        DDiskSlots.push_back(slot);
+    }
+
+    const auto& GetDDiskSlots() const {
+        return DDiskSlots;
+    }
+
+    void SetDDiskPoolName(ui32 nodeId, ui32 pdiskId, ui32 slotId, const TString& name) {
+        DDiskPoolNames[nodeId][(ui64(pdiskId) << 32) | slotId] = name;
+    }
+
+    TString GetDDiskPoolName(ui32 nodeId, ui32 pdiskId, ui32 slotId) const {
+        const auto node = DDiskPoolNames.find(nodeId);
+        if (node == DDiskPoolNames.end()) {
+            return {};
+        }
+        const auto disk = node->second.find((ui64(pdiskId) << 32) | slotId);
+        return disk == node->second.end() ? TString{} : disk->second;
+    }
+
     void UpdateDDiskState(ui32 nodeId, const NKikimrWhiteboard::TDDiskStateInfo& info) {
         DDiskStateInfo[nodeId][(ui64(info.GetPDiskId()) << 32) | info.GetDDiskSlotId()] = info;
     }
@@ -979,6 +1026,7 @@ public:
     void UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard::TPDiskStateInfo &info);
     void AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info);
     void UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard::TVDiskStateInfo &info);
+    void AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info);
     void AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info);
     void AddNodeTenants(ui32 nodeId, const NKikimrTenantPool::TTenantPoolStatus &info);
 
@@ -1124,6 +1172,10 @@ private:
     TVDisks VDisks;
     TBSGroups BSGroups;
     THashMap<ui32, THashMap<ui64, NKikimrWhiteboard::TDDiskStateInfo>> DDiskStateInfo;
+    THashMap<ui32, THashMap<ui64, TString>> DDiskPoolNames;
+    TVector<NKikimrBlobStorage::TVSlotId> DDiskSlots;
+    std::optional<bool> HasDDiskPools;
+    bool SupportsStaticGroupDonorReporting = false;
     TInstant Timestamp;
     ui64 RollbackPoint = 0;
     bool HasTenantsInfo = false;
@@ -1134,8 +1186,7 @@ private:
     TMultiMap<TString, ui32> HostNameToNodeId;
     TMultiMap<TString, ui32> TenantToNodeId;
     THashMap<TString, TLockableItemPtr> LockableItems;
-    THashSet<ui32> StateStorageReplicas;
-    THashMap<ui32, ui32> StateStorageNodeToRingId;
+    THashMap<ui32, TStateStorageReplicaRings> StateStorageNodeToRings;
 
 public:
     using TSysNodesCheckers = THashMap<NKikimrConfig::TBootstrap::ETabletType, TSimpleSharedPtr<TSysTabletsNodesCounter>>;

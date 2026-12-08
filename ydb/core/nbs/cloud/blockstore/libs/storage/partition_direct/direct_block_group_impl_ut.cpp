@@ -30,6 +30,8 @@ constexpr auto WaitTimeout = TDuration::Seconds(10);
 
 using EConnectionType = NTransport::THostConnection::EConnectionType;
 using TStorageTransportMock = NTransport::TStorageTransportMock;
+using TListPersistentBufferResult =
+    TStorageTransportMock::TEvListPersistentBufferResult;
 using TICStorageTransportTestAdapter =
     NTransport::NTestLib::TICStorageTransportTestAdapter;
 using TDDiskId = NBsController::TDDiskId;
@@ -105,12 +107,324 @@ NWilson::TTraceId CreateTraceId()
         NWilson::TTraceId::MAX_TIME_TO_LIVE);
 }
 
+void ExpectChecksums(
+    const TBlockChecksums& expected,
+    const TBlockChecksums& actual)
+{
+    UNIT_ASSERT_VALUES_EQUAL(expected.size(), actual.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        UNIT_ASSERT_VALUES_EQUAL(expected[i], actual[i]);
+    }
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
 Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 {
+    Y_UNIT_TEST_F(ShouldRestorePBufferFromAddedHostOnStartup, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        auto addedHostListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            addedHostListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            Service.get(),
+            DiskDescription,
+            TVChunkConfig::MakeDefault(0, hostCount, DefaultPrimaryCount),
+            false,
+            TDirtyMapStateProto{},
+            dbg,
+            1000,
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(executor);
+
+        RunOnExecutor(
+            executor,
+            [transport, vchunk, pbuffers]
+            {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    pbuffers.size(),
+                    transport->RequestedPBufferIds.size());
+                UNIT_ASSERT(transport->RequestedPBufferIds == pbuffers);
+
+                UNIT_ASSERT(!TBaseFixture::IsDirtyMapReady(*vchunk));
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        addedHostListPromise.SetValue(
+            TStorageTransportMock::MakeListing({key}));
+        WaitDirtyMapReady(executor, vchunk);
+
+        RunOnExecutor(
+            executor,
+            [vchunk]
+            {
+                UNIT_ASSERT_VALUES_EQUAL(1, vchunk->GetPBuffersUsage(5).Count);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultBlockSize,
+                    vchunk->GetPBuffersUsage(5).Size);
+
+                for (THostIndex host = 0; host < 5; ++host) {
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        vchunk->GetPBuffersUsage(host).Count);
+                }
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        vchunk->Stop().GetValue(WaitTimeout);
+    }
+
+    Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto pbuffers = transport->GetPBufferIds();
+
+        const TPBufferKey firstKey{.Generation = 1, .Lsn = 16};
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transport->ListResponsesByPBufferId[pbuffers.front()] =
+            MakeFuture(TStorageTransportMock::MakeListing({firstKey}));
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+
+        // Arm the second list of the host before the first one fails.
+        auto retriedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            retriedListPromise.GetFuture();
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+
+        // Drain the failed list (queues the retry), then the retry itself.
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // A failed list is asked again instead of publishing a partial one.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size() + 1, requested.size());
+        UNIT_ASSERT(requested.back() == pbuffers.back());
+
+        retriedListPromise.SetValue(TStorageTransportMock::MakeListing({key}));
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+
+        // The record of the first attempt is kept next to the retried one.
+        UNIT_ASSERT_VALUES_EQUAL(2, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            0u,
+            static_cast<ui32>(response.Meta[0].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(firstKey.Lsn, response.Meta[0].PBufferKey.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(
+            4u,
+            static_cast<ui32>(response.Meta[1].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[1].PBufferKey.Lsn);
+    }
+
+    Y_UNIT_TEST_F(ShouldNotListAgainAfterBlockedGeneration, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto pbuffers = transport->GetPBufferIds();
+
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(
+            executor,
+            RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        // A newer tablet generation blocks this one while a list is failing.
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                TDBGFixture::HandleBlockedGeneration(dbg, 0);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // The stale tablet neither asks the host again nor publishes.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
+        const auto requested =
+            RunOnExecutor(
+                executor,
+                [transport] { return transport->RequestedPBufferIds; })
+                .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size(), requested.size());
+    }
+
+    // Before the restore is published the dirty maps are empty, so the drain
+    // check cannot see the host's records and the removal is refused.
+    Y_UNIT_TEST_F(ShouldRejectRemoveHostUntilPBuffersRestored, TDBGFixture)
+    {
+        constexpr ui32 grownHostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, grownHostCount);
+        const auto pbuffers = MakeDDiskIds(200, grownHostCount);
+
+        auto listPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            listPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(0u, Service->RemoveHostRequests.size());
+
+        listPromise.SetValue(TStorageTransportMock::MakeListing({}));
+        WaitFuture(executor, restored, WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, Service->RemoveHostRequests.size());
+    }
+
+    Y_UNIT_TEST_F(ShouldSkipRemovedSlotWhenRestoringPBuffers, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        Service = std::make_shared<TPartitionDirectServiceMock>(
+            true /* dropScheduledCallbacks */);
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            Service.get(),
+            DiskDescription,
+            TVChunkConfig::MakeDefault(0, hostCount, DefaultPrimaryCount),
+            false,
+            TDirtyMapStateProto{},
+            dbg,
+            1000,
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(4, 1);
+                TDBGFixture::CompleteConnectionsAndListPBuffers(dbg);
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        WaitDirtyMapReady(executor, vchunk);
+
+        RunOnExecutor(
+            executor,
+            [transport, vchunk, pbuffers]
+            {
+                const TVector<TDDiskId> expected{
+                    pbuffers[0],
+                    pbuffers[1],
+                    pbuffers[2],
+                    pbuffers[3],
+                    pbuffers[5]};
+
+                UNIT_ASSERT_VALUES_EQUAL(
+                    expected.size(),
+                    transport->RequestedPBufferIds.size());
+                UNIT_ASSERT(transport->RequestedPBufferIds == expected);
+
+                UNIT_ASSERT_VALUES_EQUAL(0, vchunk->GetPBuffersUsage(4).Count);
+                UNIT_ASSERT_VALUES_EQUAL(1, vchunk->GetPBuffersUsage(5).Count);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultBlockSize,
+                    vchunk->GetPBuffersUsage(5).Size);
+
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        vchunk->Stop().GetValue(WaitTimeout);
+    }
+
     Y_UNIT_TEST_F(ShouldSelectDDiskOnMostLoadedHostForDemote, TDBGFixture)
     {
         auto executor = MakeExecutor();
@@ -680,6 +994,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                         1,
                         range,
                         MakeSgList(readyWriteBuffer),
+                        TBlockChecksums(),
                         CreateTraceId());
                 });
             UNIT_ASSERT_VALUES_EQUAL(
@@ -1027,6 +1342,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                     TBlockRange16::WithLength(0, 3),
                     TDuration::Seconds(1),
                     guardedSglist,
+                    TBlockChecksums(),
                     CreateTraceId(),
                     cb);
                 return future;
@@ -1234,6 +1550,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                     TBlockRange16::WithLength(0, 3),
                     TDuration::Seconds(1),
                     guardedSglist,
+                    TBlockChecksums(),
                     CreateTraceId(),
                     cb);
                 return future;
@@ -1314,6 +1631,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                     TBlockRange16::WithLength(0, 3),
                     TDuration::Seconds(1),
                     guardedSglist,
+                    TBlockChecksums(),
                     CreateTraceId(),
                     cb);
                 return future;
@@ -1450,6 +1768,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                     0,
                     range,
                     MakeSgList(writeBuffer),
+                    TBlockChecksums(),
                     CreateTraceId());
             });
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1579,6 +1898,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                         host,
                         range,
                         MakeSgList(writeBuffer),
+                        TBlockChecksums(),
                         CreateTraceId());
                 });
             UNIT_ASSERT_VALUES_EQUAL(
@@ -1877,6 +2197,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                     TBlockRange16::WithLength(0, 3),
                     TDuration::Seconds(1),
                     guardedSglist,
+                    TBlockChecksums(),
                     CreateTraceId(),
                     cb);
                 return future;
@@ -2045,6 +2366,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
 
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
+
         auto config = TVChunkConfig::MakeDefault(
             100,
             grownHostCount,
@@ -2103,6 +2433,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
+
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
 
         auto config =
             TVChunkConfig::MakeDefault(0, grownHostCount, DefaultPrimaryCount);
@@ -2545,6 +2884,191 @@ Y_UNIT_TEST_SUITE(TSessionsWithDirectSessionTransport)
 
         auto response = WaitFuture(executor, inFlightRead, WaitTimeout);
         UNIT_ASSERT_VALUES_UNEQUAL(S_OK, response.Error.GetCode());
+    }
+
+    // Each write method forwards the given checksums to the transport.
+    Y_UNIT_TEST_F(ShouldForwardWriteChecksumsToTransport, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        const auto range = TBlockRange16::WithLength(0, 1);
+        TString buffer(DefaultBlockSize, 'w');
+        const auto guardedSglist = MakeSgList(buffer);
+        const TBlockChecksums ddiskChecksums{11, 22};
+        const TBlockChecksums pbufferChecksums{33, 44};
+        const TBlockChecksums manyChecksums{55, 66};
+
+        auto ddiskWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                return dbg->WriteBlocksToDDisk(
+                    0,
+                    0,
+                    range,
+                    guardedSglist,
+                    ddiskChecksums,
+                    CreateTraceId());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, GetResponse(ddiskWrite).Error.GetCode());
+        ExpectChecksums(ddiskChecksums, transportPtr->LastWriteChecksums);
+
+        auto pbufferWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                return dbg->WriteBlocksToPBuffer(
+                    0,
+                    0,
+                    TPBufferKey{.Generation = 1, .Lsn = 100},
+                    range,
+                    guardedSglist,
+                    pbufferChecksums,
+                    CreateTraceId());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(
+            S_OK,
+            GetResponse(pbufferWrite).Error.GetCode());
+        ExpectChecksums(pbufferChecksums, transportPtr->LastWriteChecksums);
+
+        THostMask hosts;
+        hosts.Set(1);
+        hosts.Set(2);
+        hosts.Set(3);
+        auto manyWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                auto promise = NThreading::NewPromise<
+                    TDBGWriteBlocksToManyPBuffersResponse>();
+                auto future = promise.GetFuture();
+                dbg->WriteBlocksToManyPBuffers(
+                    0,
+                    2,
+                    hosts,
+                    TPBufferKey{.Generation = 1, .Lsn = 100},
+                    range,
+                    TDuration::Seconds(1),
+                    guardedSglist,
+                    manyChecksums,
+                    CreateTraceId(),
+                    [promise = std::move(promise)](
+                        TDBGWriteBlocksToManyPBuffersResponse response) mutable
+                    { promise.SetValue(std::move(response)); });
+                return future;
+            });
+        const auto manyResponse = GetResponse(manyWrite);
+        UNIT_ASSERT_VALUES_EQUAL(3, manyResponse.Responses.size());
+        for (const auto& one: manyResponse.Responses) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                S_OK,
+                one.Error.GetCode(),
+                FormatError(one.Error));
+        }
+        ExpectChecksums(manyChecksums, transportPtr->LastWriteChecksums);
+    }
+
+    // Checksums survive a DDisk write that waits until the session is Locked.
+    // PBuffer writes do not wait for that session and still forward checksums.
+    Y_UNIT_TEST_F(
+        ShouldForwardWriteChecksumsWhenDDiskSessionNotLocked,
+        TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& ddisks = transportPtr->GetDDiskIds();
+        // Hosts 0..2 connect immediately and form the quorum. Host 3 stays
+        // NotLocked until the test resolves its connect.
+        auto pendingHost3 =
+            transportPtr->SetPendingConnect(EConnectionType::DDisk, ddisks[3]);
+        transportPtr->SetPendingConnect(EConnectionType::DDisk, ddisks[4]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        WaitReady(RunAndGetInitialReady(dbg));
+
+        const auto range = TBlockRange16::WithLength(0, 1);
+        TString buffer(DefaultBlockSize, 'w');
+        const auto guardedSglist = MakeSgList(buffer);
+        const THostIndex pendingHost = 3;
+        const TBlockChecksums pbufferChecksums{33, 44};
+        const TBlockChecksums manyChecksums{55, 66};
+        const TBlockChecksums ddiskChecksums{77, 88};
+
+        auto pbufferWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                return dbg->WriteBlocksToPBuffer(
+                    0,
+                    pendingHost,
+                    TPBufferKey{.Generation = 1, .Lsn = 100},
+                    range,
+                    guardedSglist,
+                    pbufferChecksums,
+                    CreateTraceId());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(
+            S_OK,
+            GetResponse(pbufferWrite).Error.GetCode());
+        ExpectChecksums(pbufferChecksums, transportPtr->LastWriteChecksums);
+
+        THostMask hosts;
+        hosts.Set(1);
+        hosts.Set(2);
+        hosts.Set(pendingHost);
+        auto manyWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                auto promise = NThreading::NewPromise<
+                    TDBGWriteBlocksToManyPBuffersResponse>();
+                auto future = promise.GetFuture();
+                dbg->WriteBlocksToManyPBuffers(
+                    0,
+                    pendingHost,
+                    hosts,
+                    TPBufferKey{.Generation = 1, .Lsn = 100},
+                    range,
+                    TDuration::Seconds(1),
+                    guardedSglist,
+                    manyChecksums,
+                    CreateTraceId(),
+                    [promise = std::move(promise)](
+                        TDBGWriteBlocksToManyPBuffersResponse response) mutable
+                    { promise.SetValue(std::move(response)); });
+                return future;
+            });
+        UNIT_ASSERT_VALUES_EQUAL(3, GetResponse(manyWrite).Responses.size());
+        ExpectChecksums(manyChecksums, transportPtr->LastWriteChecksums);
+
+        auto pendingWrite = RunOnExecutor(
+            executor,
+            [&]
+            {
+                return dbg->WriteBlocksToDDisk(
+                    0,
+                    pendingHost,
+                    range,
+                    guardedSglist,
+                    ddiskChecksums,
+                    CreateTraceId());
+            });
+        auto inFlightWrite = WaitFuture(executor, pendingWrite, WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!inFlightWrite.HasValue());
+        ExpectChecksums(manyChecksums, transportPtr->LastWriteChecksums);
+
+        pendingHost3.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        auto response = WaitFuture(executor, inFlightWrite, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+        ExpectChecksums(ddiskChecksums, transportPtr->LastWriteChecksums);
     }
 }
 

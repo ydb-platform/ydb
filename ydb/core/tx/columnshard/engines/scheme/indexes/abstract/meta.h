@@ -20,9 +20,6 @@ namespace NKikimr::NOlap {
 struct TIndexInfo;
 class TIndexChunk;
 
-namespace NReader::NCommon {
-class IKernelFetchLogic;
-}
 }   // namespace NKikimr::NOlap
 
 namespace NKikimr::NSchemeShard {
@@ -49,14 +46,11 @@ private:
     YDB_READONLY(TString, DefaultStorageId, IStoragesManager::DefaultStorageId);
     YDB_READONLY_DEF(bool, InheritPortionStorage);
 
-    virtual std::shared_ptr<NReader::NCommon::IKernelFetchLogic> DoBuildFetchTask(const THashSet<NRequest::TOriginalDataAddress>& dataAddresses,
-        const std::shared_ptr<IIndexMeta>& selfPtr, const std::shared_ptr<IStoragesManager>& storagesManager) const;
-
     virtual TConclusion<std::shared_ptr<IIndexHeader>> DoBuildHeader(const TChunkOriginalData& data) const {
         return std::make_shared<TDefaultHeader>(data.GetSize());
     }
 
-    virtual std::optional<ui64> DoCalcCategory(const TString& /*subColumnName*/) const {
+    virtual std::optional<ui64> DoCalcCategory(const NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName& /*subColumnName*/) const {
         return std::nullopt;
     }
 
@@ -84,15 +78,15 @@ public:
         return std::nullopt;
     }
 
-    std::optional<ui64> CalcCategory(const TString& subColumnName) const;
+    // Ngram size when this index can serve a probe with the given case mode. Empty for every other index.
+    virtual std::optional<ui32> GetCompatibleBloomNgramSize(const bool /*caseSensitive*/) const {
+        return std::nullopt;
+    }
+
+    std::optional<ui64> CalcCategory(const NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName& subColumnName) const;
 
     TConclusion<std::shared_ptr<IIndexHeader>> BuildHeader(const TChunkOriginalData& data) const {
         return DoBuildHeader(data);
-    }
-
-    std::shared_ptr<NReader::NCommon::IKernelFetchLogic> BuildFetchTask(const THashSet<NRequest::TOriginalDataAddress>& dataAddresses,
-        const std::shared_ptr<IIndexMeta>& meta, const std::shared_ptr<IStoragesManager>& storagesManager) const {
-        return DoBuildFetchTask(dataAddresses, meta, storagesManager);
     }
 
     bool IsInplaceData(const TString& specialTier) const {
@@ -146,7 +140,7 @@ public:
     TIndexMetaContainer(const std::shared_ptr<IIndexMeta>& object)
         : TBase(object)
     {
-        AFL_VERIFY(Object);
+        YDB_LOG_VERIFY(Object);
     }
 };
 

@@ -24,7 +24,7 @@ namespace NSysView {
 
 static constexpr char MemoryLabelResults[] = "SysViewProcessor/Results";
 
-class TSysViewProcessor : public TActor<TSysViewProcessor>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TSysViewProcessor : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TSysViewProcessor>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::SYSTEM_VIEW_PROCESSOR;
@@ -314,13 +314,13 @@ private:
     static constexpr size_t BatchSizeLimit = 4 << 20;
     // interval of db counters processing
     static constexpr TDuration ProcessCountersInterval = TDuration::Seconds(5);
-    // interval of db labeled counters processing
-    static constexpr TDuration ProcessLabeledCountersInterval = TDuration::Seconds(60);
     // interval of sending next navigate request
     static constexpr TDuration SendNavigateInterval = TDuration::Seconds(5);
 
     const TDuration TotalInterval;
     const TDuration CollectInterval;
+    // Match the node service's labeled reporting interval, including FAST test mode.
+    const TDuration ProcessLabeledCountersInterval;
 
     TString Database;
 
@@ -427,7 +427,6 @@ private:
     std::unordered_map<TString, ::NMonitoring::TDynamicCounterPtr> InternalGroups;
 
     ::NMonitoring::TDynamicCounterPtr DetailedGroup;
-    ::NMonitoring::TDynamicCounterPtr DetailedRawGroup;
     TProcessorDatabaseMetricsAggregatorPtr DetailedAggregator;
 
     using TDbCountersServiceMap = std::unordered_map<NKikimrSysView::EDbCountersService,
@@ -440,10 +439,15 @@ private:
     };
     std::unordered_map<TNodeId, TNodeCountersState> NodeCountersStates;
     std::unordered_map<TNodeId, TNodeCountersState> NodeLabeledCountersStates;
+    using TLabeledGroups = std::unordered_map<NKikimrSysView::EDbCountersService, THashSet<TString>>;
+    // Keep membership after snapshot expiry: only a new report can withdraw a group.
+    std::unordered_map<TNodeId, TLabeledGroups> NodeLabeledGroups;
     TDbCountersServiceMap AggregatedCountersState;
     TDbCountersServiceMap AggregatedLabeledState;
 
     std::unordered_map<NKikimrSysView::EDbCountersService, TIntrusivePtr<IDbCounters>> Counters;
+    // TABLETS_FOLLOWERS aggregates, read by the TABLETS ydb mapping; not exported
+    ::NMonitoring::TDynamicCounterPtr FollowerTabletsGroup = MakeIntrusive<::NMonitoring::TDynamicCounters>();
 };
 
 } // NSysView

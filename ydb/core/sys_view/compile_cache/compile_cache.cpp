@@ -9,7 +9,7 @@
 #include <ydb/core/sys_view/auth/auth_scan_base.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -178,6 +178,10 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         if (IsServerlessDatabase) {
             ReplyUnsupportedDatabase("serverless");
@@ -210,8 +214,8 @@ private:
             return;
         }
 
-        // if feature flag is not set -- return only for self node
-        if (!AppData()->FeatureFlags.GetEnableCompileCacheView()) {
+        // An empty scan only needs the local service's database eligibility check.
+        if (IsEmptyScan() || !AppData()->FeatureFlags.GetEnableCompileCacheView()) {
             PendingNodesInitialized = true;
             ui32 selfNodeId = SelfId().NodeId();
 
@@ -265,6 +269,7 @@ private:
                 skipIssue.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
             }
         }
+        skipIssue.SetCode(skipIssue.GetCode(), NYql::TSeverityIds::S_WARNING);
         PartialIssues.AddIssue(std::move(skipIssue));
 
         CancelNodeRequestTimeout();
@@ -281,14 +286,11 @@ private:
         }
     }
 
-    void SendScanWarning(const NYql::TIssues& issues) {
+    void SendScanWarning(NYql::TIssues issues) {
         if (issues.Empty()) {
             return;
         }
-        auto warn = MakeHolder<NKqp::TEvKqpCompute::TEvScanError>();
-        warn->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-        NYql::IssuesToMessage(issues, warn->Record.MutableIssues());
-        Send(OwnerActorId, warn.Release());
+        Send(OwnerActorId, new NKqp::TEvKqpCompute::TEvScanWarning(std::move(issues)));
     }
 
     void MaybeSendPartialScanWarning() {
@@ -307,9 +309,10 @@ private:
         for (const auto& issue : PartialIssues) {
             summary.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
         }
+        summary.SetCode(summary.GetCode(), NYql::TSeverityIds::S_WARNING);
         NYql::TIssues toSend;
         toSend.AddIssue(std::move(summary));
-        SendScanWarning(toSend);
+        SendScanWarning(std::move(toSend));
     }
 
     void FinishScanOrReplyEmpty() {
@@ -324,11 +327,6 @@ private:
     }
 
     void StartScan() {
-        if (IsEmptyRange) {
-            ReplyEmptyAndDie();
-            return;
-        }
-
         // Keep the node/tenant locality check separate from database type.
         if (TenantName != AppData()->TenantName) {
             ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, "Compile cache view is not available for this database");
@@ -353,6 +351,9 @@ private:
             auto kqpProxyId = NKqp::MakeKqpCompileServiceID(nodeId);
             auto req = std::make_unique<NKikimr::NKqp::TEvKqp::TEvListQueryCacheQueriesRequest>();
             req->Record.SetTenantName(TenantName);
+            if (IsEmptyScan()) {
+                req->Record.SetLimit(0);
+            }
             if (!ContinuationToken.empty()) {
                 req->Record.SetQueryIdStart(ContinuationToken);
                 req->Record.SetQueryIdStartInclusive(true);
@@ -567,7 +568,6 @@ private:
     TString ContinuationToken;
 
     bool PendingRequest = false;
-    bool IsEmptyRange = false;
     std::vector<ui32> MissingSchemaColumns;
     std::deque<ui32> PendingNodes;
     i64 FreeSpace = 0;

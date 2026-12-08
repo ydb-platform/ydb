@@ -15,6 +15,8 @@
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::LONG_TX_SERVICE
+
 namespace NKikimr::NTxProxy {
 
 using namespace NColumnShard;
@@ -70,8 +72,11 @@ bool TryCollectTargetTablets(const TLongTxWrite& tx, TVector<ui64>& tabletIds, u
     TParsedBatchData accessor(tx.GetBatch());
     const auto initStatus = shardsSplitter->SplitData(entry, accessor);
     if (!initStatus.Ok()) {
-        AFL_WARN(NKikimrServices::LONG_TX_SERVICE)("event", "flow_control_split_failed")("path", tx.GetPath())(
-            "status", Ydb::StatusIds::StatusCode_Name(initStatus.GetStatus()))("reason", initStatus.GetErrorMessage());
+        YDB_LOG_WARN("",
+            {"event", "flow_control_split_failed"},
+            {"path", tx.GetPath()},
+            {"status", Ydb::StatusIds::StatusCode_Name(initStatus.GetStatus())},
+            {"reason", initStatus.GetErrorMessage()});
         return false;
     }
 
@@ -213,7 +218,10 @@ private:
     void FailOpenUnadmitted(const TActorContext& ctx, TStringBuf reason) {
         Counters.OnWaitingAdmitFinish(TActivationContext::Now() - WaitAdmitStartedAt);
         Counters.OnAdmitSkippedUnavailable();
-        AFL_WARN(NKikimrServices::LONG_TX_SERVICE)("event", "flow_control_admit_skipped")("reason", reason)("path", Tx.GetPath());
+        YDB_LOG_WARN("",
+            {"event", "flow_control_admit_skipped"},
+            {"reason", reason},
+            {"path", Tx.GetPath()});
         StartWrite(ctx);
         Finish(ctx);
     }
@@ -286,7 +294,8 @@ private:
     void HandleQueuedResult(TEvTryAdmitResult::TPtr& ev, const TActorContext& ctx) {
         // A queued waiter leaves the wait queue only through the drain path, which always answers
         // Allow; every other decision is taken before the waiter is enqueued.
-        AFL_VERIFY(ev->Get()->GetDecision() == EAdmitDecision::Allow)("decision", (ui64)ev->Get()->GetDecision());
+        YDB_LOG_VERIFY(ev->Get()->GetDecision() == EAdmitDecision::Allow,
+            {"decision", (ui64)ev->Get()->GetDecision()});
         Queued = false;
         StartWrite(ctx);
         Finish(ctx);
@@ -298,7 +307,7 @@ private:
         }
         // StateQueued is entered only from EnterQueued, which sets Queued and arms this wakeup, and
         // every path that clears Queued also passes away.
-        AFL_VERIFY(Queued);
+        YDB_LOG_VERIFY(Queued);
         CancelAndReject(ctx);
     }
 
@@ -338,7 +347,7 @@ private:
     void AddIssue(TStringBuf message) {
         // Every entry point into the write path owns an issues container; without one the client
         // would silently lose the reject reason.
-        AFL_VERIFY(Tx.GetIssues());
+        YDB_LOG_VERIFY(Tx.GetIssues());
         Tx.GetIssues()->AddIssue(NYql::TIssue(TString(message)));
     }
 

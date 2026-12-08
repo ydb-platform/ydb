@@ -1,7 +1,7 @@
 #include "single_thread_ic_mock.h"
 #include "testactorsys.h"
 #include <ydb/library/actors/interconnect/events_local.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/grpc_services/grpc_helper.h>
 #include <ydb/core/base/feature_flags.h>
@@ -89,6 +89,14 @@ public:
     }
 
     TActorId CreateSession();
+
+    void Reconnect() {
+        Y_ABORT_UNLESS(Peer && Working && Peer->Working);
+        Y_ABORT_UNLESS(!SessionActor && !Peer->SessionActor);
+        ProcessPendingEvents();
+        Peer->ProcessPendingEvents();
+    }
+
     void ForwardToSession(TAutoPtr<IEventHandle> ev);
     void ForwardToSession(TEvForwardSubscribeSession::TPtr ev);
 
@@ -515,6 +523,12 @@ TMock::TSingleThreadInterconnectMock(ui64 burstCapacityBytes, ui64 bytesPerSecon
 
 TMock::~TSingleThreadInterconnectMock()
 {}
+
+void TMock::Reconnect(ui32 nodeId, ui32 peerNodeId) {
+    const auto it = Proxies.find({nodeId, peerNodeId});
+    Y_ABORT_UNLESS(it != Proxies.end() && it->second);
+    it->second->Reconnect();
+}
 
 std::unique_ptr<IActor> TMock::CreateProxyActor(ui32 nodeId, ui32 peerNodeId,
         TIntrusivePtr<TInterconnectProxyCommon> common) {

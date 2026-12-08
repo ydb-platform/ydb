@@ -4,6 +4,7 @@ Functional tests for YDB CLI YQL interactive mode.
 """
 
 import pexpect
+import pytest
 import time
 import logging
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional
 from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,15 @@ class BaseSqlInteractiveTest(BaseInteractiveTest):
     def _wait_for_prompt(self, child):
         """Wait for the YQL interactive prompt to appear."""
         child.expect("YQL\033\\[22;39m>", timeout=self.PROMPT_TIMEOUT)
+
+    def _discard_and_exit(self, child):
+        try:
+            child.sendcontrol("c")
+            self._wait_for_prompt(child)
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
 
     @classmethod
     def create_profile(cls, profile_name: str, profile_file: str, active: bool = False):
@@ -161,9 +172,8 @@ class TestInteractiveExitCommands(BaseSqlInteractiveTest):
             self._wait_for_prompt(child)
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
-            child.expect(pexpect.EOF, timeout=5)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_double_ctrl_c_exits(self):
         """Two Ctrl+Cs sent within the double-Ctrl+C window terminate the session."""
@@ -175,9 +185,8 @@ class TestInteractiveExitCommands(BaseSqlInteractiveTest):
             self._wait_for_prompt(child)
             child.sendcontrol("c")
             child.expect("Bye!", timeout=10)
-            child.expect(pexpect.EOF, timeout=5)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_consecutive_ctrl_c_without_prompt(self):
         """A burst of Ctrl+Cs sent without waiting for prompt redraw must terminate the session cleanly."""
@@ -190,9 +199,8 @@ class TestInteractiveExitCommands(BaseSqlInteractiveTest):
             # the gap between consecutive cancels beyond the double-Ctrl+C window.
             child.send("\x03\x03\x03\x03")
             child.expect("Bye!", timeout=10)
-            child.expect(pexpect.EOF, timeout=5)
         finally:
-            child.close()
+            self.close_interactive(child)
 
 
 # =============================================================================
@@ -437,9 +445,8 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             child.expect("YQL.*>.*Enter to execute, Ctrl\\+Enter for newline.*Ctrl\\+D to exit", timeout=self.PROMPT_TIMEOUT)
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
-            child.expect(pexpect.EOF, timeout=5)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_sql_query_produces_output(self):
         child = self.spawn_interactive()
@@ -455,7 +462,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_help_command_produces_output(self):
         child = self.spawn_interactive()
@@ -468,7 +475,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_explain_shows_query_plan(self):
         child = self.spawn_interactive()
@@ -481,7 +488,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_explain_ast_shows_query_ast(self):
         child = self.spawn_interactive()
@@ -494,7 +501,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_explain_followed_by_regular_query(self):
         """After EXPLAIN, normal queries should still execute correctly."""
@@ -511,7 +518,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_set_stats_invalid_shows_error(self):
         child = self.spawn_interactive()
@@ -524,7 +531,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_set_stats_valid_no_error(self):
         child = self.spawn_interactive()
@@ -540,7 +547,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_invalid_sql_shows_error_and_continues(self):
         child = self.spawn_interactive()
@@ -556,7 +563,7 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_quit_exits_session(self):
         child = self.spawn_interactive()
@@ -565,9 +572,8 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
             self._wait_for_prompt(child)
             self._send_query(child, "quit")
             child.expect("Bye!", timeout=10)
-            child.expect(pexpect.EOF, timeout=5)
         finally:
-            child.close()
+            self.close_interactive(child)
 
 
 # =============================================================================
@@ -625,7 +631,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_config_esc_on_main_menu_returns_to_prompt(self):
         """Pressing Escape on the main /config menu returns to the YQL prompt."""
@@ -639,7 +645,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     # ------------------------------------------------------------------
     # Enable/Disable hints  (item 0)
@@ -660,7 +666,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_config_hints_esc_in_submenu_closes_config(self):
         """Pressing Escape inside the hints sub-menu closes /config entirely."""
@@ -676,7 +682,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     # ------------------------------------------------------------------
     # Enable/Disable colors  (item 1)
@@ -700,7 +706,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_config_colors_esc_in_submenu_closes_config(self):
         """Pressing Escape inside the colors sub-menu closes /config entirely."""
@@ -717,7 +723,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     # ------------------------------------------------------------------
     # Choose color theme  (item 2)
@@ -740,7 +746,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     # ------------------------------------------------------------------
     # Clone color theme  (item 3)
@@ -763,7 +769,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
     def test_config_clone_theme_navigate_source_list(self):
         """Arrow keys navigate the clone source picker without crashing."""
@@ -784,7 +790,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
-            child.close()
+            self.close_interactive(child)
 
 
 # =============================================================================
@@ -800,15 +806,23 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
     # Time for schema listing.
     COMPLETION_TIMEOUT = 10
 
+    @classmethod
+    def get_cluster_configurator(cls) -> KikimrConfigGenerator:
+        return KikimrConfigGenerator(extra_feature_flags=["enable_relative_paths"])
+
+    @classmethod
+    def setup_class(cls) -> None:
+        super().setup_class()
+        cls.driver.stop()
+        cls.root_dir = "/Root/relative_cli_tests"
+        cls.cluster.create_database(cls.root_dir, storage_pool_units_count={"hdd": 1})
+        cls.cluster.register_and_start_slots(cls.root_dir, count=1)
+        cls.cluster.wait_tenant_up(cls.root_dir)
+        cls.driver = cls._start_driver(cls.root_dir)
+
     @staticmethod
     def _send_ctrl_down(child):
         child.send("\x1b[1;5B")
-
-    def _discard_and_exit(self, child):
-        child.sendcontrol('c')
-        child.sendcontrol('c')
-        child.sendcontrol('c')
-        child.sendcontrol('c')
 
     # ------------------------------------------------------------------
     # 1. Syntax highlighting
@@ -826,7 +840,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.expect(" \x1b.*\\[.*SELECT\x1b", timeout=5)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     # ------------------------------------------------------------------
     # 2. Keyword completion
@@ -845,7 +858,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.expect("SELECT", timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_shows_candidate_list_for_ambiguous_prefix(self):
         child = self.spawn_interactive()
@@ -858,7 +870,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             self._wait_for_prompt(child)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_hints_showed_for_ambiguous_prefix(self):
         child = self.spawn_interactive()
@@ -870,7 +881,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.expect("SHOW CREATE", timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_interactive_commands_completion(self):
         child = self.spawn_interactive()
@@ -883,7 +893,6 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             self._wait_for_prompt(child)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_interactive_commands_hints_listing(self):
         child = self.spawn_interactive()
@@ -901,24 +910,30 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.expect("/.*config", timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     # ------------------------------------------------------------------
     # 3. Schema-aware completion
     # ------------------------------------------------------------------
 
-    def test_tab_after_backtick_lists_schema_tables(self):
+    @pytest.mark.parametrize("relative_database", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tab_after_backtick_lists_schema_tables(self, relative_database: bool, nested: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        directory = self.tmp_path.name + "_dir" if nested else ""
+        table = self.tmp_path.name + "_nested" if nested else self.tmp_path.name
+        if nested:
+            self.driver.scheme_client.make_directory(self.root_dir + "/" + directory)
+            self.create_table(self.root_dir + "/" + directory + "/" + table)
+        if relative_database:
+            monkeypatch.setattr(type(self), "root_dir", self.root_dir.rsplit("/", 1)[1])
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_prompt(child)
-            child.send("SELECT 42 FROM `")
+            child.send("SELECT 42 FROM `" + (directory + "/" if nested else ""))
             child.send('\t')
-            child.expect(self.tmp_path.name, timeout=self.COMPLETION_TIMEOUT)
-            self._wait_for_prompt(child)
+            child.expect(table, timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
 
 # =============================================================================
@@ -1410,10 +1425,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             env=env,
         )
 
-    def _discard_and_exit(self, child):
-        for _ in range(4):
-            child.sendcontrol('c')
-
     def _expect_keyword(self, child, keyword: str, *, anchor: str = ""):
         # Replxx may interleave color escape sequences inside the rendered
         # keyword/candidate text, so accept ANSI noise between letters.
@@ -1478,7 +1489,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             child.expect("SHOW CREATE", timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_completes_beg_to_begin(self):
         """`BEG<TAB>` should expand to BEGIN."""
@@ -1491,7 +1501,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             self._expect_keyword(child, "BEGIN")
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_completes_partial_transaction(self):
         """`BEGIN T<TAB>` should expand to TRANSACTION (single candidate)."""
@@ -1504,7 +1513,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             self._expect_keyword(child, "TRANSACTION")
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_after_begin_with_s_proposes_modes(self):
         """`BEGIN s<TAB>` proposes the s-prefixed mode names only."""
@@ -1522,7 +1530,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             self._expect_s_prefixed_tx_modes(child, "BEGIN s")
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_completes_com_to_commit(self):
         """`COM<TAB>` should expand to COMMIT."""
@@ -1535,7 +1542,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             self._expect_keyword(child, "COMMIT")
         finally:
             self._discard_and_exit(child)
-            child.close()
 
     def test_tab_completes_rol_to_rollback(self):
         """`ROL<TAB>` should expand to ROLLBACK."""
@@ -1548,7 +1554,6 @@ class TestInteractiveTransactionsAutocomplete(BaseSqlInteractiveTest):
             self._expect_keyword(child, "ROLLBACK")
         finally:
             self._discard_and_exit(child)
-            child.close()
 
 
 class TestInteractiveTransactionsNotInPublicYdb(BaseSqlInteractiveTest):

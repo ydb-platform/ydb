@@ -595,143 +595,221 @@ const TStructExprType* GetDqJoinResultType(const TExprNode::TPtr& input, bool st
         rightTableLabels, join.JoinType(), join.JoinKeys(), ctx, isMultiget);
 }
 
-TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
-    // BlockHashJoin expects from 8 to 11 args:
-    // leftStream, rightStream, joinKind, leftKeys, rightKeys, leftKeyNames, rightKeyNames, settings, (leftFilter:optional), (rightFilter:optional), (commonFilter:optional)
-    if (!EnsureMinMaxArgsCount(*node, 8, 11, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
-    }
+// A mark join keeps every left row and adds a three-valued Optional<Bool>: true for a match, null when only
+// nulls in the mark keys stop one, false otherwise.
+constexpr TStringBuf MarkJoinKind = "Mark";
 
-    const auto& leftInputNode = *node->Child(0);
-    const auto& rightInputNode = *node->Child(1);
-    const auto& joinTypeNode = *node->Child(2);
-    auto& leftKeysNode = *node->Child(3);
-    auto& rightKeysNode = *node->Child(4);
-    const auto childrenSize = node->ChildrenSize();
+const TTypeAnnotationNode* MakeMarkType(TExprContext& ctx) {
+    return ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Bool));
+}
 
+bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& leftKeysNode,
+    TExprNode& rightKeysNode, TExprContext& ctx)
+{
     if (!EnsureAtom(joinTypeNode, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
+        return false;
     }
     const auto joinType = joinTypeNode.Content();
     if (joinType != "Inner" && joinType != "Left" && joinType != "LeftSemi" && joinType != "LeftOnly" &&
-        joinType != "Cross") {
+        joinType != "Cross" && joinType != MarkJoinKind) {
         ctx.AddError(TIssue(ctx.GetPosition(joinTypeNode.Pos()), TStringBuilder() << "Unknown join kind: " << joinType
-                    << ", supported: Inner, Left, LeftSemi, LeftOnly, Cross"));
-        return IGraphTransformer::TStatus(TStatus::Error);
+                    << ", supported: Inner, Left, LeftSemi, LeftOnly, Cross, Mark"));
+        return false;
     }
-
-    TTypeAnnotationNode::TListType leftItemTypes;
-    if (!EnsureWideStreamBlockType(leftInputNode, leftItemTypes, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
-    }
-
-    // Remove length column
-    leftItemTypes.pop_back();
-
-    TTypeAnnotationNode::TListType rightItemTypes;
-    if (!EnsureWideStreamBlockType(rightInputNode, rightItemTypes, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
-    }
-
-    // Remove length column
-    rightItemTypes.pop_back();
 
     if (!EnsureTupleOfAtoms(leftKeysNode, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
+        return false;
     }
     if (!EnsureTupleOfAtoms(rightKeysNode, ctx)) {
-        return IGraphTransformer::TStatus(TStatus::Error);
+        return false;
     }
 
     if (leftKeysNode.ChildrenSize() != rightKeysNode.ChildrenSize()) {
         ctx.AddError(TIssue(ctx.GetPosition(rightKeysNode.Pos()), TStringBuilder() << "Mismatch of key column count"));
-        return IGraphTransformer::TStatus(TStatus::Error);
+        return false;
     }
     if (joinType == "Cross") {
         if (leftKeysNode.ChildrenSize() != 0) {
             ctx.AddError(TIssue(ctx.GetPosition(leftKeysNode.Pos()),
                                 "Specifying key columns is not allowed for cross join"));
-            return IGraphTransformer::TStatus(TStatus::Error);
+            return false;
         }
     } else if (leftKeysNode.ChildrenSize() == 0) {
         ctx.AddError(TIssue(ctx.GetPosition(leftKeysNode.Pos()), "At least one key column must be specified"));
-        return IGraphTransformer::TStatus(TStatus::Error);
+        return false;
     }
+    return true;
+}
 
-    std::vector<const TTypeAnnotationNode*> resultItems;
-
-    // Add left side columns
-    for (auto itemType : leftItemTypes) {
-        resultItems.push_back(ctx.MakeType<TBlockExprType>(itemType));
+bool EnsureHashJoinSettings(TExprNode& settings, TExprContext& ctx) {
+    if (!EnsureTuple(settings, ctx)) {
+        return false;
     }
-
-    // Add right side columns
-    if (joinType != "LeftSemi" && joinType != "LeftOnly") {
-        for (auto itemType : rightItemTypes) {
-            if (joinType == "Left") {
-                if (itemType->GetKind() != ETypeAnnotationKind::Optional) {
-                    itemType = ctx.MakeType<TOptionalExprType>(itemType);
-                }
-            }
-            resultItems.push_back(ctx.MakeType<TBlockExprType>(itemType));
+    for (auto& setting : settings.Children()) {
+        if (!EnsureTupleSize(*setting, 2, ctx) || !EnsureAtom(setting->Head(), ctx)) {
+            return false;
         }
     }
+    return true;
+}
+
+const TTypeAnnotationNode* MakeHashJoinNullableSideType(const TTypeAnnotationNode* itemType, TStringBuf joinType,
+    TExprContext& ctx)
+{
+    if (joinType == "Left" && !itemType->IsOptionalOrNull()) {
+        return ctx.MakeType<TOptionalExprType>(itemType);
+    }
+    return itemType;
+}
+
+TStatus AnnotateHashJoinCoreFilter(TExprNode::TPtr& filter, const TTypeAnnotationNode::TListType& argTypes,
+    TExprContext& ctx)
+{
+    auto status = ConvertToLambda(filter, ctx, argTypes.size());
+    if (status.Level != TStatus::Ok) {
+        return status;
+    }
+    if (!UpdateLambdaAllArgumentsTypes(filter, argTypes, ctx)) {
+        return TStatus::Error;
+    }
+    if (!filter->GetTypeAnn()) {
+        return TStatus::Repeat;
+    }
+    const auto& body = filter->Tail();
+    if (body.GetTypeAnn()->GetKind() != ETypeAnnotationKind::Void &&
+        !EnsureSpecificDataType(body, EDataSlot::Bool, ctx, true))
+    {
+        return TStatus::Error;
+    }
+    return TStatus::Ok;
+}
+
+template <typename TJoinCore>
+TStatus AnnotateHashJoinCoreFilters(const TExprNode::TPtr& node, const TTypeAnnotationNode::TListType& leftItemTypes,
+    const TTypeAnnotationNode::TListType& rightItemTypes, TStringBuf joinType, TExprContext& ctx)
+{
+    const auto childrenSize = node->ChildrenSize();
 
     TTypeAnnotationNode::TListType rightFilterItemTypes;
     rightFilterItemTypes.reserve(rightItemTypes.size());
     for (auto itemType : rightItemTypes) {
-        if (joinType == "Left" && itemType->GetKind() != ETypeAnnotationKind::Optional) {
-            itemType = ctx.MakeType<TOptionalExprType>(itemType);
-        }
-        rightFilterItemTypes.push_back(itemType);
+        rightFilterItemTypes.push_back(MakeHashJoinNullableSideType(itemType, joinType, ctx));
     }
 
-    // Left filter.
-    if (childrenSize > TDqBlockHashJoinCore::idx_LeftFilter) {
-        auto& leftFilter = node->ChildRef(TDqBlockHashJoinCore::idx_LeftFilter);
-        auto status = ConvertToLambda(leftFilter, ctx, leftItemTypes.size());
+    if (childrenSize > TJoinCore::idx_LeftFilter) {
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_LeftFilter), leftItemTypes, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
-        if (!UpdateLambdaAllArgumentsTypes(leftFilter, leftItemTypes, ctx)) {
-            return TStatus::Error;
-        }
-        if (!leftFilter->GetTypeAnn()) {
-            return TStatus::Repeat;
-        }
     }
 
-    // Right filter.
-    if (childrenSize > TDqBlockHashJoinCore::idx_RightFilter) {
-        auto& rightFilter = node->ChildRef(TDqBlockHashJoinCore::idx_RightFilter);
-        auto status = ConvertToLambda(rightFilter, ctx, rightFilterItemTypes.size());
+    if (childrenSize > TJoinCore::idx_RightFilter) {
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_RightFilter), rightFilterItemTypes, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
-        if (!UpdateLambdaAllArgumentsTypes(rightFilter, rightFilterItemTypes, ctx)) {
-            return TStatus::Error;
-        }
-        if (!rightFilter->GetTypeAnn()) {
-            return TStatus::Repeat;
-        }
     }
 
-    // Common filter.
-    if (childrenSize > TDqBlockHashJoinCore::idx_CommonFilter) {
+    if (childrenSize > TJoinCore::idx_CommonFilter) {
         auto commonInputs = leftItemTypes;
         commonInputs.insert(commonInputs.end(), rightFilterItemTypes.begin(), rightFilterItemTypes.end());
-        auto& commonFilter = node->ChildRef(TDqBlockHashJoinCore::idx_CommonFilter);
-        auto status = ConvertToLambda(commonFilter, ctx, commonInputs.size());
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_CommonFilter), commonInputs, ctx);
         if (status.Level != TStatus::Ok) {
             return status;
         }
+    }
 
-        if (!UpdateLambdaAllArgumentsTypes(commonFilter, commonInputs, ctx)) {
-            return TStatus::Error;
+    return TStatus::Ok;
+}
+
+TStatus AnnotateDqScalarHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureMinMaxArgsCount(*node, 8, 11, ctx)) {
+        return TStatus::Error;
+    }
+
+    const auto& leftInputNode = *node->Child(TDqScalarHashJoinCore::idx_LeftInput);
+    const auto& rightInputNode = *node->Child(TDqScalarHashJoinCore::idx_RightInput);
+    const auto& joinTypeNode = *node->Child(TDqScalarHashJoinCore::idx_JoinKind);
+    if (!EnsureHashJoinCoreKindAndKeys(joinTypeNode, *node->Child(TDqScalarHashJoinCore::idx_LeftKeyColumns),
+            *node->Child(TDqScalarHashJoinCore::idx_RightKeyColumns), ctx)) {
+        return TStatus::Error;
+    }
+    if (!EnsureHashJoinSettings(*node->Child(TDqScalarHashJoinCore::idx_Settings), ctx)) {
+        return TStatus::Error;
+    }
+    if (!EnsureWideFlowType(leftInputNode, ctx) || !EnsureWideFlowType(rightInputNode, ctx)) {
+        return TStatus::Error;
+    }
+
+    const auto joinType = joinTypeNode.Content();
+    const auto& leftItemTypes = GetWideFlowOrStreamComponents(*leftInputNode.GetTypeAnn())->GetItems();
+    const auto& rightItemTypes = GetWideFlowOrStreamComponents(*rightInputNode.GetTypeAnn())->GetItems();
+
+    if (const auto status = AnnotateHashJoinCoreFilters<TDqScalarHashJoinCore>(node, leftItemTypes, rightItemTypes, joinType, ctx);
+        status.Level != TStatus::Ok)
+    {
+        return status;
+    }
+
+    TTypeAnnotationNode::TListType resultItems(leftItemTypes.begin(), leftItemTypes.end());
+    if (joinType == MarkJoinKind) {
+        resultItems.push_back(MakeMarkType(ctx));
+    } else if (joinType != "LeftSemi" && joinType != "LeftOnly") {
+        for (auto itemType : rightItemTypes) {
+            resultItems.push_back(MakeHashJoinNullableSideType(itemType, joinType, ctx));
         }
+    }
 
-        if (!commonFilter->GetTypeAnn()) {
-            return TStatus::Repeat;
+    node->SetTypeAnn(ctx.MakeType<TFlowExprType>(ctx.MakeType<TMultiExprType>(resultItems)));
+    return TStatus::Ok;
+}
+
+TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureMinMaxArgsCount(*node, 8, 11, ctx)) {
+        return TStatus::Error;
+    }
+
+    const auto& leftInputNode = *node->Child(TDqBlockHashJoinCore::idx_LeftInput);
+    const auto& rightInputNode = *node->Child(TDqBlockHashJoinCore::idx_RightInput);
+    const auto& joinTypeNode = *node->Child(TDqBlockHashJoinCore::idx_JoinKind);
+    if (!EnsureHashJoinCoreKindAndKeys(joinTypeNode, *node->Child(TDqBlockHashJoinCore::idx_LeftKeyColumns),
+            *node->Child(TDqBlockHashJoinCore::idx_RightKeyColumns), ctx)) {
+        return TStatus::Error;
+    }
+    if (!EnsureHashJoinSettings(*node->Child(TDqBlockHashJoinCore::idx_Settings), ctx)) {
+        return TStatus::Error;
+    }
+    const auto joinType = joinTypeNode.Content();
+
+    TTypeAnnotationNode::TListType leftItemTypes;
+    if (!EnsureWideStreamBlockType(leftInputNode, leftItemTypes, ctx)) {
+        return TStatus::Error;
+    }
+    // Remove length column
+    leftItemTypes.pop_back();
+
+    TTypeAnnotationNode::TListType rightItemTypes;
+    if (!EnsureWideStreamBlockType(rightInputNode, rightItemTypes, ctx)) {
+        return TStatus::Error;
+    }
+    // Remove length column
+    rightItemTypes.pop_back();
+
+    if (const auto status = AnnotateHashJoinCoreFilters<TDqBlockHashJoinCore>(node, leftItemTypes, rightItemTypes, joinType, ctx);
+        status.Level != TStatus::Ok)
+    {
+        return status;
+    }
+
+    TTypeAnnotationNode::TListType resultItems;
+    for (auto itemType : leftItemTypes) {
+        resultItems.push_back(ctx.MakeType<TBlockExprType>(itemType));
+    }
+    if (joinType == MarkJoinKind) {
+        resultItems.push_back(ctx.MakeType<TBlockExprType>(MakeMarkType(ctx)));
+    } else if (joinType != "LeftSemi" && joinType != "LeftOnly") {
+        for (auto itemType : rightItemTypes) {
+            resultItems.push_back(ctx.MakeType<TBlockExprType>(MakeHashJoinNullableSideType(itemType, joinType, ctx)));
         }
     }
 
@@ -739,7 +817,16 @@ TStatus AnnotateDqBlockHashJoinCore(const TExprNode::TPtr& node, TExprContext& c
     resultItems.push_back(ctx.MakeType<TScalarExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Uint64)));
 
     node->SetTypeAnn(ctx.MakeType<TStreamExprType>(ctx.MakeType<TMultiExprType>(resultItems)));
-    return IGraphTransformer::TStatus(TStatus::Ok);
+    return TStatus::Ok;
+}
+
+TStatus AnnotateDqPhyHashJoin(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureArgsCount(*node, TDqPhyHashJoin::idx_Settings + 1, ctx) ||
+        !EnsureHashJoinSettings(*node->Child(TDqPhyHashJoin::idx_Settings), ctx))
+    {
+        return TStatus::Error;
+    }
+    return AnnotateDqMapOrDictJoin(node, ctx);
 }
 
 class TDqTypeAnnotationTransformer final : public TVisitorTransformerBase {
@@ -748,6 +835,7 @@ public:
         : TVisitorTransformerBase(/* failOnUnknown */ true)
     {
         AddHandler({TDqBlockHashJoinCore::CallableName()}, Hndl(&AnnotateDqBlockHashJoinCore)); // Handle BlockHashJoinCore callable (from peephole)
+        AddHandler({TDqScalarHashJoinCore::CallableName()}, Hndl(&AnnotateDqScalarHashJoinCore));
         AddHandler({TDqStage::CallableName()}, Hndl(&AnnotateDqStage));
         AddHandler({TDqPhyStage::CallableName()}, Hndl(&AnnotateDqPhyStage));
         AddHandler({TDqOutput::CallableName()}, Hndl(&AnnotateDqOutput));
@@ -775,8 +863,12 @@ public:
             TDqCnBroadcast::CallableName(),
         }, Hndl(&AnnotateDqConnection));
         AddHandler({
-            TDqPhyGraceJoin::CallableName(),
             TDqPhyBlockHashJoin::CallableName(),
+            TDqPhyHashJoin::CallableName(),
+            TDqPhyScalarHashJoin::CallableName(),
+        }, Hndl(&AnnotateDqPhyHashJoin));
+        AddHandler({
+            TDqPhyGraceJoin::CallableName(),
             TDqPhyMapJoin::CallableName(),
             TDqPhyJoinDict::CallableName(),
         }, Hndl(&AnnotateDqMapOrDictJoin));

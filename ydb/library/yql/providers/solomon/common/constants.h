@@ -8,6 +8,11 @@
 
 namespace NYql::NSo::NConstants {
 
+constexpr ui32 MaxSensorsPerRow = 50;
+constexpr ui64 DefaultWriteMaxRequestsInflight = 3;
+constexpr ui64 DefaultWriteMaxPointsPerRequest = 1000;
+constexpr ui64 MaxWritePointsPerRequest = 10000;
+
 // ── HTTP request / response size limits ──────────────────────────────────────
 
 // Maximum byte length of a single HTTP GET request URL.
@@ -50,6 +55,6 @@ constexpr TDuration DefaultGridInterval = TDuration::Minutes(5);
 
 // HTTP status codes that indicate a transient server-side error and should
 // trigger a retry. 429 = Too Many Requests, 502/503/504 = gateway errors.
-constexpr std::array<long, 4> RetriableHttpCodes = {429, 502, 503, 504};
+constexpr std::array<long, 4> RetriableHttpCodes = { 429, 502, 503, 504 };
 
-} // namespace NYql::NSo::NConstants
+}   // namespace NYql::NSo::NConstants

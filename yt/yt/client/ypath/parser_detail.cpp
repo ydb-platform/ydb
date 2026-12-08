@@ -106,12 +106,14 @@ bool IsRootDesignator(char c)
 
 bool StartsWithRootDesignator(TStringBuf str)
 {
-    size_t nonSpaceIndex = str.find_first_not_of(' ');
-    if (nonSpaceIndex != TStringBuf::npos && !IsRootDesignator(str[nonSpaceIndex])) {
-        return false;
+    size_t index = str.find_first_not_of(' ');
+    if (index == TStringBuf::npos) {
+        return true;
     }
 
-    return true;
+    auto stripped = str.substr(index);
+    // "&#<id>" suppresses redirection to the object's native cell.
+    return stripped.starts_with("&#") || IsRootDesignator(stripped[0]);
 }
 
 TStringBuf ParseCluster(TStringBuf str, const IAttributeDictionaryPtr& attributes)
@@ -394,7 +396,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
 {
     std::string attrString;
     TStdStringOutput output(attrString);
-    TYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
+    TBufferedYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
 
     if (sortAttributes) {
         auto attributePairs = attributes.ListPairs();
@@ -409,6 +411,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
         BuildYsonAttributesFluently(&writer)
             .Items(attributes);
     }
+    writer.Flush();
 
     if (!attrString.empty()) {
         builder->AppendChar(TokenTypeToChar(NYson::ETokenType::LeftAngle));

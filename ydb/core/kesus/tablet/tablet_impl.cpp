@@ -12,7 +12,7 @@ namespace NKikimr {
 namespace NKesus {
 
 TKesusTablet::TKesusTablet(const TActorId& tablet, TTabletStorageInfo* info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
 {
     TabletCountersPtr.Reset(new TProtobufTabletCounters<
@@ -282,6 +282,7 @@ STFUNC(TKesusTablet::StateWork) {
         hFunc(TEvKesus::TEvAcquireSemaphore, Handle);
         hFunc(TEvKesus::TEvCreateSemaphore, Handle);
         hFunc(TEvKesus::TEvDescribeSemaphore, Handle);
+        hFunc(TEvKesus::TEvDescribeSemaphores, Handle);
         hFunc(TEvKesus::TEvDeleteSemaphore, Handle);
         hFunc(TEvKesus::TEvReleaseSemaphore, Handle);
         hFunc(TEvKesus::TEvUpdateSemaphore, Handle);

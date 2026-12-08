@@ -11,6 +11,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_arena.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_leveledssts.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/library/actors/testlib/test_runtime.h>
 
 #define STR     Cnull
 
@@ -30,6 +31,36 @@ namespace NKikimr {
         using TTask = ::NKikimr::NHullComp::TTask<TKeyLogoBlob, TMemRecLogoBlob>;
         using TUtils = ::NKikimr::NHullComp::TUtils<TKeyLogoBlob, TMemRecLogoBlob>;
         using TLeveledSstsIterator = TLeveledSsts<TKeyLogoBlob, TMemRecLogoBlob>::TIterator;
+
+        void RunInActorContext(std::function<void()> callback) {
+            class TRunner : public TActor<TRunner> {
+                std::function<void()> Callback;
+
+                STFUNC(Execute) {
+                    Y_UNUSED(ev);
+                    Callback();
+                    PassAway();
+                }
+
+            public:
+                explicit TRunner(std::function<void()> callback)
+                    : TActor(&TRunner::Execute)
+                    , Callback(std::move(callback))
+                {}
+            };
+
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            const auto actor = runtime.Register(new TRunner(std::move(callback)));
+            runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup));
+        }
+
+        template<class TKey, class TMemRec>
+        NHullComp::EAction SelectInActorContext(NHullComp::TStrategy<TKey, TMemRec>& strategy) {
+            NHullComp::EAction action = NHullComp::ActNothing;
+            RunInActorContext([&] { action = strategy.Select(); });
+            return action;
+        }
 
         struct TPriorityTestEnv {
             TTestContexts Contexts;
@@ -80,7 +111,7 @@ namespace NKikimr {
                 NHullComp::TSelectorParams params = {Boundaries, 1.0, TInstant::Zero(), {}};
                 TTask task;
                 TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap),
-                    std::move(snap.BarriersSnap), &task, false);
+                    snap.BarriersSnap.GetMemViewSnap(), &task, false);
             }
 
             void CheckRankSensors(const TString &db, ui64 rank0, ui64 rank1to16, ui64 rank17plus) const {
@@ -103,9 +134,9 @@ namespace NKikimr {
                 if (!tablesToCompact.empty()) {
                     params.FullCompactionAttrs.emplace(1, TInstant::Zero(), std::move(tablesToCompact));
                 }
-                TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+                TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, false);
-                return strategy.Select();
+                return SelectInActorContext(strategy);
             }
         };
 
@@ -182,32 +213,56 @@ namespace NKikimr {
                 auto snap = env.Ds->GetIndexSnapshot();
                 TTask task;
                 TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap),
-                    std::move(snap.BarriersSnap), &task, false);
+                    snap.BarriersSnap.GetMemViewSnap(), &task, false);
                 UNIT_ASSERT_VALUES_EQUAL(task.Priority.MaxRank, 0.5);
                 env.CheckRankSensors("LogoBlobs", 50, 0, 0);
                 env.CheckRankSensors("Blocks", 0, 0, 0);
                 env.CheckRankSensors("Barriers", 0, 0, 0);
             }
             {
-                auto snap = env.Ds->GetIndexSnapshot();
                 NHullComp::TTask<TKeyBlock, TMemRecBlock> task;
-                NHullComp::TStrategy<TKeyBlock, TMemRecBlock> strategy(snap.HullCtx, params,
-                    std::move(snap.BlocksSnap), std::move(snap.BarriersSnap), &task, false);
+                NHullComp::TStrategy<TKeyBlock, TMemRecBlock> strategy(env.Ds->HullCtx, params,
+                    env.Ds->Blocks->GetSliceSnapshot(), std::nullopt, &task, false);
                 UNIT_ASSERT_VALUES_EQUAL(task.Priority.MaxRank, 2.0);
                 env.CheckRankSensors("Blocks", 200, 0, 0);
                 env.CheckRankSensors("LogoBlobs", 50, 0, 0);
             }
             {
-                auto snap = env.Ds->GetIndexSnapshot();
-                auto barriersSnap = env.Ds->Barriers->GetIndexSnapshot();
                 NHullComp::TTask<TKeyBarrier, TMemRecBarrier> task;
-                NHullComp::TStrategy<TKeyBarrier, TMemRecBarrier> strategy(snap.HullCtx, params,
-                    std::move(snap.BarriersSnap), std::move(barriersSnap), &task, false);
+                NHullComp::TStrategy<TKeyBarrier, TMemRecBarrier> strategy(env.Ds->HullCtx, params,
+                    env.Ds->Barriers->GetSliceSnapshot(), std::nullopt, &task, false);
                 UNIT_ASSERT_VALUES_EQUAL(task.Priority.MaxRank, 0.25);
                 env.CheckRankSensors("Barriers", 25, 0, 0);
                 env.CheckRankSensors("Blocks", 200, 0, 0);
                 env.CheckRankSensors("LogoBlobs", 50, 0, 0);
             }
+        }
+
+        Y_UNIT_TEST(MetadataSelectionDoesNotPinFreshIndexes) {
+            TPriorityTestEnv env;
+            const auto indexBytes = env.Contexts.GetVCtx()->FreshIndex.GetCounter();
+            const NHullComp::TSelectorParams params = {env.Boundaries, 1.0, TInstant::Zero(), {}};
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name);
+            const auto recipient = runtime.AllocateEdgeActor();
+            auto check = [&]<class TKey, class TMemRec>(auto& index, const TKey& key, const TMemRec& memRec) {
+                const i64 beforeWrites = indexBytes->Val();
+                index.PutToFresh(1, key, memRec);
+                std::unique_ptr<IActor> selector(NHullComp::CreateSelectorActor(false, *env.Ds, index, params,
+                    recipient, std::make_unique<NHullComp::TTask<TKey, TMemRec>>(), false));
+
+                env.Contexts.RetireFresh(index);
+
+                UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), beforeWrites);
+                runtime.Register(selector.release());
+                const auto selected = runtime.GrabEdgeEvent<NHullComp::TSelected<TKey, TMemRec>>(recipient);
+                const auto action = selected->Get()->Action;
+                UNIT_ASSERT_C(action == NHullComp::ActNothing, NHullComp::ActionToStr(action));
+            };
+            check(*env.Ds->Blocks, TKeyBlock(1), TMemRecBlock(1));
+            check(*env.Ds->Barriers, TKeyBarrier(1, 0, 1, 1, true), TMemRecBarrier(1, 1, TBarrierIngress()));
         }
 
         Y_UNIT_TEST(RankSensorsUpdatedBeforePromotion) {
@@ -291,8 +346,10 @@ namespace NKikimr {
             // calculate storage ratio
             TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriersEssence =
                 snap.BarriersSnap.CreateEssence(snap.HullCtx);
-            NHullComp::TStrategyStorageRatio<TKeyLogoBlob, TMemRecLogoBlob>
-                (snap.HullCtx, snap.LogoBlobsSnap, std::move(barriersEssence), true).Work();
+            RunInActorContext([&] {
+                NHullComp::TStrategyStorageRatio<TKeyLogoBlob, TMemRecLogoBlob>
+                    (snap.HullCtx, snap.LogoBlobsSnap, std::move(barriersEssence), true).Work();
+            });
 
             snap.LogoBlobsSnap.Output(STR);
             STR << "\n";
@@ -305,9 +362,9 @@ namespace NKikimr {
             STR << "Selecting Strategy\n";
             TTask task;
             NHullComp::TSelectorParams params = {boundaries, 1.0, TInstant::Seconds(0), {}};
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            auto action = strategy.Select();
+            auto action = SelectInActorContext(strategy);
             STR << "action = " << NHullComp::ActionToStr(action) << "\n";
         }
 
@@ -540,9 +597,9 @@ namespace NKikimr {
             NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Seconds(0), {}};
             params.FreeChunksBudget = 1;
             params.EmergencyMode = true;
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
             UNIT_ASSERT_VALUES_EQUAL(task.Priority.MaxRank, 2.0 / 128);
             UNIT_ASSERT(task.Priority.EmergencyMode);
@@ -600,9 +657,9 @@ namespace NKikimr {
             NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Seconds(0), {}};
             params.FreeChunksBudget = Max<ui32>();
             params.EmergencyMode = false;
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::BalanceLevel);
         }
 
@@ -623,10 +680,41 @@ namespace NKikimr {
             NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Seconds(0), {}};
             params.FreeChunksBudget = 1;
             params.EmergencyMode = true;
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActDeleteSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActDeleteSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::DelSst);
+        }
+
+        Y_UNIT_TEST(LogoBlobSelectionReleasesFreshBeforeScanningDeletableSst) {
+            TSynthHull hull(1);
+            auto& index = *hull.Ds->LogoBlobs;
+            const auto bytes = hull.Ctx.GetVCtx()->FreshIndex.GetCounter();
+            const i64 beforeWrites = bytes->Val();
+            index.PutToFresh(1, TKeyLogoBlob(TLogoBlobID(2, 1, 1, 0, 1, 0)), TMemRecLogoBlob());
+            const auto now = TAppData::TimeProvider->Now();
+            auto ratio = MakeIntrusive<NHullComp::TSstRatio>(now);
+            ratio->IndexItemsTotal = 128;
+            auto sst = hull.MakeSst(1, 1, 128, 10, 100, ratio);
+            sst->StorageRatio.Set(ratio, now);
+            hull.PutLevel(0, sst);
+
+            RunInActorContext([&] {
+                bool retired = false;
+                NHullComp::TCompactionYield yield(TDuration::Zero(), [&] {
+                    if (!retired) {
+                        hull.Ctx.RetireFresh(index);
+                        UNIT_ASSERT_VALUES_EQUAL(bytes->Val(), beforeWrites);
+                        retired = true;
+                    }
+                });
+                TTask task;
+                NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Zero(), {}};
+                TStrategy strategy(hull.Ds->HullCtx, params, index.GetIndexSnapshot(),
+                    hull.Ds->Barriers->GetMemViewSnapshot(), &task, true, &yield);
+                AssertAction(strategy.Select(), NHullComp::ActDeleteSsts);
+                UNIT_ASSERT(retired);
+            });
         }
 
         // An sst whose huge data is mostly garbage, so TStrategyFreeSpace wants to squeeze
@@ -728,9 +816,9 @@ namespace NKikimr {
             params.FreeChunksBudget = 1;
             params.EmergencyMode = true;
 
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
             UNIT_ASSERT(task.Forecast.Valid);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
@@ -745,9 +833,9 @@ namespace NKikimr {
             auto params = f.Params(2, f.Requested);
 
             TTask task;
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Explicit);
             UNIT_ASSERT(task.Forecast.Valid);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, CountSstsToDelete(task));
@@ -762,9 +850,9 @@ namespace NKikimr {
             auto snap = hull.Ds->GetIndexSnapshot();
             TTask task;
             NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Seconds(0), {}};
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                     &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActNothing);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActNothing);
             UNIT_ASSERT(!task.Forecast.Valid);
         }
 
@@ -919,7 +1007,6 @@ namespace NKikimr {
             auto &level = hull.Ds->Blocks->CurSlice->SortedLevels[hull.Ds->Blocks->CurSlice->SortedLevels.size() - 1];
             level.Put(sst);
 
-            auto snap = hull.Ds->GetIndexSnapshot();
             THashSet<ui64> ids{42};
             NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Seconds(0),
                 NHullComp::TFullCompactionAttrs(1, TInstant::Seconds(0), ids)};
@@ -929,9 +1016,9 @@ namespace NKikimr {
 
             using TBlockStrategy = ::NKikimr::NHullComp::TStrategy<TKeyBlock, TMemRecBlock>;
             TBlockTask task;
-            TBlockStrategy strategy(snap.HullCtx, params, std::move(snap.BlocksSnap), std::move(snap.BarriersSnap),
+            TBlockStrategy strategy(hull.Ds->HullCtx, params, hull.Ds->Blocks->GetSliceSnapshot(), std::nullopt,
                 &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             UNIT_ASSERT(task.Forecast.Valid);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 0u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
@@ -942,11 +1029,10 @@ namespace NKikimr {
             // Allocator off: the same SST is rewritten into an exclusive chunk, which
             // a zero budget cannot pay for, so the job is not started.
             params.StripeSstBytes = 0;
-            auto snap2 = hull.Ds->GetIndexSnapshot();
             TBlockTask chunkTask;
-            TBlockStrategy chunkStrategy(snap2.HullCtx, params, std::move(snap2.BlocksSnap),
-                std::move(snap2.BarriersSnap), &chunkTask, true);
-            AssertAction(chunkStrategy.Select(), NHullComp::ActNothing);
+            TBlockStrategy chunkStrategy(hull.Ds->HullCtx, params, hull.Ds->Blocks->GetSliceSnapshot(), std::nullopt,
+                &chunkTask, true);
+            AssertAction(SelectInActorContext(chunkStrategy), NHullComp::ActNothing);
             UNIT_ASSERT(!chunkTask.Forecast.Valid);
         }
 
@@ -969,9 +1055,9 @@ namespace NKikimr {
             params.EmergencyMode = true;
             params.AppendBlockSize = append;
 
-            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), std::move(snap.BarriersSnap),
+            TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap), snap.BarriersSnap.GetMemViewSnap(),
                 &task, true);
-            AssertAction(strategy.Select(), NHullComp::ActCompactSsts);
+            AssertAction(SelectInActorContext(strategy), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
             UNIT_ASSERT(task.Forecast.Valid);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);

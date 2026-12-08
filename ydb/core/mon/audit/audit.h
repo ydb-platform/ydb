@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/audit/audit_log.h>
 #include <ydb/core/protos/config.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
@@ -12,7 +13,7 @@ namespace NMonitoring::NAudit {
 
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request);
 
-using TAuditParts = TVector<std::pair<TString, TString>>;
+using TAuditParts = NKikimr::NAudit::TAuditLogFields;
 
 enum ERequestStatus {
     Success,
@@ -32,9 +33,16 @@ public:
     bool AuditableRequest(const NHttp::THttpIncomingRequestPtr& request) const;
 
 private:
-    void AddAuditLogPart(TStringBuf name, const TString& value);
-
-    TAuditParts Parts;
+    TString RemoteAddress;
+    TString Method;
+    TString Url;
+    TString Params;
+    TString Body;
+    TString Subject;
+    TString SanitizedToken;
+    TString CloudId;
+    TString FolderId;
+    TString ResourceId;
     bool Auditable = false;
     NACLibProto::ESubjectType SubjectType = NACLibProto::SUBJECT_TYPE_ANONYMOUS;
 };

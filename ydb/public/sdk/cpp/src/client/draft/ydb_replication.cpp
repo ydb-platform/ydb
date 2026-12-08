@@ -128,6 +128,101 @@ NYdb::NIssue::TIssues IssuesFromMessage(const ::google::protobuf::RepeatedPtrFie
 TReplicationDescription::TReplicationDescription(const Ydb::Replication::DescribeReplicationResult& desc)
     : ConnectionParams_(desc.connection_params())
 {
+    if (desc.has_availability_period()) {
+        const auto& period = desc.availability_period();
+        AvailabilityPeriodKind_ = EAvailabilityPeriodKind::Invalid;
+        if (period.has_unlimited()) {
+            AvailabilityPeriodKind_ = EAvailabilityPeriodKind::Unlimited;
+        } else if (period.has_duration()) {
+            const auto& duration = period.duration();
+            constexpr int nanosPerMillisecond = 1000000;
+            constexpr auto maxSeconds = google::protobuf::util::TimeUtil::kDurationMaxSeconds;
+            const bool roundingOverflows = duration.seconds() == maxSeconds
+                && duration.nanos() > 1000000000 - nanosPerMillisecond;
+            if (!roundingOverflows && google::protobuf::util::TimeUtil::IsDurationValid(duration)
+                && duration.seconds() >= 0 && duration.nanos() >= 0
+                && (duration.seconds() > 0 || duration.nanos() > 0))
+            {
+                AvailabilityPeriodKind_ = EAvailabilityPeriodKind::Finite;
+                // The server reports the effective duration rounded up to milliseconds.
+                const auto millis = duration.seconds() * 1000
+                    + (duration.nanos() + nanosPerMillisecond - 1) / nanosPerMillisecond;
+                AvailabilityPeriod_ = TDuration::MilliSeconds(millis);
+            }
+        }
+    }
+
+    if (desc.has_transactions()) {
+        auto& transactions = Transactions_.emplace();
+        transactions.Assigned.reserve(desc.transactions().assigned_size());
+        for (const auto& item : desc.transactions().assigned()) {
+            transactions.Assigned.push_back(TAssignedTransaction{
+                .UpperBoundBarrier = NScheme::TVirtualTimestamp(item.upper_bound_barrier()),
+                .WriteTxId = item.write_tx_id(),
+            });
+        }
+        transactions.Pending.reserve(desc.transactions().pending_size());
+        for (const auto& version : desc.transactions().pending()) {
+            transactions.Pending.emplace_back(version);
+        }
+    }
+    if (desc.has_schema_sync()) {
+        const auto& from = desc.schema_sync();
+        auto& schemaSync = SchemaSync_.emplace();
+        schemaSync.InitialRoundDone = from.initial_round_done();
+        if (from.has_last_round_time()) {
+            schemaSync.LastRoundTime = TInstant::MicroSeconds(
+                google::protobuf::util::TimeUtil::TimestampToMicroseconds(from.last_round_time()));
+        }
+        if (from.has_last_walk_time()) {
+            schemaSync.LastWalkTime = TInstant::MicroSeconds(
+                google::protobuf::util::TimeUtil::TimestampToMicroseconds(from.last_walk_time()));
+        }
+        schemaSync.RoundIssues = IssuesFromMessage(from.round_issues());
+        schemaSync.ObjectCount = from.object_count();
+        schemaSync.Objects.reserve(from.objects_size());
+        for (const auto& object : from.objects()) {
+            using EObjectState = TSchemaSyncObject::EState;
+            EObjectState state = EObjectState::Unspecified;
+            switch (object.state()) {
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_PENDING:
+                state = EObjectState::Pending;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_ACTIVE:
+                state = EObjectState::Active;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_BLOCKED:
+                state = EObjectState::Blocked;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::STATE_DROPPING:
+                state = EObjectState::Dropping;
+                break;
+            default:
+                break;
+            }
+            using EObjectKind = TSchemaSyncObject::EKind;
+            EObjectKind kind = EObjectKind::Unspecified;
+            switch (object.kind()) {
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TABLE:
+                kind = EObjectKind::Table;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TOPIC:
+                kind = EObjectKind::Topic;
+                break;
+            default:
+                break;
+            }
+            schemaSync.Objects.push_back(TSchemaSyncObject{
+                .SrcPath = object.source_path(),
+                .DstPath = object.destination_path(),
+                .State = state,
+                .Issues = IssuesFromMessage(object.issues()),
+                .Kind = kind,
+            });
+        }
+        schemaSync.NotReplicated.assign(from.not_replicated().begin(), from.not_replicated().end());
+    }
+
     Items_.reserve(desc.items_size());
     for (const auto& item : desc.items()) {
         Items_.push_back(TItem{
@@ -137,6 +232,7 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
             .Stats = TStats(item.stats()),
             .SrcChangefeedName = item.has_source_changefeed_name()
                 ? std::make_optional(item.source_changefeed_name()) : std::nullopt,
+            .Issues = IssuesFromMessage(item.issues()),
         });
     }
 
@@ -179,6 +275,14 @@ const std::vector<TReplicationDescription::TItem> TReplicationDescription::GetIt
     return Items_;
 }
 
+TReplicationDescription::EAvailabilityPeriodKind TReplicationDescription::GetAvailabilityPeriodKind() const {
+    return AvailabilityPeriodKind_;
+}
+
+const std::optional<TDuration>& TReplicationDescription::GetAvailabilityPeriod() const {
+    return AvailabilityPeriod_;
+}
+
 TReplicationDescription::EConsistencyLevel TReplicationDescription::GetConsistencyLevel() const {
     return static_cast<EConsistencyLevel>(ConsistencyLevel_.index());
 }
@@ -187,6 +291,14 @@ const TGlobalConsistency& TReplicationDescription::GetGlobalConsistency() const 
     return std::get<TGlobalConsistency>(ConsistencyLevel_);
 }
 
+
+const std::optional<TReplicationDescription::TTransactions>& TReplicationDescription::GetTransactions() const {
+    return Transactions_;
+}
+
+const std::optional<TReplicationDescription::TSchemaSync>& TReplicationDescription::GetSchemaSync() const {
+    return SchemaSync_;
+}
 
 TReplicationDescription::EState TReplicationDescription::GetState() const {
     return static_cast<EState>(State_.index());

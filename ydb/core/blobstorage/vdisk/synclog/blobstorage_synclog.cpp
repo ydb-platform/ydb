@@ -2,6 +2,7 @@
 #include "blobstorage_synclogdata.h"
 #include "blobstorage_synclogmsgwriter.h"
 #include "blobstorage_synclogkeeper.h"
+#include "blobstorage_synclogkeeper_committer.h"
 #include "blobstorage_synclogrecovery.h"
 #include "blobstorage_syncloghttp.h"
 #include "blobstorage_synclogreader.h"
@@ -119,7 +120,7 @@ namespace NKikimr {
                                                                 SlCtx->VCtx->Top,
                                                                 SlCtx->VCtx->VDiskLogPrefix,
                                                                 ctx.ActorSystem());
-                KeeperId = ctx.Register(CreateSyncLogKeeperActor(SlCtx, std::move(Repaired)));
+                KeeperId = ctx.Register(CreateSyncLogKeeperActor(SlCtx, std::move(Repaired), ctx.SelfID));
                 ActiveActors.Insert(KeeperId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
                 TThis::Become(&TThis::StateFunc);
             }
@@ -129,7 +130,8 @@ namespace NKikimr {
 
                 TInstant now = TAppData::TimeProvider->Now();
                 const NKikimrBlobStorage::TEvVSync &record = ev->Get()->Record;
-                TSyncState oldSyncState = SyncStateFromSyncState(record.GetSyncState());
+                const bool speculative = record.HasReadAfter();
+                const TSyncState readFrom = ev->Get()->GetReadCursor();
                 const TVDiskID sourceVDisk = VDiskIDFromVDiskID(record.GetSourceVDiskID());
                 const TVDiskID targetVDisk = VDiskIDFromVDiskID(record.GetTargetVDiskID());
 
@@ -162,8 +164,8 @@ namespace NKikimr {
 
                 // check IncarnationGuid and reply with correct (IncarnationGuid, DbBirthLsn)
                 // if it has been changed
-                if (VDiskIncarnationGuid != oldSyncState.Guid) {
-                    YDB_LOG_WARN_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogRead): FULL_RECOVER(unequal guid); " "sourceVDisk# %s targetVDisk# %s oldSyncState# %s" " DbBirthLsn# %" PRIu64, sourceVDisk.ToString().data(), targetVDisk.ToString().data(), oldSyncState.ToString().data(), GetDbBirthLsn()));
+                if (VDiskIncarnationGuid != readFrom.Guid) {
+                    YDB_LOG_WARN_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogRead): FULL_RECOVER(unequal guid); " "sourceVDisk# %s targetVDisk# %s readFrom# %s" " DbBirthLsn# %" PRIu64, sourceVDisk.ToString().data(), targetVDisk.ToString().data(), readFrom.ToString().data(), GetDbBirthLsn()));
 
                     auto status = NKikimrProto::RESTART;
                     TSyncState syncState(VDiskIncarnationGuid, GetDbBirthLsn());
@@ -174,25 +176,32 @@ namespace NKikimr {
                     return;
                 }
 
-                if (!SlCtx->IsReadOnlyVDisk) {
-                    // cut the log (according to confirmed old synced state)
-                    CutLog(ctx, sourceVDisk, oldSyncState.SyncedLsn);
+                const TSyncState confirmed = SyncStateFromSyncState(record.GetSyncState());
+                if (!speculative || (record.GetConfirmSyncState() && confirmed.Guid == readFrom.Guid &&
+                        confirmed.SyncedLsn <= readFrom.SyncedLsn)) {
+                    AcknowledgePeerRead(ctx, sourceVDisk, confirmed.SyncedLsn);
                 }
 
-                ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(sourceVDisk));
-                ctx.Send(KeeperId, new TEvSyncLogUpdateNeighbourSyncedLsn(orderNumber, oldSyncState.SyncedLsn));
-
                 // process the request further asyncronously
-                NeighborsPtr->Lock(sourceVDisk, oldSyncState.SyncedLsn);
+                NeighborsPtr->Lock(sourceVDisk, readFrom.SyncedLsn);
                 auto aid = ctx.Register(CreateSyncLogReaderActor(SlCtx, VDiskIncarnationGuid, ev, ctx.SelfID, KeeperId,
                     SelfVDiskId, sourceVDisk, GetDbBirthLsn(), now));
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
 
+            void Handle(TEvSyncLogReserveFullSync::TPtr& ev) {
+                Send(ev->Forward(KeeperId));
+            }
+
+            void Handle(TEvSyncLogWatch::TPtr& ev) {
+                Send(ev->Forward(KeeperId));
+            }
+
             void Handle(TEvSyncLogPut::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncPutMsgs();
                 YDB_LOG_DEBUG_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogPut): recs# %s", ev->Get()->GetRecs().ToString().data()));
-                ctx.Send(ev->Forward(KeeperId));
+                ev->Rewrite(ev->Type, KeeperId);
+                ctx.Send(ev.Release());
             }
 
             void Handle(TEvSyncLogPutSst::TPtr& ev, const TActorContext& ctx) {
@@ -207,13 +216,13 @@ namespace NKikimr {
             }
 
             void Handle(TEvSyncLogDbBirthLsn::TPtr &ev, const TActorContext &ctx) {
-                Y_UNUSED(ctx);
                 DbBirthLsn = ev->Get()->DbBirthLsn;
+                ctx.Send(ev->Forward(KeeperId));
             }
 
-            void CutLog(const TActorContext &ctx, const TVDiskID &vdisk, ui64 syncedLsn) {
+            void AcknowledgePeerRead(const TActorContext &ctx, const TVDiskID &vdisk, ui64 syncedLsn) {
                 ui64 currentSyncedLsn = NeighborsPtr->GetSyncedLsn(vdisk);
-                if (currentSyncedLsn < syncedLsn) {
+                if (!SlCtx->IsReadOnlyVDisk && currentSyncedLsn < syncedLsn) {
                     // store prev min value
                     ui64 prevMinLsn = NeighborsPtr->GlobalSyncedLsn();
                     // update synced lsn and reorder queue
@@ -221,16 +230,28 @@ namespace NKikimr {
                     // get current min value
                     ui64 curMinLsn = NeighborsPtr->GlobalSyncedLsn();
                     Y_VERIFY_S(prevMinLsn <= curMinLsn, SlCtx->VCtx->VDiskLogPrefix
-                            << "TSyncLogActor::CutLog: currentSyncedLsn# " << currentSyncedLsn
+                            << "TSyncLogActor::AcknowledgePeerRead: currentSyncedLsn# " << currentSyncedLsn
                             << " syncedLsn# " << syncedLsn << " vdisk# " << vdisk.ToString()
                             << " prevMinLsn# " << prevMinLsn << " curMinLsn# " << curMinLsn);
                     if (prevMinLsn < curMinLsn) {
                         ctx.Send(KeeperId, new TEvSyncLogTrim(curMinLsn));
                     }
                 }
+                const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(vdisk));
+                ctx.Send(KeeperId, new TEvSyncLogUpdateNeighbourSyncedLsn(orderNumber, syncedLsn));
             }
 
             void Handle(NPDisk::TEvCutLog::TPtr &ev, const TActorContext &ctx) {
+                ctx.Send(ev->Forward(KeeperId));
+            }
+
+            // Committer reports pass this mailbox after the TEvSyncLogPut sent before them (see SyncLogId in
+            // the keeper).
+            void Handle(TEvSyncLogCommitDone::TPtr &ev, const TActorContext &ctx) {
+                ctx.Send(ev->Forward(KeeperId));
+            }
+
+            void Handle(TEvSyncLogDiskOutOfSpace::TPtr &ev, const TActorContext &ctx) {
                 ctx.Send(ev->Forward(KeeperId));
             }
 
@@ -293,8 +314,12 @@ namespace NKikimr {
             }
 
             STRICT_STFUNC(StateFunc,
+                hFunc(TEvSyncLogReserveFullSync, Handle)
+                hFunc(TEvSyncLogWatch, Handle)
                 HFunc(TEvSyncLogPut, Handle)
                 HFunc(TEvSyncLogPutSst, Handle)
+                HFunc(TEvSyncLogCommitDone, Handle)
+                HFunc(TEvSyncLogDiskOutOfSpace, Handle)
                 HFunc(TEvBlobStorage::TEvVSync, Handle)
                 HFunc(TEvSyncLogReadFinished, Handle)
                 HFunc(TEvSyncLogDbBirthLsn, Handle)

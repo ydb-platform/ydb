@@ -1,28 +1,12 @@
 #include "select_builder.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <util/string/builder.h>
-#include <util/string/escape.h>
 
 #include <format>
 
 namespace NKikimr::NStat {
-
-namespace {
-
-struct TEscapedId {
-    TStringBuf raw;
-};
-
-TStringBuilder& operator<<(TStringBuilder& out, const TEscapedId& identifier) {
-    // Reference: https://ydb.tech/docs/ru/yql/reference/syntax/lexer?version=v25.4#keywords-and-ids
-    // YDB has additional restrictions for column and table names, but we don't rely on them.
-    auto escaped = EscapeC(identifier.raw);
-    SubstGlobal(escaped, "`", "\\`");
-    out << '`' << escaped << '`';
-    return out;
-}
-
-}
 
 ui32 TSelectBuilder::AddBuiltinAggregation(std::optional<TString> columnName, TString aggName) {
     auto column = TAggColumn{
@@ -45,7 +29,9 @@ TString TSelectBuilder::Build(
     const TStringBuf& table,
     std::optional<ui64> tabletId,
     const TStringBuf& where,
-    const TStringBuf& declares) const {
+    const TStringBuf& declares,
+    double sampleRate,
+    ui64 samplingSeed) const {
     TStringBuilder res;
     if (declares) {
         res << declares;
@@ -97,28 +83,31 @@ TString TSelectBuilder::Build(
                     } else {
                         res << ",";
                     }
-                    res << TEscapedId{columnName};
+                    res << QuoteYqlIdentifier(columnName);
                 }
                 res << "))";
             } else {
                 Y_ABORT_UNLESS(agg.ColumnName);
-                res << TEscapedId{*agg.ColumnName};
+                res << QuoteYqlIdentifier(*agg.ColumnName);
             }
             res << "," << "$f" << *agg.UdafFactory << "(" << agg.Params << "))";
         } else {
             Y_ABORT_UNLESS(agg.AggName);
             res << *agg.AggName;
             if (agg.ColumnName) {
-                res << "(" << TEscapedId{*agg.ColumnName} << ")";
+                res << "(" << QuoteYqlIdentifier(*agg.ColumnName) << ")";
             } else {
                 res << "(*)";
             }
         }
     }
 
-    res << " FROM " << TEscapedId{table};
+    res << " FROM " << QuoteYqlIdentifier(table);
     if (tabletId) {
         res << " WITH TabletId = '" << *tabletId << "'";
+    } else if (sampleRate < 1.0) {
+        res << " WITH (sampling_rate = '" << std::format("{:.17g}", sampleRate)
+            << "', sampling_seed = '" << samplingSeed << "')";
     }
     if (where) {
         res << " WHERE " << where;

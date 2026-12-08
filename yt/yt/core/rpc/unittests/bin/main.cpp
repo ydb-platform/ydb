@@ -30,8 +30,9 @@ int main(int argc, char* argv[])
         auto busConfig = New<TBusServerConfig>();
 
         if (configText.AsStringBuf().Empty()) {
-            TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
             busConfig->WriteSchema(&writer);
+            writer.Flush();
             Cout << Endl;
             return 1;
         }

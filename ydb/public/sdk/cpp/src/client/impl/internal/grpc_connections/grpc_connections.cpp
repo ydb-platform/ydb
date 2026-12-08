@@ -27,7 +27,7 @@ TPlainStatus InitCancelledStatus() {
     return TPlainStatus(EStatus::CLIENT_CANCELLED, "Client is stopped");
 }
 
-TCredentialsWaitResult ReadyResult(const NThreading::TFuture<void>& future) {
+TCredentialsWaitResult ReadyResult(NThreading::TFuture<void> future) {
     try {
         future.GetValue();
         return {};
@@ -43,15 +43,16 @@ TCredentialsWaitResult ReadyResult(const NThreading::TFuture<void>& future) {
 NThreading::TFuture<void> TGRpcConnectionsImpl::CredentialsReadyToWaitFor(
     const TDbDriverStatePtr& dbState,
     const TRpcRequestSettings& requestSettings,
-    const IQueueClientContextPtr& context) const
+    const IQueueClientContextPtr& context,
+    NThreading::TFuture<std::string>& authInfo) const
 {
-    if (!requestSettings.UseAuth) {
+    if (!requestSettings.UseAuth || authInfo.Initialized()) {
         return {};
     }
-    auto ready = dbState->GetCredentialsReady();
-    return ready.HasValue() && !(context && context->IsCancelled())
+    authInfo = dbState->GetCredentialsProvider()->GetAuthInfoAsync();
+    return authInfo.HasValue() && !(context && context->IsCancelled())
         ? NThreading::TFuture<void>{}
-        : ready;
+        : authInfo.IgnoreResult();
 }
 
 void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
@@ -102,10 +103,10 @@ void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
     } else {
         auto result = NThreading::NewPromise<TCredentialsWaitResult>();
         wait = result.GetFuture();
-        credentialsReady.Subscribe([result](const NThreading::TFuture<void>& future) mutable {
+        credentialsReady.Subscribe([result](NThreading::TFuture<void> future) mutable {
             result.TrySetValue(ReadyResult(future));
         });
-        cancelled.GetFuture().Subscribe([result](const NThreading::TFuture<void>&) mutable {
+        cancelled.GetFuture().Subscribe([result](NThreading::TFuture<void>) mutable {
             result.TrySetValue(InitCancelledStatus());
         });
         if (requestSettings.Deadline != TDeadline::Max()) {
@@ -120,7 +121,7 @@ void TGRpcConnectionsImpl::DeferUntilCredentialsReady(
     }
 
     wait.Subscribe([callback = std::move(callback), scheduleCallback = std::move(scheduleCallback)]
-        (const NThreading::TFuture<TCredentialsWaitResult>& future) mutable {
+        (NThreading::TFuture<TCredentialsWaitResult> future) mutable {
         scheduleCallback(TDeadline::Now(),
             [callback = std::move(callback), status = future.GetValue()]
             (bool scheduledSuccessfully) mutable {
@@ -140,13 +141,9 @@ bool IsTokenCorrect(const std::string& in) {
     return true;
 }
 
-std::string GetAuthInfo(TDbDriverStatePtr p) {
+std::string GetAuthInfo(NThreading::TFuture<std::string> authInfo) {
     try {
-        auto credentialsProvider = p->GetCredentialsProvider();
-        if (!credentialsProvider) {
-            throw TAuthenticationError("Credentials provider is not initialized");
-        }
-        auto token = credentialsProvider->GetAuthInfo();
+        auto token = authInfo.GetValue();
         if (!IsTokenCorrect(token)) {
             throw TAuthenticationError("token is incorrect, illegal characters found");
         }
@@ -310,7 +307,8 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , SslCredentials_(params->GetSslCredentials())
     , DefaultDatabase_(params->GetDatabase())
     , DefaultCredentialsProviderFactory_(params->GetCredentialsProviderFactory())
-    , StateTracker_(this)
+    , DiscoveryLongPollTimeout_(params->GetDiscoveryLongPollTimeout())
+    , StateTracker_(this, DiscoveryLongPollTimeout_ != TDuration::Zero())
     , DefaultDiscoveryMode_(params->GetDiscoveryMode())
     , MaxQueuedRequests_(params->GetMaxQueuedRequests())
     , MaxQueuedResponses_(params->GetMaxQueuedResponses())
@@ -557,6 +555,13 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
+    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
+    request.set_snapshot_hash(hash.data(), hash.size());
+    IQueueClientContextPtr poll;
+    if (!hash.empty()) {
+        poll = CreateContext();
+        dbState->EndpointPool.SetLongPollContext(poll);
+    }
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
 
@@ -571,7 +576,8 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.Deadline = TDeadline::AfterDuration(GET_ENDPOINTS_TIMEOUT);
+    rpcSettings.DiscoveryLongPoll = !hash.empty();
+    rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
     RunDeferred<Ydb::Discovery::V1::DiscoveryService, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse>(
@@ -580,20 +586,32 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
         dbState->shared_from_this(),
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings);
+        rpcSettings, poll);
 
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope)](NThreading::TFuture<TListEndpointsResult> future){
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+        const bool cancelled = poll && poll->IsCancelled();
+        poll.reset();
         auto strong = weakState.lock();
         auto result = future.ExtractValue();
         return driverScope->RunGuarded(
             [&] {
+                if (!hash.empty() && ((!result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
+                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
+                    || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == hash))) {
+                    result.Unchanged = true;
+                    return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
+                }
                 if (strong && result.DiscoveryStatus.IsTransportError()) {
                     strong->StatCollector.IncDiscoveryFailDueTransportError();
                 }
-                return NThreading::MakeFuture<TListEndpointsResult>(MutateDiscovery(std::move(result), strong.get()));
+                result = MutateDiscovery(std::move(result), strong.get());
+                if (DiscoveryLongPollTimeout_ == TDuration::Zero()) {
+                    result.Result.clear_snapshot_hash();
+                }
+                return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
             },
             [&] { return NThreading::MakeFuture<TListEndpointsResult>(std::move(result)); });
     });
@@ -699,19 +717,14 @@ void TGRpcConnectionsImpl::StopResponseQueue() {
     });
 }
 
-TCallMeta TGRpcConnectionsImpl::MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState) const {
+TCallMeta TGRpcConnectionsImpl::MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState,
+    NThreading::TFuture<std::string> authInfo) const {
     TCallMeta meta;
     meta.Timeout = requestSettings.Deadline;
-#ifndef YDB_GRPC_UNSECURE_AUTH
-    if (requestSettings.UseAuth) {
-        meta.CallCredentials = dbState->GetCallCredentials();
-    }
-#else
     auto credentialsProvider = dbState->GetCredentialsProvider();
     if (requestSettings.UseAuth && credentialsProvider && credentialsProvider->IsValid()) {
-        meta.Aux.push_back({YDB_AUTH_TICKET_HEADER, GetAuthInfo(dbState)});
+        meta.Aux.push_back({YDB_AUTH_TICKET_HEADER, GetAuthInfo(authInfo)});
     }
-#endif
     if (!requestSettings.TraceId.empty()) {
         meta.Aux.push_back({YDB_TRACE_ID_HEADER, requestSettings.TraceId});
     }

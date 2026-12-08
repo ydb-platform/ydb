@@ -4,6 +4,7 @@
 #include <util/generic/strbuf.h>
 #include <util/generic/yexception.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/ylimits.h>
 #include <util/string/cast.h>
 #include <library/cpp/http/io/stream.h>
 
@@ -36,6 +37,12 @@ public:
         GzipAllowMultipleStreams_ = allow;
     }
 
+    // Limit preallocation based on Content-Length, not the amount of content accepted.
+    // The content buffer may still grow beyond this hint while parsing.
+    inline void SetContentLengthReserveLimit(size_t limit) noexcept {
+        ContentLengthReserveLimit_ = limit;
+    }
+
     inline void DisableDecodeContent() noexcept {
         DecodeContent_ = false;
     }
@@ -60,6 +67,12 @@ public:
         }
         return false;
     }
+
+    // Finish a close-delimited message. Return false for premature EOF;
+    // content decoding can still throw, just as in Parse(data, 0).
+    [[nodiscard]] bool TryFinishOnEof();
+
+    static constexpr TStringBuf IncompleteResponseMessage = "incompleted http response";
 
     const char* Data() const noexcept {
         return Data_;
@@ -141,6 +154,7 @@ private:
     void ParseHeaderLine();
 
     void OnEof();
+    bool IsEofExpected() const noexcept;
 
     void ApplyHeaderLine(const TStringBuf& name, const TStringBuf& val);
 
@@ -172,6 +186,7 @@ private:
     TString ContentEncoding_;
     bool HasContentLength_ = false;
     ui64 ContentLength_ = 0;
+    size_t ContentLengthReserveLimit_ = Max<size_t>();
 
     struct TChunkInputState {
         size_t LeftBytes_ = 0;

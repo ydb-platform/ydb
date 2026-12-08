@@ -43,7 +43,7 @@
                                         ]
                                     },
                                     {
-                                      "op_name":"InnerJoin (Map)",
+                                      "op_name":"InnerJoin (ScalarHash)",
                                       "args":
                                         [
                                           {
@@ -65,7 +65,7 @@
                 ]
             },
             {
-              "op_name":"InnerJoin (Map)",
+              "op_name":"InnerJoin (ScalarHash)",
               "args":
                 [
                   {

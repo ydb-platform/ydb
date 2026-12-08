@@ -94,4 +94,27 @@ Y_UNIT_TEST_SUITE(ColumnShardConfigValidation) {
         UNIT_ASSERT_VALUES_EQUAL(error.size(), 1);
         UNIT_ASSERT_STRINGS_EQUAL(error.front(), "ColumnShardConfig: compression `zstd` does not support compression level = 100");
     }
+
+    Y_UNIT_TEST(SubColumnsHeaderPrefetchAccepted) {
+        NKikimrConfig::TColumnShardConfig CSConfig;
+        std::vector<TString> error;
+        for (const ui32 value : {ui32(sizeof(ui32)), ui32(4096)}) {
+            CSConfig.SetSubColumnsHeaderPrefetchBytes(value);
+            EValidationResult result = ValidateColumnShardConfig(CSConfig, error);
+            UNIT_ASSERT_EQUAL(result, EValidationResult::Ok);
+            UNIT_ASSERT_C(error.empty(), "Should not be errors");
+        }
+    }
+
+    Y_UNIT_TEST(SubColumnsHeaderPrefetchTooSmall) {
+        for (const ui32 value : {ui32(0), ui32(1), ui32(3)}) {
+            NKikimrConfig::TColumnShardConfig CSConfig;
+            std::vector<TString> error;
+            CSConfig.SetSubColumnsHeaderPrefetchBytes(value);
+            EValidationResult result = ValidateColumnShardConfig(CSConfig, error);
+            UNIT_ASSERT_EQUAL(result, EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(error.size(), 1);
+            UNIT_ASSERT_STRINGS_EQUAL(error.front(), "ColumnShardConfig: SubColumnsHeaderPrefetchBytes must be at least 4");
+        }
+    }
 }

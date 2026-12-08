@@ -29,7 +29,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "Limit-Filter-LeftJoin (Map)",
+                                        "Node Type": "Limit-Filter-LeftJoin (ScalarHash)-Filter",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -56,7 +56,7 @@
                                                     }
                                                 ],
                                                 "Name": "Filter",
-                                                "Predicate": "item.b.thousand == item.a.q1 AND item.a.q1 == item.b.hundred"
+                                                "Predicate": "item.b._yql_join_key0 == item.a.q1 AND item.a.q1 == item.b._yql_join_key1"
                                             },
                                             {
                                                 "Condition": "a.q1 = b.unique2",
@@ -65,10 +65,19 @@
                                                         "ExternalPlanNodeId": 4
                                                     },
                                                     {
+                                                        "InternalOperatorId": 3
+                                                    }
+                                                ],
+                                                "Name": "LeftJoin (ScalarHash)"
+                                            },
+                                            {
+                                                "Inputs": [
+                                                    {
                                                         "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "LeftJoin (Map)"
+                                                "Name": "Filter",
+                                                "Predicate": "Exist(item.unique2)"
                                             }
                                         ],
                                         "PlanNodeId": 5,

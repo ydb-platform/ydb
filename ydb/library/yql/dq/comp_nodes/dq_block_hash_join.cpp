@@ -36,6 +36,7 @@ struct TDqBlockJoinContext {
     // TComputationContext – which may differ between iterations/retries.
     TSides<TVector<TType*>> UserTypes;
     TSides<TVector<int>> ColumnPermutation;
+    TType* MarkType = nullptr;
 };
 
 class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
@@ -154,13 +155,20 @@ struct TRenamesPackedTupleOutput : TPackedTupleOutputBase<Join, IBlockLayoutConv
             TVector<arrow::Datum> nulls;
             for(auto* type:userNullTypes) {
                 auto strname = type->GetKindAsStr();
-                MKQL_ENSURE(type->IsOptional(), Sprintf("expected every type of right side to be optional when join type is Left, got type №%i: %s  ", nulls.size()+1, strname.data()));
+                MKQL_ENSURE(type->IsOptional() || type->IsNull(), Sprintf("expected every type of right side to be optional or null when join type is Left, got type №%i: %s  ", nulls.size()+1, strname.data()));
                 int blockSize = NMiniKQL::CalcBlockLen(NMiniKQL::CalcMaxBlockItemSize(type));
                 auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), type, arrowPool, blockSize, nullptr);
                 builder->Add(NYql::NUdf::TBlockItem{});
                 nulls.push_back(builder->Build(true));
             }
             this->Converters_.SelectSide(Join.NullSupplying())->Pack(nulls, this->Nulls_);
+        }
+        if constexpr (Join.Mark) {
+            auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), meta->MarkType, arrowPool, MarkValuesCount, nullptr);
+            builder->Add(NYql::NUdf::TBlockItem(true));
+            builder->Add(NYql::NUdf::TBlockItem(false));
+            builder->Add(NYql::NUdf::TBlockItem{});
+            this->Converters_.Build->Pack({builder->Build(true)}, this->Marks_);
         }
     }
 
@@ -177,13 +185,14 @@ struct TRenamesPackedTupleOutput : TPackedTupleOutputBase<Join, IBlockLayoutConv
     }
 
     TVector<arrow::Datum> FlushAndApplyRenames() {
-        if constexpr(LeftSemiOrOnly(Join.Kind)) {
+        if constexpr(Join.OutputsPreservedSideOnly()) {
             TVector<arrow::Datum> out;
             this->Converters_.SelectSide(Join.Preserved)->Unpack(this->Output_.SelectSide(Join.Preserved), out);
             this->Output_.SelectSide(Join.Preserved).Clear();
             TVector<arrow::Datum> renamed;
             for(auto rename: *this->Renames_){
-                MKQL_ENSURE(rename.Side == Join.Preserved, "renames in Semi or Only Left Join shouldn't contain columns from right side");
+                MKQL_ENSURE(rename.Side == Join.Preserved,
+                            "renames in Semi or Only Left Join shouldn't contain columns from the non-preserved side");
                 renamed.push_back(out[rename.Index]);
             }
             return renamed;
@@ -223,18 +232,23 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
             const auto& keyColumns = Meta_->KeyColumns.SelectSide(side);
             const auto roles = MakeColumnRoles(userTypes.SelectSide(side).size(), keyColumns);
             layouts.SelectSide(side) = MakeBlockLayoutConverter(helper, userTypes.SelectSide(side), roles, &ctx.ArrowMemoryPool);
-            TVector<ui32> equalNullsInputColumns;
-            equalNullsInputColumns.reserve(Meta_->Settings.EqualNullsKeys.size());
-            for (ui32 joinKeyIdx : Meta_->Settings.EqualNullsKeys) {
-                MKQL_ENSURE(joinKeyIdx < keyColumns.size(), "EqualNulls key index is out of range");
-                equalNullsInputColumns.push_back(keyColumns[joinKeyIdx]);
-            }
-            layouts.SelectSide(side)->ApplyEqualNulls(equalNullsInputColumns);
+            layouts.SelectSide(side)->ApplyEqualNulls(
+                EqualNullsInputColumns(HashJoinEqualNullsKeys(Meta_->Settings), keyColumns));
         }
         const auto& userNullTypes = userTypes.SelectSide(Join.NullSupplying());
 
+        std::unique_ptr<IBlockLayoutConverter> markConverter;
+        std::optional<TMarkJoinKeys> markKeys;
+        if constexpr (Join.Mark) {
+            markConverter = MakeBlockLayoutConverter(helper, {Meta_->MarkType}, {NPackedTuple::EColumnRole::Payload},
+                                                     &ctx.ArrowMemoryPool);
+            markKeys = MakeMarkJoinKeys(Meta_->Settings,
+                                        TSides<IBlockLayoutConverter*>{.Build = layouts.Build.get(), .Probe = layouts.Probe.get()},
+                                        userTypes);
+        }
+
         return ctx.HolderFactory.Create<TStreamValue>(
-            ctx, Streams_, std::move(layouts), Meta_.get(), userNullTypes,
+            ctx, Streams_, std::move(layouts), std::move(markConverter), std::move(markKeys), Meta_.get(), userNullTypes,
             TPackedTuplePairFilter::TryCreate(ctx, Filters_, userTypes, Meta_->KeyColumns, Meta_->ColumnPermutation));
     }
 
@@ -245,19 +259,27 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
 
       public:
         TStreamValue(TMemoryUsageInfo* memInfo, TComputationContext& ctx, TSides<IComputationNode*> streams,
-                     TSides<std::unique_ptr<IBlockLayoutConverter>> converters, const TDqBlockJoinContext* meta,
-                     const TVector<TType*>& userBuildTypes, std::optional<TPackedTuplePairFilter> pairFilter)
+                     TSides<std::unique_ptr<IBlockLayoutConverter>> converters,
+                     std::unique_ptr<IBlockLayoutConverter> markConverter, std::optional<TMarkJoinKeys> markKeys,
+                     const TDqBlockJoinContext* meta, const TVector<TType*>& userBuildTypes,
+                     std::optional<TPackedTuplePairFilter> pairFilter)
             : TBase(memInfo)
             , Meta_(meta)
             , Converters_(std::move(converters))
+            , MarkConverter_(std::move(markConverter))
             , Join_(TSides<TBlockPackedTupleSource>{.Build = {ctx, streams, meta, Converters_, ESide::Build},
                                                     .Probe = {ctx, streams, meta, Converters_, ESide::Probe}},
                     ctx, "BlockHashJoin",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
-                                                              .Probe = Converters_.Probe->GetTupleLayout()})
+                                                              .Probe = Converters_.Probe->GetTupleLayout()},
+                    std::move(markKeys))
             , Ctx_(&ctx)
-            , Output_(meta, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()}, userBuildTypes, ctx.ArrowMemoryPool)
+            , Output_(meta,
+                      {.Build = MarkConverter_ ? MarkConverter_.get() : Converters_.Build.get(),
+                       .Probe = Converters_.Probe.get()},
+                      userBuildTypes, ctx.ArrowMemoryPool)
             , PairFilter_(std::move(pairFilter))
+            , OutputRows_(MakeJoinOutputRowsCounter(ctx))
         {}
 
         void WriteFlushToOutput(NUdf::TUnboxedValue* output, typename TRenamesPackedTupleOutput<Join>::TFlushResult flush) {
@@ -266,6 +288,7 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                 output[colIndex] = Ctx_->HolderFactory.CreateArrowBlock(std::move(flush.Columns[colIndex]), Ctx_->RuntimeSettings.DatumValidation.Get());
             }
             output[cols] = Ctx_->HolderFactory.CreateArrowBlock(arrow::Datum(static_cast<uint64_t>(flush.Rows)), Ctx_->RuntimeSettings.DatumValidation.Get());
+            OutputRows_.Add(flush.Rows);
         }
 
       private:
@@ -291,10 +314,12 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
       private:
         const TDqBlockJoinContext* Meta_;
         TSides<std::unique_ptr<IBlockLayoutConverter>> Converters_;
+        std::unique_ptr<IBlockLayoutConverter> MarkConverter_;
         JoinType Join_;
         TComputationContext* Ctx_;
         TRenamesPackedTupleOutput<Join> Output_;
         std::optional<TPackedTuplePairFilter> PairFilter_;
+        NYql::NUdf::TCounter OutputRows_;
     };
 
     void RegisterDependencies() const final {
@@ -327,6 +352,7 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
 
     const auto leftType = callable.GetInput(0).GetStaticType();
     MKQL_ENSURE(leftType->IsStream(), "Expected WideStream as a left stream");
+    EnsureNoPgTypes(leftType);
     const auto leftStreamType = AS_TYPE(TStreamType, leftType);
     MKQL_ENSURE(leftStreamType->GetItemType()->IsMulti(), "Expected Multi as a left stream item type");
     const auto leftStreamComponents = GetWideComponents(leftStreamType);
@@ -337,6 +363,7 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
 
     const auto rightType = callable.GetInput(1).GetStaticType();
     MKQL_ENSURE(rightType->IsStream(), "Expected WideStream as a right stream");
+    EnsureNoPgTypes(rightType);
     const auto rightStreamType = AS_TYPE(TStreamType, rightType);
     MKQL_ENSURE(rightStreamType->GetItemType()->IsMulti(), "Expected Multi as a right stream item type");
     const auto rightStreamComponents = GetWideComponents(rightStreamType);
@@ -361,8 +388,9 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
 
     const auto leftStream = LocateNode(ctx.NodeLocator, callable, 0);
     const auto rightStream = LocateNode(ctx.NodeLocator, callable, 1);
+    meta.Settings = ParseHashJoinSettingsTuple(callable.GetInput(7));
     ValidateRenames(parsed.UserRenames, joinKind, std::ssize(meta.InputTypes.Probe) - 1,
-                    std::ssize(meta.InputTypes.Build) - 1);
+                    std::ssize(meta.InputTypes.Build) - 1, meta.Settings.Mark);
     for(ESide side: EachSide) {
         int size = std::ssize(meta.InputTypes.SelectSide(side));
         for(int index = 0; index < size; ++index) {
@@ -377,17 +405,15 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
 
     meta.Renames = BuildImplRenames(parsed.UserRenames);
 
-    meta.Settings = ParseHashJoinSettingsTuple(callable.GetInput(7));
-    if (meta.Settings.LeftIsBuild()) {
-        std::swap(meta.InputTypes.Build, meta.InputTypes.Probe);
-        std::swap(meta.KeyColumns.Build, meta.KeyColumns.Probe);
-        for (auto& rename : meta.Renames) {
-            rename.Side = OtherSide(rename.Side);
-        }
-    }
+    const bool leftIsBuild = meta.Settings.LeftIsBuild();
+    ApplyLeftBuildSwap(leftIsBuild, meta.InputTypes, meta.KeyColumns, meta.Renames);
 
     ApplyKeyColumnPermutation(meta.KeyColumns, meta.InputTypes, /* trailingColumns */ 1, meta.Renames,
                               meta.ColumnPermutation);
+    if (meta.Settings.Mark) {
+        ResetMarkRenames(meta.Renames);
+        meta.MarkType = TOptionalType::Create(TDataType::Create(NUdf::TDataType<bool>::Id, ctx.Env), ctx.Env);
+    }
 
     for(ESide side: EachSide) {
         meta.TempStateIndes.SelectSide(side) = std::exchange(ctx.Mutables.CurValueIndex, meta.InputTypes.SelectSide(side).size() + ctx.Mutables.CurValueIndex);
@@ -399,18 +425,19 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
             itemTypes.SelectSide(side).push_back(meta.InputTypes.SelectSide(side)[index]->GetItemType());
         }
     }
-    // Left/Semi/Only joins keep the rows of the SQL left input, which the swap above may have moved to Build
-    const ESide preservedSide = meta.Settings.LeftIsBuild() ? ESide::Build : ESide::Probe;
+    const ESide preservedSide = PreservedSideForLeftBuild(leftIsBuild);
     meta.UserTypes = ForceOptionalOnNullableSide(itemTypes, meta.Kind, OtherSide(preservedSide), ctx.Env);
+    for (ESide side : EachSide) {
+        EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
+    }
 
-    const auto streams = meta.Settings.LeftIsBuild()
-        ? TSides<IComputationNode*>{.Build = leftStream, .Probe = rightStream}
-        : TSides<IComputationNode*>{.Build = rightStream, .Probe = leftStream};
+    const auto streams = SidesForLeftBuild(leftIsBuild, leftStream, rightStream);
+    TJoinFilters filters = ParseJoinFiltersForBuildSide(ctx, callable, BaseInputs, leftIsBuild);
 
-    TJoinFilters filters = ParseJoinFilters(ctx, callable, BaseInputs);
-    if (meta.Settings.LeftIsBuild()) {
-        // Filters are parsed as left/right, so they have to follow the inputs swapped above
-        filters.SwapSides();
+    if (meta.Settings.Mark) {
+        ValidateMarkJoin(meta.Settings, joinKind, meta.KeyColumns.Build.size(), filters);
+        return DispatchMarkHashJoin<TBlockHashJoinWrapper, IComputationNode>(ctx.Mutables, std::move(meta), streams,
+                                                                            std::move(filters));
     }
 
     return DispatchHashJoinByKind<TBlockHashJoinWrapper, IComputationNode>(

@@ -12,6 +12,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/util/pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_TENANTS
 
@@ -122,6 +123,10 @@ public:
         pool->CopyFrom(Pool->Config);
         if (!pool->GetKind()) {
             pool->SetKind(Pool->Kind);
+        }
+        if (PoolId) {
+            // the mode of the existing pool is the one resolved at its creation, or set by BSC afterwards
+            pool->ClearBridgeMode();
         }
 
         YDB_LOG_DEBUG("Send pool request",
@@ -743,10 +748,9 @@ public:
             {"tenantPath", Tenant->Path},
             {"ev", resp->ToString()});
 
+        const bool isSuccess = (typeid(*resp) != typeid(TTenantsManager::TEvPrivate::TEvSubdomainFailed));
         using TAuditFunc = decltype(AuditLogEndConfigureDatabase);
         auto audit = [&](TAuditFunc auditFunc) {
-            bool isSuccess = (typeid(*resp) != typeid(TTenantsManager::TEvPrivate::TEvSubdomainFailed));
-
             TString issue = "";
             if (!isSuccess) {
                 issue = dynamic_cast<TTenantsManager::TEvPrivate::TEvSubdomainFailed*>(resp)->Issue;
@@ -762,7 +766,7 @@ public:
             );
         };
 
-        if (Action == CONFIGURE) {
+        if (Action == CONFIGURE || (Action == CREATE && !isSuccess)) {
             audit(AuditLogEndConfigureDatabase);
         } else if (Action == REMOVE) {
             audit(AuditLogEndRemoveDatabase);
@@ -890,8 +894,8 @@ public:
         case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied:
             {
                 auto issue = BuildErrorMsg(rec);
-                ctx.Send(OwnerId, new TTenantsManager::TEvPrivate::TEvSubdomainFailed
-                         (Tenant, issue, Ydb::StatusIds::UNAUTHORIZED));
+                ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainFailed
+                            (Tenant, issue, Ydb::StatusIds::UNAUTHORIZED), ctx);
                 break;
             }
         case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError:
@@ -971,6 +975,8 @@ public:
     {
         if (rec.GetSchemeShardReason())
             return rec.GetSchemeShardReason();
+        if (!rec.GetIssues().empty())
+            return NYql::IssuesFromMessageAsString(rec.GetIssues());
         if (IssuesMap.contains(rec.GetStatus()))
             return IssuesMap.at(rec.GetStatus());
         return TString();
@@ -2317,9 +2323,9 @@ void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorCont
 {
     if (!tenant->HasPoolsToCreate()) {
         if (tenant->State == TTenant::CREATING_POOLS)
-            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::CREATING_SUBDOMAIN), ctx);
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::CREATING_SUBDOMAIN), ctx);
         else if (tenant->State == TTenant::REMOVING_GROUPS) {
-            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::RUNNING), ctx);
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::RUNNING), ctx);
         }
         return;
     }
@@ -3811,7 +3817,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolShrinking::TPtr &ev, const TActo
         return;
     }
 
-    TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_GROUPS), ctx);
+    TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_GROUPS), ctx);
     TxProcessor->ProcessTx(CreateTxUpdatePoolState(tenant, pool, ev->Sender,
                                                    TStoragePool::SHRINKING),
                            ctx);
@@ -3847,7 +3853,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
         pool->Worker = TActorId();
         pool->GroupFitErrors = 0;
         tenant->Issue = issue;
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_POOLS), ctx);
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_POOLS), ctx);
     } else {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't update storage pool",
             {"poolName", pool->Config.GetName()},
@@ -3877,7 +3883,14 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolDeleted::TPtr &ev, const TActorC
 {
     auto tenant = ev->Get()->Tenant;
     auto pool = ev->Get()->Pool;
-    Y_ABORT_UNLESS(pool->Worker == ev->Sender);
+
+    // Pool deletion may be retried while previous worker is still running.
+    if (pool->Worker != ev->Sender) {
+        YDB_LOG_ERROR_CTX(ctx, "Ignoring TEvPrivate::TEvPoolDeleted from outdated worker",
+            {"poolName", pool->Config.GetName()},
+            {"tenantPath", tenant->Path});
+        return;
+    }
 
     TxProcessor->ProcessTx(CreateTxUpdatePoolState(tenant, pool, ev->Sender,
                                                    TStoragePool::DELETED),
@@ -3941,7 +3954,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TAc
             {"code", code},
             {"issue", issue});
 
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path,
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant,
                                                          TTenant::REMOVING_POOLS,
                                                          tenant->Worker),
                                ctx);
@@ -4030,11 +4043,22 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainReady::TPtr &ev, const TAct
 void TTenantsManager::Handle(TEvPrivate::TEvSubdomainRemoved::TPtr &ev, const TActorContext &ctx)
 {
     auto tenant = ev->Get()->Tenant;
-    Y_ABORT_UNLESS(tenant == GetTenant(tenant->Path));
-    Y_ABORT_UNLESS(tenant->State == TTenant::REMOVING_SUBDOMAIN);
-    Y_ABORT_UNLESS(tenant->Worker == ev->Sender);
+    auto currentTenant = GetTenant(tenant->Path);
+    if (tenant != currentTenant
+        || tenant->State != TTenant::REMOVING_SUBDOMAIN
+        || tenant->Worker != ev->Sender)
+    {
+        YDB_LOG_DEBUG_CTX(ctx, "Ignoring outdated subdomain removal",
+            {"tenantPath", tenant->Path},
+            {"state", tenant->State},
+            {"tenantRegistered", bool(currentTenant)},
+            {"tenantMatches", tenant == currentTenant},
+            {"expectedWorker", tenant->Worker},
+            {"sender", ev->Sender});
+        return;
+    }
 
-    TxProcessor->ProcessTx(CreateTxRemoveComputationalUnits(tenant), ctx);
+    TxProcessor->ProcessTx(CreateTxRemoveComputationalUnits(tenant, ev->Sender), ctx);
 }
 
 void TTenantsManager::Handle(TEvPrivate::TEvGroupsDecommitted::TPtr &ev, const TActorContext &ctx)
@@ -4117,7 +4141,7 @@ void TTenantsManager::Handle(TEvTenantSlotBroker::TEvTenantState::TPtr &ev, cons
     tenant->StatusRequests.clear();
 
     if (tenant->State == TTenant::REMOVING_UNITS)
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_POOLS), ctx);
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_POOLS), ctx);
 }
 
 void TTenantsManager::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr &ev, const TActorContext &ctx)

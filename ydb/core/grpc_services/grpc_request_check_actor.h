@@ -367,6 +367,15 @@ public:
         switch (entry.Status) {
         case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
             break;
+        case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
+        case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError: {
+            const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, "Unknown resource database");
+            return ReplyUnavailableAndDie(issue);
+        }
+        case NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied:
+            // ResolveResourceDatabase sends no user token, so AccessDenied is unexpected.
+            // Treat it like other permanent resolution errors, not as a reason to retry.
+            [[fallthrough]];
         default:
             YDB_LOG_WARN_COMP(NKikimrServices::GRPC_SERVER, "Unexpected status",
                 {"entry", entry});
@@ -646,13 +655,13 @@ private:
             const TString sanitizedToken = TBase::GetSanitizedToken();
             AuditContextStart(requestBaseCtx, databaseName, userSID, sanitizedToken, Attributes_);
             if (auditEnabledReceived) {
-                AuditLog(std::nullopt, requestBaseCtx->GetAuditLogParts());
+                AuditLog(auditMode.LogClass, std::nullopt, requestBaseCtx->GetAuditLogParts());
             }
 
             if (auditEnabledCompleted) {
-                requestBaseCtx->SetAuditLogHook([requestBaseCtx](ui32 status, const TAuditLogParts& parts) {
+                requestBaseCtx->SetAuditLogHook([requestBaseCtx, logClass = auditMode.LogClass](ui32 status, const TAuditLogParts& parts) {
                     AuditContextEnd(requestBaseCtx);
-                    AuditLog(status, parts);
+                    AuditLog(logClass, status, parts);
                 });
             }
         }

@@ -49,6 +49,7 @@ enum class ENodeFields : ui8 {
     MaxVDiskRawUsage,
     MaxNormalizedOccupancy,
     CapacityAlert,
+    DDisks,
     COUNT
 };
 
@@ -78,6 +79,11 @@ class TJsonNodes : public TViewerPipeClient {
         EBoardInfoRequestResource,
     };
 
+    enum class EPDisksSort {
+        Path,
+        PDiskId,
+    };
+
     std::optional<TRequestResponse<TEvInterconnect::TEvNodesInfo>> NodesInfoResponse;
     std::optional<TRequestResponse<TEvWhiteboard::TEvNodeStateResponse>> NodeStateResponse;
     std::optional<TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>> PathNavigateResponse;
@@ -91,7 +97,12 @@ class TJsonNodes : public TViewerPipeClient {
     bool DatabaseBoardInfoProcessed = false;
     bool ResourceBoardInfoProcessed = false;
     bool PDisksProcessed = false;
+    bool DDiskPoolNamesChecked = false;
+    bool DDiskStoragePoolsProcessed = false;
+    bool DDiskGroupsProcessed = false;
 
+    THashMap<std::pair<ui64, ui64>, TString> DDiskStoragePoolNames;
+    THashMap<ui32, std::pair<ui64, ui64>> DDiskGroupPools;
     std::optional<TRequestResponse<NSysView::TEvSysView::TEvGetStoragePoolsResponse>> StoragePoolsResponse;
     std::optional<TRequestResponse<NSysView::TEvSysView::TEvGetGroupsResponse>> GroupsResponse;
     std::optional<TRequestResponse<NSysView::TEvSysView::TEvGetVSlotsResponse>> VSlotsResponse;
@@ -104,6 +115,7 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvTabletStateResponse>> TabletStateResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvNodeStateResponse>> PeersStateResponse;
     std::unordered_map<TNodeId, std::unordered_set<TNodeId>> SystemViewerRequest;
+    std::unordered_set<TNodeId> OffloadedTimedOutNodes;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> SystemViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> VDiskViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> PDiskViewerResponse;
@@ -133,11 +145,14 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_set<TNodeId> RestrictedNodeIds; // due to access rights
     bool RestrictToDatabaseNodes = false; // the filter by RestrictedNodeIds is required, even if the set is empty
     std::unordered_set<TNodeId> FilterNodeIds;
+    bool FilterByNodeIds = false; // the filter by FilterNodeIds is required, even if the set is empty
+    bool StorageFilterNotApplied = false; // the filter by database pools, storage pools or groups was dropped
     std::unordered_set<ui32> FilterGroupIds;
     std::optional<std::size_t> Offset;
     std::optional<std::size_t> Limit;
     int UptimeSeconds = 0;
     bool ProblemNodesOnly = false;
+    bool AliveOnly = false;
     TString Filter;
     bool AllWhiteboardFields = false;
 
@@ -219,6 +234,8 @@ class TJsonNodes : public TViewerPipeClient {
         bool Problems = false;
         NKikimrWhiteboard::TNodeStateInfo NetworkStateInfo;
         bool Disconnected = false;
+        bool ResponseTimeout = false;
+        bool HasSystemStateData = false;
         bool HasDisks = false;
         bool HasPDiskWhiteboardResponse = false;
         bool GotDatabaseFromDatabaseBoardInfo = false;
@@ -353,6 +370,26 @@ class TJsonNodes : public TViewerPipeClient {
             }
         }
 
+        bool HasUnavailableDDisk() const {
+            using TState = NKikimrWhiteboard::TDDiskStateInfo;
+            const auto unavailable = [](TState::EComponentStatus status) {
+                return status == TState::Broken || status == TState::Initializing;
+            };
+            return std::ranges::any_of(DDisks, [unavailable](const auto& entry) {
+                const auto& disk = entry.second;
+                return (disk.HasDDiskStatus() && unavailable(disk.GetDDiskStatus()))
+                    || (disk.HasPersistentBufferStatus() && unavailable(disk.GetPersistentBufferStatus()));
+            });
+        }
+
+        bool HasDDiskSpaceProblem(ui32 threshold) const {
+            return std::ranges::any_of(DDisks, [threshold](const auto& entry) {
+                const auto& disk = entry.second;
+                return (disk.HasDDiskOccupancy() && 100 * disk.GetDDiskOccupancy() >= threshold)
+                    || (disk.HasPersistentBufferOccupancy() && 100 * disk.GetPersistentBufferOccupancy() >= threshold);
+            });
+        }
+
         void CalcCpuUsage() {
             float usage = SystemState.GetCoresUsed();
             int threads = SystemState.GetCoresTotal();
@@ -367,7 +404,7 @@ class TJsonNodes : public TViewerPipeClient {
                 SystemState.SetCoresUsed(usage);
                 SystemState.SetCoresTotal(threads);
             }
-            CpuUsage = usage / threads;
+            CpuUsage = threads ? usage / threads : 0.0f;
         }
 
         void CalcLoadAverage() {
@@ -786,6 +823,8 @@ class TJsonNodes : public TViewerPipeClient {
             SystemState.MergeFrom(systemState);
             // we received valid data, so the node should not be considered disconnected
             Disconnected = false;
+            ResponseTimeout = false;
+            HasSystemStateData = true;
             Problems = false;
             Cleanup();
             CalcDatabase();
@@ -902,11 +941,14 @@ class TJsonNodes : public TViewerPipeClient {
 
     ENodeFields SortBy = ENodeFields::NodeId;
     bool ReverseSort = false;
+    EPDisksSort PDisksSort = EPDisksSort::Path;
+    bool ReversePDisksSort = false;
     ENodeFields GroupBy = ENodeFields::NodeId;
     ENodeFields FilterGroupBy = ENodeFields::NodeId;
     TString FilterGroup;
     bool NeedFilter = false;
     bool NeedGroup = false;
+    bool NeedFilterGroupBy = false;
     bool NeedSort = false;
     bool NeedLimit = false;
     ui64 TotalNodes = 0;
@@ -915,6 +957,7 @@ class TJsonNodes : public TViewerPipeClient {
     bool NoDC = false;
     std::vector<TString> Problems;
     TString InvalidParamError;
+    static inline const TString TimeoutError = "Timeout";
 
     void AddProblem(const TString& problem) {
         for (const auto& p : Problems) {
@@ -949,10 +992,6 @@ class TJsonNodes : public TViewerPipeClient {
             result = ENodeFields::CPU;
         } else if (field == "LoadAverage") {
             result = ENodeFields::LoadAverage;
-        } else if (field == "Missing") {
-            result = ENodeFields::Missing;
-        } else if (field == "DiskSpaceUsage") {
-            result = ENodeFields::DiskSpaceUsage;
         } else if (field == "DisconnectTime") {
             result = ENodeFields::DisconnectTime;
         } else if (field == "Database") {
@@ -961,22 +1000,14 @@ class TJsonNodes : public TViewerPipeClient {
             result = ENodeFields::SubDomainKey;
         } else if (field == "SystemState") {
             result = ENodeFields::SystemState;
-        } else if (field == "PDisks") {
-            result = ENodeFields::PDisks;
-        } else if (field == "VDisks") {
-            result = ENodeFields::VDisks;
         } else if (field == "Tablets") {
             result = ENodeFields::Tablets;
-        } else if (field == "Peers") {
-            result = ENodeFields::Peers;
         } else if (field == "Connections") {
             result = ENodeFields::Connections;
         } else if (field == "SendThroughput") {
             result = ENodeFields::SendThroughput;
         } else if (field == "ReceiveThroughput") {
             result = ENodeFields::ReceiveThroughput;
-        } else if (field == "ReversePeers") {
-            result = ENodeFields::ReversePeers;
         } else if (field == "ConnectStatus") {
             result = ENodeFields::ConnectStatus;
         } else if (field == "NetworkUtilization") {
@@ -987,16 +1018,42 @@ class TJsonNodes : public TViewerPipeClient {
             result = ENodeFields::ClockSkew;
         } else if (field == "PileName") {
             result = ENodeFields::PileName;
+        }
+
+        // Cluster-level fields (storage topology, peer graphs): hidden from strict database-only users
+        // via FieldsHiddenFromStrictDatabaseUsers — add new names here and update that mask.
+        if (field == "PDisks") {
+            result = ENodeFields::PDisks;
+        } else if (field == "VDisks") {
+            result = ENodeFields::VDisks;
+        } else if (field == "DDisks") {
+            result = ENodeFields::DDisks;
+        } else if (field == "Peers") {
+            result = ENodeFields::Peers;
+        } else if (field == "ReversePeers") {
+            result = ENodeFields::ReversePeers;
+        } else if (field == "Missing") {
+            result = ENodeFields::Missing;
+        } else if (field == "DiskSpaceUsage") {
+            result = ENodeFields::DiskSpaceUsage;
         } else if (field == "MaxPDiskUsage") {
             result = ENodeFields::MaxPDiskUsage;
-        } else if (field == "MaxVDiskRawUsage") {
-            result = ENodeFields::MaxVDiskRawUsage;
         } else if (field == "MaxVDiskSlotUsage") {
             result = ENodeFields::MaxVDiskSlotUsage;
-        } else if (field == "CapacityAlert") {
-            result = ENodeFields::CapacityAlert;
+        } else if (field == "MaxVDiskRawUsage") {
+            result = ENodeFields::MaxVDiskRawUsage;
         } else if (field == "MaxNormalizedOccupancy") {
             result = ENodeFields::MaxNormalizedOccupancy;
+        } else if (field == "CapacityAlert") {
+            result = ENodeFields::CapacityAlert;
+        }
+        return result;
+    }
+
+    static EPDisksSort ParseEPDisksSort(TStringBuf sort) {
+        EPDisksSort result = EPDisksSort::Path;
+        if (sort == "PDiskId") {
+            result = EPDisksSort::PDiskId;
         }
         return result;
     }
@@ -1035,7 +1092,7 @@ class TJsonNodes : public TViewerPipeClient {
 
     bool ParsePresentationNodeField(TStringBuf paramName, TStringBuf fieldValue, ENodeFields& outField) {
         outField = ParseENodeFields(fieldValue);
-        if (outField == ENodeFields::COUNT) {
+        if (outField == ENodeFields::COUNT || outField == ENodeFields::DDisks) {
             InvalidParamError = TStringBuilder() << "unknown " << paramName << " field: " << fieldValue;
             return false;
         }
@@ -1049,6 +1106,122 @@ class TJsonNodes : public TViewerPipeClient {
         }
     }
 
+    // Cluster-level node fields: omitted from JSON for IsStrictDatabaseOnlyRequest() (see ParseENodeFields).
+    // When adding a new cluster-level API name, keep ParseENodeFields, this mask and swagger in sync.
+    // Internal fetches are unchanged – handler may still request these fields.
+    static inline const TFieldsType FieldsHiddenFromStrictDatabaseUsers = TFieldsType()
+                                                                             .set(+ENodeFields::PDisks)
+                                                                             .set(+ENodeFields::VDisks)
+                                                                             .set(+ENodeFields::DDisks)
+                                                                             .set(+ENodeFields::Peers)
+                                                                             .set(+ENodeFields::ReversePeers)
+                                                                             .set(+ENodeFields::Missing)
+                                                                             .set(+ENodeFields::DiskSpaceUsage)
+                                                                             .set(+ENodeFields::MaxPDiskUsage)
+                                                                             .set(+ENodeFields::MaxVDiskSlotUsage)
+                                                                             .set(+ENodeFields::MaxVDiskRawUsage)
+                                                                             .set(+ENodeFields::MaxNormalizedOccupancy)
+                                                                             .set(+ENodeFields::CapacityAlert);
+
+    TFieldsType GetFieldsAvailableForResponse() {
+        if (IsStrictDatabaseOnlyRequest()) {
+            return FieldsAvailable & ~FieldsHiddenFromStrictDatabaseUsers;
+        }
+        return FieldsAvailable;
+    }
+
+    TFieldsType GetFieldsRequiredForResponse() {
+        if (IsStrictDatabaseOnlyRequest()) {
+            return FieldsRequired & ~FieldsHiddenFromStrictDatabaseUsers;
+        }
+        return FieldsRequired;
+    }
+
+    bool IsNodeFieldHiddenFromStrictDatabaseUsers(ENodeFields field) {
+        return IsStrictDatabaseOnlyRequest() && IsClusterLevelNodeField(field);
+    }
+
+    bool ShouldRenderNodeField(ENodeFields field) {
+        return !IsNodeFieldHiddenFromStrictDatabaseUsers(field);
+    }
+
+    bool NeedsDDiskPoolNames() {
+        return FieldsRequested.test(+ENodeFields::DDisks) && ShouldRenderNodeField(ENodeFields::DDisks);
+    }
+
+    bool IsNodeFieldRequestedForResponse(ENodeFields field) {
+        return ShouldRenderNodeField(field)
+            && FieldsAvailable.test(+field)
+            && FieldsRequested.test(+field);
+    }
+
+    bool IsClusterLevelNodeField(ENodeFields field) const {
+        return field != ENodeFields::COUNT && FieldsHiddenFromStrictDatabaseUsers.test(+field);
+    }
+
+    void DenyStrictDatabaseOnlyQueryParam(const TStringBuf queryParam, const TString& message) {
+        YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER,
+            "Access denied: query parameter is not allowed for database-level users",
+            {"logPrefix", GetLogPrefix()},
+            {"user", GetUserSID()},
+            {"database", Database},
+            {"queryParam", queryParam});
+        TBase::ReplyAndPassAway(GETHTTPACCESSDENIED("text/plain", message), "Access denied");
+    }
+
+    // Returns true if an error response has already been sent.
+    bool DenyStrictDatabaseOnlyUnsafeQueryParams() {
+        static constexpr std::array<TStringBuf, 5> ForbiddenQueryParams = {
+            "storage_pool",
+            "pool",
+            "group_id",
+            "node_id",
+            "with",
+        };
+
+        // Restricted query parameters
+        for (TStringBuf forbiddenParam : ForbiddenQueryParams) {
+            if (Params.Has(forbiddenParam)) {
+                DenyStrictDatabaseOnlyQueryParam(forbiddenParam,
+                    TStringBuilder() << forbiddenParam << " must not be set for database-level users");
+                return true;
+            }
+        }
+
+        if (NeedGroup && IsClusterLevelNodeField(GroupBy)) {
+            DenyStrictDatabaseOnlyQueryParam("group",
+                "group must not use cluster-level field names for database-level users");
+            return true;
+        }
+        if (NeedFilterGroupBy && IsClusterLevelNodeField(FilterGroupBy)) {
+            DenyStrictDatabaseOnlyQueryParam("filter_group_by",
+                "filter_group_by must not use cluster-level field names for database-level users");
+            return true;
+        }
+        if (NeedSort && IsClusterLevelNodeField(SortBy)) {
+            DenyStrictDatabaseOnlyQueryParam("sort",
+                "sort must not use cluster-level field names for database-level users");
+            return true;
+        }
+
+        // Query parameters with restricted allowed values
+        const TStringBuf filterPeerRole = Params.Get("filter_peer_role");
+        if (filterPeerRole && filterPeerRole != "database") {
+            YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER,
+                "Access denied: filter_peer_role is not allowed for database-level users",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetUserSID()},
+                {"database", Database},
+                {"filterPeerRole", filterPeerRole});
+            TBase::ReplyAndPassAway(
+                GETHTTPACCESSDENIED("text/plain",
+                    "filter_peer_role must be omitted or set to \"database\""),
+                "Access denied");
+            return true;
+        }
+        return false;
+    }
+
 public:
     TJsonNodes(IViewer* viewer, NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev)
         : TBase(viewer, ev, "/viewer/nodes")
@@ -1057,6 +1230,7 @@ public:
         FieldsRequired.set(+ENodeFields::NodeId);
         UptimeSeconds = FromStringWithDefault<int>(Params.Get("uptime"), 0);
         ProblemNodesOnly = FromStringWithDefault<bool>(Params.Get("problems_only"), ProblemNodesOnly);
+        AliveOnly = FromStringWithDefault<bool>(Params.Get("alive"), AliveOnly);
         Filter = Params.Get("filter");
         if (UptimeSeconds || ProblemNodesOnly || !Filter.empty()) {
             FieldsRequired.set(+ENodeFields::SystemState);
@@ -1072,6 +1246,7 @@ public:
             FilterPath.clear();
         }
         if (TStringBuf filterGroupByParam = Params.Get("filter_group_by"); filterGroupByParam) {
+            NeedFilterGroupBy = true;
             if (!ParsePresentationNodeField("filter_group_by", filterGroupByParam, FilterGroupBy)) {
                 return;
             }
@@ -1102,6 +1277,7 @@ public:
             FilterNodeIds.erase(itZero);
             FilterNodeIds.insert(TlsActivationContext->ActorSystem()->NodeId);
         }
+        FilterByNodeIds = !FilterNodeIds.empty();
         if (Params.Get("with") == "missing") {
             With = EWith::MissingDisks;
             FieldsRequired.set(+ENodeFields::Missing);
@@ -1135,7 +1311,7 @@ public:
         } else if (Params.Get("filter_peer_role") == "other") {
             FilterPeerRole = EPeerRole::Other;
         }
-        NeedFilter = (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || !FilterNodeIds.empty() || ProblemNodesOnly || UptimeSeconds > 0 || !FilterGroup.empty();
+        NeedFilter = HasPendingFilters();
         if (Params.Has("offset")) {
             Offset = FromStringWithDefault<ui32>(Params.Get("offset"), 0);
             NeedLimit = true;
@@ -1171,10 +1347,21 @@ public:
             NeedGroup = true;
             ResetSortParams();
         }
+        TStringBuf pdisksSort = Params.Get("pdisks_sort");
+        if (pdisksSort) {
+            bool reversePDisksSort = false;
+            if (pdisksSort.StartsWith("-") || pdisksSort.StartsWith("+")) {
+                reversePDisksSort = (pdisksSort[0] == '-');
+                pdisksSort.Skip(1);
+            }
+            PDisksSort = ParseEPDisksSort(pdisksSort);
+            ReversePDisksSort = reversePDisksSort;
+        }
         TString fieldsRequired = Params.Get("fields_required");
         if (!fieldsRequired.empty()) {
             if (fieldsRequired == "all") {
                 FieldsRequired = FieldsAll;
+                FieldsRequired.set(+ENodeFields::DDisks, IncludeDDisks);
             } else {
                 TStringBuf source = fieldsRequired;
                 for (TStringBuf value = source.NextTok(','); !value.empty(); value = source.NextTok(',')) {
@@ -1196,8 +1383,18 @@ public:
         if (!FilterGroup.empty()) {
             AddGroupByFieldToRequired(FieldsRequired, FilterGroupBy);
         }
-        FieldsRequested = FieldsRequired; // no dependent fields
         if (IncludeDDisks && FieldsRequired.test(+ENodeFields::VDisks)) {
+            FieldsRequired.set(+ENodeFields::DDisks);
+        }
+        FieldsRequested = FieldsRequired; // no dependent fields
+        IncludeDDisks |= FieldsRequired.test(+ENodeFields::DDisks);
+        if (IncludeDDisks && With != EWith::Everything) {
+            FieldsRequired.set(+ENodeFields::DDisks);
+        }
+        if (AliveOnly) {
+            FieldsRequired.set(+ENodeFields::SystemState);
+        }
+        if (FieldsRequired.test(+ENodeFields::DDisks)) {
             FieldsRequired.set(+ENodeFields::PDisks);
         }
         for (auto field = +ENodeFields::NodeId; field != +ENodeFields::COUNT; ++field) {
@@ -1225,6 +1422,17 @@ public:
             TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", InvalidParamError), "BadRequest");
             return;
         }
+        if (IsStrictDatabaseOnlyRequest()) {
+            if (DenyStrictDatabaseOnlyUnsafeQueryParams()) {
+                return;
+            }
+            IncludeDDisks = false;
+            FieldsRequired.reset(+ENodeFields::DDisks);
+            // Omitted filter_peer_role leaves the constructor default (Any); force database peers only.
+            if (!Params.Get("filter_peer_role")) {
+                FilterPeerRole = EPeerRole::Database;
+            }
+        }
         if (IsDatabaseRequest() && !Viewer->CheckAccessViewer(TBase::GetRequest())) {
             auto nodes = GetDatabaseNodes();
             RestrictedNodeIds = std::unordered_set<TNodeId>(nodes.begin(), nodes.end());
@@ -1243,7 +1451,7 @@ public:
         if (!FilterDatabase && OffloadMerge && FieldsNeeded(FieldsSystemState)) {
             FieldsRequired.set(+ENodeFields::SubDomainKey);
         }
-        if (!FilterStoragePools.empty() || !FilterGroupIds.empty()) {
+        if ((!FilterStoragePools.empty() || !FilterGroupIds.empty()) && !IsStrictDatabaseOnlyRequest()) {
             FilterDatabase = false; // we disable database filter if we're filtering by pool or group
         }
         if (FilterDatabase) {
@@ -1261,11 +1469,16 @@ public:
         if (!FilterStoragePools.empty()) {
             StoragePoolsResponse = MakeCachedRequestBSControllerPools();
             GroupsResponse = MakeCachedRequestBSControllerGroups();
-            VSlotsResponse = MakeCachedRequestBSControllerVSlots();
+            VSlotsResponse = MakeCachedRequestBSControllerVSlots(NeedsDDiskPoolNames());
             FilterStorageStage = EFilterStorageStage::Pools;
-        } else if (!FilterGroupIds.empty() || FieldsRequired.test(+ENodeFields::VDisks)) {
-            VSlotsResponse = MakeCachedRequestBSControllerVSlots();
-            FilterStorageStage = EFilterStorageStage::VSlots;
+        } else if (!FilterGroupIds.empty() || FieldsRequired.test(+ENodeFields::VDisks)
+                || FieldsRequired.test(+ENodeFields::DDisks)) {
+            VSlotsResponse = MakeCachedRequestBSControllerVSlots(NeedsDDiskPoolNames());
+            if (FilterStorageStage == EFilterStorageStage::None) {
+                // the storage pools of a database (the Pools stage set above) are resolved first,
+                // the VSlots are processed when the stages get to them
+                FilterStorageStage = EFilterStorageStage::VSlots;
+            }
         }
         if (With != EWith::Everything || (!FilterDatabase && Type == EType::Storage)) {
             if (!PDisksResponse) {
@@ -1330,6 +1543,45 @@ public:
         }
     }
 
+    void SetNodeResponseTimeout(TNodeId nodeId) {
+        if (TNode* node = FindNode(nodeId)) {
+            if (!node->HasSystemStateData) {
+                node->ResponseTimeout = true;
+            }
+        }
+    }
+
+    template<typename TResponse>
+    static bool IsTimeoutError(const TResponse& response) {
+        return response.IsError() && response.GetError() == TimeoutError;
+    }
+
+    bool HasPendingFilters() const {
+        return (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || FilterByNodeIds
+            || ProblemNodesOnly || AliveOnly || UptimeSeconds > 0 || !FilterGroup.empty() || RestrictToDatabaseNodes;
+    }
+
+    void UpdateMaximumSlotsPerDisk(const TNode& node) {
+        if (node.DDisks.empty()) {
+            return;
+        }
+        THashMap<ui32, THashSet<ui32>> slots;
+        for (const auto& entry : node.SysViewVDisks) {
+            slots[entry.GetKey().GetPDiskId()].insert(entry.GetKey().GetVSlotId());
+        }
+        for (const auto& disk : node.VDisks) {
+            if (disk.HasVDiskSlotId()) {
+                slots[disk.GetPDiskId()].insert(disk.GetVDiskSlotId());
+            }
+        }
+        for (const auto& [key, disk] : node.DDisks) {
+            slots[key.first].insert(key.second);
+        }
+        for (const auto& [pdiskId, ids] : slots) {
+            MaximumSlotsPerDisk = std::max(MaximumSlotsPerDisk.value_or(0), ids.size());
+        }
+    }
+
     bool PreFilterDone() const {
         return (!PDisksResponse || PDisksProcessed) && !FilterDatabase && FilterPeerRole != EPeerRole::Static && FilterPeerRole != EPeerRole::Other;
     }
@@ -1338,7 +1590,35 @@ public:
         return PreFilterDone() && FilterStorageStage == EFilterStorageStage::None && !NeedFilter;
     }
 
+    // The storage pools were not resolved to groups, so there is no pool filter. The VSlots are still needed:
+    // for the disks of the nodes that do not answer themselves and for an explicit group filter.
+    EFilterStorageStage GetStorageStageWithoutPools() const {
+        return VSlotsResponse ? EFilterStorageStage::VSlots : EFilterStorageStage::None;
+    }
+
     void ApplyFilter() {
+        // Access restrictions must precede filters that can wait for asynchronous responses.
+        // Otherwise a timeout could render nodes outside the authorized database.
+        if (RestrictToDatabaseNodes && FieldsAvailable.test(+ENodeFields::NodeId)) {
+            if (RestrictedNodeIds.empty()) {
+                YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER, "Empty response: the database has no nodes to show",
+                    {"logPrefix", GetLogPrefix()},
+                    {"database", Database});
+            }
+            TNodeView nodeView;
+            for (TNode* node : NodeView) {
+                if (RestrictedNodeIds.count(node->GetNodeId()) > 0) {
+                    nodeView.push_back(node);
+                }
+            }
+            NodeView.swap(nodeView);
+            FoundNodes = TotalNodes = NodeView.size();
+            InvalidateNodes();
+            RestrictedNodeIds.clear();
+            RestrictToDatabaseNodes = false;
+            AddEvent("Restricted Filter Applied");
+        }
+
         // database pre-filter, affects TotalNodes count
         if (FilterDatabase) {
             if (FilterSubDomainKey && FieldsAvailable.test(+ENodeFields::SubDomainKey)) {
@@ -1428,31 +1708,12 @@ public:
             InvalidateNodes();
             AddEvent("Type Filter Applied");
         }
-        if (RestrictToDatabaseNodes && FieldsAvailable.test(+ENodeFields::NodeId)) {
-            if (RestrictedNodeIds.empty()) {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::VIEWER, "Empty response: the database has no nodes to show",
-                    {"logPrefix", GetLogPrefix()},
-                    {"database", Database});
-            }
-            TNodeView nodeView;
-            for (TNode* node : NodeView) {
-                if (RestrictedNodeIds.count(node->GetNodeId()) > 0) {
-                    nodeView.push_back(node);
-                }
-            }
-            NodeView.swap(nodeView);
-            FoundNodes = TotalNodes = NodeView.size();
-            InvalidateNodes();
-            RestrictedNodeIds.clear();
-            RestrictToDatabaseNodes = false;
-            AddEvent("Restricted Filter Applied");
-        }
 
         // storage/nodes pre-filter, affects TotalNodes count
         if (Type != EType::Any) {
             return;
         }
-        if (!FilterNodeIds.empty() && FieldsAvailable.test(+ENodeFields::NodeId)) {
+        if (FilterByNodeIds && FieldsAvailable.test(+ENodeFields::NodeId)) {
             TNodeView nodeView;
             for (TNode* node : NodeView) {
                 if (FilterNodeIds.count(node->GetNodeId()) > 0) {
@@ -1463,13 +1724,27 @@ public:
             FoundNodes = TotalNodes = NodeView.size();
             InvalidateNodes();
             FilterNodeIds.clear();
+            FilterByNodeIds = false;
             AddEvent("Id Filter Applied");
         }
         if (NeedFilter) {
-            if (With == EWith::MissingDisks && FieldsAvailable.test(+ENodeFields::Missing)) {
+            if (AliveOnly && FieldsAvailable.test(+ENodeFields::SystemState)) {
                 TNodeView nodeView;
                 for (TNode* node : NodeView) {
-                    if (node->MissingDisks != 0) {
+                    if (!node->Disconnected) {
+                        nodeView.push_back(node);
+                    }
+                }
+                NodeView.swap(nodeView);
+                AliveOnly = false;
+                InvalidateNodes();
+                AddEvent("Alive Filter Applied");
+            }
+            const bool storageFilterReady = !IncludeDDisks || FieldsAvailable.test(+ENodeFields::DDisks);
+            if (With == EWith::MissingDisks && FieldsAvailable.test(+ENodeFields::Missing) && storageFilterReady) {
+                TNodeView nodeView;
+                for (TNode* node : NodeView) {
+                    if (node->MissingDisks != 0 || (IncludeDDisks && node->HasUnavailableDDisk())) {
                         nodeView.push_back(node);
                     }
                 }
@@ -1478,10 +1753,10 @@ public:
                 InvalidateNodes();
                 AddEvent("Missing Filter Applied");
             }
-            if (With == EWith::SpaceProblems && FieldsAvailable.test(+ENodeFields::DiskSpaceUsage)) {
+            if (With == EWith::SpaceProblems && FieldsAvailable.test(+ENodeFields::DiskSpaceUsage) && storageFilterReady) {
                 TNodeView nodeView;
                 for (TNode* node : NodeView) {
-                    if (node->DiskSpaceUsage >= SpaceUsageProblem) {
+                    if (node->DiskSpaceUsage >= SpaceUsageProblem || (IncludeDDisks && node->HasDDiskSpaceProblem(SpaceUsageProblem))) {
                         nodeView.push_back(node);
                     }
                 }
@@ -1557,7 +1832,7 @@ public:
                 InvalidateNodes();
                 AddEvent("Group Filter Applied");
             }
-            NeedFilter = (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || !FilterNodeIds.empty() || ProblemNodesOnly || UptimeSeconds > 0 || !FilterGroup.empty() || RestrictToDatabaseNodes;
+            NeedFilter = HasPendingFilters();
             FoundNodes = NodeView.size();
         }
     }
@@ -1612,6 +1887,7 @@ public:
                 case ENodeFields::NodeInfo:
                 case ENodeFields::PDisks:
                 case ENodeFields::VDisks:
+                case ENodeFields::DDisks:
                 case ENodeFields::Tablets:
                 case ENodeFields::Peers:
                 case ENodeFields::SubDomainKey:
@@ -1756,6 +2032,7 @@ public:
                 case ENodeFields::NodeInfo:
                 case ENodeFields::PDisks:
                 case ENodeFields::VDisks:
+                case ENodeFields::DDisks:
                 case ENodeFields::Tablets:
                 case ENodeFields::SubDomainKey:
                 case ENodeFields::DisconnectTime:
@@ -1960,11 +2237,13 @@ public:
                         GroupsResponse = MakeCachedRequestBSControllerGroups();
                     }
                     if (!VSlotsResponse) {
-                        VSlotsResponse = MakeCachedRequestBSControllerVSlots();
+                        VSlotsResponse = MakeCachedRequestBSControllerVSlots(NeedsDDiskPoolNames());
                     }
                 }
             }
-            FilterDatabase = false; // switching filter from database to storage pools
+            if (!IsStrictDatabaseOnlyRequest()) {
+                FilterDatabase = false; // switching filter from database to storage pools
+            }
         }
     }
 
@@ -2131,7 +2410,7 @@ public:
             PathNavigateProcessed = true;
         }
 
-        if (DatabaseBoardInfoResponse && DatabaseBoardInfoResponse->IsDone() && TotalNodes > 0 && !DatabaseBoardInfoProcessed) {
+        if (DatabaseBoardInfoResponse && DatabaseBoardInfoResponse->IsDone() && !DatabaseBoardInfoProcessed) {
             if (DatabaseBoardInfoResponse->IsOk() && DatabaseBoardInfoResponse->Get()->Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
                 TString database = GetDatabaseFromEndpointsBoardPath(DatabaseBoardInfoResponse->Get()->Path);
                 for (const auto& entry : DatabaseBoardInfoResponse->Get()->InfoEntries) {
@@ -2151,7 +2430,7 @@ public:
             DatabaseBoardInfoProcessed = true;
         }
 
-        if (ResourceBoardInfoResponse && ResourceBoardInfoResponse->IsDone() && TotalNodes > 0 && !ResourceBoardInfoProcessed) {
+        if (ResourceBoardInfoResponse && ResourceBoardInfoResponse->IsDone() && !ResourceBoardInfoProcessed) {
             if (ResourceBoardInfoResponse->IsOk() && ResourceBoardInfoResponse->Get()->Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
                 TString database = GetDatabaseFromEndpointsBoardPath(ResourceBoardInfoResponse->Get()->Path);
                 for (const auto& entry : ResourceBoardInfoResponse->Get()->InfoEntries) {
@@ -2242,6 +2521,50 @@ public:
             HiveNodeStatsProcessed = true;
         }
 
+        if (!DDiskPoolNamesChecked && NeedsDDiskPoolNames() && VSlotsResponse && VSlotsResponse->IsDone()) {
+            DDiskPoolNamesChecked = true;
+            // Old controllers and VSlot snapshots cached by legacy requests can omit the names.
+            if (VSlotsResponse->IsOk() && std::ranges::any_of(VSlotsResponse->Get()->Record.GetEntries(), [](const auto& entry) {
+                    return entry.GetInfo().GetDDisk() && !entry.GetInfo().HasStoragePoolName();
+                })) {
+                if (!StoragePoolsResponse && !DDiskStoragePoolsProcessed) {
+                    StoragePoolsResponse = MakeCachedRequestBSControllerPools();
+                }
+                if (!GroupsResponse && !DDiskGroupsProcessed) {
+                    GroupsResponse = MakeCachedRequestBSControllerGroups();
+                }
+            }
+        }
+        if (IncludeDDisks && StoragePoolsResponse && StoragePoolsResponse->IsDone() && !DDiskStoragePoolsProcessed) {
+            if (StoragePoolsResponse->IsOk()) {
+                for (const auto& entry : StoragePoolsResponse->Get()->Record.GetEntries()) {
+                    DDiskStoragePoolNames[std::make_pair(entry.GetKey().GetBoxId(), entry.GetKey().GetStoragePoolId())] = entry.GetInfo().GetName();
+                }
+            }
+            DDiskStoragePoolsProcessed = true;
+        }
+        if (IncludeDDisks && GroupsResponse && GroupsResponse->IsDone() && !DDiskGroupsProcessed) {
+            if (GroupsResponse->IsOk()) {
+                for (const auto& entry : GroupsResponse->Get()->Record.GetEntries()) {
+                    DDiskGroupPools[entry.GetKey().GetGroupId()] = {entry.GetInfo().GetBoxId(), entry.GetInfo().GetStoragePoolId()};
+                }
+            }
+            DDiskGroupsProcessed = true;
+        }
+
+        if (FilterStorageStage == EFilterStorageStage::Pools && FilterStoragePools.empty()) {
+            // The pools were to be taken from the database (all navigate requests are processed by now),
+            // and it gave none: no domain description, or no storage pools of its own.
+            // There is nothing to filter by, so go on without the pool filter instead of waiting forever.
+            const bool databaseResolved = (!DatabaseNavigateResponse || DatabaseNavigateResponse->IsOk())
+                && (!ResourceNavigateResponse || ResourceNavigateResponse->IsOk());
+            if (databaseResolved) {
+                // The nodes are not limited to the database, and nothing else in the response tells it.
+                // A database that was not resolved has a problem of its own and an empty list.
+                StorageFilterNotApplied = true;
+            }
+            FilterStorageStage = GetStorageStageWithoutPools();
+        }
         if (FilterStorageStage == EFilterStorageStage::Pools && StoragePoolsResponse && StoragePoolsResponse->IsDone()) {
             if (StoragePoolsResponse->IsOk()) {
                 for (const auto& storagePoolEntry : StoragePoolsResponse->Get()->Record.GetEntries()) {
@@ -2257,7 +2580,10 @@ public:
                 FilterStorageStage = EFilterStorageStage::Groups;
             } else {
                 AddProblem("bsc-storage-pools-no-data");
-                FilterStorageStage = EFilterStorageStage::None;
+                if (!FilterStoragePools.empty()) {
+                    StorageFilterNotApplied = true;
+                }
+                FilterStorageStage = GetStorageStageWithoutPools();
             }
             StoragePoolsResponse.reset();
         }
@@ -2274,19 +2600,27 @@ public:
                 FilterStorageStage = EFilterStorageStage::VSlots;
             } else {
                 AddProblem("bsc-storage-groups-no-data");
-                FilterStorageStage = EFilterStorageStage::None;
+                StorageFilterNotApplied = true;
+                FilterStorageStage = GetStorageStageWithoutPools();
             }
         }
         if (FilterStorageStage == EFilterStorageStage::VSlots && VSlotsResponse && VSlotsResponse->IsDone()) {
             if (VSlotsResponse->IsOk()) {
-                std::unordered_set<TNodeId> prevFilterNodeIds = std::move(FilterNodeIds);
-                std::unordered_map<std::pair<TNodeId, ui32>, std::size_t> slotsPerDisk;
-                for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
-                    if (FilterGroupIds.count(slotEntry.GetInfo().GetGroupId()) > 0) {
-                        if (prevFilterNodeIds.empty() || prevFilterNodeIds.count(slotEntry.GetKey().GetNodeId()) > 0) {
-                            FilterNodeIds.insert(slotEntry.GetKey().GetNodeId());
+                if (!FilterGroupIds.empty()) {
+                    std::unordered_set<TNodeId> prevFilterNodeIds = std::move(FilterNodeIds);
+                    for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
+                        if (FilterGroupIds.count(slotEntry.GetInfo().GetGroupId()) > 0) {
+                            if (prevFilterNodeIds.empty() || prevFilterNodeIds.count(slotEntry.GetKey().GetNodeId()) > 0) {
+                                FilterNodeIds.insert(slotEntry.GetKey().GetNodeId());
+                            }
                         }
                     }
+                    // no node of the groups (or none of them among the requested nodes) is an empty result,
+                    // not a missing filter
+                    FilterByNodeIds = true;
+                }
+                std::unordered_map<std::pair<TNodeId, ui32>, std::size_t> slotsPerDisk;
+                for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
                     TNode* node = FindNode(slotEntry.GetKey().GetNodeId());
                     if (node) {
                         node->SysViewVDisks.emplace_back(slotEntry);
@@ -2302,6 +2636,9 @@ public:
                 FieldsAvailable.set(+ENodeFields::HasDisks);
             } else {
                 AddProblem("bsc-storage-slots-no-data");
+                if (!FilterGroupIds.empty()) {
+                    StorageFilterNotApplied = true;
+                }
             }
             FilterStorageStage = EFilterStorageStage::None;
             ApplyEverything();
@@ -2638,6 +2975,8 @@ public:
             TInstant now = TInstant::Now();
             bool hasMemoryDetailed = false;
             std::unordered_set<TNodeId> removeNodes;
+            // marked after all responses are merged: the data of a node can arrive through another response
+            std::unordered_set<TNodeId> timedOutNodes;
             for (const auto& [responseNodeId, response] : SystemViewerResponse) {
                 if (response.IsOk()) {
                     const auto& systemResponse(response.Get()->Record.GetSystemResponse());
@@ -2662,8 +3001,20 @@ public:
                     for (auto nodeId : nodesWithoutData) {
                         SetNodeDisconnected(nodeId);
                     }
+                    for (TNodeId nodeId : response.Get()->Record.GetLocationTimedOut().GetNodeId()) {
+                        if (nodesWithoutData.count(nodeId) > 0) {
+                            timedOutNodes.insert(nodeId);
+                        }
+                    }
                 } else {
                     SetNodeDisconnected(responseNodeId);
+                    if (IsTimeoutError(response)) {
+                        timedOutNodes.insert(responseNodeId);
+                        auto itRequest = SystemViewerRequest.find(responseNodeId);
+                        if (itRequest != SystemViewerRequest.end()) {
+                            timedOutNodes.insert(itRequest->second.begin(), itRequest->second.end());
+                        }
+                    }
                 }
             }
             for (const auto& [nodeId, response] : SystemStateResponse) {
@@ -2686,7 +3037,14 @@ public:
                     }
                 } else {
                     SetNodeDisconnected(nodeId);
+                    if (IsTimeoutError(response)) {
+                        timedOutNodes.insert(nodeId);
+                    }
                 }
+            }
+            timedOutNodes.insert(OffloadedTimedOutNodes.begin(), OffloadedTimedOutNodes.end());
+            for (TNodeId nodeId : timedOutNodes) {
+                SetNodeResponseTimeout(nodeId);
             }
             if (!removeNodes.empty()) {
                 NodeView.erase(std::remove_if(NodeView.begin(), NodeView.end(), [&removeNodes](const TNode* node) { return removeNodes.count(node->GetNodeId()) > 0; }), NodeView.end());
@@ -2778,7 +3136,9 @@ public:
                         if (TNode* node = FindNode(sample.GetNodeId())) {
                             auto& ddisk = node->DDisks[std::make_pair(sample.GetPDiskId(), sample.GetDDiskSlotId())];
                             ddisk.CopyFrom(sample);
-                            ddisk.SetHasWhiteboardData(true);
+                            if (!ddisk.HasHasWhiteboardData()) {
+                                ddisk.SetHasWhiteboardData(true);
+                            }
                         }
                     }
                     for (const auto& pDiskState : pDiskResponse.GetPDiskStateInfo()) {
@@ -2798,7 +3158,9 @@ public:
                         for (const auto& sample : pDiskState.GetDDiskStateInfo()) {
                             auto& ddisk = node->DDisks[std::make_pair(sample.GetPDiskId(), sample.GetDDiskSlotId())];
                             ddisk.CopyFrom(sample);
-                            ddisk.SetHasWhiteboardData(true);
+                            if (!ddisk.HasHasWhiteboardData()) {
+                                ddisk.SetHasWhiteboardData(true);
+                            }
                         }
                         node->HasPDiskWhiteboardResponse = true;
                         for (const auto& protoPDiskState : pDiskState.GetPDiskStateInfo()) {
@@ -2814,6 +3176,12 @@ public:
                 }
             }
             FieldsAvailable |= FieldsPDisks;
+            if (FieldsRequired.test(+ENodeFields::DDisks)) {
+                FieldsAvailable.set(+ENodeFields::DDisks);
+                for (const TNode* node : NodeView) {
+                    UpdateMaximumSlotsPerDisk(*node);
+                }
+            }
         }
         bool needCalcPeers = false;
         if (FieldsNeeded(FieldsPeers)) {
@@ -3002,71 +3370,38 @@ public:
             default:
                 break;
         }
+        if (ev->Get()->Record.GetAnsweredRequest() == static_cast<ui32>(NKikimrViewer::TEvViewerRequest::kSystemRequest)) {
+            for (TNodeId timedOutNodeId : ev->Get()->Record.GetLocationTimedOut().GetNodeId()) {
+                OffloadedTimedOutNodes.insert(timedOutNodeId);
+            }
+        }
         TString error("WrongResponse");
-        {
-            auto itSystemViewerResponse = SystemViewerResponse.find(nodeId);
-            if (itSystemViewerResponse != SystemViewerResponse.end()) {
-                if (itSystemViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
+        if (NodeBatches.count(nodeId) == 0) {
+            switch (ev->Get()->Record.GetAnsweredRequest()) {
+                case NKikimrViewer::TEvViewerRequest::kSystemRequest:
+                    FailViewerRequest(SystemViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kTabletRequest:
+                    FailViewerRequest(TabletViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kPDiskRequest:
+                    FailViewerRequest(PDiskViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kVDiskRequest:
+                    FailViewerRequest(VDiskViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kNodeRequest:
+                    FailViewerRequest(PeersViewerResponse, nodeId, error);
+                    return;
+                default:
+                    break;
             }
         }
-        {
-            auto itTabletViewerResponse = TabletViewerResponse.find(nodeId);
-            if (itTabletViewerResponse != TabletViewerResponse.end()) {
-                if (itTabletViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPDiskViewerResponse = PDiskViewerResponse.find(nodeId);
-            if (itPDiskViewerResponse != PDiskViewerResponse.end()) {
-                if (itPDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itVDiskViewerResponse = VDiskViewerResponse.find(nodeId);
-            if (itVDiskViewerResponse != VDiskViewerResponse.end()) {
-                if (itVDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPeersViewerResponse = PeersViewerResponse.find(nodeId);
-            if (itPeersViewerResponse != PeersViewerResponse.end()) {
-                if (itPeersViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
+        FailViewerRequestsForNode(nodeId, error);
     }
 
     void Handle(NSysView::TEvSysView::TEvGetStoragePoolsResponse::TPtr& ev) {
-        if (StoragePoolsResponse->Set(std::move(ev))) {
+        if (StoragePoolsResponse && StoragePoolsResponse->Set(std::move(ev))) { // the response is reset once it is processed
             ProcessResponses();
             RequestDone();
         }
@@ -3093,67 +3428,27 @@ public:
         }
     }
 
+    using TViewerResponses = std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>>;
+
+    void FailViewerRequest(TViewerResponses& responses, TNodeId nodeId, const TString& error) {
+        auto itResponse = responses.find(nodeId);
+        if (itResponse != responses.end()) {
+            if (itResponse->second.Error(error)) {
+                if (NodeBatches.count(nodeId)) {
+                    SendWhiteboardRequest(NodeBatches[nodeId]);
+                    NodeBatches.erase(nodeId);
+                }
+                WhiteboardRequestDone();
+            }
+        }
+    }
+
     void FailViewerRequestsForNode(TNodeId nodeId, const TString& error) {
-        {
-            auto itSystemViewerResponse = SystemViewerResponse.find(nodeId);
-            if (itSystemViewerResponse != SystemViewerResponse.end()) {
-                if (itSystemViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itTabletViewerResponse = TabletViewerResponse.find(nodeId);
-            if (itTabletViewerResponse != TabletViewerResponse.end()) {
-                if (itTabletViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPDiskViewerResponse = PDiskViewerResponse.find(nodeId);
-            if (itPDiskViewerResponse != PDiskViewerResponse.end()) {
-                if (itPDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itVDiskViewerResponse = VDiskViewerResponse.find(nodeId);
-            if (itVDiskViewerResponse != VDiskViewerResponse.end()) {
-                if (itVDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPeersViewerResponse = PeersViewerResponse.find(nodeId);
-            if (itPeersViewerResponse != PeersViewerResponse.end()) {
-                if (itPeersViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
+        FailViewerRequest(SystemViewerResponse, nodeId, error);
+        FailViewerRequest(TabletViewerResponse, nodeId, error);
+        FailViewerRequest(PDiskViewerResponse, nodeId, error);
+        FailViewerRequest(VDiskViewerResponse, nodeId, error);
+        FailViewerRequest(PeersViewerResponse, nodeId, error);
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -3203,28 +3498,20 @@ public:
         FailViewerRequestsForNode(nodeId, error);
     }
 
-    bool OnBscError(const TString& error) {
+    bool OnBscError(const TString& error, const TString& problem) {
         bool result = false;
-        if (StoragePoolsResponse && StoragePoolsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (GroupsResponse && GroupsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (VSlotsResponse && VSlotsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (PDisksResponse && PDisksResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
+        auto fail = [&](auto& response) {
+            if (response && response->Error(error)) {
+                AddProblem(problem); // before ProcessResponses(): the reply can be sent from inside it
+                ProcessResponses();
+                RequestDone();
+                result = true;
+            }
+        };
+        fail(StoragePoolsResponse);
+        fail(GroupsResponse);
+        fail(VSlotsResponse);
+        fail(PDisksResponse);
         return result;
     }
 
@@ -3241,9 +3528,7 @@ public:
                 }
             }
             if (ev->Get()->TabletId == GetBSControllerId()) {
-                if (OnBscError(error)) {
-                    AddProblem("bsc-error");
-                }
+                OnBscError(error, "bsc-error");
             }
             FailPipeConnect(ev->Get()->TabletId);
         }
@@ -3251,7 +3536,7 @@ public:
 
     void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
         CurrentTimeoutState = static_cast<ETimeoutTag>(ev->Get()->Tag);
-        TString error = "Timeout";
+        TString error = TimeoutError;
         if (ev->Get()->Tag == TimeoutTablets) {
             if (NodesInfoResponse && NodesInfoResponse->Error(error)) {
                 ProcessResponses();
@@ -3273,8 +3558,7 @@ public:
                 ProcessResponses();
                 RequestDone();
             }
-            if (OnBscError(error)) {
-                AddProblem("bsc-timeout");
+            if (OnBscError(error, "bsc-timeout")) {
                 FailPipeConnect(GetBSControllerId());
             }
             for (auto& [hiveId, response] : HiveNodeStats) {
@@ -3392,6 +3676,17 @@ public:
     void ReplyAndPassAway() override {
         AddEvent("ReplyAndPassAway");
         ApplyEverything();
+        if (FoundNodes != 0) {
+            if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None || StorageFilterNotApplied) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TNodesInfo json;
         for (const auto& batch : OriginalNodeBatches) {
@@ -3405,8 +3700,15 @@ public:
             jsonBatch->SetHasStaticNodes(batch.HasStaticNodes);
         }
         json.SetVersion(Viewer->GetCapabilityVersion("/viewer/nodes"));
-        json.SetFieldsAvailable(FieldsAvailable.to_string());
-        json.SetFieldsRequired(FieldsRequired.to_string());
+        const auto fieldsRequired = GetFieldsRequiredForResponse();
+        const bool includeDDiskBit = fieldsRequired.test(+ENodeFields::DDisks);
+        // Serialize the legacy bitset width unless the request includes DDisks.
+        const auto formatFields = [includeDDiskBit](const TFieldsType& fields) {
+            const auto mask = fields.to_string();
+            return includeDDiskBit ? mask : mask.substr(mask.size() - +ENodeFields::DDisks);
+        };
+        json.SetFieldsAvailable(formatFields(GetFieldsAvailableForResponse()));
+        json.SetFieldsRequired(formatFields(fieldsRequired));
         if (NeedFilter) {
             json.SetNeedFilter(true);
         }
@@ -3454,25 +3756,28 @@ public:
                 if (node->Disconnected) {
                     jsonNode.SetDisconnected(node->Disconnected);
                 }
+                if (node->ResponseTimeout) {
+                    jsonNode.SetResponseTimeout(true);
+                }
                 if (node->CpuUsage && FieldsRequested.test(+ENodeFields::CPU)) {
                     jsonNode.SetCpuUsage(node->CpuUsage);
                 }
-                if (node->DiskSpaceUsage && FieldsRequested.test(+ENodeFields::DiskSpaceUsage)) {
+                if (node->DiskSpaceUsage && IsNodeFieldRequestedForResponse(ENodeFields::DiskSpaceUsage)) {
                     jsonNode.SetDiskSpaceUsage(node->DiskSpaceUsage);
                 }
-                if (FieldsAvailable.test(+ENodeFields::MaxPDiskUsage) && FieldsRequested.test(+ENodeFields::MaxPDiskUsage)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::MaxPDiskUsage)) {
                     jsonNode.SetMaxPDiskUsage(node->MaxPDiskUsage);
                 }
-                if (FieldsAvailable.test(+ENodeFields::MaxVDiskSlotUsage) && FieldsRequested.test(+ENodeFields::MaxVDiskSlotUsage)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::MaxVDiskSlotUsage)) {
                     jsonNode.SetMaxVDiskSlotUsage(node->MaxVDiskSlotUsage);
                 }
-                if (FieldsAvailable.test(+ENodeFields::MaxVDiskRawUsage) && FieldsRequested.test(+ENodeFields::MaxVDiskRawUsage)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::MaxVDiskRawUsage)) {
                     jsonNode.SetMaxVDiskRawUsage(node->MaxVDiskRawUsage);
                 }
-                if (FieldsAvailable.test(+ENodeFields::MaxNormalizedOccupancy) && FieldsRequested.test(+ENodeFields::MaxNormalizedOccupancy)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::MaxNormalizedOccupancy)) {
                     jsonNode.SetMaxNormalizedOccupancy(node->MaxNormalizedOccupancy);
                 }
-                if (FieldsAvailable.test(+ENodeFields::CapacityAlert) && FieldsRequested.test(+ENodeFields::CapacityAlert)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::CapacityAlert)) {
                     jsonNode.SetCapacityAlert(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(node->CapacityAlert));
                 }
                 if (FieldsAvailable.test(+ENodeFields::Connections) && FieldsRequested.test(+ENodeFields::Connections)) {
@@ -3508,21 +3813,30 @@ public:
                 if (FieldsAvailable.test(+ENodeFields::ReceiveThroughput) && FieldsRequested.test(+ENodeFields::ReceiveThroughput)) {
                     jsonNode.SetReceiveThroughput(node->ReceiveThroughput);
                 }
-                if ((FieldsAvailable.test(+ENodeFields::NodeInfo) || FieldsAvailable.test(+ENodeFields::SystemState)) && (FieldsRequested & FieldsSystemState).any()) {
-                    *jsonNode.MutableSystemState() = std::move(node->SystemState);
-                }
                 if (FieldsAvailable.test(+ENodeFields::PileName) && FieldsRequested.test(+ENodeFields::PileName)) {
-                    if (node->GetPileName()) {
-                        jsonNode.SetPileName(node->GetPileName());
+                    // GetPileName reads SystemState; capture it before SystemState is moved into jsonNode below.
+                    const TString pileName = node->GetPileName();
+                    if (pileName) {
+                        jsonNode.SetPileName(pileName);
                     }
                 }
-                if (FieldsAvailable.test(+ENodeFields::PDisks) && FieldsRequested.test(+ENodeFields::PDisks)) {
+                if ((FieldsAvailable.test(+ENodeFields::NodeInfo) || FieldsAvailable.test(+ENodeFields::SystemState)) && (FieldsRequested & FieldsSystemState).any()) {
+                    *jsonNode.MutableSystemState() = std::move(node->SystemState);
+                    if (IsStrictDatabaseOnlyRequest()) {
+                        // Hide identities of peers outside the database; metadata of its own nodes remains visible.
+                        jsonNode.MutableSystemState()->ClearMaxClockSkewPeerId();
+                    }
+                }
+                if (IsNodeFieldRequestedForResponse(ENodeFields::PDisks)) {
                     std::unordered_map<ui32, const NKikimrSysView::TPDiskInfo*> sysViewPDisks;
                     for (const auto& entry : node->SysViewPDisks) {
                         sysViewPDisks.emplace(entry.GetKey().GetPDiskId(), &entry.GetInfo());
                     }
-                    std::sort(node->PDisks.begin(), node->PDisks.end(), [](const NKikimrWhiteboard::TPDiskStateInfo& a, const NKikimrWhiteboard::TPDiskStateInfo& b) {
-                        return a.path() < b.path();
+                    std::sort(node->PDisks.begin(), node->PDisks.end(), [this](const NKikimrWhiteboard::TPDiskStateInfo& a, const NKikimrWhiteboard::TPDiskStateInfo& b) {
+                        if (PDisksSort == EPDisksSort::PDiskId) {
+                            return ReversePDisksSort ? a.GetPDiskId() > b.GetPDiskId() : a.GetPDiskId() < b.GetPDiskId();
+                        }
+                        return ReversePDisksSort ? a.path() > b.path() : a.path() < b.path();
                     });
                     for (NKikimrWhiteboard::TPDiskStateInfo& pDisk : node->PDisks) {
                         auto& jsonPDisk = *jsonNode.AddPDisks();
@@ -3541,30 +3855,38 @@ public:
                         }
                     }
                 }
-                if (FieldsAvailable.test(+ENodeFields::VDisks) && FieldsRequested.test(+ENodeFields::VDisks)) {
-                    if (IncludeDDisks) {
-                        for (const auto& entry : node->SysViewVDisks) {
-                            if (entry.GetInfo().GetDDisk()) {
-                                const auto& key = entry.GetKey();
-                                auto& ddisk = node->DDisks[std::make_pair(key.GetPDiskId(), key.GetVSlotId())];
-                                ddisk.SetPDiskId(key.GetPDiskId());
-                                ddisk.SetDDiskSlotId(key.GetVSlotId());
-                                ddisk.SetGroupId(entry.GetInfo().GetGroupId());
-                                if (!ddisk.HasHasWhiteboardData()) {
-                                    ddisk.SetHasWhiteboardData(false);
+                if (IsNodeFieldRequestedForResponse(ENodeFields::DDisks)) {
+                    for (const auto& entry : node->SysViewVDisks) {
+                        if (entry.GetInfo().GetDDisk()) {
+                            const auto& key = entry.GetKey();
+                            auto& ddisk = node->DDisks[std::make_pair(key.GetPDiskId(), key.GetVSlotId())];
+                            ddisk.SetPDiskId(key.GetPDiskId());
+                            ddisk.SetDDiskSlotId(key.GetVSlotId());
+                            ddisk.SetGroupId(entry.GetInfo().GetGroupId());
+                            if (entry.GetInfo().HasStoragePoolName()) {
+                                ddisk.SetStoragePoolName(entry.GetInfo().GetStoragePoolName());
+                            } else if (const auto group = DDiskGroupPools.find(ddisk.GetGroupId()); group != DDiskGroupPools.end()) {
+                                const auto pool = DDiskStoragePoolNames.find(group->second);
+                                if (pool != DDiskStoragePoolNames.end()) {
+                                    ddisk.SetStoragePoolName(pool->second);
                                 }
                             }
+                            if (!ddisk.HasHasWhiteboardData()) {
+                                ddisk.SetHasWhiteboardData(false);
+                            }
                         }
-                        for (auto& [key, ddisk] : node->DDisks) {
-                            FillDDiskIdentity(ddisk, node->GetNodeId());
-                            jsonNode.AddDDisks()->Swap(&ddisk);
-                        }
-                        auto* resultDDisks = jsonNode.MutableDDisks();
-                        std::sort(resultDDisks->begin(), resultDDisks->end(), [](const auto& a, const auto& b) {
-                            return std::make_pair(a.GetPDiskId(), a.GetDDiskSlotId())
-                                < std::make_pair(b.GetPDiskId(), b.GetDDiskSlotId());
-                        });
                     }
+                    for (auto& [key, ddisk] : node->DDisks) {
+                        FillDDiskIdentity(ddisk, node->GetNodeId());
+                        jsonNode.AddDDisks()->Swap(&ddisk);
+                    }
+                    auto* resultDDisks = jsonNode.MutableDDisks();
+                    std::sort(resultDDisks->begin(), resultDDisks->end(), [](const auto& a, const auto& b) {
+                        return std::make_pair(a.GetPDiskId(), a.GetDDiskSlotId())
+                            < std::make_pair(b.GetPDiskId(), b.GetDDiskSlotId());
+                    });
+                }
+                if (IsNodeFieldRequestedForResponse(ENodeFields::VDisks)) {
                     std::sort(node->VDisks.begin(), node->VDisks.end(), [](const NKikimrWhiteboard::TVDiskStateInfo& a, const NKikimrWhiteboard::TVDiskStateInfo& b) {
                         return VDiskIDFromVDiskID(a.vdiskid()) < VDiskIDFromVDiskID(b.vdiskid());
                     });
@@ -3580,7 +3902,7 @@ public:
                         (*jsonNode.AddTablets()) = std::move(tablet);
                     }
                 }
-                if (FieldsRequested.test(+ENodeFields::Peers)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::Peers)) {
                     std::sort(node->Peers.begin(), node->Peers.end(), [](const NKikimrWhiteboard::TNodeStateInfo& a, const NKikimrWhiteboard::TNodeStateInfo& b) {
                         return a.peernodeid() < b.peernodeid();
                     });
@@ -3588,7 +3910,7 @@ public:
                         (*jsonNode.AddPeers()) = std::move(peer);
                     }
                 }
-                if (FieldsRequested.test(+ENodeFields::ReversePeers)) {
+                if (IsNodeFieldRequestedForResponse(ENodeFields::ReversePeers)) {
                     std::sort(node->ReversePeers.begin(), node->ReversePeers.end(), [](const NKikimrWhiteboard::TNodeStateInfo& a, const NKikimrWhiteboard::TNodeStateInfo& b) {
                         return a.nodeid() < b.nodeid();
                     });
@@ -3624,7 +3946,9 @@ public:
                 parameters:
                   - name: include_ddisks
                     in: query
-                    description: Return DDisks separately instead of legacy VDisk fallback entries (requires VDisks)
+                    description: >
+                        Include DDisks alongside requested VDisks. Request `fields_required=DDisks` to select them independently.
+                        DDisks are omitted for database-level users, like VDisks.
                     required: false
                     type: boolean
                     default: false
@@ -3640,17 +3964,26 @@ public:
                     type: string
                   - name: node_id
                     in: query
-                    description: node id
+                    description: >
+                        node id. Forbidden for database-level tokens (403).
                     required: false
                     type: integer
                   - name: group_id
                     in: query
-                    description: group id
+                    description: >
+                        group id. Forbidden for database-level tokens (403).
                     required: false
                     type: integer
                   - name: pool
                     in: query
-                    description: storage pool name
+                    description: >
+                        storage pool name. Forbidden for database-level tokens (403).
+                    required: false
+                    type: string
+                  - name: storage_pool
+                    in: query
+                    description: >
+                        alias for `pool`. Forbidden for database-level tokens (403).
                     required: false
                     type: string
                   - name: type
@@ -3676,11 +4009,32 @@ public:
                     description: return only problem nodes
                     required: false
                     type: boolean
+                  - name: alive
+                    in: query
+                    description: >
+                        Exclude disconnected nodes before grouping, sorting and pagination.
+                        Connected nodes with Yellow or Red status are included.
+                        FoundNodes counts matching nodes; TotalNodes is unaffected by this filter.
+                        Supported when the /viewer/nodes/alive capability is at least 1.
+                    required: false
+                    type: boolean
+                    default: false
                   - name: uptime
                     in: query
                     description: return only nodes with less uptime in sec.
                     required: false
                     type: integer
+                  - name: with
+                    in: query
+                    description: >
+                        filter nodes:
+                          * `missing` — nodes with missing disks
+                          * `space` — nodes with disk space problems
+                        With DDisks enabled, `missing` accounts for DDisk and Persistent Buffer components
+                        in Initializing or Broken state. `space` uses available occupancy samples.
+                        Forbidden for database-level tokens (403 if present).
+                    required: false
+                    type: string
                   - name: filter
                     in: query
                     description: filter nodes by id or host
@@ -3717,6 +4071,16 @@ public:
                           * `CapacityAlert`
                         When `group` is set, sorting is disabled and fields needed only for sorting
                         are not fetched. `sort` is still validated; unknown fields return HTTP 400.
+                        Database-level tokens must not use cluster-level fields for active sorting (403).
+                    required: false
+                    type: string
+                  - name: pdisks_sort
+                    in: query
+                    description: >
+                        sort PDisks by:
+                          * `Path`
+                          * `PDiskId`
+                        A `+` or `-` prefix selects ascending or descending order respectively.
                     required: false
                     type: string
                   - name: group
@@ -3739,6 +4103,7 @@ public:
                           * `ClockSkew`
                           * `PingTime`
                           * `CapacityAlert`
+                        Database-level tokens must not use cluster-level field names in `group` (403).
                     required: false
                     type: string
                   - name: filter_group_by
@@ -3763,6 +4128,8 @@ public:
                           * `CapacityAlert`
                         The filter is applied only when `filter_group` is also set; `filter_group_by`
                         alone is parsed but does not filter nodes or extend `fields_required`.
+                        Database-level tokens must not use cluster-level field names in `filter_group_by` (403),
+                        even without `filter_group`.
                     required: false
                     type: string
                   - name: filter_group
@@ -3778,6 +4145,7 @@ public:
                           * `static`
                           * `other`
                           * `any`
+                        Database-level tokens must omit this parameter or set it to `database` (otherwise 403).
                     required: false
                     type: string
                   - name: fields_required
@@ -3788,6 +4156,7 @@ public:
                           * `SystemState`
                           * `PDisks`
                           * `VDisks`
+                          * `DDisks` (one record per DDisk/Persistent Buffer slot)
                           * `Tablets`
                           * `Peers`
                           * `Host`
@@ -3817,6 +4186,12 @@ public:
                           * `MaxVDiskRawUsage`
                           * `CapacityAlert`
                           * `MaxNormalizedOccupancy`
+                        Database-level users never receive `PDisks`, `VDisks`, `DDisks`, `Peers`, `ReversePeers`,
+                        `Missing`, `DiskSpaceUsage`, `MaxPDiskUsage`, `MaxVDiskSlotUsage`, `MaxVDiskRawUsage`,
+                        `MaxNormalizedOccupancy` or `CapacityAlert` in node objects (metadata bitsets hide these too).
+                        Peer graph arrays are hidden; per-node interconnect aggregates (`Connections`, `PingTime`,
+                        `SendThroughput`, etc.) remain available for the database Network UI.
+                        `SystemState.MaxClockSkewPeerId` is also omitted, including with `all_whiteboard_fields`.
                     required: false
                     type: string
                   - name: offset

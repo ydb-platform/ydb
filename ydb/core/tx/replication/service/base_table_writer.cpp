@@ -6,8 +6,9 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/util.h>
-#include <ydb/core/tablet_flat/flat_row_eggs.h>
+#include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/ydb_proxy/topic_message.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -83,6 +84,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
         tableId.SetOwnerId(TableId.PathId.OwnerId);
         tableId.SetTableId(TableId.PathId.LocalPathId);
         tableId.SetSchemaVersion(TableId.SchemaVersion);
+        event->Record.SetDatabaseName(Database);
 
         TString source;
 
@@ -184,10 +186,12 @@ public:
 
     explicit TTablePartitionWriter(
             const TActorId& parent,
+            const TString& database,
             ui64 tabletId,
             const TTableId& tableId,
             THolder<IChangeRecordSerializer>&& serializer)
         : Parent(parent)
+        , Database(database)
         , TabletId(tabletId)
         , TableId(tableId)
         , Serializer(std::move(serializer))
@@ -210,6 +214,7 @@ public:
 
 private:
     const TActorId Parent;
+    const TString Database;
     const ui64 TabletId;
     const TTableId TableId;
 
@@ -488,7 +493,7 @@ class TLocalTableWriter
     IActor* CreateSender(ui64 partitionId) const override {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         const auto tableId = TTableId(TablePathId, Schema->Version);
-        return new TTablePartitionWriter(SelfId(), partitionId, tableId, Serializer->Clone());
+        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone());
     }
 
     void Handle(TEvWorker::TEvData::TPtr& ev) {
@@ -501,6 +506,10 @@ class TLocalTableWriter
 
         for (auto& r : ev->Get()->Records) {
             auto offset = r.GetOffset();
+            if (IndexBuild && offset < BuildProgress.GetOffset()) {
+                continue; // Durable apply may be ahead of the CDC checkpoint.
+            }
+
             auto& data = r.GetData();
             auto record = Parser->Parse(ev->Get()->Source, offset, std::move(data));
 
@@ -518,6 +527,10 @@ class TLocalTableWriter
                 break;
             }
             if (PendingSchemaChange) {
+                if (IndexBuild) {
+                    return LogCritAndLeave("Schema changes during replicated index build are not supported");
+                }
+
                 break;
             }
 
@@ -526,13 +539,35 @@ class TLocalTableWriter
 
                 if (record->GetKind() == NChangeExchange::IChangeRecord::EKind::CdcHeartbeat) {
                     PendingHeartbeat = version;
+                    if (IndexBuild) {
+                        BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
+                        version.ToProto(BuildProgress.MutableHeartbeat());
+                        if (!BuildProgress.HasSwitchOffset()) {
+                            BuildProgress.SetSwitchOffset(BuildProgress.GetOffset());
+                            break;
+                        }
+                    }
+
                     continue;
                 } else if (record->GetKind() != NChangeExchange::IChangeRecord::EKind::CdcDataChange) {
                     Y_ABORT("Unexpected record kind");
                 }
 
-                if (auto it = TxIds.upper_bound(version); it != TxIds.end()) {
-                    record->RewriteTxId(it->second);
+                if (IndexBuild && (!BuildProgress.HasSwitchOffset() || offset < BuildProgress.GetSwitchOffset())) {
+                    const auto maxVersion = Max(version, TRowVersion::FromProto(BuildProgress.GetMaxVersion()));
+                    maxVersion.ToProto(BuildProgress.MutableMaxVersion());
+                    BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
+                    records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                    Y_ABORT_UNLESS(PendingRecords.emplace(record->GetOrder(), std::move(record)).second);
+                    continue;
+                }
+
+                if (auto it = TxIds.upper_bound(version);
+                    !IndexBuild
+                    && it != TxIds.end()
+                    && TRowVersion::FromProto(it->second.GetBegin()) <= version)
+                {
+                    record->RewriteTxId(it->second.GetTxId());
                     if (PendingTxId.empty()) {
                         records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
                     } else {
@@ -544,6 +579,10 @@ class TLocalTableWriter
                 }
             } else {
                 records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+            }
+
+            if (IndexBuild) {
+                BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
             }
 
             Y_ABORT_UNLESS(PendingRecords.emplace(record->GetOrder(), std::move(record)).second);
@@ -577,10 +616,51 @@ class TLocalTableWriter
             {"ev", ev->Get()->ToString()});
 
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records;
+        if (IndexBuild) {
+            for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
+                RewritePendingTxIds(assignment);
+            }
+            if (PendingTxId.empty()) {
+                // Replies can cross in flight at C. Preserve topic order by
+                // draining the batch only after both scopes have answered.
+                for (const auto offset : BlockedRecords) {
+                    const auto& record = PendingRecords.at(offset);
+                    records.emplace_back(offset, TablePathId, record->GetBody().size());
+                }
+                BlockedRecords.clear();
+                if (!records.empty()) {
+                    EnqueueRecords(std::move(records));
+                }
+            }
+
+            return;
+        }
+
+        if (ev->Get()->Record.VersionTxIdsSize() && ev->Get()->Record.GetVersionTxIds(0).HasBegin()) {
+            for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+                TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
+                RewritePendingTxIds(kv);
+            }
+
+            for (auto it = BlockedRecords.begin();
+                it != BlockedRecords.end()
+                && (PendingTxId.empty() || *it < *PendingTxId.begin());)
+            {
+                Y_ABORT_UNLESS(PendingRecords.contains(*it));
+                records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
+                it = BlockedRecords.erase(it);
+            }
+
+            if (records) {
+                EnqueueRecords(std::move(records));
+            }
+
+            return;
+        }
 
         for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
             const auto version = TRowVersion::FromProto(kv.GetVersion());
-            TxIds.emplace(version, kv.GetTxId());
+            TxIds.emplace(version, kv);
 
             auto pendingIt = PendingTxId.begin();
             auto blockedIt = BlockedRecords.begin();
@@ -589,7 +669,8 @@ class TLocalTableWriter
                 Y_ABORT_UNLESS(PendingRecords.contains(*it));
                 auto& record = PendingRecords.at(*it);
 
-                if (TRowVersion(record->GetStep(), record->GetTxId()) >= version) {
+                const auto recordVersion = TRowVersion(record->GetStep(), record->GetTxId());
+                if (recordVersion >= version) {
                     return false;
                 }
 
@@ -639,6 +720,22 @@ class TLocalTableWriter
         }
     }
 
+    void RewritePendingTxIds(const NKikimrReplication::TEvTxIdResult::TVersionTxId& assignment) {
+        const auto begin = TRowVersion::FromProto(assignment.GetBegin());
+        const auto end = TRowVersion::FromProto(assignment.GetVersion());
+        for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+            auto& record = PendingRecords.at(*it);
+            const auto version = TRowVersion(record->GetStep(), record->GetTxId());
+            if (begin <= version && version < end) {
+                record->RewriteTxId(assignment.GetTxId());
+                BlockedRecords.insert(*it);
+                it = PendingTxId.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void Handle(NChangeExchange::TEvChangeExchange::TEvRequestRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
@@ -667,7 +764,21 @@ class TLocalTableWriter
         }
     }
 
+    void Handle(TEvService::TEvIndexBuildProgressResult::TPtr& ev) {
+        if (IndexBuild) {
+            BuildProgress.CopyFrom(ev->Get()->Record.GetProgress());
+        }
+    }
+
     void FinishBatch() {
+        if (IndexBuild) {
+            PendingHeartbeat = TRowVersion::Min();
+            auto progress = MakeHolder<TEvService::TEvIndexBuildProgress>();
+            progress->Record.MutableProgress()->CopyFrom(BuildProgress);
+            Send(Worker, std::move(progress));
+            return;
+        }
+
         if (const auto maxVersion = std::exchange(PendingHeartbeat, TRowVersion::Min())) {
             TxIds.erase(TxIds.begin(), TxIds.upper_bound(maxVersion));
             Send(Worker, new TEvService::TEvHeartbeat(maxVersion));
@@ -686,13 +797,13 @@ class TLocalTableWriter
 
         const auto& schema = ev->Get()->Record.GetSchema();
         if (!PendingSchemaChange) {
-            if (LastAppliedSchema && schema.SerializeAsString() == LastAppliedSchema->SerializeAsString()) {
+            if (LastAppliedSchema && IsSameSchemaChange(schema, *LastAppliedSchema)) {
                 return;
             }
             return LogCritAndLeave("Unexpected schema change result");
         }
 
-        if (schema.SerializeAsString() != PendingSchemaChange->Schema.SerializeAsString()) {
+        if (!IsSameSchemaChange(schema, PendingSchemaChange->Schema)) {
             return LogCritAndLeave("Unexpected schema change result");
         }
 
@@ -762,16 +873,21 @@ public:
             const TPathId& tablePathId,
             THolder<IChangeRecordParser>&& parser,
             THolder<IChangeRecordSerializer>&& serializer,
-            std::function<NChangeExchange::IPartitionResolverVisitor*(const NKikimr::TKeyDesc&)>&& createResolverFn)
+            std::function<NChangeExchange::IPartitionResolverVisitor*(const NKikimr::TKeyDesc&)>&& createResolverFn,
+            const NKikimrReplication::TLocalTableWriterSettings* settings)
         : TActor(&TThis::StateWork)
         , TChangeSender(this, this, this, this, TActorId())
         , Mode(mode)
+        , IndexBuild(settings && settings->GetIndexBuild())
         , Database(database)
         , TablePathId(tablePathId)
         , Parser(std::move(parser))
         , Serializer(std::move(serializer))
         , CreateResolverFn(std::move(createResolverFn))
     {
+        if (IndexBuild) {
+            BuildProgress.CopyFrom(settings->GetIndexBuildProgress());
+        }
     }
 
     TPathId GetChangeSenderIdentity() const override final {
@@ -787,6 +903,7 @@ public:
             hFunc(TEvWorker::TEvTerminateWriter, Handle);
             hFunc(TEvService::TEvTxIdResult, Handle);
             hFunc(TEvService::TEvSchemaChangeResult, Handle);
+            hFunc(TEvService::TEvIndexBuildProgressResult, Handle);
             hFunc(NChangeExchange::TEvChangeExchange::TEvRequestRecords, Handle);
             hFunc(NChangeExchange::TEvChangeExchange::TEvRemoveRecords, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvReady, Handle);
@@ -801,6 +918,8 @@ public:
 private:
     mutable TMaybe<TString> LogPrefix;
     const EWriteMode Mode;
+    bool IndexBuild = false;
+    NKikimrReplication::TIndexBuildProgress BuildProgress;
     const TString Database;
     const TPathId TablePathId;
     THolder<IChangeRecordParser> Parser;
@@ -818,7 +937,7 @@ private:
     bool RefreshingSchema = false;
 
     THashMap<ui64, NChangeExchange::IChangeRecord::TPtr> PendingRecords;
-    TMap<TRowVersion, ui64> TxIds; // key is non-inclusive right hand edge
+    TMap<TRowVersion, NKikimrReplication::TEvTxIdResult::TVersionTxId> TxIds; // key is non-inclusive right hand edge
     TSet<ui64> PendingTxId;
     TSet<ui64> BlockedRecords;
     TRowVersion PendingHeartbeat = TRowVersion::Min();
@@ -833,9 +952,9 @@ IActor* CreateLocalTableWriter(
         THolder<IChangeRecordParser>&& parser,
         THolder<IChangeRecordSerializer>&& serializer,
         std::function<NChangeExchange::IPartitionResolverVisitor*(const NKikimr::TKeyDesc&)>&& createResolverFn,
-        EWriteMode mode)
+        EWriteMode mode, const NKikimrReplication::TLocalTableWriterSettings* settings)
 {
-    return new TLocalTableWriter(mode, database, tablePathId, std::move(parser), std::move(serializer), std::move(createResolverFn));
+    return new TLocalTableWriter(mode, database, tablePathId, std::move(parser), std::move(serializer), std::move(createResolverFn), settings);
 }
 
 } // namespace NKikimr::NReplication::NService

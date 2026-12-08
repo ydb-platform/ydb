@@ -80,13 +80,23 @@ void VarintSerialize(TString& buffer, ui64 value) {
     VarintSerialize(buffer, static_cast<i64>(value));
 }
 
-void VarintDeserialize(const char*& data, i64& value) {
+void EnsureAvailable(const char* data, const char* end, size_t size) {
+    YDB_LOG_ENSURE(data <= end,
+        {"available", std::distance(data, end)});
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= size,
+        {"available", std::distance(data, end)},
+        {"required", size});
+}
+
+void VarintDeserialize(const char*& data, const char* end, i64& value) {
+    EnsureAvailable(data, end, 1);
+    EnsureAvailable(data, end, GetVarintSize(static_cast<ui8>(*data)));
     data += in_long(value, data);
 }
 
-void VarintDeserialize(const char*& data, ui64& value) {
+void VarintDeserialize(const char*& data, const char* end, ui64& value) {
     i64 tmp;
-    VarintDeserialize(data, tmp);
+    VarintDeserialize(data, end, tmp);
     value = tmp;
 }
 
@@ -101,9 +111,10 @@ struct TItemSerializer {
 template<typename TMsg>
 struct TItemDeserializer {
     bool Deserialize(const char*& data, const char* end, TMsg& msg) {
-        if (data + sizeof(TMsg) > end) {
+        if (data == end) {
             return false;
         }
+        EnsureAvailable(data, end, sizeof(TMsg));
 
         memcpy(&msg, data, sizeof(TMsg));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TMsg);
@@ -135,18 +146,17 @@ struct TItemDeserializer<TSnapshotMessage> {
         if (data == end) {
             return false;
         }
-        AFL_ENSURE(data < end)("d", std::distance(end, data));
-
+        EnsureAvailable(data, end, sizeof(TSnapshotMessage::Common.Value));
         memcpy(&msg.Common.Value, data, sizeof(TSnapshotMessage::Common.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TSnapshotMessage::Common.Value);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastWriteTimestampDelta += delta;
         msg.WriteTimestampDelta = LastWriteTimestampDelta;
 
         if (msg.Common.Fields.Status == static_cast<ui32>(TStorage::EMessageStatus::Locked)) {
-            VarintDeserialize(data, msg.LockingTimestampMilliSecondsDelta);
+            VarintDeserialize(data, end, msg.LockingTimestampMilliSecondsDelta);
         }
 
         return true;
@@ -169,15 +179,15 @@ struct TItemDeserializer<TAddedMessage> {
     ui64 LastWriteTimestampDelta = 0;
 
     bool Deserialize(const char*& data, const char* end, TAddedMessage& msg) {
-        if (data + sizeof(msg.MessageGroup.Value) + 1 > end) {
+        if (data == end) {
             return false;
         }
-
+        EnsureAvailable(data, end, sizeof(msg.MessageGroup.Value));
         memcpy(&msg.MessageGroup.Value, data, sizeof(msg.MessageGroup.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(msg.MessageGroup.Value);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastWriteTimestampDelta += delta;
         msg.WriteTimestampDelta = LastWriteTimestampDelta;
 
@@ -201,12 +211,11 @@ struct TItemDeserializer<TMessageChange> {
         if (data == end) {
             return false;
         }
-        AFL_ENSURE(data < end)("d", std::distance(end, data));
-
+        EnsureAvailable(data, end, sizeof(TMessageChange::Common.Value));
         memcpy(&msg.Common.Value, data, sizeof(TMessageChange::Common.Value));  // TODO BIGENDIAN/LOWENDIAN
         data += sizeof(TMessageChange::Common.Value);
         if (msg.Common.Fields.Status == static_cast<ui32>(TStorage::EMessageStatus::Locked)) {
-            VarintDeserialize(data, msg.LockingTimestampMilliSecondsDelta);
+            VarintDeserialize(data, end, msg.LockingTimestampMilliSecondsDelta);
         }
 
         return true;
@@ -230,14 +239,13 @@ struct TItemDeserializer<TDLQMessageV1> {
     ui64 LastSeqNo = 0;
 
     bool Deserialize(const char*& data, const char* end, TDLQMessageV1& msg) {
-        if (data + 2 > end) {
+        if (data == end) {
             return false;
         }
-
-        VarintDeserialize(data, msg.Offset);
+        VarintDeserialize(data, end, msg.Offset);
 
         ui64 delta;
-        VarintDeserialize(data, delta);
+        VarintDeserialize(data, end, delta);
         LastSeqNo += delta;
         msg.SeqNo = LastSeqNo;
 
@@ -307,15 +315,19 @@ struct TDeserializerWithOffset {
     }
 
     bool Next(ui64& offset, TMsg& message) {
-        if (Data >= End) {
+        if (Data == End) {
             return false;
         }
+        YDB_LOG_ENSURE(Data < End,
+            {"available", std::distance(Data, End)});
 
         ui64 delta;
-        VarintDeserialize(Data, delta);
+        VarintDeserialize(Data, End, delta);
         LastOffset += delta;
         offset = LastOffset;
 
+        YDB_LOG_ENSURE(Data < End,
+            {"reason", "missing item after offset"});
         return ItemDeserializer.Deserialize(Data, End, message);
     }
 };
@@ -341,7 +353,8 @@ void DeserializeMetrics(TMetrics& metrics, const NKikimrPQ::TMLPMetrics& storedM
 }
 
 bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
-    AFL_ENSURE(snapshot.GetFormatVersion() == 1)("v", snapshot.GetFormatVersion());
+    YDB_LOG_ENSURE(snapshot.GetFormatVersion() == 1,
+        {"v", snapshot.GetFormatVersion()});
 
     auto& meta = snapshot.GetMeta();
     FirstOffset = meta.GetFirstOffset();
@@ -374,27 +387,10 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
     };
 
     {
-        bool moveUnlockedOffset = true;
-        bool moveUncommittedOffset = true;
-
         TDeserializer<TSnapshotMessage> deserializer(snapshot.GetMessages());
         TSnapshotMessage snapshot;
         while (deserializer.Next(snapshot)) {
-            auto message = fromSnapshot(snapshot);
-            Messages.push_back(message);
-
-            const auto& messageStatus = message.GetStatus();
-
-            moveUnlockedOffset = moveUnlockedOffset && messageStatus != EMessageStatus::Delayed && messageStatus != EMessageStatus::Unprocessed;
-            moveUncommittedOffset = moveUncommittedOffset && messageStatus != EMessageStatus::Unprocessed && messageStatus != EMessageStatus::DLQ && messageStatus != EMessageStatus::Locked;
-
-            if (moveUnlockedOffset) {
-                ++FirstUnlockedOffset;
-            }
-
-            if (moveUncommittedOffset) {
-                ++FirstUncommittedOffset;
-            }
+            Messages.push_back(fromSnapshot(snapshot));
         }
     }
 
@@ -436,10 +432,8 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
 }
 
 void TStorage::BuildAndLinkMessageGroups() {
-    AFL_ENSURE(MessageGroups.Groups.empty())("size", MessageGroups.Groups.size()); // multiple calls?
-    if (!KeepMessageOrder) {
-        return;
-    }
+    YDB_LOG_ENSURE(MessageGroups.Groups.empty(),
+        {"size", MessageGroups.Groups.size()}); // multiple calls?
     auto linkMessage = [this](ui64 offset, TMessage& message) {
         UpdateMessageGroupForNewMessage(offset, message);
     };
@@ -447,7 +441,8 @@ void TStorage::BuildAndLinkMessageGroups() {
 }
 
 bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
-    AFL_ENSURE(wal.GetFormatVersion() == 1)("v", wal.GetFormatVersion());
+    YDB_LOG_ENSURE(wal.GetFormatVersion() == 1,
+        {"v", wal.GetFormatVersion()});
 
     DeserializeMetrics(Metrics, wal.GetMetrics());
 
@@ -482,13 +477,15 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
             auto [message, slowZone] = GetMessageInt(offset);
             if (message) {
-                AFL_ENSURE(!slowZone)("o", offset);
+                YDB_LOG_ENSURE(!slowZone,
+                    {"o", offset});
                 SlowMessages.insert_or_assign(offset, *message);
                 continue;
             }
 
             auto it = newMessages.find(offset);
-            AFL_ENSURE(it != newMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != newMessages.end(),
+                {"o", offset});
             auto& msg = it->second;
             TMessageData msgData = TMessageData{
                 .Status = static_cast<ui32>(EMessageStatus::Unprocessed),
@@ -571,7 +568,8 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         for (auto diff : wal.GetDeletedFromSlowZone()) {
             offset += diff;
             auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
+            YDB_LOG_ENSURE(it != SlowMessages.end(),
+                {"o", offset});
             UpdateMessageGroupForRemovedMessage(offset, it->second);
             removeMessage(it->second);
             SlowMessages.erase(it);
@@ -627,9 +625,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
         };
     }
-
-    FirstUncommittedOffset = std::max(FirstUncommittedOffset, FirstOffset);
-    FirstUnlockedOffset = std::max(FirstUnlockedOffset, FirstOffset);
 
     // Reset changes
     Batch = { this };

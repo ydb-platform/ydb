@@ -88,10 +88,9 @@ static void JsonString2Duration(const NJson::NOrderedJson::TJsonValue& json,
                  const NProtobufJson::NOrderedJson::TJson2ProtoConfig& config) {
     using namespace google::protobuf;
     if (json.IsMap()) {
-        const auto& m = json.GetMap();
         Duration duration;
-        duration.set_seconds(m.contains("Seconds") ? m.at("Seconds").GetInteger() : 0);
-        duration.set_nanos(m.contains("Nanos") ? m.at("Nanos").GetInteger() : 0);
+        duration.set_seconds(json["Seconds"].GetInteger());
+        duration.set_nanos(json["Nanos"].GetInteger());
         proto.CopyFrom(duration);
 
         return;

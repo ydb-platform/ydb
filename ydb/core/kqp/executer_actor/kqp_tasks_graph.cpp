@@ -8,7 +8,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/common/control.h>
-#include <ydb/core/kqp/common/kqp_types.h>
+#include <ydb/core/scheme/mkql/type_info.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/tx/program/program.h>
@@ -39,6 +39,10 @@ using namespace NYql::NDq;
 using namespace NYql::NNodes;
 
 namespace {
+
+bool UsesTableWriteBuffer(const NKikimrKqp::TKqpTableSinkSettings& settings) {
+    return !settings.GetInconsistentTx() && !settings.GetIsOlap();
+}
 
 struct TStageScheduleInfo {
     double StageCost = 0.0;
@@ -178,6 +182,7 @@ void MergeReadInfoToTaskMeta(TTaskMeta& meta, ui64 shardId, TMaybe<TShardKeyRang
     }
 
     FillReadInfo(meta, readSettings.ItemsLimit, readSettings.GetSorting());
+    meta.ReadInfo.RequireSortedRead = readSettings.RequireSortedRead;
     if (op.GetTypeCase() == NKqpProto::TKqpPhyTableOperation::kReadOlapRange) {
         FillOlapReadInfo(meta, readSettings.ResultType, op.GetReadOlapRange());
     }
@@ -376,6 +381,7 @@ void FillTaskMeta(const TStageInfo& stageInfo, const TTask& task, NYql::NDqProto
         if (!task.Meta.Reads->empty()) {
             protoTaskMeta.SetReverse(task.Meta.ReadInfo.IsReverse());
             protoTaskMeta.SetOptionalSorting((ui32)task.Meta.ReadInfo.GetSorting());
+            protoTaskMeta.SetRequireSortedRead(task.Meta.ReadInfo.RequireSortedRead);
             protoTaskMeta.SetItemsLimit(task.Meta.ReadInfo.ItemsLimit);
             if (task.Meta.HasEnableShardsSequentialScan()) {
                 protoTaskMeta.SetEnableShardsSequentialScan(task.Meta.GetEnableShardsSequentialScanUnsafe());
@@ -562,15 +568,34 @@ TVector<TString> ResolveFullTextQueryTokenExpanded(
 
     auto* paramPtr = stageInfo.Meta.Tx.Params->GetParameterUnboxedValuePtr(token.GetParamName());
     if (!paramPtr) {
-        YDB_LOG_WARN("Failed to get parameter value for full-text query token",
-            {"paramName", token.GetParamName()});
+        YDB_LOG_WARN("Failed to get parameter value for full-text query token", {"paramName", token.GetParamName()});
         return { baseToken };
     }
 
-    auto [type, value] = *paramPtr;
     TVector<TString> result;
 
-    if (type->GetKind() == NKikimr::NMiniKQL::TType::EKind::List) {
+    auto [type, value] = *paramPtr;
+    if (type->GetKind() == NKikimr::NMiniKQL::TType::EKind::Data) {
+        auto* dataType = static_cast<NKikimr::NMiniKQL::TDataType*>(type);
+        const auto dataSlot = dataType->GetDataSlot();
+
+        if (dataSlot && *dataSlot == NUdf::EDataSlot::Json) {
+            TString error;
+            const auto jsonTokens = NJsonIndex::TokenizeJson(value.AsStringRef(), error);
+            YQL_ENSURE(error.empty(), "Failed to tokenize Json query parameter '" << token.GetParamName() << "': " << error);
+
+            result.reserve(jsonTokens.size());
+            for (const auto& jsonToken : jsonTokens) {
+                result.emplace_back(baseToken + jsonToken);
+            }
+
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+            return result;
+        }
+
+        return { ResolveFullTextQueryToken(token, stageInfo) };
+    } else if (type->GetKind() == NKikimr::NMiniKQL::TType::EKind::List) {
         NUdf::TUnboxedValue item;
         auto* itemType = static_cast<NKikimr::NMiniKQL::TListType*>(type)->GetItemType();
         auto iter = value.GetListIterator();
@@ -628,15 +653,8 @@ static bool IsCsWriteAffinitySinkStage(const NKqpProto::TKqpPhyStage& stage) {
         return false;
     }
     const auto& sink = stage.GetSinks(0);
-    if (!sink.HasInternalSink()
-            || !sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        return false;
-    }
-    NKikimrKqp::TKqpTableSinkSettings sinkSettings;
-    if (!sink.GetInternalSink().GetSettings().UnpackTo(&sinkSettings)) {
-        return false;
-    }
-    return sinkSettings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
+    return sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()
+        && sink.GetInternalSink().GetTableSinkSettings().GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
 }
 
 static std::shared_ptr<TVector<NScheme::TTypeInfo>> ReadColumnShardHashV1KeyColumnTypes(
@@ -779,7 +797,7 @@ void TKqpTasksGraph::FillStages() {
 
             meta.IsCsWriteAffinity = IsCsWriteAffinitySinkStage(stage);
 
-            auto fillMetaFromSinkSettings = [&tx, &meta](NKikimrKqp::TKqpTableSinkSettings& settings) {
+            auto fillMetaFromSinkSettings = [&tx, &meta](const NKikimrKqp::TKqpTableSinkSettings& settings) {
                 meta.TablePath = settings.GetTable().GetPath();
                 if (settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_DELETE) {
                     meta.ShardOperations.insert(TKeyDesc::ERowOperation::Erase);
@@ -811,22 +829,18 @@ void TKqpTasksGraph::FillStages() {
             };
 
             for (const auto& sink : stage.GetSinks()) {
-                if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(sink.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(sink.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
-                if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink && transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(transform.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(transform.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
@@ -1056,6 +1070,9 @@ void TKqpTasksGraph::BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32
     settings->SetKeepRowsOrder(streamLookup.GetKeepRowsOrder());
     settings->SetCookieFormatVersion(streamLookup.GetCookieFormatVersion());
     settings->SetAllowNullKeysPrefixSize(streamLookup.GetAllowNullKeysPrefixSize());
+    if (streamLookup.GetLookupJoinUniqueKeys()) {
+        settings->SetLookupJoinUniqueKeys(true);
+    }
     settings->SetIsolationLevel(GetMeta().RequestIsolationLevel);
 
     if (streamLookup.GetIsTableImmutable()
@@ -1074,10 +1091,23 @@ void TKqpTasksGraph::BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32
         if (limit) {
             auto& out = *settings->MutableVectorTopK();
             out.SetColumn(in.GetColumn());
+            if (in.HasHnswEfSearch()) {
+                out.SetHnswEfSearch(in.GetHnswEfSearch());
+            }
             *out.MutableSettings() = in.GetSettings();
-            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+            if (in.HasHnswIndexId()) {
+                *out.MutableHnswIndexId() = in.GetHnswIndexId();
+            }
+            NMiniKQL::TType* targetType = nullptr;
+            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod(), &targetType, /*allowOptional=*/in.HasHnswEfSearch());
+            if (targetType && targetType->GetKind() == NMiniKQL::TType::EKind::Optional) {
+                // HNSW validates the target before supplying a nonzero pushed limit.
+                YQL_ENSURE(target);
+                target = target.GetOptionalValue();
+            }
             out.SetTargetVector(TString(target.AsStringRef()));
-            out.SetLimit((ui32)limit);
+            out.SetLimit(static_cast<ui32>(std::min<ui64>(limit, Max<ui32>())));
             for (const auto& colIdx: in.GetDistinctColumns()) {
                 out.AddDistinctColumns(colIdx);
             }
@@ -1104,6 +1134,8 @@ void TKqpTasksGraph::BuildVectorResolveChannels(const TStageInfo& stageInfo, ui3
     *settings->MutableIndexSettings() = vectorResolve.GetIndexSettings();
     settings->SetOverlapClusters(vectorResolve.GetOverlapClusters());
     settings->SetOverlapRatio(vectorResolve.GetOverlapRatio());
+    settings->SetIndexType(vectorResolve.GetIndexType());
+    settings->SetOperation(vectorResolve.GetOperation());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 1);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas.back().TableConstInfo;
@@ -1173,6 +1205,9 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     auto* settings = GetMeta().Allocate<NKikimrTxDataShard::TKqpVectorSearchSettings>();
 
     *settings->MutableIndexSettings() = vectorSearch.GetIndexSettings();
+    if (vectorSearch.HasHnswIndexId()) {
+        *settings->MutableHnswIndexId() = vectorSearch.GetHnswIndexId();
+    }
     settings->SetOverlapClusters(vectorSearch.GetOverlapClusters());
     settings->SetIndexLevels(vectorSearch.GetLevels());
     {
@@ -1184,8 +1219,12 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
         settings->SetTopK(static_cast<ui32>(std::min<ui64>(raw, Max<ui32>())));
     }
     settings->SetLevelTop(vectorSearch.GetLevelTop());
+    if (vectorSearch.HasHnswEfSearch()) {
+        settings->SetHnswEfSearch(vectorSearch.GetHnswEfSearch());
+    }
     settings->SetVectorColumnIndex(vectorSearch.GetVectorColumnIndex());
     settings->SetHasPrefix(vectorSearch.GetHasPrefix());
+    settings->SetFullRangeHnsw(vectorSearch.GetFullRangeHnsw());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 2);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas[0].TableConstInfo;
@@ -1759,6 +1798,7 @@ void TKqpTasksGraph::FillOutputDesc(NYql::NDqProto::TTaskOutput& outputDesc, con
 void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const TTaskInput& input, bool serializeAsyncIoSettings, bool& enableMetering) const {
     const auto& snapshot = GetMeta().Snapshot;
     const auto& lockTxId = GetMeta().LockTxId;
+    const auto& lockNodeId = GetMeta().LockNodeId;
 
     switch (input.Type()) {
         case NYql::NDq::TTaskInputType::Source:
@@ -1770,6 +1810,8 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
             if (Y_LIKELY(input.Meta.SourceSettings)) {
                 enableMetering = true;
                 YQL_ENSURE(input.Meta.SourceSettings->HasTable());
+                // Refresh request-specific hints even when restoring a cached task graph.
+                input.Meta.SourceSettings->SetReadHints(GetMeta().UserRequestContext->ReadHints);
                 bool isTableImmutable = input.Meta.SourceSettings->GetIsTableImmutable();
 
                 if (snapshot.IsValid() && !isTableImmutable) {
@@ -1797,6 +1839,17 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
 
                 if (lockTxId) {
                     input.Meta.FullTextSourceSettings->SetLockTxId(*lockTxId);
+                    input.Meta.FullTextSourceSettings->SetLockNodeId(lockNodeId);
+                }
+
+                if (GetMeta().LockMode) {
+                    input.Meta.FullTextSourceSettings->SetLockMode(*GetMeta().LockMode);
+                }
+
+                const ui64 effectiveSpanId = GetMeta().GetEffectiveQuerySpanId(
+                    GetMeta().QuerySpanId, input.Meta.FullTextSourceSettings->GetTable().GetPath());
+                if (effectiveSpanId) {
+                    input.Meta.FullTextSourceSettings->SetQuerySpanId(effectiveSpanId);
                 }
 
                 inputDesc.MutableSource()->MutableSettings()->PackFrom(*input.Meta.FullTextSourceSettings);
@@ -1860,7 +1913,7 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
             }
 
             if (lockTxId && GetMeta().LockMode && !isTableImmutable) {
-                AFL_ENSURE(input.Meta.StreamLookupSettings->GetLookupStrategy() != NKqpProto::EStreamLookupStrategy::UNIQUE
+                YDB_LOG_ENSURE(input.Meta.StreamLookupSettings->GetLookupStrategy() != NKqpProto::EStreamLookupStrategy::UNIQUE
                     || GetMeta().LockMode != NKikimrDataEvents::PESSIMISTIC_NONE);
                 if (input.Meta.StreamLookupSettings->GetLookupStrategy() == NKqpProto::EStreamLookupStrategy::UNIQUE
                         && GetMeta().RequestIsolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_SNAPSHOT_RW) {
@@ -2144,6 +2197,7 @@ void TKqpTasksGraph::RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeRes
         newTask.Meta.TaskParams.insert(taskInfo.GetTaskParams().begin(), taskInfo.GetTaskParams().end());
         newTask.Meta.ReadRanges.assign(taskInfo.GetReadRanges().begin(), taskInfo.GetReadRanges().end());
         newTask.Meta.ExecuterId = GetMeta().ExecuterId;
+        AddQueryPathParam(newTask, GetMeta().UserRequestContext);
 
         if (taskInfo.HasMetaId()) {
             newTask.SetMetaId(taskInfo.GetMetaId());
@@ -2164,6 +2218,7 @@ void TKqpTasksGraph::RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeRes
 
             auto& readInfo = newTask.Meta.ReadInfo;
             readInfo.SetSorting(static_cast<ERequestSorting>(meta.GetOptionalSorting()));
+            readInfo.RequireSortedRead = meta.GetRequireSortedRead();
             readInfo.ItemsLimit = meta.GetItemsLimit();
             readInfo.GroupByColumnNames.assign(meta.GetGroupByColumnNames().begin(), meta.GetGroupByColumnNames().end());
             readInfo.OlapProgram.Program = meta.GetOlapProgram().GetProgram();
@@ -2457,7 +2512,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetMax
     } else if (nodesCount) {
         const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
         taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), previousTasksCount / nodesCount) * nodesCount;
+        result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), nodesCount, previousTasksCount);
     }
 
     return {result, taskReason};
@@ -2476,11 +2531,6 @@ void TKqpTasksGraph::BuildComputeTasks(TStageInfo& stageInfo) {
 std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetScanTasksPerNode(const TStageInfo& stageInfo, const bool isOlapScan, const ui64 /* nodeId */, bool enableShuffleElimination) const {
     TTaskType::ECreateReason taskReason = TTaskType::UNKNOWN;
     const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    if (const auto taskCount = stage.GetTaskCount()) {
-        taskReason = TTaskType::FORCED;
-        return {taskCount, taskReason};
-    }
-
     ui32 result = 0;
     if (isOlapScan) {
         if (AggregationSettings.HasCSScanThreadsPerNode()) {
@@ -2489,7 +2539,7 @@ std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetSca
         } else {
             const TStagePredictor& predictor = stageInfo.Meta.Tx.Body->GetCalculationPredictor(stageInfo.Meta.GetStageIdx(stageInfo.Id));
             taskReason = TTaskType::LEVEL_PREDICTED; // TODO: need to store also params for predictor
-            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), {});
+            result = predictor.CalcTasksOptimalCount(TStagePredictor::GetUsableThreads(), 1, {});
         }
     } else {
         taskReason = TTaskType::OLTP_AGGREGATION_SCAN;
@@ -2571,7 +2621,7 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
     // Tasks were already created, placed by node and laid into stageInfo.Tasks; here we just enrich them.
     auto tasksByNode = GroupStageTasksByNode(stageInfo);
 
-    if (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated || (!isOlapScan && readSettings.IsSorted())) {
+    if (readSettings.RequireSortedRead || (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && readSettings.IsSorted())) {
         if (stageInfo.Meta.IsOlap() && readSettings.IsSorted()) {
             // OLAP + sorted: one task per shard (FIXED in MaxTasksGraph)
             for (auto& [nodeId, shardsInfo] : nodeShards) {
@@ -2815,6 +2865,9 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
     NKikimrKqp::TKqpFullTextSourceSettings* settings = input.Meta.FullTextSourceSettings;
 
     settings->SetIndex(fullTextSource.GetIndex());
+    if (fullTextSource.HasMainTableCovered()) {
+        settings->SetMainTableCovered(fullTextSource.GetMainTableCovered());
+    }
     settings->SetDatabase(GetMeta().Database);
 
     const auto& poolId = GetMeta().UserRequestContext->PoolId;
@@ -2858,6 +2911,16 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
         }
 
         settings->MutableQuerySettings()->SetQuery(TString(queryBuilder));
+    }
+
+    for (const auto& query : fullTextSource.GetQuerySettings().GetPatternQueries()) {
+        const auto value = ExtractPhyValue(
+            stageInfo, query.GetPattern(),
+            TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+        auto* resolved = settings->MutableQuerySettings()->AddPatternQueries();
+        resolved->SetPattern(TString(value.AsStringRef()));
+        resolved->SetEscape(query.GetEscape());
+        resolved->SetMode(query.GetMode());
     }
 
     for (const auto& token : fullTextSource.GetQuerySettings().GetTokens()) {
@@ -3083,17 +3146,25 @@ TMaybe<size_t> TKqpTasksGraph::BuildScanTasksFromSource(TStageInfo& stageInfo, T
 
     auto columns = BuildKqpColumns(source, tableInfo);
     const auto& snapshot = GetMeta().Snapshot;
-    
+
     if (stageInfo.Meta.PrunedPartitions.empty()) {
         return Nothing();
     }
 
     const auto& partitions = stageInfo.Meta.PrunedPartitions.at(0);
+    if (source.HasSampling() && partitions.empty()) {
+        return size_t(0);
+    }
     const bool isSequentialInFlight = source.GetSequentialInFlightShards() > 0
         && partitions.size() > source.GetSequentialInFlightShards();
 
     auto tasksByNode = GroupStageTasksByNode(stageInfo);
     THashMap<ui64, size_t> nodeCursor; // next task index per node within tasksByNode
+    ui32 samplingSlotsLeft = stageInfo.Meta.SamplingMaxInFlightShards;
+    size_t samplingTasksLeft = stageInfo.Tasks.size();
+    if (source.HasSampling()) {
+        YQL_ENSURE(samplingTasksLeft && samplingTasksLeft <= samplingSlotsLeft);
+    }
 
     auto createNewTask = [&](ui64 nodeId, TMaybe<ui64> maxInFlightShards) -> TTask& {
         auto& task = GetTask(tasksByNode.at(nodeId)[nodeCursor[nodeId]++]);
@@ -3180,6 +3251,20 @@ TMaybe<size_t> TKqpTasksGraph::BuildScanTasksFromSource(TStageInfo& stageInfo, T
         settings->SetReverse(source.GetReverse());
         settings->SetSorted(source.GetSorted());
 
+        if (source.HasSampling()) {
+            const auto& sampling = source.GetSampling();
+            settings->MutableSampling()->SetRate(sampling.GetRate());
+            settings->MutableSampling()->SetSeed(sampling.GetSeed());
+            settings->MutableSampling()->SetMemtableStride(sampling.GetMemtableStride());
+
+            // Actor caps survive repartitioning. Their sum bounds all readers, including
+            // children created by a split, independently of how many nodes own shards.
+            const ui64 actorSlots = samplingSlotsLeft / samplingTasksLeft;
+            maxInFlightShards = maxInFlightShards ? std::min(*maxInFlightShards, actorSlots) : actorSlots;
+            samplingSlotsLeft -= *maxInFlightShards;
+            --samplingTasksLeft;
+        }
+
         if (maxInFlightShards) {
             settings->SetMaxInFlightShards(*maxInFlightShards);
         }
@@ -3196,16 +3281,27 @@ TMaybe<size_t> TKqpTasksGraph::BuildScanTasksFromSource(TStageInfo& stageInfo, T
         if (source.HasVectorTopK()) {
             const auto& in = source.GetVectorTopK();
             const auto guard = TxAlloc->TypeEnv.BindAllocator();
-            // A parametric LIMIT can resolve to 0. The datashard rejects a VectorTopK with
-            // limit 0, so skip the pushdown; the plan's own LIMIT still yields no rows.
-            const ui64 limit = ExtractPhyValue(stageInfo, in.GetLimit(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod()).Get<ui64>();
-            if (limit) {
+            const auto limit = ExtractPhyValue(stageInfo, in.GetLimit(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod()).Get<ui64>();
+            NMiniKQL::TType* targetType = nullptr;
+            auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv,
+                NUdf::TUnboxedValuePod(), &targetType, /*allowOptional=*/true);
+            if (limit && target) {
+                // With a NULL target the SQL sort keys are NULL, so leave the full input to KQP.
+                if (targetType->GetKind() == NMiniKQL::TType::EKind::Optional) {
+                    target = target.GetOptionalValue();
+                }
                 auto& out = *settings->MutableVectorTopK();
                 out.SetColumn(in.GetColumn());
+                if (in.HasHnswEfSearch()) {
+                    out.SetHnswEfSearch(in.GetHnswEfSearch());
+                }
                 *out.MutableSettings() = in.GetSettings();
-                auto target = ExtractPhyValue(stageInfo, in.GetTargetVector(), TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+                if (in.HasHnswIndexId()) {
+                    *out.MutableHnswIndexId() = in.GetHnswIndexId();
+                }
                 out.SetTargetVector(TString(target.AsStringRef()));
-                out.SetLimit((ui32)limit);
+                out.SetLimit(static_cast<ui32>(std::min<ui64>(limit, Max<ui32>())));
             }
         }
 
@@ -3258,11 +3354,41 @@ TMaybe<size_t> TKqpTasksGraph::BuildScanTasksFromSource(TStageInfo& stageInfo, T
     using TShardRangesVector = TVector<TShardRangesWithShardId>;
 
     THashMap<ui64, TShardRangesVector> nodeIdToShardKeyRanges;
-    for (const auto& [shardId, shardInfo] : partitions) {
-        YQL_ENSURE(!shardInfo.KeyWriteRanges);
+    if (source.HasSampling()) {
+        TShardRangesVector samplingRemoteShardRanges;
+        for (const auto& [shardId, shardInfo] : partitions) {
+            YQL_ENSURE(!shardInfo.KeyWriteRanges);
 
-        const ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
-        nodeIdToShardKeyRanges[nodeId].push_back(TShardRangesWithShardId{shardId, &*shardInfo.KeyReadRanges});
+            const ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
+            auto& ranges = !tasksByNode.contains(nodeId)
+                ? samplingRemoteShardRanges : nodeIdToShardKeyRanges[nodeId];
+            ranges.push_back(TShardRangesWithShardId{shardId, &*shardInfo.KeyReadRanges});
+        }
+
+        if (!samplingRemoteShardRanges.empty()) {
+            // There may be more shard-owning nodes than sampling slots. Keep local reads
+            // local where possible, and let the selected actors also read those other nodes.
+            TVector<ui64> nodes;
+            for (const auto& [nodeId, _] : tasksByNode) {
+                nodes.push_back(nodeId);
+                nodeIdToShardKeyRanges[nodeId];
+            }
+            std::sort(nodes.begin(), nodes.end());
+            for (const auto& ranges : samplingRemoteShardRanges) {
+                const auto node = std::min_element(nodes.begin(), nodes.end(), [&](ui64 lhs, ui64 rhs) {
+                    return nodeIdToShardKeyRanges.at(lhs).size() * tasksByNode.at(rhs).size()
+                        < nodeIdToShardKeyRanges.at(rhs).size() * tasksByNode.at(lhs).size();
+                });
+                nodeIdToShardKeyRanges.at(*node).push_back(ranges);
+            }
+        }
+    } else {
+        for (const auto& [shardId, shardInfo] : partitions) {
+            YQL_ENSURE(!shardInfo.KeyWriteRanges);
+
+            const ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
+            nodeIdToShardKeyRanges[nodeId].push_back(TShardRangesWithShardId{shardId, &*shardInfo.KeyReadRanges});
+        }
     }
 
     auto DistributeShardsToTasks = [&](TShardRangesVector& shardsRanges, const size_t tasksCount, const TVector<NScheme::TTypeInfo>& keyTypes) {
@@ -3352,6 +3478,14 @@ void TKqpTasksGraph::FillExternalSourceSecureParams(THashMap<TString, TString>& 
     }
 }
 
+static const NKikimrKqp::TKqpTableSinkSettings& GetEffectiveTableSinkSettings(
+    const NKqpProto::TKqpInternalSink& sink, const TStageInfo& stageInfo)
+{
+    YDB_LOG_ENSURE(sink.HasTableSinkSettings());
+    const auto& resolved = stageInfo.Meta.ResolvedSinkSettings;
+    return resolved ? *resolved : sink.GetTableSinkSettings();
+}
+
 bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& stage, const TStageInfo& stageInfo) const {
     for (const auto& transform : stage.GetOutputTransforms()) {
         if (transform.HasInternalSink()) {
@@ -3366,23 +3500,13 @@ bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& sta
         }
 
         const auto& intSink = sink.GetInternalSink();
-        if (intSink.GetType() != NYql::KqpTableSinkName) {
-            continue;
-        }
-        if (!intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+        if (!intSink.HasTableSinkSettings()) {
             continue;
         }
 
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+        const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
 
-        // Mirrors FillKqpTableSinkSettings: the buffer actor is attached (and thus the local-node requirement) exactly
-        // for consistent-tx, non-OLAP writes.
-        if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+        if (UsesTableWriteBuffer(settings)) {
             return true;
         }
     }
@@ -3414,8 +3538,19 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
         settings.SetLockTxId(*lockTxId);
         settings.SetLockNodeId(GetMeta().ExecuterId.NodeId());
     }
-    if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+    if (UsesTableWriteBuffer(settings)) {
         ActorIdToProto(BufferActorId, settings.MutableBufferActorId());
+
+        const auto sinkPosition = std::lower_bound(
+            internalSinksOrder.begin(),
+            internalSinksOrder.end(),
+            std::make_pair(task.StageId.TxId, settings.GetPriority()));
+        YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
+                && sinkPosition->first == task.StageId.TxId
+                && sinkPosition->second == settings.GetPriority());
+        settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
+    } else {
+        settings.SetPriority(0);
     }
     if (!settings.GetInconsistentTx() && GetMeta().Snapshot.IsValid()) {
         settings.MutableMvccSnapshot()->SetStep(GetMeta().Snapshot.Step);
@@ -3438,46 +3573,26 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
                 settings.SetQuerySpanId(effectiveSpanId);
             }
         }
-
-    const auto *sinkPosition = std::lower_bound(
-        internalSinksOrder.begin(),
-        internalSinksOrder.end(),
-        std::make_pair(task.StageId.TxId, settings.GetPriority()));
-    AFL_ENSURE(sinkPosition != internalSinksOrder.end()
-            && sinkPosition->first == task.StageId.TxId
-            && sinkPosition->second == settings.GetPriority());
-
-    settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
 }
 
 void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
     const auto& intSink = sink.GetInternalSink();
     auto& output = task.Outputs[sink.GetOutputIndex()];
     output.Type = TTaskOutputType::Sink;
-    output.SinkType = intSink.GetType();
+    output.SinkType = NYql::KqpTableSinkName;
 
-    if (intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+    FillKqpTableSinkSettings(settings, internalSinksOrder, task);
+    output.Meta.SinkUsesBufferActor = static_cast<bool>(ActorIdFromProto(settings.GetBufferActorId()));
 
-        FillKqpTableSinkSettings(settings, internalSinksOrder, task);
-
-        if (stageInfo.Meta.IsCsWriteAffinitySink()) {
-            YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
-                "CS Write Affinity: task has no Writes or multiple Writes (stage "
-                << stageInfo.Id << ")");
-        }
-
-
-        output.SinkSettings.ConstructInPlace();
-        output.SinkSettings->PackFrom(settings);
-    } else {
-        output.SinkSettings = intSink.GetSettings();
+    if (stageInfo.Meta.IsCsWriteAffinitySink()) {
+        YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
+            "CS Write Affinity: task has no Writes or multiple Writes (stage "
+            << stageInfo.Id << ")");
     }
+
+    output.SinkSettings.ConstructInPlace();
+    output.SinkSettings->PackFrom(settings);
 }
 
 void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTransform& transform, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
@@ -3485,15 +3600,7 @@ void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTra
     auto& output = task.Outputs[transform.GetOutputIndex()];
     output.Type = TTaskOutputType::Map;
 
-    AFL_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-
-    NKikimrKqp::TKqpTableSinkSettings settings;
-    if (!stageInfo.Meta.ResolvedSinkSettings) {
-        YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-    } else {
-        settings = *stageInfo.Meta.ResolvedSinkSettings;
-    }
-
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
     FillKqpTableSinkSettings(settings, internalSinksOrder, task);
 
     TTransform outputTransform;
@@ -3538,6 +3645,31 @@ void TKqpTasksGraph::ResolveShards(TGraphMeta::TShardToNodeMap&& shardsToNodes) 
     GetMeta().ShardIdToNodeId = std::move(shardsToNodes);
     for (const auto& [shardId, nodeId] : GetMeta().ShardIdToNodeId) {
         GetMeta().ShardsOnNode[nodeId].push_back(shardId);
+    }
+}
+
+void TKqpTasksGraph::AllocateSamplingShardBudget() {
+    constexpr ui32 SampledShardsPerScan = 12;
+    TVector<TStageInfo*> samplingStages;
+    for (auto& [_, stageInfo] : GetStagesInfo()) {
+        const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
+        if (stage.SourcesSize() && stage.GetSources(0).HasReadRangesSource()
+            && stage.GetSources(0).GetReadRangesSource().HasSampling()
+            && !stageInfo.Meta.PrunedPartitions.empty() && !stageInfo.Meta.PrunedPartitions.at(0).empty())
+        {
+            samplingStages.push_back(&stageInfo);
+        }
+    }
+    YQL_ENSURE(samplingStages.size() <= SampledShardsPerScan,
+        "A sampled query cannot have more than " << SampledShardsPerScan << " read sources");
+    std::sort(samplingStages.begin(), samplingStages.end(), [](const auto* lhs, const auto* rhs) {
+        return lhs->Id.TxId != rhs->Id.TxId ? lhs->Id.TxId < rhs->Id.TxId : lhs->Id.StageId < rhs->Id.StageId;
+    });
+    ui32 samplingSlotsLeft = SampledShardsPerScan;
+    for (size_t i = 0; i < samplingStages.size(); ++i) {
+        auto& budget = samplingStages[i]->Meta.SamplingMaxInFlightShards;
+        budget = samplingSlotsLeft / (samplingStages.size() - i);
+        samplingSlotsLeft -= budget;
     }
 }
 
@@ -3630,7 +3762,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                     CountScanTasksFromShards(stageInfo, tx.Body->EnableShuffleElimination());
                 } break;
                 case TStageInfoMeta::UNKNOWN_TASKS: {
-                    AFL_ENSURE(false);
+                    YDB_LOG_ENSURE(false);
                 } break;
             }
         }
@@ -3688,7 +3820,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                     BuildScanTasksFromShards(stageInfo, tx.Body->EnableShuffleElimination(), CollectProfileStats(GetMeta().StatsMode) ? stats : nullptr);
                 } break;
                 case TStageInfoMeta::UNKNOWN_TASKS: {
-                    AFL_ENSURE(false);
+                    YDB_LOG_ENSURE(false);
                 } break;
             }
 
@@ -3809,19 +3941,24 @@ TKqpTasksGraph::TKqpTasksGraph(
             GetMeta().StreamResult = true;
             break;
         case NKqpProto::TKqpPhyTx::TYPE_SCAN: {
-            size_t resultsSize = Transactions.at(0).Body->ResultsSize();
-            YQL_ENSURE(resultsSize != 0);
+            GetMeta().IsScan = true;
 
-            GetMeta().StreamResult = Transactions.at(0).Body->GetResults(0).GetIsStream();
-
-            if (GetMeta().StreamResult) {
-                YQL_ENSURE(resultsSize == 1);
-            } else {
-                for (size_t i = 1; i < resultsSize; ++i) {
-                    YQL_ENSURE(Transactions.at(0).Body->GetResults(i).GetIsStream() == GetMeta().StreamResult);
+            // A scan query may be split into several physical transactions: a precompute phase
+            // followed by the main one. Results of the precompute phase are materialized and passed
+            // to the next transaction as parameters, so they may freely mix DqCnValue and collected
+            // DqCnResult connections. Only query-visible results are streamed to the client.
+            size_t streamedResults = 0;
+            for (const auto& tx : Transactions) {
+                for (ui32 i = 0; i < tx.Body->ResultsSize(); ++i) {
+                    const auto& result = tx.Body->GetResults(i);
+                    if (result.GetIsStream() && result.HasQueryResultIndex()) {
+                        ++streamedResults;
+                    }
                 }
             }
-            GetMeta().IsScan = true;
+
+            YQL_ENSURE(streamedResults <= 1, "Scan query has multiple streaming results");
+            GetMeta().StreamResult = (streamedResults == 1);
         }   break;
         default:
             YQL_ENSURE(false, "Unsupported physical tx type: " << (ui32)*txsType);
@@ -3839,18 +3976,15 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
             const auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
 
             auto addSink = [&stageInfo, &order, txIdx](const NKqpProto::TKqpInternalSink& intSink) {
-                AFL_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                if (!stageInfo.Meta.ResolvedSinkSettings) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+                // The buffer starts tasks only once their priorities form a contiguous sequence from zero.
+                if (UsesTableWriteBuffer(settings)) {
                     order.emplace_back(txIdx, settings.GetPriority());
-                } else {
-                    order.emplace_back(txIdx, stageInfo.Meta.ResolvedSinkSettings->GetPriority());
                 }
             };
 
             if (stage.SinksSize() > 0) {
-                AFL_ENSURE(stage.OutputTransformsSize() == 0);
+                YDB_LOG_ENSURE(stage.OutputTransformsSize() == 0);
 
                 for (const auto& sink : stage.GetSinks()) {
                     if (!sink.HasInternalSink()) {
@@ -3862,8 +3996,8 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
                 }
             }
             if (stage.OutputTransformsSize() > 0) {
-                AFL_ENSURE(stage.OutputTransformsSize() == 1);
-                AFL_ENSURE(stage.SinksSize() == 0);
+                YDB_LOG_ENSURE(stage.OutputTransformsSize() == 1);
+                YDB_LOG_ENSURE(stage.SinksSize() == 0);
 
                 const auto& transform = stage.GetOutputTransforms(0);
 
@@ -4014,6 +4148,9 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
     }
     const auto& partitions = stageInfo.Meta.PrunedPartitions.at(0);
     const auto& source = stage.GetSources(0).GetReadRangesSource();
+    if (source.HasSampling() && !stageInfo.Meta.SamplingMaxInFlightShards) {
+        AllocateSamplingShardBudget();
+    }
     bool isSequentialInFlight = source.GetSequentialInFlightShards() > 0 && partitions.size() > source.GetSequentialInFlightShards();
     bool singlePartitionedStage = stage.GetIsSinglePartition();
 
@@ -4038,7 +4175,7 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
         auto& nodeTasks = tasksPerNode[nodeId];
 
-        if (limitTasksPerNode) {
+        if (limitTasksPerNode && !stage.GetTaskCount()) {
             auto maxTasks = maxTasksPerNode.find(nodeId);
             if (maxTasks == maxTasksPerNode.end()) {
                 maxTasks = maxTasksPerNode.emplace(nodeId, GetScanTasksPerNode(stageInfo, /* isOlapScan */ false, nodeId)).first;
@@ -4051,6 +4188,49 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
             // TODO: put the reason for task creation here.
             ++nodeTasks;
         }
+    }
+
+    if (const auto requested = stage.GetTaskCount()) {
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(tasksPerNode.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(tasksPerNode.size());
+        for (const auto& [node, capacity] : tasksPerNode) {
+            nodes.emplace_back(capacity, node);
+        }
+        // Give nodes with few shards their share first; leave the unused slots for the rest.
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, node] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            tasksPerNode.at(node) = count;
+            budget -= count;
+        }
+    }
+
+    if (source.HasSampling()) {
+        // Spread the available actors over shard-owning nodes without allowing each
+        // node to independently spend the whole query budget.
+        TVector<ui64> nodes;
+        for (const auto& [nodeId, _] : tasksPerNode) {
+            nodes.push_back(nodeId);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        ui32 slotsLeft = stageInfo.Meta.SamplingMaxInFlightShards;
+        bool addedTask = true;
+        for (ui64 round = 0; slotsLeft && addedTask; ++round) {
+            addedTask = false;
+            for (ui64 nodeId : nodes) {
+                if (round < tasksPerNode.at(nodeId)) {
+                    MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::DEFAULT_SOURCE_SCAN), nodeId);
+                    addedTask = true;
+                    if (!--slotsLeft) {
+                        break;
+                    }
+                }
+            }
+        }
+        return;
     }
 
     for (const auto [nodeId, tasks] : tasksPerNode) {
@@ -4280,6 +4460,9 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
         } else {
             auto [newPartitionCount, _] = GetMaxTasksAggregation(stageInfo, inputTasks, nodesCount);
             partitionsCount = std::max(newPartitionCount, partitionsCount);
+            if (const ui64 maxTasksPerStage = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage()) {
+                partitionsCount = static_cast<ui32>(std::min<ui64>(partitionsCount, maxTasksPerStage));
+            }
         }
     }
 
@@ -4321,14 +4504,44 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
 
     const auto& op = stage.GetTableOps(0);
     const bool isOlapScan = (op.GetTypeCase() == NKqpProto::TKqpPhyTableOperation::kReadOlapRange);
-    const bool isSorted = ExtractReadSettings(op, stageInfo, TxAlloc->HolderFactory, TxAlloc->TypeEnv).IsSorted();
+    const auto readSettings = ExtractReadSettings(op, stageInfo, TxAlloc->HolderFactory, TxAlloc->TypeEnv);
+    const bool isSorted = readSettings.IsSorted();
 
     const auto& partitions = stageInfo.Meta.PrunedPartitions.at(0);
     for (const auto& [shardId, _]: partitions) {
         ++nodeShards[GetMeta().ShardIdToNodeId.at(shardId)];
     }
 
-    if (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated || (!isOlapScan && isSorted)) {
+    const bool mergeShards = readSettings.RequireSortedRead ||
+        (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted);
+    if (const auto requested = stage.GetTaskCount(); requested && !(mergeShards && stageInfo.Meta.IsOlap() && isSorted)) {
+        // The separated scan can split work further than one task per shard;
+        // merged and shuffle-eliminated scans cannot. Sorted OLAP scans below
+        // require exactly one task per shard regardless of the override.
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(nodeShards.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(nodeShards.size());
+        for (const auto& [nodeId, shards] : nodeShards) {
+            nodes.emplace_back(mergeShards || shuffleEliminated ? shards : requested, nodeId);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, nodeId] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            nodeShards.at(nodeId) = count;
+            budget -= count;
+        }
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
+        for (const auto& [nodeId, tasks] : nodeShards) {
+            for (ui64 i = 0; i < tasks; ++i) {
+                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
+            }
+        }
+        return;
+    }
+
+    if (mergeShards) {
         if (stageInfo.Meta.IsOlap() && isSorted) {
             MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
@@ -4337,8 +4550,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 }
             }
         } else {
-            const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-            MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+            MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
                 const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId).first;
                 for (ui32 i = 0, count = std::min<ui32>(shards, maxTasksPerNode); i < count; ++i) {
@@ -4356,8 +4568,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
             }
         }
     } else {
-        const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-        MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
 
         // It's ok to create tasks only on nodes with shards - to prevent cross-network traffic.
         for (const auto& [nodeId, _] : nodeShards) {

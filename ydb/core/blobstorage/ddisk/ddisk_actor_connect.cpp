@@ -1,6 +1,5 @@
 #include "ddisk_actor.h"
 
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
 
@@ -14,11 +13,10 @@ namespace NKikimr::NDDisk {
         return TConnectionToken::Make(
             connectionIndex,
             connection.TokenSequenceNo,
-            static_cast<ui32>(connection.TabletId),
             static_cast<ui16>(BaseInfo.PDiskActorID.NodeId()),
             static_cast<ui16>(BaseInfo.PDiskId),
             static_cast<ui16>(BaseInfo.VDiskSlotId),
-            static_cast<ui8>(RandomNumber<ui32>())
+            RandomNumber<ui64>()
         );
     }
 
@@ -107,6 +105,10 @@ namespace NKikimr::NDDisk {
         connection.DDiskSessionSeqNo = creds.DDiskSessionSeqNo;
         connection.NodeId = ev->Sender.NodeId();
         connection.InterconnectSessionId = ev->InterconnectSession;
+        if (!connection.Active && !IsPersistentBufferActor) {
+            TabletStats.AddSessions(creds.TabletId, 1, TActivationContext::Monotonic());
+            NotifyTabletStats();
+        }
         connection.Active = true;
         if (!sameSession) {
             connection.Token = IssueConnectionToken(connectionIndex, connection);
@@ -142,6 +144,10 @@ namespace NKikimr::NDDisk {
         if (auto it = connectionDict.find(connectionKey); it != connectionDict.end()) {
             TConnectionInfo& connection = Connections[it->second];
             RememberConnectionToken( connection, EConnectionTokenInvalidationReason::Disconnect);
+            if (!IsPersistentBufferActor) {
+                TabletStats.AddSessions(connection.TabletId, -1, TActivationContext::Monotonic());
+                NotifyTabletStats();
+            }
             connection.Active = false;
             connection.Token = {};
             FreeConnectionIndices.push_back(it->second);
@@ -273,7 +279,6 @@ namespace NKikimr::NDDisk {
         reason
             << " claimedConnectionIndex# " << index
             << " claimedSequenceNo# " << static_cast<ui32>(token.GetSequenceNo())
-            << " claimedTabletIdSuffix# " << token.GetTabletIdSuffix()
             << " claimedNodeId# " << token.GetNodeId()
             << " claimedPDiskId# " << token.GetPDiskId()
             << " claimedVSlotId# " << token.GetVSlotId();

@@ -39,6 +39,7 @@ public:
         ETargetKind GetKind() const override;
         const TString& GetSrcPath() const override;
         const TString& GetDstPath() const override;
+        bool GetSrcIsImpl() const override;
 
     private:
         const ETargetKind Kind;
@@ -51,6 +52,8 @@ public:
 
     ui64 GetId() const override;
     ETargetKind GetKind() const override;
+    bool IsIndexBuild() const override { return IndexBuild; }
+    void SetIndexBuild(bool value) override { IndexBuild = value; }
 
     const IConfig::TPtr& GetConfig() const override;
     const TString& GetSrcPath() const override;
@@ -59,10 +62,11 @@ public:
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
 
+    bool IsExpectedDstCreator(const TActorId& actorId) const override;
+    bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
-    const TPathId& GetPendingDstPathId() const override;
-    void SetPendingDstPathId(const TPathId& value) override;
 
     const TString& GetStreamName() const override;
     void SetStreamName(const TString& value) override;
@@ -72,6 +76,9 @@ public:
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
 
+    std::optional<bool> GetStreamSchemaChanges() const override;
+    void SetStreamSchemaChanges(bool value) override;
+
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
 
@@ -79,6 +86,7 @@ public:
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
     void UpdateLag(ui64 workerId, TDuration lag) override;
+    void InvalidateLag(ui64 workerId) override;
     const std::optional<TDuration> GetLag() const override;
 
     void Progress(const TActorContext& ctx) override;
@@ -87,6 +95,8 @@ public:
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
 
+    TString GetSrcIndexPath() const override;
+
 private:
     TReplication* const Replication;
     const ETargetKind Kind;
@@ -94,16 +104,18 @@ private:
 
     EDstState DstState = EDstState::Creating;
     TPathId DstPathId;
-    TPathId PendingDstPathId;
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    bool IndexBuild = false;
 
     TActorId DstCreator;
     TActorId DstAlterer;
     TActorId DstRemover;
     TActorId WorkerRegistar;
+    TActorId WorkerRegistarProxy;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

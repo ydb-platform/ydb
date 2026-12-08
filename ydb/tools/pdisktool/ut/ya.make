@@ -1,7 +1,5 @@
 UNITTEST()
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 
 PEERDIR(
@@ -9,6 +7,7 @@ PEERDIR(
     library/cpp/testing/unittest
     ydb/core/base
     ydb/core/blobstorage/pdisk
+    ydb/core/blobstorage/vdisk/hullop
     ydb/core/erasure
     ydb/core/scheme
     ydb/core/tablet_flat

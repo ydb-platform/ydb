@@ -10,6 +10,7 @@
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <type_traits>
 #include <cstdlib>
 
 namespace NKikimr::NKqp {
@@ -207,6 +208,137 @@ TKqpKeyRanges MakeComputedKeyRanges(const TKqlReadTableRangesBase& readTable, co
     return ranges;
 }
 
+// The runtime takes a mark join as a LeftSemi join with the Mark setting.
+struct THashJoinKind {
+    NMiniKQL::EJoinKind Kind;
+    bool Mark = false;
+};
+
+THashJoinKind ParseHashJoinKind(const TExprNode& joinKindNode) {
+    YQL_ENSURE(joinKindNode.IsAtom(), "Join kind should be atom");
+    const auto joinKindStr = joinKindNode.Content();
+    if (joinKindStr == "Inner") {
+        return {NMiniKQL::EJoinKind::Inner};
+    } else if (joinKindStr == "Left") {
+        return {NMiniKQL::EJoinKind::Left};
+    } else if (joinKindStr == "LeftSemi") {
+        return {NMiniKQL::EJoinKind::LeftSemi};
+    } else if (joinKindStr == "LeftOnly") {
+        return {NMiniKQL::EJoinKind::LeftOnly};
+    } else if (joinKindStr == "Cross") {
+        return {NMiniKQL::EJoinKind::Cross};
+    } else if (joinKindStr == NMiniKQL::MarkJoinKindName) {
+        return {NMiniKQL::EJoinKind::LeftSemi, /*mark=*/true};
+    }
+    YQL_ENSURE(false, "Unsupported join kind: " << joinKindStr);
+}
+
+TVector<ui32> ExtractJoinColumnIndices(const TExprNode& tupleNode) {
+    YQL_ENSURE(tupleNode.IsList(), "Expected tuple of atoms");
+    TVector<ui32> indices;
+    for (const auto& child : tupleNode.Children()) {
+        YQL_ENSURE(child->IsAtom(), "Expected atom in key columns");
+        indices.push_back(FromString<ui32>(child->Content()));
+    }
+    return indices;
+}
+
+ui32 ParseHashJoinKeyIndex(const TExprNode& value, TStringBuf name, size_t keyCount) {
+    YQL_ENSURE(value.IsCallable("Uint32"), "Setting " << name << " value must be Uint32");
+    const ui32 keyIndex = FromString<ui32>(value.Head().Content());
+    YQL_ENSURE(keyIndex < keyCount, "Setting " << name << " key index is out of range");
+    return keyIndex;
+}
+
+NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settingsNode, size_t keyCount) {
+    NMiniKQL::TBlockHashJoinSettings settings;
+    for (const auto& setting : settingsNode.Children()) {
+        const auto name = setting->Child(0)->Content();
+        if (name == "BuildSide") {
+            if (setting->Child(1)->Content() == "Left") {
+                settings.BuildSide = NMiniKQL::EBuildSide::Left;
+            }
+        } else if (name == NMiniKQL::EqualNullsSettingName) {
+            settings.EqualNullsKeys.push_back(ParseHashJoinKeyIndex(*setting->Child(1), name, keyCount));
+        } else if (name == NMiniKQL::MarkKeysSettingName) {
+            settings.MarkKeys.push_back(ParseHashJoinKeyIndex(*setting->Child(1), name, keyCount));
+        }
+    }
+    return settings;
+}
+
+TGraceJoinRenames MakeHashJoinRenames(int leftWidth, int rightWidth, const THashJoinKind& joinKind) {
+    TDqUserRenames renames{};
+    for (int index = 0; index < leftWidth; ++index) {
+        renames.emplace_back(index, EJoinSide::kLeft);
+    }
+    if (joinKind.Mark) {
+        // The only right column of a mark join is the mark.
+        renames.emplace_back(0, EJoinSide::kRight);
+    } else if (joinKind.Kind != NMiniKQL::EJoinKind::LeftSemi && joinKind.Kind != NMiniKQL::EJoinKind::LeftOnly) {
+        for (int index = 0; index < rightWidth; ++index) {
+            renames.emplace_back(index, EJoinSide::kRight);
+        }
+    }
+    return TGraceJoinRenames::FromDq(renames);
+}
+
+template <typename TJoinCore>
+TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& buildCtx, NMiniKQL::TDqProgramBuilder& pgmBuilder) {
+    constexpr bool isBlock = std::is_same_v<TJoinCore, TDqBlockHashJoinCore>;
+
+    const TJoinCore join(&node);
+    const auto leftInput = MkqlBuildExpr(join.LeftInput().Ref(), buildCtx);
+    const auto rightInput = MkqlBuildExpr(join.RightInput().Ref(), buildCtx);
+
+    const auto joinKind = ParseHashJoinKind(join.JoinKind().Ref());
+    const auto leftKeyColumns = ExtractJoinColumnIndices(join.LeftKeyColumns().Ref());
+    const auto rightKeyColumns = ExtractJoinColumnIndices(join.RightKeyColumns().Ref());
+
+    TStringStream errorStream;
+    const auto returnType = NCommon::BuildType(*node.GetTypeAnn(), pgmBuilder, errorStream);
+    YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
+
+    const auto renames = MakeHashJoinRenames(GetWideComponentsCount(leftInput.GetStaticType()) - isBlock,
+        GetWideComponentsCount(rightInput.GetStaticType()) - isBlock, joinKind);
+    auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
+    settings.Mark = joinKind.Mark;
+
+    const auto filterAt = [&node](ui32 index) -> const TExprNode* {
+        if (node.ChildrenSize() <= index || TCoLambda(node.Child(index)).Body().Maybe<TCoVoid>()) {
+            return nullptr;
+        }
+        return node.Child(index);
+    };
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda leftFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_LeftFilter)) {
+        leftFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+    NMiniKQL::TDqProgramBuilder::TJoinFilterLambda rightFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_RightFilter)) {
+        rightFilter = [lambda, &buildCtx](TRuntimeNode::TList rightInputs) {
+            return MkqlBuildLambda(*lambda, buildCtx, rightInputs);
+        };
+    }
+    NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda commonFilter;
+    if (const auto* lambda = filterAt(TJoinCore::idx_CommonFilter)) {
+        commonFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
+            leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
+            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+        };
+    }
+
+    if constexpr (isBlock) {
+        return pgmBuilder.DqBlockHashJoin(leftInput, rightInput, joinKind.Kind, leftKeyColumns, rightKeyColumns,
+            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+    } else {
+        return pgmBuilder.DqScalarHashJoin(leftInput, rightInput, joinKind.Kind, leftKeyColumns, rightKeyColumns,
+            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+    }
+}
+
 } // anonymous namespace
 
 const TKikimrTableMetadata& TKqlCompileContext::GetTableMeta(const TKqpTable& table) const {
@@ -350,114 +482,14 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
                 ctx.StreamLookupJoinCookieVersion());
         });
 
-    compiler->AddCallable(
-        TDqBlockHashJoinCore::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
-            YQL_ENSURE(node.ChildrenSize() >= 8 && node.ChildrenSize() <= 11, "Invalid number of arguments for BlockHashJoinCore");
+    compiler->AddCallable(TDqBlockHashJoinCore::CallableName(),
+        [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
+            return CompileHashJoinCore<TDqBlockHashJoinCore>(node, buildCtx, ctx.PgmBuilder());
+        });
 
-            // Compile input streams
-            auto leftInput = MkqlBuildExpr(*node.Child(0), buildCtx);
-            auto rightInput = MkqlBuildExpr(*node.Child(1), buildCtx);
-
-            // Get join kind from atom
-            auto joinKindNode = node.Child(2);
-            YQL_ENSURE(joinKindNode->IsAtom(), "Join kind should be atom");
-            auto joinKindStr = joinKindNode->Content();
-
-            NMiniKQL::EJoinKind joinKind;
-            if (joinKindStr == "Inner") {
-                joinKind = NMiniKQL::EJoinKind::Inner;
-            } else if (joinKindStr == "Left") {
-                joinKind = NMiniKQL::EJoinKind::Left;
-            } else if (joinKindStr == "LeftSemi") {
-                joinKind = NMiniKQL::EJoinKind::LeftSemi;
-            } else if (joinKindStr == "LeftOnly") {
-                joinKind = NMiniKQL::EJoinKind::LeftOnly;
-            } else if (joinKindStr == "Cross") {
-                joinKind = NMiniKQL::EJoinKind::Cross;
-            } else {
-                YQL_ENSURE(false, "Unsupported join kind: " << joinKindStr);
-            }
-
-            // Extract key column indices from tuple literals
-            auto extractColumnIndices = [](const TExprNode* tupleNode) -> TVector<ui32> {
-                YQL_ENSURE(tupleNode->IsList(), "Expected tuple of atoms");
-                TVector<ui32> indices;
-                for (const auto& child : tupleNode->Children()) {
-                    YQL_ENSURE(child->IsAtom(), "Expected atom in key columns");
-                    indices.push_back(FromString<ui32>(child->Content()));
-                }
-                return indices;
-            };
-            auto leftKeyColumns = extractColumnIndices(node.Child(3));
-            auto rightKeyColumns = extractColumnIndices(node.Child(4));
-
-            // Get return type from node annotation
-            TStringStream errorStream;
-            auto returnType = NCommon::BuildType(*node.GetTypeAnn(), ctx.PgmBuilder(), errorStream);
-            YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
-
-            auto graceJoinRenames = [&]{
-                auto wideStreamComponentsSize = [](TRuntimeNode node)->int {
-                    return AS_TYPE(TMultiType, AS_TYPE(TStreamType,node.GetStaticType())->GetItemType())->GetElementsCount();
-                };
-                TDqUserRenames renames{};
-                for(int index = 0; index < wideStreamComponentsSize(leftInput) - 1; ++index) {
-                    renames.emplace_back(index, EJoinSide::kLeft);
-                }
-                if (joinKind != NMiniKQL::EJoinKind::LeftSemi && joinKind != NMiniKQL::EJoinKind::LeftOnly) {
-                    for(int index = 0; index < wideStreamComponentsSize(rightInput) - 1; ++index) {
-                        renames.emplace_back(index, EJoinSide::kRight);
-                    }
-                }
-                return TGraceJoinRenames::FromDq(renames);
-            }();
-
-
-            NMiniKQL::TBlockHashJoinSettings settings;
-            for (const auto& setting : node.Child(7)->Children()) {
-                const auto name = setting->Child(0)->Content();
-                if (name == "BuildSide") {
-                    if (setting->Child(1)->Content() == "Left") {
-                        settings.BuildSide = NMiniKQL::EBuildSide::Left;
-                    }
-                } else if (name == NMiniKQL::EqualNullsSettingName) {
-                    const auto& value = *setting->Child(1);
-                    YQL_ENSURE(value.IsCallable("Uint32"), "EqualNulls setting value must be Uint32");
-                    const ui32 keyIndex = FromString<ui32>(value.Head().Content());
-                    YQL_ENSURE(keyIndex < leftKeyColumns.size(), "EqualNulls key index is out of range");
-                    settings.EqualNullsKeys.push_back(keyIndex);
-                }
-            }
-
-            auto IsEmptyLambda = [](const TExprNode::TPtr input) -> bool {
-                auto lambda = TCoLambda(input);
-                return !!TMaybeNode<TCoVoid>(lambda.Body().Ptr());
-            };
-
-            NMiniKQL::TDqProgramBuilder::TJoinFilterLambda leftFilter;
-            if (node.ChildrenSize() > 8U && !IsEmptyLambda(node.ChildPtr(8U))) {
-                leftFilter = [&](TRuntimeNode::TList leftInputs) {
-                    return MkqlBuildLambda(*node.Child(8U), buildCtx, leftInputs);
-                };
-            }
-
-            NMiniKQL::TDqProgramBuilder::TJoinFilterLambda rightFilter;
-            if (node.ChildrenSize() > 9U && !IsEmptyLambda(node.ChildPtr(9U))) {
-                rightFilter = [&](TRuntimeNode::TList rightInputs) {
-                    return MkqlBuildLambda(*node.Child(9U), buildCtx, rightInputs);
-                };
-            }
-
-            NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda commonFilter;
-            if (node.ChildrenSize() > 10U && !IsEmptyLambda(node.ChildPtr(10U))) {
-                commonFilter = [&](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
-                    leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
-                    return MkqlBuildLambda(*node.Child(10U), buildCtx, leftInputs);
-                };
-            }
-
-            return ctx.PgmBuilder().DqBlockHashJoin(leftInput, rightInput, joinKind, leftKeyColumns, rightKeyColumns, graceJoinRenames.Left,
-                                                    graceJoinRenames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+    compiler->AddCallable(TDqScalarHashJoinCore::CallableName(),
+        [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
+            return CompileHashJoinCore<TDqScalarHashJoinCore>(node, buildCtx, ctx.PgmBuilder());
         });
 
     compiler->AddCallable(TDqPhyHashCombine::CallableName(), [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
@@ -540,7 +572,8 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
 
     compiler->AddCallable("FulltextAnalyze",
         [&ctx](const TExprNode& node, TMkqlBuildContext& buildCtx) {
-            YQL_ENSURE(node.ChildrenSize() == 3, "FulltextAnalyze should have 3 arguments: text, settings and mode");
+            YQL_ENSURE(node.ChildrenSize() == 3 || node.ChildrenSize() == 5,
+                "FulltextAnalyze should have 3 or 5 arguments");
 
             auto textArg = MkqlBuildExpr(*node.Child(0), buildCtx);
             auto settingsArg = MkqlBuildExpr(*node.Child(1), buildCtx);
@@ -550,6 +583,12 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             ui32 modeValue = FromString<ui32>(modeNode->Content());
             auto modeArg = ctx.PgmBuilder().NewDataLiteral<ui32>(modeValue);
 
+            if (node.ChildrenSize() == 5) {
+                YQL_ENSURE(node.Child(3)->IsAtom(), "FulltextAnalyze pattern mode should be an atom");
+                auto patternModeArg = ctx.PgmBuilder().NewDataLiteral<NUdf::EDataSlot::String>(node.Child(3)->Content());
+                auto escapeArg = MkqlBuildExpr(*node.Child(4), buildCtx);
+                return ctx.PgmBuilder().FulltextAnalyze(textArg, settingsArg, modeArg, patternModeArg, escapeArg);
+            }
             return ctx.PgmBuilder().FulltextAnalyze(textArg, settingsArg, modeArg);
         });
 
@@ -570,15 +609,29 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             const auto* settingsList = node.Child(TKqpStreamingAggregation::idx_Settings);
 
             TString stateTablePath;
+            TRuntimeNode outputStateTable;
             for (const auto& setting : settingsList->Children()) {
                 if (setting->ChildrenSize() >= 1 && setting->Child(0)->IsAtom() && setting->Child(0)->Content() == "state_table_path") {
                     if (setting->ChildrenSize() >= 2 && setting->Child(1)->IsAtom()) {
                         stateTablePath = TString(setting->Child(1)->Content());
                     }
-                    break;
+                } else if (setting->Head().Content() == "output_state_table") {
+                    const auto& binding = setting->Tail();
+                    TVector<std::pair<std::string_view, TRuntimeNode>> columns;
+                    for (const auto& pair : binding.Tail().Children()) {
+                        columns.emplace_back(pair->Head().Content(), ctx.PgmBuilder().NewDataLiteral<NUdf::EDataSlot::String>(pair->Tail().Content()));
+                    }
+                    outputStateTable = ctx.PgmBuilder().NewTuple({
+                        ctx.PgmBuilder().NewDataLiteral<NUdf::EDataSlot::String>(binding.Head().Content()),
+                        ctx.PgmBuilder().NewStruct(columns)
+                    });
                 }
             }
-            auto stateTablePathArg = ctx.PgmBuilder().NewDataLiteral<NUdf::EDataSlot::String>(stateTablePath);
+
+            YQL_ENSURE(stateTablePath.empty() || !outputStateTable.GetNode(), "Explicit and output state tables cannot be used together");
+            const auto stateTablePathArg = outputStateTable.GetNode()
+                ? outputStateTable
+                : ctx.PgmBuilder().NewDataLiteral<NUdf::EDataSlot::String>(stateTablePath);
 
             const auto stateName = [](const TExprNode& handler) {
                 const auto& names = handler.Head();
@@ -722,8 +775,25 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
                 };
             };
 
+            TProgramBuilder::TBinaryLambda mergeLambda;
+            if (outputStateTable.GetNode()) {
+                mergeLambda = [&](TRuntimeNode state, TRuntimeNode other) {
+                    TVector<std::pair<std::string_view, TRuntimeNode>> members;
+                    members.reserve(handlersList->ChildrenSize());
+                    for (const auto& handler : handlersList->Children()) {
+                        const auto name = stateName(*handler);
+                        const auto& trait = *handler->Child(TCoAggregateTuple::idx_Trait);
+                        members.emplace_back(name, MkqlBuildLambda(*trait.Child(TCoAggregationTraits::idx_MergeHandler), buildCtx, {
+                            ctx.PgmBuilder().Member(state, name),
+                            ctx.PgmBuilder().Member(other, name),
+                        }));
+                    }
+                    return ctx.PgmBuilder().NewStruct(members);
+                };
+            }
+
             return ctx.PgmBuilder().KqpStreamingAggregation(inputFlow, keyExtractor, initLambda, updateLambda, finishLambda,
-                stateTablePathArg, stateLambda(TCoAggregationTraits::idx_SaveHandler), stateLambda(TCoAggregationTraits::idx_LoadHandler));
+                stateTablePathArg, stateLambda(TCoAggregationTraits::idx_SaveHandler), stateLambda(TCoAggregationTraits::idx_LoadHandler), mergeLambda);
         });
 
     return compiler;

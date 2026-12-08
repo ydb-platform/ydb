@@ -71,7 +71,7 @@ Y_UNIT_TEST_SUITE(TCompaction) {
             .Lock(ELockMode::Exclusive, lockTx).Delta(committedTx, 2).AddN(1_u64, 20_u32)
             .Finish();
 
-        TSubset subset(TEpoch::Zero(), older.Scheme, { older.ToPartView(), newer.ToPartView() });
+        TSubset subset(TEpoch::Zero(), older.Scheme, TVector<TPartView>{ older.ToPartView(), newer.ToPartView() });
         subset.CommittedTransactions.Add(committedTx, TRowVersion(1, 1));
         auto result = TCompaction().Do(subset);
 

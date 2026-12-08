@@ -13,6 +13,8 @@
 
 namespace NYdb::inline Dev::NTopic {
 
+bool IsInactivePartitionError(EStatus status, const NIssue::TIssues& issues);
+
 class TWriteSessionEventsQueue: public TBaseSessionEventsQueue<TWriteSessionSettings, TWriteSessionEvent::TEvent, TSessionClosedEvent, IExecutor> {
     using TParent = TBaseSessionEventsQueue<TWriteSessionSettings, TWriteSessionEvent::TEvent, TSessionClosedEvent, IExecutor>;
 
@@ -80,18 +82,21 @@ public:
         return result;
     }
 
-    void Close(const TSessionClosedEvent& event) {
-        TWaiter waiter;
-        {
-            std::lock_guard guard(Mutex);
-            CloseEvent = event;
-            Closed = true;
-            waiter = TWaiter(Waiter.ExtractPromise(), this);
-        }
+    TWaiter PrepareClose(const TSessionClosedEvent& event) {
+        std::lock_guard guard(Mutex);
+        CloseEvent = event;
+        Closed = true;
+        return TWaiter(Waiter.ExtractPromise(), this);
+    }
 
+    void NotifyClosed(const TSessionClosedEvent& event) {
         TEventInfo info(event);
         ApplyHandler(info);
+    }
 
+    void Close(const TSessionClosedEvent& event) {
+        auto waiter = PrepareClose(event);
+        NotifyClosed(event);
         waiter.Signal();
     }
 
@@ -154,6 +159,7 @@ class TWriteSessionImpl : public TContinuationTokenIssuer,
 private:
     friend class TWriteSession;
     friend class TSimpleBlockingWriteSession;
+    friend struct TProducerRetryPolicyTestHelper;
 
 private:
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -349,7 +355,6 @@ private:
 
     struct TTransactionInfo {
         TSpinLock Lock;
-        bool IsActive = false;
         bool Subscribed = false;
         NThreading::TPromise<TStatus> AllAcksReceived;
         bool CommitCalled = false;
@@ -367,13 +372,17 @@ private:
         ui64 UnackedCount = 0;
     };
 
-    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status); // true - should Start(), false - should Close(), empty - no action
+    struct TPendingWrites;
+    struct TCloseNotification;
+
+    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status);
 
 public:
     TWriteSessionImpl(const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
-            TDbDriverStatePtr dbDriverState);
+            TDbDriverStatePtr dbDriverState,
+            bool closeOnInactivePartition);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false);
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -443,9 +452,11 @@ private:
     void Connect(const TDuration& delay);
     void InitImpl();
     void ReadFromProcessor(); // Assumes that we're under lock.
-    void WriteToProcessorImpl(TClientMessage&& req); // Assumes that we're under lock.
+    void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
     void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
+    void OnWriteRequestDone(size_t requestMemoryUsage);
+    bool TryIssueContinuationTokenImpl();
     TProcessSrvMessageResult ProcessServerMessageImpl();
     TMemoryUsageChange OnMemoryUsageChangedImpl(i64 diff);
     TBuffer CompressBufferImpl(std::vector<std::string_view>& data, ECodec codec, i32 level);
@@ -456,21 +467,23 @@ private:
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();
     bool CleanupOnAcknowledgedImpl(uint64_t id);
-    void AbortFlushPromisesImpl();
     bool IsReadyToSendNextImpl() const;
     uint64_t GetNextIdImpl(const std::optional<uint64_t>& seqNo);
     uint64_t GetSeqNoImpl(uint64_t id);
     uint64_t GetIdImpl(uint64_t seqNo);
+    void ScheduleSendImpl();
+    void PostSendTask();
     void SendImpl();
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
-    void AbortImpl();
+    [[nodiscard]] TPendingWrites AbortImpl();
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
 
     void OnErrorResolved() {
         RetryState = nullptr;
+        KeepRetryStateUntilAck = false;
     }
     void CheckHandleResultImpl(THandleResult& result);
     void ProcessHandleResult(THandleResult& result);
@@ -478,7 +491,9 @@ private:
     void UpdateTimedCountersImpl();
 
     void ConnectToPreferredPartitionLocation(const TDuration& delay);
-    void OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto, const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
+    std::optional<TCloseNotification> OnDescribePartition(
+        const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+        const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
 
     std::optional<TEndpointKey> GetPreferredEndpointImpl(ui32 partitionId, uint64_t partitionNodeId);
 
@@ -486,15 +501,13 @@ private:
     bool DeferredPublishIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRequest& writeRequest) const;
 
     void TrySubscribeOnTransactionCommit(TTransactionBase* tx);
-    void CancelPendingWriteAcks();
-    void CancelTransactions();
-    void CancelDeferredPublications();
     TTransactionInfoPtr GetOrCreateTxInfo(const TTransactionId& txId);
     void TrySignalAllAcksReceived(ui64 seqNo);
     void DeleteTx(const TTransactionId& txId);
 
 private:
     TWriteSessionSettings Settings;
+    const bool CloseOnInactivePartition;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
 
@@ -513,13 +526,16 @@ private:
     size_t ConnectionAttemptsDone = 0;
     TAdaptiveLock Lock;
     IProcessor::TPtr Processor;
-    IRetryPolicy::IRetryState::TPtr RetryState; // Current retry state (if now we are (re)connecting).
+    IRetryPolicy::IRetryState::TPtr RetryState;
+    bool KeepRetryStateUntilAck = false;
     std::shared_ptr<TServerMessage> ServerMessage; // Server message to write server response to.
 
     std::string SessionId;
     IExecutor::TPtr CompressionExecutor;
     size_t MemoryUsage = 0; //!< Estimated amount of memory used
     bool FirstTokenSent = false;
+    // Queuing a protobuf can exceed the limit while a token is still outstanding.
+    bool ContinuationTokenIssued = false;
 
     TMessageBatch CurrentBatch;
 
@@ -534,6 +550,7 @@ private:
     bool Connected = false;
     bool Started = false;
     std::atomic<bool> SendImplScheduled = false;
+    IExecutor::TFunction PendingSendTask;
     std::atomic<int> Aborting = 0;
     bool SessionEstablished = false;
     bool BatchingSupported = false;

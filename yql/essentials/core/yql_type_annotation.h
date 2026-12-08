@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+
 #include "yql_data_provider.h"
 #include "yql_udf_index_package_set.h"
 #include "yql_udf_resolver.h"
@@ -33,6 +35,7 @@
 #include <util/generic/vector.h>
 #include <util/digest/city.h>
 
+#include <expected>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -40,6 +43,9 @@
 namespace NYql {
 
 using TTypeAnnCallableFactory = std::function<TAutoPtr<IGraphTransformer>()>;
+using TLayersRegistryFactory = std::function<NLayers::ILayersRegistryPtr(
+    const THashMap<TString, NLayers::IRemoteLayerProviderPtr>&,
+    const THashMap<TString, NLayers::ILayersIntegrationPtr>&)>;
 
 class IUrlLoader: public TThrRefBase {
 public:
@@ -401,6 +407,7 @@ struct TEvaluationStats {
 };
 
 struct TLineageSettings {
+    THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;
     ui64 LineageOutputLimit = 40 * 1024 * 1024;  // 40 mb limit for lineage representation
@@ -530,6 +537,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     ui32 TimeOrderRecoverRowLimit = 1'000'000;
     // compatibility with v0 or raw s-expression code
     bool OrderedColumns = false;
+    bool PositionalUnionAll = false;
     bool DeriveColumnOrder = false;
     TColumnOrderStorage::TPtr ColumnOrderStorage = new TColumnOrderStorage;
 
@@ -544,14 +552,18 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool EarlyExpandSeq = true;
     bool DirectRowDependsOn = true;
     TEvaluationStats EvaluationStats;
+    NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;
     bool StrictConfigValidation = false;
+    THashSet<TString> AcceptedSqlProjectSettings;
+    TProjectSettings ProjectSettings;
 
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayerProviderByName;
+    TLayersRegistryFactory LayersRegistryFactory;
     NLayers::ILayersRegistryPtr LayersRegistry;
 
     TMaybe<TColumnOrder> LookupColumnOrder(const TExprNode& node) const;
@@ -641,8 +653,10 @@ struct TTypeAnnotationContext: public TThrRefBase {
 
     bool Initialize(TExprContext& ctx);
     bool DoInitialize(TExprContext& ctx);
+    bool ValidateProjectSettings(TExprContext& ctx) const;
 
     TString GetDefaultDataSource() const;
+    std::expected<TString, TIssue> ResolveToken(TStringBuf name, const TPosition& position = {}, bool validateOnly = false) const;
 
     TMaybe<ui32> TranslateOperationId(ui64 id) const {
         auto it = NodeToOperationId.find(id);

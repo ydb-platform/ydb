@@ -186,7 +186,11 @@ private:
         const TInstant now = ctx.Now();
         ResetWatchdogTimer(now, true);
         if (!std::exchange(WatchdogTimerScheduled, true)) {
-            ctx.Schedule(WatchdogBarrier - now, new TEvQueueWatchdog);
+            TInstant wakeup = WatchdogBarrier;
+            if (!AssimilateRequests.empty()) {
+                wakeup = Min(wakeup, AssimilateRequests.begin()->second.Deadline);
+            }
+            ctx.Schedule(wakeup - now, new TEvQueueWatchdog);
         }
     }
 
@@ -215,14 +219,17 @@ private:
 
             // reset the connection
             ResetConnection(ctx, NKikimrProto::ERROR, "watchdog timer hit", TDuration::Seconds(1));
-        } else if (WatchdogBarrier != TInstant::Max()) {
-            // re-schedule event as the barrier has moved during past period
-            ArmWatchdogTimer(ctx);
+        } else {
+            ExpireAssimilateRequests(now, ctx);
+            if (WatchdogBarrier != TInstant::Max()) {
+                // re-schedule event as the barrier has moved during past period
+                ArmWatchdogTimer(ctx);
+            }
         }
     }
 
     void UpdateWatchdogStatus(const TActorContext& ctx) {
-        if (Queue.InFlightCount() || StatusRequests.size()) {
+        if (Queue.InFlightCount() || StatusRequests.size() || AssimilateRequests.size()) {
             ArmWatchdogTimer(ctx);
         } else {
             DisarmWatchdogTimer();
@@ -257,7 +264,7 @@ private:
             UpdateRequestTrackingStats(ctx);
         } else {
             auto reply = std::make_unique<R>();
-            reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", record);
+            MakeQueueError(*reply, record, NKikimrProto::NOTREADY, "BS_QUEUE is not ready", &VDiskId);
             ctx.Send(ev->Sender, reply.release(), 0, ev->Cookie);
         }
     }
@@ -346,7 +353,7 @@ private:
         struct TExFatal : yexception {};
 
         try {
-            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) {
+            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) -> decltype(auto) {
                 if (!(base.*hasfn)()) {
                     throw TExFatal() << "missing " << fieldName << " in " << baseName << " T# " << TypeName<TEv>();
                 }
@@ -582,7 +589,7 @@ private:
             {"func", __func__},
             {"windowChange", ev->Get()->ToString()},
             {"marker", "BSQ09"});
-        auto record = ev->Get()->Record;
+        const auto& record = ev->Get()->Record;
         if (record.GetDropConnection()) {
             ResetConnection(ctx, NKikimrProto::VDISK_ERROR_STATE, "VDisk disconnected due to error", TDuration::Seconds(10));
         } else if (record.HasWindow()) {
@@ -631,7 +638,7 @@ private:
     }
 
     void Drain(const TActorContext& ctx, NKikimrProto::EReplyStatus status, const TString& errorReason) {
-        Queue.DrainQueue(status, TStringBuilder() << "BS_QUEUE: " << errorReason, ctx);
+        Queue.DrainQueue(status, TStringBuilder() << "BS_QUEUE: " << errorReason, VDiskId, ctx);
         DrainStatus(status, ctx);
         DrainAssimilate(status, errorReason, ctx);
     }
@@ -800,6 +807,7 @@ private:
     ////////////////////////////////////////////////////////////////////////
 
     struct TStatusRequestItem {
+        TVDiskID Target;
         TActorId Sender;
         ui64 Cookie;
     };
@@ -809,14 +817,15 @@ private:
     ui64 NextStatusRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVStatus::TPtr& ev, const TActorContext& ctx) {
+        TStatusRequestItem request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie};
         if (IsReady()) {
             if (!StatusRequests) {
                 StatusRequestCookie = NextStatusRequestCookie++;
                 SendStatusRequest(StatusRequestCookie, ctx);
             }
-            StatusRequests.emplace_back(TStatusRequestItem{ev->Sender, ev->Cookie});
+            StatusRequests.push_back(request);
         } else {
-            SendStatusErrorResponse(ev->Sender, ev->Cookie, NKikimrProto::NOTREADY, ctx);
+            SendStatusErrorResponse(request, NKikimrProto::NOTREADY, ctx);
         }
     }
 
@@ -833,7 +842,7 @@ private:
 
     void DrainStatus(NKikimrProto::EReplyStatus status, const TActorContext& ctx) {
         for (auto& request : std::exchange(StatusRequests, {})) {
-            SendStatusErrorResponse(request.Sender, request.Cookie, status, ctx);
+            SendStatusErrorResponse(request, status, ctx);
         }
         StatusRequestCookie = 0;
     }
@@ -857,37 +866,67 @@ private:
         Pump(ctx);
     }
 
-    void SendStatusErrorResponse(const TActorId& sender, ui64 cookie, NKikimrProto::EReplyStatus status,
+    void SendStatusErrorResponse(const TStatusRequestItem& request, NKikimrProto::EReplyStatus status,
             const TActorContext& ctx) {
+        if (IsStaleQueueRequest(request.Target, VDiskId)) {
+            status = NKikimrProto::RACE;
+        }
         YDB_LOG_DEBUG_CTX(ctx, "Dump logPrefix, func, status, VDiskId, cookie, marker",
             {"logPrefix", LogPrefix},
             {"func", __func__},
             {"status", status},
             {"VDiskId", VDiskId},
-            {"cookie", cookie},
+            {"cookie", request.Cookie},
             {"marker", "BSQ34"});
         auto response = std::make_unique<TEvBlobStorage::TEvVStatusResult>(status, VDiskId, false, false, false, 0);
-        ctx.Send(sender, response.release(), 0, cookie);
+        ctx.Send(request.Sender, response.release(), 0, request.Cookie);
     }
 
-    THashMap<ui64, std::pair<TActorId, ui64>> AssimilateRequests;
+    struct TAssimilateRequest {
+        TVDiskID Target;
+        TActorId Sender;
+        ui64 Cookie;
+        TInstant Deadline;
+    };
+
+    // ordered by id, which is also the order of deadlines
+    TMap<ui64, TAssimilateRequest> AssimilateRequests;
     ui64 NextAssimilateRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVAssimilate::TPtr& ev, const TActorContext& ctx) {
+        TAssimilateRequest request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie,
+            ctx.Now() + QueueWatchdogTimeout};
         if (IsReady()) {
             const ui64 id = NextAssimilateRequestCookie++;
             SendToVDisk(ctx, std::unique_ptr<IEventBase>(ev->Release().Release()), id, std::move(ev->TraceId));
-            AssimilateRequests.emplace(id, std::make_pair(ev->Sender, ev->Cookie));
+            AssimilateRequests.emplace(id, request);
         } else {
-            ctx.Send(ev->Sender, new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::NOTREADY, "no connection",
-                VDiskId), 0, ev->Cookie);
+            SendAssimilateErrorResponse(request, NKikimrProto::NOTREADY, "no connection", ctx);
         }
     }
 
-    void DrainAssimilate(NKikimrProto::EReplyStatus status, TString errorReason, const TActorContext& ctx) {
-        for (const auto& [id, ep] : std::exchange(AssimilateRequests, {})) {
-            const auto& [sender, cookie] = ep;
-            ctx.Send(sender, new TEvBlobStorage::TEvVAssimilateResult(status, errorReason, VDiskId), 0, cookie);
+    void DrainAssimilate(NKikimrProto::EReplyStatus status, const TString& errorReason, const TActorContext& ctx) {
+        for (const auto& [id, request] : std::exchange(AssimilateRequests, {})) {
+            SendAssimilateErrorResponse(request, status, errorReason, ctx);
+        }
+    }
+
+    void SendAssimilateErrorResponse(const TAssimilateRequest& request, NKikimrProto::EReplyStatus status,
+            const TString& errorReason, const TActorContext& ctx) {
+        if (IsStaleQueueRequest(request.Target, VDiskId)) {
+            status = NKikimrProto::RACE;
+        }
+        ctx.Send(request.Sender, new TEvBlobStorage::TEvVAssimilateResult(status, errorReason, VDiskId), 0,
+            request.Cookie);
+    }
+
+    void ExpireAssimilateRequests(TInstant now, const TActorContext& ctx) {
+        // the VDisk answers each assimilation batch within its work quantum, so a request this old is stuck even when
+        // other traffic of this queue keeps the watchdog barrier moving
+        while (!AssimilateRequests.empty() && AssimilateRequests.begin()->second.Deadline <= now) {
+            const auto node = AssimilateRequests.extract(AssimilateRequests.begin());
+            const TAssimilateRequest& request = node.mapped();
+            SendAssimilateErrorResponse(request, NKikimrProto::ERROR, "assimilation request timed out", ctx);
         }
     }
 
@@ -896,8 +935,8 @@ private:
             return;
         }
         if (const auto it = AssimilateRequests.find(ev->Cookie); it != AssimilateRequests.end()) {
-            const auto& [sender, cookie] = it->second;
-            ctx.Send(sender, ev->Release().Release(), 0, cookie, std::move(ev->TraceId));
+            const TAssimilateRequest& request = it->second;
+            ctx.Send(request.Sender, ev->Release().Release(), 0, request.Cookie, std::move(ev->TraceId));
             AssimilateRequests.erase(it);
         }
         ResetWatchdogTimer(ctx.Now());

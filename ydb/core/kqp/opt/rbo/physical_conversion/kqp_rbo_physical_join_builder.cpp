@@ -8,6 +8,58 @@ using namespace NYql::NNodes;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
+namespace {
+
+bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
+    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
+        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
+            type = type->Cast<TTaggedExprType>()->GetBaseType();
+        } else {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+    }
+
+    Y_ENSURE(type, "Null type for join key");
+
+    switch (type->GetKind()) {
+        case ETypeAnnotationKind::List:
+        case ETypeAnnotationKind::Dict:
+        case ETypeAnnotationKind::Variant:
+        case ETypeAnnotationKind::Resource:
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(item->GetItemType())) {
+                    return true;
+                }
+            }
+            return false;
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
+                if (BadKeyTypeForHashJoin(element)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+bool BadTypesForBlockJoin(TOpJoin& join, TExprContext& ctx) {
+    for (const auto & joinIU : join.GetAllKeys()) {
+        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(joinIU.first, ctx))) {
+            return true;
+        }
+        if (BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(joinIU.second, ctx))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}
+
 
 TExprNode::TPtr TPhysicalJoinBuilder::BuildCrossJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput) {
     TCoArgument leftArg{Ctx.NewArgument(Pos, "_kqp_left")};
@@ -199,8 +251,9 @@ void TPhysicalJoinBuilder::PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVect
     THashSet<TString> seenLeftKeys;
     THashSet<TString> seenRightKeys;
 
-    for (ui32 i = 0; i < Join.JoinKeys.Items().size(); ++i) {
-        const auto joinKeyPair = Join.JoinKeys.Items()[i];
+    const auto joinKeys = Join.GetAllKeys();
+    for (ui32 i = 0; i < joinKeys.size(); ++i) {
+        const auto joinKeyPair = joinKeys[i];
         const auto leftKey = Names.Get(joinKeyPair.first);
         leftJoinKeys.emplace_back(leftKey);
         const auto rightKey = Names.Get(joinKeyPair.second);
@@ -399,17 +452,26 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildBlockHashJoin(const TString& joinType
         // clang-format on
     }
 
-    for (size_t keyIndex = 0; keyIndex < Join.JoinKeys.Items().size(); ++keyIndex) {
-        if (Join.JoinKeys.Items()[keyIndex].EqualNulls) {
-            // clang-format off
-            joinSettings.push_back(
-                Build<TCoNameValueTuple>(Ctx, Pos)
-                    .Name().Build("EqualNulls")
-                    .Value<TCoUint32>()
-                        .Literal().Build(ToString(keyIndex))
-                        .Build()
-                .Done());
-            // clang-format on
+    auto addKeySetting = [&](TStringBuf name, size_t keyIndex) {
+        // clang-format off
+        joinSettings.push_back(
+            Build<TCoNameValueTuple>(Ctx, Pos)
+                .Name().Build(name)
+                .Value<TCoUint32>()
+                    .Literal().Build(ToString(keyIndex))
+                    .Build()
+            .Done());
+        // clang-format on
+    };
+
+    // The mark keys of a mark join follow its join keys.
+    const auto joinKeys = Join.GetAllKeys();
+    for (size_t keyIndex = 0; keyIndex < joinKeys.size(); ++keyIndex) {
+        if (joinKeys[keyIndex].EqualNulls) {
+            addKeySetting("EqualNulls", keyIndex);
+        }
+        if (keyIndex >= Join.JoinKeys.Items().size()) {
+            addKeySetting("MarkKeys", keyIndex);
         }
     }
 
@@ -423,7 +485,7 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildBlockHashJoin(const TString& joinType
         .LeftInput(leftInput)
         .RightInput(rightInput)
         .JoinKind<TCoAtom>()
-            .Value(joinType)
+            .Value(Join.IsMarkJoin() ? TString("Mark") : joinType)
         .Build()
         .LeftKeyColumns<TCoAtomList>()
             .Add(leftKeyColumnIdxs)
@@ -481,12 +543,13 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildGraceJoin(const TString& joinType, TE
     // clang-format on
 }
 
-TExprNode::TPtr TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
+NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
     const TPhysicalOpProps& props = Join.Props;
     const auto leftIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 0);
     const auto rightIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 1);
     const auto joinType = GetValidJoinKind(Join.JoinKind);
-    const bool rightSideEmpty = (joinType == "LeftSemi"sv || joinType == "LeftOnly"sv);
+    // A mark join outputs the mark instead of right columns.
+    const bool rightSideEmpty = (joinType == "LeftSemi"sv || joinType == "LeftOnly"sv || Join.IsMarkJoin());
 
     const bool outer = !(joinType == "Inner"sv || joinType.EndsWith("Semi"));
     EJoinSide joinSide = EJoinSide::Both;
@@ -502,9 +565,11 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInpu
     Y_ENSURE(!HasEqualNullsKey(Join.JoinKeys) || useBlockHashJoin,
              "Join keys with IS NOT DISTINCT FROM semantics require the block hash join");
 
-    if (!Join.JoinFilters.empty() && joinAlgo == NKikimr::NKqp::EJoinAlgoType::MapJoin) {
-        Y_ENSURE(useBlockHashJoin, "Join filters are supported only with BlockHashJoin.");
-    }
+    Y_ENSURE(Join.JoinFilters.empty() || useBlockHashJoin, "Join filters are supported only with BlockHashJoin.");
+
+    // The mark join runs only in the block hash join, with the right side as the build side.
+    Y_ENSURE(!Join.IsMarkJoin() || (useBlockHashJoin && joinAlgo != NKikimr::NKqp::EJoinAlgoType::ReverseBlockJoin),
+             "A mark join requires the block hash join with the right build side");
 
     if (joinAlgo == NKikimr::NKqp::EJoinAlgoType::MapJoin && useBlockHashJoin) {
         joinAlgo = NKikimr::NKqp::EJoinAlgoType::GraceJoin;
@@ -654,7 +719,9 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInpu
 
     if (useBlockHashJoin) {
         auto inputs = leftInputColumns;
-        if (!rightSideEmpty) {
+        if (Join.MarkOutput) {
+            inputs.push_back(Names.Get(*Join.MarkOutput));
+        } else if (!rightSideEmpty) {
             inputs.insert(inputs.end(), rightInputColumns.begin(), rightInputColumns.end());
         }
 
@@ -665,26 +732,28 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInpu
             .Build()
         .Done().Ptr();
 
-        return Build<TCoFromFlow>(Ctx, Pos)
-            .Input(NPhysicalConvertionUtils::BuildNarrowMapForWideInput(phyJoin, inputs, joinOutputs, Ctx, Names))
-        .Done().Ptr();
         // clang-format on
+        return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, inputs, joinOutputs, Ctx);
     }
 
-    // clang-format off
-    return Build<TCoFromFlow>(Ctx, Pos)
-        .Input(NPhysicalConvertionUtils::BuildNarrowMapForWideInput(phyJoin, joinOutputColumns, joinOutputs, Ctx, Names))
-    .Done().Ptr();
-    // clang-format on
+    return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, joinOutputColumns, joinOutputs, Ctx);
 }
 
-TExprNode::TPtr TPhysicalJoinBuilder::BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
+NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
     const auto joinKind = to_lower(Join.JoinKind);
     if (joinKind == "cross" && !useBlockHashJoin) {
-        return BuildCrossJoin(leftInput, rightInput);
+        // Cross join is built as a narrow FlatMap over structs.
+        return NPhysicalConvertionUtils::TStageBody::Narrow(BuildCrossJoin(leftInput, rightInput));
     }
 
     Y_ENSURE(joinKind == "inner" || joinKind == "left" || joinKind == "leftonly" || joinKind == "leftsemi" ||
-             joinKind == "full" || joinKind == "cross");
+             joinKind == "full" || joinKind == "cross" || joinKind == "leftmark");
+
+    if(BadTypesForBlockJoin(Join, Ctx)) {
+        // The decorrelation builds a mark join only for keys the block hash join takes.
+        Y_ENSURE(!Join.IsMarkJoin(), "Unsupported key types for a mark join");
+        useBlockHashJoin = false;
+    }
+
     return BuildPhysicalJoin(leftInput, rightInput, useBlockHashJoin, typesCtx);
 }

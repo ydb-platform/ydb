@@ -122,6 +122,8 @@ static TKikimrRunner GetKikimrWithJoinSettings(
     }
 
     NKikimrConfig::TAppConfig appConfig;
+    // These tests assert join plans and optimizer statistics produced by the legacy optimizer.
+    appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
     appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(useStreamLookupJoin);
     appConfig.MutableTableServiceConfig()->SetEnableOrderOptimizaionFSM(true);
     appConfig.MutableTableServiceConfig()->SetCompileTimeoutMs(TDuration::Minutes(10).MilliSeconds());
@@ -363,7 +365,8 @@ private:
 
         bool containsLookupOrMap =
             (joinLower.find("lookup") != std::string::npos) ||
-            (joinLower.find("map") != std::string::npos);
+            (joinLower.find("map") != std::string::npos) ||
+            (joinLower.find("scalarhash") != std::string::npos);
 
         UNIT_ASSERT_C(containsLookupOrMap, TStringBuilder{} << joinLower << " isn't map or lookup join, but expected to be!");
     }
@@ -678,7 +681,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
                 auto joinNode = FindPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Node Type", joinKind);
                 UNIT_ASSERT(joinNode.IsDefined());
                 auto op = joinNode.GetMapSafe().at("Operators").GetArraySafe()[0];
-                auto eRows = op.GetMapSafe().at("E-Rows").GetStringSafe();
+                auto eRows = op.GetMapSafe().at("E-Rows").GetStringRobust();
                 UNIT_ASSERT_EQUAL(std::stod(eRows), card);
             }
         }
@@ -995,11 +998,11 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address", "store_sales"});
@@ -1020,7 +1023,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         // Inner join: nation (25 rows) is broadcast -> MapJoin.
         {
             auto join = joinFinder.Find({"nation", "customer"});
-            UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+            UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
         }
 
         // Outer join: the (nation join customer) output inherits customer's c_custkey partitioning.
@@ -1042,16 +1045,16 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto [plan, _] =  ExecuteJoinOrderTestGenericQueryWithStats("queries/tpch9.sql", "stats/tpch100s.json", false, true);
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"nation"}, TFindJoinWithLabels::PartialMatch);
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
     }
 
     Y_UNIT_TEST(OltpJoinTypeHintCBOTurnOFF) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/oltp_join_type_hint_cbo_turnoff.sql", "stats/basic.json", false, false, false);
         auto joinFinder = TFindJoinWithLabels(plan);
         UNIT_ASSERT(joinFinder.Find({"R", "S"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (ScalarHash)");
         UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (ScalarHash)");
     }
 
     Y_UNIT_TEST_TWIN(TestJoinOrderHintsSimple, ColumnStore) {
@@ -1145,7 +1148,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         const std::string& queryPathTemplate,
         const std::string& tablePrefix
     ) {
-        TString qPath = TStringBuilder{} << ArcadiaSourceRoot() << queryPathTemplate << queryType << "/" << "q" << queryId << ".sql";
+        TString qPath = TStringBuilder{} << ArcadiaFromCurrentLocation(__SOURCE_FILE__, queryPathTemplate) << "/" << queryType << "/" << "q" << queryId << ".sql";
 
         TIFStream s(qPath);
         std::string q = s.ReadAll();
@@ -1266,10 +1269,10 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         RunBenchmarkQueries(
             session,
             "TPCH",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql", "nice", "ydb"},
             22,
-            "/ydb/library/benchmarks/queries/tpch/",
+            "../../../../library/benchmarks/queries/tpch/",
             "/Root/"
         );
     }
@@ -1286,10 +1289,10 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         ExplainBenchmarkQueriesAndAssertCBO(
             session,
             "TPCH",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql", "nice", "ydb"},
             22,
-            "/ydb/library/benchmarks/queries/tpch/",
+            "../../../../library/benchmarks/queries/tpch/",
             "/Root/"
         );
     }
@@ -1306,10 +1309,10 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         RunBenchmarkQueries(
             session,
             "TPCDS",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql"},
             99,
-            "/ydb/library/benchmarks/queries/tpcds/",
+            "../../../../library/benchmarks/queries/tpcds/",
             "/Root/test/ds/"
         );
     }
@@ -1326,10 +1329,10 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         ExplainBenchmarkQueriesAndAssertCBO(
             session,
             "TPCDS",
-            ArcadiaSourceRoot() + "/ydb/library/benchmarks/gen_queries/consts.yql",
+            ArcadiaFromCurrentLocation(__SOURCE_FILE__, "../../../../library/benchmarks/gen_queries/consts.yql"),
             {"yql"},
             99,
-            "/ydb/library/benchmarks/queries/tpcds/",
+            "../../../../library/benchmarks/queries/tpcds/",
             "/Root/test/ds/",
             // Still explain these queries, but do not require the CBO stats invariant until the known gaps are fixed.
             {15, 31, 58, 64, 72, 78, 85}

@@ -52,7 +52,8 @@ private:
             {
                 .UserToken = Settings.UserToken,
                 .AccessRights = NACLib::EAccessRights::AlterSchema,
-                .ForceSyncVersion = true
+                .ForceSyncVersion = true,
+                .EnableRelativePaths = Settings.EnableRelativePaths,
             }));
     }
 
@@ -60,7 +61,8 @@ private:
         LOG_D("Handle NDescriber::TEvDescribeTopicsResponse");
 
         auto& topics = ev->Get()->Topics;
-        AFL_ENSURE(topics.size() == 1)("s", topics.size());
+        YDB_LOG_ENSURE(topics.size() == 1,
+            {"s", topics.size()});
 
         TopicInfo = std::move(topics.begin()->second);
         switch(TopicInfo.Status) {
@@ -166,7 +168,12 @@ private:
             TopicInfo.Info->Description
         );
         if (result) {
-            result = ValidateConfig(config->GetPQTabletConfig(), EOperation::Alter);
+            // The alter copies the stored config, so pass it to skip the
+            // checks for values inherited unchanged (see ValidateConfig).
+            const NKikimrPQ::TPQTabletConfig* oldConfig = TopicInfo.Info
+                ? &TopicInfo.Info->Description.GetPQTabletConfig()
+                : nullptr;
+            result = ValidateConfig(config->GetPQTabletConfig(), EOperation::Alter, oldConfig);
         }
 
         if (!result) {

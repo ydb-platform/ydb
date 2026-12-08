@@ -21,7 +21,7 @@ from threading import Lock
 import pytest
 import yatest.common
 import cyson
-from library.python import resource
+from library.python.func import memoize
 
 import logging
 import getpass
@@ -38,9 +38,6 @@ UNDEFINED_SANITIZER_IGNORE_STRINGS = [
     "Failed to find UDF function",
     "Module not loaded for script type"
 ]
-
-FEATURES = json.loads(resource.find('yql/essentials/data/language/features.json'))
-LANGVER = json.loads(resource.find('yql/essentials/data/language/langver.json'))
 
 
 def get_param(name, default=None):
@@ -93,12 +90,15 @@ def get_gateway_cfg_suffix():
     return get_param('gateway_config_suffix', default_suffix) or ''
 
 
-def get_gateway_cfg_filename():
+def get_gateway_cfg_dir():
     suffix = get_gateway_cfg_suffix()
     if suffix == '':
-        return 'gateways.conf'
-    else:
-        return 'gateways-' + suffix + '.conf'
+        return 'yql/essentials/cfg/tests'
+    return 'yql/essentials/cfg/tests-' + suffix
+
+
+def get_gateway_cfg_filename():
+    return 'gateways.conf'
 
 
 def merge_gateway_cfg_patch(patch_cfg_file, gateway_config):
@@ -111,14 +111,9 @@ def merge_gateway_cfg_patch(patch_cfg_file, gateway_config):
 
 
 def merge_default_gateway_cfg(cfg_dir, gateway_config):
-
-    with open(yql_source_path(os.path.join(cfg_dir, 'gateways.conf'))) as f:
+    gateway_cfg_filename = get_gateway_cfg_filename()
+    with open(yql_source_path(os.path.join(cfg_dir, gateway_cfg_filename))) as f:
         text_format.Merge(f.read(), gateway_config)
-
-    suffix = get_gateway_cfg_suffix()
-    if suffix:
-        with open(yql_source_path(os.path.join(cfg_dir, 'gateways-' + suffix + '.conf'))) as f:
-            text_format.Merge(f.read(), gateway_config)
 
 
 def find_file(path):
@@ -371,6 +366,7 @@ def normalize_yson(y):
 
 
 volatile_attrs = {'DataSize', 'ModifyTime', 'Id', 'Revision'}
+_volatile_attr_keys = volatile_attrs | {attr.encode('ascii') for attr in volatile_attrs}
 current_user = getpass.getuser()
 
 
@@ -378,7 +374,7 @@ def _replace_vals_impl(y):
     if isinstance(y, list):
         return [_replace_vals_impl(i) for i in y]
     if isinstance(y, dict):
-        return {_replace_vals_impl(k): _replace_vals_impl(v) for k, v in six.iteritems(y) if k not in volatile_attrs}
+        return {_replace_vals_impl(k): _replace_vals_impl(v) for k, v in six.iteritems(y) if k not in _volatile_attr_keys}
     if isinstance(y, bytes):
         s = y.replace(b'tmp/yql/' + current_user.encode('ascii') + b'/', b'tmp/')
         s = re.sub(b'tmp/[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+', b'tmp/<temp_table_guid>', s)
@@ -509,6 +505,7 @@ def get_tables(suite, cfg, data_path, def_attr=None, attr_postprocess=None):
     out_tables = []
     suite_dir = os.path.join(data_path, suite)
     res_dir = get_yql_dir('table_')
+    input_dir = tempfile.mkdtemp(prefix='input_table_')
 
     for splitted in cfg:
         if len(splitted) == 4:
@@ -525,7 +522,7 @@ def get_tables(suite, cfg, data_path, def_attr=None, attr_postprocess=None):
                 yqlrun_file=yqlrun_file,
                 format_name=format_name,
                 def_attr=def_attr,
-                res_dir=res_dir,
+                res_dir=input_dir,
                 attr_postprocess=attr_postprocess
             ))
         if type_name == 'out':
@@ -575,26 +572,35 @@ def is_xfail(cfg, filename=''):
     )
 
 
-def get_langver(cfg):
-    def decode(langver):
-        if langver == 'max':
-            return LANGVER['max']
-        if langver == 'unknown':
-            return None
-        return langver
+@memoize()
+def _load_langver_data(name):
+    path = 'yql/essentials/data/language/' + name
+    try:
+        with open(yatest.common.source_path(path)) as stream:
+            return json.load(stream)
+    except IOError as error:
+        raise RuntimeError('langver in .cfg requires DATA(arcadia/{}) in the test ya.make: {}'.format(path, error))
 
-    def resolve(alias):
-        if alias in FEATURES:
-            return FEATURES[alias]["min_langver"]
-        if alias[0].isdigit():
-            return alias
+
+def get_langver(cfg):
+    alias = next((item[1] for item in cfg if item[0] == 'langver'), None)
+    if alias is None:
+        return None
+
+    versions = _load_langver_data('langver.json')
+    if alias and alias[0].isdigit():
+        return alias
+
+    features = _load_langver_data('features.json')
+    if alias not in features:
         raise ValueError('Bad alias ' + alias)
 
-    return next((
-        decode(resolve(item[1]))
-        for item in cfg
-        if item[0] == 'langver'
-    ), None)
+    langver = features[alias]['min_langver']
+    if langver == 'max':
+        return versions['max']
+    if langver == 'unknown':
+        return None
+    return langver
 
 
 def get_envs(cfg):
@@ -857,6 +863,54 @@ def yson_to_csv(yson_content, columns=None, with_header=True, strict=False):
 
 
 udfs_lock = Lock()
+udf_libraries_cache = {}
+
+
+def get_udfs(config):
+    names = set()
+    for entry in config:
+        if entry[0] == 'udf':
+            assert len(entry) == 2, 'Expected: udf <library_name>, got {}'.format(entry)
+            names.add(entry[1])
+    return sorted(names)
+
+
+def get_udf_libraries(udfs_dir):
+    with udfs_lock:
+        if udfs_dir not in udf_libraries_cache:
+            udf_libraries_cache[udfs_dir] = find_udf_libraries(udfs_dir)
+        return udf_libraries_cache[udfs_dir]
+
+
+def find_udf_libraries(udfs_dir):
+    libraries = {}
+    for directory, _, filenames in os.walk(udfs_dir, followlinks=True):
+        for filename in filenames:
+            name, extension = os.path.splitext(filename)
+            if extension not in ('.so', '.dylib', '.dll'):
+                continue
+            if name.startswith('lib'):
+                name = name[3:]
+            path = os.path.join(directory, filename)
+            libraries.setdefault(name, []).append(path)
+    return libraries
+
+
+def get_udf_paths(udfs_dir, names):
+    if not names:
+        return []
+    libraries = get_udf_libraries(udfs_dir)
+    missing = sorted(set(names) - set(libraries))
+    if missing and yatest.common.context.sanitize == 'undefined':
+        pytest.skip('Declared UDF libraries are unavailable under UBSan: {}'.format(', '.join(missing)))
+    assert not missing, 'Declared UDF libraries not found in {}: {}'.format(udfs_dir, ', '.join(missing))
+    paths = []
+    # Open-source packages can contain duplicate dependencies of otherwise unique UDFs.
+    for name in sorted(set(names)):
+        candidates = libraries[name]
+        assert len(candidates) == 1, 'Ambiguous UDF library: {}: {}'.format(name, ', '.join(sorted(candidates)))
+        paths.append(candidates[0])
+    return paths
 
 
 def get_udfs_path(extra_paths=None):

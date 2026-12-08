@@ -39,7 +39,10 @@ namespace NKikimr {
             const TActorId &notifyId,
             const TActorId &parentId,
             const TActorId &skeletonId,
-            THullDsSnap &&fullSnap,
+            TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
+            const THullCtxPtr& hullCtx,
+            TLogoBlobsSnapshot&& logoBlobsSnap,
+            NBarriers::TMemViewSnap barriersMemViewSnap,
             ui64 confirmedLsn,
             ui64 maxInFly);
 

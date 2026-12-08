@@ -12,13 +12,113 @@
 
 #include <contrib/libs/tcmalloc/tcmalloc/malloc_extension.h>
 
-#include <atomic>
 #include <util/generic/bitops.h>
+#include <util/generic/hash.h>
+#include <util/stream/format.h>
+#include <util/system/backtrace.h>
+
+#include <algorithm>
+#include <atomic>
+#include <limits>
+#include <list>
+#include <mutex>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
+class TQueryMemoryAccounting {
+public:
+    struct TTaskSlot {
+        const ui64 TaskId;
+        std::atomic<ui64> ReservedMemory;
+        std::atomic<ui64> ExtraMemory = 0;
+    };
+    using TSlot = std::list<TTaskSlot>::iterator;
+
+    TSlot RegisterTask(ui64 taskId, ui64 limit) {
+        std::lock_guard guard(Mutex);
+        auto slot = Tasks.emplace(Tasks.end(), taskId, limit);
+        TotalReservedMemory.fetch_add(limit, std::memory_order_relaxed);
+        return slot;
+    }
+
+    void RemoveTask(TSlot slot) {
+        std::lock_guard guard(Mutex);
+        TotalReservedMemory.fetch_sub(slot->ReservedMemory.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        TotalExtraMemory.fetch_sub(slot->ExtraMemory.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        Tasks.erase(slot);
+    }
+
+    void UpdateTask(TSlot slot, ui64 limit, ui64 extra) {
+        Publish(slot->ReservedMemory, TotalReservedMemory, limit);
+        Publish(slot->ExtraMemory, TotalExtraMemory, extra);
+    }
+
+    void AddChannelMemory(ui64 bytes) {
+        TotalReservedMemory.fetch_add(bytes, std::memory_order_relaxed);
+        ChannelReservedMemory.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void FreeChannelMemory(ui64 bytes) {
+        ChannelReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
+        TotalReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    ui64 GetChannelMemory() const {
+        return ChannelReservedMemory.load(std::memory_order_relaxed);
+    }
+
+    TQueryMemoryTotals GetTotals() const {
+        return {TotalReservedMemory.load(std::memory_order_relaxed), TotalExtraMemory.load(std::memory_order_relaxed)};
+    }
+
+    TQueryMemoryDetails GetDetails() const {
+        std::lock_guard guard(Mutex);
+        TQueryMemoryDetails details{.Tasks = {}, .ChannelReservedMemory = GetChannelMemory(), .Total = GetTotals()};
+        details.Tasks.reserve(Tasks.size());
+        for (const auto& task : Tasks) {
+            details.Tasks.push_back({task.TaskId, {task.ReservedMemory.load(std::memory_order_relaxed),
+                task.ExtraMemory.load(std::memory_order_relaxed)}});
+        }
+        return details;
+    }
+
+private:
+    // The owning task is the sole writer of its slot. Only the query total needs a read-modify-write.
+    static void Publish(std::atomic<ui64>& slot, std::atomic<ui64>& total, ui64 value) {
+        const ui64 previous = slot.load(std::memory_order_relaxed);
+        if (value != previous) {
+            slot.store(value, std::memory_order_relaxed);
+            if (value > previous) {
+                total.fetch_add(value - previous, std::memory_order_relaxed);
+            } else {
+                total.fetch_sub(previous - value, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    mutable std::mutex Mutex;
+    std::list<TTaskSlot> Tasks;
+    std::atomic<ui64> TotalReservedMemory = 0;
+    std::atomic<ui64> TotalExtraMemory = 0;
+    std::atomic<ui64> ChannelReservedMemory = 0;
+};
+
+IQueryQuotaManager::IQueryQuotaManager()
+    : MemoryAccounting(std::make_shared<TQueryMemoryAccounting>())
+{}
+
+TQueryMemoryTotals IQueryQuotaManager::GetMemoryTotals() const {
+    return MemoryAccounting->GetTotals();
+}
+
+TQueryMemoryDetails IQueryQuotaManager::GetMemoryDetails() const {
+    return MemoryAccounting->GetDetails();
+}
+
 namespace {
 
+// Everything is taken from the resource manager, see FeatureFlags.EnableComputeSchedulerMemory
 class TQueryQuotaManager final : public IQueryQuotaManager {
 public:
     explicit TQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx)
@@ -42,7 +142,8 @@ public:
         }
     }
 
-    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory) override {
+    // the elastic memory is the demand for the compute scheduler, the resource manager has no use for it
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */) override {
         auto result = Tx->ResourceManager->AllocateResources(*Tx, 0,
             NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits, .ExternalMemory = externalMemory});
         if (result) {
@@ -53,7 +154,7 @@ public:
         return result;
     }
 
-    void FreeTasks(ui64 executionUnits, ui64 externalMemory) override {
+    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */) override {
         // uncounted before the release: never more than the tx holds
         const ui64 prevUnits = ExecutionUnits.fetch_sub(executionUnits);
         const ui64 prevExternal = ExternalMemory.fetch_sub(externalMemory);
@@ -133,10 +234,273 @@ private:
     std::atomic<ui64> MaxAllocatedMemory = 0;
 };
 
+// The execution units are taken from the resource manager, the memory - from the compute scheduler
+class TSchedulerQueryQuotaManager final : public IQueryQuotaManager {
+public:
+    TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory, ui64 taskMemory)
+        : Tx(std::move(tx))
+        , Memory(std::move(memory))
+        , TaskMemory(taskMemory)
+    {
+        Y_ABORT_UNLESS(Tx && Tx->ResourceManager && Tx->Counters);
+    }
+
+    // the task and channel quota managers keep it alive: their Memory is back by now. The external memory left is the
+    // one of the channels and of the tasks whose compute actors did not terminate
+    ~TSchedulerQueryQuotaManager() override {
+        const ui64 externalMemory = ExternalMemory.load();
+        const ui64 allocatedMemory = AllocatedMemory.load();
+        Y_DEBUG_ABORT_UNLESS(allocatedMemory == externalMemory, "TxId: %" PRIu64 ", %" PRIu64 " bytes of Memory not freed",
+            Tx->TxId, allocatedMemory - externalMemory);
+        // the Memory not freed is returned anyway: otherwise it's lost for the pool and the node till the restart
+        if (allocatedMemory > externalMemory) {
+            FreeQuota(allocatedMemory - externalMemory);
+        }
+        FreeTasks(ExecutionUnits.load(), externalMemory, ElasticMemory.load());
+
+        delete MaxAllocationBacktrace.load();
+    }
+
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory) override {
+        // the execution units first, then the memory
+        auto result = Tx->ResourceManager->AllocateResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
+        if (!result) {
+            return result;
+        }
+
+        const ui64 memory = externalMemory + executionUnits * TaskMemory;
+        if (!TryIncreaseUsage(memory, /* isOptional = */ false)) {
+            Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
+            Tx->Counters->RmNotEnoughMemory->Inc();
+            AckFailedAllocation(memory);
+            result.SetError(NKikimrKqp::TEvStartKqpTasksResponse::NOT_ENOUGH_MEMORY, TStringBuilder()
+                << "TxId: " << Tx->TxId << ". Not enough memory for query, requested: " << memory << ". " << MemoryConsumptionDetails());
+            return result;
+        }
+
+        if (Memory && memory + elasticMemory) {
+            Memory->IncreaseDemand(memory + elasticMemory);
+        }
+        ExecutionUnits.fetch_add(executionUnits);
+        ExternalMemory.fetch_add(externalMemory);
+        ElasticMemory.fetch_add(elasticMemory);
+        Allocated(externalMemory);
+        Tx->Counters->RmExternalMemory->Add(externalMemory);
+        return result;
+    }
+
+    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory) override {
+        // uncounted before the release: never more than the tx holds
+        const ui64 prevUnits = ExecutionUnits.fetch_sub(executionUnits);
+        const ui64 prevExternal = ExternalMemory.fetch_sub(externalMemory);
+        const ui64 prevElastic = ElasticMemory.fetch_sub(elasticMemory);
+        const ui64 prevAllocated = AllocatedMemory.fetch_sub(externalMemory);
+        Y_DEBUG_ABORT_UNLESS(prevUnits >= executionUnits && prevExternal >= externalMemory && prevElastic >= elasticMemory
+            && prevAllocated >= externalMemory,
+            "TxId: %" PRIu64 ", freeing %" PRIu64 " execution units of %" PRIu64 ", %" PRIu64 " bytes of external memory of %" PRIu64
+            ", %" PRIu64 " bytes of elastic memory of %" PRIu64,
+            Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
+
+        const ui64 memory = externalMemory + executionUnits * TaskMemory;
+        DecreaseUsage(memory);
+        if (Memory && memory + elasticMemory) {
+            Memory->DecreaseDemand(memory + elasticMemory);
+        }
+        Tx->Counters->RmExternalMemory->Sub(externalMemory);
+        if (executionUnits) {
+            Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
+        }
+    }
+
+    const TIntrusivePtr<NRm::TTxState>& GetTx() const override {
+        return Tx;
+    }
+
+    bool AllocateQuota(ui64 memorySize, bool isOptional) override {
+        if (!TryIncreaseUsage(memorySize, isOptional)) {
+            // an optional refusal is the spilling signal of the caller, not a failure: not counted as one and not
+            // recorded (the last failed allocation is reported on OOM), the caller logs it
+            if (isOptional) {
+                Tx->Counters->RmOptionalMemoryRefused->Inc();
+            } else {
+                Tx->Counters->RmNotEnoughMemory->Inc();
+                AckFailedAllocation(memorySize);
+                YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "",
+                    {"problem", "cannot_allocate_memory"},
+                    {"txId", Tx->TxId},
+                    {"memory", memorySize});
+            }
+
+            return false;
+        }
+
+        Allocated(memorySize);
+        Tx->Counters->RmMemory->Add(memorySize);
+        Tx->Counters->RmExtraMemAllocs->Inc();
+        AckAllocation(memorySize);
+        return true;
+    }
+
+    void FreeQuota(ui64 memorySize) override {
+        // uncounted before the release: never more than the tx holds
+        const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
+        Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
+            Tx->TxId, memorySize, prev);
+        DecreaseUsage(memorySize);
+        Tx->Counters->RmMemory->Sub(memorySize);
+        Tx->Counters->RmExtraMemFree->Inc();
+    }
+
+    ui64 GetCurrentQuota() const override {
+        return AllocatedMemory.load();
+    }
+
+    ui64 GetMaxMemorySize() const override {
+        return MaxAllocatedMemory.load();
+    }
+
+    // See NScheduler::TSchedulableMemory::GetAvailability
+    i64 GetMemoryAvailability() const override {
+        return Memory ? Memory->GetAvailability() : std::numeric_limits<i64>::max();
+    }
+
+    TString MemoryConsumptionDetails() const override {
+        // use unique_lock to safely unlock mutex in case of exceptions
+        std::unique_lock backtraceLock(BacktraceMutex, std::defer_lock);
+
+        auto res = TStringBuilder() << "TxMemoryInfo { "
+            << "TxId: " << Tx->TxId
+            << ", Database: " << Tx->Database;
+
+        if (!Tx->PoolId.empty()) {
+            res << ", PoolId: " << Tx->PoolId;
+        }
+
+        if (Tx->CollectBacktrace) {
+            backtraceLock.lock();
+        }
+
+        const ui64 externalMemory = ExternalMemory.load();
+        const ui64 allocatedMemory = AllocatedMemory.load();
+        res << ", tx initially granted memory: " << HumanReadableSize(externalMemory + ExecutionUnits.load() * TaskMemory, SF_BYTES)
+            << ", tx expected elastic memory: " << HumanReadableSize(ElasticMemory.load(), SF_BYTES)
+            << ", tx total memory allocations: " << HumanReadableSize(allocatedMemory > externalMemory ? allocatedMemory - externalMemory : 0, SF_BYTES)
+            << ", tx largest successful memory allocation: " << HumanReadableSize(MaxAllocationSize.load(), SF_BYTES)
+            << ", tx last failed memory allocation: " << HumanReadableSize(FailedAllocationSize.load(), SF_BYTES)
+            << ", tx total execution units: " << ExecutionUnits.load()
+            << ", memory availability: " << GetMemoryAvailability()
+            << ", started at: " << Tx->CreatedAt
+            << " }" << Endl;
+
+        if (Tx->CollectBacktrace && HasFailedAllocationBacktrace.load()) {
+            res << "TxFailedAllocationBacktrace:" << Endl << FailedAllocationBacktrace.PrintToString();
+        }
+
+        if (Tx->CollectBacktrace) {
+            backtraceLock.unlock();
+        }
+
+        if (Tx->CollectBacktrace && MaxAllocationBacktrace.load()) {
+            res << "TxMaxAllocationBacktrace:" << Endl << MaxAllocationBacktrace.load()->PrintToString();
+        }
+
+        return res;
+    }
+
+private:
+    bool TryIncreaseUsage(ui64 bytes, bool isOptional) {
+        return !Memory || Memory->TryIncreaseUsage(bytes, isOptional);
+    }
+
+    void DecreaseUsage(ui64 bytes) {
+        if (Memory && bytes) {
+            Memory->DecreaseUsage(bytes);
+        }
+    }
+
+    // counted after the grant: never more than the tx holds
+    void Allocated(ui64 bytes) {
+        const ui64 allocated = AllocatedMemory.fetch_add(bytes) + bytes;
+        ui64 peak = MaxAllocatedMemory.load();
+        while (peak < allocated && !MaxAllocatedMemory.compare_exchange_weak(peak, allocated)) {
+        }
+    }
+
+    void AckAllocation(ui64 memory) {
+        auto* oldBacktrace = MaxAllocationBacktrace.load();
+        ui64 maxAllocation = MaxAllocationSize.load();
+        bool exchanged = false;
+
+        while (maxAllocation < memory && !exchanged) {
+            exchanged = MaxAllocationSize.compare_exchange_weak(maxAllocation, memory);
+        }
+
+        if (exchanged && Tx->CollectBacktrace) {
+            auto* newBacktrace = new TBackTrace();
+            newBacktrace->Capture();
+            if (MaxAllocationBacktrace.compare_exchange_strong(oldBacktrace, newBacktrace)) {
+                // XXX(ilezhankin): technically it's possible to have a race with `MemoryConsumptionDetails()`, but it's very unlikely.
+                delete oldBacktrace;
+            } else {
+                delete newBacktrace;
+            }
+        }
+    }
+
+    void AckFailedAllocation(ui64 memory) {
+        // use unique_lock to safely unlock mutex in case of exceptions
+        std::unique_lock backtraceLock(BacktraceMutex, std::defer_lock);
+
+        if (Tx->CollectBacktrace) {
+            backtraceLock.lock();
+        }
+
+        FailedAllocationSize = memory;
+
+        if (Tx->CollectBacktrace) {
+            FailedAllocationBacktrace.Capture();
+            HasFailedAllocationBacktrace = true;
+            backtraceLock.unlock();
+        }
+    }
+
+    const TIntrusivePtr<NRm::TTxState> Tx;
+    const NScheduler::TSchedulableMemoryPtr Memory;
+    // Fixed for the whole life of the tx, so that a config change between the allocation and the release doesn't
+    // break the accounting
+    const ui64 TaskMemory;
+
+    // not returned yet
+    std::atomic<ui64> ExecutionUnits = 0;
+    std::atomic<ui64> ExternalMemory = 0;
+    std::atomic<ui64> ElasticMemory = 0;
+    // Memory + ExternalMemory
+    std::atomic<ui64> AllocatedMemory = 0;
+    std::atomic<ui64> MaxAllocatedMemory = 0;
+
+    // the statistics of Memory for the out-of-memory reports
+    std::atomic<ui64> MaxAllocationSize = 0;
+
+    // TODO(ilezhankin): it's better to use std::atomic<std::shared_ptr<>> which is not supported at the moment.
+    std::atomic<TBackTrace*> MaxAllocationBacktrace = nullptr;
+
+    // NOTE: it's hard to maintain atomic pointer in case of tracking the last failed allocation backtrace,
+    //       because while we try to print one - the new last may emerge and delete previous.
+    mutable std::mutex BacktraceMutex;
+    std::atomic<ui64> FailedAllocationSize = 0; // protected by BacktraceMutex (only if CollectBacktrace == true)
+    TBackTrace FailedAllocationBacktrace;       // protected by BacktraceMutex
+    std::atomic<bool> HasFailedAllocationBacktrace = false;
+};
+
 } // namespace
 
 TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx) {
     return std::make_shared<TQueryQuotaManager>(std::move(tx));
+}
+
+TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
+    ui64 taskMemory) {
+    return std::make_shared<TSchedulerQueryQuotaManager>(std::move(tx), std::move(memory), taskMemory);
 }
 
 // for CA/task, is NOT thread safe
@@ -145,16 +509,36 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
 
     // the limit is external memory of the query quota manager: the compute actor returns it when it terminates (see
     // IQueryQuotaManager::FreeTasks), the query quota manager when it dies if the compute actor did not terminate
-    TMemoryQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr query
+    TMemoryQuotaManager(TQueryQuotaManagerPtr query, ui64 taskId
         , ui64 limit, ui64 step = 1_MB)
     : NYql::NDq::TGuaranteeQuotaManager(limit, limit, step)
     , Query(std::move(query))
+    , Accounting(Query->MemoryAccounting)
+    , Slot(Accounting->RegisterTask(taskId, limit))
     {}
 
     ~TMemoryQuotaManager() override {
+        Accounting->RemoveTask(Slot);
         if (Limit > Guarantee) {
             Query->FreeQuota(Limit - Guarantee);
         }
+    }
+
+    bool AllocateQuota(ui64 memorySize, bool isOptional) override {
+        const bool granted = TGuaranteeQuotaManager::AllocateQuota(memorySize, isOptional);
+        if (granted) {
+            if (isOptional) {
+                TotalExtraMemory += memorySize;
+            }
+            Accounting->UpdateTask(Slot, Limit, TotalExtraMemory);
+        }
+        return granted;
+    }
+
+    void FreeQuota(ui64 memorySize) override {
+        TGuaranteeQuotaManager::FreeQuota(memorySize);
+        TotalExtraMemory -= std::min(TotalExtraMemory, memorySize);
+        Accounting->UpdateTask(Slot, Limit, TotalExtraMemory);
     }
 
     bool AllocateExtraQuota(ui64 extraSize, bool isOptional) override {
@@ -165,6 +549,33 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         Query->FreeQuota(extraSize);
     }
 
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
+        ui64 previous = 0;
+        if (extraMemory) {
+            previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
+        } else if (auto it = ExtraMemoryByOperator.find(op); it != ExtraMemoryByOperator.end()) {
+            previous = it->second;
+            ExtraMemoryByOperator.erase(it);
+        }
+
+        constexpr ui64 max = std::numeric_limits<ui64>::max();
+        if (OperatorsExtraMemory < max) {
+            OperatorsExtraMemory -= previous;
+            OperatorsExtraMemory += std::min(extraMemory, max - OperatorsExtraMemory);
+        } else if (extraMemory < previous) {
+            // A saturated sum may still exceed max after the decrease. Recompute it from the reports.
+            OperatorsExtraMemory = 0;
+            for (const auto& entry : ExtraMemoryByOperator) {
+                OperatorsExtraMemory += std::min(entry.second, max - OperatorsExtraMemory);
+                if (OperatorsExtraMemory == max) {
+                    break;
+                }
+            }
+        }
+        TotalExtraMemory = std::min(OperatorsExtraMemory, GetCurrentQuota());
+        Accounting->UpdateTask(Slot, Limit, TotalExtraMemory);
+    }
+
     i64 GetExtraMemoryAvailability() const override {
         return Query->GetMemoryAvailability();
     }
@@ -173,12 +584,19 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         return Query->MemoryConsumptionDetails();
     }
 
-    const NYql::NDq::IMemoryQuotaManager::TPtr Query;
+    const TQueryQuotaManagerPtr Query;
+    const std::shared_ptr<TQueryMemoryAccounting> Accounting;
+
+private:
+    const TQueryMemoryAccounting::TSlot Slot;
+    THashMap<void*, ui64> ExtraMemoryByOperator;
+    ui64 OperatorsExtraMemory = 0;
+    ui64 TotalExtraMemory = 0;
 };
 
-NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,
+NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(TQueryQuotaManagerPtr queryQuotaManager, ui64 taskId,
     ui64 initialMemoryLimit, ui64 allocationStep) {
-    return std::make_shared<TMemoryQuotaManager>(std::move(queryQuotaManager), initialMemoryLimit, allocationStep);
+    return std::make_shared<TMemoryQuotaManager>(std::move(queryQuotaManager), taskId, initialMemoryLimit, allocationStep);
 }
 
 // for event/messages, IS THREAD SAFE, allows little overquoating
@@ -186,19 +604,22 @@ NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(NYql::NDq::IMemoryQu
 struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
     // the limit is external memory of the query quota manager, it returns it when it dies
-    TChannelQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr query
+    TChannelQuotaManager(TQueryQuotaManagerPtr query
         , ui64 limit, ui64 step = 1_MB)
     : Query(std::move(query))
+    , Accounting(Query->MemoryAccounting)
     , AvailableQuota(limit)
-    , Limit(limit)
     , DataMemoryLimit(limit)
     , AllocationStep(step)
     {
         Y_ABORT_UNLESS(IsPowerOf2(AllocationStep), "the allocation step must be a power of two"); // it is used as an alignment mask
+        Accounting->AddChannelMemory(limit);
     }
 
     ~TChannelQuotaManager() {
-        if (const ui64 memory = Limit.load() - DataMemoryLimit) {
+        const ui64 limit = Accounting->GetChannelMemory();
+        Accounting->FreeChannelMemory(limit);
+        if (const ui64 memory = limit - DataMemoryLimit) {
             Query->FreeQuota(memory);
         }
     }
@@ -213,8 +634,8 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
             // the resource manager refuses an optional request at the spilling threshold
             if (Query->AllocateQuota(memoryRequired, isOptional)) {
+                Accounting->AddChannelMemory(memoryRequired);
                 AvailableQuota.fetch_add(memoryRequired);
-                Limit.fetch_add(memoryRequired);
             } else {
                 // a little over-quoting is tolerated for mandatory requests only: the caller of an optional
                 // request can do without the memory, it must not get what the resource manager refused
@@ -229,7 +650,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         return true;
     }
 
-    // Node level memory availability of the tx (see NRm::TTxState::GetMemoryAvailability) plus the locally
+    // Node level memory availability of the tx (see IQueryQuotaManager::GetMemoryAvailability) plus the locally
     // prepaid quota. Channels do not spill on a negative value, but propagate it as back pressure,
     // see TInputDescriptor::MemoryPressure.
     i64 GetMemoryAvailability() const override {
@@ -242,7 +663,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         i64 quota = AvailableQuota.fetch_add(memorySize);
         if (quota > static_cast<i64>(AllocationStep * 10 + DataMemoryLimit)) {
             AvailableQuota.fetch_sub(AllocationStep);
-            Limit.fetch_sub(AllocationStep);
+            Accounting->FreeChannelMemory(AllocationStep);
             Query->FreeQuota(AllocationStep);
         }
     }
@@ -259,15 +680,15 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         return TString();
     }
 
-    const NYql::NDq::IMemoryQuotaManager::TPtr Query;
+    const TQueryQuotaManagerPtr Query;
+    const std::shared_ptr<TQueryMemoryAccounting> Accounting;
     std::atomic<ui64> AllocatedQuota = 0;
     std::atomic<i64> AvailableQuota;
-    std::atomic<ui64> Limit;
     const ui64 DataMemoryLimit;
     const ui64 AllocationStep;
 };
 
-NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,
+NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(TQueryQuotaManagerPtr queryQuotaManager,
     ui64 initialMemoryLimit, ui64 allocationStep) {
     return std::make_shared<TChannelQuotaManager>(std::move(queryQuotaManager), initialMemoryLimit, allocationStep);
 }
@@ -356,13 +777,20 @@ public:
         const auto& poolId = msg.GetPoolId().empty() ? NResourcePool::DEFAULT_POOL_ID : msg.GetPoolId();
         const auto& databaseId = msg.GetDatabaseId();
 
+        // TODO: not expected - such a query is not in the scheduler, so the memory limit of its pool isn't applied
+        if (databaseId.empty() && poolId != NResourcePool::DEFAULT_POOL_ID && NScheduler::IsMemoryScheduled()) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_NODE, "Query of a resource pool without the database id",
+                {"marker", "KQPNS"},
+                {"nodeId", SelfId().NodeId()},
+                {"txId", txId},
+                {"requester", executerId},
+                {"poolId", poolId});
+            Y_DEBUG_ABORT("TxId: %" PRIu64 ", query of the resource pool %s without the database id", txId, poolId.c_str());
+        }
+
         NScheduler::NHdrf::NDynamic::TQueryPtr query;
         if (!databaseId.empty() && (poolId != NResourcePool::DEFAULT_POOL_ID || CaFactory_->AccountDefaultPoolInScheduler.load())) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
-
-            // TODO: replace with more precise pool events.
-            auto addPoolEvent = MakeHolder<NScheduler::TEvAddPool>(databaseId, poolId);
-            this->Send(schedulerServiceId, addPoolEvent.Release());
 
             auto addQueryEvent = MakeHolder<NScheduler::TEvAddQuery>();
             addQueryEvent->DatabaseId = databaseId;
@@ -424,14 +852,26 @@ public:
         auto lightLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
         auto heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
         const ui32 tasksCount = msg.GetTasks().size();
+
+        // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by
+        struct TTaskMemory {
+            ui64 Initial = 0;
+            ui64 Elastic = 0;
+        };
+        auto taskMemoryOf = [&](const NYql::NDqProto::TDqTask& dqTask) {
+            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
+            return TTaskMemory{
+                .Initial = initialLimit,
+                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
+            };
+        };
+
         ui64 externalMemory = 0;
-        if (EnableSmallComputeMemoryAllocations) {
-            externalMemory = tasksCount * lightLimit;
-        } else {
-            for (const auto& dqTask: msg.GetTasks()) {
-                auto& taskOpts = dqTask.GetProgram().GetSettings();
-                externalMemory += taskOpts.GetHasMapJoin() || taskOpts.GetHasStateAggregation() ? heavyLimit : lightLimit;
-            }
+        ui64 elasticMemory = 0;
+        for (const auto& dqTask: msg.GetTasks()) {
+            const auto taskMemory = taskMemoryOf(dqTask);
+            externalMemory += taskMemory.Initial;
+            elasticMemory += taskMemory.Elastic;
         }
         ui64 channelMemory = 0;
 
@@ -442,14 +882,22 @@ public:
                 channelMemory = tasksCount * lightLimit;
                 externalMemory += channelMemory;
             }
-            QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
-                poolId, msg.GetMemoryPoolPercent(),
-                msg.GetDatabase(),  CaFactory_->GetVerboseMemoryLimitException()));
+            if (NScheduler::IsMemoryScheduled()) {
+                // the pool limits the memory in the scheduler, not in the resource manager
+                QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
+                    poolId, /* memoryPoolPercent */ 100.0, msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()),
+                    NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ElasticMemoryPercent),
+                    CaFactory_->TaskMemory);
+            } else {
+                QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
+                    poolId, msg.GetMemoryPoolPercent(),
+                    msg.GetDatabase(),  CaFactory_->GetVerboseMemoryLimitException()));
+            }
         }
 
         // the tasks and the channels start with their part of it; a task returns its part when its compute actor
         // terminates, the rest is returned when the query quota manager dies
-        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory);
+        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, elasticMemory);
 
         if (!rmResult) {
             ReplyError(msg, rmResult.GetStatus(), ev->Cookie, rmResult.GetFailReason());
@@ -489,8 +937,8 @@ public:
 
             const auto taskId = dqTask.GetId();
 
-            auto& taskOpts = dqTask.GetProgram().GetSettings();
-            auto initialMemoryLimit = !EnableSmallComputeMemoryAllocations && (taskOpts.GetHasMapJoin() || taskOpts.GetHasStateAggregation()) ? heavyLimit : lightLimit;
+            const auto taskMemory = taskMemoryOf(dqTask);
+            const auto initialMemoryLimit = taskMemory.Initial;
 
             NComputeActor::IKqpNodeComputeActorFactory::TCreateArgs createArgs{
                 .ExecuterId = executerId,
@@ -500,7 +948,7 @@ public:
                 .LockMode = lockMode,
                 .Task = &dqTask,
                 .TxInfo = QueryQuotaManager->GetTx(),
-                .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, initialMemoryLimit),
+                .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
                 .ChannelQuotaManager = ChannelQuotaManager,
                 .ReportStatsSettings = reportStatsSettings,
                 .TraceId = NWilson::TTraceId(ev->TraceId),
@@ -518,6 +966,7 @@ public:
                 .State = State_, // pass state to later inform when task is finished
                 .QueryQuotaManager = QueryQuotaManager,
                 .InitialMemoryLimit = initialMemoryLimit,
+                .ElasticMemory = taskMemory.Elastic,
                 .Database = msg.GetDatabase(),
                 .Query = query,
                 .UseBatchPool = msg.GetUseBatchPool(),
@@ -527,7 +976,35 @@ public:
                 createArgs.UserToken.Reset(MakeIntrusive<NACLib::TUserToken>(msg.GetUserToken()));
             }
 
-            auto actorId = CaFactory_->CreateKqpComputeActor(std::move(createArgs));
+            TActorId actorId;
+            try {
+                actorId = CaFactory_->CreateKqpComputeActor(std::move(createArgs));
+            } catch (...) {
+                const TString message = TStringBuilder() << "Failed to create compute actor for task " << taskId
+                    << ": " << CurrentExceptionMessage();
+                YDB_LOG_ERROR_COMP(NKikimrServices::KQP_NODE, "Compute actor creation failed",
+                    {"nodeId", SelfId().NodeId()},
+                    {"txId", txId},
+                    {"taskId", taskId},
+                    {"message", message});
+                const size_t startedTasks = reply->Record.StartedTasksSize();
+                for (size_t i = startedTasks; i < tasks.size(); ++i) {
+                    AddNotStartedTask(reply->Record, tasks[i],
+                        NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR, ev->Cookie, message);
+                }
+                Send(executerId, reply.Release());
+                State_->MarkRequestAsCancelled(executerId);
+                for (const auto& [startedTaskId, computeActorId] : State_->GetTasksByExecuterId(executerId)) {
+                    Send(computeActorId, new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::INTERNAL_ERROR, message));
+                }
+
+                // Started actors finish their own tasks. Drop this and the remaining tasks so the query manager
+                // can terminate and return their reserved resources when the last started actor finishes.
+                for (size_t i = startedTasks; i < tasks.size(); ++i) {
+                    State_->OnTaskFinished(txId, executerId, tasks[i], /* success */ false);
+                }
+                co_return;
+            }
             auto* startedTask = reply->Record.AddStartedTasks();
             startedTask->SetTaskId(taskId);
             ActorIdToProto(actorId, startedTask->MutableActorId());
@@ -623,17 +1100,23 @@ public:
         Send(ExecuterId, ev.Release());
     }
 
+    static void AddNotStartedTask(NKikimrKqp::TEvStartKqpTasksResponse& reply, ui64 taskId,
+        NKikimrKqp::TEvStartKqpTasksResponse::ENotStartedTaskReason reason, ui64 requestId, const TString& message)
+    {
+        auto* task = reply.AddNotStartedTasks();
+        task->SetTaskId(taskId);
+        task->SetReason(reason);
+        task->SetMessage(message);
+        task->SetRequestId(requestId);
+    }
+
     void ReplyError(const NKikimrKqp::TEvStartKqpTasksRequest& request,
         NKikimrKqp::TEvStartKqpTasksResponse::ENotStartedTaskReason reason, ui64 requestId, const TString& message = "")
     {
         auto ev = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
         ev->Record.SetTxId(request.GetTxId());
-        for (auto& task : request.GetTasks()) {
-            auto* resp = ev->Record.AddNotStartedTasks();
-            resp->SetTaskId(task.GetId());
-            resp->SetReason(reason);
-            resp->SetMessage(message);
-            resp->SetRequestId(requestId);
+        for (const auto& task : request.GetTasks()) {
+            AddNotStartedTask(ev->Record, task.GetId(), reason, requestId, message);
         }
         Send(ExecuterId, ev.Release());
     }

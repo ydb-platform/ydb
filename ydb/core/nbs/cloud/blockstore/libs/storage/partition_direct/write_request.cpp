@@ -126,6 +126,7 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
         Bundle->GetVChunkRange(),
         IndirectWriteReplyTimeout,
         Bundle->GetSgList(),
+        Bundle->GetChecksums(),
         Bundle->GetSpan().GetTraceId(),
         [self = shared_from_this()]   //
         (const TDBGWriteBlocksToManyPBuffersResponse& response)
@@ -164,7 +165,7 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
         }
     }
 
-    CompletedWrites = CompletedWrites.Include(completedWritesOfCurrentResponse);
+    CompletedWrites = CompletedWrites.Union(completedWritesOfCurrentResponse);
 
     MaybeReplyOrNotifyBelated(completedWritesOfCurrentResponse);
     MaybeSendAdditionalDirectWrites();
@@ -289,6 +290,7 @@ void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
         Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         Bundle->GetSgList(),
+        Bundle->GetChecksums(),
         span ? span->GetTraceId() : NWilson::TTraceId());
 
     future.Subscribe(
@@ -342,7 +344,7 @@ void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
     }
 
     const auto candidates = VChunkConfig.GetDesiredPBuffers()
-                                .Include(VChunkConfig.GetSecondaryPBuffers())
+                                .Union(VChunkConfig.GetSecondaryPBuffers())
                                 .Exclude(RequestedDirectWrites)
                                 .Exclude(FailedWrites)
                                 .Exclude(CompletedWrites)
@@ -416,7 +418,7 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
 
     Bundle->Reply(
         std::move(error),
-        RequestedDirectWrites.Include(RequestedIndirectWrites),
+        RequestedDirectWrites.Union(RequestedIndirectWrites),
         CompletedWrites);
 }
 
@@ -533,7 +535,7 @@ bool TWriteRequestExecutor::IsQuorumReached() const
 bool TWriteRequestExecutor::IsQuorumReachable() const
 {
     auto maybeSuccess = VChunkConfig.GetDesiredPBuffers()
-                            .Include(VChunkConfig.GetSecondaryPBuffers())
+                            .Union(VChunkConfig.GetSecondaryPBuffers())
                             .Exclude(FailedWrites);
 
     return maybeSuccess.Count() >= QuorumDirectBlockGroupHostCount;

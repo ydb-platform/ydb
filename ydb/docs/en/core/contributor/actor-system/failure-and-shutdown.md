@@ -35,15 +35,16 @@ PassAway();
 co_return;
 ```
 
-A task parked on an awaiter that does not support cancellation can keep the
-actor registered indefinitely. Actor-system/mailbox teardown is the emergency
+A task parked on an awaiter that does not support cancellation, such as a
+TFuture, can keep the actor registered indefinitely. Actor-system/mailbox teardown is the emergency
 path: DestroyActorTasks force-destroys remaining coroutine frames and then the
 actor. It does not run user code after an await, but C++ destruction of live
 frame parameters and locals still occurs, so RAII destructors run.
 
 PassAway only requests cancellation; it does not jump out of the calling
-handler. A normal completion already in flight may win the race, so make late
-post-await work harmless. TActorSystem::Stop is hard teardown: it does not
+handler, so do no shutdown-sensitive work after it. A normal completion already
+in flight may win the race, so make late post-await work check a dying flag or
+generation and remain harmless. TActorSystem::Stop is hard teardown: it does not
 gracefully Poison every actor. Children and scheduled events also do not
 automatically die when a parent calls PassAway.
 
@@ -55,7 +56,7 @@ Mailbox aliases created with IActor::RegisterAlias are removed when the actor
 detaches. TActorSystem service-map entries are separate and are not removed
 with the actor; clear or replace them explicitly.
 
-## Cancellation, PassAway, and death
+## Cancellation protocol
 
 Cancellation is an alternate coroutine-unwind protocol implemented with
 await_cancel and await_cancelled hooks. It is not throw/catch.
@@ -80,30 +81,6 @@ Important consequences:
 - an awaiter with no cancellation support may still suspend and later resume
   normally;
 - completion already scheduled before cancellation often wins.
-
-### PassAway
-
-PassAway marks the actor dying and calls Cancel on every root TActorTask. It
-detaches the ActorId only after the last root unregisters. Until then normal
-StateFunc events can still arrive, including another Poison. Since PassAway is
-one-shot, switch to a dying state before calling it.
-
-PassAway does not jump out of the current coroutine. Use:
-
-```cpp
-Become(&TThis::StateDying);
-PassAway();
-co_return;
-```
-
-Do not perform more shutdown-sensitive work after PassAway. A cancellation
-request can lose to a normal resume, so make already-scheduled post-await work
-check a dying flag/generation and remain harmless.
-
-A task parked on a generic TFuture or custom awaiter without cancellation may
-keep the actor registered indefinitely. TActorSystem shutdown is harder:
-mailbox cleanup force-destroys all remaining root frames before deleting the
-actor.
 
 ## RAII: what runs and when
 
@@ -152,6 +129,38 @@ try {
 }
 ```
 
-An exception escaping a top-level void handler is offered to
-IActorExceptionHandler. If it is not accepted, the runtime terminates. A
-cancellation never enters that catch block.
+An actor opts into exception handling by deriving from
+`TActorWithExceptionHandler<TBase>`, where `TBase` is its existing actor base,
+for example `TActor<TDerived>` or `TActorBootstrapped<TDerived>`. This adds a
+link to the actor inheritance chain, not a separate handler interface.
+`IActor::HasExceptionHandler()` returns false by default; the opt-in base
+returns true. `Receive` checks this virtual method before dispatch and needs
+neither RTTI nor a cached type check.
+
+The actor implements `OnUnhandledException(const std::exception&)` and returns
+true for a handled exception or false to rethrow it. Its implementation may be
+private: invocation through the virtual contract does not depend on member
+access. The base's `std::exception_ptr` overload forwards standard exceptions
+to that method and declines other thrown objects. Override that overload to
+handle non-standard exceptions. Cancellation never enters this catch block.
+Overriding a handler method on an ordinary actor alone does not opt into catching.
+
+If an exception escapes a top-level coroutine, its promise checks
+`HasExceptionHandler()` before calling the actor's handler. It calls
+`std::terminate()` if the actor has no handler or the handler declines.
+
+Actors without an exception handler dispatch events outside Receive's catch
+block. This avoids unwinding the actor handler merely to rethrow an exception
+that cannot be handled. On runtimes that terminate before unwinding an uncaught
+exception, the original actor frames remain available to crash stack collection.
+Actors opting into exception handling retain the catch/handler path; if the
+handler declines the exception, its original frames have already been unwound.
+
+If the handler declines an exception caught by `Receive`, that exception
+is rethrown through the non-inlined virtual method
+`TActor<TDerived>::RethrowUnhandledException()`. The fatal stack therefore
+identifies the CRTP actor type even after its state function has unwound. This
+does not reconstruct the original throw site or its local variables. A subclass
+that reuses `TActor<Base>` is identified as `Base`; actors deriving directly from
+`IActor` use its generic rethrow method. An exception thrown by a standard
+exception handler does not replace the original exception being rethrown.

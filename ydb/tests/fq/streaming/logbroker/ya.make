@@ -1,7 +1,10 @@
 PY3TEST()
 
-INCLUDE(${ARCADIA_ROOT}/ydb/public/tools/federation_recipe/recipe.inc)
+STYLE_PYTHON()
+
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/fq_runner/ydb_runner.inc)
+
+ENV(YDB_DRIVER_BINARY="ydb/apps/ydbd/ydbd")
 
 TEST_SRCS(
     test_logbroker.py
@@ -12,7 +15,7 @@ PY_SRCS(
 )
 
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:4)
+REQUIREMENTS(cpu:1)
 REQUIREMENTS(ram:12)
 
 IF (SANITIZER_TYPE)
@@ -25,11 +28,13 @@ PEERDIR(
     ydb/public/sdk/python
     ydb/public/sdk/python/enable_v3_new_behavior
     ydb/tests/fq/streaming_common
+    ydb/tests/library/logbroker_federation
     ydb/tests/tools/datastreams_helpers
 )
 
 DEPENDS(
     ydb/apps/ydb
+    ydb/public/tools/federation_recipe/bin
 )
 
 END()

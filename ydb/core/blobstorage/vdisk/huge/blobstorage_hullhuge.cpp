@@ -5,6 +5,7 @@
 #include "top.h"
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/vdisk/common/align.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
@@ -227,6 +228,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             if (AppData()->FeatureFlags.GetEnableBlobIdInSectorChecksum()) {
                 ev->BlobId = Item->LogoBlobId;
             }
+            // This writer is an actor of its own, so sealing here keeps the work off both PDisk and the keeper.
+            PrepareChunkWriteSectors(*ev, *HugeKeeperCtx->PDiskCtx);
             ev->Orbit = std::move(Item->Orbit);
             ctx.Send(HugeKeeperCtx->PDiskCtx->PDiskId, ev.release(), 0, 0, Span.GetTraceId());
             DiskAddr = TDiskPart(chunkId, offset, storedBlobSize);
@@ -253,6 +256,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 std::move(Item->Result), &Item->ExtraBlockChecks, Item->WriteSource, Item->RewriteBlob, IsStripe,
                 Item->FreshRefuseAtColor);
             logHuge->FreshAdmission = std::exchange(Item->FreshAdmission, {});
+            logHuge->AdmittedGroupGeneration = Item->AdmittedGroupGeneration;
             ctx.Send(HugeKeeperCtx->SkeletonId, logHuge.release(), 0, 0, Span.GetTraceId());
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix,
                             "Writer: finish: id# %s diskAddr# %s",
@@ -767,6 +771,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                     std::move(msg.Result), &msg.ExtraBlockChecks, msg.WriteSource, msg.RewriteBlob, false,
                     msg.FreshRefuseAtColor);
                 logHuge->FreshAdmission = std::exchange(msg.FreshAdmission, {});
+                logHuge->AdmittedGroupGeneration = msg.AdmittedGroupGeneration;
                 ctx.Send(HugeKeeperCtx->SkeletonId, logHuge.release(), 0, 0, std::move(traceId));
                 return true;
             } else if (AllocatingChunkPerSlotSize.emplace(slotSize, TAllocation{bound, msg.AllocationPurpose}).second) {

@@ -138,11 +138,6 @@ typedef struct
 
 static __thread HTAB *collation_cache = NULL;
 
-
-#if defined(WIN32) && defined(LC_MESSAGES)
-static char *IsoLocaleName(const char *);
-#endif
-
 #ifdef USE_ICU
 /*
  * Converter object for converting between ICU's UChar strings and C strings
@@ -150,7 +145,63 @@ static char *IsoLocaleName(const char *);
  * need one of these per session.
  */
 static __thread UConverter *icu_converter = NULL;
+#endif
 
+static void
+close_cached_locale(pg_locale_t locale)
+{
+	/* Locale handles are not owned by PostgreSQL memory contexts. */
+	switch (locale->provider)
+	{
+#ifdef USE_ICU
+		case COLLPROVIDER_ICU:
+			ucol_close(locale->info.icu.ucol);
+			break;
+#endif
+#ifdef HAVE_LOCALE_T
+		case COLLPROVIDER_LIBC:
+#ifndef WIN32
+			freelocale(locale->info.lt);
+#else
+			_free_locale(locale->info.lt);
+#endif
+			break;
+#endif
+	}
+}
+
+void
+destroy_collation_cache(void)
+{
+	if (collation_cache != NULL)
+	{
+		HASH_SEQ_STATUS status;
+		collation_cache_entry *cache_entry;
+
+		hash_seq_init(&status, collation_cache);
+		while ((cache_entry = hash_seq_search(&status)) != NULL)
+		{
+			pg_locale_t locale = cache_entry->locale;
+
+			if (!locale)
+				continue;
+			close_cached_locale(locale);
+		}
+		hash_destroy(collation_cache);
+		collation_cache = NULL;
+	}
+#ifdef USE_ICU
+	ucnv_close(icu_converter);
+	icu_converter = NULL;
+#endif
+}
+
+
+#if defined(WIN32) && defined(LC_MESSAGES)
+static char *IsoLocaleName(const char *);
+#endif
+
+#ifdef USE_ICU
 static UCollator *pg_ucol_open(const char *loc_str);
 static void init_icu_converter(void);
 static int32_t uchar_length(UConverter *converter,
@@ -2106,6 +2157,14 @@ pg_strncoll(const char *arg1, size_t len1, const char *arg2, size_t len2,
 }
 
 
+/*
+ * pg_strxfrm_libc()
+ *
+ * NB: it's possible for this function to return a different size needed for
+ * two calls with the same input string. If destsize is too small to hold the
+ * result, strxfrm() may return the upper bound of the size needed rather than
+ * the exact size needed.
+ */
 static size_t
 pg_strxfrm_libc(char *dest, const char *src, size_t destsize,
 				pg_locale_t locale)
@@ -2126,6 +2185,14 @@ pg_strxfrm_libc(char *dest, const char *src, size_t destsize,
 #endif
 }
 
+/*
+ * pg_strnxfrm_libc()
+ *
+ * NB: it's possible for this function to return a different size needed for
+ * two calls with the same input string. If destsize is too small to hold the
+ * result, strxfrm() may return the upper bound of the size needed rather than
+ * the exact size needed.
+ */
 static size_t
 pg_strnxfrm_libc(char *dest, const char *src, size_t srclen, size_t destsize,
 				 pg_locale_t locale)
@@ -2355,9 +2422,11 @@ pg_strxfrm(char *dest, const char *src, size_t destsize, pg_locale_t locale)
  * 'src' does not need to be nul-terminated. If 'destsize' is zero, 'dest' may
  * be NULL.
  *
- * Returns the number of bytes needed (or more) to store the transformed
- * string, excluding the terminating nul byte. If the value returned is
- * 'destsize' or greater, the resulting contents of 'dest' are undefined.
+ * Returns the number of bytes needed (NB: or more; see comments above
+ * pg_strnxfrm_libc()) to store the transformed string, excluding the
+ * terminating nul byte. If the value returned is 'destsize' or greater, the
+ * resulting contents of 'dest' are undefined, and the caller should use the
+ * return value to resize the buffer.
  *
  * This function may need to nul-terminate the argument for libc functions;
  * so if the caller already has a nul-terminated string, it should call

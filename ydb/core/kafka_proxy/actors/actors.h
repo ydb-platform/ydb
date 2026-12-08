@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/raw_socket/sock_impl.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/kafka_proxy/kafka_messages.h>
@@ -22,8 +23,14 @@
 
 namespace NKafka {
 
-template <typename TDerived>
-class TKafkaExceptionHandler: public NActors::IActorExceptionHandler {
+template <typename TDerived, typename TBase>
+class TKafkaExceptionHandler: public NActors::TActorWithExceptionHandler<TBase> {
+protected:
+    template <typename... TArgs>
+    explicit TKafkaExceptionHandler(TArgs&&... args)
+        : NActors::TActorWithExceptionHandler<TBase>(std::forward<TArgs>(args)...)
+    {}
+
 public:
     bool OnUnhandledException(const std::exception& exc) override {
         auto* self = static_cast<TDerived*>(this);
@@ -296,12 +303,13 @@ inline EKafkaErrors ConvertErrorCode(Ydb::PersQueue::ErrorCode::ErrorCode code) 
 }
 
 inline TString NormalizePath(const TString& database, const TString& path) {
-    return NKikimr::NormalizePath(database, path);
+    return NKikimr::HasAppData() && NKikimr::AppData()->FeatureFlags.GetEnableRelativePaths()
+        ? NKikimr::CanonizePath(NKikimr::PrependDomainIfNeeded(database, path)) : NKikimr::NormalizePath(database, path);
 }
 
 inline TString GetTopicNameWithoutDb(const TString& database, TString topic) {
     auto topicWithDb = NormalizePath(database, topic);
-    topic = topicWithDb.substr(database.size()+1);
+    topic = topicWithDb.StartsWith(database + '/') ? topicWithDb.substr(database.size() + 1) : topicWithDb;
     return topic;
 }
 

@@ -1,6 +1,7 @@
 #include "abstract_scheme.h"
 
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/formats/arrow/accessor/composite/accessor.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/protos/config.pb.h>
@@ -29,7 +30,7 @@ std::shared_ptr<arrow::Field> ISnapshotSchema::GetFieldByIndex(const int index) 
 
 std::shared_ptr<arrow::Field> ISnapshotSchema::GetFieldByIndexVerified(const int index) const {
     auto schema = GetSchema();
-    AFL_VERIFY(!!schema && index >= 0 && index < schema->num_fields());
+    YDB_LOG_VERIFY(!!schema && index >= 0 && index < schema->num_fields());
     return schema->field(index);
 }
 
@@ -47,7 +48,7 @@ std::set<ui32> ISnapshotSchema::GetPkColumnsIds() const {
 
 TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> ISnapshotSchema::NormalizeBatch(
     const ISnapshotSchema& dataSchema, const std::shared_ptr<NArrow::TGeneralContainer>& batch, const std::set<ui32>& restoreColumnIds) const {
-    AFL_VERIFY(dataSchema.GetSnapshot() <= GetSnapshot());
+    YDB_LOG_VERIFY(dataSchema.GetSnapshot() <= GetSnapshot());
     if (dataSchema.GetSnapshot() == GetSnapshot()) {
         if (batch->GetColumnsCount() == GetColumnsCount()) {
             return batch;
@@ -71,9 +72,12 @@ TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> ISnapshotSchema::Normali
             }
         }
         if (restoreColumnIds.contains(columnId)) {
-            AFL_VERIFY(!!GetExternalDefaultValueVerified(columnId) || GetIndexInfo().IsNullableVerified(columnId))("column_name",
-                                                                        GetIndexInfo().GetColumnName(columnId, false))("id", columnId);
-            result->AddField(resultField, GetColumnLoaderVerified(columnId)->BuildDefaultAccessor(batch->num_rows())).Validate();
+            const auto fill = GetAbsentColumnFill(dataSchema, *this, columnId);
+            YDB_LOG_VERIFY(!!fill || GetIndexInfo().IsNullableVerified(columnId),
+                {"columnName", GetIndexInfo().GetColumnName(columnId, false)},
+                {"id", columnId});
+            auto array = NArrow::TThreadSimpleArraysCache::Get(resultField->type(), fill, batch->num_rows());
+            result->AddField(resultField, std::make_shared<NArrow::NAccessor::TTrivialArray>(array)).Validate();
         }
     }
     return result;
@@ -115,19 +119,15 @@ TConclusion<NArrow::TContainerWithIndexes<arrow::RecordBatch>> ISnapshotSchema::
                                                features.GetArrowField()->type()->ToString() + " vs " + incomingColumn->type()->ToString());
             }
         }
-        if (pkFieldIdx && hasNull && !AppData()->ColumnShardConfig.GetAllowNullableColumnsInPK()) {
-            return TConclusionStatus::Fail("null data for pk column is impossible for '" + dstSchema.field(targetIdx)->name() + "'");
-        }
-        if (hasNull) {
+        if (hasNull && !GetIndexInfo().IsNullableVerifiedByIndex(targetIdx)) {
+            if (pkFieldIdx) {
+                return TConclusionStatus::Fail("null data for pk column is impossible for '" + dstSchema.field(targetIdx)->name() + "'");
+            }
             switch (mType) {
                 case NEvWrite::EModificationType::Replace:
                 case NEvWrite::EModificationType::Insert:
-                case NEvWrite::EModificationType::Upsert: {
-                    if (!GetIndexInfo().IsNullableVerifiedByIndex(targetIdx) &&
-                        !GetIndexInfo().GetColumnExternalDefaultValueByIndexVerified(targetIdx)) {
-                        return TConclusionStatus::Fail("empty field for non-default column: '" + dstSchema.field(targetIdx)->name() + "'");
-                    }
-                }
+                case NEvWrite::EModificationType::Upsert:
+                    return TConclusionStatus::Fail("null data for not null column '" + dstSchema.field(targetIdx)->name() + "'");
                 case NEvWrite::EModificationType::Delete:
                 case NEvWrite::EModificationType::Update:
                 case NEvWrite::EModificationType::Increment:
@@ -136,8 +136,8 @@ TConclusion<NArrow::TContainerWithIndexes<arrow::RecordBatch>> ISnapshotSchema::
             }
         }
         if (pkFieldIdx) {
-            AFL_VERIFY(*pkFieldIdx < (i32)pkColumns.size());
-            AFL_VERIFY(!pkColumns[*pkFieldIdx]);
+            YDB_LOG_VERIFY(*pkFieldIdx < (i32)pkColumns.size());
+            YDB_LOG_VERIFY(!pkColumns[*pkFieldIdx]);
             pkColumns[*pkFieldIdx] = incomingBatch->column(incomingIdx);
             ++pkColumnsCount;
         }
@@ -177,7 +177,7 @@ std::set<ui32> ISnapshotSchema::GetColumnIdsToDelete(const ISnapshotSchema::TPtr
 std::vector<ui32> ISnapshotSchema::ConvertColumnIdsToIndexes(const std::set<ui32>& idxs) const {
     std::vector<ui32> columnIndexes;
     for (const auto& id : idxs) {
-        AFL_VERIFY(HasColumnId(id));
+        YDB_LOG_VERIFY(HasColumnId(id));
         columnIndexes.emplace_back(GetFieldIndex(id));
     }
     return columnIndexes;
@@ -185,25 +185,30 @@ std::vector<ui32> ISnapshotSchema::ConvertColumnIdsToIndexes(const std::set<ui32
 
 ui32 ISnapshotSchema::GetColumnId(const std::string& columnName) const {
     auto id = GetColumnIdOptional(columnName);
-    AFL_VERIFY(id)("column_name", columnName)("schema", JoinSeq(",", GetSchema()->field_names()));
+    YDB_LOG_VERIFY(id,
+        {"columnName", columnName},
+        {"schema", JoinSeq(",", GetSchema()->field_names())});
     return *id;
 }
 
 std::shared_ptr<arrow::Field> ISnapshotSchema::GetFieldByColumnIdVerified(const ui32 columnId) const {
     auto result = GetFieldByColumnIdOptional(columnId);
-    AFL_VERIFY(result)("event", "unknown_column")("column_id", columnId)("schema", DebugString());
+    YDB_LOG_VERIFY(result,
+        {"event", "unknown_column"},
+        {"columnId", columnId},
+        {"schema", DebugString()});
     return result;
 }
 
 std::shared_ptr<NArrow::NAccessor::TColumnLoader> ISnapshotSchema::GetColumnLoaderVerified(const ui32 columnId) const {
     auto result = GetColumnLoaderOptional(columnId);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return result;
 }
 
 std::shared_ptr<NArrow::NAccessor::TColumnLoader> ISnapshotSchema::GetColumnLoaderVerified(const std::string& columnName) const {
     auto result = GetColumnLoaderOptional(columnName);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY(result);
     return result;
 }
 
@@ -267,6 +272,96 @@ std::shared_ptr<arrow::Scalar> ISnapshotSchema::GetExternalDefaultValueVerified(
     return GetIndexInfo().GetColumnExternalDefaultValueVerified(columnId);
 }
 
+std::shared_ptr<arrow::Scalar> ISnapshotSchema::GetAbsentColumnFill(
+    const ISnapshotSchema& portionSchema, const ISnapshotSchema& resultSchema, const ui32 columnId) {
+    if (portionSchema.HasColumnId(columnId)) {
+        return portionSchema.GetIndexInfo().GetColumnFeaturesVerified(columnId).GetDefaultValue().GetValue();
+    }
+    const auto& created = resultSchema.GetIndexInfo().GetColumnFeaturesVerified(columnId).GetCreatedDefaultValue();
+    if (!created) {
+        return nullptr;
+    }
+    return created->GetValue();
+}
+
+ui64 ISnapshotSchema::GetAbsentColumnValueBytes(const std::shared_ptr<arrow::DataType>& type, const std::shared_ptr<arrow::Scalar>& fill) {
+    static constexpr ui64 UnknownTypeValueBytes = 16;
+    if (const auto* fixed = dynamic_cast<const arrow::FixedWidthType*>(type.get())) {
+        return std::max<ui64>(1, fixed->bit_width() / 8);
+    }
+    if (dynamic_cast<const arrow::BaseBinaryType*>(type.get())) {
+        ui64 valueBytes = dynamic_cast<const arrow::LargeBinaryType*>(type.get()) ? sizeof(i64) : sizeof(i32);
+        if (fill && fill->is_valid) {
+            if (const auto* binary = dynamic_cast<const arrow::BaseBinaryScalar*>(fill.get()); binary && binary->value) {
+                valueBytes += binary->value->size();
+            }
+        }
+        return valueBytes;
+    }
+    YDB_LOG_WARN("",
+        {"event", "absent_column_value_bytes_unknown_type"},
+        {"type", type->ToString()});
+    return UnknownTypeValueBytes;
+}
+
+ui32 ISnapshotSchema::GetAbsentColumnChunkRecords(
+    const std::shared_ptr<arrow::DataType>& type, const std::shared_ptr<arrow::Scalar>& fill, const ui32 recordsCount) {
+    static constexpr ui64 MaxChunkBytes = 1 << 20;
+    static constexpr ui64 MaxChunksCount = (ui64)std::numeric_limits<ui16>::max() + 1;
+    const ui64 valueBytes = GetAbsentColumnValueBytes(type, fill);
+    const ui64 minChunkRecords = (recordsCount + MaxChunksCount - 1) / MaxChunksCount;
+    return std::max<ui64>({ 1, minChunkRecords, std::min<ui64>(recordsCount, MaxChunkBytes / std::max<ui64>(1, valueBytes)) });
+}
+
+std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> ISnapshotSchema::BuildAbsentColumnChunks(
+    const std::shared_ptr<arrow::DataType>& type, const std::shared_ptr<arrow::Scalar>& fill, const ui32 recordsCount) {
+    std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> result;
+    if (!recordsCount) {
+        return result;
+    }
+    const ui32 chunkRecords = GetAbsentColumnChunkRecords(type, fill, recordsCount);
+    const auto full = NArrow::TThreadSimpleArraysCache::Get(type, fill, chunkRecords);
+    for (ui32 pos = 0; pos < recordsCount; pos += chunkRecords) {
+        const ui32 count = std::min(chunkRecords, recordsCount - pos);
+        result.emplace_back(std::make_shared<NArrow::NAccessor::TTrivialArray>(count == chunkRecords ? full : full->Slice(0, count)));
+    }
+    return result;
+}
+
+std::shared_ptr<NArrow::NAccessor::IChunkedArray> ISnapshotSchema::BuildAbsentColumnArray(
+    const std::shared_ptr<arrow::DataType>& type, const std::shared_ptr<arrow::Scalar>& fill, const ui32 recordsCount) {
+    auto chunks = BuildAbsentColumnChunks(type, fill, recordsCount);
+    if (chunks.size() == 1) {
+        return chunks.front();
+    }
+    return std::make_shared<NArrow::NAccessor::TCompositeChunkedArray>(std::move(chunks), recordsCount, type);
+}
+
+TConclusion<std::vector<std::shared_ptr<IPortionDataChunk>>> ISnapshotSchema::BuildAbsentColumnPortionChunks(
+    const TIndexInfo& indexInfo, const ui32 columnId, const std::shared_ptr<arrow::Scalar>& fill, const ui32 recordsCount) {
+    const auto loader = indexInfo.GetColumnLoaderVerified(columnId);
+    const auto& features = indexInfo.GetColumnFeaturesVerified(columnId);
+    THashMap<ui32, std::pair<std::shared_ptr<NArrow::NAccessor::IChunkedArray>, NArrow::NAccessor::TBlobWithAdditionalAccessorData>>
+        serializedBySize;
+    std::vector<std::shared_ptr<IPortionDataChunk>> result;
+    ui16 chunkIdx = 0;
+    for (auto&& chunk : BuildAbsentColumnChunks(features.GetArrowField()->type(), fill, recordsCount)) {
+        auto it = serializedBySize.find(chunk->GetRecordsCount());
+        if (it == serializedBySize.end()) {
+            const auto loadContext = loader->BuildAccessorContext(chunk->GetRecordsCount());
+            auto constructed = loader->GetAccessorConstructor()->Construct(chunk, loadContext);
+            if (constructed.IsFail()) {
+                return TConclusionStatus::Fail(constructed.GetErrorMessage());
+            }
+            auto blobAndMeta = loader->GetAccessorConstructor()->SerializeToBlobAndMeta(*constructed, loadContext);
+            it = serializedBySize.emplace(chunk->GetRecordsCount(), std::make_pair(*constructed, std::move(blobAndMeta))).first;
+        }
+        result.emplace_back(std::make_shared<NChunks::TChunkPreparation>(
+            it->second.second.Blob, it->second.first, TChunkAddress(columnId, chunkIdx++), features, it->second.second.Meta));
+    }
+    return result;
+}
+
 bool ISnapshotSchema::IsSpecialColumnId(const ui32 columnId) const {
     return GetIndexInfo().IsSpecialColumn(columnId);
 }
@@ -274,31 +369,17 @@ bool ISnapshotSchema::IsSpecialColumnId(const ui32 columnId) const {
 std::set<ui32> ISnapshotSchema::GetColumnsWithDifferentDefaults(
     const THashMap<ui64, ISnapshotSchema::TPtr>& schemas, const ISnapshotSchema::TPtr& targetSchema) {
     std::set<ui32> result;
-    if (schemas.size() <= 1) {
-        return {};
+    if (!targetSchema) {
+        return result;
     }
-    std::map<ui32, std::shared_ptr<arrow::Scalar>> defaults;
-    for (auto& [_, blobSchema] : schemas) {
-        for (auto&& columnId : blobSchema->GetIndexInfo().GetColumnIds(true)) {
-            if (result.contains(columnId)) {
-                continue;
-            }
-            if (targetSchema && !targetSchema->HasColumnId(columnId)) {
-                continue;
-            }
-            auto def = blobSchema->GetIndexInfo().GetColumnExternalDefaultValueVerified(columnId);
-            if (!blobSchema->GetIndexInfo().IsNullableVerified(columnId) && !def) {
-                continue;
-            }
-            auto it = defaults.find(columnId);
-            if (it == defaults.end()) {
-                defaults.emplace(columnId, def);
-            } else if (NArrow::ScalarCompareNullable(def, it->second) != 0) {
+    for (auto&& columnId : targetSchema->GetIndexInfo().GetColumnIds(false)) {
+        const auto resultFill = GetAbsentColumnFill(*targetSchema, *targetSchema, columnId);
+        for (auto& [_, blobSchema] : schemas) {
+            const auto inputFill = GetAbsentColumnFill(*blobSchema, *targetSchema, columnId);
+            if (!NArrow::ScalarIdenticalNullable(inputFill, resultFill)) {
                 result.emplace(columnId);
+                break;
             }
-        }
-        if (targetSchema && result.size() == targetSchema->GetIndexInfo().GetColumnIds(true).size()) {
-            break;
         }
     }
     return result;
@@ -315,7 +396,7 @@ public:
     }
 
     const std::shared_ptr<arrow::Field>& GetValue() const {
-        AFL_VERIFY(IsValid());
+        YDB_LOG_VERIFY(IsValid());
         return *Current;
     }
 };
@@ -324,7 +405,7 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
     const TInternalPathId pathId, const std::shared_ptr<arrow::RecordBatch>& incomingBatch, const NEvWrite::EModificationType mType,
     const std::shared_ptr<IStoragesManager>& storagesManager, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
     TWriteBlobPrepareStats* prepareStats) const {
-    AFL_VERIFY(incomingBatch->num_rows());
+    YDB_LOG_VERIFY(incomingBatch->num_rows());
     const TMonotonic dataStart = TMonotonic::Now();
     auto itIncoming = incomingBatch->schema()->fields().begin();
     auto itIncomingEnd = incomingBatch->schema()->fields().end();
@@ -361,12 +442,12 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
             auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
             std::vector<std::shared_ptr<IPortionDataChunk>> columnChunks = { std::make_shared<NChunks::TChunkPreparation>(
                 std::move(blobAndMeta.Blob), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures, std::move(blobAndMeta.Meta)) };
-            AFL_VERIFY(chunks.emplace(columnId, std::move(columnChunks)).second);
+            YDB_LOG_VERIFY(chunks.emplace(columnId, std::move(columnChunks)).second);
             ++itIncoming;
         }
         ++itIndex;
     }
-    AFL_VERIFY(itIncoming == itIncomingEnd);
+    YDB_LOG_VERIFY(itIncoming == itIncomingEnd);
 
     TGeneralSerializedSlice slice(chunks, schemaDetails, splitterCounters);
     const auto groups = NSplitter::TEntityGroups(

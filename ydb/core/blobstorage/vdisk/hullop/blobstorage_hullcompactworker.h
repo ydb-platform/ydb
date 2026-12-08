@@ -239,8 +239,7 @@ namespace NKikimr {
         TKey Key; // current key
         std::optional<TKey> PreviousKey; // previous key (nullopt for the first iteration)
 
-        TLevelIndexSnapshot *LevelSnap = nullptr;
-        std::optional<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
+        typename TLevelIndexSnapshot::TForwardIterator* LevelSnapIt = nullptr;
 
     public:
         struct TStatistics {
@@ -358,10 +357,10 @@ namespace NKikimr {
         }
 
         void Prepare(THandoffMapPtr hmp, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriers,
-                TLevelIndexSnapshot *levelSnap) {
+                typename TLevelIndexSnapshot::TForwardIterator* levelSnapIt) {
             Hmp = std::move(hmp);
             Barriers = std::move(barriers);
-            LevelSnap = levelSnap;
+            LevelSnapIt = levelSnapIt;
             State = EState::GetNextItem;
         }
 
@@ -508,7 +507,7 @@ namespace NKikimr {
             --InFlightReads;
 
             // apply read result to batcher
-            ReadBatcher.Apply(msg);
+            ReadBatcher.Apply(msg, PDiskCtx.get());
             return ProcessReadBatcher(now);
         }
 
@@ -553,7 +552,9 @@ namespace NKikimr {
                     TEvRestoreCorruptedBlob::TItem item(payload.BlobId, needed, GType, payload.Location, payload.Id);
                     return new TEvRestoreCorruptedBlob(now + RestoreDeadline, {1u, item}, false, true);
                 } else {
-                    Y_VERIFY_S(status == NKikimrProto::OK, HullCtx->VCtx->VDiskLogPrefix);
+                    Y_VERIFY_S(status == NKikimrProto::OK, HullCtx->VCtx->VDiskLogPrefix
+                        << " Status# " << static_cast<int>(status)
+                        << " (" << NKikimrProto::EReplyStatus_Name(status) << ')');
                     DeferredItems.AddReadDiskBlob(payload.Id, TRope(std::move(buffer)), payload.PartIdx);
                 }
             }
@@ -684,8 +685,7 @@ namespace NKikimr {
             NGc::TKeepStatus keep(true);
 
             if constexpr (LogoBlobs) {
-                if (!LevelSnapIt) {
-                    LevelSnapIt.emplace(HullCtx, LevelSnap);
+                if (!PreviousKey) {
                     LevelSnapIt->Seek(Key);
                 } else {
                     for (ui32 i = 0; i < 6 && LevelSnapIt->Valid() && LevelSnapIt->GetCurKey() < Key; ++i) {
@@ -785,7 +785,7 @@ namespace NKikimr {
                     WriterPtr = std::make_unique<TWriter>(HullCtx->VCtx, IsFresh ? EWriterDataType::Fresh : EWriterDataType::Comp,
                         1, PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, StripeSstLocation.Size,
                         PDiskCtx->Dsk->AppendBlockSize, (ui32)PDiskCtx->Dsk->BulkWriteBlockSize, LevelIndex->AllocSstId(),
-                        false, StripeChunk, Arena, HullCtx->VCfg->BlobHeaderMode, StripeSstLocation.Offset);
+                        false, StripeChunk, Arena, HullCtx->VCfg->BlobHeaderMode, StripeSstLocation.Offset, PDiskCtx.get());
                     WriterHasPendingOperations = false;
                 } else {
                     // ensure we have enough reserved chunks to do operation; or else request for allocation and wait
@@ -797,7 +797,7 @@ namespace NKikimr {
                     WriterPtr = std::make_unique<TWriter>(HullCtx->VCtx, IsFresh ? EWriterDataType::Fresh : EWriterDataType::Comp,
                         ChunksToUse, PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, (ui32)PDiskCtx->Dsk->ChunkSize,
                         PDiskCtx->Dsk->AppendBlockSize, (ui32)PDiskCtx->Dsk->BulkWriteBlockSize, LevelIndex->AllocSstId(),
-                        false, ReservedChunks, Arena, HullCtx->VCfg->BlobHeaderMode);
+                        false, ReservedChunks, Arena, HullCtx->VCfg->BlobHeaderMode, 0, PDiskCtx.get());
 
                     WriterHasPendingOperations = false;
                 }
@@ -924,6 +924,8 @@ namespace NKikimr {
             std::unique_ptr<NPDisk::TEvChunkRead> readMsg;
             while (InFlightReads < MaxInFlightReads && (readMsg = ReadBatcher.GetPendingMessage(
                             PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, NPriRead::HullComp))) {
+                // opened here, in the batch pool, rather than in the PDisk completion thread
+                readMsg->RawSectors = UseRawSectorReads(*PDiskCtx);
                 HullCtx->VCtx->CountCompactionCost(*readMsg);
                 Statistics.Update(readMsg.get());
                 msgsForYard.push_back(std::move(readMsg));
@@ -971,7 +973,7 @@ namespace NKikimr {
         }
 
         bool UseStripeAllocator() const {
-            return TlsActivationContext && AppData()->FeatureFlags.GetEnableVDiskHeapAllocator();
+            return HullCtx->VCfg->UseHeapAllocator;
         }
 
         bool UseStripeSst() const {

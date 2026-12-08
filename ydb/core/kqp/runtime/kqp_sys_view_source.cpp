@@ -5,10 +5,11 @@
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
-#include <ydb/core/sys_view/scan.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
@@ -89,14 +90,6 @@ public:
             ranges.emplace_back(protoRange);
         }
 
-        if (ranges.empty()) {
-            // Full scan — construct a range with NULL cells in From so scan actors
-            // don't interpret empty From as +inf.
-            ui32 keyColumnCount = Settings->GetKeyColumns().size();
-            TVector<TCell> fromCells(keyColumnCount ? keyColumnCount : 1); // at least one NULL cell
-            ranges.emplace_back(TSerializedTableRange(fromCells, true, TConstArrayRef<TCell>(), true));
-        }
-
         // Deserialize user token for access control checks in scan actors
         TIntrusiveConstPtr<NACLib::TUserToken> userToken;
         if (Settings->HasUserToken()) {
@@ -140,6 +133,7 @@ public:
             hFunc(TEvKqpCompute::TEvScanInitActor, Handle);
             hFunc(TEvKqpCompute::TEvScanData, Handle);
             hFunc(TEvKqpCompute::TEvScanError, Handle);
+            hFunc(TEvKqpCompute::TEvScanWarning, Handle);
             default:
                 YDB_LOG_WARN("TKqpSysViewSource Unexpected",
                     {"selfId", SelfId()},
@@ -190,14 +184,6 @@ private:
         const Ydb::StatusIds::StatusCode status = msg.GetStatus();
         IssuesFromMessage(msg.GetIssues(), issues);
 
-        if (status == Ydb::StatusIds::SUCCESS) {
-            ScanWarnings.AddIssues(issues);
-            YDB_LOG_WARN("TKqpSysViewSource Got partial compile cache scan",
-                {"selfId", SelfId()},
-                {"warning", issues.ToOneLineString()});
-            return;
-        }
-
         YDB_LOG_ERROR("TKqpSysViewSource Got scan error",
             {"selfId", SelfId()},
             {"status", Ydb::StatusIds::StatusCode_Name(status)},
@@ -207,16 +193,13 @@ private:
             NYql::NDq::YdbStatusToDqStatus(status, NYql::NDq::EStatusCompatibilityLevel::WithUnauthorized)));
     }
 
-    void MaybeForwardScanWarnings() {
-        if (ScanWarningsSent || ScanWarnings.Empty()) {
-            return;
-        }
-        ScanWarningsSent = true;
-        YDB_LOG_WARN("TKqpSysViewSource Forwarding compile cache scan warnings",
+    void Handle(TEvKqpCompute::TEvScanWarning::TPtr& ev) {
+        const auto& issues = ev->Get()->Issues;
+        YDB_LOG_WARN("TKqpSysViewSource Got system view scan warning",
             {"selfId", SelfId()},
-            {"compute", ScanWarnings.ToOneLineString()});
-        Send(ComputeActorId, new NYql::NDq::IDqComputeActorAsyncInput::TEvAsyncInputError(
-            InputIndex, ScanWarnings, NYql::NDqProto::StatusIds::UNSPECIFIED));
+            {"issues", issues.ToOneLineString()});
+        // Forward before the final data batch, including when it has no rows.
+        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NDqProto::StatusIds::UNSPECIFIED));
     }
 
     // IDqComputeActorAsyncInput implementation
@@ -269,10 +252,6 @@ private:
 
         finished = ScanFinished && BufferedRows.empty();
 
-        if (finished) {
-            MaybeForwardScanWarnings();
-        }
-
         // Request more data if we still have room and scan is not finished
         if (!ScanFinished && ScanActorId) {
             Send(ScanActorId, new TEvKqpCompute::TEvScanDataAck(BufferSize));
@@ -314,9 +293,6 @@ private:
 
     TDeque<TOwnedCellVec> BufferedRows;
     bool ScanFinished = false;
-    NYql::TIssues ScanWarnings;
-    bool ScanWarningsSent = false;
-
     TDqAsyncStats IngressStats;
 
     static constexpr ui64 BufferSize = 8_MB;

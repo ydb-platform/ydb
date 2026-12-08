@@ -7,7 +7,7 @@ namespace NMonitoring {
 namespace NPrometheus {
 
     //
-    // Prometheus specific names and validation rules.
+    // Prometheus text exposition model, also used by the OpenMetrics decoder.
     //
     // See https://github.com/prometheus/docs/blob/master/content/docs/instrumenting/exposition_formats.md
     // and https://github.com/prometheus/common/blob/master/expfmt/text_parse.go
@@ -23,7 +23,8 @@ namespace NPrometheus {
     // Used for the label that defines the upper bound of a bucket of a
     // histogram ("le" -> "less or equal").
     inline constexpr TStringBuf BUCKET_LABEL = "le";
-
+    // Keep the literal and its array type for heterogeneous lookup in the Prometheus label map.
+    inline constexpr auto& QUANTILE_LABEL = "quantile";
 
     inline bool IsValidLabelNameStart(char ch) {
         return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';

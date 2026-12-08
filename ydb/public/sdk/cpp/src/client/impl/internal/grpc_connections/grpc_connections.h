@@ -50,7 +50,7 @@ class ICredentialsProvider;
 // Deferred callbacks
 using TDeferredResultCb = std::function<void(google::protobuf::Any*, TPlainStatus status)>;
 
-std::string GetAuthInfo(TDbDriverStatePtr p);
+std::string GetAuthInfo(NThreading::TFuture<std::string> authInfo);
 std::string CreateSDKBuildInfo();
 
 class TGRpcConnectionsImpl
@@ -117,7 +117,8 @@ public:
     NThreading::TFuture<void> CredentialsReadyToWaitFor(
         const TDbDriverStatePtr& dbState,
         const TRpcRequestSettings& requestSettings,
-        const IQueueClientContextPtr& context) const;
+        const IQueueClientContextPtr& context,
+        NThreading::TFuture<std::string>& authInfo) const;
 
     void DeferUntilCredentialsReady(
         const TRpcRequestSettings& requestSettings,
@@ -216,7 +217,7 @@ public:
     }
 
     template<typename TService, typename TCallback>
-    void RunServiceConnectionCallback(
+    static void RunServiceConnectionCallback(
         TCallback& callback,
         TPlainStatus status,
         std::unique_ptr<TServiceConnection<TService>> serviceConnection,
@@ -283,16 +284,17 @@ public:
         TSimpleRpc<TService, TRequest, TResponse> rpc,
         TDbDriverStatePtr dbState,
         const TRpcRequestSettings& requestSettings,
-        std::shared_ptr<IQueueClientContext> context = nullptr)
+        std::shared_ptr<IQueueClientContext> context = nullptr,
+        NThreading::TFuture<std::string> authInfo = {})
     {
         using NYdbGrpc::TGrpcStatus;
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         Y_ABORT_UNLESS(dbState);
 
-        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context); ready.Initialized()) {
+        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context, authInfo); ready.Initialized()) {
             DeferUntilCredentialsReady(requestSettings, context, std::move(ready),
                 [this, requestWrapper = std::move(requestWrapper), userResponseCb = std::move(userResponseCb),
-                 rpc, dbState, requestSettings, context]
+                 rpc, dbState, requestSettings, context, authInfo]
                 (std::optional<TPlainStatus> status) YDB_ASAN_SIZE_ATTRIBUTES mutable {
                     if (status) {
                         userResponseCb(nullptr, std::move(*status));
@@ -304,7 +306,8 @@ public:
                         rpc,
                         std::move(dbState),
                         requestSettings,
-                        std::move(context));
+                        std::move(context),
+                        std::move(authInfo));
                 });
             return;
         }
@@ -319,7 +322,7 @@ public:
             return;
         }
 
-        if (dbState->StatCollector.IsCollecting()) {
+        if (dbState->StatCollector.IsCollecting() && !requestSettings.DiscoveryLongPoll) {
             std::weak_ptr<TDbDriverState> weakState = dbState;
             const auto startTime = TInstant::Now();
             userResponseCb = std::move([cb = std::move(userResponseCb), weakState, startTime](TResponse* response, TPlainStatus status) {
@@ -336,7 +339,7 @@ public:
 
         WithServiceConnection<TService>(
             [this, requestWrapper = std::move(requestWrapper), userResponseCb = std::move(userResponseCb), rpc, 
-             requestSettings, context = std::move(context), dbState]
+             requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)]
                 (TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable -> void {
                     if (!status.Ok()) {
                         context.reset();
@@ -349,7 +352,7 @@ public:
                     TCallMeta meta;
 
                     try {
-                        meta = MakeCallMeta(requestSettings, dbState);
+                        meta = MakeCallMeta(requestSettings, dbState, authInfo);
                     } catch (const TYdbException& e) {
                         context.reset();
                         RunResponseCallback<TResponse>(
@@ -364,7 +367,7 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -394,8 +397,14 @@ public:
 
                                 EnqueueResponse(resp);
                             } else {
-                                dbState->StatCollector.IncReqFailDueTransportError();
-                                dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                const bool pollEnded = longPoll && !grpcStatus.InternalError &&
+                                    (grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
+                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
+                                if (!pollEnded) {
+                                    dbState->StatCollector.IncReqFailDueTransportError();
+                                    dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
                                     std::move(grpcStatus),
@@ -403,8 +412,6 @@ public:
                                     this,
                                     std::move(context),
                                     endpoint.GetEndpoint());
-
-                                dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
 
                                 EnqueueResponse(resp);
                             }
@@ -541,15 +548,16 @@ public:
         TStreamRpc<TService, TRequest, TResponse, NYdbGrpc::TStreamRequestReadProcessor> rpc,
         TDbDriverStatePtr dbState,
         const TRpcRequestSettings& requestSettings,
-        std::shared_ptr<IQueueClientContext> context = nullptr)
+        std::shared_ptr<IQueueClientContext> context = nullptr,
+        NThreading::TFuture<std::string> authInfo = {})
     {
         using NYdbGrpc::TGrpcStatus;
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         using TProcessor = typename NYdbGrpc::IStreamRequestReadProcessor<TResponse>::TPtr;
 
-        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context); ready.Initialized()) {
+        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context, authInfo); ready.Initialized()) {
             DeferUntilCredentialsReady(requestSettings, context, std::move(ready),
-                [this, request, responseCb = std::move(responseCb), rpc, dbState, requestSettings, context]
+                [this, request, responseCb = std::move(responseCb), rpc, dbState, requestSettings, context, authInfo]
                 (std::optional<TPlainStatus> status) YDB_ASAN_SIZE_ATTRIBUTES mutable {
                     if (status) {
                         responseCb(std::move(*status), nullptr);
@@ -561,7 +569,8 @@ public:
                         rpc,
                         std::move(dbState),
                         requestSettings,
-                        std::move(context));
+                        std::move(context),
+                        std::move(authInfo));
                 });
             return;
         }
@@ -577,7 +586,7 @@ public:
         }
 
         WithServiceConnection<TService>(
-            [this, request, responseCb = std::move(responseCb), rpc, requestSettings, context = std::move(context), dbState](TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
+            [this, request, responseCb = std::move(responseCb), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)](TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
                 if (!status.Ok()) {
                     context.reset();
                     RunStreamCallback(responseCb, std::move(status), nullptr, DriverScope_);
@@ -588,7 +597,7 @@ public:
 
                 TCallMeta meta;
                 try {
-                    meta = MakeCallMeta(requestSettings, dbState);
+                    meta = MakeCallMeta(requestSettings, dbState, authInfo);
                 } catch (const TYdbException& e) {
                     context.reset();
                     RunStreamCallback(
@@ -648,15 +657,16 @@ public:
         TStreamRpc<TService, TRequest, TResponse, NYdbGrpc::TStreamRequestReadWriteProcessor> rpc,
         TDbDriverStatePtr dbState,
         const TRpcRequestSettings& requestSettings,
-        std::shared_ptr<IQueueClientContext> context = nullptr)
+        std::shared_ptr<IQueueClientContext> context = nullptr,
+        NThreading::TFuture<std::string> authInfo = {})
     {
         using NYdbGrpc::TGrpcStatus;
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         using TProcessor = typename NYdbGrpc::IStreamRequestReadWriteProcessor<TRequest, TResponse>::TPtr;
 
-        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context); ready.Initialized()) {
+        if (auto ready = CredentialsReadyToWaitFor(dbState, requestSettings, context, authInfo); ready.Initialized()) {
             DeferUntilCredentialsReady(requestSettings, context, std::move(ready),
-                [this, connectedCallback = std::move(connectedCallback), rpc, dbState, requestSettings, context]
+                [this, connectedCallback = std::move(connectedCallback), rpc, dbState, requestSettings, context, authInfo]
                 (std::optional<TPlainStatus> status) YDB_ASAN_SIZE_ATTRIBUTES mutable {
                     if (status) {
                         connectedCallback(std::move(*status), nullptr);
@@ -667,7 +677,8 @@ public:
                         rpc,
                         std::move(dbState),
                         requestSettings,
-                        std::move(context));
+                        std::move(context),
+                        std::move(authInfo));
                 });
             return;
         }
@@ -683,7 +694,7 @@ public:
         }
 
         WithServiceConnection<TService>(
-            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context = std::move(context), dbState]
+            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)]
                 (TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
                     if (!status.Ok()) {
                         context.reset();
@@ -695,7 +706,7 @@ public:
 
                     TCallMeta meta;
                     try {
-                        meta = MakeCallMeta(requestSettings, dbState);
+                        meta = MakeCallMeta(requestSettings, dbState, authInfo);
                     } catch (const TYdbException& e) {
                         context.reset();
                         RunStreamCallback(
@@ -850,7 +861,15 @@ private:
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
                 // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync();
+                auto asyncResult = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
+                if (!asyncResult.first.Initialized()) {
+                    --QueuedRequests_;
+                    dbState->StatCollector.IncReqFailNoEndpoint();
+                    ResponseQueue_->Post([callback = std::move(callback), scope = DriverScope_]() mutable {
+                        RunServiceConnectionCallback<TService>(callback, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), {}, {}, scope);
+                    });
+                    return;
+                }
                 const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
                 asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
@@ -892,7 +911,8 @@ private:
     void StopResponseQueue();
 
 private:
-    TCallMeta MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState) const;
+    TCallMeta MakeCallMeta(const TRpcRequestSettings& requestSettings, const TDbDriverStatePtr& dbState,
+        NThreading::TFuture<std::string> authInfo) const;
 
     std::mutex ExtensionsLock_;
     ::NMonitoring::TMetricRegistry* MetricRegistryPtr_ = nullptr;
@@ -905,6 +925,7 @@ private:
     const TSslCredentials SslCredentials_;
     const std::string DefaultDatabase_;
     std::shared_ptr<ICredentialsProviderFactory> DefaultCredentialsProviderFactory_;
+    const TDuration DiscoveryLongPollTimeout_;
     TDbDriverStateTracker StateTracker_;
     const EDiscoveryMode DefaultDiscoveryMode_;
     const std::int64_t MaxQueuedRequests_;

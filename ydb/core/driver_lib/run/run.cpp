@@ -4,9 +4,10 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/kqp/compile_service/kqp_warmup_compile_actor.h>
-#include <ydb/core/kqp/common/dynamic_function_registry.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
+#include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -90,6 +91,7 @@
 
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/security/login_page.h>
+#include <ydb/core/sys_view/factory.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -162,6 +164,7 @@
 #include <ydb/services/ydb/ydb_object_storage.h>
 #include <ydb/services/tablet/ydb_tablet.h>
 #include <ydb/services/view/grpc_service.h>
+#include <ydb/services/workload_manager/gateway_internal.h>
 
 #if defined(YDB_EMBEDDED_NBS_ENABLED)
 #include <ydb/services/nbs/classic_grpc_service_factory.h>
@@ -180,7 +183,6 @@
 #include <library/cpp/json/json_reader.h>
 
 #include <ydb/core/util/sig.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -192,9 +194,13 @@
 #include <ydb/library/signal_backtrace/signal_backtrace.h>
 #endif
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
+
+#include <arrow/memory_pool.h>
 
 #include <util/charset/wide.h>
 #include <util/folder/dirut.h>
+#include <util/generic/hash_set.h>
 #include <util/system/file.h>
 #include <util/system/getpid.h>
 #include <util/system/hostname.h>
@@ -219,35 +225,87 @@ void FillGrpcSslDataFromClientCertificateAuthorization(
     sslData.ClientCertificateRequired = clientCertificateAuthorization.GetClientCertificateRequired();
 }
 
-void StopGRpcServers(std::weak_ptr<TGRpcServersWrapper> grpcServersWrapper, bool isDisabled = false) {
+template <typename TFunc>
+void ForEachGRpcServer(TGRpcServersWrapper& wrapper, TFunc&& func) {
+    for (auto* servers : {&wrapper.Servers, &wrapper.RetiredServers}) {
+        for (auto& [_, server] : *servers) {
+            if (server) {
+                func(*server);
+            }
+        }
+    }
+}
+
+// Disables TGRpcServersManager and stops accepting new requests.
+// Completion queues keep polling, so actors can still reply to in-flight requests.
+void StopAcceptingGRpcRequests(std::weak_ptr<TGRpcServersWrapper> grpcServersWrapper) {
+    auto wrapper = grpcServersWrapper.lock();
+    if (!wrapper || wrapper->IsDisabled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    TGuard<TMutex> guard = wrapper->Guard();
+    ForEachGRpcServer(*wrapper, [](NYdbGrpc::TGRpcServer& server) { server.StopAcceptingRequests(); });
+}
+
+void StopGRpcServers(std::weak_ptr<TGRpcServersWrapper> grpcServersWrapper) {
     auto wrapper = grpcServersWrapper.lock();
     if (!wrapper) {
         return;
     }
 
-    if (wrapper->IsDisabled.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    if (isDisabled) {
-        wrapper->IsDisabled.store(true, std::memory_order_release);
-    }
-
     TGuard<TMutex> guard = wrapper->Guard();
-    for (auto& [_, server] : wrapper->Servers) {
-        if (!server) {
-            continue;
-        }
-        server->Stop();
-    }
+    ForEachGRpcServer(*wrapper, [](NYdbGrpc::TGRpcServer& server) { server.Stop(); });
 
     // Do not destroy TGRpcServer objects here.
-    // KikimrStop() calls StopGRpcServers() before ActorSystem->Stop(), so destroying the
+    // KikimrStop() calls StopGRpcServers() before ActorSystem->Cleanup(), so destroying the
     // servers here would leave dangling TServer* pointers in any
     // TGRpcStreamingRequest objects that are still alive when the actor system
     // destroys their holding actors. The servers are destroyed later when
     // GRpcServersWrapper (a shared_ptr member of TKikimrRunner) is released in
     // ~TKikimrRunner(), which runs after ActorSystem.Destroy().
+}
+
+// Destroys retired servers that no request context references anymore.
+// Their completion queues keep polling until then, so stop them first.
+void ReleaseDrainedServers(TGRpcServers& retired) {
+    for (auto it = retired.begin(); it != retired.end();) {
+        if (it->second && it->second->RequestsInProgress()) {
+            ++it;
+            continue;
+        }
+        if (it->second) {
+            it->second->Stop();
+        }
+        it = retired.erase(it);
+    }
+}
+
+// Prepare the wrapper for a new generation of servers created by
+// TGRpcServersManager::Start(). The servers being replaced were stopped (or, on
+// the very first start, never started), but actors may still hold request
+// contexts referencing them, so they must not be destroyed while any request is
+// still registered. Servers without registered requests are destroyed right
+// away; the rest are moved to RetiredServers and stay there until they drain
+// (checked periodically and on the next restart) or the wrapper is destroyed in ~TKikimrRunner().
+void RetireReplacedServers(TGRpcServersWrapper& wrapper) {
+    auto drained = [](const TAutoPtr<NYdbGrpc::TGRpcServer>& server) {
+        return !server || server->RequestsInProgress() == 0;
+    };
+
+    auto& servers = wrapper.Servers;
+    for (auto it = servers.begin(); it != servers.end();) {
+        it = drained(it->second) ? servers.erase(it) : std::next(it);
+    }
+
+    auto& retired = wrapper.RetiredServers;
+    ReleaseDrainedServers(retired);
+
+    for (auto& [name, server] : servers) {
+        // TAutoPtr "copies" transfer ownership, so move the server explicitly
+        retired.emplace_back(name, TAutoPtr<NYdbGrpc::TGRpcServer>(server.Release()));
+    }
+    servers.clear();
 }
 
 } // anonymous namespace
@@ -257,7 +315,8 @@ class TGRpcServersManager : public TActorBootstrapped<TGRpcServersManager> {
     TIntrusivePtr<NMemory::IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
     bool Started = false;
     bool StopScheduled = false;
-    bool WaitingForDisconnectRequest = false;
+    bool RetiredServersCheckScheduled = false;
+    THashSet<TActorId> DisconnectRequests;
     TDuration WarmupTimeout = TDuration::Zero();
     bool WarmupReceived = false;
 
@@ -308,12 +367,12 @@ public:
         }
     }
 
-    void HandleDisconnectRequestStarted() {
-        WaitingForDisconnectRequest = true;
+    void Handle(TEvGRpcServersManager::TEvDisconnectRequestStarted::TPtr& ev) {
+        DisconnectRequests.insert(ev->Sender);
     }
 
-    void HandleDisconnectRequestFinished() {
-        WaitingForDisconnectRequest = false;
+    void Handle(TEvGRpcServersManager::TEvDisconnectRequestFinished::TPtr& ev) {
+        DisconnectRequests.erase(ev->Sender);
         CheckAndExecuteStop();
     }
 
@@ -332,19 +391,18 @@ public:
     }
 
     void CheckAndExecuteStop() {
-        if (StopScheduled && !WaitingForDisconnectRequest) {
+        if (StopScheduled && DisconnectRequests.empty()) {
             StopScheduled = false;
             Stop();
         }
     }
 
     void Start() {
+        StopScheduled = false;
         if (Started) {
             return;
         }
         Started = true;
-        StopScheduled = false;
-        WaitingForDisconnectRequest = false;
         auto wrapper = GRpcServersWrapper.lock();
         if (!wrapper) {
             return;
@@ -353,6 +411,7 @@ public:
             return;
         }
         TGuard<TMutex> guard = wrapper->Guard();
+        RetireReplacedServers(*wrapper);
         wrapper->Servers = wrapper->GrpcServersFactory();
         for (auto& [name, server] : wrapper->Servers) {
             if (!server) {
@@ -390,7 +449,40 @@ public:
             return;
         }
         Started = false;
-        StopGRpcServers(GRpcServersWrapper);
+        auto wrapper = GRpcServersWrapper.lock();
+        if (!wrapper || wrapper->IsDisabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        TGuard<TMutex> guard = wrapper->Guard();
+        for (auto& [name, server] : wrapper->Servers) {
+            if (server) {
+                // Requests still in flight must be able to finish their grpc calls on this server
+                server->StopAcceptingRequests();
+            }
+            wrapper->RetiredServers.emplace_back(name, TAutoPtr<NYdbGrpc::TGRpcServer>(server.Release()));
+        }
+        wrapper->Servers.clear();
+        ScheduleRetiredServersCheck();
+    }
+
+    void ScheduleRetiredServersCheck() {
+        if (!RetiredServersCheckScheduled) {
+            RetiredServersCheckScheduled = true;
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        }
+    }
+
+    void HandleRetiredServersCheck() {
+        RetiredServersCheckScheduled = false;
+        auto wrapper = GRpcServersWrapper.lock();
+        if (!wrapper || wrapper->IsDisabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        TGuard<TMutex> guard = wrapper->Guard();
+        ReleaseDrainedServers(wrapper->RetiredServers);
+        if (!wrapper->RetiredServers.empty()) {
+            ScheduleRetiredServersCheck();
+        }
     }
 
     void HandleStop(TEvStop::TPtr ev) {
@@ -402,10 +494,11 @@ public:
     STRICT_STFUNC(StateFunc,
         hFunc(TEvNodeWardenStorageConfig, Handle)
         hFunc(TEvStop, HandleStop)
-        cFunc(TEvGRpcServersManager::EvDisconnectRequestStarted, HandleDisconnectRequestStarted)
-        cFunc(TEvGRpcServersManager::EvDisconnectRequestFinished, HandleDisconnectRequestFinished)
+        hFunc(TEvGRpcServersManager::TEvDisconnectRequestStarted, Handle)
+        hFunc(TEvGRpcServersManager::TEvDisconnectRequestFinished, Handle)
         hFunc(NKqp::TEvKqpWarmupComplete, HandleWarmupComplete)
         cFunc(EvWarmupTimeout, HandleWarmupTimeout)
+        cFunc(TEvents::TSystem::Wakeup, HandleRetiredServersCheck)
         cFunc(TEvents::TSystem::PoisonPill, PassAway)
     )
 };
@@ -1495,13 +1588,18 @@ void TKikimrRunner::InitializeAllocator(const TKikimrRunConfig& runConfig) {
         NMalloc::MallocInfo().SetParam(a.first.c_str(), a.second.c_str());
     }
 
-    if (allocConfig.GetEnableDefaultAllocator()) {
-#if defined(ALLOW_DEFAULT_ALLOCATOR)
-        NKikimr::UseDefaultAllocator();
-#endif
-        NKikimr::UseDefaultArrowAllocator();
+    const bool useQuotedArrowPool = allocConfig.GetEnableArrowQuotedAllocator();
+    if (useQuotedArrowPool) {
+        NKikimr::SetArrowAllocator(NMiniKQL::GetQuotedArrowMemoryPool());
     }
-
+#if defined(ALLOW_DEFAULT_ALLOCATOR)
+    if (allocConfig.GetEnableDefaultAllocator()) {
+        if (!useQuotedArrowPool) {
+            NKikimr::SetArrowAllocator(arrow::default_memory_pool());
+        }
+        NKikimr::UseDefaultAllocator();
+    }
+#endif
 }
 
 void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
@@ -1532,7 +1630,7 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
 
     const auto& pathMapping = runConfig.AppConfig.GetResourcePathPrefixMapping();
     if (pathMapping.RulesSize()) {
-        AppData->PathNormalizer = std::make_shared<NPathAliasing::TPathNormalizer>(pathMapping);
+        AppData->SetPathNormalizer(std::make_shared<NPathAliasing::TPathNormalizer>(pathMapping, Counters));
     }
     AppData->DataShardExportFactory = ModuleFactories ? ModuleFactories->DataShardExportFactory.get() : nullptr;
     AppData->SqsEventsWriterFactory = ModuleFactories ? ModuleFactories->SqsEventsWriterFactory.get() : nullptr;
@@ -1544,6 +1642,15 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     AppData->PersQueueGetReadSessionsInfoWorkerFactory = ModuleFactories ? ModuleFactories->PQReadSessionsInfoWorkerFactory.get() : nullptr;
     AppData->IoContextFactory = ModuleFactories ? ModuleFactories->IoContextFactory.get() : nullptr;
     AppData->SchemeOperationFactory = ModuleFactories ? ModuleFactories->SchemeOperationFactory.get() : nullptr;
+    // TODO: Remove this backward-compatible initialization once all applications
+    // explicitly configure their system-view scan factory.
+    if (!ModuleFactories) {
+        ModuleFactories = std::make_shared<TModuleFactories>();
+    }
+    if (!ModuleFactories->SystemViewScanFactory) {
+        ModuleFactories->SystemViewScanFactory.reset(NSysView::CreateSystemViewScanFactory());
+    }
+    AppData->SystemViewScanFactory = ModuleFactories->SystemViewScanFactory.get();
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories && ModuleFactories->TransferWriterFactory
@@ -1805,7 +1912,6 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->Format = NLog::TSettings::PLAIN_SHORT_FORMAT;
     } else if (logConfig.GetFormat() == "json") {
         LogSettings->Format = NLog::TSettings::JSON_FORMAT;
-        NKikimr::NStLog::OutputLogJson = true;
     } else {
         Y_ABORT("Unknown log format: \"%s\"", logConfig.GetFormat().data());
     }
@@ -1822,11 +1928,10 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
 
-    if (LogSettings->Format == NLog::TSettings::JSON_FORMAT) {
-        TString fullHostName = HostName();
-        size_t firstDot = fullHostName.find_first_of('.');
-        LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
-    }
+    // Configure short host name in all log formats
+    TString fullHostName = HostName();
+    size_t firstDot = fullHostName.find_first_of('.');
+    LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
@@ -2129,6 +2234,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TPersQueueClusterTrackerInitializer(runConfig));
     }
 
+    sil->AddServiceInitializer(new TWriteSessionsQuoterInitializer(runConfig));
     sil->AddServiceInitializer(new TTopicDeferredPublishRegistryInitializer(runConfig));
 
     if (serviceMask.EnablePersQueueDirectReadCache) {
@@ -2198,8 +2304,11 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     sil->AddServiceInitializer(new TMemoryControllerInitializer(runConfig, ProcessMemoryInfoProvider));
 
+    auto workloadManagerGateway = std::make_shared<NWorkloadManager::NPrivate::TWorkloadManagerGateway>();
+    AppData->WorkloadManagerGateway = workloadManagerGateway;
+
     if (serviceMask.EnableWorkloadManagerService) {
-        sil->AddServiceInitializer(new TWorkloadManagerServiceInitializer(runConfig));
+        sil->AddServiceInitializer(new TWorkloadManagerServiceInitializer(runConfig, workloadManagerGateway));
     }
 
     if (serviceMask.EnableKqp) {
@@ -2484,7 +2593,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     // stop processing grpc requests/response - we must stop feeding ActorSystem
     if (GRpcServersManager) {
-        StopGRpcServers(GRpcServersWrapper, true);
+        StopAcceptingGRpcRequests(GRpcServersWrapper);
     }
 
     if (YqSharedResources) {
@@ -2493,6 +2602,12 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     if (ActorSystem) {
         ActorSystem->Stop();
+    }
+
+    // Actors may reply to in-flight requests until the actor system stops;
+    // grpc threads must stop before ActorSystem->Cleanup() destroys mailboxes they send to.
+    if (GRpcServersManager) {
+        StopGRpcServers(GRpcServersWrapper);
     }
 
     if (ModuleFactories) {

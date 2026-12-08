@@ -82,6 +82,12 @@ struct TBalancerUpdate {
     absl::flat_hash_map<ui32, TVector<ui32>> ChildPartitionIds;
     ui32 NextPartitionId = 0;
     ui32 ReceiveAttemptIdPeriodMs = 0;
+    TString Path;
+    TString Database;
+    TMaybe<NKikimrPQ::TMirrorPartitionConfig> MirrorFrom;
+    absl::flat_hash_map<TString, bool> ReplicateOffsets;
+    absl::flat_hash_map<ui32, NKikimrPQ::ETopicPartitionStatus> PartitionStatuses;
+    TMaybe<ui64> ReplicatedConfigVersion;
 };
 
 inline ui32 NextBalancerVersion() {
@@ -100,7 +106,7 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
     record.SetPathId(1);
     record.SetVersion(params.Version);
     record.SetTopicName(params.Topic);
-    record.SetPath("/Root/" + params.Topic);
+    record.SetPath(params.Path ? params.Path : "/Root/" + params.Topic);
     record.SetSchemeShardId(params.SsId);
     if (params.NextPartitionId) {
         record.SetNextPartitionId(params.NextPartitionId);
@@ -113,6 +119,9 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
         part->SetGroup(p.second.second);
         part->SetTabletId(p.second.first);
         part->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        if (auto it = params.PartitionStatuses.find(p.first); it != params.PartitionStatuses.end()) {
+            part->SetStatus(it->second);
+        }
         if (auto it = params.ParentPartitionIds.find(p.first); it != params.ParentPartitionIds.end()) {
             for (auto parent : it->second) {
                 part->AddParentPartitionIds(parent);
@@ -126,7 +135,7 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
 
         tabletIds.insert(p.second.first);
         auto* pp = record.MutableTabletConfig()->AddPartitions();
-        pp->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        pp->SetStatus(part->GetStatus());
     }
     for (auto tabletId : params.ExtraTablets) {
         tabletIds.insert(tabletId);
@@ -144,6 +153,15 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
         strategy->SetMinPartitionCount(1);
         strategy->SetMaxPartitionCount(params.MaxPartitionCount);
     }
+    if (params.Database) {
+        record.MutableTabletConfig()->SetYdbDatabasePath(params.Database);
+    }
+    if (params.ReplicatedConfigVersion) {
+        record.MutableTabletConfig()->SetReplicatedConfigVersion(*params.ReplicatedConfigVersion);
+    }
+    if (params.MirrorFrom) {
+        record.MutableTabletConfig()->MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(*params.MirrorFrom);
+    }
 
     if (params.Consumers.empty()) {
         record.MutableTabletConfig()->AddConsumers()->SetName("client");
@@ -155,6 +173,12 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
             if (params.ReceiveAttemptIdPeriodMs) {
                 consumer->SetReadRequestAttemptIdPeriodMs(params.ReceiveAttemptIdPeriodMs);
             }
+        }
+    }
+
+    for (auto& consumer : *record.MutableTabletConfig()->MutableConsumers()) {
+        if (auto it = params.ReplicateOffsets.find(consumer.GetName()); it != params.ReplicateOffsets.end()) {
+            consumer.SetReplicateOffsets(it->second);
         }
     }
 

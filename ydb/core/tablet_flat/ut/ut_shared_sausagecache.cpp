@@ -6,6 +6,7 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
+#include <ydb/library/testlib/helpers.h>
 
 namespace NKikimr::NSharedCache {
 
@@ -250,11 +251,12 @@ void RestartAndClearCache(TMyEnvBase& env, ui64 memoryLimit = Max<ui64>()) {
 }
 
 void SetupSharedCache(TMyEnvBase& env, ui64 limit = 8_MB, bool resetMemoryLimit = false,
-        ui64 inMemoryInFlyLimit = 0) {
+        ui64 inMemoryInFlyLimit = 0, double tryKeepInMemoryMaxRatio = 1.0) {
     auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
 
     auto config = request->Record.MutableConfig()->MutableSharedCacheConfig();
     config->SetMemoryLimit(limit);
+    config->SetTryKeepInMemoryMaxRatio(tryKeepInMemoryMaxRatio);
     if (inMemoryInFlyLimit) {
         config->SetInMemoryInFlyLimit(inMemoryInFlyLimit);
     }
@@ -284,6 +286,21 @@ void WaitInFlyDrain(TMyEnvBase& env, THolder<TSharedPageCacheCounters>& counters
         WakeupSharedCache(env);
     }
 
+    UNIT_ASSERT_VALUES_EQUAL(counters->LoadInFlyPages->Val(), 0);
+}
+
+void CheckNoIdlePageFetches(TMyEnvBase& env, THolder<TSharedPageCacheCounters>& counters) {
+    WaitInFlyDrain(env, counters);
+    UNIT_ASSERT_GT(counters->TargetInMemoryBytes->Val(), counters->ActiveInMemoryBytes->Val());
+
+    ui64 fetchedPages = 0;
+    auto observer = env->AddObserver<NBlockIO::TEvFetch>([&](const auto& ev) {
+        fetchedPages += ev->Get()->Pages.size();
+    });
+    for (ui32 i = 0; i < 10; ++i) {
+        WakeupSharedCache(env);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(fetchedPages, 0);
     UNIT_ASSERT_VALUES_EQUAL(counters->LoadInFlyPages->Val(), 0);
 }
 
@@ -1621,8 +1638,8 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TinyInFlyLimit) {
     UNIT_ASSERT_VALUES_EQUAL(counters->CacheMissInMemoryPages->Val(), 0);
 }
 
-Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TableLargerThanMemory) {
-    // A TryKeepInMemory table larger than the cache: load what fits, park the rest.
+Y_UNIT_TEST_TWIN(TryKeepInMemoryMode_BTreeIndex_V2_TableLargerThanMemory, LimitedRatio) {
+    // A TryKeepInMemory table larger than its tier: load what fits, park the rest.
     TMyEnvBase env;
     env->SetLogPriority(NKikimrServices::TABLET_SAUSAGECACHE, NActors::NLog::PRI_TRACE);
     env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_TRACE);
@@ -1632,10 +1649,12 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TableLargerThanMemory) {
     env->GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
     env->GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndexV2(true);
     env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
-    SetupSharedCache(env, 2_MB, true);
+    const ui64 cacheLimit = LimitedRatio ? 32_MB : 2_MB;
+    // With a ratio cap the table fits the overall cache, but only 2 MiB is available to its tier.
+    SetupSharedCache(env, cacheLimit, true, 0, LimitedRatio ? 0.0625 : 1.0);
 
     env.SendSync(new NFake::TEvExecute{ new TTxInitSchema(TableId, true) });
-    // write 200 rows, each ~100KB (~20MB), ~10x the shared cache limit
+    // write 200 rows, each ~100KB (~20MB), ~10x the in-memory tier limit
     for (i64 key = 0; key < 200; ++key) {
         TString value(size_t(100 * 1024), char('a' + key % 26));
         env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(TableId, key, std::move(value)) });
@@ -1647,8 +1666,8 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TableLargerThanMemory) {
 
     LogCounters(counters);
 
-    // The shared cache must not grow past its limit.
-    UNIT_ASSERT_LT(counters->ActiveBytes->Val(), static_cast<i64>(2_MB));
+    // The shared cache and its in-memory tier must stay within their respective limits.
+    UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(cacheLimit));
     UNIT_ASSERT_LT(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB));
     UNIT_ASSERT_GT(counters->TargetInMemoryBytes->Val(), static_cast<i64>(0_MB));
 
@@ -1656,15 +1675,57 @@ Y_UNIT_TEST(TryKeepInMemoryMode_BTreeIndex_V2_TableLargerThanMemory) {
     TRetriedCounters retried;
     for (i64 key = 199; key >= 0; --key) {
         DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
+        UNIT_ASSERT_LE(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB));
     }
 
     UNIT_ASSERT_VALUES_EQUAL(retried.at(0), 200);
     UNIT_ASSERT(retried.size() <= 10);
+    CheckNoIdlePageFetches(env, counters);
 }
 
-Y_UNIT_TEST(TryKeepInMemoryMode_TableLargerThanMemory) {
+Y_UNIT_TEST_TWIN(TryKeepInMemoryMode_TableLargerThanMemory, LimitedRatio) {
     // The same oversized case without the V2 index: the reload/reload-evict hazard lives in the
     // target-versus-capacity pair, so it is not V2 specific.
+    TMyEnvBase env;
+    env->SetLogPriority(NKikimrServices::TABLET_SAUSAGECACHE, NActors::NLog::PRI_TRACE);
+    env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_TRACE);
+    env->SetLogPriority(NKikimrServices::TX_DATASHARD, NActors::NLog::PRI_TRACE);
+    auto counters = GetSharedPageCounters(env);
+
+    env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
+    const ui64 cacheLimit = LimitedRatio ? 32_MB : 2_MB;
+    SetupSharedCache(env, cacheLimit, true, 0, LimitedRatio ? 0.0625 : 1.0);
+
+    env.SendSync(new NFake::TEvExecute{ new TTxInitSchema(TableId, true) });
+    // write 200 rows, each ~100KB (~20MB), ~10x the in-memory tier limit
+    for (i64 key = 0; key < 200; ++key) {
+        TString value(size_t(100 * 1024), char('a' + key % 26));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(TableId, key, std::move(value)) });
+    }
+    env.SendSync(new NFake::TEvCompact(TableId));
+    env.WaitFor<NFake::TEvCompacted>();
+
+    // The shared cache and its in-memory tier must stay within their respective limits.
+    UNIT_ASSERT_LE(counters->ActiveBytes->Val(), static_cast<i64>(cacheLimit));
+    UNIT_ASSERT_LT(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB));
+    UNIT_ASSERT_GT(counters->TargetInMemoryBytes->Val(), static_cast<i64>(0_MB));
+
+    // Reads must still work: the part is much larger than the cache, so retries are expected.
+    TRetriedCounters retried;
+    for (i64 key = 199; key >= 0; --key) {
+        DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
+        UNIT_ASSERT_LE(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB));
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(retried.at(0), 200);
+    UNIT_ASSERT(retried.size() <= 10);
+    CheckNoIdlePageFetches(env, counters);
+}
+
+Y_UNIT_TEST(TryKeepInMemoryMode_ReloadEvictedPage_Touched) {
+    // Regression: reloading a touched page into a full in-memory tier must not keep evicting partners.
+    // Precondition: the table is larger than the in-memory tier, so the tier stays full.
+    // Detector: no new evictions while the workload only re-reads already resident pages.
     TMyEnvBase env;
     env->SetLogPriority(NKikimrServices::TABLET_SAUSAGECACHE, NActors::NLog::PRI_TRACE);
     env->SetLogPriority(NKikimrServices::TABLET_EXECUTOR, NActors::NLog::PRI_TRACE);
@@ -1683,19 +1744,44 @@ Y_UNIT_TEST(TryKeepInMemoryMode_TableLargerThanMemory) {
     env.SendSync(new NFake::TEvCompact(TableId));
     env.WaitFor<NFake::TEvCompacted>();
 
-    // The shared cache must not grow past its limit.
-    UNIT_ASSERT_LT(counters->ActiveBytes->Val(), static_cast<i64>(2_MB));
-    UNIT_ASSERT_LT(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB));
+    // The in-memory tier is full: target in-memory reserved exceeds the cache capacity.
     UNIT_ASSERT_GT(counters->TargetInMemoryBytes->Val(), static_cast<i64>(0_MB));
+    UNIT_ASSERT_GE(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(2_MB - 1_MB / 2));
+    LogCounters(counters);
 
-    // Reads must still work: the part is much larger than the cache, so retries are expected.
+    // A scan over the table: the first pass populates and exercises the in-memory tier, retries
+    // are expected because a part larger than the cache cannot be fully resident.
     TRetriedCounters retried;
     for (i64 key = 199; key >= 0; --key) {
         DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
     }
-
+    LogCounters(counters);
     UNIT_ASSERT_VALUES_EQUAL(retried.at(0), 200);
-    UNIT_ASSERT(retried.size() <= 10);
+
+    // Repeated scans must not turn into runaway eviction churn (the table is ~10x the cache).
+    const i64 evictOpsAfterLoad = counters->S3FIFOEvictOps->Val();
+    for (ui32 round = 0; round < 20; ++round) {
+        retried = {};
+        for (i64 key = 199; key >= 0; --key) {
+            DoReadRows(env, new TTxReadRows(TableId, key, retried), true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(retried.at(0), 200);
+        // Each WakeupSharedCache forces a ProcessGCList pass.
+        WakeupSharedCache(env);
+    }
+    LogCounters(counters);
+
+    // Measured steady state is ~1 eviction per reloaded page (~200 per round); allow 3x margin.
+    const i64 evictOpsGrowth = counters->S3FIFOEvictOps->Val() - evictOpsAfterLoad;
+    UNIT_ASSERT_LE(evictOpsGrowth, static_cast<i64>(20 * 200 * 3));
+    UNIT_ASSERT_LE(counters->EvictedPages->Val(), static_cast<i64>(10000));
+
+    // GC passes alone, with no new reads, must not keep evicting: the guard refuses the reload.
+    const i64 evictOpsBeforeIdle = counters->S3FIFOEvictOps->Val();
+    for (ui32 i = 0; i < 10; ++i) {
+        WakeupSharedCache(env);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(counters->S3FIFOEvictOps->Val(), evictOpsBeforeIdle);
 }
 
 Y_UNIT_TEST(TryKeepInMemoryMode_Enabling) {
@@ -1974,7 +2060,9 @@ Y_UNIT_TEST(TryKeepInMemoryMode_AfterCompaction) {
         }
     });
 
-    env.SendSync(new NFake::TEvExecute{ new TTxInitSchema(TableId, true, 2) });
+    auto* firstSchema = new TTxInitSchema(TableId, true, 2);
+    firstSchema->CompactionPolicy->InMemForceSizeToSnapshot = Max<ui64>();
+    env.SendSync(new NFake::TEvExecute{ firstSchema });
     // write 100 rows, each ~100KB (~10MB)
     for (i64 key = 0; key < 100; ++key) {
         TString value(size_t(100 * 1024), char('a' + key % 26));
@@ -2005,7 +2093,11 @@ Y_UNIT_TEST(TryKeepInMemoryMode_AfterCompaction) {
     UNIT_ASSERT_DOUBLES_EQUAL(counters->ActiveInMemoryBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
 
     // make second table to try to preempt first table from cache
-    env.SendSync(new NFake::TEvExecute{ new TTxInitSchema(Table2Id, false, 3) });
+    auto* secondSchema = new TTxInitSchema(Table2Id, false, 3);
+    // Preserve the first part's payload size independently of memtable arena capacity
+    secondSchema->CompactionPolicy->InMemForceSizeToSnapshot = Max<ui64>();
+    secondSchema->CompactionPolicy->InMemForceStepsToSnapshot = (16_MB + 200_KB - 1) / 200_KB;
+    env.SendSync(new NFake::TEvExecute{ secondSchema });
     // write 100 rows, each ~200KB (~20MB)
     for (i64 key = 0; key < 100; ++key) {
         TString value(size_t(200 * 1024), char('a' + key % 26));

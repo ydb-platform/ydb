@@ -7,6 +7,7 @@ class TCallable;
 class TKqpComputeContextBase;
 struct TComputationNodeFactoryContext;
 
-IComputationNode* WrapKqpStreamingAggregation(TCallable& callable, const TComputationNodeFactoryContext& ctx, const TKqpComputeContextBase& computeCtx);
+IComputationNode* WrapKqpStreamingAggregation(
+    TCallable& callable, const TComputationNodeFactoryContext& ctx, const TKqpComputeContextBase& computeCtx);
 
-} // namespace NKikimr::NMiniKQL
+}   // namespace NKikimr::NMiniKQL

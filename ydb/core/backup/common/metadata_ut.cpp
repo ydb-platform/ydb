@@ -1,8 +1,283 @@
 #include "metadata.h"
+#include <util/string/builder.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NBackup {
+
+Y_UNIT_TEST_SUITE(BackupMetadataTest) {
+    Y_UNIT_TEST(SourceDatabase) {
+        TMetadata metadata;
+        UNIT_ASSERT(TMetadata::Deserialize(metadata.Serialize()).GetSourceDatabase().empty());
+        UNIT_ASSERT(TMetadata::Deserialize(R"({"version": 1})").GetSourceDatabase().empty());
+        metadata.SetSourceDatabase("/Root/tenant/database");
+        UNIT_ASSERT_VALUES_EQUAL(TMetadata::Deserialize(metadata.Serialize()).GetSourceDatabase(), "/Root/tenant/database");
+    }
+
+    Y_UNIT_TEST(AsyncReplicationFeeds) {
+        {
+            TMetadata metadata;
+            UNIT_ASSERT(!TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds());
+            UNIT_ASSERT(!TMetadata::Deserialize(R"({"version": 1})").GetAsyncReplicationFeeds());
+        }
+        {
+            TMetadata metadata;
+            metadata.MarkAsyncReplicationFeedsKnown();
+            const auto feeds = TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds();
+            UNIT_ASSERT(feeds);
+            UNIT_ASSERT(feeds->empty());
+        }
+        {
+            TMetadata metadata;
+            metadata.AddAsyncReplicationFeed({.Name = "stream-0cf0a4b1", .CreateStep = 100, .CreateTxId = 7});
+            metadata.AddAsyncReplicationFeed({.Name = "stream-7f3ad200", .CreateStep = 200, .CreateTxId = 9});
+            const auto feeds = TMetadata::Deserialize(metadata.Serialize()).GetAsyncReplicationFeeds();
+            UNIT_ASSERT(feeds);
+            UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "stream-0cf0a4b1");
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].CreateStep, 100);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].CreateTxId, 7);
+            UNIT_ASSERT_VALUES_EQUAL((*feeds)[1].Name, "stream-7f3ad200");
+        }
+        UNIT_ASSERT(TMetadata::Deserialize(
+            R"({"version": 1, "async_replication_feeds": [{"name": "s", "created_at": [1, 2]}], "future_key": 7})")
+            .GetAsyncReplicationFeeds());
+        UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(R"({"version": 1, "async_replication_feeds": null})"), yexception);
+        UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(R"({"version": 1, "async_replication_feeds": ["s"]})"), yexception);
+    }
+
+    Y_UNIT_TEST(IndexAsyncReplicationFeeds) {
+        TMetadata metadata;
+        metadata.AddIndex({.ExportPrefix = "a/indexImplTable", .ImplTablePrefix = "a/indexImplTable", .AsyncReplicationFeeds = {}});
+        metadata.AddIndex({
+            .ExportPrefix = "b/indexImplTable",
+            .ImplTablePrefix = "b/indexImplTable",
+            .AsyncReplicationFeeds = std::vector<TAsyncReplicationFeedMetadata>{},
+        });
+        metadata.AddIndex({
+            .ExportPrefix = "c/indexImplTable",
+            .ImplTablePrefix = "c/indexImplTable",
+            .AsyncReplicationFeeds = std::vector<TAsyncReplicationFeedMetadata>{{.Name = "f", .CreateStep = 3, .CreateTxId = 4}},
+        });
+        const auto indexes = TMetadata::Deserialize(metadata.Serialize()).GetIndexes();
+        UNIT_ASSERT(indexes);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), 3);
+        UNIT_ASSERT(!(*indexes)[0].AsyncReplicationFeeds);
+        UNIT_ASSERT((*indexes)[1].AsyncReplicationFeeds);
+        UNIT_ASSERT((*indexes)[1].AsyncReplicationFeeds->empty());
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->at(0).Name, "f");
+        UNIT_ASSERT_VALUES_EQUAL((*indexes)[2].AsyncReplicationFeeds->at(0).CreateTxId, 4);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
+    Y_UNIT_TEST(RoundTrip) {
+        const TTableChecksum checksum{
+            .Count = Max<ui64>(),
+            .Hash = TString(16, 'F'),
+            .Algorithm = "CityHash64",
+        };
+        TMetadata metadata;
+        metadata.SetRateLimiterResources(
+            { { .ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "resource" } });
+        metadata.SetSemaphores({ { .ExportPrefix = "semaphores/001", .Name = "semaphore" } });
+        const auto encoded = TMetadata::WithTableChecksum(metadata.Serialize(), checksum);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(encoded, &json));
+        UNIT_ASSERT(json.Has("table_checksum"));
+        UNIT_ASSERT_VALUES_EQUAL(json["table_checksum"]["version"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["table_checksum"]["algorithm"].GetStringSafe(), "CityHash64");
+        const auto decoded = TMetadata::Deserialize(encoded, true);
+        UNIT_ASSERT(decoded.GetTableChecksum());
+        UNIT_ASSERT(*decoded.GetTableChecksum() == checksum);
+        const auto roundTrip = TMetadata::Deserialize(decoded.Serialize(), true);
+        UNIT_ASSERT(roundTrip.GetTableChecksum() == decoded.GetTableChecksum());
+        UNIT_ASSERT(roundTrip.GetRateLimiterResources().has_value());
+        UNIT_ASSERT_VALUES_EQUAL(
+            roundTrip.GetRateLimiterResources()->front().ResourcePath, "resource");
+        UNIT_ASSERT(roundTrip.GetSemaphores().has_value());
+        UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetSemaphores()->front().Name, "semaphore");
+        UNIT_ASSERT(!TMetadata::Deserialize(encoded).GetTableChecksum());
+    }
+
+    Y_UNIT_TEST(ChecksumErrorRoundTrip) {
+        const TTableChecksum checksum{
+            .Error = TTableChecksum::TError{
+                .Code = "SOURCE_SCHEMA_CHANGED",
+                .Message = "Source schema changed after the backup copy was created",
+            },
+        };
+        const auto encoded = TMetadata::WithTableChecksum(R"({"version":1})", checksum);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(encoded, &json));
+        UNIT_ASSERT(!json["table_checksum"].Has("count"));
+        UNIT_ASSERT(!json["table_checksum"].Has("hash"));
+        const auto decoded = TMetadata::Deserialize(encoded, true);
+        UNIT_ASSERT(decoded.GetTableChecksum().has_value());
+        UNIT_ASSERT(*decoded.GetTableChecksum() == checksum);
+        UNIT_ASSERT(
+            TMetadata::Deserialize(decoded.Serialize(), true).GetTableChecksum()
+            == decoded.GetTableChecksum());
+        UNIT_ASSERT(!TMetadata::Deserialize(encoded).GetTableChecksum().has_value());
+        UNIT_ASSERT_STRING_CONTAINS(checksum.ToString(), "SOURCE_SCHEMA_CHANGED");
+    }
+
+    Y_UNIT_TEST(WideHashRoundTrip) {
+        const TTableChecksum checksums[] = {
+            { .Count = 1, .Hash = TString(32, 'F'), .Algorithm = "CityHash128" },
+            { .Count = 1, .Hash = TString(64, 'F'), .Algorithm = "Sha256" },
+        };
+        for (const auto& checksum : checksums) {
+            const auto json = TMetadata::WithTableChecksum(R"({"version":1})", checksum);
+            const auto decoded = TMetadata::Deserialize(json, true);
+            UNIT_ASSERT(decoded.GetTableChecksum().has_value());
+            UNIT_ASSERT(*decoded.GetTableChecksum() == checksum);
+            UNIT_ASSERT(
+                TMetadata::Deserialize(decoded.Serialize(), true).GetTableChecksum()
+                == decoded.GetTableChecksum());
+        }
+    }
+
+    Y_UNIT_TEST(CanonicalHash) {
+        for (const TString text : { "0000000000000000", "0000000000000011", "00000000000AbCdE" }) {
+            const auto json = TStringBuilder()
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")" << text << R"("}})";
+            const auto decoded = TMetadata::Deserialize(json, true);
+            UNIT_ASSERT(decoded.GetTableChecksum().has_value());
+            UNIT_ASSERT_VALUES_EQUAL(decoded.GetTableChecksum()->Hash, to_upper(text));
+            UNIT_ASSERT_VALUES_EQUAL(decoded.GetTableChecksum()->Hash.size(), text.size());
+            const TTableChecksum checksum{ .Count = 1, .Hash = text, .Algorithm = "CityHash64" };
+            const auto saved = TMetadata::WithTableChecksum(R"({"version":1})", checksum);
+            UNIT_ASSERT(
+                TMetadata::Deserialize(saved, true).GetTableChecksum()
+                == decoded.GetTableChecksum());
+        }
+    }
+
+    Y_UNIT_TEST(RejectsInvalidHashes) {
+        for (const TString text : { "-1", "", "+1", "1.5", "1x", "1", "123", "0x12", "gg" }) {
+            const auto json = TStringBuilder()
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")" << text << R"("}})";
+            UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsMalformedChecksumErrors) {
+        for (const TString error : {
+            "null",
+            R"({})",
+            R"({"code":"x"})",
+            R"({"code":"","message":"message"})",
+            R"({"code":"x","message":17})",
+        })
+        {
+            const auto json =
+                TStringBuilder() << R"({"table_checksum":{"version":1,"error":)" << error << "}}";
+            UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
+        }
+        UNIT_ASSERT_EXCEPTION(
+            TMetadata::Deserialize(
+                R"({"table_checksum":{"version":1,"count":"0","hash":"0","error":{"code":"x","message":"y"}}})",
+                true),
+            yexception);
+    }
+
+    Y_UNIT_TEST(LegacyMetadata) {
+        UNIT_ASSERT(!TMetadata::Deserialize(R"({"version":1})", true).GetTableChecksum());
+    }
+
+    Y_UNIT_TEST(DisabledIgnoresInvalidAndUnknownChecksums) {
+        for (const TString value : {
+            "null",
+            "17",
+            R"({"version":999})",
+            R"({"version":0,"count":"1","hash":"2"})",
+            R"({"version":2,"count":"1","hash":"2"})",
+            R"({"version":1,"count":"-1","hash":"2"})",
+        })
+        {
+            const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
+            UNIT_ASSERT(!TMetadata::Deserialize(json).GetTableChecksum());
+        }
+    }
+
+    Y_UNIT_TEST(UnsupportedVersionsProduceChecksumErrors) {
+        for (const TString value : {
+            R"({"version":0,"count":"1","hash":"2"})",
+            R"({"version":999})",
+            R"({"version":2,"future_layout":[1,2,3]})",
+            R"({"version":18446744073709551615})",
+        })
+        {
+            const TString json = TStringBuilder()
+                << R"({"version":1,"permissions":1,"table_checksum":)" << value << "}";
+            const auto metadata = TMetadata::Deserialize(json, true);
+            const auto& checksum = metadata.GetTableChecksum();
+            UNIT_ASSERT(checksum.has_value() && checksum->Error.has_value());
+            UNIT_ASSERT_VALUES_EQUAL(checksum->Error->Code, "UNSUPPORTED_CHECKSUM_VERSION");
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetVersion(), 1);
+            UNIT_ASSERT(metadata.GetEnablePermissions());
+            UNIT_ASSERT(
+                TMetadata::Deserialize(metadata.Serialize(), true).GetTableChecksum() == checksum);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsMalformedChecksums) {
+        for (const TString value : {
+            "null",
+            "17",
+            "{}",
+            R"({"version":"1"})",
+            R"({"version":-1})",
+            R"({"version":1.5})",
+            R"({"version":1})",
+        })
+        {
+            const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
+            UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
+        }
+    }
+
+    Y_UNIT_TEST(RequiresAlgorithmForChecksums) {
+        for (const TString& algorithm : {
+            TString(),
+            TString(",\"algorithm\":null"),
+            TString(",\"algorithm\":17"),
+            TString(",\"algorithm\":\"\""),
+        })
+        {
+            const TString json = TStringBuilder()
+                << R"({"table_checksum":{"version":1,"count":"1","hash":"0000000000000002")" << algorithm << "}}";
+            UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsInvalidValues) {
+        for (const TString value : { "-1", "", "18446744073709551616", "+1", "1.5", "1x" }) {
+            const TString json = TStringBuilder()
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":")" << value
+                << R"(","hash":"0000000000000000"}})";
+            UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
+        }
+    }
+
+    Y_UNIT_TEST(EnrichmentPreservesAllMetadata) {
+        const TString original =
+            R"({"version":1,"full_backups":[{"snapshot_vts":[123,456]}],"extra":"keep"})";
+        const auto json = TMetadata::WithTableChecksum(
+            original, { .Count = 0, .Hash = TString(16, '0'), .Algorithm = "CityHash64" });
+        NJson::TJsonValue value;
+        UNIT_ASSERT(NJson::ReadJsonTree(json, &value));
+        UNIT_ASSERT_VALUES_EQUAL(value["extra"].GetString(), "keep");
+        UNIT_ASSERT_VALUES_EQUAL(value["full_backups"][0]["snapshot_vts"][0].GetUInteger(), 123);
+        const auto metadata = TMetadata::Deserialize(json, true);
+        UNIT_ASSERT(metadata.GetTableChecksum());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetTableChecksum()->Count, 0);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetTableChecksum()->Hash, TString(16, '0'));
+    }
+}
 
 Y_UNIT_TEST_SUITE(PathsNormalizationTest) {
     Y_UNIT_TEST(NormalizeItemPath) {
@@ -29,6 +304,82 @@ Y_UNIT_TEST_SUITE(PathsNormalizationTest) {
         UNIT_ASSERT_STRINGS_EQUAL(NormalizeExportPrefix("/prefix//"), "/prefix");
         UNIT_ASSERT_STRINGS_EQUAL(NormalizeExportPrefix(""), "");
         UNIT_ASSERT_STRINGS_EQUAL(NormalizeExportPrefix("/prefix"), "/prefix");
+    }
+}
+
+Y_UNIT_TEST_SUITE(RateLimiterMetadataTest) {
+    Y_UNIT_TEST(AbsentList) {
+        const auto metadata = TMetadata::Deserialize("{}");
+        UNIT_ASSERT(!metadata.GetRateLimiterResources());
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(metadata.Serialize(), &json));
+        UNIT_ASSERT(!json.Has("rate_limiter_resources"));
+    }
+
+    Y_UNIT_TEST(EmptyListReplacesNonemptyList) {
+        TMetadata metadata;
+        metadata.SetRateLimiterResources({{.ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "A"}});
+        metadata.SetRateLimiterResources({});
+        const TString serialized = metadata.Serialize();
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(serialized, &json));
+        UNIT_ASSERT(json["rate_limiter_resources"].IsArray());
+        UNIT_ASSERT(json["rate_limiter_resources"].GetArraySafe().empty());
+        const auto parsed = TMetadata::Deserialize(serialized);
+        UNIT_ASSERT(parsed.GetRateLimiterResources());
+        UNIT_ASSERT(parsed.GetRateLimiterResources()->empty());
+    }
+
+    Y_UNIT_TEST(ResourcePathsAndOrderRoundTrip) {
+        TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetEnablePermissions();
+        metadata.AddChangefeed({.ExportPrefix = "changefeed", .Name = "feed"});
+        metadata.AddIndex({.ExportPrefix = "index", .ImplTablePrefix = "indexImplTable", .AsyncReplicationFeeds = {}});
+        metadata.SetRateLimiterResources({
+            {.ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "parent"},
+            {.ExportPrefix = "rate_limiter_resources/002", .ResourcePath = "parent/child"},
+        });
+        const auto parsed = TMetadata::Deserialize(metadata.Serialize());
+        UNIT_ASSERT(parsed.GetRateLimiterResources());
+        const auto& resources = *parsed.GetRateLimiterResources();
+        UNIT_ASSERT_VALUES_EQUAL(resources.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(resources[0].ExportPrefix, "rate_limiter_resources/001");
+        UNIT_ASSERT_VALUES_EQUAL(resources[0].ResourcePath, "parent");
+        UNIT_ASSERT_VALUES_EQUAL(resources[1].ExportPrefix, "rate_limiter_resources/002");
+        UNIT_ASSERT_VALUES_EQUAL(resources[1].ResourcePath, "parent/child");
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetVersion(), 1);
+        UNIT_ASSERT(parsed.GetEnablePermissions());
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetChangefeeds()->front().Name, "feed");
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetIndexes()->front().ImplTablePrefix, "indexImplTable");
+    }
+}
+
+Y_UNIT_TEST_SUITE(SemaphoreMetadataTest) {
+    Y_UNIT_TEST(AbsentAndEmptyListsDiffer) {
+        TMetadata metadata;
+        UNIT_ASSERT(!TMetadata::Deserialize(metadata.Serialize()).GetSemaphores());
+        metadata.SetSemaphores({{.ExportPrefix = "semaphores/001", .Name = "../name"}});
+        metadata.SetSemaphores({});
+        const auto parsed = TMetadata::Deserialize(metadata.Serialize());
+        UNIT_ASSERT(parsed.GetSemaphores());
+        UNIT_ASSERT(parsed.GetSemaphores()->empty());
+    }
+
+    Y_UNIT_TEST(NamesAndPrefixesRoundTrip) {
+        TMetadata metadata;
+        metadata.SetRateLimiterResources({{.ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "resource"}});
+        metadata.SetSemaphores({
+            {.ExportPrefix = "semaphores/001", .Name = "../name"},
+            {.ExportPrefix = "semaphores/002", .Name = "name/with/slashes"},
+        });
+        const auto parsed = TMetadata::Deserialize(metadata.Serialize());
+        UNIT_ASSERT(parsed.GetSemaphores());
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetSemaphores()->size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetSemaphores()->at(0).Name, "../name");
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetSemaphores()->at(0).ExportPrefix, "semaphores/001");
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetSemaphores()->at(1).Name, "name/with/slashes");
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetRateLimiterResources()->at(0).ResourcePath, "resource");
     }
 }
 

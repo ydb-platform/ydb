@@ -4,11 +4,14 @@
 #include "blobstorage_hulldefs.h"
 #include "hullds_settings.h"
 
+#include <util/generic/yexception.h>
+
 namespace NKikimr {
 
     class TTestContexts {
     public:
-        TTestContexts(ui32 chunkSize = 135249920, ui64 compWorthReadSize = (2ul << 20ul))
+        TTestContexts(ui32 chunkSize = 135249920, ui64 compWorthReadSize = (2ul << 20ul),
+                TDuration ratioCalcBudget = TDuration::Seconds(1))
             : ChunkSize(chunkSize)
             , CompWorthReadSize(compWorthReadSize)
             , GroupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4)
@@ -29,7 +32,7 @@ namespace NKikimr {
                         1,      // HullSstSizeInChunksLevel
                         0.5,
                         TDuration::Minutes(5),
-                        TDuration::Seconds(1),
+                        ratioCalcBudget,
                         8u,
                         8u))
             , LevelIndexSettings(
@@ -53,6 +56,17 @@ namespace NKikimr {
 
         const TLevelIndexSettings &GetLevelIndexSettings() const {
             return LevelIndexSettings;
+        }
+
+        template <class TLevelIndex>
+        i64 RetireFresh(TLevelIndex& index) const {
+            Y_ENSURE(index.NeedsFreshCompaction(0, true), "Expected a Fresh segment to compact");
+            auto segment = index.FindFreshSegmentForCompaction();
+            const auto bytes = VCtx->FreshIndex.GetCounter();
+            const i64 beforeRetirement = bytes->Val();
+            index.FreshCompactionSstCreated(std::move(segment));
+            index.FreshCompactionFinished();
+            return bytes->Val() - beforeRetirement;
         }
 
     private:

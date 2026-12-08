@@ -3,6 +3,11 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 
+#include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+
+#include <util/string/printf.h>
+#include <util/system/type_name.h>
+
 constexpr bool VERBOSE = false;
 
 void SetupEnv(const TBlobStorageGroupInfo::TTopology& topology, std::unique_ptr<TEnvironmentSetup>& env,
@@ -13,6 +18,11 @@ void SetupEnv(const TBlobStorageGroupInfo::TTopology& topology, std::unique_ptr<
     env.reset(new TEnvironmentSetup({
         .NodeCount = groupSize,
         .Erasure = groupType,
+        .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
+            for (TCostMetricsParameters& parameters : config.CostMetricsParametersByMedia) {
+                parameters.TimeProvider = TAppData::TimeProvider;
+            }
+        },
         .DiskType = NPDisk::EDeviceType::DEVICE_TYPE_ROT,
         .BurstThresholdNs = burstThresholdNs,
         .DiskTimeAvailableScale =  diskTimeAvailableScale,
@@ -31,8 +41,106 @@ void SetupEnv(const TBlobStorageGroupInfo::TTopology& topology, std::unique_ptr<
     pdiskLayout = MakePDiskLayout(baseConfig, topology, groupId);
 }
 
+auto GetHostedVDiskCounters(TEnvironmentSetup& env, const TBlobStorageGroupInfo::TTopology& topology, ui32 groupId) {
+    NKikimrBlobStorage::TConfigRequest request;
+    request.AddCommand()->MutableQueryBaseConfig();
+    const auto response = env.Invoke(request);
+    std::vector<TIntrusivePtr<NMonitoring::TDynamicCounters>> result;
+    for (const auto& vslot : response.GetStatus(0).GetBaseConfig().GetVSlot()) {
+        if (vslot.GetGroupId() != groupId) {
+            continue;
+        }
+        const auto& id = vslot.GetVSlotId();
+        const ui32 order = topology.GetOrderNumber(TVDiskIdShort(vslot.GetFailRealmIdx(),
+                vslot.GetFailDomainIdx(), vslot.GetVDiskIdx()));
+        auto counters = GetServiceCounters(env.Runtime->GetNode(id.GetNodeId())->AppData->Counters, "vdisks");
+        for (const auto& [label, value] : std::initializer_list<std::pair<TString, TString>>{
+                {"storagePool", env.StoragePoolName}, {"group", ToString(groupId)},
+                {"orderNumber", Sprintf("%02u", order)}, {"pdisk", Sprintf("%09u", id.GetPDiskId())},
+                {"media", "rot"}}) {
+            counters = counters->FindSubgroup(label, value);
+            UNIT_ASSERT_C(counters, "Missing " << label << "=" << value << " for VSlot " << id.ShortDebugString());
+        }
+        result.push_back(counters);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(result.size(), topology.TotalVDisks);
+    return result;
+}
+
+Y_UNIT_TEST_SUITE(VDiskDbStat) {
+    Y_UNIT_TEST(QueuedTabletAndHugeReportsReleaseFreshBarriers) {
+        TTestCtxBase ctx({
+            .NodeCount = 1,
+            .Erasure = TBlobStorageGroupType::ErasureNone,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) { config.BarrierValidation = true; },
+        });
+        ctx.CreateOneGroup();
+        auto& env = *ctx.Env;
+        const auto info = env.GetGroupInfo(ctx.GroupId);
+        const auto disk = info->GetVDiskId(0);
+        const auto service = info->GetActorId(0);
+        const auto counters = GetHostedVDiskCounters(env, info->GetTopology(), ctx.GroupId).front();
+        const auto memHull = counters->FindSubgroup("subsystem", "memhull");
+        UNIT_ASSERT(memHull);
+        const auto freshIndex = memHull->FindCounter("MemTotal:FreshIndex");
+        UNIT_ASSERT(freshIndex);
+        const auto emptyBytes = freshIndex->Val();
+
+        constexpr ui64 tablet = 42;
+        auto advanceBarrier = [&](ui32 step) {
+            env.WithQueueId(disk, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+                auto result = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                    queue, tablet, 1, step, 0, true, 1, step, true, nullptr, nullptr, disk, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+            });
+        };
+        advanceBarrier(17);
+        UNIT_ASSERT_GT(freshIndex->Val(), emptyBytes);
+
+        std::vector<std::unique_ptr<IEventHandle>> bootstraps;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvents::TSystem::Bootstrap) {
+                return true;
+            }
+            if (const auto* actor = env.Runtime->GetActor(ev->GetRecipientRewrite())) {
+                const auto type = TypeName(*actor);
+                if (type.EndsWith("::TTabletStatActor") || type.EndsWith("::THugeStatActor")) {
+                    bootstraps.push_back(std::move(ev));
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto tabletEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
+        const auto hugeEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
+        env.Runtime->Send(new IEventHandle(service, tabletEdge,
+            new TEvBlobStorage::TEvVDbStat(disk, tablet, true)), service.NodeId());
+        env.Runtime->Send(new IEventHandle(service, hugeEdge, new TEvBlobStorage::TEvVDbStat(disk,
+            NKikimrBlobStorage::StatHugeAction, NKikimrBlobStorage::StatHugeType, true)), service.NodeId());
+        const auto deadline = env.Now() + TDuration::Minutes(1);
+        env.Runtime->Sim([&] { return bootstraps.size() < 2 && env.Now() < deadline; });
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 2);
+
+        env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(service,
+            Mask(EHullDbType::Barriers), TEvCompactVDisk::EMode::FRESH_ONLY);
+        env.Sim();
+        UNIT_ASSERT_VALUES_EQUAL(freshIndex->Val(), emptyBytes);
+        advanceBarrier(18);
+
+        for (auto& ev : bootstraps) {
+            env.Runtime->Send(std::move(ev), service.NodeId());
+        }
+        const auto tabletReport = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVDbStatResult>(tabletEdge);
+        const auto hugeReport = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVDbStatResult>(hugeEdge);
+        UNIT_ASSERT_VALUES_EQUAL(tabletReport->Get()->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_STRING_CONTAINS(tabletReport->Get()->Record.GetData(), "Collect:[1:17]");
+        UNIT_ASSERT_VALUES_EQUAL(hugeReport->Get()->Record.GetStatus(), NKikimrProto::OK);
+    }
+}
+
 template <typename TInflightActor>
-void TestDSProxyAndVDiskEqualCost(const TBlobStorageGroupInfo::TTopology& topology, TInflightActor* actor) {
+void TestVDiskAdvancedCost(const TBlobStorageGroupInfo::TTopology& topology, TInflightActor* actor) {
     std::unique_ptr<TEnvironmentSetup> env;
     ui32 groupSize;
     TBlobStorageGroupType groupType;
@@ -40,74 +148,49 @@ void TestDSProxyAndVDiskEqualCost(const TBlobStorageGroupInfo::TTopology& topolo
     std::vector<ui32> pdiskLayout;
     SetupEnv(topology, env, groupSize, groupType, groupId, pdiskLayout);
 
-    ui64 dsproxyCost = 0;
-    ui64 vdiskCost = 0;
-    ui64 queuePut = 0;
-    ui64 queueSent = 0;
-
-    std::vector<TString> priorities = {
-        "GetAsyncRead", "GetDiscover", "GetFastRead", "GetLowRead",
-        "PutAsyncBlob", "PutTabletLog", "PutUserData"
-    };
-
-    auto updateCounters = [&]() {
-        dsproxyCost = 0;
-        queuePut = 0;
-        queueSent = 0;
-
-        for (ui32 nodeId = 1; nodeId <= groupSize; ++nodeId) {
-            auto* appData = env->Runtime->GetNode(nodeId)->AppData.get();
-            dsproxyCost += GetServiceCounters(appData->Counters, "dsproxynode")->
-                    GetSubgroup("subsystem", "request")->
-                    GetSubgroup("storagePool", env->StoragePoolName)->
-                    GetCounter("DSProxyDiskCostNs")->Val();
-
-            for (TString priority : priorities) {
-                queuePut += GetServiceCounters(appData->Counters, "dsproxy_queue")->
-                    GetSubgroup("queue", priority)->
-                    GetCounter("QueueItemsPut")->Val();
-                queueSent += GetServiceCounters(appData->Counters, "dsproxy_queue")->
-                    GetSubgroup("queue", priority)->
-                    GetCounter("QueueItemsSent")->Val();
+    const auto vdiskCounters = GetHostedVDiskCounters(*env, topology, groupId);
+    auto getCost = [&]() {
+        ui64 cost = 0;
+        for (const auto& counters : vdiskCounters) {
+            UNIT_ASSERT(!counters->FindSubgroup("subsystem", "cost"));
+            auto advancedCost = counters->FindSubgroup("subsystem", "advancedCost");
+            UNIT_ASSERT(advancedCost);
+            auto available = advancedCost->FindCounter("DiskTimeAvailableCtr");
+            UNIT_ASSERT(available);
+            UNIT_ASSERT_GT(available->Val(), 0);
+            for (const TString& operation : {"read", "write"}) {
+                auto group = advancedCost->FindSubgroup("operation", operation);
+                UNIT_ASSERT(group);
+                auto counter = group->FindCounter("UserDiskCost");
+                UNIT_ASSERT(counter);
+                cost += counter->Val();
             }
         }
-        vdiskCost = env->AggregateVDiskCounters(env->StoragePoolName, groupSize, groupSize, groupId, pdiskLayout,
-                "cost", "SkeletonFrontUserCostNs");
+        return cost;
+    };
+    auto getDSProxyCost = [&]() {
+        ui64 cost = 0;
+        for (ui32 nodeId = 1; nodeId <= groupSize; ++nodeId) {
+            auto* appData = env->Runtime->GetNode(nodeId)->AppData.get();
+            cost += GetServiceCounters(appData->Counters, "dsproxynode")->
+                    GetSubgroup("subsystem", "request")->
+                    GetSubgroup("storagePool", env->StoragePoolName)->
+                    GetCounter("DSProxyDiskCostNs", true)->Val();
+        }
+        return cost;
     };
 
-    updateCounters();
-    UNIT_ASSERT_VALUES_EQUAL(dsproxyCost, vdiskCost);
-
+    const ui64 costBefore = getCost();
+    const ui64 dsproxyCostBefore = getDSProxyCost();
     actor->SetGroupId(TGroupId::FromValue(groupId));
     env->Runtime->Register(actor, 1);
-    env->Sim(TDuration::Minutes(5));
+    env->Sim(TDuration::Minutes(10));
 
-    updateCounters();
-    env->Sim(TDuration::Minutes(5));
-    updateCounters();
-
-    TStringStream str;
-    double proportion = 1. * dsproxyCost / vdiskCost;
-    i64 diff = (i64)dsproxyCost - vdiskCost;
-    ui32 oks = actor->ResponsesByStatus[NKikimrProto::OK];
-    ui32 errors = actor->ResponsesByStatus[NKikimrProto::ERROR];
-    str << "OKs# " << oks << ", Errors# " << errors << ", QueueItemsPut# " << queuePut
-            << ", QueueItemsSent# " << queueSent << ", Cost on dsproxy# " << dsproxyCost
-            << ", Cost on vdisks# " << vdiskCost << ", proportion# " << proportion << " diff# " << diff;
-
-    if constexpr(VERBOSE) {
-        Cerr << str.Str() << Endl;
-        for (ui32 i = 1; i <= groupSize; ++i) {
-            Cerr << " ##################### Node " << i << " ##################### " << Endl;
-            env->Runtime->GetNode(i)->AppData->Counters->OutputPlainText(Cerr);
-        }
-    }
-
-    if (dsproxyCost == vdiskCost) {
-        return;
-    }
-    UNIT_ASSERT(queuePut != 0);
-    UNIT_ASSERT_C(oks != actor->RequestsSent || queuePut != queueSent, str.Str());
+    UNIT_ASSERT_GT(getCost(), costBefore);
+    // DSProxy uses the QoS cost model, so its cost need not equal advancedCost.
+    UNIT_ASSERT_GT(getDSProxyCost(), dsproxyCostBefore);
+    UNIT_ASSERT_VALUES_EQUAL(actor->ResponsesByStatus[NKikimrProto::ERROR], 0);
+    UNIT_ASSERT_GT(actor->ResponsesByStatus[NKikimrProto::OK], 0);
 }
 
 #define MAKE_TEST_W_DATASIZE(erasure, requestType, requests, inflight, dataSize)                        \
@@ -117,7 +200,7 @@ Y_UNIT_TEST(Test##requestType##erasure##Requests##requests##Inflight##inflight##
     ui32 domains = (groupType == TBlobStorageGroupType::ErasureMirror3dc) ? 3 : 8;                      \
     TBlobStorageGroupInfo::TTopology topology(groupType, realms, domains, 1, true);                     \
     auto actor = new TInflightActor##requestType({requests, inflight}, dataSize);                       \
-    TestDSProxyAndVDiskEqualCost(topology, actor);                                                      \
+    TestVDiskAdvancedCost(topology, actor);                                                            \
 }
 
 Y_UNIT_TEST_SUITE(CostMetricsPutMirror3dc) {
@@ -240,7 +323,8 @@ Y_UNIT_TEST_SUITE(BurstDetection) {
     }
 
     Y_UNIT_TEST(TestOverlySensitive) {
-        TestBurst<TInflightActorPut>(10, 1, TDuration::Seconds(1), ELoadDistribution::DistributionBurst, 1);
+        // Allow each bounded burst to register in the millisecond counter.
+        TestBurst<TInflightActorPut>(10, 1, TDuration::Seconds(1), ELoadDistribution::DistributionBurst, 1'000'000);
     }
 }
 
@@ -253,14 +337,26 @@ void TestDiskTimeAvailableScaling() {
     std::vector<ui32> pdiskLayout;
     SetupEnv(topology, env, groupSize, groupType, groupId, pdiskLayout, 0, 1);
 
-    i64 test1 = env->AggregateVDiskCounters(env->StoragePoolName, groupSize, groupSize, groupId, pdiskLayout,
-            "advancedCost", "DiskTimeAvailable");
+    const auto vdiskCounters = GetHostedVDiskCounters(*env, topology, groupId);
+    auto getAvailable = [&]() {
+        ui64 value = 0;
+        for (const auto& counters : vdiskCounters) {
+            auto advancedCost = counters->FindSubgroup("subsystem", "advancedCost");
+            UNIT_ASSERT(advancedCost);
+            auto available = advancedCost->FindCounter("DiskTimeAvailableCtr");
+            UNIT_ASSERT(available);
+            value += available->Val();
+        }
+        return value;
+    };
+    const i64 test1 = getAvailable();
+    UNIT_ASSERT_GT(test1, 0);
 
+    // PDisk mock reports TrueMediaType=NVME even when configured as ROT.
     env->SetIcbControl(0, "VDiskControls.DiskTimeAvailableScaleNVME", 2'000);
     env->Sim(TDuration::Minutes(5));
 
-    i64 test2 = env->AggregateVDiskCounters(env->StoragePoolName, groupSize, groupSize, groupId, pdiskLayout,
-            "advancedCost", "DiskTimeAvailable");
+    const i64 test2 = getAvailable();
 
     i64 delta = test1 * 2 - test2;
 

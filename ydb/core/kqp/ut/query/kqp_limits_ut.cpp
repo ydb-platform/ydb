@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/common/events/events.h>
@@ -16,6 +17,11 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 using namespace NResourceBroker;
+
+// With FeatureFlags.EnableComputeSchedulerMemory the memory of the queries is limited by the compute scheduler. Without
+// the memory controller (it doesn't run in these tests) its limit is QueryMemoryLimit: far less than a 1 MiB growth step
+// of the MKQL allocator
+constexpr ui64 KqpQueryExecutionTestLimit = 100'000;
 
 NKikimrResourceBroker::TResourceBrokerConfig MakeResourceBrokerTestConfig(ui32 multiplier = 1) {
     NKikimrResourceBroker::TResourceBrokerConfig config;
@@ -54,8 +60,9 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(KqpLimits) {
-    Y_UNIT_TEST(QSReplySizeEnsureMemoryLimits) {
+    Y_UNIT_TEST_TWIN(QSReplySizeEnsureMemoryLimits, EnableComputeSchedulerMemory) {
         auto settings = TKikimrSettings().SetWithSampleTables(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
 
         TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 1'000, 100, 1'000, 1'000);
@@ -91,10 +98,12 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
             result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST_TWIN(StreamWrite, Allowed) {
+    Y_UNIT_TEST_QUAD(StreamWrite, Allowed, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamWrite(Allowed);
-
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(Allowed);
+        config->SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(*config);
 
         TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 1000, 1_KB, 64_KB);
@@ -206,8 +215,10 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         }
     }
 
-    Y_UNIT_TEST(KqpMkqlMemoryLimitException) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(KqpMkqlMemoryLimitException, EnableComputeSchedulerMemory) {
+        auto settings = TKikimrSettings();
+        settings.AppConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
+        TKikimrRunner kikimr(settings);
         CreateLargeTable(kikimr, 10, 10, 1'000'000, 1);
 
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_SLOW_LOG, NActors::NLog::PRI_ERROR);
@@ -234,8 +245,9 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::PRECONDITION_FAILED);
     }
 
-    Y_UNIT_TEST(LargeParametersAndMkqlFailure) {
+    Y_UNIT_TEST_TWIN(LargeParametersAndMkqlFailure, EnableComputeSchedulerMemory) {
         auto app = NKikimrConfig::TAppConfig();
+        app.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
         app.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(1'000'000'000);
 
         TKikimrRunner kikimr(app);
@@ -288,10 +300,20 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::BAD_REQUEST);
     }
 
-    Y_UNIT_TEST(ComputeActorMemoryAllocationFailure) {
+    Y_UNIT_TEST_TWIN(ComputeActorMemoryAllocationFailure, EnableComputeSchedulerMemory) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
         settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(10);
-        settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(2000);
+        if (EnableComputeSchedulerMemory) {
+            settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(KqpQueryExecutionTestLimit);
+            // the tasks start within the limit, their first growth step doesn't fit
+            settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetExecutionUnitMemory(0);
+            // the planner runs the query locally only if its estimation (mostly the channel buffers) fits into the free
+            // memory of the queries on the node - the same small limit
+            settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetChannelBufferSize(10_KB);
+        } else {
+            settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(2000);
+        }
         settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(1000);
         settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheIncreaseBatchSizeBytes(1000);
         auto cfg = MakeResourceBrokerTestConfig();
@@ -315,10 +337,17 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_C(result.GetIssues().ToString().contains("Mkql memory limit exceeded"), result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ComputeActorMemoryAllocationFailureQueryService) {
+    Y_UNIT_TEST_TWIN(ComputeActorMemoryAllocationFailureQueryService, EnableComputeSchedulerMemory) {
         auto app = NKikimrConfig::TAppConfig();
+        app.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
         app.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(10);
-        app.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(2000);
+        if (EnableComputeSchedulerMemory) {
+            app.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(KqpQueryExecutionTestLimit);
+            // the tasks start within the limit, their first growth step doesn't fit
+            app.MutableTableServiceConfig()->MutableResourceManager()->SetExecutionUnitMemory(0);
+        } else {
+            app.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(2000);
+        }
         app.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimization(true);
         app.MutableTableServiceConfig()->SetExtractPredicateParameterListSizeLimit(10000);
         app.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(true);
@@ -336,7 +365,7 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_SLOW_LOG, NActors::NLog::PRI_ERROR);
 
         auto db = kikimr.GetQueryClient();
-        NYdb::NQuery::TExecuteQuerySettings querySettings;
+        auto querySettings = NoRetryExecuteQuerySettings();
         querySettings.StatsMode(NYdb::NQuery::EStatsMode::Full);
 
         auto result = db.ExecuteQuery(Q1_(R"(
@@ -792,8 +821,11 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ComputeNodeMemoryLimit) {
+    Y_UNIT_TEST_TWIN(ComputeNodeMemoryLimit, EnableComputeSchedulerMemory) {
         NKikimrConfig::TAppConfig appConfig;
+        // FIXME: Switch back to the new optimizer after the MiniKQL unpacking cleanup fix (PR #61010).
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        appConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(1'000'000);
         auto& queryLimits = *appConfig.MutableTableServiceConfig()->MutableQueryLimits();
         queryLimits.MutablePhaseLimits()->SetComputeNodeMemoryLimitBytes(100'000'000);
@@ -806,14 +838,21 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         auto settings = TExecDataQuerySettings();
         settings.OperationTimeout(TDuration::Seconds(120));
 
+        // Keep the large dictionary out of compile-time literal evaluation.
+        auto params = db.GetParamsBuilder()
+            .AddParam("$count").Uint64(5'000'000).Build()
+            .Build();
+
         auto result = session.ExecuteDataQuery(Q_(R"(
+            DECLARE $count AS Uint64;
+
             SELECT ToDict(
                 ListMap(
-                    ListFromRange(0ul, 5000000ul),
+                    ListFromRange(0ul, $count),
                     ($x) -> { RETURN AsTuple($x, $x + 1); }
                 )
             );
-        )"), TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
+        )"), TTxControl::BeginTx().CommitTx(), params, settings).ExtractValueSync();
         result.GetIssues().PrintTo(Cerr);
 
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::PRECONDITION_FAILED);
@@ -1040,6 +1079,9 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
     Y_UNIT_TEST(QueryExecTimeout) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(10'000'000'000);
+        // every task starts with the whole MKQL limit, which the memory limit of the queries in the compute scheduler
+        // must hold (the memory controller doesn't run in these tests) - the test is about the timeout, not the memory
+        appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(1024_GB);
         appConfig.MutableTableServiceConfig()->SetCompileTimeoutMs(300000);
 
         TKikimrRunner kikimr(appConfig);
@@ -1069,15 +1111,11 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::TIMEOUT);
     }
 
-    /* Scenario:
-        - prepare and run query
-        - observe first EvState event from CA to Executer and replace it with EvAbortExecution
-        - count all EvState events from all CAs
-        - wait for final event EvTxResponse from Executer
-        - expect it to happen strictly after all EvState events
-     */
-    Y_UNIT_TEST(WaitCAsStateOnAbort) {
-        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+    // Abort on the first CA state; wait for all terminal states, or for timeout poison if they are dropped.
+    void CheckWaitCAsOnAbort(bool runtimeStats, bool dropTerminalStates) {
+        auto kikimrSettings = TKikimrSettings().SetUseRealThreads(false);
+        kikimrSettings.AppConfig.MutableFeatureFlags()->SetEnableKqpRuntimeStats(runtimeStats);
+        TKikimrRunner kikimr(kikimrSettings);
         auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); } );
         auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); } );
 
@@ -1088,84 +1126,36 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         UNIT_ASSERT_VALUES_EQUAL_C(prepareResult.GetStatus(), EStatus::SUCCESS, prepareResult.GetIssues().ToString());
         auto dataQuery = prepareResult.GetQuery();
 
-        bool firstEvState = false;
-        ui32 totalEvState = 0;
-        TActorId executerId;
-        ui32 actorCount = 3; // TODO: get number of actors properly.
-
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NYql::NDq::TEvDqCompute::TEvState::EventType) {
-                ++totalEvState;
-                if (!firstEvState) {
-                    executerId = ev->Recipient;
-                    ev = new IEventHandle(ev->Recipient, ev->Sender,
-                            new NKikimr::NKqp::TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::UNSPECIFIED, NYql::TIssues()));
-                    firstEvState = true;
-                }
-            } else if (ev->GetTypeRewrite() == NKikimr::NKqp::TEvKqpExecuter::TEvTxResponse::EventType && ev->Sender == executerId) {
-                UNIT_ASSERT_C(totalEvState == actorCount*2, "Executer sent response before waiting for CAs");
-            }
-
-            return TTestActorRuntime::EEventAction::PROCESS;
-        });
-
-        auto settings = TExecDataQuerySettings().OperationTimeout(TDuration::MilliSeconds(500));
-        kikimr.RunInThreadPool([&] { return dataQuery.Execute(TTxControl::BeginTx().CommitTx(), settings).GetValueSync(); });
-
-        TDispatchOptions opts;
-        opts.FinalEvents.emplace_back([&](IEventHandle& ev) {
-            return ev.GetTypeRewrite() == NKikimr::NKqp::TEvKqpExecuter::TEvTxResponse::EventType
-                && ev.Sender == executerId && totalEvState == actorCount*2;
-        });
-
-        UNIT_ASSERT(runtime.DispatchEvents(opts));
-    }
-
-    /* Scenario:
-        - prepare and run query
-        - observe first EvState event from CA to Executer and replace it with EvAbortExecution
-        - count all EvState events from all CAs
-        - drop final EvState event from last CA
-        - wait for final event EvTxResponse from Executer after timeout poison
-        - expect it to happen strictly after all EvState events
-     */
-    Y_UNIT_TEST(WaitCAsTimeout) {
-        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
-        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); } );
-        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); } );
-
-        auto prepareResult = kikimr.RunCall([&] { return session.PrepareDataQuery(Q_(R"(
-                SELECT COUNT(*) FROM `/Root/TwoShard`;
-            )")).GetValueSync();
-        });
-        UNIT_ASSERT_VALUES_EQUAL_C(prepareResult.GetStatus(), EStatus::SUCCESS, prepareResult.GetIssues().ToString());
-        auto dataQuery = prepareResult.GetQuery();
-
-        bool firstEvState = false;
         bool timeoutPoison = false;
-        ui32 totalEvState = 0;
+        THashSet<TActorId> finishedActors;
         TActorId executerId;
-        ui32 actorCount = 3; // TODO: get number of actors properly.
+        const ui32 actorCount = 3; // TODO: get number of actors properly.
 
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NYql::NDq::TEvDqCompute::TEvState::EventType) {
-                ++totalEvState;
-                if (!firstEvState) {
+                const auto state = ev->Get<NYql::NDq::TEvDqCompute::TEvState>()->Record.GetState();
+                const bool terminal = state == NYql::NDqProto::COMPUTE_STATE_FINISHED
+                    || state == NYql::NDqProto::COMPUTE_STATE_FAILURE;
+                if (terminal) {
+                    finishedActors.insert(ev->Sender);
+                }
+                if (!executerId) {
                     executerId = ev->Recipient;
                     ev = new IEventHandle(ev->Recipient, ev->Sender,
                             new NKikimr::NKqp::TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::UNSPECIFIED, NYql::TIssues()));
-                    firstEvState = true;
-                } else {
+                } else if (terminal && dropTerminalStates) {
                     return TTestActorRuntime::EEventAction::DROP;
                 }
-            } else if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType && totalEvState == actorCount*2 &&
+            } else if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType && finishedActors.size() == actorCount &&
                 ev->Sender == executerId && ev->Recipient == executerId)
             {
                 timeoutPoison = true;
             } else if (ev->GetTypeRewrite() == NKikimr::NKqp::TEvKqpExecuter::TEvTxResponse::EventType && ev->Sender == executerId) {
-                UNIT_ASSERT_C(timeoutPoison, "Executer sent response before waiting for CAs");
+                UNIT_ASSERT_VALUES_EQUAL_C(finishedActors.size(), actorCount, "Executer sent response before waiting for CAs");
+                if (dropTerminalStates) {
+                    UNIT_ASSERT_C(timeoutPoison, "Executer sent response before timeout poison");
+                }
             }
 
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -1177,10 +1167,18 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         TDispatchOptions opts;
         opts.FinalEvents.emplace_back([&](IEventHandle& ev) {
             return ev.GetTypeRewrite() == NKikimr::NKqp::TEvKqpExecuter::TEvTxResponse::EventType
-                && ev.Sender == executerId && totalEvState == actorCount*2 && timeoutPoison;
+                && ev.Sender == executerId;
         });
 
         UNIT_ASSERT(runtime.DispatchEvents(opts));
+    }
+
+    Y_UNIT_TEST_TWIN(WaitCAsStateOnAbort, RuntimeStats) {
+        CheckWaitCAsOnAbort(RuntimeStats, false);
+    }
+
+    Y_UNIT_TEST_TWIN(WaitCAsTimeout, RuntimeStats) {
+        CheckWaitCAsOnAbort(RuntimeStats, true);
     }
 
     Y_UNIT_TEST(ReplySizeExceeded) {

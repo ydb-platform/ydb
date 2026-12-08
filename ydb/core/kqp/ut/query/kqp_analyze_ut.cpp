@@ -2,6 +2,7 @@
 #include <ydb/core/base/request_types.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/statistics/aggregator/analyze_actor.h>
+#include <ydb/core/statistics/aggregator/analyze_scan_budget.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/common/events/events.h>
@@ -63,7 +64,8 @@ Y_UNIT_TEST_TWIN(AnalyzeScansWithNewRboWithoutFallback, PerShard) {
     config.ColumnTableWholeTableScanMaxBytes = PerShard ? 0 : (1ULL << 30);
     config.TableBytesSize = 1; // The fixture fits in the whole-table threshold.
     const auto edge = runtime.AllocateEdgeActor(1);
-    runtime.Register(new TAnalyzeActor(edge, "newRbo", "/Root/Database", table.PathId, {}, config), 1);
+    const auto budget = runtime.Register(CreateAnalyzeScanBudget(100, 1), 1);
+    runtime.Register(new TAnalyzeActor(edge, "newRbo", "/Root/Database", table.PathId, {}, config, budget), 1);
     bool haveSummary = false;
     bool haveSketch = false;
     bool haveHistogram = false;
@@ -177,7 +179,7 @@ Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Status, Ydb::StatusIds::SUCCESS, result->Issues.ToString());
                 UNIT_ASSERT(!response->Get()->Stats.FromCache);
                 UNIT_ASSERT(result->Query);
-                UNIT_ASSERT_VALUES_EQUAL(result->Query->Settings.IsAnalyze, analyzeRequest);
+                UNIT_ASSERT_VALUES_EQUAL(result->Query->Settings().IsAnalyze, analyzeRequest);
                 UNIT_ASSERT_VALUES_EQUAL(successes->Val() - before, analyzeRequest ? 0 : 1);
             }
         }
@@ -190,6 +192,8 @@ Y_UNIT_TEST_TWIN(AnalyzeTable, ColumnStore) {
         settings.AppConfig->MutableStatisticsConfig()->SetAnalyzeCollectPrimaryKeyHistogram(true);
         auto* tableService = settings.AppConfig->MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
+        tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnRowTables(false);
         tableService->SetEnableFallbackToYqlOptimizer(false);
     });
 
@@ -251,6 +255,38 @@ Y_UNIT_TEST_TWIN(AnalyzeTable, ColumnStore) {
         {.Tag = 2, .Probes = {{{"Hello,world!", 1500}}}},
     });
     CheckEqHeightHistogram(runtime, pathId, {1}, 1500, 1);
+}
+
+Y_UNIT_TEST_TWIN(ConcurrentAnalyzeStatements, ColumnStore) {
+    TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+        settings.AppConfig->MutableStatisticsConfig()->SetAnalyzeMaxTablesInFlight(2);
+    });
+    auto& runtime = *env.GetServer().GetRuntime();
+    CreateDatabase(env, "Database");
+    const auto first = CreateEmptyTable(env, "Database", "First", ColumnStore);
+    const auto second = CreateEmptyTable(env, "Database", "Second", ColumnStore);
+    WaitForSchemeShardStatsUpdate(runtime, first.PathId.OwnerId, true);
+    TTableClient client(env.GetDriver());
+    auto firstSession = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
+    auto secondSession = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
+
+    TActorId heldActor;
+    TBlockEvents<TEvStatistics::TEvAnalyzeActorResult> holdFirst(runtime, [&](const auto& ev) {
+        if (!heldActor) {
+            heldActor = ev->Sender;
+        }
+        return ev->Sender == heldActor;
+    });
+    auto firstResult = firstSession.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << first.Path << "`");
+    runtime.WaitFor("first statistics result", [&] { return !holdFirst.empty(); });
+    auto secondResult = env.RunInThreadPool([&] {
+        return secondSession.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << second.Path << "`").GetValueSync();
+    });
+    UNIT_ASSERT_C(secondResult.IsSuccess(), secondResult.GetIssues().ToString());
+    UNIT_ASSERT(!firstResult.HasValue());
+    holdFirst.Stop().Unblock();
+    auto result = runtime.WaitFuture(firstResult);
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
 Y_UNIT_TEST_TWIN(AnalyzeServerlessTable, ColumnStore) {
@@ -326,10 +362,10 @@ Y_UNIT_TEST(AnalyzeError) {
     }
 }
 
-Y_UNIT_TEST_TWIN(AnalyzeSampling, QueryService) {
+Y_UNIT_TEST_QUAD(AnalyzeSampling, QueryService, ColumnShard) {
     TTestEnv env(1, 1, false);
     CreateDatabase(env, "Database");
-    const auto table = PrepareMultiColumnTable(env, "Database", "Table", true);
+    const auto table = PrepareMultiColumnTable(env, "Database", "Table", ColumnShard);
     TTableClient client(env.GetDriver());
     NQuery::TQueryClient queryClient(env.GetDriver());
     auto session = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
@@ -367,9 +403,16 @@ Y_UNIT_TEST_TWIN(AnalyzeSampling, QueryService) {
             UNIT_ASSERT(payload.ParseFromString(stored.rows(0).items(2).bytes_value()));
             const auto& metadata = payload.GetSampling();
             UNIT_ASSERT_VALUES_EQUAL(metadata.GetRequestedRate(), 0.5);
-            UNIT_ASSERT_VALUES_EQUAL(metadata.GetEligibleUnits(), 4);
-            UNIT_ASSERT_VALUES_EQUAL(metadata.GetSelectedUnits(), 2);
-            UNIT_ASSERT(metadata.GetSampleRows() > 0 && metadata.GetSampleRows() < ColumnTableRowsNumber);
+            if constexpr (ColumnShard) {
+                UNIT_ASSERT_VALUES_EQUAL(metadata.GetEligibleUnits(), 4);
+                UNIT_ASSERT_VALUES_EQUAL(metadata.GetSelectedUnits(), 2);
+                UNIT_ASSERT(metadata.GetSampleRows() > 0 && metadata.GetSampleRows() < ColumnTableRowsNumber);
+            } else {
+                UNIT_ASSERT(metadata.GetMethod() == NKikimrStat::TSamplingStatistics::PK_UNIT_BERNOULLI);
+                UNIT_ASSERT(metadata.HasSeed());
+                UNIT_ASSERT(!metadata.HasEligibleUnits() && !metadata.HasSelectedUnits());
+                UNIT_ASSERT(metadata.GetSampleRows() <= ColumnTableRowsNumber);
+            }
             NKikimrStat::TSimpleColumnStatistics statistics;
             UNIT_ASSERT(statistics.ParseFromString(payload.GetData()));
             UNIT_ASSERT_VALUES_EQUAL(statistics.GetCount(), metadata.GetSampleRows());
@@ -399,24 +442,28 @@ Y_UNIT_TEST_TWIN(AnalyzeSampling, QueryService) {
     UNIT_ASSERT_VALUES_EQUAL(fullRequests, 3);
 }
 
-Y_UNIT_TEST(AnalyzeSamplingServerless) {
+Y_UNIT_TEST_TWIN(AnalyzeSamplingServerless, ColumnShard) {
     TTestEnv env(1, 1, false);
     CreateDatabase(env, "Shared", 1, true);
     CreateServerlessDatabase(env, "Database", "/Root/Shared");
-    PrepareMultiColumnTable(env, "Database", "Table", true);
+    PrepareMultiColumnTable(env, "Database", "Table", ColumnShard);
     TVector<double> requestedRates;
     auto observer = env.GetServer().GetRuntime()->AddObserver<TEvStatistics::TEvAnalyze>([&](auto& ev) {
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetDatabase(), "/Root/Database");
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.TablesSize(), 1);
         const auto& table = ev->Get()->Record.GetTables(0);
         UNIT_ASSERT_VALUES_EQUAL(table.ColumnTagsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(table.GetColumnTags(0), 2);
         requestedRates.push_back(table.GetSampleRate());
     });
-    TTableClient client(env.GetDriver());
-    auto session = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
+    TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
+        .Database("/Root/Database").DiscoveryMode(NYdb::EDiscoveryMode::Off));
+    auto sessionResult = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync(); });
+    UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+    auto session = sessionResult.GetSession();
     for (const TString rate : {"0.5", "1"}) {
         const auto result = env.RunInThreadPool([&] {
-            return session.ExecuteSchemeQuery("ANALYZE `Root/Database/Table` (Value1) SAMPLE " + rate + ";").GetValueSync();
+            return session.ExecuteSchemeQuery("ANALYZE `/Root/Database/Table` (Value1) SAMPLE " + rate + ";").GetValueSync();
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
@@ -425,28 +472,12 @@ Y_UNIT_TEST(AnalyzeSamplingServerless) {
     UNIT_ASSERT_VALUES_EQUAL(requestedRates[1], 1.0);
 }
 
-Y_UNIT_TEST(AnalyzeSamplingRequiresColumnTable) {
-    TTestEnv env(1, 1, false);
-    CreateDatabase(env, "Database");
-    CreateEmptyTable(env, "Database", "Table", false);
-    TTableClient client(env.GetDriver());
-    auto session = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
-    const auto execute = [&](const TString& query) {
-        return env.RunInThreadPool([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
-    };
-    const auto result = execute("ANALYZE `Root/Database/Table` SAMPLE 0.5;");
-    UNIT_ASSERT(!result.IsSuccess());
-    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "ANALYZE SAMPLE is supported only for column tables");
-    const auto full = execute("ANALYZE `Root/Database/Table` SAMPLE 1;");
-    UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
-}
-
-Y_UNIT_TEST(AnalyzeSamplingDisabled) {
+Y_UNIT_TEST_TWIN(AnalyzeSamplingDisabled, ColumnShard) {
     TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
         settings.FeatureFlags.SetEnableAnalyzeSampling(false);
     });
     CreateDatabase(env, "Database");
-    CreateEmptyTable(env, "Database", "Table", true);
+    CreateEmptyTable(env, "Database", "Table", ColumnShard);
     TTableClient client(env.GetDriver());
     auto session = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
     const auto execute = [&](const TString& query) {
@@ -459,11 +490,11 @@ Y_UNIT_TEST(AnalyzeSamplingDisabled) {
     UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
 }
 
-Y_UNIT_TEST(RetryPreservesSampleRate) {
+Y_UNIT_TEST_TWIN(RetryPreservesSampleRate, ColumnShard) {
     TTestEnv env(1, 1, false);
     auto& runtime = *env.GetServer().GetRuntime();
     CreateDatabase(env, "Database");
-    const auto table = PrepareColumnTable(env, "Database", "Table", 4);
+    const auto table = PrepareMultiColumnTable(env, "Database", "Table", ColumnShard);
     size_t attempts = 0;
     auto forwards = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
         if (ev->Get()->Ev->Type() != TEvStatistics::TEvAnalyze::EventType || ++attempts != 1) {

@@ -25,15 +25,14 @@ NMonitoring::TDynamicCounterPtr CreateDetailedCounterGroup(
 } // namespace
 
 TSysViewProcessor::TSysViewProcessor(const NActors::TActorId& tablet, TTabletStorageInfo* info, EProcessorMode processorMode)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , TotalInterval(TDuration::Seconds(processorMode == EProcessorMode::FAST ? 5 : 60))
     , CollectInterval(TotalInterval / 2)
+    , ProcessLabeledCountersInterval(TotalInterval)
     , ExternalGroup(new ::NMonitoring::TDynamicCounters)
     , LabeledGroup(new ::NMonitoring::TDynamicCounters)
     , DetailedGroup(CreateDetailedCounterGroup())
-    , DetailedRawGroup(CreateDetailedCounterGroup(
-        ::NMonitoring::TCountableBase::EVisibility::Private))
 {
     InternalGroups["kqp_serverless"] = new ::NMonitoring::TDynamicCounters;
     InternalGroups["tablets_serverless"] = new ::NMonitoring::TDynamicCounters;

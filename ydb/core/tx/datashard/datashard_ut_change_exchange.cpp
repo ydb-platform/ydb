@@ -6179,31 +6179,67 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
     }
 
+    class TBroadcastSenderFixture: public TTestPqEnv {
+    public:
+        TBroadcastSenderFixture()
+            : TTestPqEnv(SimpleTable(), MakeStream(), false)
+            , Runtime(*GetServer()->GetRuntime())
+            , Edge(GetEdgeActor())
+            , StreamId(Ls(Runtime, Edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId)
+        {
+            const auto shard = GetTableShards(GetServer(), Edge, "/Root/Table").at(0);
+            // Use the edge actor as the change server so tests can observe body requests.
+            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}, {}));
+
+            ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
+                if (ev->Recipient != Sender) {
+                    return;
+                }
+                if (ev->Get()->PartitionId == 0) {
+                    Fast = ev->Sender;
+                    ++FastReady;
+                } else if (!Stalled) {
+                    Stalled = ev->Sender;
+                    ev.Reset();
+                }
+            });
+        }
+
+        void DisconnectStalledPartition() {
+            UNIT_ASSERT(Stalled);
+            using TWriter = NPQ::TEvPartitionWriter;
+            Runtime.Send(new IEventHandle(Stalled, Edge,
+                new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+        }
+
+        TTestActorRuntime& Runtime;
+        const TActorId Edge;
+        const TPathId StreamId;
+        TActorId Sender;
+        TActorId Fast;
+        TActorId Stalled;
+        size_t FastReady = 0;
+
+    private:
+        static TCdcStream MakeStream() {
+            auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+            stream.TopicPartitions = 2;
+            return stream;
+        }
+
+        TTestActorRuntime::TEventObserverHolder ReadyObserver;
+    };
+
     Y_UNIT_TEST(BroadcastBodiesCountOnceUntilLastPartitionIsReady) {
         using TExchange = NChangeExchange::TEvChangeExchange;
-        using TReady = NChangeExchange::TEvChangeExchangePrivate::TEvReady;
-        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
-        stream.TopicPartitions = 2;
-        TTestPqEnv env(SimpleTable(), stream, false);
-        auto& runtime = *env.GetServer()->GetRuntime();
-        const auto edge = env.GetEdgeActor();
-        const auto streamId = Ls(runtime, edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId;
-        const auto shard = GetTableShards(env.GetServer(), edge, "/Root/Table").at(0);
-        // Use the edge actor as the change server so we can observe exactly which bodies are requested.
-        const auto sender = runtime.Register(CreateCdcStreamChangeSender({ shard, 1, edge }, streamId, {}, {}));
+        TBroadcastSenderFixture fixture;
+        auto& runtime = fixture.Runtime;
+        const auto edge = fixture.Edge;
+        const auto streamId = fixture.StreamId;
+        const auto sender = fixture.Sender;
 
-        TActorId stalled;
-        size_t fastReady = 0;
-        auto ready = runtime.AddObserver<TReady>([&](auto& ev) {
-            if (ev->Recipient != sender) {
-                return;
-            }
-            if (ev->Get()->PartitionId == 0) {
-                ++fastReady;
-            } else if (!stalled) {
-                stalled = ev->Sender;
-                ev.Reset();
-            }
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> firstAck(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == fixture.Fast;
         });
 
         // Pad the heartbeat so two broadcast bodies fit in the 192 KiB budget and a third must wait.
@@ -6221,26 +6257,28 @@ Y_UNIT_TEST_SUITE(Cdc) {
             auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
             runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
         };
-        auto sendHeartbeat = [&](ui64 order) {
-            enqueue(order);
-            supplyBody(order);
-        };
 
-        sendHeartbeat(1);
-        runtime.WaitFor("first heartbeat acknowledged by the fast partition", [&] {
-            return stalled && fastReady == 2;
+        enqueue(1);
+        supplyBody(1);
+        runtime.WaitFor("first heartbeat acknowledgement held for the fast partition", [&] {
+            return fixture.Stalled && !firstAck.empty();
         }, TDuration::Seconds(10));
-        sendHeartbeat(2);
+        UNIT_ASSERT(firstAck.front()->Get()->IsSuccess());
+
+        // Both bodies must fit before either partition acknowledges the first heartbeat.
+        // Charging each destination separately would prevent requesting the second body.
+        enqueue(2);
+        supplyBody(2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.FastReady, 1);
+        firstAck.Stop().Unblock();
         runtime.WaitFor("second heartbeat acknowledged by the fast partition", [&] {
-            return fastReady == 3;
+            return fixture.FastReady == 3;
         }, TDuration::Seconds(10));
 
         enqueue(3);
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
 
-        using TWriter = NPQ::TEvPartitionWriter;
-        runtime.Send(new IEventHandle(stalled, edge, new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)),
-            0, true);
+        fixture.DisconnectStalledPartition();
         // The replacement replays both retained bodies and frees the budget for the third.
         supplyBody(3);
         TVector<ui64> removed;
@@ -6255,29 +6293,11 @@ Y_UNIT_TEST_SUITE(Cdc) {
 
     Y_UNIT_TEST(EmptyBroadcastsCountUntilLastPartitionIsReady) {
         using TExchange = NChangeExchange::TEvChangeExchange;
-        using TReady = NChangeExchange::TEvChangeExchangePrivate::TEvReady;
-        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
-        stream.TopicPartitions = 2;
-        TTestPqEnv env(SimpleTable(), stream, false);
-        auto& runtime = *env.GetServer()->GetRuntime();
-        const auto edge = env.GetEdgeActor();
-        const auto streamId = Ls(runtime, edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId;
-        const auto shard = GetTableShards(env.GetServer(), edge, "/Root/Table").at(0);
-        const auto sender = runtime.Register(CreateCdcStreamChangeSender({ shard, 1, edge }, streamId, {}, {}));
-
-        TActorId stalled;
-        size_t fastReady = 0;
-        auto ready = runtime.AddObserver<TReady>([&](auto& ev) {
-            if (ev->Recipient != sender) {
-                return;
-            }
-            if (ev->Get()->PartitionId == 0) {
-                ++fastReady;
-            } else if (!stalled) {
-                stalled = ev->Sender;
-                ev.Reset();
-            }
-        });
+        TBroadcastSenderFixture fixture;
+        auto& runtime = fixture.Runtime;
+        const auto edge = fixture.Edge;
+        const auto streamId = fixture.StreamId;
+        const auto sender = fixture.Sender;
 
         // Empty heartbeats still retain records and delivery state. Enqueue enough
         // to exceed the budget even though their total body size is zero.
@@ -6307,14 +6327,12 @@ Y_UNIT_TEST_SUITE(Cdc) {
         supplyBodies();
         UNIT_ASSERT_LT(supplied, heartbeatCount);
         runtime.WaitFor("empty heartbeats acknowledged by the fast partition", [&] {
-            return stalled && fastReady == 2;
+            return fixture.Stalled && fixture.FastReady == 2;
         }, TDuration::Seconds(10));
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(1)));
 
-        using TWriter = NPQ::TEvPartitionWriter;
-        runtime.Send(new IEventHandle(stalled, edge, new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)),
-            0, true);
+        fixture.DisconnectStalledPartition();
         // Completion must release the minimum charge so every remaining batch can proceed.
         while (supplied < heartbeatCount) {
             supplyBodies();

@@ -267,6 +267,27 @@ opentelemetry::nostd::unique_ptr<metrics::Histogram<double>> Meter::CreateDouble
     opentelemetry::nostd::string_view description,
     opentelemetry::nostd::string_view unit) noexcept
 {
+  return CreateDoubleHistogramImpl(name, description, unit, nullptr);
+}
+
+opentelemetry::nostd::unique_ptr<metrics::Histogram<double>>
+Meter::CreateDoubleHistogramWithBoundaries(opentelemetry::nostd::string_view name,
+                                           opentelemetry::nostd::string_view description,
+                                           opentelemetry::nostd::string_view unit,
+                                           const std::vector<double> &boundaries) noexcept
+{
+  auto config        = std::make_shared<HistogramAggregationConfig>();
+  config->boundaries_ = boundaries;
+  auto fallback       = std::make_shared<View>("", "", AggregationType::kHistogram, config);
+  return CreateDoubleHistogramImpl(name, description, unit, fallback);
+}
+
+opentelemetry::nostd::unique_ptr<metrics::Histogram<double>> Meter::CreateDoubleHistogramImpl(
+    opentelemetry::nostd::string_view name,
+    opentelemetry::nostd::string_view description,
+    opentelemetry::nostd::string_view unit,
+    const std::shared_ptr<const View> &fallback_view) noexcept
+{
   if (!ValidateInstrument(name, description, unit))
   {
     OTEL_INTERNAL_LOG_ERROR("Meter::CreateDoubleHistogram - failed. Invalid parameters."
@@ -279,7 +300,7 @@ opentelemetry::nostd::unique_ptr<metrics::Histogram<double>> Meter::CreateDouble
       std::string{name.data(), name.size()}, std::string{description.data(), description.size()},
       std::string{unit.data(), unit.size()}, InstrumentType::kHistogram,
       InstrumentValueType::kDouble};
-  auto storage = RegisterSyncMetricStorage(instrument_descriptor);
+  auto storage = RegisterSyncMetricStorage(instrument_descriptor, fallback_view);
   return opentelemetry::nostd::unique_ptr<metrics::Histogram<double>>{
       new DoubleHistogram(instrument_descriptor, std::move(storage), meter_enabled_state_)};
 }
@@ -463,7 +484,8 @@ const sdk::instrumentationscope::InstrumentationScope *Meter::GetInstrumentation
 }
 
 std::unique_ptr<SyncWritableMetricStorage> Meter::RegisterSyncMetricStorage(
-    InstrumentDescriptor &instrument_descriptor)
+    InstrumentDescriptor &instrument_descriptor,
+    const std::shared_ptr<const View> &fallback_view)
 {
   std::lock_guard<std::mutex> guard(storage_lock_);
   auto ctx = meter_context_.lock();
@@ -482,9 +504,9 @@ std::unique_ptr<SyncWritableMetricStorage> Meter::RegisterSyncMetricStorage(
   auto exemplar_filter_type = ctx->GetExemplarFilter();
 #endif
 
-  auto success = view_registry->FindViews(
+  auto success = view_registry->FindViewsOrFallback(
       instrument_descriptor, *scope_,
-      [this, &instrument_descriptor, &storages
+      [this, &instrument_descriptor, &storages, &fallback_view
 #ifdef ENABLE_METRICS_EXEMPLAR_PREVIEW
        ,
        exemplar_filter_type
@@ -530,7 +552,7 @@ std::unique_ptr<SyncWritableMetricStorage> Meter::RegisterSyncMetricStorage(
               GetExemplarReservoir(view.GetAggregationType(), view.GetAggregationConfig(),
                                    view_instr_desc, exemplar_filter_type),
 #endif
-              view.GetAggregationConfig()));
+              view.GetAggregationConfig(), &view == fallback_view.get() ? fallback_view : nullptr));
           storage_registry_.insert({view_instr_desc, sync_storage});
         }
         auto sync_multi_storage = static_cast<SyncMultiMetricStorage *>(storages.get());
@@ -541,7 +563,8 @@ std::unique_ptr<SyncWritableMetricStorage> Meter::RegisterSyncMetricStorage(
           return true;
         }
         return true;
-      });
+      },
+      fallback_view.get());
 
   if (!success)
   {

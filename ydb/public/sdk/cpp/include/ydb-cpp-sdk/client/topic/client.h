@@ -64,8 +64,9 @@ public:
 
     //! Wait up to timeout for SDK export attempts for Writer updates already queued by this client.
     //! Call after closing Writers and before flushing or shutting down the metric provider. The SDK
-    //! retries failed registrations while this client is alive. Client destruction allows a bounded
-    //! best-effort drain. The metric provider controls collection and delivery.
+    //! retries failed registrations while this client is alive, including after a Writer closes.
+    //! Client destruction allows a bounded best-effort drain. The metric provider controls collection
+    //! and delivery.
     //! A throwing backend update may have applied some or all of that call; the SDK skips replay
     //! of that call and continues sending updates it has yet to attempt. A true result means the
     //! export attempts finished. False means work was still pending at the deadline. Zero timeout
@@ -73,6 +74,20 @@ public:
     //! submissions can be coalesced with the updates being flushed. A closed Producer can still have
     //! an unresolved partition recovery attempt. If its recovery worker is destroyed before the next
     //! attempt starts, the resulting stop is queued at destruction and can arrive after an earlier flush.
+    //!
+    //! Compression tasks can queue new metrics after a Writer closes, including after a successful
+    //! Producer close following a split. To wait for those tasks, retain the SDK compression pool:
+    //! \code
+    //! auto pool = CreateThreadPoolExecutor(2);
+    //! TTopicClientSettings settings;
+    //! settings.DefaultCompressionExecutor(pool);
+    //! TTopicClient client(driver, settings);
+    //! \endcode
+    //! Stop submitting writes, close every Writer, Producer and Reader that uses the pool, and
+    //! release their last handles. Wait for those owners to be destroyed before stopping the pool.
+    //! Then, from outside the pool, call pool->Stop() and FlushWriterMetrics in that order.
+    //! For other executors, wait for their posted tasks to finish after releasing the owners.
+    //! Flush or shut down the provider after the final SDK flush succeeds.
     [[nodiscard]] bool FlushWriterMetrics(TDuration timeout) const;
 
     // Commit offset

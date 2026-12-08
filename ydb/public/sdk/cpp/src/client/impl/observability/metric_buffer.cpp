@@ -768,6 +768,14 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> HistogramWrappers_;
 };
 
+IMetricRegistry& UnwrapMetricBuffer(IMetricRegistry& registry) {
+    auto* underlying = &registry;
+    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
+        underlying = &buffered->GetUnderlying();
+    }
+    return *underlying;
+}
+
 } // anonymous namespace
 
 std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
@@ -787,14 +795,22 @@ std::shared_ptr<ICounter> RegisterCounterWithoutMetricBuffer(
     IMetricRegistry& registry, const std::string& name, const TLabels& labels,
     const std::string& description, const std::string& unit)
 {
-    auto* underlying = &registry;
-    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
-        underlying = &buffered->GetUnderlying();
+    auto& underlying = UnwrapMetricBuffer(registry);
+    if (auto* writer = dynamic_cast<IWriterCounterRegistry*>(&underlying)) {
+        return writer->WriterCounter(name, labels, description, unit);
     }
-    if (auto* writerRegistry = dynamic_cast<IWriterCounterRegistry*>(underlying)) {
-        return writerRegistry->WriterCounter(name, labels, description, unit);
+    return underlying.Counter(name, labels, description, unit);
+}
+
+std::shared_ptr<IHistogram> RegisterHistogramWithoutMetricBuffer(
+    IMetricRegistry& registry, const std::string& name, const std::vector<double>& buckets,
+    const TLabels& labels, const std::string& description, const std::string& unit)
+{
+    auto& underlying = UnwrapMetricBuffer(registry);
+    if (auto* writer = dynamic_cast<IWriterHistogramRegistry*>(&underlying)) {
+        return writer->WriterHistogram(name, buckets, labels, description, unit);
     }
-    return underlying->Counter(name, labels, description, unit);
+    return underlying.Histogram(name, buckets, labels, description, unit);
 }
 
 bool FlushBufferedMetricRegistry(const std::shared_ptr<NMetrics::IMetricRegistry>& registry) {

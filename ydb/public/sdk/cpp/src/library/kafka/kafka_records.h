@@ -2,6 +2,7 @@
 
 #include "kafka.h"
 
+#include <chrono>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -224,6 +225,12 @@ void ReadLegacyRecordBatch(
 
 } // namespace NPrivate
 
+class IKafkaBatchCompressionObserver {
+public:
+    virtual ~IKafkaBatchCompressionObserver() = default;
+    virtual void OnCompressionFinished(std::chrono::steady_clock::duration elapsed, bool succeeded) noexcept = 0;
+};
+
 class TKafkaRecordBatch: public TMessage {
 public:
     struct MessageMeta {
@@ -433,6 +440,10 @@ public:
     i32 Size(TKafkaVersion version) const override;
     void Read(TKafkaReadable& readable, TKafkaVersion version) override;
     void Write(TKafkaWritable& writable, TKafkaVersion version) const override;
+
+    i32 SizeWithCompressionObserver(TKafkaVersion version, IKafkaBatchCompressionObserver* observer) const;
+    void WriteWithCompressionObserver(TKafkaWritable& writable, TKafkaVersion version,
+        IKafkaBatchCompressionObserver* observer) const;
 
     bool operator==(const TKafkaRecordBatch& other) const = default;
 
@@ -684,6 +695,8 @@ TKafkaRecordBatch ReadKafkaRecordBatch(
 TKafkaRecordBatch ReadRecordBatch(TStringBuf data);
 bool SetKafkaBatchBaseOffset(TString& data, ui64 baseOffset);
 TString WriteKafkaRecordBatch(const TKafkaRecordBatch& batch, TKafkaVersion version = 2);
+TString WriteKafkaRecordBatchWithCompressionObserver(const TKafkaRecordBatch& batch, TKafkaVersion version,
+    IKafkaBatchCompressionObserver* observer);
 
 std::pair<EKafkaErrors, ui64> GetBatchBaseSeqNo(const TKafkaBatchHeader& header);
 std::pair<EKafkaErrors, ui64> GetBatchMaxSeqNo(const TKafkaBatchHeader& header, ui64 baseSeqNo);

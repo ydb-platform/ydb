@@ -9,7 +9,9 @@
 #include <util/generic/serialized_enum.h>
 
 #include <algorithm>
+#include <array>
 #include <future>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -18,6 +20,31 @@ namespace NYdb::inline Dev::NTopic {
 namespace {
 
 using namespace NObservability;
+
+// Export in turns so a busy series leaves time for other series and counters.
+constexpr std::size_t MaxDurationSamplesPerTurn = 1024;
+constexpr auto InitialDurationRetryDelay = std::chrono::milliseconds(10);
+constexpr auto MaxDurationRetryDelay = std::chrono::milliseconds(250);
+
+std::string_view GetMetricCodec(ECodec codec) {
+    switch (codec) {
+        case ECodec::RAW:
+            return "raw";
+        case ECodec::GZIP:
+            return "gzip";
+        case ECodec::LZOP:
+            return "lzop";
+        case ECodec::ZSTD:
+            return "zstd";
+        case ECodec::KAFKA_BATCH:
+            return "kafka_batch";
+        default: {
+            constexpr std::uint32_t lastCustomCodec = 19999; // ydb_topic.proto, Codec
+            const auto code = static_cast<std::uint32_t>(codec);
+            return code >= static_cast<std::uint32_t>(ECodec::CUSTOM) && code <= lastCustomCodec ? "custom" : "unknown";
+        }
+    }
+}
 
 std::string_view GetErrorType(TWriterMetrics::EErrorType type) {
     switch (type) {
@@ -47,6 +74,20 @@ std::string_view GetErrorType(TWriterMetrics::EErrorType type) {
             return "unknown_exception";
         case TWriterMetrics::EErrorType::Ydb:
             return kErrorTypeYdb;
+    }
+    Y_UNREACHABLE();
+}
+
+std::string_view GetProcessingErrorType(TWriterMetrics::EProcessingError error) {
+    switch (error) {
+        case TWriterMetrics::EProcessingError::CodecLookup:
+            return MetricValue::kCodecLookupError;
+        case TWriterMetrics::EProcessingError::Compression:
+            return MetricValue::kCompressionError;
+        case TWriterMetrics::EProcessingError::DeferredPublication:
+            return MetricValue::kDeferredPublicationError;
+        case TWriterMetrics::EProcessingError::None:
+            break;
     }
     Y_UNREACHABLE();
 }
@@ -302,7 +343,7 @@ std::uint64_t TWriterMetrics::GetUncompressedSize(const TWriteMessage& message) 
 
 TWriterMessageMetricsPtr TWriterMetrics::MakeMessageMetrics() noexcept {
     try {
-        return MakeIntrusive<TWriterMessageMetrics>();
+        return MakeIntrusive<TWriterMessageMetrics>(TClock::now());
     } catch (...) {
         return {};
     }
@@ -352,6 +393,43 @@ void TWriterMetrics::RecordError(EStatus status, ERetryDecision decision, std::o
             ? EErrorType::Transport : EErrorType::Ydb);
         const std::lock_guard lock(Mutex);
         ++Pending.Errors[{status, decision, errorType}];
+        RequestPublish();
+    } catch (...) {
+        return;
+    }
+}
+
+void TWriterMetrics::RecordProcessing(std::vector<TWriterMessageMetricsPtr> messages,
+    ECodec codec, EProcessingError error, TClock::time_point finishedAt) noexcept
+{
+    std::erase_if(messages, [](const auto& message) {
+        return !message || message->Prepared.exchange(true, std::memory_order_relaxed);
+    });
+    if (messages.empty()) {
+        return;
+    }
+    try {
+        const TDurationKey key{EDuration::Processing, GetMetricCodec(codec), error};
+        const std::lock_guard lock(Mutex);
+        // Transfer the existing batch; convert its timestamps on the publishing lane.
+        DurationSeries[key].Pending.push_back({TProcessingBatch{finishedAt, std::move(messages)}});
+        RequestPublish();
+    } catch (...) {
+        return;
+    }
+}
+
+void TWriterMetrics::RecordCompression(ECodec codec, EProcessingError error, TClock::duration elapsed) noexcept {
+    try {
+        const TDurationKey key{EDuration::Compression, GetMetricCodec(codec), error};
+        const auto value = std::chrono::duration<double>(elapsed).count();
+        const std::lock_guard lock(Mutex);
+        auto& pending = DurationSeries[key].Pending;
+        if (pending.empty() || pending.back().Offset != 0 || pending.back().Remaining() == MaxDurationSamplesPerTurn) {
+            pending.push_back({std::vector<double>{value}});
+        } else {
+            std::get<std::vector<double>>(pending.back().Data).push_back(value);
+        }
         RequestPublish();
     } catch (...) {
         return;
@@ -491,6 +569,8 @@ void TWriterMetrics::Publish() noexcept {
         }
     }
 
+    PublishDurationChunk(nextPublish);
+
     if (nextPublish != TClock::time_point::max()) {
         const std::lock_guard lock(Mutex);
         Pending.Accepted += updates.Accepted;
@@ -527,6 +607,125 @@ bool TWriterMetrics::PublishError(const TErrorKey& key, std::uint64_t& count,
         // Preparing labels has no backend side effects, so keep the entire delta.
         nextPublish = std::min(nextPublish, TClock::now() + PublishRetryDelay);
         return false;
+    }
+}
+
+std::shared_ptr<NMetrics::IHistogram> TWriterMetrics::RegisterDurationHistogram(const TDurationKey& key) {
+    const auto [duration, codec, error] = key;
+    const bool compression = duration == EDuration::Compression;
+    const auto name = compression ? MetricName::kTopicWriterCompressionDuration : MetricName::kTopicWriterMessageProcessingDuration;
+    const auto description = compression
+        ? "Seconds inside each Topic Writer compressor call, excluding queue wait."
+        : "Seconds from admission to a prepared block or processing error for each Topic Writer message, including RAW and pre-encoded messages.";
+    auto labels = BaseLabels;
+    labels.emplace(MetricLabel::kCodec, codec);
+    labels.emplace(MetricLabel::kOutcome, error == EProcessingError::None ? MetricValue::kOutcomeOk : MetricValue::kOutcomeError);
+    if (error != EProcessingError::None) {
+        labels.emplace(MetricLabel::kErrorType, GetProcessingErrorType(error));
+    }
+    return RegisterHistogramWithoutMetricBuffer(
+        *Registry, std::string(name), GetTopicWriterDurationBuckets(), labels, description, std::string(MetricUnit::kSeconds));
+}
+
+std::size_t TWriterMetrics::TDurationBatch::Remaining() const noexcept {
+    const auto* processing = std::get_if<TProcessingBatch>(&Data);
+    return (processing ? processing->Messages.size() : std::get<std::vector<double>>(Data).size()) - Offset;
+}
+
+void TWriterMetrics::PublishDurationChunk(TClock::time_point& nextPublish) noexcept {
+    // Detach one batch while calling the backend. Its queue entry stays valid and
+    // fresh work can be accepted while the callback is in progress.
+    std::list<TDurationBatch> work;
+    TDurationKey key;
+    TDurationSeries* series;
+    {
+        const std::lock_guard lock(Mutex);
+        const auto now = TClock::now();
+        auto firstReady = DurationSeries.end();
+        auto nextReady = DurationSeries.end();
+        std::size_t readyCount = 0;
+        for (auto it = DurationSeries.begin(); it != DurationSeries.end(); ++it) {
+            if (it->second.Pending.empty()) {
+                continue;
+            }
+            if (it->second.RetryAt > now) {
+                nextPublish = std::min(nextPublish, it->second.RetryAt);
+                continue;
+            }
+            ++readyCount;
+            if (firstReady == DurationSeries.end()) {
+                firstReady = it;
+            }
+            if (nextReady == DurationSeries.end() && (!LastDurationKey || *LastDurationKey < it->first)) {
+                nextReady = it;
+            }
+        }
+        if (firstReady == DurationSeries.end()) {
+            return;
+        }
+        if (readyCount > 1) {
+            nextPublish = std::min(nextPublish, now);
+        }
+        const auto selected = nextReady == DurationSeries.end() ? firstReady : nextReady;
+        key = selected->first;
+        LastDurationKey = key;
+        series = &selected->second;
+        work.splice(work.begin(), series->Pending, series->Pending.begin());
+    }
+
+    auto& batch = work.front();
+    const auto count = std::min(batch.Remaining(), MaxDurationSamplesPerTurn);
+    const auto processing = std::get_if<TProcessingBatch>(&batch.Data);
+    const auto takeSample = [&] {
+        const auto index = batch.Offset++;
+        if (processing) {
+            auto message = std::move(processing->Messages[index]);
+            return std::chrono::duration<double>(processing->FinishedAt - message->AcceptedAt).count();
+        }
+        return std::get<std::vector<double>>(batch.Data)[index];
+    };
+    bool retry;
+    try {
+        if (!series->Handle) {
+            series->Handle = RegisterDurationHistogram(key);
+        }
+        if (series->Handle) {
+            if (auto* bulk = dynamic_cast<IWriterHistogram*>(series->Handle.get())) {
+                std::array<double, MaxDurationSamplesPerTurn> samples;
+                const auto chunk = std::span(samples).first(count);
+                for (auto& sample : chunk) {
+                    sample = takeSample();
+                }
+                bulk->RecordBatch(chunk);
+            } else {
+                for (std::size_t i = 0; i < count; ++i) {
+                    // A throwing Record may already have applied this sample. The
+                    // remaining samples have not been attempted and stay queued.
+                    series->Handle->Record(takeSample());
+                }
+            }
+        }
+        retry = !series->Handle;
+    } catch (...) {
+        retry = true;
+    }
+
+    const auto now = TClock::now();
+    if (retry) {
+        series->RetryDelay = std::clamp(series->RetryDelay * 2,
+            TClock::duration(InitialDurationRetryDelay), TClock::duration(MaxDurationRetryDelay));
+        series->RetryAt = now + series->RetryDelay;
+    } else {
+        series->RetryAt = {};
+        series->RetryDelay = {};
+    }
+
+    const std::lock_guard lock(Mutex);
+    if (batch.Remaining() > 0) {
+        series->Pending.splice(series->Pending.begin(), work);
+    }
+    if (!series->Pending.empty()) {
+        nextPublish = std::min(nextPublish, std::max(series->RetryAt, now));
     }
 }
 

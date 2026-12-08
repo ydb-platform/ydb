@@ -4,9 +4,11 @@
 #include "topic_path.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
+#include <ydb/public/sdk/cpp/src/client/topic/codecs/kafka_batch_compression.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/trace_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <library/cpp/string_utils/url/url.h>
 
@@ -39,6 +41,24 @@ namespace {
 using TTxId = std::pair<std::string_view, std::string_view>;
 
 constexpr std::string_view MESSAGE_ATTRIBUTE_KEY = "__key";
+
+class TKafkaCompressionMetrics final : public NKafka::IKafkaBatchCompressionObserver {
+public:
+    TKafkaCompressionMetrics(TWriterMetrics& metrics, ECodec codec)
+        : Metrics(metrics)
+        , Codec(codec)
+    {
+    }
+
+    void OnCompressionFinished(TWriterMetrics::TClock::duration elapsed, bool succeeded) noexcept override {
+        Metrics.RecordCompression(Codec, succeeded ? TWriterMetrics::EProcessingError::None
+            : TWriterMetrics::EProcessingError::Compression, elapsed);
+    }
+
+private:
+    TWriterMetrics& Metrics;
+    ECodec Codec;
+};
 
 std::optional<std::string> GetMessageKey(const std::vector<std::pair<std::string, std::string>>& messageMeta) {
     for (const auto& [key, value] : messageMeta) {
@@ -898,7 +918,7 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
     auto issues = ValidateDeferredPublicationMessage(message);
     if (!issues.Empty()) {
         with_lock(Lock) {
-            MarkDeferredPublicationRejection();
+            MarkDeferredPublicationRejection(message, std::move(messageMetrics));
             CloseImpl(EStatus::BAD_REQUEST, std::move(issues));
         }
         return;
@@ -940,7 +960,7 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
         } else if (auto* deferred = std::get_if<TDeferredPublication>(&writeContext)) {
             auto& ackState = TDeferredPublication::TAccess::AckState(*deferred);
             if (!ackState->TryOnWrite()) {
-                MarkDeferredPublicationRejection();
+                MarkDeferredPublicationRejection(message, std::move(messageMetrics));
                 CloseImpl(
                     EStatus::BAD_REQUEST,
                     "Write after Publish/Cancel is not allowed for this deferred publication");
@@ -965,6 +985,7 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
                 std::move(writeContext), std::move(messageMetrics)
         );
         if (WriterMetrics && !ProducerSubsession && !Aborting) {
+            CurrentBatch.Messages.back().Metrics = WriterMetrics->MakeMessageMetrics();
             WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message));
         }
 
@@ -979,10 +1000,22 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
     }
 }
 
-void TWriteSessionImpl::MarkDeferredPublicationRejection() {
+void TWriteSessionImpl::MarkDeferredPublicationRejection(
+    const TWriteMessage& message, TWriterMessageMetricsPtr messageMetrics)
+{
     Y_ABORT_UNLESS(Lock.IsLocked());
     if (WriterMetrics && ProducerSubsession && !Aborting) {
         DeferredPublicationRejected.store(true, std::memory_order_relaxed);
+        if (messageMetrics) {
+            const auto failedAt = TWriterMetrics::TClock::now();
+            try {
+                WriterMetrics->RecordProcessing({std::move(messageMetrics)}, message.Codec.value_or(Settings.Codec_),
+                    TWriterMetrics::EProcessingError::DeferredPublication, failedAt);
+            } catch (...) {
+                // Creating metrics must not interfere with the rejection.
+                return;
+            }
+        }
     }
 }
 
@@ -1768,6 +1801,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
     // task finishes on a pool thread, and destroying the pool from its own thread leaves the
     // sibling workers unjoined (YDBBUGS-957).
     auto lambda = [cbContext = SelfContext,
+                   writerMetrics = WriterMetrics,
                    codec = Settings.Codec_,
                    batchInnerCodec = Settings.BatchInnerCodec_,
                    level = Settings.CompressionLevel_,
@@ -1776,20 +1810,54 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
-        const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
-        TWriteBlockCompression compression{
-            .Codec = codec,
-            .Payloads = blockPtr->OriginalDataRefs,
-            .CreatedAt = blockPtr->CreatedAt,
-            .MessageKeys = blockPtr->MessageKeys,
-            .Data = blockPtr->Data,
-            .CodecID = blockPtr->CodecID,
-            .Compressed = blockPtr->Compressed,
-            .BaseSequence = baseSequence,
-            .BatchInnerCodec = batchInnerCodec,
-            .CompressionLevel = level,
-        };
-        codecImpl->CompressWriteBlock(compression);
+        using TMetrics = TWriterMetrics;
+        std::optional<TMetrics::TClock::time_point> startedAt;
+        bool codecFound = false;
+        try {
+            const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
+            codecFound = true;
+            TWriteBlockCompression compression{
+                .Codec = codec,
+                .Payloads = blockPtr->OriginalDataRefs,
+                .CreatedAt = blockPtr->CreatedAt,
+                .MessageKeys = blockPtr->MessageKeys,
+                .Data = blockPtr->Data,
+                .CodecID = blockPtr->CodecID,
+                .Compressed = blockPtr->Compressed,
+                .BaseSequence = baseSequence,
+                .BatchInnerCodec = batchInnerCodec,
+                .CompressionLevel = level,
+            };
+            const bool kafkaFraming = writerMetrics && dynamic_cast<const TKafkaBatchCodec*>(codecImpl);
+            if (kafkaFraming && batchInnerCodec) {
+                TKafkaCompressionMetrics observer(*writerMetrics, *batchInnerCodec);
+                CompressKafkaWriteBlock(compression, &observer);
+            } else {
+                if (writerMetrics && !kafkaFraming) {
+                    startedAt = TMetrics::TClock::now();
+                }
+                codecImpl->CompressWriteBlock(compression);
+            }
+        } catch (...) {
+            if (writerMetrics) {
+                const auto failedAt = TMetrics::TClock::now();
+                const auto error = codecFound ? TMetrics::EProcessingError::Compression : TMetrics::EProcessingError::CodecLookup;
+                if (startedAt) {
+                    writerMetrics->RecordCompression(codec, error, failedAt - *startedAt);
+                }
+                if (auto self = cbContext->LockShared(); self && !self->Aborting) {
+                    writerMetrics->RecordProcessing(std::move(blockPtr->ProcessingMetrics), codec, error, failedAt);
+                }
+            }
+            throw;
+        }
+        if (startedAt) {
+            const auto actualCodec = static_cast<ECodec>(blockPtr->CodecID);
+            // A user codec can try compression and keep the original bytes. In
+            // that case the configured codec identifies the timed invocation.
+            const auto compressionCodec = blockPtr->Compressed && actualCodec != ECodec::RAW ? actualCodec : codec;
+            writerMetrics->RecordCompression(compressionCodec, TMetrics::EProcessingError::None, TMetrics::TClock::now() - *startedAt);
+        }
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
         }
@@ -1835,7 +1903,7 @@ TMemoryUsageChange TWriteSessionImpl::OnCompressedImpl(TBlock&& block) {
         (*Counters->BytesInflightCompressed) += block.Data.size();
     }
 
-    PackedMessagesToSend.emplace(std::move(block));
+    QueuePreparedBlockImpl(std::move(block));
 
     if (!CompressionExecutor->IsAsync()) {
         SendImpl();
@@ -1850,6 +1918,18 @@ TMemoryUsageChange TWriteSessionImpl::OnCompressedImpl(TBlock&& block) {
         });
     }
     return memoryUsage;
+}
+
+void TWriteSessionImpl::QueuePreparedBlockImpl(TBlock&& block) {
+    Y_ABORT_UNLESS(Lock.IsLocked());
+
+    const auto metricCodec = static_cast<ECodec>(block.CodecID);
+    auto metrics = std::move(block.ProcessingMetrics);
+    PackedMessagesToSend.emplace(std::move(block));
+    if (!metrics.empty() && !Aborting) {
+        WriterMetrics->RecordProcessing(std::move(metrics), metricCodec, TWriterMetrics::EProcessingError::None,
+            TWriterMetrics::TClock::now());
+    }
 }
 
 // Set SessionEstablished = false and bring back "sent" messages to proper queues
@@ -1985,13 +2065,19 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
                 OriginalMessagesToSend.emplace_back(id, createTs, datum.size(),
                                                std::move(currMessage.WriteContext));
             }
-            OriginalMessagesToSend.back().Metrics = std::move(currMessage.Metrics);
+            if (currMessage.Metrics) {
+                if (ProducerSubsession) {
+                    // The Producer shares this state with the streams that retry the message.
+                    OriginalMessagesToSend.back().Metrics = currMessage.Metrics;
+                }
+                block.TrackProcessing(std::move(currMessage.Metrics));
+            }
         }
 
         block.Data = std::move(CurrentBatch.Data);
 
         if (skipCompression) {
-            PackedMessagesToSend.emplace(std::move(block));
+            QueuePreparedBlockImpl(std::move(block));
         } else {
             CompressImpl(std::move(block));
         }

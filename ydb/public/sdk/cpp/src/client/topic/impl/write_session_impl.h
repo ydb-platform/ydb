@@ -250,6 +250,7 @@ private:
         mutable std::vector<std::string_view> OriginalDataRefs;
         mutable std::vector<TInstant> CreatedAt;
         mutable std::vector<std::optional<std::string>> MessageKeys;
+        mutable std::vector<TWriterMessageMetricsPtr> ProcessingMetrics;
         mutable TBuffer Data;
         bool Compressed = false;
         mutable bool Valid = true;
@@ -257,6 +258,15 @@ private:
         TBlock& operator=(TBlock&&) = default;
         TBlock(TBlock&&) = default;
         TBlock() = default;
+
+        void TrackProcessing(TWriterMessageMetricsPtr metrics) noexcept {
+            try {
+                ProcessingMetrics.push_back(std::move(metrics));
+            } catch (...) {
+                // A metrics allocation failure does not reject the write.
+                return;
+            }
+        }
 
         //For taking ownership by copying from const object, f.e. lambda -> std::function, priority_queue
         void Move(const TBlock& rhs) {
@@ -269,6 +279,7 @@ private:
             OriginalDataRefs.swap(rhs.OriginalDataRefs);
             CreatedAt.swap(rhs.CreatedAt);
             MessageKeys.swap(rhs.MessageKeys);
+            ProcessingMetrics.swap(rhs.ProcessingMetrics);
             Data.Swap(rhs.Data);
             Compressed = rhs.Compressed;
 
@@ -276,6 +287,7 @@ private:
             rhs.OriginalDataRefs.clear();
             rhs.CreatedAt.clear();
             rhs.MessageKeys.clear();
+            rhs.ProcessingMetrics.clear();
         }
     };
 
@@ -451,7 +463,7 @@ private:
     void WriteInternal(TContinuationToken&& continuationToken, TWriteMessage&& message,
                        TWriterMessageMetricsPtr messageMetrics = {});
 
-    void MarkDeferredPublicationRejection();
+    void MarkDeferredPublicationRejection(const TWriteMessage& message, TWriterMessageMetricsPtr messageMetrics);
     void FlushWriteIfRequiredImpl();
     size_t WriteBatchImpl();
     void Start(const TDuration& delay);
@@ -482,6 +494,7 @@ private:
     void CompressImpl(TBlock&& block);
     void OnCompressed(TBlock&& block, bool isSyncCompression=false);
     TMemoryUsageChange OnCompressedImpl(TBlock&& block);
+    void QueuePreparedBlockImpl(TBlock&& block);
 
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();

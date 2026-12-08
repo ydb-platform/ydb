@@ -8,6 +8,7 @@
 // emitter and the test that asserts on the same name.
 
 #include <string_view>
+#include <vector>
 
 namespace NYdb::inline Dev::NObservability {
 
@@ -135,6 +136,8 @@ inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.write
 inline constexpr std::string_view kTopicWriterSendingBytes = "ydb.topic.writer.sending.bytes";
 inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
 inline constexpr std::string_view kTopicWriterSessionErrors = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterCompressionDuration = "ydb.topic.writer.compression.duration";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration = "ydb.topic.writer.message.processing.duration";
 
 } // namespace MetricName
 
@@ -155,6 +158,15 @@ inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
+// Shared seconds boundaries for Topic Writer wait and per-message durations.
+// Export lanes can register histograms during static teardown.
+inline std::vector<double> GetTopicWriterDurationBuckets() {
+    return {
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
+        0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Metrics: shared label keys (same Semconv strings as SpanAttr / AttrKey).
 // ---------------------------------------------------------------------------
@@ -173,6 +185,8 @@ inline constexpr std::string_view kTopic = "topic";
 inline constexpr std::string_view kWriterName = "writer.name";
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";
+inline constexpr std::string_view kCodec = "codec";
+inline constexpr std::string_view kOutcome = "outcome";
 
 } // namespace MetricLabel
 
@@ -191,6 +205,11 @@ inline constexpr std::string_view kSessionStateUsed = "used";
 inline constexpr std::string_view kSessionErrorRetryDecisionRetry = "retry";
 inline constexpr std::string_view kSessionErrorRetryDecisionStop = "stop";
 inline constexpr std::string_view kUnknownStatus = "unknown";
+inline constexpr std::string_view kOutcomeOk = "ok";
+inline constexpr std::string_view kOutcomeError = "error";
+inline constexpr std::string_view kCodecLookupError = "codec_lookup_error";
+inline constexpr std::string_view kCompressionError = "compression_error";
+inline constexpr std::string_view kDeferredPublicationError = "deferred_publication_error";
 inline constexpr std::string_view kException = "exception";
 
 } // namespace MetricValue

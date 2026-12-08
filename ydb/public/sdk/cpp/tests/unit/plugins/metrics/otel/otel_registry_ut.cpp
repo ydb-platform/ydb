@@ -11,6 +11,7 @@
 #include <opentelemetry/sdk/metrics/data/point_data.h>
 #include <opentelemetry/sdk/metrics/export/metric_producer.h>
 #include <opentelemetry/sdk/metrics/instruments.h>
+#include <opentelemetry/sdk/metrics/meter.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/metric_reader.h>
 #include <opentelemetry/sdk/metrics/view/view_registry.h>
@@ -18,11 +19,13 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <future>
-#include <utility>
+#include <map>
 #include <thread>
+#include <utility>
 
 namespace nostd       = opentelemetry::nostd;
 namespace sdkmetrics  = opentelemetry::sdk::metrics;
@@ -34,6 +37,19 @@ using namespace NYdb;
 using namespace NYdb::NMetrics;
 
 namespace {
+template <typename TMeter>
+concept CInstrumentHistogramBoundaries = requires(TMeter& meter, const std::string& text, const std::vector<double>& buckets) {
+    meter.CreateDoubleHistogramWithBoundaries(text, text, text, buckets);
+};
+
+constexpr bool HasInstrumentHistogramBoundaries = CInstrumentHistogramBoundaries<sdkmetrics::Meter>;
+
+template <typename TMeter>
+concept CHasAddressableHistogramFactory = requires { &TMeter::CreateDoubleHistogram; };
+
+static_assert(!HasInstrumentHistogramBoundaries || CHasAddressableHistogramFactory<sdkmetrics::Meter>);
+
+
 class TInMemoryMetricReader : public sdkmetrics::MetricReader {
 public:
     sdkmetrics::AggregationTemporality GetAggregationTemporality(
@@ -90,6 +106,24 @@ TFixture MakeFixture() {
         std::shared_ptr<otmetrics::MeterProvider>(f.RawProvider));
     f.Registry = CreateOtelMetricRegistry(apiProvider);
     return f;
+}
+
+std::map<std::string, sdkmetrics::HistogramPointData> ReadHistograms(TInMemoryMetricReader* reader) {
+    std::map<std::string, sdkmetrics::HistogramPointData> histograms;
+    reader->Collect([&](sdkmetrics::ResourceMetrics& metrics) {
+        for (const auto& scope : metrics.scope_metric_data_) {
+            for (const auto& data : scope.metric_data_) {
+                for (const auto& point : data.point_data_attr_) {
+                    if (const auto* histogram = nostd::get_if<sdkmetrics::HistogramPointData>(&point.point_data)) {
+                        EXPECT_EQ(data.instrument_descriptor.unit_, "s");
+                        EXPECT_TRUE(histograms.emplace(data.instrument_descriptor.name_, *histogram).second);
+                    }
+                }
+            }
+        }
+        return true;
+    });
+    return histograms;
 }
 
 template <typename T>
@@ -166,26 +200,6 @@ void AssertRegistrationDuringInvalidInstrumentCallback(const std::shared_ptr<IMe
 }
 
 #if OPENTELEMETRY_ABI_VERSION_NO >= 2
-std::optional<std::vector<double>> ReadHistogramBoundaries(TInMemoryMetricReader* reader, const std::string& name) {
-    std::optional<std::vector<double>> observed;
-    reader->Collect([&](sdkmetrics::ResourceMetrics& metrics) {
-        for (const auto& scope : metrics.scope_metric_data_) {
-            for (const auto& data : scope.metric_data_) {
-                if (data.instrument_descriptor.name_ != name) {
-                    continue;
-                }
-                for (const auto& point : data.point_data_attr_) {
-                    if (const auto* histogram = nostd::get_if<sdkmetrics::HistogramPointData>(&point.point_data)) {
-                        observed = histogram->boundaries_;
-                    }
-                }
-            }
-        }
-        return true;
-    });
-    return observed;
-}
-
 std::shared_ptr<IMetricRegistry> RecreateMeterRegistry(const TFixture& fixture) {
     fixture.RawProvider->RemoveMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver(), "");
     return CreateOtelMetricRegistry(nostd::shared_ptr<otmetrics::MeterProvider>(
@@ -374,13 +388,13 @@ TEST(OtelRegistryCaching, HistogramCacheHitConfiguresViewForRecreatedMeter) {
     auto f = MakeFixture();
     const std::string name = "test.registration.cached.histogram";
     const std::vector<double> boundaries{0.5, 2.0, 7.0};
-    const auto cached = f.Registry->Histogram(name, {});
+    const auto cached = f.Registry->Histogram(name, {}, {}, "test duration", "s");
     ASSERT_NE(cached, nullptr);
-    EXPECT_EQ(f.Registry->Histogram(name, boundaries).get(), cached.get());
+    EXPECT_EQ(f.Registry->Histogram(name, boundaries, {}, "test duration", "s").get(), cached.get());
 
     auto replacement = RecreateMeterRegistry(f);
-    replacement->Histogram(name, {})->Record(1.0);
-    EXPECT_EQ(ReadHistogramBoundaries(f.Reader, name), boundaries);
+    replacement->Histogram(name, {}, {}, "test duration", "s")->Record(1.0);
+    EXPECT_EQ(ReadHistograms(f.Reader).at(name).boundaries_, boundaries);
 }
 
 TEST(OtelRegistryCaching, RecreatedMeterRegistersDuringValidCounterCallback) {
@@ -397,13 +411,42 @@ TEST(OtelRegistryCaching, RecreatedMeterConfiguresHistogramDuringValidCounterCal
         GTEST_SKIP() << "The ViewRegistry snapshot is required for reentrant AddView";
     }
     auto f = MakeFixture();
+    const std::string name = "test.registration.recreated.histogram";
     const std::vector<double> boundaries{0.5, 2.0, 7.0};
     AssertRegistrationOnRecreatedMeter(f, [&] {
         auto replacement = RecreateMeterRegistry(f);
-        replacement->Histogram("test.registration.recreated.histogram", boundaries)->Record(1.0);
+        replacement->Histogram(name, boundaries, {}, "test duration", "s")->Record(1.0);
+    });
+    EXPECT_EQ(ReadHistograms(f.Reader).at(name).boundaries_, boundaries);
+}
+
+TEST(OtelRegistryCaching, RecreatedMeterRegistersWriterHistogramDuringValidCounterCallback) {
+    auto f = MakeFixture();
+    const std::string name = "test.registration.recreated.histogram";
+    const std::vector<double> boundaries{0.5, 2.0, 7.0};
+    const auto configureView = [&] {
+        auto config = std::make_shared<sdkmetrics::HistogramAggregationConfig>();
+        config->boundaries_ = boundaries;
+        f.RawProvider->AddView(
+            std::make_unique<sdkmetrics::InstrumentSelector>(sdkmetrics::InstrumentType::kHistogram, name, "s"),
+            std::make_unique<sdkmetrics::MeterSelector>(std::string(NObservability::Meter::kSdkName), GetSdkSemver(), ""),
+            std::make_unique<sdkmetrics::View>("", "", sdkmetrics::AggregationType::kHistogram, config));
+    };
+    if constexpr (!CSupportsConcurrentAddView<sdkmetrics::ViewRegistry>) {
+        configureView();
+    }
+    AssertRegistrationOnRecreatedMeter(f, [&] {
+        auto replacement = RecreateMeterRegistry(f);
+        if constexpr (CSupportsConcurrentAddView<sdkmetrics::ViewRegistry>) {
+            configureView();
+        }
+        NObservability::RegisterHistogramWithoutMetricBuffer(*replacement, name, {1.0, 5.0}, {},
+            "test duration", "s")->Record(1.0);
     });
 
-    EXPECT_EQ(ReadHistogramBoundaries(f.Reader, "test.registration.recreated.histogram"), boundaries);
+    const auto observed = ReadHistograms(f.Reader);
+    ASSERT_TRUE(observed.contains(name));
+    EXPECT_EQ(observed.at(name).boundaries_, boundaries);
 }
 #endif
 
@@ -507,4 +550,241 @@ TEST(OtelRegistryGaugeBehaviour, AddAndSetInteroperateWithoutAccumulation) {
     auto value = ReadSumPoint<double>(f.Reader, "test.add_set");
     ASSERT_TRUE(value.has_value());
     EXPECT_DOUBLE_EQ(*value, 4.0);
+}
+
+TEST(OtelRegistryHistogram, WriterProcessingUsesSecondsBucketsAndOverflow) {
+    using namespace NYdb::NObservability;
+    auto f = MakeFixture();
+    const std::string metric(MetricName::kTopicWriterMessageProcessingDuration);
+    const std::string providerDefault = "test.histogram.provider_default";
+    if constexpr (!HasInstrumentHistogramBoundaries) {
+        f.Registry->Histogram(providerDefault, {}, {}, "Provider defaults", "s")->Record(60.0);
+    }
+    auto histogram = RegisterHistogramWithoutMetricBuffer(*f.Registry, metric, GetTopicWriterDurationBuckets(),
+        {{"topic", "sample"}, {"writer.name", "writer"}}, "Writer processing duration", "s");
+    histogram->RecordMany({60.0, 120.0});
+
+    const auto recorded = ReadHistograms(f.Reader);
+    ASSERT_EQ(recorded.size(), HasInstrumentHistogramBoundaries ? 1u : 2u);
+    ASSERT_TRUE(recorded.contains(metric));
+    if constexpr (!HasInstrumentHistogramBoundaries) {
+        ASSERT_TRUE(recorded.contains(providerDefault));
+    }
+    const auto& point = recorded.at(metric);
+    const auto boundaries = HasInstrumentHistogramBoundaries
+        ? GetTopicWriterDurationBuckets() : recorded.at(providerDefault).boundaries_;
+    ASSERT_EQ(point.boundaries_, boundaries);
+    if constexpr (HasInstrumentHistogramBoundaries) {
+        ASSERT_EQ(boundaries.size(), 18u);
+        EXPECT_EQ(boundaries.back(), 60.0);
+    }
+    EXPECT_EQ(point.count_, 2u);
+    EXPECT_DOUBLE_EQ(nostd::get<double>(point.sum_), 180.0);
+    std::vector<uint64_t> counts(boundaries.size() + 1);
+    for (const double value : {60.0, 120.0}) {
+        const auto bucket = std::lower_bound(boundaries.begin(), boundaries.end(), value);
+        ++counts[bucket - boundaries.begin()];
+    }
+    EXPECT_EQ(point.counts_, counts);
+}
+
+TEST(OtelRegistryHistogram, WriterDurationBatchesPreserveRawValuesForApplicationViews) {
+    using namespace NYdb::NObservability;
+    using namespace NYdb::NTopic;
+    using TMetrics = TWriterMetrics;
+    auto f = MakeFixture();
+    const std::map<std::string, std::string> views{
+        {std::string(MetricName::kTopicWriterMessageProcessingDuration), "app.writer.processing"},
+        {std::string(MetricName::kTopicWriterCompressionDuration), "app.writer.compression"},
+    };
+    auto config = std::make_shared<sdkmetrics::HistogramAggregationConfig>();
+    config->boundaries_ = {0.017, 100.0};
+    for (const auto& [metric, view] : views) {
+        f.RawProvider->AddView(
+            std::make_unique<sdkmetrics::InstrumentSelector>(sdkmetrics::InstrumentType::kHistogram, metric, "s"),
+            std::make_unique<sdkmetrics::MeterSelector>(std::string(Meter::kSdkName), GetSdkSemver(), ""),
+            std::make_unique<sdkmetrics::View>(view, "", sdkmetrics::AggregationType::kHistogram, config));
+    }
+
+    auto executor = TMetrics::CreateExecutor();
+    auto writer = TMetrics::Create(TWriteSessionSettings().Path("topic").WriterName("writer"), f.Registry, executor);
+    ASSERT_TRUE(writer);
+    const auto finishedAt = TMetrics::TClock::now();
+    std::vector<TWriterMessageMetricsPtr> messages;
+    // The first two values share a default SDK bucket and straddle the application boundary.
+    for (const double seconds : {0.015625, 0.01953125, 60.0, 120.125}) {
+        const auto elapsed =
+            std::chrono::duration_cast<TMetrics::TClock::duration>(std::chrono::duration<double>(seconds));
+        messages.push_back(MakeIntrusive<TWriterMessageMetrics>(finishedAt - elapsed));
+        writer->RecordCompression(ECodec::GZIP, TMetrics::EProcessingError::None, elapsed);
+    }
+    writer->RecordProcessing(std::move(messages), ECodec::GZIP, TMetrics::EProcessingError::None, finishedAt);
+    writer.reset();
+    ASSERT_TRUE(TMetrics::Flush(executor, TDuration::Seconds(5)));
+
+    const auto recorded = ReadHistograms(f.Reader);
+    ASSERT_EQ(recorded.size(), views.size());
+    for (const auto& [metric, view] : views) {
+        ASSERT_TRUE(recorded.contains(view)) << metric;
+        const auto& point = recorded.at(view);
+        EXPECT_EQ(point.boundaries_, config->boundaries_);
+        EXPECT_EQ(point.count_, 4u);
+        EXPECT_DOUBLE_EQ(nostd::get<double>(point.sum_), 180.16015625);
+        EXPECT_EQ(point.counts_, (std::vector<uint64_t>{1, 2, 1}));
+    }
+}
+
+TEST(OtelRegistryHistogram, OrdinaryHistogramsHonorConfiguredViewsWithoutExplicitBuckets) {
+    using NYdb::NObservability::Meter::kSdkName;
+    auto f = MakeFixture();
+    const std::string customized = "test.histogram.customized";
+    const std::string dropped = "test.histogram.dropped";
+    const std::string ordinary = "test.histogram.ordinary";
+    auto config = std::make_shared<sdkmetrics::HistogramAggregationConfig>();
+    config->boundaries_ = {0.05, 2.0};
+    f.RawProvider->AddView(
+        std::make_unique<sdkmetrics::InstrumentSelector>(sdkmetrics::InstrumentType::kHistogram, customized, "s"),
+        std::make_unique<sdkmetrics::MeterSelector>(std::string(kSdkName), GetSdkSemver(), ""),
+        std::make_unique<sdkmetrics::View>(customized, "", sdkmetrics::AggregationType::kHistogram, config));
+    f.RawProvider->AddView(
+        std::make_unique<sdkmetrics::InstrumentSelector>(sdkmetrics::InstrumentType::kHistogram, dropped, "s"),
+        std::make_unique<sdkmetrics::MeterSelector>(std::string(kSdkName), GetSdkSemver(), ""),
+        std::make_unique<sdkmetrics::View>("", "", sdkmetrics::AggregationType::kDrop));
+    const std::vector<double> ordinaryBuckets{0.01, 1.0};
+    for (const auto& metric : {customized, dropped, ordinary}) {
+        const auto buckets = metric == ordinary ? ordinaryBuckets : std::vector<double>{};
+        f.Registry->Histogram(metric, buckets, {}, "test duration", "s")->RecordMany({0.001, 0.1, 4.0});
+    }
+    const auto recorded = ReadHistograms(f.Reader);
+    ASSERT_EQ(recorded.size(), 2u);
+    EXPECT_EQ(recorded.at(customized).boundaries_, config->boundaries_);
+    EXPECT_EQ(recorded.at(customized).count_, 3u);
+    EXPECT_FALSE(recorded.contains(dropped));
+    EXPECT_EQ(recorded.at(ordinary).boundaries_, ordinaryBuckets);
+    EXPECT_EQ(recorded.at(ordinary).counts_, (std::vector<uint64_t>{1, 1, 1}));
+}
+
+TEST(OtelRegistryHistogram, PublicHistogramInWriterNamespaceKeepsExplicitBuckets) {
+    auto f = MakeFixture();
+    const std::string name = "ydb.topic.writer.enqueue.duration";
+    const std::vector<double> buckets{0.01, 0.1, 1.0};
+    f.Registry->Histogram(name, buckets, {}, "application enqueue duration", "s")->Record(0.1);
+    EXPECT_EQ(ReadHistograms(f.Reader).at(name).boundaries_, buckets);
+}
+
+TEST(OtelRegistryHistogram, PublicAndWriterHistogramsWithTheSameNameKeepDistinctBoundaries) {
+    using namespace NYdb::NObservability;
+    auto f = MakeFixture();
+    const std::string name(MetricName::kTopicWriterMessageProcessingDuration);
+    const TLabels labels{{"topic", "sample"}, {"writer.name", "writer"}};
+    const std::vector<double> publicBuckets{0.01, 1.0};
+    auto writer = RegisterHistogramWithoutMetricBuffer(*f.Registry, name, GetTopicWriterDurationBuckets(),
+        labels, "Writer processing duration", "s");
+    auto ordinary = f.Registry->Histogram(name, publicBuckets, labels, "application processing duration", "s");
+    ASSERT_TRUE(writer && ordinary);
+    EXPECT_NE(writer.get(), ordinary.get());
+    EXPECT_EQ(f.Registry->Histogram(name, publicBuckets, labels, "application processing duration", "s"), ordinary);
+    writer->Record(0.001);
+    ordinary->Record(0.1);
+
+    std::map<std::string, sdkmetrics::HistogramPointData> histograms;
+    f.Reader->Collect([&](sdkmetrics::ResourceMetrics& metrics) {
+        for (const auto& scope : metrics.scope_metric_data_) {
+            for (const auto& metric : scope.metric_data_) {
+                if (metric.instrument_descriptor.name_ == name) {
+                    EXPECT_EQ(metric.point_data_attr_.size(), 1u);
+                    for (const auto& point : metric.point_data_attr_) {
+                        if (const auto* histogram = nostd::get_if<sdkmetrics::HistogramPointData>(&point.point_data)) {
+                            histograms.emplace(metric.instrument_descriptor.description_, *histogram);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    });
+    ASSERT_EQ(histograms.size(), 2u);
+    if constexpr (HasInstrumentHistogramBoundaries) {
+        EXPECT_EQ(histograms.at("Writer processing duration").boundaries_, GetTopicWriterDurationBuckets());
+    } else {
+        EXPECT_NE(histograms.at("Writer processing duration").boundaries_, publicBuckets);
+    }
+    EXPECT_EQ(histograms.at("application processing duration").boundaries_, publicBuckets);
+    EXPECT_EQ(histograms.at("Writer processing duration").count_, 1u);
+    EXPECT_EQ(histograms.at("application processing duration").count_, 1u);
+}
+
+TEST(OtelRegistryHistogram, WriterHistogramWrapperIsReleasedWithoutRemovingCollectedSeries) {
+    using namespace NYdb::NObservability;
+    auto f = MakeFixture();
+    const std::string name(MetricName::kTopicWriterMessageProcessingDuration);
+    const TLabels first{{"topic", "sample"}, {"writer.name", "first"}};
+    const TLabels second{{"topic", "other"}, {"writer.name", "second"}};
+    const auto registerHistogram = [&](const TLabels& labels) {
+        return RegisterHistogramWithoutMetricBuffer(*f.Registry, name, GetTopicWriterDurationBuckets(),
+            labels, "Writer processing duration", "s");
+    };
+    auto writer = registerHistogram(first);
+    ASSERT_TRUE(writer);
+    std::weak_ptr<IHistogram> firstWrapper = writer;
+    writer->Record(0.001);
+    writer.reset();
+    EXPECT_TRUE(firstWrapper.expired());
+    EXPECT_EQ(ReadHistograms(f.Reader).at(name).count_, 1u);
+
+    auto reopened = registerHistogram(first);
+    auto other = registerHistogram(second);
+    ASSERT_TRUE(reopened && other);
+    reopened->Record(0.1);
+    other->Record(4.0);
+
+    std::map<TLabels, uint64_t> counts;
+    f.Reader->Collect([&](sdkmetrics::ResourceMetrics& metrics) {
+        for (const auto& scope : metrics.scope_metric_data_) {
+            for (const auto& metric : scope.metric_data_) {
+                if (metric.instrument_descriptor.name_ != name) {
+                    continue;
+                }
+                for (const auto& point : metric.point_data_attr_) {
+                    const auto* histogram = nostd::get_if<sdkmetrics::HistogramPointData>(&point.point_data);
+                    if (histogram) {
+                        const TLabels labels{{"topic", nostd::get<std::string>(point.attributes.at("topic"))},
+                            {"writer.name", nostd::get<std::string>(point.attributes.at("writer.name"))}};
+                        EXPECT_TRUE(counts.emplace(labels, histogram->count_).second);
+                    }
+                }
+            }
+        }
+        return true;
+    });
+    EXPECT_EQ(counts, (std::map<TLabels, uint64_t>{{first, 2}, {second, 1}}));
+}
+
+TEST(OtelRegistryHistogram, OrdinaryHistogramsCanRegisterWithCountersOnTheSameProvider) {
+    auto f = MakeFixture();
+    auto otherRegistry = CreateOtelMetricRegistry(nostd::shared_ptr<otmetrics::MeterProvider>(
+        std::shared_ptr<otmetrics::MeterProvider>(f.RawProvider)));
+    constexpr size_t instruments = 32;
+    std::promise<void> start;
+    auto ready = start.get_future();
+    auto creatingCounters = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (size_t i = 0; i < instruments; ++i) {
+            const auto counter = otherRegistry->Counter("test.concurrent.counter." + std::to_string(i), {}, "test counter", "1");
+            ASSERT_NE(counter, nullptr);
+            counter->Inc();
+        }
+    });
+    const std::vector<double> buckets{0.01, 1.0};
+    start.set_value();
+    for (size_t i = 0; i < instruments; ++i) {
+        f.Registry->Histogram("test.concurrent.histogram." + std::to_string(i), buckets, {}, "test duration", "s")->Record(0.1);
+    }
+    creatingCounters.get();
+    const auto recorded = ReadHistograms(f.Reader);
+    ASSERT_EQ(recorded.size(), instruments);
+    for (const auto& [_, histogram] : recorded) {
+        EXPECT_EQ(histogram.boundaries_, buckets);
+        EXPECT_EQ(histogram.counts_, (std::vector<uint64_t>{0, 1, 0}));
+    }
 }

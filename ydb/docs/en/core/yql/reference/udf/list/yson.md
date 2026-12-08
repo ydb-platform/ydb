@@ -243,6 +243,8 @@ In most cases, instead of multiple `Yson::Lookup` functions, consider converting
 
 {% endnote %}
 
+With the default conversion options, when replacing `Lookup` with `ConvertTo`, declare potentially missing struct fields as optional: converting `'{a=1}'y` to `Struct<a:Int64,b:Int64?>` produces `NULL` for `b`, whereas required `b:Int64` causes an error.
+
 ## Yson::YPath {#ysonypath}
 
 ```yql
@@ -303,9 +305,11 @@ Yson::Options([AutoConvert:Bool?, Strict:Bool?]) -> Resource<'Yson2.Options'>
 It's passed in the last optional argument (omitted for brevity) to the methods `Parse...`, `ConvertTo...`, `Contains`, `Lookup...`, and `YPath...` that accept the result of the `Yson::Options` call. By default, all the `Yson::Options` fields are false and when enabled (true), they modify the behavior as follows:
 
 * **AutoConvert**: If the value passed to Yson doesn't match the result data type exactly, the value is converted where possible. For example, `Yson::ConvertToInt64` in this mode will convert even Double numbers to Int64.
-* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), items that cannot be converted are excluded only when both `Strict` and `AutoConvert` are disabled. An absent optional node produces an empty collection.
+* **Strict**: By default, functions that accept `Yson::Options` return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), items that cannot be converted are excluded only when both `Strict` and `AutoConvert` are disabled. An absent optional node produces an empty collection.
 
 Please note: if you explicitly pass the `Yson::Options` object, the default values of its fields may differ from the settings used when no options are provided at all. For example, the `Yson::Parse` method operates in strict mode by default, but if you create and pass an options object without specifying the value of the `Strict` field, it will be set to `false` and the method will work in non-strict mode.
+
+The [`As*` and `TryAs*`](#ysonas) functions do not accept `Yson::Options`: on a type mismatch, `As*` fails the query and `TryAs*` returns `NULL`, independently of `Strict`.
 
 ### Example
 
@@ -720,6 +724,7 @@ Moves the current node to a dictionary or list element, possibly creating a new 
 
 The current implementation uses the original location string when looking up a dictionary key. Do not rely on escape-sequence decoding.
 If the location string begins with `<`, `=`, or `>`, it must be followed by a list index as a decimal number (starting at 0), `first` (the 0th element of the list), or `last` (the last element of the list). Otherwise, location is interpreted as a dictionary key.
+The location string must be nonempty, even if an empty-string dictionary key exists. An empty string fails the query, including in `MutTryDown`.
 For an empty list, `first` and `last` describe the position beyond the end of the list.
 
 The `MutDown` function is not allowed to create new keys in dictionaries. It can only use the `=` modifier for lists. It generates an error if moving the current node is not possible. The `MutTryDown` function returns `false` in the second element of the tuple, for example, if the key or index is missing or the current node is in the `Invalid` or `Deleted` state. It does not suppress all errors: an empty location, an invalid list index, or a mismatch between the original node type and the location type may cause the query to fail. A `true` result confirms a successful move, not the presence of a value: removing a child, returning to its parent, and calling `MutTryDown` with the same key or index can return `true` while `MutExists` returns `false`. Use `MutExists` to check the selected node state.

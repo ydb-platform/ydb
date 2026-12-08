@@ -27,6 +27,8 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+    NDiscovery::TDiscoveryPoll Poll;
+    bool ReturnSerializedMessage;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -42,7 +44,18 @@ public:
         : Request(msg->Release().Release())
         , CacheId(cacheId)
         , Span(TWilsonGrpc::RequestActor, Request->GetWilsonTraceId(), "ListEndpointsRpc")
-    {}
+    {
+        const auto& request = *Request->GetProtoRequest();
+        const bool longPolling = IsDiscoveryLongPollingEnabled();
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
+        ReturnSerializedMessage = unfiltered && (Request->AllowLongPolling || !longPolling);
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
+            Poll = {request.snapshot_hash(), Request->SslServer()};
+            if (ReturnSerializedMessage) {
+                Poll.Begin(CacheId);
+            }
+        }
+    }
 
     void Bootstrap() {
         // request endpoints
@@ -50,19 +63,13 @@ public:
         const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
             ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
             : database;
-        const auto& request = *Request->GetProtoRequest();
-        const bool longPolling = IsDiscoveryLongPollingEnabled();
-        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
-        NDiscovery::TDiscoveryPoll poll;
-        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
-            poll = {request.snapshot_hash(), Request->SslServer()};
+        if (!Poll.SnapshotHash.empty()) {
             Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
                 system->Send(self, new TEvents::TEvPoisonPill);
             });
         }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            Request->NormalizePath(resolvedDatabase),
-            unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
+            Request->NormalizePath(resolvedDatabase), ReturnSerializedMessage, SelfId(), CacheId, std::move(Poll)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));

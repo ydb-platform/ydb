@@ -7,7 +7,7 @@
 namespace NKikimr::NDiscovery {
 
 Y_UNIT_TEST_SUITE(DiscoveryCache) {
-    Y_UNIT_TEST(ResetDuringSchemeLookup) {
+    Y_UNIT_TEST(ResetOnlyParkedPolls) {
         NActors::TTestActorRuntime runtime;
         TAppPrepare app(TAppPrepare::TLightweightTag{});
         app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
@@ -38,7 +38,6 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
             auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(scheme);
             runtime.Send(cache, edge, new TEvDiscovery::TEvTriggerRediscovery(id));
             runtime.GrabEdgeEvent<TEvDiscovery::TEvRediscoveryComplete>(edge);
-            runtime.Send(cache, edge, new TEvents::TEvWakeup());
 
             auto& request = navigate->Get()->Request;
             auto& entry = request->ResultSet.front();
@@ -46,6 +45,9 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
             entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(id, id);
             runtime.Send(navigate->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
             if (hash == snapshot.SnapshotHash) {
+                UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge, TDuration::MilliSeconds(100)));
+                runtime.Send(cache, edge, new TEvDiscovery::TEvTriggerRediscovery(id));
+                runtime.GrabEdgeEvent<TEvDiscovery::TEvRediscoveryComplete>(edge);
                 const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge, TDuration::Seconds(5));
                 UNIT_ASSERT(error && error->Get()->Status == TEvDiscovery::TEvError::REDISCOVERY_REQUESTED);
             } else {

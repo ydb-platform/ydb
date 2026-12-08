@@ -62,15 +62,10 @@ struct TEvDiscovery {
 
 namespace NDiscovery {
 
-struct TDiscoveryPollStart;
-std::shared_ptr<TDiscoveryPollStart> BeginDiscoveryPoll(const TActorId& cacheId);
-
 struct TDiscoveryPoll {
     TString SnapshotHash;
     bool Ssl = false;
     TPathId DatabaseId = {};
-
-    std::shared_ptr<TDiscoveryPollStart> Start = {};
 };
 
 class TCachedMessageData {

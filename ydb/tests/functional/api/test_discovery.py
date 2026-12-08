@@ -457,6 +457,20 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
             TriggerRediscoveryRequest(), timeout=10, metadata=metadata,
         ).operation
 
+    def trigger_polls(channel, database, polls, user=admin):
+        assert all(not pending.done() for pending in polls)
+
+        def attempt():
+            operation = trigger(channel, database, user)
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert all(pending.done() for pending in polls)
+            return operation
+
+        operation = retry_assertions(attempt, timeout_seconds=10, step_seconds=0.1)
+        for pending in polls:
+            assert pending.result().operation.status == StatusIds.ABORTED
+        return operation
+
     with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
         local = DiscoveryServiceStub(static)
         remote = DiscoveryServiceStub(dynamic)
@@ -471,22 +485,16 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
             with pytest.raises(grpc.FutureTimeoutError):
                 pending.result(timeout=0.25)
 
-        completed = trigger(static, target)
-        assert completed.status == StatusIds.SUCCESS, completed
+        completed = trigger_polls(static, target, local_polls)
         result = TriggerRediscoveryResult()
         assert completed.result.Unpack(result)
         assert result.node_id == 1
-        for pending in local_polls:
-            assert pending.result(timeout=5).operation.status == StatusIds.ABORTED
         assert trigger(static, target).status == StatusIds.SUCCESS
         snapshot(local, target)
         for pending in [other_db, other_node]:
             with pytest.raises(grpc.FutureTimeoutError):
                 pending.result(timeout=0.25)
 
-        assert trigger(dynamic, target).status == StatusIds.SUCCESS
-        assert other_node.result(timeout=5).operation.status == StatusIds.ABORTED
-        assert trigger(dynamic, "/Root").status == StatusIds.SUCCESS
-        assert root_on_slot.result(timeout=5).operation.status == StatusIds.ABORTED
-        wait_for_and_assert(lambda: trigger(static, other, owner).status, is_(StatusIds.SUCCESS), timeout_seconds=10)
-        assert other_db.result(timeout=5).operation.status == StatusIds.ABORTED
+        trigger_polls(dynamic, target, [other_node])
+        trigger_polls(dynamic, "/Root", [root_on_slot])
+        trigger_polls(static, other, [other_db], owner)

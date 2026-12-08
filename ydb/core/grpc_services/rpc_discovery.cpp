@@ -56,7 +56,6 @@ public:
         NDiscovery::TDiscoveryPoll poll;
         if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
             poll = {request.snapshot_hash(), Request->SslServer()};
-            poll.Start = std::move(Request->PollStart);
             Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
                 system->Send(self, new TEvents::TEvPoisonPill);
             });
@@ -191,6 +190,10 @@ public:
 };
 
 void TGRpcRequestProxy::Handle(TEvListEndpointsRequest::TPtr& ev, const TActorContext& ctx) {
+    if (!DiscoveryCacheActorID) {
+        DiscoveryCacheActorID = ctx.Register(CreateDiscoveryCache());
+    }
+
     ctx.Register(new TListEndpointsRPC(ev, DiscoveryCacheActorID));
 }
 

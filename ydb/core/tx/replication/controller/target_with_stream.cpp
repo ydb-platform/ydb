@@ -262,6 +262,16 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         if (GetDstState() != EDstState::Removing && GetDstState() != EDstState::Attaching) {
             if (HasWorkers()) {
                 RemoveWorkers(ctx);
+            } else if (BestEffortStreamRemover) {
+                return;
+            } else if (GetKind() == TReplication::ETargetKind::Topic
+                && GetDstState() == EDstState::Done
+                && replication->GetYdbProxy()
+                && !GetStreamName().empty())
+            {
+                // Use the existing source connection. FORCE can still finish after a restart
+                // without resolving source credentials, or when the source fails to reply.
+                BestEffortStreamRemover = ctx.Register(CreateBestEffortTopicStreamRemover(replication, GetId(), ctx));
             } else {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
                     replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
@@ -321,7 +331,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
 }
 
 void TTargetWithStream::Shutdown(const TActorContext& ctx) {
-    for (auto* x : TVector<TActorId*>{&StreamCreator, &StreamRemover}) {
+    for (auto* x : TVector<TActorId*>{&StreamCreator, &StreamRemover, &BestEffortStreamRemover}) {
         if (auto actorId = std::exchange(*x, {})) {
             ctx.Send(actorId, new TEvents::TEvPoison());
         }

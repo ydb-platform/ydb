@@ -110,6 +110,7 @@ private:
     bool NameAssignmentInProcess = false;
     TActorId StreamCreator;
     TActorId StreamRemover;
+    TActorId BestEffortStreamRemover;
 
 }; // TTargetWithStream
 

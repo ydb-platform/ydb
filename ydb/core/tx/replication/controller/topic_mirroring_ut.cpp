@@ -519,9 +519,9 @@ public:
     }
 
     void CheckSwitchbackAfterRetirement(bool force) {
-        const auto startSwitchover = [&](TEnv<>& source, TEnv<>& destination, const TString& controller,
-            const TString& sourceTopic, const TString& destinationTopic)
-        {
+        const auto startSwitchover = [](
+            TEnv<>& source, TEnv<>& destination, const TString& controller,
+            const TString& sourceTopic, const TString& destinationTopic) {
             const auto endpoint = "[::1]" + source.GetEndpoint().substr(source.GetEndpoint().rfind(':'));
             AdminExec(destination, Sprintf(R"(CREATE ASYNC REPLICATION `%s` FOR `%s` AS `%s`
                 WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -552,6 +552,12 @@ public:
         UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
         checkData({"first", "after-switchover"}, 1);
 
+        const auto reverseConsumer = Source.GetDescription(SourceTopic).GetPathDescription().GetPersQueueGroup()
+            .GetPQTabletConfig().GetPartitionConfig().GetMirrorFrom().GetConsumer();
+        Wait([&] {
+            return GetOffsets(Destination, DestinationTopic, reverseConsumer).Committed == 2;
+        }, "reverse mirror consumer to drain");
+
         AdminExec(Destination, force ? "DROP ASYNC REPLICATION `/Root/replication` FORCE;"
                                      : "DROP ASYNC REPLICATION `/Root/replication`;");
         Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
@@ -561,26 +567,30 @@ public:
                 .GetPathDescription().GetReplicationDescription().GetState().HasDone();
         }, "reverse controller to reach DONE");
         startSwitchover(Source, Destination, "/Root/switchback", SourceTopic, DestinationTopic);
-        if (force) {
-            Wait([&] {
-                const auto state = Destination.GetDescription("/Root/switchback")
-                    .GetPathDescription().GetReplicationDescription().GetState();
-                if (!state.HasError()) {
-                    return false;
-                }
-                UNIT_ASSERT_STRING_CONTAINS(state.GetError().ShortDebugString(),
-                    "Topic already has a replication consumer");
-                return true;
-            }, "switchback to reject the retained source consumer");
-            return;
-        }
-
         Wait([&] { return Config().GetPartitionConfig().HasMirrorFrom(); }, "switchback topic mirror to attach");
         Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(true);
         Write({"after-switchback"});
         const auto sourceCommit = CommitSourceConsumerOffset(2);
         UNIT_ASSERT_C(sourceCommit.IsSuccess(), sourceCommit.GetIssues().ToString());
         checkData({"first", "after-switchover", "after-switchback"}, 2);
+    }
+
+    void CheckForcedRetirementWithUnresponsiveSource() {
+        Done();
+
+        bool cleanupRequested = false;
+        auto observer = Destination.GetRuntime().AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvYdbProxy::EvAlterTopicRequest) {
+                cleanupRequested = true;
+                ev.Reset();
+            }
+        });
+        AdminExec(Destination, "DROP ASYNC REPLICATION `/Root/replication` FORCE;");
+        UNIT_ASSERT(cleanupRequested);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        UNIT_ASSERT(!Config().GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(GetOffsets(Source, SourceTopic, MirrorConsumer).Committed, 1);
     }
 
     void WriteAndReadBack(const TString& payload, ui64 offset) {
@@ -1000,6 +1010,12 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirroringFixture test("[::1]");
         test.ReplicateFirstMessage();
         test.CheckSwitchbackAfterRetirement(Force);
+    }
+
+    Y_UNIT_TEST(ForcedTopicRetirementWithUnresponsiveSource) {
+        TTopicMirroringFixture test("[::1]");
+        test.ReplicateFirstMessage();
+        test.CheckForcedRetirementWithUnresponsiveSource();
     }
 
     Y_UNIT_TEST(TopicFailoverAcrossPartitions) {

@@ -65,7 +65,6 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             hFunc(TEvYdbProxy::TEvAlterTableResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvAlterTopicResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -84,6 +83,10 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         }
 
         if (!result.IsSuccess()) {
+            if (BestEffort) {
+                return Reply(std::move(result));
+            }
+
             if (IsRetryableError(result)) {
                 YDB_LOG_DEBUG("Retry");
                 return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
@@ -164,6 +167,11 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (BestEffort) {
+            Send(Parent, new TEvPrivate::TEvCancelDropStream());
+            return Reply(NYdb::TStatus(NYdb::EStatus::TIMEOUT, {}));
+        }
+
         if (ev->Get()->Tag == ProxyGeneration) {
             DropStream();
         }
@@ -196,7 +204,8 @@ public:
             ui64 tid,
             TReplication::ETargetKind kind,
             const TString& srcPath,
-            const TString& streamName)
+            const TString& streamName,
+            bool bestEffort = false)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -204,12 +213,17 @@ public:
         , Kind(kind)
         , SrcPath(srcPath)
         , StreamName(streamName)
+        , BestEffort(bestEffort)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (BestEffort) {
+            Schedule(BestEffortTimeout, new TEvents::TEvWakeup());
+        }
+
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
@@ -225,6 +239,7 @@ public:
             {"actorState", "StateBase"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvPrivate::TEvUpdateYdbProxy, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, Cancel);
         }
     }
@@ -238,14 +253,16 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
+    const bool BestEffort;
     TString ChildPath;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(10);
+    static constexpr auto BestEffortTimeout = TDuration::Seconds(10);
 
 }; // TStreamRemover
 
-IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
+static IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool bestEffort) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
     auto srcPath = target->GetSrcPath();
@@ -253,8 +270,16 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
+    return new TStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
+        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), bestEffort);
+}
+
+IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
+    return CreateStreamRemover(replication, targetId, ctx, false);
+}
+
+IActor* CreateBestEffortTopicStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
+    return CreateStreamRemover(replication, targetId, ctx, true);
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,

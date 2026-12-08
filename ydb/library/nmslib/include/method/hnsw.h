@@ -486,7 +486,11 @@ namespace similarity {
         // Call before publishing the immutable index. The caller must budget
         // up to data_.size() * dimension additional bytes. Other graphs and
         // queries retain float distances; this representation is lossless.
-        bool EnableLosslessL2Bytes(const std::atomic<bool>* cancelled = nullptr);
+        bool EnableLosslessL2Bytes(const std::atomic<bool>* cancelled = nullptr,
+                                   std::shared_ptr<void> reservation = {});
+        bool HasLosslessL2Bytes() const { return bool(std::atomic_load(&byteL2Storage_)); }
+        // Searches already using the byte copy hold its storage and reservation.
+        void ReleaseLosslessL2Bytes() { std::atomic_store(&byteL2Storage_, {}); }
 
         void SetQueryTimeParams(const AnyParams &) override;
 
@@ -592,12 +596,17 @@ namespace similarity {
         size_t memoryPerObject_;
         EfficientDistFunc fstdistfunc_;
         using ByteL2DistFunc = uint32_t (*)(const uint8_t*, const uint8_t*, size_t);
+        struct TByteL2Storage {
+            // Destroy the layout before releasing its reservation.
+            std::shared_ptr<void> Reservation;
+            std::vector<uint8_t> Data;
+        };
+        std::shared_ptr<const TByteL2Storage> byteL2Storage_;
         ByteL2DistFunc byteL2DistFunc_ = nullptr;
-        std::vector<uint8_t> byteL2Data_;
         size_t byteL2Dimension_ = 0;
 
         void ResetLosslessL2Bytes() {
-            byteL2Data_ = std::vector<uint8_t>{};
+            ReleaseLosslessL2Bytes();
             byteL2DistFunc_ = nullptr;
             byteL2Dimension_ = 0;
         }

@@ -208,11 +208,11 @@ namespace similarity {
     }
 
     template <typename dist_t>
-    bool Hnsw<dist_t>::EnableLosslessL2Bytes(const std::atomic<bool>* cancelled) {
+    bool Hnsw<dist_t>::EnableLosslessL2Bytes(const std::atomic<bool>* cancelled, std::shared_ptr<void> reservation) {
         if constexpr (!std::is_same_v<dist_t, float>) {
             return false;
         }
-        if (!byteL2Data_.empty()) {
+        if (HasLosslessL2Bytes()) {
             return true;
         }
         ByteL2DistFunc distance = nullptr;
@@ -237,9 +237,11 @@ namespace similarity {
                 || !std::all_of(first, first + dimension, IsLosslessL2Byte)) {
             return false;
         }
-        std::vector<uint8_t> bytes;
+        std::shared_ptr<TByteL2Storage> storage;
         try {
-            bytes.resize(data_rearranged_.size() * dimension);
+            storage = std::make_shared<TByteL2Storage>();
+            storage->Reservation = std::move(reservation);
+            storage->Data.resize(data_rearranged_.size() * dimension);
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -250,13 +252,13 @@ namespace similarity {
             const auto* object = data_rearranged_[i];
             if (object->datalength() != dimension * sizeof(float)
                     || !EncodeLosslessL2Bytes(reinterpret_cast<const float*>(object->data()),
-                        bytes.data() + i * dimension, dimension)) {
+                        storage->Data.data() + i * dimension, dimension)) {
                 return false;
             }
         }
         byteL2Dimension_ = dimension;
-        byteL2Data_.swap(bytes);
         byteL2DistFunc_ = distance;
+        std::atomic_store(&byteL2Storage_, std::shared_ptr<const TByteL2Storage>(std::move(storage)));
         return true;
     }
 

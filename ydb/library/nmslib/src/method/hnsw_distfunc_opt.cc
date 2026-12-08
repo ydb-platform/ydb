@@ -195,6 +195,10 @@ namespace similarity {
 
     template <typename dist_t>
     bool Hnsw<dist_t>::SearchByteL2(KNNQuery<dist_t>* query, size_t ef, std::vector<ByteL2Result>* byteResults) const {
+        const auto storage = std::atomic_load(&byteL2Storage_);
+        if (!storage) {
+            return false;
+        }
         const auto* object = query->QueryObject();
         const auto qty = byteL2Dimension_;
         if (object->datalength() != qty * sizeof(float)) {
@@ -217,7 +221,7 @@ namespace similarity {
         }
 
         const auto vectorFor = [&](int node) {
-            return byteL2Data_.data() + size_t(node) * qty;
+            return storage->Data.data() + size_t(node) * qty;
         };
         const auto distance = [&](int node) {
             return byteL2DistFunc_(packed, vectorFor(node), qty);

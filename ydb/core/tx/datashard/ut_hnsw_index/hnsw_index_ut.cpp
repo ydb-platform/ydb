@@ -11,6 +11,7 @@
 #include <library/cpp/dot_product/dot_product.h>
 #include <library/cpp/dot_product/dot_product_avx2.h>
 #include <library/cpp/dot_product/dot_product_simple.h>
+#include <library/cpp/dot_product/dot_product_sse.h>
 #include <util/generic/scope.h>
 #include <util/system/cpu_id.h>
 
@@ -31,6 +32,7 @@
 #include <ydb/library/nmslib/include/logging.h>
 
 #include <atomic>
+#include <array>
 #include <barrier>
 #include <cmath>
 #include <limits>
@@ -108,6 +110,51 @@ namespace NKikimr::NDataShard {
     } // namespace
 
     Y_UNIT_TEST_SUITE(THnswIndexTest) {
+        Y_UNIT_TEST(InnerProductRankingSurvivesUnchangedUpsert) {
+#if defined(_sse2_) && (defined(_x86_64_) || defined(_i386_))
+            const auto saved = NDotProductImpl::DotProductFloatImpl;
+            Y_DEFER { NDotProductImpl::DotProductFloatImpl = saved; };
+            NDotProductImpl::DotProductFloatImpl = &DotProductSse;
+#endif
+
+            const auto serialize = [](const std::array<float, 32>& coordinates) {
+                TString wire;
+                TStringOutput output(wire);
+                NKnnVectorSerialization::TSerializer<float> serializer(&output);
+                for (const float value : coordinates) {
+                    serializer.HandleElement(value);
+                }
+                serializer.Finish();
+                return wire;
+            };
+            std::array<float, 32> target, cancellation{}, alternative{};
+            target.fill(1.0f);
+            cancellation[0] = cancellation[8] = 16777216.0f;
+            cancellation[4] = cancellation[12] = -16777216.0f;
+            cancellation[16] = 1.0f;
+            alternative[0] = 0.5f;
+            const auto query = serialize(target);
+            const auto embedding = serialize(cancellation);
+            const auto settings = MakeSettings(Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT,
+                Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, target.size());
+
+            TString error;
+            auto index = THnswIndex::Build(settings, {{"cancellation", embedding}, {"alternative", serialize(alternative)}},
+                1_MB, error);
+            UNIT_ASSERT_C(index, error);
+            const auto before = index->Search(query, 2);
+            UNIT_ASSERT(before.Covered);
+            UNIT_ASSERT_VALUES_EQUAL(before.Results.size(), 2u);
+            UNIT_ASSERT(index->Upsert("cancellation", embedding, {10, 0}));
+            const auto after = index->Search(query, 2, {10, 0});
+            UNIT_ASSERT(after.Covered);
+            UNIT_ASSERT_VALUES_EQUAL(after.Results, before.Results);
+            const auto best = index->Search(query, 1, {10, 0});
+            UNIT_ASSERT(best.Covered);
+            UNIT_ASSERT_VALUES_EQUAL(best.Results.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(best.Results.front().first, before.Results.front().first);
+        }
+
         Y_UNIT_TEST(InnerProductSimdTailsSurviveSnapshotRoundTrip) {
             // The test runner normally disables AVX dispatch. Exercise both kernels
             // in this forked subtest and restore the process-local dispatcher.

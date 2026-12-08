@@ -63,7 +63,8 @@ namespace NKikimr::NDataShard {
                 case VectorIndexSettings::DISTANCE_MANHATTAN:
                     return std::make_unique<similarity::SpaceLp<float>>(1);
                 case VectorIndexSettings::SIMILARITY_INNER_PRODUCT:
-                    return std::make_unique<similarity::SpaceNegativeScalarProduct<float>>();
+                    return std::make_unique<similarity::SpaceNegativeScalarProduct<float>>(
+                        /*useDispatchedDotProduct=*/true);
                 default:
                     error = TStringBuilder() << "Unsupported metric for HNSW: " << static_cast<int>(metric);
                     return nullptr;
@@ -448,12 +449,13 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
-        void EnableLosslessL2Bytes(ui64 budget, ui64 spareBytes, const std::atomic<bool>* cancelled = nullptr) {
+        void EnableLosslessL2Bytes(ui64 budget, ui64 spareBytes, const std::atomic<bool>* cancelled = nullptr,
+                                   std::shared_ptr<void> reservation = {}) {
             if (Index && SquaredGraphDistances
                     && Dimension <= similarity::Hnsw<float>::MaxLosslessL2Dimension
                     && Keys.size() <= spareBytes / Dimension
                     && (!budget || EstimateMemoryBytes(Keys.size(), Dimension, Connectivity, KeyBytes, true) <= budget)) {
-                LosslessL2Bytes = Index->EnableLosslessL2Bytes(cancelled);
+                Index->EnableLosslessL2Bytes(cancelled, std::move(reservation));
             }
         }
 
@@ -466,7 +468,6 @@ namespace NKikimr::NDataShard {
         bool SquaredGraphDistances = false;
         bool CosineDistances = false;
         bool HasZeroVector = false;
-        bool LosslessL2Bytes = false;
         size_t KeyBytes = 0;
         std::vector<const similarity::Object*> Objects;
         std::vector<std::unique_ptr<similarity::Object>> OwnedObjects;
@@ -676,6 +677,12 @@ namespace NKikimr::NDataShard {
         Impl->Graph->Reservation = std::move(reservation);
     }
 
+    void THnswIndex::ReleaseLosslessL2Bytes() {
+        if (Impl->Graph->Index) {
+            Impl->Graph->Index->ReleaseLosslessL2Bytes();
+        }
+    }
+
     void THnswIndex::SaveGraph(std::ostream& output) const {
         TSnapshotStreamBuf buffer(output.rdbuf());
         std::ostream out(&buffer);
@@ -815,7 +822,8 @@ namespace NKikimr::NDataShard {
         const Ydb::Table::VectorIndexSettings& settings,
         const std::vector<std::pair<TString, TString>>& keysAndVectors,
         ui64 maxMemoryBytes,
-        TString& error, bool allowEmpty, const std::atomic<bool>* cancelled)
+        TString& error, bool allowEmpty, const std::atomic<bool>* cancelled,
+        std::shared_ptr<void> byteL2Reservation)
     {
         if (settings.vector_type() != VectorIndexSettings::VECTOR_TYPE_FLOAT) {
             error = "HNSW index is only supported for float vectors";
@@ -901,7 +909,7 @@ namespace NKikimr::NDataShard {
             error = "Failed to build HNSW index";
             return nullptr;
         }
-        graph->EnableLosslessL2Bytes(maxMemoryBytes, Max<ui64>(), cancelled);
+        graph->EnableLosslessL2Bytes(maxMemoryBytes, Max<ui64>(), cancelled, std::move(byteL2Reservation));
         if (cancelled && cancelled->load(std::memory_order_relaxed)) {
             error = "HNSW build cancelled";
             return nullptr;
@@ -974,9 +982,11 @@ namespace NKikimr::NDataShard {
         return Impl->Dim();
     }
 
-    size_t THnswIndex::EstimatedMemoryBytes() const {
+    size_t THnswIndex::EstimatedMemoryBytes(bool includeLosslessL2) const {
+        const auto& index = Impl->Graph->Index;
         return EstimateMemoryBytes(
-            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes(), Impl->Graph->LosslessL2Bytes);
+            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes(),
+            includeLosslessL2 && index && index->HasLosslessL2Bytes());
     }
 
 } // namespace NKikimr::NDataShard

@@ -211,8 +211,10 @@ protected:
     TMaybe<TColumnSchema> ColumnSchemaImpl(const TRule_column_schema& node);
     bool CreateTableEntry(const TRule_create_table_entry& node, TCreateTableParameters& params, bool isCreateTableAs);
 
-    bool FillFamilySettingsEntry(const TRule_family_settings_entry& settingNode, TFamilyEntry& family);
-    bool FillFamilySettings(const TRule_family_settings& settingsNode, TFamilyEntry& family);
+    bool FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage,
+        bool isTier);
+    bool FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage,
+        bool isTier = false);
     bool CreateTableSettings(const TRule_with_table_settings& settingsNode, TCreateTableParameters& params);
     bool StoreTableSettingsEntry(const TIdentifier& id, const TRule_table_setting_value* value, TTableSettings& settings,
                                  ETableType tableType, bool alter, bool reset);
@@ -321,6 +323,7 @@ protected:
     NSQLTranslation::ESqlMode Mode_;
     bool IsYqlSelectProduced_ = false;
     bool IsPure_ = false;
+    bool IsTtlExpression_ = false;
     THashSet<TString>* YqlSelectSourceAliases_ = nullptr;
     bool YqlSelectIsJoin_ = false;
     TYqlNamespace<TReadyCTE>::TPtr CTEs_ = TYqlNamespace<TReadyCTE>::Fork();
@@ -330,6 +333,7 @@ TNodePtr LiteralNumber(TContext& ctx, const TRule_integer& node);
 
 bool StoreString(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
 bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
+bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
 bool StoreString(const TRule_table_setting_value& from, TDeferredAtom& to, TContext& ctx, const TString& errorPrefix = {});
 bool StoreStringOrInt(const TNodePtr& from, NYql::TResetableSetting<TNodePtr, void>& to);
 

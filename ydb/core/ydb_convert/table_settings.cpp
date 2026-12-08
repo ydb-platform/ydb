@@ -9,6 +9,7 @@
 
 #include <ydb/library/conclusion/status.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/list.h>
 #include <util/string/builder.h>
 
@@ -256,7 +257,7 @@ bool FillCreateTableSettingsDesc(NKikimrSchemeOp::TTableDescription& tableDesc,
     }
 
     if (proto.has_ttl_settings()) {
-        if (!FillTtlSettings(*tableDesc.MutableTTLSettings()->MutableEnabled(), proto.ttl_settings(), code, error)) {
+        if (!FillTtlSettings(tableDesc, proto.ttl_settings(), code, error)) {
             return false;
         }
     }
@@ -480,9 +481,10 @@ static bool FillAlterTableSettingsDescImpl(NKikimrSchemeOp::TTableDescription& t
     }
 
     if (proto.has_set_ttl_settings()) {
-        if (!FillTtlSettings(*tableDesc.MutableTTLSettings()->MutableEnabled(), proto.set_ttl_settings(), code, error)) {
+        if (!FillTtlSettings(tableDesc, proto.set_ttl_settings(), code, error)) {
             return false;
         }
+        changed = changed || partitionConfig.HasTieringPolicy();
     } else if (proto.has_drop_ttl_settings()) {
         tableDesc.MutableTTLSettings()->MutableDisabled();
     }
@@ -690,6 +692,52 @@ TConclusionStatus FillLegacyTtlMode(
         column, unit, expireAfterSeconds);
 }
 
+TConclusionStatus FillPublicTtlAction(Ydb::Table::TtlTier& out, const NKikimrSchemeOp::TTTLSettings::TTier& in) {
+    switch (in.GetActionCase()) {
+        case NKikimrSchemeOp::TTTLSettings::TTier::kDelete:
+            out.mutable_delete_();
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::kEvictToExternalStorage:
+            out.mutable_evict_to_external_storage()->set_storage(in.GetEvictToExternalStorage().GetStorage());
+            if (in.GetEvictToExternalStorage().HasObjectKeyPrefix()) {
+                out.mutable_evict_to_external_storage()->set_object_key_prefix(in.GetEvictToExternalStorage().GetObjectKeyPrefix());
+            }
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::kMoveToTier:
+            if (in.GetMoveToTier().GetTierName().empty()) {
+                return TConclusionStatus::Fail("Missing target tier name");
+            }
+            out.mutable_move_to_tier()->set_tier_name(in.GetMoveToTier().GetTierName());
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::ACTION_NOT_SET:
+            return TConclusionStatus::Fail("Undefined tier action");
+    }
+    return TConclusionStatus::Fail("Undefined tier action");
+}
+
+TConclusionStatus FillSchemeTtlAction(NKikimrSchemeOp::TTTLSettings::TTier& out, const Ydb::Table::TtlTier& in) {
+    switch (in.action_case()) {
+        case Ydb::Table::TtlTier::kDelete:
+            out.MutableDelete();
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::kEvictToExternalStorage:
+            out.MutableEvictToExternalStorage()->SetStorage(in.evict_to_external_storage().storage());
+            if (in.evict_to_external_storage().has_object_key_prefix()) {
+                out.MutableEvictToExternalStorage()->SetObjectKeyPrefix(in.evict_to_external_storage().object_key_prefix());
+            }
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::kMoveToTier:
+            if (in.move_to_tier().tier_name().empty()) {
+                return TConclusionStatus::Fail("Missing target tier name");
+            }
+            out.MutableMoveToTier()->SetTierName(in.move_to_tier().tier_name());
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::ACTION_NOT_SET:
+            return TConclusionStatus::Fail("Tier action is undefined");
+    }
+    return TConclusionStatus::Fail("Tier action is undefined");
+}
+
 }   // namespace
 
 template <typename TTtl>
@@ -729,19 +777,14 @@ bool FillPublicTtlSettingsImpl(Ydb::Table::TtlSettings& out, const TTtl& in, Ydb
                 return bad_request(exprStatus.GetErrorMessage());
             }
 
-            switch (inTier.GetActionCase()) {
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
-                outTier.mutable_delete_();
-                break;
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kEvictToExternalStorage:
-                outTier.mutable_evict_to_external_storage()->set_storage(inTier.GetEvictToExternalStorage().GetStorage());
-                if (inTier.GetEvictToExternalStorage().HasObjectKeyPrefix()) {
-                    outTier.mutable_evict_to_external_storage()->set_object_key_prefix(inTier.GetEvictToExternalStorage().GetObjectKeyPrefix());
+            if constexpr (!std::is_same_v<TTtl, NKikimrSchemeOp::TTTLSettings::TEnabled>) {
+                if (inTier.HasMoveToTier()) {
+                    return bad_request("MoveToTier is supported only for row tables");
                 }
-
-                break;
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::ACTION_NOT_SET:
-                return bad_request("Undefined tier action");
+            }
+            const auto actionStatus = FillPublicTtlAction(outTier, inTier);
+            if (actionStatus.IsFail()) {
+                return bad_request(actionStatus.GetErrorMessage());
             }
         }
     }
@@ -839,6 +882,8 @@ bool FillSchemeTtlSettingsImpl(TTtl& out, const Ydb::Table::TtlSettings& in, Ydb
                             columnUnit = mode.column_unit();
                         }
                     } break;
+                    case Ydb::Table::TtlTier::kAbsoluteTimeRanges:
+                        return unsupported("Absolute tier ranges require row table settings");
                     case Ydb::Table::TtlTier::EXPRESSION_NOT_SET:
                         return bad_request("Tier expression is undefined");
                 }
@@ -859,19 +904,14 @@ bool FillSchemeTtlSettingsImpl(TTtl& out, const Ydb::Table::TtlSettings& in, Ydb
                     expressionType = inTier.expression_case();
                 }
 
-                switch (inTier.action_case()) {
-                    case Ydb::Table::TtlTier::kDelete:
-                        outTier->MutableDelete();
-                        break;
-                    case Ydb::Table::TtlTier::kEvictToExternalStorage:
-                        outTier->MutableEvictToExternalStorage()->SetStorage(inTier.evict_to_external_storage().storage());
-                        if (inTier.evict_to_external_storage().has_object_key_prefix()) {
-                            outTier->MutableEvictToExternalStorage()->SetObjectKeyPrefix(inTier.evict_to_external_storage().object_key_prefix());
-                        }
-
-                        break;
-                    case Ydb::Table::TtlTier::ACTION_NOT_SET:
-                        return bad_request("Tier action is undefined");
+                if constexpr (!std::is_same_v<TTtl, NKikimrSchemeOp::TTTLSettings::TEnabled>) {
+                    if (inTier.has_move_to_tier()) {
+                        return unsupported("MoveToTier is supported only for row tables");
+                    }
+                }
+                const auto actionStatus = FillSchemeTtlAction(*outTier, inTier);
+                if (actionStatus.IsFail()) {
+                    return bad_request(actionStatus.GetErrorMessage());
                 }
             }
 
@@ -893,6 +933,139 @@ bool FillSchemeTtlSettingsImpl(TTtl& out, const Ydb::Table::TtlSettings& in, Ydb
     }
     out.SetExpireAfterSeconds(expireAfterSeconds.value_or(std::numeric_limits<uint32_t>::max()));
 
+    return true;
+}
+
+bool FillTtlSettings(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::TtlSettings& in,
+        Ydb::StatusIds::StatusCode& code, TString& error) {
+    bool hasAbsoluteRanges = false;
+    for (const auto& tier : in.tiered_ttl().tiers()) {
+        hasAbsoluteRanges = hasAbsoluteRanges || tier.has_absolute_time_ranges();
+    }
+    if (!hasAbsoluteRanges) {
+        NKikimrSchemeOp::TTTLSettings::TEnabled settings;
+        if (!FillTtlSettings(settings, in, code, error)) {
+            return false;
+        }
+        out.MutableTTLSettings()->MutableEnabled()->Swap(&settings);
+        return true;
+    }
+
+    const auto badRequest = [&code, &error](const TString& message) {
+        code = Ydb::StatusIds::BAD_REQUEST;
+        error = message;
+        return false;
+    };
+    if (out.GetPartitionConfig().HasTieringPolicy()) {
+        return badRequest("TTL settings and partition config both specify a tiering policy");
+    }
+
+    NKikimrSchemeOp::TTieringPolicySettings policy;
+    THashMap<TString, int> ruleIndexByTier;
+    Ydb::Table::TtlSettings relativeTtl;
+    relativeTtl.set_run_interval_seconds(in.run_interval_seconds());
+    std::optional<TString> columnName;
+    std::optional<Ydb::Table::ValueSinceUnixEpochModeSettings::Unit> columnUnit;
+    const auto bindColumn = [&](const TString& name, Ydb::Table::ValueSinceUnixEpochModeSettings::Unit unit) {
+        if (name.empty()) {
+            return badRequest("Missing tiering column name");
+        }
+        if (unit < Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_UNSPECIFIED
+                || unit > Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_NANOSECONDS) {
+            return badRequest(TStringBuilder() << "Unsupported unit: " << static_cast<ui32>(unit));
+        }
+        if (columnName && *columnName != name) {
+            return badRequest(TStringBuilder() << "TTL columns must be the same for all tiers: " << *columnName << " != " << name);
+        }
+        if (columnUnit && *columnUnit != unit) {
+            return badRequest("TTL column units must be the same for all tiers");
+        }
+        columnName = name;
+        columnUnit = unit;
+        return true;
+    };
+
+    const auto& tiers = in.tiered_ttl().tiers();
+    for (int i = 0; i < tiers.size(); ++i) {
+        const auto& tier = tiers[i];
+        if (!tier.has_absolute_time_ranges()) {
+            if (tier.action_case() != Ydb::Table::TtlTier::kDelete) {
+                return badRequest("Absolute and relative cooling rules cannot be mixed in one policy");
+            }
+            if (i + 1 != tiers.size()) {
+                return badRequest("Only the last tier in TTL settings can have Delete action");
+            }
+            switch (tier.expression_case()) {
+                case Ydb::Table::TtlTier::kDateTypeColumn:
+                    if (!bindColumn(tier.date_type_column().column_name(), Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_UNSPECIFIED)) {
+                        return false;
+                    }
+                    break;
+                case Ydb::Table::TtlTier::kValueSinceUnixEpoch:
+                    if (!bindColumn(tier.value_since_unix_epoch().column_name(), tier.value_since_unix_epoch().column_unit())) {
+                        return false;
+                    }
+                    break;
+                case Ydb::Table::TtlTier::kAbsoluteTimeRanges:
+                case Ydb::Table::TtlTier::EXPRESSION_NOT_SET:
+                    return badRequest("Tier expression is undefined");
+            }
+            relativeTtl.mutable_tiered_ttl()->add_tiers()->CopyFrom(tier);
+            continue;
+        }
+
+        if (!tier.has_move_to_tier()) {
+            return badRequest("Absolute time ranges can only move rows to a named tier");
+        }
+        const auto& tierName = tier.move_to_tier().tier_name();
+        if (tierName.empty()) {
+            return badRequest("Missing target tier name");
+        }
+        const auto& expression = tier.absolute_time_ranges();
+        if (!bindColumn(expression.column_name(), expression.column_unit())) {
+            return false;
+        }
+        if (expression.ranges().empty()) {
+            return badRequest("Absolute tiering rule has no ranges");
+        }
+        const auto [it, inserted] = ruleIndexByTier.try_emplace(tierName, policy.RulesSize());
+        if (inserted) {
+            policy.AddRules()->SetTierName(tierName);
+        }
+        auto* rule = policy.MutableRules(it->second);
+        for (const auto& range : expression.ranges()) {
+            if (!range.has_from_micros() && !range.has_to_micros()) {
+                return badRequest("An absolute range must have at least one boundary");
+            }
+            if (range.has_from_micros() && range.has_to_micros()
+                    && (range.from_micros() > range.to_micros()
+                        || (range.from_micros() == range.to_micros() && !range.to_inclusive()))) {
+                return badRequest("Invalid absolute range boundaries");
+            }
+            auto* target = rule->AddRanges();
+            if (range.has_from_micros()) {
+                target->MutableFrom()->SetAbsoluteMicros(range.from_micros());
+            }
+            if (range.has_to_micros()) {
+                target->MutableTo()->SetAbsoluteMicros(range.to_micros());
+            }
+            target->SetToInclusive(range.to_inclusive());
+        }
+    }
+
+    policy.SetColumnName(*columnName);
+    policy.SetUnit(static_cast<NKikimrSchemeOp::TTTLSettings::EUnit>(*columnUnit));
+    policy.SetFromTTL(true);
+    NKikimrSchemeOp::TTTLSettings settings;
+    if (relativeTtl.has_tiered_ttl()) {
+        if (!FillTtlSettings(*settings.MutableEnabled(), relativeTtl, code, error)) {
+            return false;
+        }
+    } else {
+        settings.MutableDisabled();
+    }
+    out.MutablePartitionConfig()->MutableTieringPolicy()->Swap(&policy);
+    out.MutableTTLSettings()->Swap(&settings);
     return true;
 }
 

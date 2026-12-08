@@ -3,6 +3,8 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr {
 namespace NSchemeShard {
 
@@ -11,17 +13,32 @@ static inline bool IsDropped(const TTableInfo::TColumn& col) {
     return col.IsDropped();
 }
 
-static inline NScheme::TTypeInfo GetType(const TTableInfo::TColumn& col) {
-    return col.PType;
 }
 
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
+    if (!ttl.HasEnabled()) {
+        return false;
+    }
+    const auto& enabled = ttl.GetEnabled();
+    return !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
+        return tier.HasDelete();
+    });
+}
+
+bool ValidateTtlColumnType(const TTableInfo::TColumn& column, NKikimrSchemeOp::TTTLSettings::EUnit unit,
+        bool disablePgCompatibility, TString& errStr) {
+    if (disablePgCompatibility && column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+        errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", column.Name.c_str());
+        return false;
+    }
+    return NValidation::TTTLValidator::ValidateUnit(column.PType, unit, errStr);
 }
 
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr)
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr)
 {
     using TTtlProto = NKikimrSchemeOp::TTTLSettings;
 
@@ -48,11 +65,6 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
 
         if (IsDropped(*column)) {
             errStr = Sprintf("Cannot enable TTL on dropped column: '%s'", colName.data());
-            return false;
-        }
-
-        if (disablePgCompatibility && GetType(*column).GetTypeId() == NScheme::NTypeIds::Pg) {
-            errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.data());
             return false;
         }
 
@@ -90,7 +102,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
         }
 
         const auto unit = enabled.GetColumnUnit();
-        if (!NValidation::TTTLValidator::ValidateUnit(GetType(*column), unit, errStr)) {
+        if (!ValidateTtlColumnType(*column, unit, disablePgCompatibility, errStr)) {
             return false;
         }
 
@@ -98,16 +110,29 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        const auto expireAfter = GetExpireAfter(enabled, false);
-        if (expireAfter.IsFail()) {
-            errStr = expireAfter.GetErrorMessage();
-            return false;
+        for (const auto& tier : enabled.GetTiers()) {
+            if (tier.HasMoveToTier() && !enableDataTiering) {
+                errStr = "Data tiering is not enabled";
+                return false;
+            }
+            if (tier.HasEvictToExternalStorage()) {
+                errStr = "Only DELETE via TTL is allowed for row-oriented tables";
+                return false;
+            }
         }
 
-        const TInstant now = TInstant::Now();
-        if (expireAfter->Seconds() > now.Seconds()) {
-            errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
-            return false;
+        if (IsDeleteTtlEnabled(ttl)) {
+            const auto expireAfter = GetExpireAfter(enabled, enableDataTiering);
+            if (expireAfter.IsFail()) {
+                errStr = expireAfter.GetErrorMessage();
+                return false;
+            }
+
+            const TInstant now = TInstant::Now();
+            if (expireAfter->Seconds() > now.Seconds()) {
+                errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
+                return false;
+            }
         }
 
         if (enabled.HasSysSettings()) {

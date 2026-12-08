@@ -4198,6 +4198,7 @@ std::optional<TTtlTierSettings> TTtlTierSettings::FromProto(const Ydb::Table::Tt
             TProtoAccessor::FromProto(tier.value_since_unix_epoch().column_unit()),
             TDuration::Seconds(tier.value_since_unix_epoch().expire_after_seconds()));
         break;
+    case Ydb::Table::TtlTier::kAbsoluteTimeRanges:
     case Ydb::Table::TtlTier::EXPRESSION_NOT_SET:
         return std::nullopt;
     }
@@ -4213,6 +4214,8 @@ std::optional<TTtlTierSettings> TTtlTierSettings::FromProto(const Ydb::Table::Tt
             tier.evict_to_external_storage().has_object_key_prefix()
                 ? std::make_optional(tier.evict_to_external_storage().object_key_prefix()) : std::nullopt);
         break;
+    case Ydb::Table::TtlTier::kMoveToTier:
+        return std::nullopt;
     case Ydb::Table::TtlTier::ACTION_NOT_SET:
         return std::nullopt;
     }

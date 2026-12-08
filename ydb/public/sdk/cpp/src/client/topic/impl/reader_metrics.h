@@ -117,6 +117,7 @@ public:
         std::atomic<std::uint64_t> Pending = 0;
         std::shared_ptr<NMetrics::ICounter> Instrument; // export thread only
         bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
+        bool Delta = false; // export thread only: Instrument is an IDeltaCounter
     };
 
     class TTopic final : public TNode {

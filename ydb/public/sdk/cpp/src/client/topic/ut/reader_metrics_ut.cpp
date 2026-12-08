@@ -862,6 +862,18 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(totals == expected);
     }
 
+    Y_UNIT_TEST(DeltaCounterTakesALargeDeltaInOneAdd) {
+        constexpr std::int64_t bytes = 3 * TMetricExporter::WorkPerTurn;
+        TReaderState state;
+        state.Metrics->AddReceivedBytes(bytes);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.Registry->WaitCounter(ReceivedBytesMetric, {}, bytes));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(state.Registry->GetCounter(ReceivedBytesMetric)->AddCalls(), 1u);
+    }
+
     Y_UNIT_TEST(FinalPassDropsDeltaOfAnUnregisteredCounter) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         registry->OnCounter = [](const std::string&, std::shared_ptr<NMetrics::ICounter>)

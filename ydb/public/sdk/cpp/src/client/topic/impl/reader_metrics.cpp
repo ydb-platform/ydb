@@ -283,7 +283,8 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         try {
             counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));
-            if (deltaOnly && !dynamic_cast<NMetrics::IDeltaCounter*>(counter.Instrument.get())) {
+            counter.Delta = dynamic_cast<NMetrics::IDeltaCounter*>(counter.Instrument.get()) != nullptr;
+            if (deltaOnly && !counter.Delta) {
                 counter.Instrument.reset(); // its Add() may be one Inc() per unit
             }
             counter.Refused = !counter.Instrument; // null: the registry does not provide this counter
@@ -303,10 +304,11 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
     if (!budget) {
         return false;
     }
-    // One unit per item: a registry without an O(1) Add calls Inc() for each. The rest waits for the next turn.
-    const auto delta = std::min<std::uint64_t>(pending, budget);
+    // An IDeltaCounter takes the whole delta for one unit. Any other counter takes one unit per item, because
+    // its Add() may call Inc() for each; the rest waits for the next turn.
+    const auto delta = counter.Delta ? pending : std::min<std::uint64_t>(pending, budget);
     counter.Pending.fetch_sub(delta); // hooks only add, so Pending still holds at least `pending`
-    budget -= delta;
+    budget -= counter.Delta ? 1u : delta;
     try {
         counter.Instrument->Add(delta);
     } catch (...) {

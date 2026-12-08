@@ -456,15 +456,16 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     };
 
     auto callback = [req = std::move(request), extr = std::move(extractor),
-                     weakConnections = std::weak_ptr(Connections), dbState = DbDriverState,
+                     weakConnections = std::weak_ptr(Connections), weakState = std::weak_ptr(DbDriverState),
                      weakContext = std::weak_ptr(describePartitionContext), prefix = std::string(LogPrefixImpl()),
                      partId = partition_id]() mutable {
-        auto context = weakContext.lock();
-        if (!context || context->IsCancelled()) {
-            return;
-        }
         auto connections = weakConnections.lock();
         if (!connections) {
+            return;
+        }
+        auto dbState = weakState.lock();
+        auto context = weakContext.lock();
+        if (!dbState || !context) {
             return;
         }
         LOG_LAZY(dbState->Log, TLOG_DEBUG, prefix + " Getting partition location, partition " + ToString(partId));

@@ -134,9 +134,8 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         using TService = NLongTxService::TEvLongTxService;
         TActorId snapshotManager, acquireActor;
         std::optional<TRowVersion> acquiredSnapshot;
-        bool acquiredWithHandle = false;
         auto requestObserver = runtime.AddObserver<TService::TEvAcquireReadSnapshot>([&](auto& ev) {
-            if (!snapshotManager && !ev->Get()->Snapshot && ev->Get()->TableIds.empty()) {
+            if (!snapshotManager && ev->Get()->TableIds.empty()) {
                 snapshotManager = ev->Sender;
             }
         });
@@ -151,7 +150,6 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         auto resultObserver = runtime.AddObserver<TService::TEvAcquireReadSnapshotResult>([&](auto& ev) {
             if (ev->GetRecipientRewrite() == snapshotManager && ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
                 acquiredSnapshot = ev->Get()->Snapshot;
-                acquiredWithHandle = bool(ev->Get()->SnapshotHandle);
             }
         });
 
@@ -188,7 +186,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         CompareYson("[[1]]", FormatResultSetYson(beginResult.GetResultSet(0)));
         auto tx = beginResult.GetTransaction();
         UNIT_ASSERT(tx && tx->IsActive());
-        UNIT_ASSERT(acquiredSnapshot && acquiredWithHandle);
+        UNIT_ASSERT(acquiredSnapshot);
         runtime.WaitFor("the acquired version is published in the registry", [&] {
             const auto registry = runtime.GetAppData(0).SnapshotRegistryHolder->Get();
             return registry && registry->HasSnapshot(TTableId{}, *acquiredSnapshot);

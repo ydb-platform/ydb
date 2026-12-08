@@ -66,6 +66,16 @@ NProto::TError MakeBlockedGenerationError()
     return MakeError(E_REJECTED, "Tablet generation is blocked");
 }
 
+// A completion callback may modify state that the caller is still traversing.
+template <typename TResponse>
+TFuture<TResponse> ReplyAfterCurrentTask(
+    TExecutor& executor,
+    TResponse response)
+{
+    return executor.Execute([response = std::move(response)]() mutable
+                            { return std::move(response); });
+}
+
 bool MatchesBalanceStrategy(
     const TVChunk& vChunk,
     EDDiskBalanceStrategy strategy)
@@ -404,7 +414,8 @@ TDirectBlockGroup::ReadBlocksFromDDisk(
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     if (BlockedGenerationDetected) {
-        return MakeFuture(
+        return ReplyAfterCurrentTask(
+            *Executor,
             TDBGReadBlocksResponse{.Error = MakeBlockedGenerationError()});
     }
 
@@ -612,7 +623,8 @@ TDirectBlockGroup::WriteBlocksToDDisk(
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     if (BlockedGenerationDetected) {
-        return MakeFuture(
+        return ReplyAfterCurrentTask(
+            *Executor,
             TDBGWriteBlocksResponse{.Error = MakeBlockedGenerationError()});
     }
 
@@ -986,10 +998,12 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     if (BlockedGenerationDetected) {
-        return MakeFuture(TDBGFlushResponse{
-            .Errors = TVector<NProto::TError>(
-                segments.size(),
-                MakeBlockedGenerationError())});
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGFlushResponse{
+                .Errors = TVector<NProto::TError>(
+                    segments.size(),
+                    MakeBlockedGenerationError())});
     }
 
     auto childSpan = CreateChildSpan(traceId, "NbsPartition.SyncWithPBuffer");

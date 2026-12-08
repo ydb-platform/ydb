@@ -1790,6 +1790,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto transport = std::make_shared<TStorageTransportMock>();
         transport->ReadFromDDiskStatus =
             NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED;
+        auto* transportPtr = transport.get();
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1823,50 +1824,79 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         // The DDisk was connected before BLOCKED. Its old successful connect
         // result must not cause another attempt to wait for the session.
-        const auto requests = RunOnExecutor(
-            executor,
-            [&]
-            {
-                const auto read = dbg->ReadBlocksFromDDisk(
-                    0,
-                    0,
-                    range,
-                    MakeSgList(readBuffer),
-                    CreateTraceId());
-                UNIT_ASSERT(read.HasValue());
-                UNIT_ASSERT_VALUES_EQUAL(
-                    E_REJECTED,
-                    read.GetValue().Error.GetCode());
+        const TVector<TPBufferSegment> segments{
+            {TPBufferKey{.Generation = 1, .Lsn = 100},
+             TBlockRange16::WithLength(0, 1)},
+            {TPBufferKey{.Generation = 1, .Lsn = 101},
+             TBlockRange16::WithLength(1, 1)}};
 
-                const auto write = dbg->WriteBlocksToDDisk(
-                    0,
-                    0,
-                    range,
-                    MakeSgList(readBuffer),
-                    TBlockChecksums(),
-                    CreateTraceId());
-                UNIT_ASSERT(write.HasValue());
-                UNIT_ASSERT_VALUES_EQUAL(
-                    E_REJECTED,
-                    write.GetValue().Error.GetCode());
+        struct TRequests
+        {
+            TFuture<TDBGReadBlocksResponse> Read;
+            TFuture<TDBGReadBlocksResponse> ReadFromOtherHost;
+            TFuture<TDBGWriteBlocksResponse> Write;
+            TFuture<TDBGFlushResponse> Flush;
+            bool AllPending = false;
+        };
 
-                const TVector<TPBufferSegment> segments{
-                    {TPBufferKey{.Generation = 1, .Lsn = 100},
-                     TBlockRange16::WithLength(0, 1)},
-                    {TPBufferKey{.Generation = 1, .Lsn = 101},
-                     TBlockRange16::WithLength(1, 1)}};
-                const auto flush =
-                    dbg->SyncWithPBuffer(0, 1, 0, segments, CreateTraceId());
-                UNIT_ASSERT(flush.HasValue());
-                UNIT_ASSERT_VALUES_EQUAL(
-                    segments.size(),
-                    flush.GetValue().Errors.size());
-                for (const auto& error: flush.GetValue().Errors) {
-                    UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, error.GetCode());
-                }
-                return true;
-            });
-        UNIT_ASSERT(WaitFuture(executor, requests, WaitTimeout));
+        const auto requests =
+            RunOnExecutor(
+                executor,
+                [&]
+                {
+                    // A read through the transport on a still-connected host
+                    // would succeed, even though the tablet is now blocked.
+                    transportPtr->ReadFromDDiskStatus =
+                        NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
+                    TRequests result{
+                        .Read = dbg->ReadBlocksFromDDisk(
+                            0,
+                            0,
+                            range,
+                            MakeSgList(readBuffer),
+                            CreateTraceId()),
+                        .ReadFromOtherHost = dbg->ReadBlocksFromDDisk(
+                            0,
+                            1,
+                            range,
+                            MakeSgList(readBuffer),
+                            CreateTraceId()),
+                        .Write = dbg->WriteBlocksToDDisk(
+                            0,
+                            0,
+                            range,
+                            MakeSgList(readBuffer),
+                            TBlockChecksums(),
+                            CreateTraceId()),
+                        .Flush = dbg->SyncWithPBuffer(
+                            0,
+                            1,
+                            0,
+                            segments,
+                            CreateTraceId())};
+                    result.AllPending = !result.Read.HasValue() &&
+                                        !result.ReadFromOtherHost.HasValue() &&
+                                        !result.Write.HasValue() &&
+                                        !result.Flush.HasValue();
+                    return result;
+                })
+                .GetValue(WaitTimeout);
+
+        UNIT_ASSERT(requests.AllPending);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.Read.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.ReadFromOtherHost.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            requests.Write.GetValue(WaitTimeout).Error.GetCode());
+        const auto& flush = requests.Flush.GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(segments.size(), flush.Errors.size());
+        for (const auto& error: flush.Errors) {
+            UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, error.GetCode());
+        }
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
     }
 
@@ -1925,8 +1955,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        transport->WriteToDDiskStatus =
-            NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED;
+        const auto& ddisks = transport->GetDDiskIds();
+        auto firstReply = transport->SetPendingWriteToDDisk(
+            EConnectionType::DDisk,
+            ddisks[0]);
+        auto secondReply = transport->SetPendingWriteToDDisk(
+            EConnectionType::DDisk,
+            ddisks[1]);
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1935,23 +1970,42 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT(initialReady.HasValue());
 
         const auto range = TBlockRange16::WithLength(0, 1);
-        for (THostIndex host: {THostIndex(0), THostIndex(1)}) {
-            TString writeBuffer(DefaultBlockSize, 'w');
-            auto pendingWrite = RunOnExecutor(
+        TString writeBuffer(DefaultBlockSize, 'w');
+        const auto writes =
+            RunOnExecutor(
                 executor,
                 [&]
                 {
-                    return dbg->WriteBlocksToDDisk(
-                        0,
-                        host,
-                        range,
-                        MakeSgList(writeBuffer),
-                        TBlockChecksums(),
-                        CreateTraceId());
-                });
+                    TVector<TFuture<TDBGWriteBlocksResponse>> requests;
+                    for (THostIndex host: {THostIndex(0), THostIndex(1)}) {
+                        requests.push_back(dbg->WriteBlocksToDDisk(
+                            0,
+                            host,
+                            range,
+                            MakeSgList(writeBuffer),
+                            TBlockChecksums(),
+                            CreateTraceId()));
+                    }
+                    return requests;
+                })
+                .GetValue(WaitTimeout);
+        for (const auto& write: writes) {
+            UNIT_ASSERT(!write.HasValue());
+        }
+
+        const auto makeBlockedReply = []
+        {
+            NKikimrBlobStorage::NDDisk::TEvWriteResult result;
+            result.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED);
+            return result;
+        };
+        firstReply.SetValue(makeBlockedReply());
+        secondReply.SetValue(makeBlockedReply());
+
+        for (const auto& write: writes) {
             UNIT_ASSERT_VALUES_EQUAL(
                 E_REJECTED,
-                GetResponse(pendingWrite).Error.GetCode());
+                write.GetValue(WaitTimeout).Error.GetCode());
         }
 
         // Barrier on the executor to make sure all callbacks have run.

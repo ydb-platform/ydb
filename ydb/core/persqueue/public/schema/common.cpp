@@ -149,6 +149,9 @@ TResult ProcessTopicAttributes(
         if (attrName == "_ydb_replication_consumer") {
             // Applied after consumers have been created or altered.
             continue;
+        } else if (attrName == "_ydb_replication_consumer_id" && operation == EOperation::Alter) {
+            // Checked against the stored consumer before applying the deletion.
+            continue;
         } else if (attrName == "_partitions_per_tablet") {
             try {
                 if (operation == EOperation::Create) {
@@ -448,6 +451,11 @@ TResult AddConsumer(
                 return {Ydb::StatusIds::BAD_REQUEST,
                     TStringBuilder() << "Attribute for consumer '" << consumerConfig.name() << "' _version is " << attrValue << ", which is not ui32"};
             }
+        } else if (attrName == "_replication_id") {
+            if (attrValue.empty()) {
+                return {Ydb::StatusIds::BAD_REQUEST, "Consumer replication id must not be empty"};
+            }
+            consumer->SetReplicationId(attrValue);
         } else if (attrName == "_service_type") {
             if (!attrValue.empty()) {
                 if (!supportedClientServiceTypes.contains(attrValue)) {

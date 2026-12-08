@@ -82,6 +82,7 @@ public:
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
     bool IsExpectedStreamCreator(const TActorId& actorId) const override;
+    void SetStreamState(EStreamState value) override;
 
     TString GetStreamPath() const override;
     TString BuildStreamConsumerName() const override;

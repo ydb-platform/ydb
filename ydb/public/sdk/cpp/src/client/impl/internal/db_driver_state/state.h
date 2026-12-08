@@ -79,11 +79,13 @@ public:
 private:
     void RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifetime);
     void WakeDiscovery();
+    TListEndpointsResult ApplyDiscovery(TListEndpointsResult snapshot);
 
     std::mutex DiscoveryMutex_;
     std::condition_variable DiscoveryWake_;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> DiscoveryContext_;
     NThreading::TPromise<TPlainStatus> DiscoveryRequest_;
+    bool ExplicitDiscoveryInFlight_ = false;
     TDeadline::TimePoint NextDemandAt_ = TDeadline::TimePoint::min();
 
     struct TCredentials {

@@ -7,6 +7,8 @@
 
 #include <library/cpp/string_utils/quote/quote.h>
 
+#include <util/generic/scope.h>
+
 #include <algorithm>
 #include <thread>
 #include <unordered_map>
@@ -162,7 +164,52 @@ NThreading::TFuture<TPlainStatus> TDbDriverState::RequestDiscovery(bool force) {
 }
 
 void TDbDriverState::RefreshDiscovery() {
-    RequestDiscovery(true);
+    if (DiscoveryMode != EDiscoveryMode::Off) {
+        RequestDiscovery(true);
+        return;
+    }
+
+    auto context = Client->CreateContext();
+    if (!context) {
+        return;
+    }
+    {
+        std::lock_guard lock(DiscoveryMutex_);
+        if (std::exchange(ExplicitDiscoveryInFlight_, true)) {
+            return;
+        }
+    }
+
+    // Direct topic writes can request a node lookup even with periodic discovery disabled.
+    auto snapshot = Client->GetEndpoints(shared_from_this(), {}, TDeadline::AfterDuration(GET_ENDPOINTS_TIMEOUT), context);
+    snapshot.Subscribe([state = shared_from_this(), context = std::move(context)](const auto& result) {
+        Y_DEFER {
+            std::lock_guard lock(state->DiscoveryMutex_);
+            state->ExplicitDiscoveryInFlight_ = false;
+        };
+        auto guard = context->GetCallbackGuardFactory()();
+        if (guard->IsEntered() && !context->IsCancelled()) {
+            state->ApplyDiscovery(result.GetValue());
+        }
+    });
+}
+
+TListEndpointsResult TDbDriverState::ApplyDiscovery(TListEndpointsResult snapshot) {
+    if (snapshot.DiscoveryStatus.IsTransportError()) {
+        StatCollector.IncDiscoveryFailDueTransportError();
+    }
+    snapshot = Client->MutateDiscovery(std::move(snapshot), this);
+    if (snapshot.DiscoveryStatus.Ok()) {
+        [[maybe_unused]] auto removed = EndpointPool.Update(snapshot.Result);
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+        Client->DeleteChannels(removed);
+#endif
+    }
+    if (DiscoveryMode == EDiscoveryMode::Sync) {
+        std::unique_lock lock(LastDiscoveryStatusRWLock);
+        LastDiscoveryStatus = snapshot.DiscoveryStatus;
+    }
+    return snapshot;
 }
 
 void TDbDriverState::RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifetime) {
@@ -249,20 +296,9 @@ void TDbDriverState::RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifeti
         lock.unlock();
         auto guard = guardFactory();
         if (!unchanged) {
-            if (snapshot.DiscoveryStatus.IsTransportError()) {
-                StatCollector.IncDiscoveryFailDueTransportError();
-            }
-            snapshot = Client->MutateDiscovery(std::move(snapshot), this);
+            snapshot = ApplyDiscovery(std::move(snapshot));
             if (snapshot.DiscoveryStatus.Ok()) {
                 hash = snapshot.Result.snapshot_hash();
-                [[maybe_unused]] auto removed = EndpointPool.Update(snapshot.Result);
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                Client->DeleteChannels(removed);
-#endif
-            }
-            if (DiscoveryMode == EDiscoveryMode::Sync) {
-                std::unique_lock statusLock(LastDiscoveryStatusRWLock);
-                LastDiscoveryStatus = snapshot.DiscoveryStatus;
             }
         }
         lock.lock();
@@ -306,10 +342,10 @@ void TDbDriverState::RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifeti
     auto pending = std::move(DiscoveryRequest_);
     lock.unlock();
     auto guard = guardFactory();
+    DiscoveryCompletedPromise.TrySetValue();
     if (pending.Initialized()) {
         pending.SetValue({EStatus::CLIENT_CANCELLED, "Client is stopped"});
     }
-    DiscoveryCompletedPromise.TrySetValue();
 }
 
 TDbDriverStateTracker::TDbDriverStateTracker(IInternalClient* client)

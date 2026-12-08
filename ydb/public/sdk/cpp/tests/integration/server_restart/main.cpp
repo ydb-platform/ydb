@@ -238,5 +238,5 @@ TEST_F(ServerRestartTest, DiscoverRecoveredEndpointDuringPollBackoff) {
     auto query = client.ExecuteQuery("SELECT 1", TTxControl::BeginTx().CommitTx());
     ASSERT_TRUE(query.Wait(TDuration::Seconds(5)));
     const auto& result = query.GetValueSync();
-    ASSERT_TRUE(result.IsSuccess()) << ToString(result);
+    ASSERT_TRUE(result.IsSuccess()) << result.GetIssues().ToString();
 }

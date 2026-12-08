@@ -768,6 +768,74 @@ not-base64
         UNIT_ASSERT_VALUES_EQUAL(nested.GetValue(TDuration::Seconds(5)), EStatus::TRANSPORT_UNAVAILABLE);
     }
 
+    Y_UNIT_TEST(DiscoveryReadinessPrecedesQueuedRequests) {
+        for (const bool cancel : {false, true}) {
+            TPortManager ports;
+            TManualEvent started, release;
+            TMockDiscoveryService discovery;
+            discovery.MockResults["/Root"];
+            discovery.OnListEndpoints = [&](const auto&, const auto&) {
+                started.Signal();
+                release.WaitI();
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
+            };
+            const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+            auto server = StartGrpcServer(address, discovery);
+            TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+                .SetDiscoveryMode(EDiscoveryMode::Async).SetClientThreadsNum(1));
+            TTableClient client(driver);
+            Y_DEFER { release.Signal(); };
+            UNIT_ASSERT(started.WaitT(TDuration::Seconds(5)));
+
+            auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+            auto queued = client.CreateSession().Apply([ready = state->DiscoveryCompleted()](const auto& result) {
+                UNIT_ASSERT(ready.HasValue());
+                return result.GetValue().GetStatus();
+            });
+            if (cancel) {
+                driver.Stop(true);
+            } else {
+                release.Signal();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(queued.GetValue(TDuration::Seconds(5)),
+                cancel ? EStatus::CLIENT_CANCELLED : EStatus::TRANSPORT_UNAVAILABLE);
+        }
+    }
+
+    Y_UNIT_TEST(OffDiscoveryRefreshDiscardsCancelledSnapshot) {
+        struct TPausedExecutor : IExecutor {
+            TManualEvent Posted, Resume;
+            void DoStart() override {}
+            void Stop() override {}
+            bool IsAsync() const override { return false; }
+            void Post(TFunction&& f) override {
+                Posted.Signal();
+                Resume.WaitI();
+                f();
+            }
+        };
+        auto executor = std::make_shared<TPausedExecutor>();
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        const std::string address = TStringBuilder() << "127.0.0.1:" << port;
+        TMockDiscoveryService discovery;
+        auto* endpoint = discovery.MockResults["/Root"].add_endpoints();
+        endpoint->set_address("127.0.0.1");
+        endpoint->set_port(port);
+        auto server = StartGrpcServer(address, discovery);
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(executor));
+        auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+        Y_DEFER { executor->Resume.Signal(); };
+        state->RefreshDiscovery();
+        UNIT_ASSERT(executor->Posted.WaitT(TDuration::Seconds(5)));
+
+        driver.Stop(false);
+        executor->Resume.Signal();
+        driver.Stop(true);
+        UNIT_ASSERT(state->GetEndpoint().empty());
+    }
+
     Y_UNIT_TEST(UsingIpAddresses) {
         TPortManager pm;
 

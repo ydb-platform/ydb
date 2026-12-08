@@ -567,7 +567,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
     };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.InternalDiscovery = true;
+    rpcSettings.InternalDiscovery = dbState->DiscoveryMode != EDiscoveryMode::Off;
     rpcSettings.DiscoveryLongPoll = !hash.empty();
     rpcSettings.Deadline = deadline;
     rpcSettings.IncludeObservabilityInBuildInfo = true;
@@ -584,8 +584,8 @@ void TGRpcConnectionsImpl::CompleteDiscovery(NThreading::TPromise<TPlainStatus> 
     // Hand off via the CQ so neither callbacks nor a full response queue block discovery.
     ScheduleCallback(TDuration::Zero(), [this, completed = std::move(completed), status = std::move(status), ready = std::move(ready)](bool ok) mutable {
         auto deliver = [completed = std::move(completed), ready = std::move(ready)](TPlainStatus result) mutable {
-            completed.SetValue(std::move(result));
             ready.TrySetValue();
+            completed.SetValue(std::move(result));
         };
         if (ok) {
             ResponseQueue_->Post([deliver = std::move(deliver), status = std::move(status), driverScope = DriverScope_]() mutable {

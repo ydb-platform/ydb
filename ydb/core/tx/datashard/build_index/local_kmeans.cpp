@@ -108,6 +108,7 @@ protected:
     bool IsPrefixRowsValid = true;
 
     bool IsExhausted = false;
+    std::optional<NTable::TPos> NextLevelRow;
 
     TVector<NScheme::TTypeInfo> KeyTypes;
     TSerializedCellVec LastAckedKey;
@@ -262,6 +263,10 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
+        if (NextLevelRow && !FormLevelRows(*NextLevelRow)) {
+            return EScan::Sleep;
+        }
+
         if (IsExhausted) {
             return Uploader.CanFinish()
                 ? EScan::Final
@@ -280,7 +285,7 @@ public:
 
         if (PrefixColumns && Prefix && !TCellVectorsEquals{}(Prefix.GetCells(), key.subspan(0, PrefixColumns))) {
             if (!FinishPrefix()) {
-                // scan current prefix rows with a new state again
+                // Seek again to replay the prefix or finish its level uploads.
                 return EScan::Reset;
             }
         }
@@ -314,7 +319,7 @@ public:
         YDB_LOG_TRACE("Scan range exhausted",
             {"debug", Debug()});
 
-        if (!FinishPrefix()) {
+        if (!FinishPrefix() && !NextLevelRow) {
             return EScan::Reset;
         }
 
@@ -397,7 +402,6 @@ protected:
     void StartNewPrefix()
     {
         if (Clusters) {
-            FormLevelRows();
             Clusters->Clear();
         }
         State = EState::SAMPLE;
@@ -414,11 +418,9 @@ protected:
     bool FinishPrefix()
     {
         if (FinishPrefixImpl()) {
-            PendingCheckpointKey = Prefix;
-            StartNewPrefix();
             YDB_LOG_TRACE("Prefix K-means iteration finished",
                 {"debug", Debug()});
-            return true;
+            return FormLevelRows(0);
         } else {
             IsFirstPrefixFeed = false;
 
@@ -432,12 +434,10 @@ protected:
                         Feed(key.GetCells(), row.GetCells());
                     }
                     if (FinishPrefixImpl()) {
-                        PendingCheckpointKey = Prefix;
-                        StartNewPrefix();
                         YDB_LOG_TRACE("Prefix K-means iteration finished after replay",
                             {"iteration", iteration},
                             {"debug", Debug()});
-                        return true;
+                        return FormLevelRows(0);
                     } else {
                         YDB_LOG_TRACE("Prefix K-means iteration still incomplete after replay",
                             {"iteration", iteration},
@@ -628,17 +628,26 @@ protected:
         FeedFinal(row, key.Slice(1), row.Slice(DataPos), key, true);
     }
 
-    void FormLevelRows()
+    bool FormLevelRows(NTable::TPos pos)
     {
         const bool isPostingLevel = UploadState == NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING
             || UploadState == NKikimrTxDataShard::UPLOAD_BUILD_TO_POSTING;
 
-        for (NTable::TPos pos = 0; const auto& row : Clusters->GetClusters()) {
-            if (!EmptyClusters[pos]) {
-                AddRowToLevel(*LevelBuf, Parent, Child + pos, row, isPostingLevel);
+        if (Clusters) {
+            const auto& centroids = Clusters->GetClusters();
+            while (pos < centroids.size()) {
+                if (EmptyClusters[pos] || TryAddRowToLevel(*LevelBuf, ScanSettings, Parent, Child + pos, centroids[pos], isPostingLevel)) {
+                    ++pos;
+                } else if (!Uploader.TryFlushRows(*LevelBuf)) {
+                    NextLevelRow = pos;
+                    return false;
+                }
             }
-            ++pos;
         }
+        NextLevelRow.reset();
+        PendingCheckpointKey = Prefix;
+        StartNewPrefix();
+        return true;
     }
 
     TString Debug() const

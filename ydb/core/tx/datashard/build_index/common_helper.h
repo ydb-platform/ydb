@@ -7,6 +7,8 @@
 #include <ydb/core/tx/tx_proxy/erase_rows.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 namespace NKikimr::NDataShard {
 using namespace NTableIndex;
 
@@ -185,6 +187,17 @@ public:
 
         ++RetryCount;
         StartUploadInternal();
+    }
+
+    bool TryFlushRows(TBufferData& buffer) {
+        if (Uploading) {
+            return false;
+        }
+        auto it = std::find_if(Destinations.begin(), Destinations.end(), [&](const auto& entry) {
+            return &entry.second.Buffer == &buffer;
+        });
+        Y_ENSURE(it != Destinations.end());
+        return TryUpload(it->second, false /* by limit */);
     }
 
     bool CanFinish() {

@@ -23,7 +23,8 @@ TTableRange CreateRangeFrom(const TUserTable& table, TClusterId parent, TCell& f
 
 NTable::TLead CreateLeadFrom(const TTableRange& range);
 
-void AddRowToLevel(TBufferData& buffer, TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
+bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
 
 void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
     TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isPostingLevel);

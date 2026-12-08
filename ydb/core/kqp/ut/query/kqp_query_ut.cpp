@@ -473,6 +473,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        config.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto client = kikimr.GetQueryClient();
@@ -771,6 +773,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();

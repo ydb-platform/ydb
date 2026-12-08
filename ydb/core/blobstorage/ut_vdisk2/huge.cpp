@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(VDiskTest) {
 
         auto getCounters = [&env](ui8 level) {
             auto vdiskCounters = env->GetCounters()->GetSubgroup("subsystem", "vdisk");
-            auto vdiskSub = vdiskCounters->GetSubgroup("counters", "vdisks")
+            auto vdiskSub = vdiskCounters->GetSubgroup("counters", level == 0 ? "vdisks" : "vdisks_extended")
                 ->GetSubgroup("storagePool", "static")
                 ->GetSubgroup("group", "000000000")
                 ->GetSubgroup("orderNumber", "00")

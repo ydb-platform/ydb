@@ -180,8 +180,10 @@ def set_replication_rate(client, config, value):
 
 
 def read_counter(node, sensor_name):
-    url = "http://{}:{}/counters/json".format(node.host, node.mon_port)
+    url = "http://{}:{}/counters/counters=vdisks_extended/json".format(node.host, node.mon_port)
     with urlopen(url, timeout=30) as response:
+        if response.status == 204:
+            return 0
         counters = json.load(response)
     return sum(
         sensor.get("value", 0)

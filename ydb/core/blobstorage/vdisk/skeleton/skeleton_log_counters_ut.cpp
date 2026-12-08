@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_counter_groups.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_recoverylogwriter.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
@@ -14,12 +15,11 @@ namespace {
 
     class TLogWriterLauncher : public TActorBootstrapped<TLogWriterLauncher> {
         const TActorId Edge;
-        const TIntrusivePtr<NMonitoring::TDynamicCounters> Counters;
+        const NMonGroup::TCounterGroups Counters;
         TActorId& Writer;
 
     public:
-        TLogWriterLauncher(TActorId edge, TIntrusivePtr<NMonitoring::TDynamicCounters> counters,
-                TActorId& writer)
+        TLogWriterLauncher(TActorId edge, NMonGroup::TCounterGroups counters, TActorId& writer)
             : Edge(edge)
             , Counters(std::move(counters))
             , Writer(writer)
@@ -32,6 +32,17 @@ namespace {
         }
     };
 
+    size_t CountSamples(const NMonitoring::TDynamicCounterPtr& counters) {
+        TStringStream output;
+        auto encoder = NMonitoring::CreateEncoder(&output, NMonitoring::EFormat::PROMETHEUS);
+        counters->Accept({}, {}, *encoder);
+        size_t samples = 0;
+        for (TStringBuf line : StringSplitter(output.Str()).Split('\n').SkipEmpty()) {
+            samples += !line.StartsWith('#');
+        }
+        return samples;
+    }
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TVDiskRecoveryLogCounters) {
@@ -41,7 +52,10 @@ Y_UNIT_TEST_SUITE(TVDiskRecoveryLogCounters) {
             TAppPrepare app;
             app.FeatureFlags.SetExtendedVDiskCounters(extended);
             runtime.Initialize(app.Unwrap());
-            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            const NMonGroup::TCounterGroups counters{
+                MakeIntrusive<NMonitoring::TDynamicCounters>(),
+                MakeIntrusive<NMonitoring::TDynamicCounters>(),
+            };
             const TActorId edge = runtime.AllocateEdgeActor();
             TActorId writer;
             runtime.Register(new TLogWriterLauncher(edge, counters, writer));
@@ -65,26 +79,23 @@ Y_UNIT_TEST_SUITE(TVDiskRecoveryLogCounters) {
             runtime.Send(new IEventHandle(writer, edge, batch.Release()));
             runtime.GrabEdgeEventRethrow<NPDisk::TEvMultiLog>(edge);
 
-            auto logrecs = counters->FindSubgroup("subsystem", "logrecs");
-            UNIT_ASSERT_VALUES_EQUAL(logrecs->FindCounter("LogRecords")->Val(), 3);
+            auto regularLogrecs = counters.Regular->FindSubgroup("subsystem", "logrecs");
+            UNIT_ASSERT_VALUES_EQUAL(regularLogrecs->FindCounter("LogRecords")->Val(), 1 + 2);
+            UNIT_ASSERT(!regularLogrecs->FindCounter("LogBlockMsgs"));
+            auto logrecs = counters.Extended->FindSubgroup("subsystem", "logrecs");
+            UNIT_ASSERT(!logrecs->FindCounter("LogRecords"));
             UNIT_ASSERT_VALUES_EQUAL(logrecs->FindCounter("LogBlockMsgs")->Val(), 1);
             UNIT_ASSERT_VALUES_EQUAL(logrecs->FindCounter("LogGCMsgs")->Val(), 2);
             const ui64 detailedBytes = logrecs->FindCounter("LogBlockBytes")->Val()
                 + logrecs->FindCounter("LogGCBytes")->Val();
             UNIT_ASSERT_VALUES_EQUAL(detailedBytes, expectedBytes);
             UNIT_ASSERT(!logrecs->FindCounter("LogLogoBlobMsgs"));
-            auto bytes = counters->FindSubgroup("subsystem", "lsmhull")->FindCounter("LsmLogBytesWritten");
+            auto bytes = counters.Regular->FindSubgroup("subsystem", "lsmhull")->FindCounter("LsmLogBytesWritten");
             UNIT_ASSERT_VALUES_EQUAL(bytes->Val(), expectedBytes);
             UNIT_ASSERT(bytes->ForDerivative());
 
-            TStringStream output;
-            auto encoder = NMonitoring::CreateEncoder(&output, NMonitoring::EFormat::PROMETHEUS);
-            counters->Accept({}, {}, *encoder);
-            size_t samples = 0;
-            for (TStringBuf line : StringSplitter(output.Str()).Split('\n').SkipEmpty()) {
-                samples += !line.StartsWith('#');
-            }
-            UNIT_ASSERT_VALUES_EQUAL(samples, extended ? 6 : 2);
+            UNIT_ASSERT_VALUES_EQUAL(CountSamples(counters.Regular), 2);
+            UNIT_ASSERT_VALUES_EQUAL(CountSamples(counters.Extended), extended ? 2 + 2 : 0);
         }
     }
 }

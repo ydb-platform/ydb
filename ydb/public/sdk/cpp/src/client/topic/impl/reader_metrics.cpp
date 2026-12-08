@@ -100,28 +100,35 @@ bool TReaderMetrics::TDurations::Export(size_t& budget, bool final) {
         return true;
     }
     if (!Drain(budget, final)) {
-        return false; // out of budget: next turn; registration or RecordMany failed: next cycle
+        return false; // out of budget: next turn; RecordMany failed: next cycle
     }
     if (final && TakePending() && !Drain(budget, final)) {
         return false; // hand-overs made before the stop that waited behind the backlog
     }
-    bool more = false;
+    bool more = Failed.any();
     {
         std::lock_guard guard(Lock);
         Busy = false;
-        more = !Pending.empty();
+        more = more || !Pending.empty();
     }
     if (more) {
-        MarkDirty(); // handed over during this backlog: next cycle
+        MarkDirty(); // handed over during this backlog, or a registration threw: next cycle
     }
     return true;
 }
 
 bool TReaderMetrics::TDurations::TakePending() {
-    Backlog.clear(); // keeps the capacity, which goes back to Pending
+    // Pairs left with weight belong to series whose registration threw. They only take the room the
+    // new hand-overs leave, oldest dropped first, so they never cost another series a pair.
+    Backlog.erase(std::remove_if(Backlog.begin(), Backlog.end(), [](const TSample& sample) { return !sample.Count; }),
+        Backlog.end());
     Next = 0;
+    Failed.reset();
     std::lock_guard guard(Lock);
     Pending.swap(Backlog);
+    const auto kept = std::min(Pending.size(), MaxPendingSamples - Backlog.size());
+    Backlog.insert(Backlog.end(), Pending.end() - kept, Pending.end());
+    Pending.clear(); // keeps the capacity
     Busy = !Backlog.empty();
     return Busy;
 }
@@ -132,13 +139,14 @@ bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
             return false;
         }
         auto& sample = Backlog[Next];
-        NMetrics::IHistogram* const histogram = Instrument(sample.Series, budget);
+        NMetrics::IHistogram* const histogram = (final || !Failed[sample.Series]) ? Instrument(sample.Series, budget) : nullptr;
         if (!histogram) {
-            if (!final && !Refused[sample.Series]) {
-                MarkDirty(); // registration failed: the backlog stays for the next cycle
-                return false;
+            if (final || Refused[sample.Series]) {
+                Refused[sample.Series] = true; // refused, or a throw in a final pass: never published, never asked again
+                sample.Count = 0;
+            } else {
+                Failed[sample.Series] = true; // registration threw: the pair waits for the next cycle, other series go on
             }
-            Refused[sample.Series] = true; // refused, or a throw in a final pass: never published, never asked again
             ++Next;
             continue;
         }

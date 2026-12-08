@@ -215,16 +215,17 @@ public:
         std::shared_ptr<NMetrics::IHistogram> MakeHistogram(size_t series) const;
 
         const NMetrics::TLabels& TopicLabels;
-        std::mutex Lock; // hand-over and swap only; never held across a registry call or MarkDirty()
+        std::mutex Lock; // hand-over and TakePending() only; never held across a registry call or MarkDirty()
         std::vector<TSample> Pending; // under Lock, at most MaxPendingSamples
         bool Busy = false; // under Lock: the export thread holds a backlog and takes Pending itself
 
         // Export thread only.
         std::vector<TSample> Backlog;
-        size_t Next = 0; // first pair of Backlog with weight left
+        size_t Next = 0; // first pair of Backlog not visited yet
         std::vector<double> Values; // RecordMany argument, at most MaxRecordManyValues
         std::unique_ptr<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>> Instruments;
         std::bitset<SeriesCount> Refused; // null from Histogram(), or a throw in a final pass: never asked again
+        std::bitset<SeriesCount> Failed; // Histogram() threw in this pass over Backlog: its pairs stay for the next one
     };
 
     class TTopic final : public TNode {

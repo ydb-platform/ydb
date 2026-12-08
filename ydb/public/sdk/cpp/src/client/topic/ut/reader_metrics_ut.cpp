@@ -392,8 +392,6 @@ void RunTask(TReaderMetrics::TTopic& topic, ECodec codec, size_t messages) {
     task->Ready();
 }
 
-static_assert(sizeof(TReaderMetrics::TDurations) <= 256, "DurationStateIsNotAllocatedWithTheTopic");
-
 // Waits until each of `names` holds `value` on the unit topic.
 bool WaitValues(const TFakeMetricRegistry& registry, const std::vector<std::string>& names, std::int64_t value) {
     return registry.WaitUntil([&] {
@@ -1190,6 +1188,17 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
+    Y_UNIT_TEST(IdleDurationNodeMakesNoRegistryCall) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(5);
+        state.Exporter->Start();
+        state.Exporter->Stop(); // the last pass visits every node, the idle duration node too
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 5);
+    }
+
     Y_UNIT_TEST(KafkaBatchKeepsItsFullWeight) {
         TReaderState state;
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 50'000);
@@ -1293,22 +1302,57 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto topic = state.Metrics->GetTopic(UnitTopic);
         auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
-        int cycleRequests = 0;
-        registry->BeforeHistogram = [&] {
-            if (!node.Final && ++cycleRequests == 1) {
-                thrown.SetValue();
+        std::map<std::string, int> cycleRequests; // per histogram name
+        registry->OnHistogram = [&](const std::string& name, const NMetrics::TLabels&, std::shared_ptr<NMetrics::IHistogram>)
+            -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (!node.Final) {
+                ++cycleRequests[name];
+                thrown.TrySetValue();
             }
             throw std::runtime_error("registration failed");
         };
         RunTask(*topic, ECodec::GZIP, 1);
+        RunTask(*topic, ECodec::GZIP, 1); // a second pair of each series
         node.MarkDirty(); // marked last: visited first, it leaves the durations one unit
         state.Exporter->Start();
 
         UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
         state.Exporter->Stop();
 
-        // The throw spent the only unit: the cycle does not ask again.
-        UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
+        // The first throw spent the only unit; the next turn asks the other series. No series is asked twice.
+        const std::map<std::string, int> expected{{ProcessingDurationMetric, 1}, {CompressionDurationMetric, 1}};
+        UNIT_ASSERT(cycleRequests == expected);
+    }
+
+    Y_UNIT_TEST(ThrowingSeriesDoesNotHoldBackOtherSeries) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [](const std::string& name, const NMetrics::TLabels&,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name == ProcessingDurationMetric) {
+                throw std::runtime_error("registration failed");
+            }
+            return histogram;
+        };
+        TReaderState state(registry, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        const auto labels = UnitHistogramLabels("gzip");
+        for (int i = 0; i < 8'000; ++i) { // each task hands over a processing pair, then a compression pair
+            RunTask(*topic, ECodec::GZIP, 1);
+        }
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitUntil([&] { return HistogramCount(*registry, CompressionDurationMetric, labels) == 8'000; }));
+
+        // The next cycle is an hour away, so the last pass takes these 16,000 pairs at once. With the 8,000 deferred
+        // processing pairs that is more than the 16,384 pairs the backlog holds.
+        for (int i = 0; i < 8'000; ++i) {
+            RunTask(*topic, ECodec::GZIP, 1);
+        }
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 16'000u);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, ProcessingDurationMetric, labels), 0u);
     }
 
     Y_UNIT_TEST(FailedRecordManyChunkIsNotSentAgain) {

@@ -236,6 +236,11 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWriteInit::TPtr& ev, const TActor
         return;
     }
     PeerName = event->PeerName;
+<<<<<<< HEAD
+=======
+    Authority = event->Authority;
+    RequestId = event->RequestId;
+>>>>>>> a69b69d52a7 (new way to split clients)
     if (!event->Database.empty()) {
         Database = CanonizePath(event->Database);
     }
@@ -945,6 +950,7 @@ void TWriteSessionActor::LogSession(const TActorContext& ctx) {
         {"database", Database},
         {"topicPath", FullConverter->GetPrimaryPath()},
         {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
         {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 

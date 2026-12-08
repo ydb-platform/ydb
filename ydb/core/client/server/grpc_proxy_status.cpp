@@ -384,13 +384,18 @@ public:
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
 
+<<<<<<< HEAD
         const bool splitClientsByBalancer = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
 <<<<<<< HEAD
 <<<<<<< HEAD
+=======
+        const bool prefixHostnamesEnabled = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
+>>>>>>> a69b69d52a7 (new way to split clients)
         const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
         const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
             return balancer == Authority;
         });
+<<<<<<< HEAD
         const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
 =======
         const auto& badBalancers = AppData(ctx)->PQConfig.GetBadBalancers();
@@ -406,6 +411,8 @@ public:
         });
         const ui32 nodeIdParity = usedGoodBalancer ? 0 : 1;
 >>>>>>> a4d01f52ac0 (fix after review)
+=======
+>>>>>>> a69b69d52a7 (new way to split clients)
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {
@@ -414,9 +421,6 @@ public:
             s << " " << NodeNames[resp.first] << "[" << resp.first << "], " << resp.second->Record.GetWeight() << " ";
             if (filterDataCenter && filterDataCenter != NodeDataCenter[resp.first])
                 continue;
-            if (splitClientsByBalancer && resp.first % 2 != nodeIdParity) {
-                continue;
-            }
 
             ui64 weight = resp.second->Record.GetWeight();
             ui64 rand = TAppData::RandomProvider->GenRand64();
@@ -426,6 +430,10 @@ public:
                 cookie = resp.first;
             }
             totalWeight += weight;
+        }
+
+        if (!name.empty() && prefixHostnamesEnabled && !usedGoodBalancer) {
+            name = TStringBuilder() << "new-" << name;
         }
 
         YDB_LOG_DEBUG_CTX(ctx, "ChooseProxyResponses",

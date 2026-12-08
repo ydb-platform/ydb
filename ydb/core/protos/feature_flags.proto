@@ -393,11 +393,16 @@ message TFeatureFlags {
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
 <<<<<<< HEAD
+<<<<<<< HEAD
     // ChooseProxy and ListEndpoints route PQConfig.BadBalancers clients to even node IDs,
 >>>>>>> abc65730fe1 (split clients by balancers)
 =======
     // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
 >>>>>>> 8f81a84f2d7 (fix)
     // and all other clients to odd node IDs.
+=======
+    // ChooseProxy and ListEndpoints prefix hostnames with "new-" for clients whose
+    // authority is not in PQConfig.GoodBalancers. All node IDs remain available.
+>>>>>>> a69b69d52a7 (new way to split clients)
     optional bool EnableBalancerNodeSplit = 411 [default = false];
 }

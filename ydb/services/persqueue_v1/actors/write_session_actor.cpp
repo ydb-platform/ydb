@@ -237,6 +237,8 @@ TWriteSessionActor<UseMigrationProtocol>::TWriteSessionActor(
 {
     Y_ASSERT(Request);
 
+    Authority = Request->GetAuthority();
+
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
     }
@@ -1793,6 +1795,7 @@ void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& c
         {"database", Request->GetDatabaseName().GetOrElse("/Root")},
         {"topicPath", FullConverter->GetPrimaryPath()},
         {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
         {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 

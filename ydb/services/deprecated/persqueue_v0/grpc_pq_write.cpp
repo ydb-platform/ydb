@@ -49,7 +49,11 @@ void TPQWriteServiceImpl::TSession::OnRead(const TWriteRequest& request) {
 
     switch (request.GetRequestCase()) {
         case TWriteRequest::kInit: {
+<<<<<<< HEAD
             SendEvent(new TEvPQProxy::TEvWriteInit(request, GetPeerName(), GetDatabase()));
+=======
+            SendEvent(new TEvPQProxy::TEvWriteInit(request, GetPeerName(), GetDatabase(), GetRequestId(), GetAuthority()));
+>>>>>>> a69b69d52a7 (new way to split clients)
             break;
         }
         case TWriteRequest::kDataBatch:

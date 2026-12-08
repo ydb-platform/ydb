@@ -202,6 +202,7 @@ private:
     TActorId SchemeCache;
 
     TString PeerName;
+    TString Authority;
     ui64 Cookie;
 
     NPersQueue::TTopicsListController TopicsController;

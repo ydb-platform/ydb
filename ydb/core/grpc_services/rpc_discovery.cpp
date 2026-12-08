@@ -29,6 +29,7 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+<<<<<<< HEAD
     bool SplitClientsByBalancer = false;
 <<<<<<< HEAD
 <<<<<<< HEAD
@@ -39,6 +40,9 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
 =======
     bool UsedGoodBalancer = false;
 >>>>>>> a4d01f52ac0 (fix after review)
+=======
+    bool PrefixHostnames = false;
+>>>>>>> a69b69d52a7 (new way to split clients)
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -84,16 +88,15 @@ public:
             : database;
         const auto& request = *Request->GetProtoRequest();
         const bool longPolling = IsDiscoveryLongPollingEnabled();
-        SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
-        if (SplitClientsByBalancer) {
+        if (AppData()->FeatureFlags.GetEnableBalancerNodeSplit()) {
             const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
             const TString authority = Request->GetAuthority();
-            UsedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
+            PrefixHostnames = !std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
                 return balancer == authority;
             });
         }
-        // Request-specific filtering needs raw entries and cannot use the shared snapshot hash.
-        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && !SplitClientsByBalancer;
+        // Request-specific hostnames need raw entries and cannot use the shared snapshot hash.
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && !PrefixHostnames;
         NDiscovery::TDiscoveryPoll poll;
         if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
             poll = {request.snapshot_hash(), Request->SslServer()};
@@ -199,6 +202,7 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
+<<<<<<< HEAD
             if (SplitClientsByBalancer) {
 <<<<<<< HEAD
 <<<<<<< HEAD
@@ -211,11 +215,14 @@ public:
 >>>>>>> a4d01f52ac0 (fix after review)
                 auto& entries = LookupResponse->InfoEntries;
                 for (auto it = entries.begin(); it != entries.end();) {
+=======
+            if (PrefixHostnames) {
+                for (auto& [actorId, info] : LookupResponse->InfoEntries) {
+>>>>>>> a69b69d52a7 (new way to split clients)
                     NKikimrStateStorage::TEndpointBoardEntry entry;
-                    if (!entry.ParseFromString(it->second.Payload) || entry.GetNodeId() % 2 != nodeIdParity) {
-                        it = entries.erase(it);
-                    } else {
-                        ++it;
+                    if (entry.ParseFromString(info.Payload)) {
+                        entry.SetAddress(TStringBuilder() << "new-" << entry.GetAddress());
+                        entry.SerializeToString(&info.Payload);
                     }
                 }
             }

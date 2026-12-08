@@ -129,6 +129,7 @@ ydb/tests/fq/streaming/logbroker py3test.sole chunk
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-partition_balancing-kikimr0]
 ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_recovery_mz.py.TestRecovery.test_recovery[ydb_cluster0]
+ydb/tests/fq/yds test_select_timings.py.TestSelectTimings.test_select_timings[with_restart-aborted]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeStateStorageSelfHealPileTransitions.test_disconnected_pile_waits_for_rejoin[full-reconfiguration]
 ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeStateStorageSelfHealPileTransitions.test_disconnected_pile_waits_for_rejoin[reassign]

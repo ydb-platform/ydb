@@ -249,7 +249,8 @@ TEST(MetricExporterTest, CyclesAreAtLeastOneIntervalApart) {
 }
 
 TEST(MetricExporterTest, StopCutsTheCoolDown) {
-    auto exporter = MakeExporter(std::chrono::hours(1));
+    // Above the wait bound: a cool-down that ignores Stop() fails the wait and then ends on its own.
+    auto exporter = MakeExporter(2 * Timeout);
     auto source = MakeSource(exporter);
     exporter->Start();
     source->RequestExport();

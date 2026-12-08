@@ -164,6 +164,30 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(!BridgeInfo);
             }
 
+            if (StateStorageSelfHealActor) {
+                // A plan may continue while its placement policy stays valid. Once fenced,
+                // the subsystem needs a fresh plan from the last committed phase.
+                const auto& previous = StorageConfig->GetSelfManagementConfig();
+                const auto& policy = config.GetSelfManagementConfig();
+                const auto stillAllows = [](const auto& before, const auto& after) {
+                    if (after.empty() || std::ranges::equal(before, after)) {
+                        return true;
+                    }
+                    if (before.empty()) {
+                        return false; // The plan could previously place replicas on any node.
+                    }
+                    const THashSet<ui32> allowed(after.begin(), after.end());
+                    return std::ranges::all_of(before, [&](ui32 node) { return allowed.contains(node); });
+                };
+#define UPDATE_PERMISSION(NAME) \
+                StateStorageSelfHealPermissions.NAME = StateStorageSelfHealPermissions.NAME && \
+                    policy.GetAutomatic##NAME##Management() && \
+                    stillAllows(previous.Get##NAME##SelfHealAllowedNodes(), policy.Get##NAME##SelfHealAllowedNodes());
+                UPDATE_PERMISSION(StateStorage)
+                UPDATE_PERMISSION(StateStorageBoard)
+                UPDATE_PERMISSION(SchemeBoard)
+#undef UPDATE_PERMISSION
+            }
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             if (IsSelfStatic) {

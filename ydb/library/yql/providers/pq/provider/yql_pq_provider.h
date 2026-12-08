@@ -6,6 +6,7 @@
 #include <ydb/library/yql/providers/pq/gateway/abstract/yql_pq_gateway.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 
+#include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/ast/yql_pos_handle.h>
@@ -79,12 +80,14 @@ public:
     TString WatermarkLateEventsPolicy;
     std::vector<std::pair<TString, TString>> TaskSensorLabels;
     std::vector<ui64> NodeIds;
+    THashSet<TString> DatabasePathsToAdjust;
 };
 
 TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, bool supportRtmrMode = false,
     std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver = nullptr, const NPq::NProto::StreamingDisposition& disposition = {},
     const std::vector<std::pair<TString, TString>>& taskSensorLabels = {}, const std::vector<ui64>& nodeIds = {},
-    bool useActorSystemThreadsInTopicClient = true, bool allowYtflowEngine = false, bool addTransparentPrefixToTransparentSystemColumns = true);
+    bool useActorSystemThreadsInTopicClient = true, bool allowYtflowEngine = false, bool addTransparentPrefixToTransparentSystemColumns = true,
+    const THashSet<TString>& databasePathsToAdjust = {});
 
 TIntrusivePtr<IDataProvider> CreatePqDataSource(TPqState::TPtr state, IPqGateway::TPtr gateway);
 TIntrusivePtr<IDataProvider> CreatePqDataSink(TPqState::TPtr state, IPqGateway::TPtr gateway);

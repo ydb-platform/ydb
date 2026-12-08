@@ -952,14 +952,10 @@ public:
             database.append("/").append(token);
         }
 
-        // A shared endpoint board can host polls for several logical databases.
-        if (IsLongPoll() && !SchemeCacheResponse) {
-            return;
-        }
         const auto reqPath = MakeLookupPath(database);
 
         NDiscoveryPrivate::TPendingPoll pending;
-        if (!Poll.SnapshotHash.empty()) {
+        if (!Poll.SnapshotHash.empty() && (!IsLongPoll() || SchemeCacheResponse)) {
             ActivePoll = std::make_shared<const NDiscovery::TDiscoveryPoll>(Poll);
             pending = ActivePoll;
         }

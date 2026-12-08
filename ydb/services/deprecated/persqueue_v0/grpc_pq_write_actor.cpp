@@ -186,7 +186,7 @@ void TWriteSessionActor::CheckACL(const TActorContext& ctx) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
     } else {
         TString errorReason = Sprintf("access to topic '%s' denied for '%s' due to 'no WriteTopic rights', Marker# PQ1125",
@@ -430,7 +430,7 @@ void TWriteSessionActor::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActo
         SessionsWithoutAuth.Inc();
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
             return;
         }
     }
@@ -489,6 +489,35 @@ void TWriteSessionActor::Handle(TEvTicketParser::TEvAuthorizeTicketResult::TPtr&
     CheckACL(ctx);
 }
 
+
+void TWriteSessionActor::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+void TWriteSessionActor::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", NPersQueue::NErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto weight = it->second.WriteWeights.find(list->LocalCluster->Name);
+        if (weight != it->second.WriteWeights.end() && weight->second == 0) {
+            CloseSession("account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, ctx);
+            return;
+        }
+    }
+    DiscoverPartition(ctx);
+}
 
 void TWriteSessionActor::DiscoverPartition(const NActors::TActorContext& ctx) {
     if (const auto error = GetWriteModeError(Config.GetPQTabletConfig())) {

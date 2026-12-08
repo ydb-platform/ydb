@@ -10,6 +10,7 @@
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
 #include <ydb/core/jaeger_tracing/request_discriminator.h>
 #include <ydb/core/persqueue/common/actor.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/pq_rl_helpers.h>
@@ -106,6 +107,7 @@ private:
             HFunc(TEvPQProxy::TEvDone, Handle)
 
             HFunc(TEvDescribeTopicsResponse, Handle)
+            HFunc(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse, Handle)
 
             HFunc(NPQ::TEvPartitionWriter::TEvInitResult, Handle);
             HFunc(NPQ::TEvPartitionWriter::TEvWriteAccepted, Handle);
@@ -157,6 +159,8 @@ private:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext& ctx);
 
     void DiscoverPartition(const NActors::TActorContext& ctx);
+    void CheckAccountWriteAccess(const NActors::TActorContext& ctx);
+    void Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(NPQ::TEvPartitionChooser::TEvChooseError::TPtr& ev, const NActors::TActorContext& ctx);
 

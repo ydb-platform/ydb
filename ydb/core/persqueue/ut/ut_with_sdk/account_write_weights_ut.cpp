@@ -69,6 +69,8 @@ public:
             const auto& accounts = ev->Get()->ClustersList->Accounts;
             const auto it = accounts.find(account);
             if (it != accounts.end() && it->second.Version == version) {
+                UNIT_ASSERT(ev->Get()->ClustersList->LocalCluster);
+                UNIT_ASSERT(ev->Get()->ClustersList->LocalCluster->IsEnabled);
                 return;
             }
         }
@@ -95,7 +97,7 @@ class TAccountWriteSession {
 
 public:
     TAccountWriteSession(TAccountWeightsEnv& env, const TString& account, const TString& producer,
-            const TString& preferredCluster = {}) {
+            const TString& preferredCluster = {}, bool expectDisabled = false) {
         Context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
         const auto channel = env.Channel(Protocol);
         if constexpr (Protocol == EWriteProtocol::PQv0) {
@@ -124,6 +126,10 @@ public:
             }
         }
         UNIT_ASSERT(Stream->Write(request));
+        if (expectDisabled) {
+            ExpectDisabled();
+            return;
+        }
         TResponse response;
         UNIT_ASSERT(Stream->Read(&response));
         if constexpr (Protocol == EWriteProtocol::PQv0) {
@@ -227,9 +233,9 @@ void CheckAccountWriteWeights(const TString& disabledWeight,
         const TString& topicAccount = "blocked", const TString& tableAccount = "blocked") {
     TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0, topicAccount);
     env.SetWeights(tableAccount, "dc1:10", 1);
-    env.SetWeights("allowed", "dc1:10,dc2:disabled", 1);
+    env.SetWeights("allowed", "dc1:10,dc2:-", 1);
     // Missing local weight must not disable writes, even when the remote cluster is disabled.
-    env.SetWeights("missing", "dc2:disabled", 1);
+    env.SetWeights("missing", "dc2:-", 1);
     env.WaitForVersion("missing", 1);
 
     TAccountWriteSession<Protocol> blocked(env, topicAccount, "blocked-producer");
@@ -241,6 +247,7 @@ void CheckAccountWriteWeights(const TString& disabledWeight,
 
     env.SetWeights(tableAccount, "dc1:" + disabledWeight + ",dc2:10", 2);
     blocked.ExpectDisabled();
+    TAccountWriteSession<Protocol> reconnect(env, topicAccount, "reconnect-producer", {}, true);
     allowed.Write();
     missing.Write();
 
@@ -260,19 +267,49 @@ void CheckAccountWriteWeights(const TString& disabledWeight,
     missing.Write();
 }
 
+template <EWriteProtocol Protocol>
+void CheckInitiallyDisabledAccount(const TString& disabledWeight) {
+    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0, "Prod");
+    // The local cluster is globally enabled; only this account is disabled.
+    env.SetWeights("prod", "dc1:" + disabledWeight + ",dc2:10", 1);
+    env.WaitForVersion("prod", 1);
+
+    TAccountWriteSession<Protocol> rejected(env, "Prod", "rejected", {}, true);
+    TAccountWriteSession<Protocol> retry(env, "Prod", "retry", {}, true);
+    TAccountWriteSession<Protocol> allowed(env, "allowed", "allowed");
+    allowed.Write();
+
+    env.SetWeights("prod", "dc1:10,dc2:10", 2);
+    env.WaitForVersion("prod", 2);
+    TAccountWriteSession<Protocol> recovered(env, "Prod", "recovered");
+    recovered.Write();
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
+    Y_UNIT_TEST_TWIN(PQv0InitiallyDisabled, disabledMarker) {
+        CheckInitiallyDisabledAccount<EWriteProtocol::PQv0>(disabledMarker ? "-" : "0");
+    }
+
+    Y_UNIT_TEST_TWIN(PQv1InitiallyDisabled, disabledMarker) {
+        CheckInitiallyDisabledAccount<EWriteProtocol::PQv1>(disabledMarker ? "-" : "0");
+    }
+
+    Y_UNIT_TEST_TWIN(TopicInitiallyDisabled, disabledMarker) {
+        CheckInitiallyDisabledAccount<EWriteProtocol::Topic>(disabledMarker ? "-" : "0");
+    }
+
     Y_UNIT_TEST(PreferredAndLocalClustersDisabled) {
         TAccountWeightsEnv env(false, "Prod");
         TAccountWriteSession<EWriteProtocol::PQv1> beforePolicy(env, "allowed", "before-policy");
-        env.SetWeights("prod", "dc1:10,dc2:disabled", 1);
-        env.SetWeights("allowed", "dc1:disabled", 1);
+        env.SetWeights("prod", "dc1:10,dc2:-", 1);
+        env.SetWeights("allowed", "dc1:-", 1);
         beforePolicy.ExpectDisabled();
 
         TAccountWriteSession<EWriteProtocol::PQv1> preferred(env, "Prod", "preferred", "dc2");
         preferred.Write();
-        env.SetWeights("prod", "dc1:disabled,dc2:disabled", 2);
+        env.SetWeights("prod", "dc1:-,dc2:-", 2);
         // Ignoring a rebalance must not suppress disabling writes in the local cluster.
         preferred.ExpectDisabled();
     }
@@ -280,14 +317,14 @@ Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
     Y_UNIT_TEST_QUAD(PreferredClusterAccountPolicy, disabledMarker, removePreferredWeight) {
         TAccountWeightsEnv env(false, "Prod");
         TAccountWriteSession<EWriteProtocol::PQv1> beforePolicy(env, "allowed", "before-policy");
-        env.SetWeights("prod", disabledMarker ? "dc1:10,dc2:disabled" : "dc1:10,dc2:0", 1);
-        env.SetWeights("allowed", "dc1:disabled", 1);
+        env.SetWeights("prod", disabledMarker ? "dc1:10,dc2:-" : "dc1:10,dc2:0", 1);
+        env.SetWeights("allowed", "dc1:-", 1);
         // Wait until the write service has processed the account policy.
         beforePolicy.ExpectDisabled();
 
         TAccountWriteSession<EWriteProtocol::PQv1> preferred(env, "Prod", "preferred", "dc2");
         TAccountWriteSession<EWriteProtocol::PQv1> afterInit(env, "missing", "after-init");
-        env.SetWeights("missing", "dc1:disabled", 1);
+        env.SetWeights("missing", "dc1:-", 1);
         // Force a refresh after registration of the preference.
         afterInit.ExpectDisabled();
         preferred.Write();
@@ -298,27 +335,27 @@ Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
     }
 
     Y_UNIT_TEST_TWIN(PQv0, disabledMarker) {
-        CheckAccountWriteWeights<EWriteProtocol::PQv0>(disabledMarker ? "disabled" : "0");
+        CheckAccountWriteWeights<EWriteProtocol::PQv0>(disabledMarker ? "-" : "0");
     }
 
     Y_UNIT_TEST_TWIN(PQv1, disabledMarker) {
-        CheckAccountWriteWeights<EWriteProtocol::PQv1>(disabledMarker ? "disabled" : "0");
+        CheckAccountWriteWeights<EWriteProtocol::PQv1>(disabledMarker ? "-" : "0");
     }
 
     Y_UNIT_TEST_TWIN(Topic, disabledMarker) {
-        CheckAccountWriteWeights<EWriteProtocol::Topic>(disabledMarker ? "disabled" : "0");
+        CheckAccountWriteWeights<EWriteProtocol::Topic>(disabledMarker ? "-" : "0");
     }
 
     Y_UNIT_TEST_TWIN(PQv0MixedCaseAccount, mixedCaseRow) {
-        CheckAccountWriteWeights<EWriteProtocol::PQv0>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
+        CheckAccountWriteWeights<EWriteProtocol::PQv0>("-", "Prod", mixedCaseRow ? "Prod" : "prod");
     }
 
     Y_UNIT_TEST_TWIN(PQv1MixedCaseAccount, mixedCaseRow) {
-        CheckAccountWriteWeights<EWriteProtocol::PQv1>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
+        CheckAccountWriteWeights<EWriteProtocol::PQv1>("-", "Prod", mixedCaseRow ? "Prod" : "prod");
     }
 
     Y_UNIT_TEST_TWIN(TopicMixedCaseAccount, mixedCaseRow) {
-        CheckAccountWriteWeights<EWriteProtocol::Topic>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
+        CheckAccountWriteWeights<EWriteProtocol::Topic>("-", "Prod", mixedCaseRow ? "Prod" : "prod");
     }
 }
 

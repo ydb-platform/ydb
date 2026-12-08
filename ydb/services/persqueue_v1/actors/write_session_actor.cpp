@@ -375,7 +375,7 @@ void TWriteSessionActor<Protocol>::CheckACL(const TActorContext& ctx) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
         if (UpdateTokenInProgress && UpdateTokenAuthenticated) {
             UpdateTokenInProgress = false;
@@ -687,7 +687,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
         }
         YDB_LOG_ENSURE(FirstACLCheck);
         FirstACLCheck = false;
-        DiscoverPartition(ctx);
+        CheckAccountWriteAccess(ctx);
     } else {
         YDB_LOG_ENSURE(Request->GetYdbToken());
         Auth = *Request->GetYdbToken();
@@ -699,6 +699,37 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
             CheckACL(ctx);
         }
     }
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", PersQueue::ErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto weight = it->second.WriteWeights.find(list->LocalCluster->Name);
+        if (weight != it->second.WriteWeights.end() && weight->second == 0) {
+            CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+            return;
+        }
+    }
+    DiscoverPartition(ctx);
 }
 
 template <EProtocol Protocol>

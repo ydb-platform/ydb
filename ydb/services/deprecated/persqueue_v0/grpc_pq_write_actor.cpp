@@ -510,8 +510,8 @@ void TWriteSessionActor::Handle(
     account.to_lower();
     const auto it = list->Accounts.find(account);
     if (it != list->Accounts.end()) {
-        const auto weight = it->second.WriteWeights.find(list->LocalCluster->Name);
-        if (weight != it->second.WriteWeights.end() && weight->second == 0) {
+        const auto disabled = it->second.ClustersDisabled.find(list->LocalCluster->Name);
+        if (disabled != it->second.ClustersDisabled.end() && disabled->second) {
             CloseSession("account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, ctx);
             return;
         }

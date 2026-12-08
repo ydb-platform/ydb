@@ -127,14 +127,14 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             for (const auto& session : sessionsByPreferredCluster.second) {
                 const auto& createdAt = session.second;
                 if (createdAt <= closeUpToCreatedAt) {
-                    THashMap<TString, THashMap<TString, ui64>> accountWeights;
+                    THashMap<TString, THashMap<TString, bool>> accountClustersDisabled;
                     for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
-                        auto& weights = accountWeights[accountName];
-                        weights.insert(accountClusters.WriteWeights.begin(), accountClusters.WriteWeights.end());
+                        auto& clustersDisabled = accountClustersDisabled[accountName];
+                        clustersDisabled.insert(accountClusters.ClustersDisabled.begin(), accountClusters.ClustersDisabled.end());
                     }
                     const auto& workerID = Sessions[session.first];
                     Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason,
-                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountWeights)));
+                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountClustersDisabled)));
                 }
             }
         }
@@ -145,8 +145,8 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
         if (!LocalCluster) {
             continue;
         }
-        const auto weight = accountClusters.WriteWeights.find(*LocalCluster);
-        if (weight != accountClusters.WriteWeights.end() && weight->second == 0) {
+        const auto disabled = accountClusters.ClustersDisabled.find(*LocalCluster);
+        if (disabled != accountClusters.ClustersDisabled.end() && disabled->second) {
             disabledAccounts.emplace(accountName);
         }
     }

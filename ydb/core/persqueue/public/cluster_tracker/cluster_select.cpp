@@ -93,8 +93,9 @@ TVector<TString> ParseFnxClusterCsv(TStringBuf csv) {
     return names;
 }
 
-absl::flat_hash_map<TString, ui64> ParseClusterWeightsCsv(TStringBuf csv) {
+std::pair<absl::flat_hash_map<TString, ui64>, absl::flat_hash_map<TString, bool>> ParseClusterWeightsCsv(TStringBuf csv) {
     absl::flat_hash_map<TString, ui64> weights;
+    absl::flat_hash_map<TString, bool> clustersDisabled;
     for (const auto& pair : ParseFnxClusterCsv(csv)) {
         TStringBuf name, value;
         if (!TStringBuf(pair).TrySplit(':', name, value)) {
@@ -105,14 +106,16 @@ absl::flat_hash_map<TString, ui64> ParseClusterWeightsCsv(TStringBuf csv) {
         ui64 weight = 0;
         if (cluster.empty() || !TryFromString(value, weight) || weights.contains(cluster)) {
             if (!cluster.empty() && value == "-") {
-                weights[cluster] = 0;
+                clustersDisabled[cluster] = true;
+            } else if (!cluster.empty() && value == "+") {
+                clustersDisabled[cluster] = false;
             }
-
             continue;
         }
         weights[cluster] = weight;
+        clustersDisabled[cluster] = false;
     }
-    return weights;
+    return {std::move(weights), std::move(clustersDisabled)};
 }
 
 const TVector<TClustersList::TCluster>& TClustersList::GetClusters(TStringBuf authority) const {

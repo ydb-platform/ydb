@@ -723,8 +723,8 @@ void TWriteSessionActor<Protocol>::Handle(
     account.to_lower();
     const auto it = list->Accounts.find(account);
     if (it != list->Accounts.end()) {
-        const auto weight = it->second.WriteWeights.find(list->LocalCluster->Name);
-        if (weight != it->second.WriteWeights.end() && weight->second == 0) {
+        const auto disabled = it->second.ClustersDisabled.find(list->LocalCluster->Name);
+        if (disabled != it->second.ClustersDisabled.end() && disabled->second) {
             CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
             return;
         }
@@ -1762,11 +1762,11 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
             }
             TString account = FullConverter->GetAccount();
             account.to_lower();
-            const auto& accounts = ev->Get()->AccountWeights;
+            const auto& accounts = ev->Get()->AccountClustersDisabled;
             const auto it = accounts.find(account);
             if (it != accounts.end()) {
-                const auto weight = it->second.find(InitRequest.preferred_cluster());
-                if (weight != it->second.end() && weight->second == 0) {
+                const auto disabled = it->second.find(InitRequest.preferred_cluster());
+                if (disabled != it->second.end() && disabled->second) {
                     return;
                 }
             }

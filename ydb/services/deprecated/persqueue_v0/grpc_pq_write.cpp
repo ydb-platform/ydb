@@ -275,8 +275,8 @@ void TPQWriteServiceImpl::ClustersListUpdated(NPQ::NClusterTracker::TClustersLis
         for (auto it = NotifiedDisabledAccounts.begin(); it != NotifiedDisabledAccounts.end();) {
             const auto account = list->Accounts.find(*it);
             if (account != list->Accounts.end()) {
-                const auto weight = account->second.WriteWeights.find(localCluster);
-                if (weight != account->second.WriteWeights.end() && weight->second == 0) {
+                const auto disabled = account->second.ClustersDisabled.find(localCluster);
+                if (disabled != account->second.ClustersDisabled.end() && disabled->second) {
                     ++it;
                     continue;
                 }

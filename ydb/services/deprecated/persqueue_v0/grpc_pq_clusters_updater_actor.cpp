@@ -47,8 +47,8 @@ void TClustersUpdater::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluste
     }
 
     for (const auto& [accountName, accountClusters] : list->Accounts) {
-        const auto weight = accountClusters.WriteWeights.find(LocalCluster);
-        if (weight != accountClusters.WriteWeights.end() && weight->second == 0) {
+        const auto disabled = accountClusters.ClustersDisabled.find(LocalCluster);
+        if (disabled != accountClusters.ClustersDisabled.end() && disabled->second) {
             Callback->CheckAccountChange(accountName, false);
         }
     }

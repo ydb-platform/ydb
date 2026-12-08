@@ -55,6 +55,8 @@ struct TClustersList : public TAtomicRefCount<TClustersList>, TNonCopyable {
         // Cluster name -> KB/s from the account rolling write quota (Account.writeWeights).
         // Empty when the Account table has no writeWeights column.
         absl::flat_hash_map<TString, ui64> WriteWeights;
+        // Cluster name -> true if the cluster is forcefully disabled, false if it is forcefully enabled.
+        absl::flat_hash_map<TString, bool> ClustersDisabled;
         // From PQ/Config/V2/Account.version. Independent of every other account.
         i64 Version = 0;
 

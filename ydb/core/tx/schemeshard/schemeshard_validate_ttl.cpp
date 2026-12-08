@@ -1,5 +1,5 @@
 #include "common/validation.h"
-#include "schemeshard_info_types.h"
+#include "schemeshard_generated_column_utils.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
@@ -68,37 +68,9 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        if (column->IsGenerated()) {
-            errStr = Sprintf("Cannot enable TTL on generated column: '%s'", colName.data());
+        if (IsVirtualGeneratedColumn(*column)) {
+            errStr = Sprintf("Cannot enable TTL on virtual generated column: '%s'", colName.data());
             return false;
-        }
-
-        auto effectiveColumn = [&](ui32 id) -> const TTableInfo::TColumn* {
-            if (auto x = alterColumns.find(id); x != alterColumns.end()) {
-                return &x->second;
-            }
-            if (auto x = sourceColumns.find(id); x != sourceColumns.end()) {
-                return &x->second;
-            }
-            return nullptr;
-        };
-
-        for (const auto& [_, id] : colName2Id) {
-            const auto* candidate = effectiveColumn(id);
-            NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-            if (!candidate || IsDropped(*candidate)
-                || !candidate->TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable())
-            {
-                continue;
-            }
-
-            for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                if (dependency == colName) {
-                    errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'",
-                        colName.data(), candidate->Name.data());
-                    return false;
-                }
-            }
         }
 
         const auto unit = enabled.GetColumnUnit();

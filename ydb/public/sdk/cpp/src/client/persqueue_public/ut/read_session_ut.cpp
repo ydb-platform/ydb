@@ -1086,8 +1086,10 @@ public:
         Processor->Respond(std::move(response));
     }
 
-    // Starts the partition session and confirms its start event, with `commitOffset` when given.
-    void StartPartition(i64 id, const std::string& path, i64 committedOffset, std::optional<uint64_t> commitOffset = std::nullopt) {
+    // Starts the partition session and confirms its start event, with `confirmCommitOffset` when given.
+    void StartPartition(i64 id, const std::string& path, i64 committedOffset,
+        std::optional<uint64_t> confirmCommitOffset = std::nullopt)
+    {
         Ydb::Topic::StreamReadMessage::FromServer response;
         auto* start = response.mutable_start_partition_session_request();
         start->mutable_partition_session()->set_partition_session_id(id);
@@ -1096,7 +1098,7 @@ public:
         Respond(std::move(response));
         auto event = Events->GetEvent(false);
         UNIT_ASSERT(event);
-        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, commitOffset);
+        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, confirmCommitOffset);
     }
 
     void RunHandlers() {

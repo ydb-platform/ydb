@@ -1718,8 +1718,8 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
         if (const auto& topic = partitionStream->GetMetricsTopic()) {
             topic->StartPartitionAssignment(GetPartitionStreamId(partitionStream.Get()), msg.committed_offset(),
-                partitionStreamIt == PartitionStreams.end() ? nullptr : partitionStreamIt->second->GetMetricsTopic().get(),
-                partitionStreamIt == PartitionStreams.end() ? 0 : GetPartitionStreamId(partitionStreamIt->second.Get()));
+                partitionStreamIt == PartitionStreams.end() ? std::nullopt
+                    : std::optional<uint64_t>(GetPartitionStreamId(partitionStreamIt->second.Get())));
         }
     }
 

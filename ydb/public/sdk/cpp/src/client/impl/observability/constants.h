@@ -132,12 +132,12 @@ inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
 // Topic reader instruments.
-inline constexpr std::string_view kTopicReaderReceivedMessages   = "ydb.topic.reader.received.messages";
-inline constexpr std::string_view kTopicReaderDeliveredMessages  = "ydb.topic.reader.delivered.messages";
-inline constexpr std::string_view kTopicReaderCommitQueued       = "ydb.topic.reader.commit.queued";
-inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.reader.commit.acknowledged";
+inline constexpr std::string_view kTopicReaderReceivedMessages      = "ydb.topic.reader.received.messages";
+inline constexpr std::string_view kTopicReaderDeliveredMessages     = "ydb.topic.reader.delivered.messages";
+inline constexpr std::string_view kTopicReaderCommitQueued          = "ydb.topic.reader.commit.queued";
+inline constexpr std::string_view kTopicReaderCommitAcknowledged    = "ydb.topic.reader.commit.acknowledged";
 inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
-inline constexpr std::string_view kTopicReaderCommitOffsetLagMax = "ydb.topic.reader.commit_offset.lag.max";
+inline constexpr std::string_view kTopicReaderCommitOffsetLagMax    = "ydb.topic.reader.commit_offset.lag.max";
 
 } // namespace MetricName
 
@@ -172,7 +172,7 @@ inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
-inline constexpr std::string_view kOffset = "{offset}";
+inline constexpr std::string_view kOffset    = "{offset}";
 
 } // namespace MetricUnit
 

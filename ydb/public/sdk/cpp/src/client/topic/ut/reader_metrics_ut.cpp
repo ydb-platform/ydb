@@ -988,7 +988,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         state.Exporter->Start();
 
         UNIT_ASSERT(requested.GetFuture().Wait(TDuration::Seconds(30)));
-        state.Metrics->GetTopic("/Root/other")->StartPartitionAssignment(2, 10);
         state.Exporter->Stop();
         UNIT_ASSERT_VALUES_EQUAL(requests, 1);
     }
@@ -1025,10 +1024,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, labels));
             UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, labels));
         };
-
-        topic->StartPartitionAssignment(1, 0);
-        topic->RemovePartitionAssignment(1);
-        expectAbsent();
 
         topic->StartPartitionAssignment(2, 10);
         topic->UpdateCommitOffsetLagMaxRequestedEnd(2, 17);

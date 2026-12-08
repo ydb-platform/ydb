@@ -123,10 +123,10 @@ public:
         TCounter CommitAcknowledged{*this};
 
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
-        // `replacedTopic` and `replacedId` name the stream this one replaces when the server starts a
-        // partition session it has not stopped; that removal and this start are one step for the gauges.
+        // `replacedId` names the stream this one replaces when the server starts a partition session it
+        // has not stopped; that removal and this start are one step for the gauges.
         void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
-            TTopic* replacedTopic = nullptr, std::uint64_t replacedId = 0) noexcept;
+            std::optional<std::uint64_t> replacedId = std::nullopt) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
         void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
         void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
@@ -207,7 +207,8 @@ private:
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry; // export thread only; Detach() resets it
     NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
-    bool GaugesRefused = false; // export thread only: ObservableGauge() returned null, so it is never asked again
+    // Set by the export thread when ObservableGauge() returned null: it is never asked again, and hooks stop tracking.
+    std::atomic<bool> GaugesRefused = false;
     const NMetrics::TLabels Labels;
 
     std::atomic<TNode*> Nodes = nullptr; // every listed node; nodes are only added

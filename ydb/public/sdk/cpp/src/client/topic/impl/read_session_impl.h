@@ -870,15 +870,14 @@ public:
         MetricsTopic = std::move(topic);
     }
 
+    // Only with MetricsTopic set.
     void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
-        if (MetricsTopic) {
-            try {
-                UserCommits.InsertInterval(startOffset, endOffset);
-            } catch (...) {
-                return; // the commit is already in the business ranges: a failed measurement must not stop it
-            }
-            MetricsTopic->CommitQueued.Add(endOffset - startOffset);
+        try {
+            UserCommits.InsertInterval(startOffset, endOffset);
+        } catch (...) {
+            return; // the commit is already in the business ranges: a failed measurement must not stop it
         }
+        MetricsTopic->CommitQueued.Add(endOffset - startOffset);
     }
 
     void OnCommitAcknowledged(ui64 committedOffset) {

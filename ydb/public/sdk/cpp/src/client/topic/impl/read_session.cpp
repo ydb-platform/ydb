@@ -203,11 +203,7 @@ std::vector<TReadSessionEvent::TEvent> TReadSession::GetEvents(bool block, std::
         Abort(EStatus::ABORTED, "Aborted");
     }
     if (ReaderMetrics) {
-        for (const auto& event : res) {
-            if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                CountDeliveredMessages(*data);
-            }
-        }
+        CountDeliveredMessages(res);
     }
     return res;
 }
@@ -230,10 +226,8 @@ std::optional<TReadSessionEvent::TEvent> TReadSession::GetEvent(bool block, size
     if (EventsQueue->IsClosed()) {
         Abort(EStatus::ABORTED, "Aborted");
     }
-    if (ReaderMetrics) {
-        if (const auto* data = res ? std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*res) : nullptr) {
-            CountDeliveredMessages(*data);
-        }
+    if (ReaderMetrics && res) {
+        CountDeliveredMessages(*res);
     }
     return res;
 }

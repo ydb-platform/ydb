@@ -63,6 +63,18 @@ inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& 
     }
 }
 
+inline void CountDeliveredMessages(const TReadSessionEvent::TEvent& event) {
+    if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+        CountDeliveredMessages(*data);
+    }
+}
+
+inline void CountDeliveredMessages(const std::vector<TReadSessionEvent::TEvent>& events) {
+    for (const auto& event : events) {
+        CountDeliveredMessages(event);
+    }
+}
+
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
 static const bool DecompressEverything = !std::string{std::getenv("PQ_DECOMPRESS_EVERYTHING") ? std::getenv("PQ_DECOMPRESS_EVERYTHING") : ""}.empty();
@@ -96,7 +108,7 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
             if (!AddToCommitRanges(startOffset, endOffset, true)) // Add range for real commit always.
                 return;
 
-            if (!sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
+            if (MetricsTopic && !sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
                 OnUserCommitQueued(startOffset, endOffset);
             }
 

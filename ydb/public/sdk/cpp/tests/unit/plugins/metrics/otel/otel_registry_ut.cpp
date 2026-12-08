@@ -263,8 +263,9 @@ public:
     {
         auto gauge = dynamic_cast<IObservableGaugeRegistry&>(*Registry_).ObservableGauge(
             name, std::move(callback), labels, description, unit);
-        if (!gauge) {
-            return nullptr;
+        // Every reader state also registers its buffer age gauge, which the counts leave out.
+        if (!gauge || name == "ydb.topic.reader.local_buffer.message_age.max") {
+            return gauge;
         }
         ++State_->Registrations;
         State_->Updates.Notify();

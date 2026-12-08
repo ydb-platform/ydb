@@ -7,9 +7,18 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
@@ -20,51 +29,116 @@ constexpr auto CreditName = "ydb.topic.reader.credit_balance_bytes";
 constexpr auto Wait = TDuration::Seconds(10);
 using TClock = std::chrono::steady_clock;
 
-class TBufferGaugeRegistry final : public NYdb::NTests::TFakeObservableGaugeRegistry {
-    // The SDK publishes up-down counters by Add only; the test hook runs before the fake gauge changes.
-    class TUpDownCounter : public NMetrics::IGauge {
+// Logs every Set of an up-down gauge with the registration it went through, fails the next Sets of a series
+// on request, and fails the test on Add: the buffer publishes absolute values only.
+class TSetLogRegistry final : public NYdb::NTests::TFakeObservableGaugeRegistry {
+public:
+    struct TSet {
+        std::string Name;
+        NMetrics::TLabels Labels;
+        size_t Registration; // one per Gauge() call
+        double Value;
+        bool Failed;
+    };
+
+private:
+    struct TLog {
+        std::mutex Lock;
+        std::vector<TSet> Sets;
+        std::map<std::string, int> FailNext;
+        std::map<std::string, int> Requests;
+        std::set<std::string> Refused;
+        size_t Registrations = 0;
+    };
+
+    class TLoggedGauge final : public NMetrics::IGauge {
     public:
-        TUpDownCounter(std::shared_ptr<NMetrics::IGauge> target, std::function<void(double)> onAdd)
-            : Target(std::move(target))
-            , OnAdd(std::move(onAdd))
+        TLoggedGauge(TSet key, std::shared_ptr<TLog> log, std::shared_ptr<NYdb::NTests::TFakeMetricUpdates> updates,
+            std::function<void(const std::string&, double)> onSet)
+            : Key(std::move(key))
+            , Log(std::move(log))
+            , Updates(std::move(updates))
+            , OnSet(std::move(onSet))
         {}
 
-        void Set(double) override {
-            UNIT_FAIL("Expected a signed Add");
+        void Set(double value) override {
+            if (OnSet) {
+                OnSet(Key.Name, value);
+            }
+            auto set = Key;
+            set.Value = value;
+            {
+                std::lock_guard guard(Log->Lock);
+                auto& failNext = Log->FailNext[Key.Name];
+                set.Failed = failNext > 0;
+                if (set.Failed) {
+                    --failNext;
+                }
+                Log->Sets.push_back(set);
+            }
+            Updates->Notify();
+            if (set.Failed) {
+                throw std::runtime_error("Set failed");
+            }
         }
 
-        void Add(double delta) override {
-            if (OnAdd) {
-                OnAdd(delta);
-            }
-            Target->Add(delta);
+        void Add(double) override {
+            UNIT_FAIL("Expected an absolute Set");
         }
 
     private:
-        std::shared_ptr<NMetrics::IGauge> Target;
-        std::function<void(double)> OnAdd;
+        const TSet Key;
+        const std::shared_ptr<TLog> Log;
+        const std::shared_ptr<NYdb::NTests::TFakeMetricUpdates> Updates;
+        const std::function<void(const std::string&, double)> OnSet;
     };
 
 public:
     std::shared_ptr<NMetrics::IGauge> Gauge(
-        const std::string& name, const NMetrics::TLabels& labels,
-        const std::string& description, const std::string& unit) override
+        const std::string& name, const NMetrics::TLabels& labels, const std::string&, const std::string&) override
     {
-        std::function<void(double)> onAdd;
-        if (OnAdd) {
-            onAdd = [onAddByName = OnAdd, name](double delta) { onAddByName(name, delta); };
+        std::lock_guard guard(Log_->Lock);
+        ++Log_->Requests[name];
+        if (Log_->Refused.contains(name)) {
+            return nullptr;
         }
-        return std::make_shared<TUpDownCounter>(
-            TFakeMetricRegistry::Gauge(name, labels, description, unit), std::move(onAdd));
+        return std::make_shared<TLoggedGauge>(TSet{name, labels, ++Log_->Registrations, 0, false}, Log_, Updates_, OnSet);
+    }
+
+    std::vector<TSet> Sets(const std::string& name) const {
+        std::lock_guard guard(Log_->Lock);
+        std::vector<TSet> sets;
+        std::copy_if(Log_->Sets.begin(), Log_->Sets.end(), std::back_inserter(sets),
+            [&](const TSet& set) { return set.Name == name; });
+        return sets;
+    }
+
+    int Requests(const std::string& name) const {
+        std::lock_guard guard(Log_->Lock);
+        const auto it = Log_->Requests.find(name);
+        return it == Log_->Requests.end() ? 0 : it->second;
+    }
+
+    void FailNextSets(const std::string& name, int count) {
+        std::lock_guard guard(Log_->Lock);
+        Log_->FailNext[name] = count;
+    }
+
+    // Set before the registry is shared.
+    void Refuse(const std::string& name) {
+        Log_->Refused.insert(name);
     }
 
     // Set before the registry is shared with a driver.
-    std::function<void(const std::string&, double)> OnAdd;
+    std::function<void(const std::string&, double)> OnSet;
+
+private:
+    const std::shared_ptr<TLog> Log_ = std::make_shared<TLog>();
 };
 
 // A reader state on an exporter of its own, without a driver. The test starts the exporter.
 struct TReaderState {
-    TReaderState(std::shared_ptr<TBufferGaugeRegistry> registry, NMetrics::TLabels labels)
+    TReaderState(std::shared_ptr<TSetLogRegistry> registry, NMetrics::TLabels labels)
         : Metrics(TReaderMetrics::Create(Exporter, std::move(registry), std::move(labels)))
     {}
 
@@ -92,19 +166,25 @@ public:
     NThreading::TPromise<void> Posted = NThreading::NewPromise<void>();
 };
 
-double GaugeValue(const TBufferGaugeRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
-    const auto gauge = registry.GetGauge(name, labels);
-    return gauge ? gauge->Get() : 0;
+// The value the registry got last for a series; nullopt while it got none.
+std::optional<double> Published(const TSetLogRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
+    std::optional<double> value;
+    for (const auto& set : registry.Sets(name)) {
+        if (set.Labels == labels && !set.Failed) {
+            value = set.Value;
+        }
+    }
+    return value;
 }
 
 // Waits until the export thread has published `count` and registered the age gauge.
-bool WaitCount(TBufferGaugeRegistry& registry, const NMetrics::TLabels& labels, double count) {
+bool WaitCount(TSetLogRegistry& registry, const NMetrics::TLabels& labels, double count) {
     return registry.WaitUntil([&] {
-        return GaugeValue(registry, CountName, labels) == count && registry.HasGauge(AgeName, labels);
+        return Published(registry, CountName, labels) == count && registry.HasGauge(AgeName, labels);
     });
 }
 
-void CheckAge(const std::shared_ptr<TBufferGaugeRegistry>& registry, const NMetrics::TLabels& labels,
+void CheckAge(const std::shared_ptr<TSetLogRegistry>& registry, const NMetrics::TLabels& labels,
     TClock::time_point earliest, TClock::time_point latest)
 {
     const auto before = TClock::now();
@@ -119,7 +199,7 @@ void CheckAge(const std::shared_ptr<TBufferGaugeRegistry>& registry, const NMetr
 
 Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     Y_UNIT_TEST(ReadyBufferSurvivesCreditStreamRolloverUntilReleased) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
@@ -131,17 +211,17 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
         UNIT_ASSERT(!registry->Observe(AgeName, labels));
-        UNIT_ASSERT(!registry->GetGauge(CountName, labels));
+        UNIT_ASSERT(!Published(*registry, CountName, labels));
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 4));
-        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == 120; }));
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == 120; }));
 
         buffer.StartCreditStream(2);
         buffer.Receive(&second, 2, now);
         buffer.AdjustCredit(1, -100);
         buffer.AdjustCredit(2, -30);
         UNIT_ASSERT(WaitCount(*registry, labels, 6));
-        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == -30; }));
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == -30; }));
         CheckAge(registry, labels, oldestAt, oldestAt);
 
         buffer.Take(&first, 3);
@@ -153,12 +233,12 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Take(&second, 2);
         buffer.FinishCreditStream(2);
         UNIT_ASSERT(WaitCount(*registry, labels, 0));
-        UNIT_ASSERT(registry->WaitUntil([&] { return GaugeValue(*registry, CreditName, labels) == 0; }));
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == 0; }));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
     Y_UNIT_TEST(AgeAndPendingCountsBelongToEachReader) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels a{{"endpoint", "endpoint"}, {"reader.name", "first"}};
         const NMetrics::TLabels b{{"endpoint", "endpoint"}, {"reader.name", "second"}};
         const int firstResponse = 0;
@@ -181,21 +261,20 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
             first.Metrics->GetBufferMetrics().Clear();
             first.Metrics.reset();
             UNIT_ASSERT(registry->WaitUntil([&] {
-                return GaugeValue(*registry, CountName, a) == 0 && !registry->HasGauge(AgeName, a);
+                return Published(*registry, CountName, a) == 0 && !registry->HasGauge(AgeName, a);
             }));
         }
         UNIT_ASSERT(!registry->Observe(AgeName, a));
         CheckAge(registry, b, now, now);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, b), 4);
+        UNIT_ASSERT(Published(*registry, CountName, b) == 4);
         TReaderState reopened(registry, a);
-        reopened.Metrics->GetBufferMetrics().Clear();
         reopened.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, a, 0));
         UNIT_ASSERT(registry->Observe(AgeName, a) == 0.0);
     }
 
     Y_UNIT_TEST(TakeReleasesResponseInOneCall) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
@@ -209,7 +288,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     }
 
     Y_UNIT_TEST(FullyTakenResponsesAreReleasedOutOfOrder) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
@@ -233,7 +312,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     }
 
     Y_UNIT_TEST(TakeConsumesOnlyItsOwnResponse) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
@@ -253,7 +332,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     }
 
     Y_UNIT_TEST(BufferReleasesUndecodedAndSkippedKafkaRecords) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         const auto topic = state.Metrics->GetTopic("orders");
@@ -272,7 +351,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
     }
 
     Y_UNIT_TEST(AgeFollowsOldestResponseWithoutExport) {
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
@@ -296,10 +375,114 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
+    Y_UNIT_TEST(BufferSeriesGetAZeroPointBeforeAnyData) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return Published(*registry, CountName, labels) == 0 && Published(*registry, CreditName, labels) == 0
+                && registry->HasGauge(AgeName, labels);
+        }));
+        const auto points = registry->Sets(CountName).size() + registry->Sets(CreditName).size();
+        state.Exporter->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(registry->Sets(CountName).size() + registry->Sets(CreditName).size(), points);
+    }
+
+    Y_UNIT_TEST(FailedFinalZeroIsRetriedBeforeTheHandleIsReleased) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        const int first = 0;
+        const int second = 0;
+        state.Metrics->GetBufferMetrics().Receive(&first, 3, TClock::now());
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 3));
+        registry->FailNextSets(CountName, 1);
+        // The session's abort clears the buffer before the reader state is released.
+        state.Metrics->GetBufferMetrics().Clear();
+        state.Metrics.reset();
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            const auto sets = registry->Sets(CountName);
+            return std::any_of(sets.begin(), sets.end(), [](const auto& set) { return set.Failed; })
+                && Published(*registry, CountName, labels) == 0;
+        }));
+
+        const auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
+        successor->GetBufferMetrics().Receive(&second, 5, TClock::now());
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 5; }));
+        state.Exporter->Stop();
+
+        const auto sets = registry->Sets(CountName);
+        const auto failed = std::find_if(sets.begin(), sets.end(), [](const auto& set) { return set.Failed; });
+        UNIT_ASSERT(failed != sets.end() && failed->Value == 0);
+        const auto retried = std::next(failed);
+        UNIT_ASSERT(retried != sets.end() && !retried->Failed && retried->Value == 0);
+        UNIT_ASSERT(std::all_of(sets.begin(), std::next(retried),
+            [&](const auto& set) { return set.Registration == failed->Registration; }));
+    }
+
+    Y_UNIT_TEST(RecreatedReaderStartsFromZeroAfterTheOldStateRetired) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        const int first = 0;
+        const int second = 0;
+        state.Metrics->GetBufferMetrics().Receive(&first, 3, TClock::now());
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitCount(*registry, labels, 3));
+        // The session's abort clears the buffer before the reader state is released.
+        state.Metrics->GetBufferMetrics().Clear();
+        state.Metrics.reset();
+        const auto successor = TReaderMetrics::Create(state.Exporter, registry, labels);
+        successor->GetBufferMetrics().Receive(&second, 5, TClock::now());
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 5; }));
+        state.Exporter->Stop();
+
+        const auto sets = registry->Sets(CountName);
+        UNIT_ASSERT(!sets.empty());
+        const auto old = sets.front().Registration;
+        const auto firstOfSuccessor = std::find_if(sets.begin(), sets.end(),
+            [&](const auto& set) { return set.Registration != old; });
+        UNIT_ASSERT(std::none_of(firstOfSuccessor, sets.end(), [&](const auto& set) { return set.Registration == old; }));
+        const auto values = [](auto begin, auto end) {
+            std::vector<double> result;
+            std::transform(begin, end, std::back_inserter(result), [](const auto& set) { return set.Value; });
+            return result;
+        };
+        UNIT_ASSERT(values(sets.begin(), firstOfSuccessor) == std::vector<double>({3, 0}));
+        const auto successorValues = values(firstOfSuccessor, sets.end());
+        // The successor's first pass may still see its buffer empty and publish its zero point.
+        UNIT_ASSERT(successorValues == std::vector<double>({5, 0}) || successorValues == std::vector<double>({0, 5, 0}));
+    }
+
+    Y_UNIT_TEST(RefusedBufferGaugeIsNotRequestedAgain) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        registry->Refuse(CountName);
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        auto& buffer = state.Metrics->GetBufferMetrics();
+        const int first = 0;
+        const int second = 0;
+        state.Exporter->Start();
+        buffer.StartCreditStream(1);
+        // The credit is published by the same pass as the count, so it tells when that pass has run.
+        buffer.Receive(&first, 1, TClock::now());
+        buffer.AdjustCredit(1, 10);
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == 10; }));
+        buffer.Receive(&second, 1, TClock::now());
+        buffer.AdjustCredit(1, 10);
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CreditName, labels) == 20; }));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Requests(CountName), 1);
+        UNIT_ASSERT(registry->Sets(CountName).empty());
+    }
+
     Y_UNIT_TEST(WirePublishesCreditAndLiveBufferBeforeDelivery) {
         const auto* direct = std::getenv("PQ_EXPERIMENTAL_DIRECT_READ");
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels labels{
             {"endpoint", setup.GetEndpoint()},
             {"database", setup.GetDatabase()},
@@ -321,10 +504,12 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
 
         const auto beforeWrite = TClock::now();
         setup.Write("message");
-        // Nothing takes the data before GetEvent, so the export pass sees it in the buffer.
-        UNIT_ASSERT(WaitCount(*registry, labels, 1));
-        // The read request granted credit before the data arrived; one message cannot use all of it.
-        UNIT_ASSERT(GaugeValue(*registry, CreditName, labels) > 0);
+        // Nothing takes the data before GetEvent, so the export pass sees it in the buffer. The read request
+        // granted credit before the data arrived; one message cannot use all of it.
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return Published(*registry, CountName, labels) == 1 && Published(*registry, CreditName, labels) > 0
+                && registry->HasGauge(AgeName, labels);
+        }));
         CheckAge(registry, labels, beforeWrite, TClock::now());
 
         UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
@@ -336,23 +521,26 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(BufferGaugeAddCanCloseReaderWithInlineHandlers) {
+    Y_UNIT_TEST(BufferGaugeSetCanCloseReaderWithInlineHandlers) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write("message");
 
         auto session = NThreading::NewPromise<std::weak_ptr<IReadSession>>();
         auto buffered = NThreading::NewPromise();
         auto closed = NThreading::NewPromise();
-        const auto registry = std::make_shared<TBufferGaugeRegistry>();
-        registry->OnAdd = [readerFuture = session.GetFuture(), buffered, closed](const std::string& name, double delta) mutable {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        registry->OnSet = [readerFuture = session.GetFuture(), buffered, closed](const std::string& name, double value) mutable {
             if (name != CountName) {
                 return;
             }
-            if (delta > 0) {
+            if (value > 0) {
                 buffered.TrySetValue();
                 return;
             }
-            // Before the export pass, this Add ran inside the inline handler action, under the partition lock
+            if (!buffered.HasValue()) {
+                return; // the zero point before any data
+            }
+            // Before the export pass, this Set ran inside the inline handler action, under the partition lock
             // that Close needs.
             if (const auto reader = readerFuture.GetValueSync().lock()) {
                 reader->Close(TDuration::Zero());

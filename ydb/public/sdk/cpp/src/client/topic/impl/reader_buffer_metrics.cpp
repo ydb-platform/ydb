@@ -47,7 +47,7 @@ void TReaderBufferMetrics::Take(const void* response, std::uint64_t count) noexc
     {
         std::lock_guard guard(Lock_);
         const auto receipt = ByResponse_.find(response);
-        if (receipt == ByResponse_.end()) {
+        if (receipt == ByResponse_.end() || !count) {
             return;
         }
         auto& remaining = receipt->second->Remaining;
@@ -86,6 +86,9 @@ void TReaderBufferMetrics::Erase(TReceiptsByResponse::iterator receipt) noexcept
 void TReaderBufferMetrics::Clear() noexcept {
     {
         std::lock_guard guard(Lock_);
+        if (!Count_) {
+            return;
+        }
         ByResponse_.clear();
         Receipts_.clear();
         Count_ = 0;
@@ -98,6 +101,9 @@ void TReaderBufferMetrics::StartCreditStream(size_t generation) noexcept {
     {
         std::lock_guard guard(Lock_);
         Generation_ = generation;
+        if (!Credit_) {
+            return;
+        }
         Credit_ = 0;
     }
     MarkDirty();
@@ -110,6 +116,9 @@ void TReaderBufferMetrics::FinishCreditStream(size_t generation) noexcept {
             return;
         }
         Generation_.reset();
+        if (!Credit_) {
+            return;
+        }
         Credit_ = 0;
     }
     MarkDirty();
@@ -118,7 +127,7 @@ void TReaderBufferMetrics::FinishCreditStream(size_t generation) noexcept {
 void TReaderBufferMetrics::AdjustCredit(size_t generation, std::int64_t delta) noexcept {
     {
         std::lock_guard guard(Lock_);
-        if (Generation_ != generation) {
+        if (Generation_ != generation || !delta) {
             return;
         }
         Credit_ += delta;
@@ -126,33 +135,59 @@ void TReaderBufferMetrics::AdjustCredit(size_t generation, std::int64_t delta) n
     MarkDirty();
 }
 
-bool TReaderBufferMetrics::Export(size_t&, bool final) {
-    if (final) {
-        // A released reader contributes zero, so its name can be reused.
-        ExportCount(0);
-        ExportCredit(0);
-        Release();
-        return true;
-    }
+bool TReaderBufferMetrics::Export(size_t& budget, bool final) {
     std::int64_t count = 0;
     std::int64_t credit = 0;
-    {
+    if (!final) { // a released reader contributes zero
         std::lock_guard guard(Lock_);
         count = static_cast<std::int64_t>(Count_);
         credit = Credit_;
     }
-    ExportCount(count);
-    ExportCredit(credit);
-    if (AgeGauge_ || !Owner.GaugeRegistry || Owner.GaugesRefused) {
+    bool done = PublishGauge(CountGauge_, count, NObs::MetricName::kTopicReaderLocalBufferMessages,
+        NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage, budget, final);
+    done = PublishGauge(CreditGauge_, credit, NObs::MetricName::kTopicReaderCreditBalanceBytes,
+        NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes, budget, final) && done;
+    return ExportAgeGauge(budget, final) && done;
+}
+
+bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::string_view name,
+    std::string_view description, std::string_view unit, size_t& budget, bool final)
+{
+    // A final pass brings a published series back to zero; a series that never had a point stays absent.
+    if (gauge.Refused || gauge.Published == value || (final && !gauge.Published)) {
         return true;
     }
+    if (!budget) {
+        return false;
+    }
+    --budget;
+    try {
+        if (!gauge.Instrument) {
+            gauge.Instrument = Owner.Registry->Gauge(std::string(name), Owner.Labels, std::string(description), std::string(unit));
+            if (!gauge.Instrument) {
+                gauge.Refused = true; // null: the registry does not provide this gauge
+                return true;
+            }
+        }
+        gauge.Instrument->Set(static_cast<double>(value));
+    } catch (...) {
+        return false; // Set is absolute, so repeating it next cycle cannot count twice
+    }
+    gauge.Published = value;
+    return true;
+}
+
+bool TReaderBufferMetrics::ExportAgeGauge(size_t& budget, bool final) {
+    if (final || AgeGauge_ || !Owner.GaugeRegistry || Owner.GaugesRefused) {
+        return true;
+    }
+    if (!budget) {
+        return false;
+    }
+    --budget;
     try {
         AgeGauge_ = Owner.GaugeRegistry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
-            [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
-                const auto oldest = weak.lock();
-                if (!oldest) {
-                    return std::nullopt;
-                }
+            [oldest = Oldest_]() -> std::optional<double> {
                 const auto receivedAt = oldest->load();
                 return receivedAt == TClock::time_point::max() ? 0.0
                     : std::chrono::duration<double>(TClock::now() - receivedAt).count();
@@ -166,38 +201,9 @@ bool TReaderBufferMetrics::Export(size_t&, bool final) {
 }
 
 void TReaderBufferMetrics::Release() noexcept {
-    CountGauge_.reset();
-    CreditGauge_.reset();
+    CountGauge_.Instrument.reset();
+    CreditGauge_.Instrument.reset();
     AgeGauge_.reset();
-}
-
-void TReaderBufferMetrics::ExportCount(std::int64_t value) noexcept {
-    ExportUpDownCounter(CountGauge_, value, PublishedCount_, NObs::MetricName::kTopicReaderLocalBufferMessages,
-        NObs::MetricDescription::kTopicReaderLocalBufferMessages, NObs::MetricUnit::kMessage);
-}
-
-void TReaderBufferMetrics::ExportCredit(std::int64_t value) noexcept {
-    ExportUpDownCounter(CreditGauge_, value, PublishedCredit_, NObs::MetricName::kTopicReaderCreditBalanceBytes,
-        NObs::MetricDescription::kTopicReaderCreditBalanceBytes, NObs::MetricUnit::kBytes);
-}
-
-void TReaderBufferMetrics::ExportUpDownCounter(std::shared_ptr<NMetrics::IGauge>& gauge, std::int64_t value,
-    std::int64_t& published, std::string_view name, std::string_view description, std::string_view unit) noexcept
-{
-    if (value == published) {
-        return;
-    }
-    try {
-        if (!gauge) {
-            gauge = Owner.Registry->Gauge(std::string(name), Owner.Labels, std::string(description), std::string(unit));
-        }
-        if (gauge) {
-            gauge->Add(static_cast<double>(value - published));
-            published = value;
-        }
-    } catch (...) {
-        // The registry failed: the next pass publishes the whole change.
-    }
 }
 
 } // namespace NYdb::NTopic

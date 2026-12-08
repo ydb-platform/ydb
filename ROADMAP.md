@@ -21,12 +21,16 @@ We use the following symbols as abbreviations:
     * ✅ basic unique indexes released
     * 🚧 online index building (by default starting from 26.4)
 1. ✅ ㉔ Apply **indexes automatically** to optimize data fetching (enabled by default in 24.4)
-1. ✅ ㉔ **Default values** for row table columns (constant defaults released in 24.3; arbitrary default expressions remain a separate task)
+1. ✅ ㉔ **Default values** for row table columns (constant defaults released in 24.3)
+    * ✅ **`ADD COLUMN ... DEFAULT`** (from 25.4)
+    * ✅ **`ALTER COLUMN ... SET DEFAULT`** and **`DROP DEFAULT`** (from 26.2)
+    * 🚧 **Arbitrary expressions in `DEFAULT`**
 1. ✅ ㉔ **Asynchronous LLVM JIT** query compilation
 1. ✅ ㉔ **Parameters in DECLARE clause are becoming optional**, better SQL compatibility (25.1)
 1. 🚧 ㉔ **``INSERT INTO table FROM SELECT``** for large datasets (supported operations exist; removing large-write limits remains in progress)
+1. ✅ ㉕ **`BATCH UPDATE` and `BATCH DELETE`** for row tables (from 25.4)
 1. 🚧 ㉔ Support for **transactional writes into both row and column tables** (mixed reads are supported; mixed row/column writes remain under development)
-1. 🚧 ㉔ Support for **computed columns in a table** (STORED and VIRTUAL implementations exist behind feature flags; rollout is in progress)
+1. 🚧 ㉔ **Generated columns** in row tables (`STORED` and `VIRTUAL` are available behind feature flags)
 1. 🚧 ㉔ Support for **temporary tables** (general YQL availability not established ❓)
 1. ✅ ㉔ Support for **VIEW** SQL clause (enabled by default in 24.4)
 1. ✅ ㉔ **Data Spilling** in case there is issufient amount of RAM (disk spilling released in 25.2; operator coverage and resource management continue to evolve)
@@ -42,11 +46,13 @@ We use the following symbols as abbreviations:
     * 🚧 ㉖ **JSON_VALUE** pushdown (from 25.4)
 1. ✅ ㉓ **Optimize data formats** for data transition between query phases
 1. ✅ ㉓ **Index Rename/Rebuild**
+    * 🚧 **`REBUILD INDEX` for all index types**
 1. ✅ ㉓ **KQP Session Actor** as a replacement for KQP Worker Actor (optimize to reduce CPU usage)
 1. ㉓ Support a single **Database connection string** instead of multiple parameters ❓
 1. ✅ ㉓ **Query Processor 3.0** (a set of tasks to be more like traditional database in case of query execution functionality)
     * ✅ ㉓ Support for **Streaming Lookup Join** via MVCC snapshots (avoid distributed transactions, scalability is better)
     * ✅ ㉓ **Universal API call for DML, DDL with unlimited results size for OLTP/OLAP workload** (aka ExecuteQuery) (QueryService released in 24.1; mixed DDL+DML statements remain a separate task)
+    * ✅ ㉖ **Apache Arrow result sets** in Query Service (from 26.2)
     * ✅ ㉓ Support for **secondary indexes in ScanQuery** (ScanQuery is deprecated)
     * ✅ ㉓ **Transaction can see its own updates** (updates made during transaction execution are not buffered in RAM anymore, but rather are written to disk and available to read by this transaction)
 1. ✅ ㉓ **Computation graphs caching (compute/datashard programs)** (optimize CPU usage)
@@ -106,7 +112,8 @@ We use the following symbols as abbreviations:
 1. ✅ ㉕ **In-memory tables**
 1. ✅ ㉖ **Transactional Locks Invalidated (TLI) resolution project** (reduce TLI errors for users, extended diagnostics)
 1. ✅ ㉖ **Full-text search** in row tables (segmented index with compaction, range/PREFIX filtering, stop-words & synonyms, improved tokenizers)
-1. 🚧 ㉖ **JSON GIN index**
+    * ✅ **Prefixed indexes** in hybrid search and **named expressions** in `FullTextScore` (from 26.4)
+1. ✅ ㉖ **JSON GIN index** for row tables (from 26.4)
 1. ㉖ **HNSW vector index**
 1. ㉗ **AI functions in YDB**: `ONNX` UDF, built-in embeddings
 1. ㉖ **SST-level backup restore** (faster restore)

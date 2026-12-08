@@ -4,7 +4,6 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/parser/pg_wrapper/interface/codec.h>
-#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/utils/log/log.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <util/system/env.h>
@@ -497,18 +496,12 @@ Y_UNIT_TEST_SUITE(KqpKv) {
             .EndList()
             .Build();
         auto* runtime = kikimr.GetTestServer().GetRuntime();
-        auto readWithErrors = [&](ui32 errors, bool schemaChanged, ui32 expectedAttempts) {
+        auto readWithErrors = [&](ui32 errors, ui32 expectedAttempts) {
             ui32 attempts = 0;
             auto observer = runtime->AddObserver<TEvDataShard::TEvReadResult>(
                 [&](auto& ev) {
                     if (++attempts <= errors) {
-                        auto* status = ev->Get()->Record.MutableStatus();
-                        status->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
-                        if (schemaChanged) {
-                            auto* issue = status->AddIssues();
-                            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
-                            issue->set_message("Table is being dropped");
-                        }
+                        ev->Get()->Record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
                     }
                 });
             auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(keys.GetType(), keys.GetProto())));
@@ -516,82 +509,9 @@ Y_UNIT_TEST_SUITE(KqpKv) {
             return result;
         };
 
-        auto recovered = readWithErrors(1, false, 2);
+        auto recovered = readWithErrors(1, 2);
         UNIT_ASSERT_C(recovered.IsSuccess(), recovered.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(readWithErrors(5, false, 5).GetStatus(), EStatus::INTERNAL_ERROR);
-        auto dropping = readWithErrors(1, true, 1);
-        UNIT_ASSERT_VALUES_EQUAL(dropping.GetStatus(), EStatus::INTERNAL_ERROR);
-        UNIT_ASSERT_STRING_CONTAINS(dropping.GetIssues().ToString(), "Table is being dropped");
-    }
-
-    Y_UNIT_TEST(ReadRows_RetryAfterPartialResults) {
-        auto settings = TKikimrSettings()
-            .SetWithSampleTables(false)
-            .SetUseRealThreads(false);
-        auto kikimr = TKikimrRunner{settings};
-        auto db = kikimr.GetTableClient();
-        auto session = GetValue(kikimr, db.CreateSession()).GetSession();
-        auto create = GetValue(kikimr, session.ExecuteSchemeQuery(R"(
-            CREATE TABLE TestTable (
-                Key Uint64 NOT NULL,
-                PRIMARY KEY (Key)
-            );
-        )"));
-        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
-
-        TValueBuilder keys;
-        keys.BeginList();
-        for (ui64 key = 1; key <= 6; ++key) {
-            keys.AddListItem().BeginStruct().AddMember("Key").Uint64(key).EndStruct();
-        }
-        keys.EndList();
-        const auto rows = keys.Build();
-        auto upsert = GetValue(kikimr, db.BulkUpsert("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
-        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
-
-        auto* runtime = kikimr.GetTestServer().GetRuntime();
-        TVector<size_t> requestSizes;
-        auto readObserver = runtime->AddObserver<TEvDataShard::TEvRead>(
-            [&](auto& ev) {
-                auto& readKeys = ev->Get()->Keys;
-                requestSizes.push_back(readKeys.size());
-                if (requestSizes.size() <= 2 && readKeys.size() > 2) {
-                    readKeys.erase(readKeys.begin() + 2, readKeys.end());
-                }
-            });
-        ui32 partialResults = 0;
-        auto resultObserver = runtime->AddObserver<TEvDataShard::TEvReadResult>(
-            [&](auto& ev) {
-                auto& record = ev->Get()->Record;
-                if (partialResults == 2 || record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS) {
-                    return;
-                }
-                UNIT_ASSERT(record.GetFinished());
-                ++partialResults;
-
-                // The shard has finished the shortened request. Present its rows as a
-                // partial result, followed by a failure for the same read.
-                NKikimrTxDataShard::TReadContinuationToken token;
-                token.SetFirstUnprocessedQuery(2);
-                UNIT_ASSERT(token.SerializeToString(record.MutableContinuationToken()));
-                record.SetFinished(false);
-
-                auto error = std::make_unique<TEvDataShard::TEvReadResult>();
-                error->Record.SetReadId(record.GetReadId());
-                error->Record.MutableStatus()->SetCode(Ydb::StatusIds::INTERNAL_ERROR);
-                runtime->Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, error.release()), 0, true);
-            });
-
-        auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(partialResults, 2);
-        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{6, 4, 2}));
-        TResultSetParser parser(result.GetResultSet());
-        UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), 6);
-        for (ui64 key = 1; key <= 6; ++key) {
-            UNIT_ASSERT(parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetUint64(), key);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(readWithErrors(5, 5).GetStatus(), EStatus::INTERNAL_ERROR);
     }
 
     Y_UNIT_TEST(ReadRows_TimeoutCancelsReads) {

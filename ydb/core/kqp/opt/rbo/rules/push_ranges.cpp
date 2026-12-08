@@ -51,10 +51,12 @@ TExprNode::TPtr TypeAnnotateLambda(TExprNode::TPtr lambda, const TStructExprType
 // The extractor builds a key range for Exists, which requires an optional key.
 TExprNode::TPtr FoldExistsOverNonOptional(TExprNode::TPtr lambda, const TStructExprType* structType, TRBOContext& ctx) {
     TOptimizeExprSettings settings(&ctx.TypeCtx);
+
     // So we try to fold Exists.
     const auto status = OptimizeExpr(lambda, lambda, [&](const TExprNode::TPtr& node, TExprContext& exprCtx) -> TExprNode::TPtr {
         return node->IsCallable("Exists") ? OptimizeExists(node, exprCtx, ctx.TypeCtx) : node;
     }, ctx.ExprCtx, settings);
+
     if (status == IGraphTransformer::TStatus::Error) {
         return nullptr;
     }
@@ -124,6 +126,7 @@ TPredicateExtractorSettings PrepareExtractorSettings(TKqpOptimizeContext& kqpCtx
     if (kqpCtx.QueryCtx->RuntimeParameterSizeLimitSatisfied && kqpCtx.QueryCtx->RuntimeParameterSizeLimit > 0) {
         settings.ExternalParameterMaxSize = kqpCtx.QueryCtx->RuntimeParameterSizeLimit;
     }
+
     return settings;
 }
 
@@ -230,6 +233,7 @@ const TStructExprType* PrepareSchemeType(const THashMap<TString, TString>& names
     for (const auto itemType : schemeType->GetItems()) {
         newItemTypes.push_back(ctx.MakeType<TItemExprType>(names.at(TString(itemType->GetName())), itemType->GetItemType()));
     }
+
     // Several Read IDs may fetch the same storage field. Key matching chooses
     // one, but every ID referenced by the predicate must still have a type.
     for (const auto id : read.GetColumns()) {
@@ -239,6 +243,7 @@ const TStructExprType* PrepareSchemeType(const THashMap<TString, TString>& names
             newItemTypes.push_back(ctx.MakeType<TItemExprType>(name, schemeType->FindItemType(physical)));
         }
     }
+
     return ctx.MakeType<TStructExprType>(newItemTypes);
 }
 
@@ -248,13 +253,13 @@ std::optional<TOpRead::TPointPrefix> ExtractPointPrefix(size_t pointPrefixLen, c
                                                         const TPredicateExtractorSettings& baseSettings, TRBOContext& rboCtx) {
     const auto& physicalKeyColumns = tableMeta.KeyColumnNames;
     Y_ENSURE(exposedKeyColumns.size() == physicalKeyColumns.size());
+
     // A lookup join needs key columns after the prefix to look up by.
     if (pointPrefixLen == 0 || pointPrefixLen >= exposedKeyColumns.size()) {
         return std::nullopt;
     }
 
     auto& ctx = rboCtx.ExprCtx;
-
     auto settings = baseSettings;
     settings.MergeAdjacentPointRanges = false;
     settings.HaveNextValueCallable = false;
@@ -297,10 +302,78 @@ std::optional<TOpRead::TPointPrefix> ExtractPointPrefix(size_t pointPrefixLen, c
     return prefix;
 }
 
-// Index selection is cost-based from the level the CBO runs for row tables, the only ones with selectable indexes
-bool IsCostBasedIndexSelectionEnabled(const TKqpOptimizeContext& kqpCtx) {
-    const auto& config = *kqpCtx.Config;
-    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 3;
+// Builds the points of a point prefix with an extractor of its own
+std::optional<TOpRead::TPointPrefix::TPoints> BuildPrefixPoints(size_t pointPrefixLen, const TExprNode::TPtr& lambda,
+                                                                const TStructExprType* schemeType, const THashSet<TString>& possibleKeys,
+                                                                const TVector<TString>& exposedPointColumns,
+                                                                const TVector<TString>& physicalPointColumns, const TString& table,
+                                                                const TPredicateExtractorSettings& baseSettings, TExprContext& ctx,
+                                                                TTypeAnnotationContext& typeCtx) {
+    auto settings = baseSettings;
+    settings.MergeAdjacentPointRanges = false;
+    settings.HaveNextValueCallable = false;
+    settings.MaxRanges = Nothing();
+
+    THashSet<TString> keys = possibleKeys;
+    auto extractor = MakePredicateRangeExtractor(settings);
+    if (!extractor->Prepare(lambda, *schemeType, keys, ctx, typeCtx)) {
+        return std::nullopt;
+    }
+
+    const auto result = extractor->BuildComputeNode(exposedPointColumns, ctx, typeCtx);
+    if (!result.ComputeNode || result.PointPrefixLen != pointPrefixLen) {
+        return std::nullopt;
+    }
+
+    TVector<const TItemExprType*> items;
+    items.reserve(pointPrefixLen);
+    for (size_t i = 0; i < pointPrefixLen; ++i) {
+        const auto* columnType = schemeType->FindItemType(exposedPointColumns[i]);
+        if (!columnType) {
+            return std::nullopt;
+        }
+        items.push_back(ctx.MakeType<TItemExprType>(physicalPointColumns[i], columnType));
+    }
+
+    TOpRead::TPointPrefix::TPoints points{
+        .List = BuildPointsList(result, physicalPointColumns, ctx),
+        .ItemType = ctx.MakeType<TStructExprType>(items),
+        .ExpectedMaxPoints = result.ExpectedMaxRanges ? TMaybe<size_t>(*result.ExpectedMaxRanges) : TMaybe<size_t>(),
+    };
+
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Extracted points of " << table << ": " << KqpExprToPrettyString(*points.List, ctx);
+    return points;
+}
+
+// A predicted point prefix: its length and number of points come from the normalized predicate.
+// Its points are built when a lookup join takes it.
+std::optional<TOpRead::TPointPrefix> MakePointPrefix(size_t pointPrefixLen, TMaybe<size_t> expectedMaxPoints, const TExprNode::TPtr& lambda,
+                                                     const TStructExprType* schemeType, const THashSet<TString>& possibleKeys,
+                                                     const TVector<TString>& exposedKeyColumns, const TKikimrTableMetadata& tableMeta,
+                                                     const TPredicateExtractorSettings& settings) {
+    const auto& physicalKeyColumns = tableMeta.KeyColumnNames;
+    Y_ENSURE(exposedKeyColumns.size() == physicalKeyColumns.size());
+
+    // A lookup join needs key columns after the prefix to look up by.
+    if (pointPrefixLen == 0 || pointPrefixLen >= exposedKeyColumns.size()) {
+        return std::nullopt;
+    }
+
+    TOpRead::TPointPrefix prefix;
+    prefix.Table = tableMeta.Name;
+    prefix.Columns.assign(physicalKeyColumns.begin(), physicalKeyColumns.begin() + pointPrefixLen);
+    prefix.ExpectedMaxPoints = expectedMaxPoints;
+    prefix.Predicate = lambda;
+
+    TVector<TString> exposedPointColumns(exposedKeyColumns.begin(), exposedKeyColumns.begin() + pointPrefixLen);
+    prefix.Lazy = std::make_shared<TOpRead::TPointPrefix::TLazyPoints>();
+
+    // Captured by value: the builder runs in a later rule, after this rule's locals are gone
+    prefix.Lazy->Builder = [=, columns = prefix.Columns, table = prefix.Table](TExprContext& ctx, TTypeAnnotationContext& typeCtx) {
+        return BuildPrefixPoints(pointPrefixLen, lambda, schemeType, possibleKeys, exposedPointColumns, columns, table, settings, ctx, typeCtx);
+    };
+
+    return prefix;
 }
 
 // Whether the ranges cover the whole filter predicate, so the extractor pruned it to `true`.
@@ -313,6 +386,11 @@ bool HasNoResidualPredicate(const TExprNode::TPtr& prunedLambda) {
     if (!prunedLambda) {
         return false;
     }
+
+    if (IsPrunedToTrue(prunedLambda)) {
+        return true;
+    }
+
     const auto body = TCoLambda(prunedLambda).Body();
     if (const auto cond = body.Maybe<TCoConditionalValueBase>()) {
         const auto boolLit = cond.Cast().Predicate().Maybe<TCoBool>();
@@ -351,17 +429,18 @@ TVector<TString> FindConsumingTopSortColumns(const IOperator* op, TExprContext& 
             return {};
         }
 
+        // A read in the key order or in the reverse one can return the rows of the sort.
+        if (!GetKeyReadDirection(sort->GetSortElements())) {
+            return {};
+        }
+
         TVector<TString> sortColumns;
         const auto& sortElements = sort->GetSortElements().Items();
         sortColumns.reserve(sortElements.size());
-
-        const bool ascending = sortElements.empty() ? true : sortElements.front().second.Ascending;
         for (const auto& [id, order] : sortElements) {
-            if (order.Ascending != ascending || order.NullsFirst != ascending) {
-                return {};
-            }
             sortColumns.push_back(TString(ctx.GetIndexAsString(Substitute(id, copies))));
         }
+
         return sortColumns;
     }
 
@@ -385,6 +464,16 @@ bool IsCovering(const TOpRead& read, const TKikimrTableMetadata& indexMeta, cons
         }
     }
     return true;
+}
+
+bool HoldsColumns(const TKikimrTableMetadata& meta, const TVector<TString>& columns) {
+    return std::all_of(columns.begin(), columns.end(), [&](const TString& column) { return meta.Columns.contains(column); });
+}
+
+// As in the old optimizer, a read of the index named by VIEW without ranges warns that it reads the whole index.
+void AddWholeIndexReadWarning(const TString& index, TPositionHandle pos, TExprContext& ctx) {
+    ctx.AddWarning(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_WRONG_INDEX_USAGE,
+                            "Given predicate is not suitable for used index: " + index));
 }
 
 bool IsUselessIndex(const TVector<TString>& indexKeyColumns, const TVector<TString>& mainKeyColumns) {
@@ -454,6 +543,30 @@ TExprNode::TPtr BuildTableCallable(const TKikimrTableMetadata& meta, TPositionHa
     // clang-format on
 }
 
+// The metadata of a table, or nothing if it is not loaded: an index table is loaded only when the query uses it.
+TKikimrTableMetadataPtr FindTableMetadata(const NOpt::TKqpOptimizeContext& kqpCtx, const TString& path) {
+    const auto& tables = kqpCtx.Tables->GetTables();
+    const auto it = tables.find(std::make_pair(kqpCtx.Cluster, path));
+    return it != tables.end() ? it->second.Metadata : nullptr;
+}
+
+// The first index whose key starts with the sort columns and which covers the read, so reading it in the key order
+// returns the rows of the read in the order of the sort. A non-covering index would need a lookup into the main table.
+TKikimrTableMetadataPtr FindIndexInSortOrder(const TKikimrTableMetadata& mainMeta, const TVector<TString>& sortColumns, const TOpRead& read,
+                                             const NOpt::TKqpOptimizeContext& kqpCtx, const TInfoUnitRegistry& registry) {
+    for (const auto& index : mainMeta.Indexes) {
+        if (!IsSelectableIndex(index)) {
+            continue;
+        }
+        auto indexMeta = mainMeta.GetIndexMetadata(index.Name).first;
+        if (indexMeta && FindTableMetadata(kqpCtx, indexMeta->Name) && SortMatchesKeyOrder(sortColumns, indexMeta->KeyColumnNames, 0)
+            && IsCovering(read, *indexMeta, registry)) {
+            return indexMeta;
+        }
+    }
+    return nullptr;
+}
+
 } // anonymous namespace
 
 bool TPushRangesRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
@@ -510,9 +623,14 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     YQL_ENSURE(prepareSuccess);
 
     const auto& mainMeta = *tableDesc->Metadata;
+    // As in the old optimizer, a read with VIEW of an index reads that index, and no other table is considered.
+    TKikimrTableMetadataPtr forcedIndexMeta;
+    if (!read->ForceIndex.empty()) {
+        forcedIndexMeta = mainMeta.GetIndexMetadata(read->ForceIndex).first;
+        Y_ENSURE(forcedIndexMeta && FindTable(kqpCtx, forcedIndexMeta->Name), "No metadata of the index " << read->ForceIndex);
+    }
     const auto mainKeyColumns = ResolveExposedKeyColumns(extractorNames, mainMeta.KeyColumnNames);
-    const auto sortColumns =
-        read->GetTableStorageType() == NYql::EStorageType::RowStorage ? FindConsumingTopSortColumns(input.get(), ctx) : TVector<TString>();
+    const auto sortColumns = read->GetTableStorageType() == NYql::EStorageType::RowStorage ? FindConsumingTopSortColumns(input.get(), ctx) : TVector<TString>();
 
     // Cost-based selection matches the candidates on the normalized predicate and builds the ranges of the chosen one only.
     // Rule-based selection scores the ranges the extractor builds for every candidate.
@@ -524,7 +642,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                                         << (normalizedPredicate ? normalizedPredicate->ToString() : TString("<none>"));
     }
 
-    // The extractor results of the candidates, by candidate: every one when rule-based, those built for point prefixes otherwise
+    // The extractor results of the candidates, by candidate, when rule-based; cost-based, the extractor runs for the chosen one only
     TVector<std::optional<IPredicateRangeExtractor::TBuildResult>> built;
     auto matchKey = [&](const TVector<TString>& keyColumns, std::optional<IPredicateRangeExtractor::TBuildResult>& result) {
         if (costBasedSelection) {
@@ -532,12 +650,13 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             return match;
         }
         result = extractor->BuildComputeNode(keyColumns, ctx, typeCtx);
-        return TKeyMatch{
+        TKeyRangeMatch match{
             .PointPrefixLen = result->PointPrefixLen,
             .UsedPrefixLen = result->UsedPrefixLen,
             .ExpectedMaxRanges = result->ExpectedMaxRanges,
             .HasResidual = !HasNoResidualPredicate(result->PrunedLambda),
         };
+        return match;
     };
 
     // Point prefixes are computed for every table the read can be redirected to, so a lookup join can
@@ -546,45 +665,83 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
     TVector<TOpRead::TPointPrefix> pointPrefixes;
 
-    auto addPointPrefix = [&](const TKikimrTableMetadata& tableMeta, size_t pointPrefixLen, const TVector<TString>& exposedKeyColumns) {
+    // Rule-based, the points are extracted right away. Cost-based, the prefix is predicted on the normalized predicate
+    // and the lookup join which takes it builds its points, so the extractor runs only for the chosen candidate.
+    auto addPointPrefix = [&](const TKikimrTableMetadata& tableMeta, size_t pointPrefixLen, TMaybe<size_t> expectedMaxPoints,
+                              const TVector<TString>& exposedKeyColumns) {
         if (read->GetTableStorageType() != NYql::EStorageType::RowStorage) {
             return;
         }
-        auto prefix = ExtractPointPrefix(pointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
+        auto prefix = costBasedSelection
+            ? MakePointPrefix(pointPrefixLen, expectedMaxPoints, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings)
+            : ExtractPointPrefix(pointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
         if (prefix) {
             pointPrefixes.push_back(std::move(*prefix));
         }
     };
 
-    // Point prefixes come from what the extractor builds, which the prediction may miss, e.g. for a constant expression.
-    // The build is kept with the candidate, so the extractor runs at most once for each.
-    auto extractedPointPrefixLen = [&](const TVector<TString>& keyColumns, std::optional<IPredicateRangeExtractor::TBuildResult>& result) {
-        if (!result) {
-            result = extractor->BuildComputeNode(keyColumns, ctx, typeCtx);
+    TVector<TReadCandidate> candidates;
+    TVector<TString> filterPhysical;
+    // The index named by VIEW is the only candidate, so neither the read nor a lookup join uses the main table instead.
+    if (forcedIndexMeta) {
+        filterPhysical = FilterPhysicalColumns(*filter, *read, props);
+        auto indexKeyColumns = ResolveExposedKeyColumns(extractorNames, forcedIndexMeta->KeyColumnNames);
+
+        std::optional<IPredicateRangeExtractor::TBuildResult> indexBuilt;
+        auto indexMatch = matchKey(indexKeyColumns, indexBuilt);
+
+        // A cost-based match does not run the extractor, but the check of its compute node below needs it
+        if (!indexBuilt) {
+            indexBuilt = extractor->BuildComputeNode(indexKeyColumns, ctx, typeCtx);
         }
-        return result->PointPrefixLen;
-    };
 
-    std::optional<IPredicateRangeExtractor::TBuildResult> mainBuilt;
-    auto mainMatch = matchKey(mainKeyColumns, mainBuilt);
+        const bool covering = IsCovering(*read, *forcedIndexMeta, props.InfoUnitRegistry);
 
-    if (allPointPrefixes) {
-        addPointPrefix(mainMeta, extractedPointPrefixLen(mainKeyColumns, mainBuilt), mainKeyColumns);
+        // Without ranges the expansion of index reads reads the whole index, and the filter stays over the read. As in
+        // the old optimizer, a filter of a non-covering index read which needs only the columns of the index runs on the
+        // index instead, so only the rows it passes are looked up in the main table.
+        if (!indexBuilt->ComputeNode && (covering || !HoldsColumns(*forcedIndexMeta, filterPhysical))) {
+            return input;
+        }
+
+        if (allPointPrefixes) {
+            addPointPrefix(*forcedIndexMeta, indexMatch.PointPrefixLen, indexMatch.PointRanges, indexKeyColumns);
+        }
+
+        auto score = ScoreKeyOrder(indexMatch, indexKeyColumns.size(), sortColumns, indexKeyColumns, covering);
+        candidates.push_back(TReadCandidate{
+            .IndexMeta = forcedIndexMeta,
+            .IndexName = read->ForceIndex,
+            .KeyColumns = std::move(indexKeyColumns),
+            .Match = std::move(indexMatch),
+            .Covering = covering,
+            .Score = std::move(score),
+        });
+
+        SetTableSize(candidates.back(), mainMeta);
+        built.push_back(std::move(indexBuilt));
+    } else {
+        std::optional<IPredicateRangeExtractor::TBuildResult> mainBuilt;
+        auto mainMatch = matchKey(mainKeyColumns, mainBuilt);
+        if (allPointPrefixes) {
+            addPointPrefix(mainMeta, mainMatch.PointPrefixLen, mainMatch.PointRanges, mainKeyColumns);
+        }
+
+        auto mainScore = ScoreKeyOrder(mainMatch, mainKeyColumns.size(), sortColumns, mainKeyColumns, true);
+        candidates.push_back(TReadCandidate{
+            .KeyColumns = mainKeyColumns,
+            .Match = std::move(mainMatch),
+            .Covering = true,
+            .Score = std::move(mainScore),
+        });
+
+        SetTableSize(candidates.front(), mainMeta);
+        built.push_back(std::move(mainBuilt));
     }
 
-    auto mainScore = ScoreKeyOrder(mainMatch, mainKeyColumns.size(), sortColumns, mainKeyColumns, true);
-    TVector<TReadCandidate> candidates;
-    candidates.push_back(TReadCandidate{
-        .KeyColumns = mainKeyColumns,
-        .Match = std::move(mainMatch),
-        .Covering = true,
-        .Score = std::move(mainScore),
-    });
-    SetTableSize(candidates.front(), mainMeta);
-    built.push_back(std::move(mainBuilt));
-
-    TVector<TString> filterPhysical;
-    if (!kqpCtx.Config->IsAutoIndexSelectionDisabled() && !candidates.front().Score.PointCoversKey) {
+    // As in the old optimizer, VIEW PRIMARY KEY keeps the read on the main table.
+    if (!forcedIndexMeta && !kqpCtx.Config->IsAutoIndexSelectionDisabled() && !read->ForcePrimary
+        && !candidates.front().Score.PointCoversKey) {
         filterPhysical = FilterPhysicalColumns(*filter, *read, props);
         for (const auto& index : mainMeta.Indexes) {
             if (!IsSelectableIndex(index)) {
@@ -607,7 +764,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             // A lookup join fetches the rows it finds in a non-covering index from the main table and applies
             // the whole predicate to them, so the index needs neither to cover the read nor the predicate.
             if (allPointPrefixes) {
-                addPointPrefix(*indexMeta, extractedPointPrefixLen(indexKeyColumns, indexBuilt), indexKeyColumns);
+                addPointPrefix(*indexMeta, indexMatch.PointPrefixLen, indexMatch.PointRanges, indexKeyColumns);
             }
 
             if (indexMatch.UsedPrefixLen == 0) {
@@ -619,9 +776,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                 if (read->Limit) {
                     continue;
                 }
-                const bool evaluable = std::all_of(filterPhysical.begin(), filterPhysical.end(),
-                                                   [&](const TString& col) { return indexMeta->Columns.contains(col); });
-                if (!evaluable) {
+                if (!costBasedSelection && !HoldsColumns(*indexMeta, filterPhysical)) {
                     continue;
                 }
             }
@@ -648,14 +803,15 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     size_t winnerIdx = 0;
     IPredicateRangeExtractor::TBuildResult chosen;
 
-    if (!costBasedSelection) {
+    // The ranges of the index named by VIEW are always built.
+    if (forcedIndexMeta || !costBasedSelection) {
         winnerIdx = order.front();
         chosen = std::move(*built[winnerIdx]);
     } else {
         // An index whose ranges the extractor builds shorter than matched is rejected; the main table is always accepted
         for (const size_t idx : order) {
             const auto& candidate = candidates[idx];
-            chosen = built[idx] ? std::move(*built[idx]) : extractor->BuildComputeNode(candidate.KeyColumns, ctx, typeCtx);
+            chosen = extractor->BuildComputeNode(candidate.KeyColumns, ctx, typeCtx);
             if (idx == 0 || (chosen.ComputeNode && chosen.UsedPrefixLen >= candidate.Match.UsedPrefixLen)) {
                 winnerIdx = idx;
                 break;
@@ -672,18 +828,70 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Selected non-covering index " << lookupIndexMeta->Name
                                      << " for a read of " << tablePath;
 
-        TOpRead::TRangeInfo rangeInfo{
-            .ComputeNode = lookupResult.ComputeNode,
-            .KeyColumns = lookupIndexMeta->KeyColumnNames,
-            .UsedPrefixLen = lookupResult.UsedPrefixLen,
-            .PointPrefixLen = lookupResult.PointPrefixLen,
-            .ExpectedMaxRanges = lookupResult.ExpectedMaxRanges ? TMaybe<size_t>(*lookupResult.ExpectedMaxRanges) : TMaybe<size_t>(),
-        };
-        if (GetStorageType(*lookupIndexMeta) == NYql::EStorageType::RowStorage) {
-            rangeInfo.LiteralRange = BuildLiteralRange(lookupResult, winner.KeyColumns, *schemeType, read->Pos, ctx);
+        // Only the index named by VIEW is read without ranges, when its key gives none.
+        std::optional<TOpRead::TRangeInfo> rangeInfo;
+        if (lookupResult.ComputeNode) {
+            rangeInfo = TOpRead::TRangeInfo{
+                .ComputeNode = lookupResult.ComputeNode,
+                .KeyColumns = lookupIndexMeta->KeyColumnNames,
+                .UsedPrefixLen = lookupResult.UsedPrefixLen,
+                .PointPrefixLen = lookupResult.PointPrefixLen,
+                .ExpectedMaxRanges = lookupResult.ExpectedMaxRanges ? TMaybe<size_t>(*lookupResult.ExpectedMaxRanges) : TMaybe<size_t>(),
+            };
+            rangeInfo->LiteralRange = BuildLiteralRange(lookupResult, winner.KeyColumns, *schemeType, read->Pos, ctx);
+        } else {
+            AddWholeIndexReadWarning(read->ForceIndex, read->Pos, ctx);
         }
 
-        const auto lookupReadColumns = BuildIndexReadColumns(mainMeta.KeyColumnNames, filterPhysical);
+        // The part of the predicate the ranges do not cover, or the whole predicate without ranges.
+        const auto residual = lookupResult.ComputeNode ? TExpression(lookupResult.PrunedLambda, &ctx, &props) : filter->GetFilterExpression();
+        const bool residualIsTrue = lookupResult.ComputeNode && IsPrunedToTrue(lookupResult.PrunedLambda);
+        // The ranges account for the selectivity of the predicate in the statistics of the read, the residual does not add it.
+        const bool partiallyPushedDown = lookupResult.ComputeNode != nullptr;
+
+        // Cost-based selection splits the residual: its conjuncts on the columns of the index filter the index rows
+        // before the lookup, the others filter the rows the lookup fetches. Rule-based selection applies the whole
+        // residual before the lookup when the index holds the filter columns, else after it.
+        TVector<TExpression> indexConjuncts;
+        TVector<TExpression> lookupConjuncts;
+        TVector<TString> indexFilterColumns;
+        if (!costBasedSelection) {
+            if (HoldsColumns(*lookupIndexMeta, filterPhysical)) {
+                indexFilterColumns = filterPhysical;
+                if (!residualIsTrue) {
+                    indexConjuncts.push_back(residual);
+                }
+            } else if (!residualIsTrue) {
+                lookupConjuncts.push_back(residual);
+            }
+        } else if (!residualIsTrue) {
+            THashSet<TString> seen;
+            for (auto& conjunct : residual.SplitConjunct()) {
+                TVector<TString> columns;
+                bool onIndex = true;
+                for (const auto id : conjunct.GetInputIUs(true, true)) {
+                    auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
+                    if (!read->GetColumns().Contains(id) || !lookupIndexMeta->Columns.contains(column)) {
+                        onIndex = false;
+                        break;
+                    }
+                    columns.push_back(std::move(column));
+                }
+                if (onIndex && !columns.empty()) {
+                    for (auto& column : columns) {
+                        if (seen.insert(column).second) {
+                            indexFilterColumns.push_back(std::move(column));
+                        }
+                    }
+                    indexConjuncts.push_back(std::move(conjunct));
+                } else {
+                    lookupConjuncts.push_back(std::move(conjunct));
+                }
+            }
+        }
+
+        const auto lookupReadColumns = BuildIndexReadColumns(mainMeta.KeyColumnNames, indexFilterColumns);
+
         TUnorderedIUs indexColumns;
         THashMap<TString, TInfoUnitId> indexIds;
         for (const auto& col : lookupReadColumns) {
@@ -696,15 +904,16 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                                                 BuildTableCallable(*lookupIndexMeta, read->Pos, ctx), nullptr, nullptr,
                                                 std::move(rangeInfo), std::nullopt, ESortDir::None, read->Props, read->Pos);
 
-        TSubstitutions substitutions;
-        for (const auto id : filter->GetFilterIUs(props)) {
-            substitutions.Add(id, indexIds.at(props.InfoUnitRegistry.Get(id).GetColumnName()));
-        }
-
         TIntrusivePtr<IOperator> indexFilter = std::move(indexRead);
-        if (!IsPrunedToTrue(lookupResult.PrunedLambda)) {
-            auto indexPredicate = TExpression(lookupResult.PrunedLambda, &ctx, &props).ApplyRenames(substitutions);
-            indexFilter = MakeIntrusive<TOpFilter>(std::move(indexFilter), filter->Pos, filter->Props, std::move(indexPredicate), true);
+        if (!indexConjuncts.empty()) {
+            TSubstitutions substitutions;
+            for (const auto id : filter->GetFilterIUs(props)) {
+                if (const auto it = indexIds.find(props.InfoUnitRegistry.Get(id).GetColumnName()); it != indexIds.end()) {
+                    substitutions.Add(id, it->second);
+                }
+            }
+            const auto indexPredicate = MakeConjunction(indexConjuncts).ApplyRenames(substitutions);
+            indexFilter = MakeIntrusive<TOpFilter>(std::move(indexFilter), filter->Pos, filter->Props, indexPredicate, partiallyPushedDown);
         }
 
         TOpTableLookup::TLookupKeys lookupKeys;
@@ -721,9 +930,16 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             lookup->SourceRead = TOpTableLookup::TSourceRead{
                 .Predicate = TExpression(originalLambda, &ctx, &props),
                 .PointPrefixes = std::move(pointPrefixes),
+                .ForceIndex = read->ForceIndex,
             };
         }
-        return lookup;
+
+        if (lookupConjuncts.empty()) {
+            return lookup;
+        }
+
+        return MakeIntrusive<TOpFilter>(std::move(lookup), filter->Pos, filter->Props, MakeConjunction(lookupConjuncts),
+                                        partiallyPushedDown);
     }
 
     if (!chosen.ComputeNode) {
@@ -739,8 +955,13 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Extracted ranges: " << KqpExprToPrettyString(*chosen.ComputeNode, ctx);
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Pruned lambda: " << KqpExprToPrettyString(*chosen.PrunedLambda, ctx);
 
-    if (!allPointPrefixes) {
-        addPointPrefix(chosenIndexMeta ? *chosenIndexMeta : mainMeta, chosen.PointPrefixLen, chosenKeyColumns);
+    // The prefix of the chosen table only. It is extracted, not predicted: the ranges of the read count the points over the
+    // whole key, while a lookup join limits the points of the prefix columns alone.
+    if (!allPointPrefixes && read->GetTableStorageType() == NYql::EStorageType::RowStorage) {
+        if (auto prefix = ExtractPointPrefix(chosen.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, chosenKeyColumns,
+                                             chosenIndexMeta ? *chosenIndexMeta : mainMeta, settings, rboCtx)) {
+            pointPrefixes.push_back(std::move(*prefix));
+        }
     }
 
     TOpRead::TRangeInfo rangeInfo{
@@ -752,25 +973,164 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         .PointPrefixes = std::move(pointPrefixes),
         .MainTable = mainMeta.Name,
     };
+
     const auto storageType = chosenIndexMeta ? GetStorageType(*chosenIndexMeta) : read->GetTableStorageType();
 
-    // Only the row storage read source takes a literal range.
-    if (storageType == NYql::EStorageType::RowStorage) {
-        rangeInfo.LiteralRange = BuildLiteralRange(chosen, chosenKeyColumns, *schemeType, read->Pos, ctx);
-        if (rangeInfo.LiteralRange) {
-            YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Literal range: " << KqpExprToPrettyString(*rangeInfo.LiteralRange, ctx);
-        }
+    // Only the row storage read source takes a literal range, but explain shows it for any storage.
+    rangeInfo.LiteralRange = BuildLiteralRange(chosen, chosenKeyColumns, *schemeType, read->Pos, ctx);
+    if (rangeInfo.LiteralRange) {
+        YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Literal range: " << KqpExprToPrettyString(*rangeInfo.LiteralRange, ctx);
     }
 
     const auto tableCallable = chosenIndexMeta ? BuildTableCallable(*chosenIndexMeta, read->Pos, ctx) : read->TableCallable;
     const auto sortDir = chosenIndexMeta ? ESortDir::None : read->SortDir;
+
     auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), storageType, tableCallable, read->OlapFilterLambda,
                                           read->Limit, std::move(rangeInfo), TExpression(originalLambda, &ctx, &props), sortDir, read->Props, read->Pos);
+    newRead->ForcePrimary = read->ForcePrimary;
+    newRead->ForceIndex = read->ForceIndex;
 
     // An always true filter would stand between the read and its consumers, e.g. an OLAP aggregate.
     if (IsPrunedToTrue(chosen.PrunedLambda)) {
         return newRead;
     }
+
     return MakeIntrusive<TOpFilter>(newRead, filter->Pos, filter->Props, TExpression(chosen.PrunedLambda, &ctx, &props), true);
+}
+
+bool TSelectIndexForTopSortRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    return input->Kind == EOperator::Sort && CastOperator<TOpSort>(input)->IsTopSort();
+}
+
+// As in the old optimizer (KqpTopSortSelectIndex), a top-N sort over a row table read without ranges reads the table
+// through an index whose key order matches the sort. Then the sorted read rules read the index in that order and stop
+// at the limit, instead of reading the whole table. A read with ranges has its index chosen by the range pushdown,
+// which takes the sort into account as well. A read of the index named by VIEW reads that index.
+TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
+    const auto sort = CastOperator<TOpSort>(input);
+    const auto direction = GetKeyReadDirection(sort->GetSortElements());
+    if (!direction) {
+        return input;
+    }
+
+    auto& kqpCtx = rboCtx.KqpCtx;
+    // As in the old optimizer, a scan query does not read an index in the reverse order.
+    if (kqpCtx.Config->IsAutoIndexSelectionDisabled() || (!*direction && kqpCtx.IsScanQuery())) {
+        return input;
+    }
+
+    // Follow the sort keys through the maps down to the read columns. The lowest map, if any, consumes the read.
+    TVector<TInfoUnitId> keys;
+    for (const auto& [column, order] : sort->GetSortElements().Items()) {
+        keys.push_back(column);
+    }
+
+    TIntrusivePtr<IOperator> lowestMap;
+    auto current = sort->GetInput();
+    while (current->Kind == EOperator::Map) {
+        if (current->Parents.size() != 1) {
+            return input;
+        }
+        const auto& mapElements = CastOperator<TOpMap>(current)->GetMapElements();
+        for (auto& key : keys) {
+            if (const auto* element = mapElements.Find(key)) {
+                if (!element->IsColumnAccess()) {
+                    return input;
+                }
+                key = element->GetColumnAccess();
+            }
+        }
+        lowestMap = current;
+        current = CastOperator<IUnaryOperator>(current)->GetInput();
+    }
+
+    if (current->Kind != EOperator::Source || current->Parents.size() != 1) {
+        return input;
+    }
+
+    const auto read = CastOperator<TOpRead>(current);
+    if (read->GetTableStorageType() != NYql::EStorageType::RowStorage || read->ForcePrimary || !read->ForceIndex.empty()
+        || read->RangeInfo || read->Limit || read->SortDir != ESortDir::None) {
+        return input;
+    }
+
+    const auto tablePath = TExprBase(read->GetTable()).Cast<TKqpTable>().Path().StringValue();
+    const auto mainMeta = FindTableMetadata(kqpCtx, tablePath);
+    if (!mainMeta || mainMeta->Kind != EKikimrTableKind::Datashard) {
+        return input;
+    }
+
+    TVector<TString> sortColumns;
+    for (const auto key : keys) {
+        if (!read->GetColumns().Contains(key)) {
+            return input;
+        }
+        sortColumns.push_back(props.InfoUnitRegistry.Get(key).GetColumnName());
+    }
+
+    // The main table already returns the rows in the order of the sort.
+    if (SortMatchesKeyOrder(sortColumns, mainMeta->KeyColumnNames, 0)) {
+        return input;
+    }
+
+    const auto index = FindIndexInSortOrder(*mainMeta, sortColumns, *read, kqpCtx, props.InfoUnitRegistry);
+    if (!index) {
+        return input;
+    }
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Selected index " << index->Name << " for the sort of a read of " << tablePath;
+
+    auto indexRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), NYql::EStorageType::RowStorage,
+                                            BuildTableCallable(*index, read->Pos, rboCtx.ExprCtx), nullptr, nullptr, std::nullopt,
+                                            std::nullopt, ESortDir::None, read->Props, read->Pos);
+    if (!lowestMap) {
+        return MakeIntrusive<TOpSort>(std::move(indexRead), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
+    }
+    lowestMap->SetChild(0, std::move(indexRead));
+
+    return MakeIntrusive<TOpSort>(sort->GetInput(), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
+}
+
+// A read redirected to the index has ranges, so a read without them is still on the main table.
+bool TExpandViewIndexReadRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    if (input->Kind != EOperator::Source) {
+        return false;
+    }
+    const auto read = CastOperator<TOpRead>(input);
+    return !read->ForceIndex.empty() && !read->RangeInfo;
+}
+
+// As in the old optimizer (KqpRewriteIndexRead), the read of the index named by VIEW reads the index table when it
+// covers the read, and otherwise reads the primary keys from the index and looks the rows up in the main table.
+TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
+    const auto read = CastOperator<TOpRead>(input);
+    auto& ctx = rboCtx.ExprCtx;
+    const auto tablePath = TExprBase(read->GetTable()).Cast<TKqpTable>().Path().StringValue();
+    const auto mainMeta = FindTableMetadata(rboCtx.KqpCtx, tablePath);
+    Y_ENSURE(mainMeta, "No metadata of the table " << tablePath);
+
+    const auto indexMeta = mainMeta->GetIndexMetadata(read->ForceIndex).first;
+    Y_ENSURE(indexMeta && FindTableMetadata(rboCtx.KqpCtx, indexMeta->Name), "No metadata of the index " << read->ForceIndex);
+
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Reading the whole index " << indexMeta->Name << " for a read of " << tablePath;
+    AddWholeIndexReadWarning(read->ForceIndex, read->Pos, ctx);
+
+    const auto indexTable = BuildTableCallable(*indexMeta, read->Pos, ctx);
+    if (IsCovering(*read, *indexMeta, props.InfoUnitRegistry)) {
+        return MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), NYql::EStorageType::RowStorage, indexTable, nullptr,
+                                      read->Limit, std::nullopt, std::nullopt, read->SortDir, read->Props, read->Pos,
+                                      read->RequireSortedRead);
+    }
+
+    TUnorderedIUs indexColumns;
+    TOpTableLookup::TLookupKeys lookupKeys;
+    for (const auto& column : mainMeta->KeyColumnNames) {
+        const auto id = props.InfoUnitRegistry.Add(TInfoUnit(read->Alias, column));
+        indexColumns.Add(id);
+        lookupKeys.Append(id, column);
+    }
+
+    auto indexRead = MakeIntrusive<TOpRead>(read->Alias, std::move(indexColumns), NYql::EStorageType::RowStorage, indexTable,
+                                            nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read->Props, read->Pos);
+    return MakeIntrusive<TOpTableLookup>(std::move(indexRead), read->Pos, read->GetTable(), read->GetColumns(), std::move(lookupKeys));
 }
 } // namespace NKikimr::NKqp

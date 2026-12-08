@@ -13,6 +13,7 @@
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/columnshard/blob_cache.h>
+#include <ydb/core/tx/columnshard/blobs_action/counters/storage.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/general_cache/service/service.h>
@@ -176,7 +177,7 @@ struct TStartupCachePolicy {
     using TAddress = ui64;
     using TObject = ui64;
     using TSourceId = ui64;
-    enum class EConsumer { Undefined };
+    using EConsumer = NOlap::NBlobOperations::EConsumer;
 
     struct TSizeCalcer {
         size_t operator()(ui64 bytes) const { return bytes; }
@@ -926,6 +927,7 @@ Y_UNIT_TEST(GroupedMemoryLimiter_ConfigCS) {
     auto compactionCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Comp_0")->GetSubgroup("stage", "general");
     auto scanCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Scan_0")->GetSubgroup("stage", "general");
     auto dedupCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Dedu_0")->GetSubgroup("stage", "general");
+    auto dedupBackgroundCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Dedu_1")->GetSubgroup("stage", "general");
 
     InitRoot(server, sender);
 
@@ -934,14 +936,15 @@ Y_UNIT_TEST(GroupedMemoryLimiter_ConfigCS) {
         const auto issued = [&](const TString& kind) {
             return server->MemoryControllerCounters->GetCounter("Consumer/" + kind + "/Limit")->Val();
         };
-        const auto check = [&](const auto& counters, const TString& kind, ui64 multiplier) {
-            const auto limit = issued(kind) * multiplier;
+        const auto check = [&](const auto& counters, const TString& kind, ui64 multiplier, ui64 buckets = 1) {
+            const auto limit = issued(kind) * multiplier / buckets;
             UNIT_ASSERT_DOUBLES_EQUAL(counters->GetCounter("Value/Limit/Soft/Bytes")->Val(),
                 limit * OlapLimits::GroupedMemoryLimiterSoftLimitCoefficient, 1_KB);
             UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Value/Limit/Hard/Bytes")->Val(), limit);
         };
         check(scanCounters, "ColumnTablesScanGroupedMemory", NOlap::NGroupedMemoryManager::TScanMemoryLimiterPolicy::HardLimitMultiplier);
-        check(dedupCounters, "ColumnTablesDeduplicationGroupedMemory", NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterPolicy::HardLimitMultiplier);
+        check(dedupCounters, "ColumnTablesDeduplicationGroupedMemory", NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterPolicy::HardLimitMultiplier, 2);
+        check(dedupBackgroundCounters, "ColumnTablesDeduplicationGroupedMemory", NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterPolicy::HardLimitMultiplier, 2);
         check(compactionCounters, "ColumnTablesCompGroupedMemory", NOlap::NGroupedMemoryManager::TCompMemoryLimiterPolicy::HardLimitMultiplier);
         // The configured Comp hard ceiling alone is 144% of Hard. Actual grants
         // must be smaller and collectively fit, also after a runtime decrease.

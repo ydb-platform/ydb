@@ -503,6 +503,48 @@ void TSysViewProcessor::Handle(TEvSysView::TEvSendDbLabeledCountersRequest::TPtr
         }
     }
 
+    auto& currentGroups = NodeLabeledGroups[nodeId];
+    TLabeledGroups previousGroups;
+    previousGroups.swap(currentGroups);
+    for (const auto& [service, counters] : state.Simple) {
+        for (const auto& group : counters.Proto().GetLabeledCounters()) {
+            currentGroups[service].insert(group.GetAggregatedPerTablets().GetGroup());
+        }
+    }
+
+    for (auto& [service, removedGroups] : previousGroups) {
+        if (const auto current = currentGroups.find(service); current != currentGroups.end()) {
+            for (const auto& group : current->second) {
+                removedGroups.erase(group);
+            }
+        }
+        if (removedGroups.empty()) {
+            continue;
+        }
+        for (const auto& [otherNode, otherGroups] : NodeLabeledGroups) {
+            if (otherNode == nodeId) {
+                continue;
+            }
+            if (const auto other = otherGroups.find(service); other != otherGroups.end()) {
+                for (auto it = removedGroups.begin(); it != removedGroups.end();) {
+                    if (other->second.contains(*it)) {
+                        removedGroups.erase(it++);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        if (!removedGroups.empty()) {
+            if (auto aggregated = AggregatedLabeledState.find(service); aggregated != AggregatedLabeledState.end()) {
+                aggregated->second.RemoveLabeledCounters(removedGroups);
+            }
+        }
+    }
+    if (currentGroups.empty()) {
+        NodeLabeledGroups.erase(nodeId);
+    }
+
     YDB_LOG_DEBUG("Handle TEvSysView::TEvSendDbLabeledCountersRequest: applying labeled counters from node",
         {"tabletId", TabletID()},
         {"nodeId", nodeId},

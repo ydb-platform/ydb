@@ -3959,6 +3959,14 @@ TNodeResult BuildBuiltinFunc(
         }
     }
 
+    // Choose the TestBit implementation by language version unless TestBitStringSemantics overrides it.
+    if (ns == "core" && name == "TestBit") {
+        const TStringBuf defaultImplementation = ctx.Settings.LangVer >= NYql::NFeature::TestBit.MinLangVer
+                                                     ? "TestBitNew"
+                                                     : "TestBitLegacy";
+        name = ctx.Scoped->TestBitImplementation.GetOrElse(defaultImplementation);
+    }
+
     TString lowerName = to_lower(name);
 
     TString moduleResource;
@@ -4402,6 +4410,10 @@ TNodeResult BuildBuiltinFunc(
                 };
 
                 return Wrap(BuildYqlWindow(pos, std::move(wargs)));
+            }
+
+            if (isYqlSelect && IsIn({"sessionwindow", "sessionstart", "sessionstate"}, normalizedName)) {
+                return UnsupportedYqlSelect(ctx, funcInfo.CanonicalSqlName);
             }
 
             if (isYqlSelect && normalizedName == "grouping") {

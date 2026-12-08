@@ -6,6 +6,8 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 class TAllocateMemoryStep: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const TSpecialReadContext*) const override;
+
 private:
     using TBase = IFetchingStep;
 
@@ -90,7 +92,7 @@ public:
             return;
         }
         for (auto&& i : ids.GetColumnIds()) {
-            AFL_VERIFY(Control[i].emplace(memType).second);
+            YDB_LOG_VERIFY(Control[i].emplace(memType).second);
         }
         Packs.emplace_back(ids, memType);
     }
@@ -115,6 +117,10 @@ public:
 };
 
 class TAssemblerStep: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NColumnShard::TAssembleStepDetails{ .Columns = ResolveStatisticsColumns(Columns->GetColumnIds(), context) };
+    }
+
 private:
     using TBase = IFetchingStep;
     YDB_READONLY_DEF(std::shared_ptr<TColumnsSet>, Columns);
@@ -134,8 +140,8 @@ public:
         : TBase("ASSEMBLER" + (specName ? "::" + specName : ""))
         , Columns(columns)
     {
-        AFL_VERIFY(Columns);
-        AFL_VERIFY(Columns->GetColumnsCount());
+        YDB_LOG_VERIFY(Columns);
+        YDB_LOG_VERIFY(Columns->GetColumnsCount());
     }
 };
 
@@ -153,6 +159,10 @@ public:
 };
 
 class TOptionalAssemblerStep: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NColumnShard::TAssembleStepDetails{ .Columns = ResolveStatisticsColumns(Columns->GetColumnIds(), context) };
+    }
+
 private:
     using TBase = IFetchingStep;
     YDB_READONLY_DEF(std::shared_ptr<TColumnsSet>, Columns);
@@ -170,12 +180,16 @@ public:
         : TBase("OPTIONAL_ASSEMBLER" + (specName ? "::" + specName : ""))
         , Columns(columns)
     {
-        AFL_VERIFY(Columns);
-        AFL_VERIFY(Columns->GetColumnsCount());
+        YDB_LOG_VERIFY(Columns);
+        YDB_LOG_VERIFY(Columns->GetColumnsCount());
     }
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
+    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
+        return NColumnShard::TFetchColumnsStepDetails{ .Columns = ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
+    }
+
 private:
     using TBase = IFetchingStep;
     YDB_READONLY_DEF(TColumnsSetIds, Columns);
@@ -196,7 +210,7 @@ public:
         : TBase("FETCHING_COLUMNS")
         , Columns(columns)
     {
-        AFL_VERIFY(Columns.GetColumnsCount());
+        YDB_LOG_VERIFY(Columns.GetColumnsCount());
     }
 };
 

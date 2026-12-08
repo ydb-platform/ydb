@@ -2,6 +2,8 @@
 #include "sql_select_yql.h"
 #include "sql_values.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/core/langver/feature.gen.h>
 
 #include <util/string/join.h>

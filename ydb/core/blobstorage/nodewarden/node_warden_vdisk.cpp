@@ -255,6 +255,9 @@ namespace NKikimr::NStorage {
                 if (Cfg->DDiskConfig->HasDevNullMode()) {
                     ddiskConfig.DevNullMode = Cfg->DDiskConfig->GetDevNullMode();
                 }
+                if (const auto periodMs = Cfg->DDiskConfig->GetHealthReportPeriodMilliseconds()) {
+                    ddiskConfig.HealthReportPeriod = TDuration::MilliSeconds(periodMs);
+                }
             }
             if (Cfg->PBufferConfig) {
                 if (Cfg->PBufferConfig->HasInitChunks()) {
@@ -267,10 +270,26 @@ namespace NKikimr::NStorage {
                     pbufferFormat.MaxInMemoryCache = Cfg->PBufferConfig->GetMaxInMemoryCache();
                 }
                 if (Cfg->PBufferConfig->HasMaxChunkRestoreInflight()) {
-                    pbufferFormat.MaxChunkRestoreInflight = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    auto newValue = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("MaxChunkRestoreInflight value should be positive, using default",
+                            {"marker", "NW126"},
+                            {"MaxChunkRestoreInflight", newValue},
+                            {"Default", pbufferFormat.MaxChunkRestoreInflight});
+                    } else {
+                        pbufferFormat.MaxChunkRestoreInflight = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasUpdateFreeSpaceInfoMilliseconds()) {
-                    pbufferFormat.UpdateFreeSpaceInfoMilliseconds = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    auto newValue = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("UpdateFreeSpaceInfoMilliseconds value should be positive, using default",
+                            {"marker", "NW127"},
+                            {"UpdateFreeSpaceInfoMilliseconds", newValue},
+                            {"Default", pbufferFormat.UpdateFreeSpaceInfoMilliseconds});
+                    } else {
+                        pbufferFormat.UpdateFreeSpaceInfoMilliseconds = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasPerTabletStorageLimit()) {
                     pbufferFormat.PerTabletStorageLimit = Cfg->PBufferConfig->GetPerTabletStorageLimit();
@@ -402,6 +421,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->VolatilePhantomFlagStorageBlobSizeLimit = VolatilePhantomFlagStorageBlobSizeLimitBytes;
             vdiskConfig->EnableChecksumReadValidationOnVDisk = EnableChecksumReadValidationOnVDisk;
             vdiskConfig->EnableChecksumWriteValidationOnVDisk = EnableChecksumWriteValidationOnVDisk;
+            vdiskConfig->EnableVDiskSectorPreparation = EnableVDiskSectorPreparation;
             vdiskConfig->EnableChunkKeeper = EnableChunkKeeper;
             vdiskConfig->SpaceReportPeriodSeconds = SpaceReportPeriodSeconds;
 

@@ -96,7 +96,7 @@ private:
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
     const ui64 NextUniqueId_;
     TVector<TDataProviderInitializer> DataProvidersInit_;
-    TLangVersion LangVer_ = UnknownLangVersion;
+    TMaybe<TLangVersion> LangVer_;
     TLangVersion MaxLangVer_ = UnknownLangVersion;
     bool VolatileResults_ = false;
     TUserDataTable UserDataTable_;
@@ -273,6 +273,13 @@ public:
 
     TMaybe<TString> GetStatistics(bool totalOnly = false, THashMap<TString, TStringBuf> extraYsons = {});
 
+    void SetFlexibleStatsOutput(IOutputStream* output, NYson::EYsonFormat format = NYson::EYsonFormat::Binary) {
+        FlexibleStatsOutput_ = output;
+        FlexibleStatsOutputFormat_ = format;
+    }
+
+    void SaveFlexibleStats() const;
+
     TMaybe<TString> GetDiscoveredData();
 
     TMaybe<TString> GetLineage();
@@ -331,10 +338,7 @@ public:
         OperationOptions_.QueryName = name;
     }
 
-    void SetOperationAttrsYson(const TString& attrs) {
-        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
-        OperationOptions_.AttrsYson = attrs;
-    }
+    void SetOperationAttrsYson(const TString& attrs);
 
     void SetParametersYson(const TString& parameters);
 
@@ -509,6 +513,8 @@ private:
 
     IOutputStream* ExprStream_ = nullptr;
     IOutputStream* PlanStream_ = nullptr;
+    IOutputStream* FlexibleStatsOutput_ = nullptr;
+    NYson::EYsonFormat FlexibleStatsOutputFormat_ = NYson::EYsonFormat::Binary;
     TOperationProgressWriter ProgressWriter_ = [](const TOperationProgress&) {};
     TString ExtractedQueryParametersMetadataYson_;
     const bool EnableRangeComputeFor_;

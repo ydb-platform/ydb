@@ -37,18 +37,7 @@ IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     const TInputs& groupInputs,
     const TVector<ui32>& lhsIndexes,
     const TVector<ui32>& rhsIndexes,
-    const TExprNode& setItem,
     TVector<std::pair<TString, TString>>& implicitUsing,
-    TExtContext& ctx);
-
-bool ValidateYqlWithoutSetting(TExprNode& setting, TExprContext& ctx);
-
-bool IsYqlWithoutItem(TStringBuf itemName, const TExprNode& without, bool isJoin);
-
-IGraphTransformer::TStatus ApplyYqlWithoutToStar(
-    const TExprNode& setItem,
-    const TInputs& inputs,
-    TVector<const TItemExprType*>& items,
     TExtContext& ctx);
 
 IGraphTransformer::TStatus InferYqlInferUnionType(
@@ -81,6 +70,14 @@ IGraphTransformer::TStatus ValidateYqlWarnShadow(
 IGraphTransformer::TStatus YqlColumnOrTypeWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
+TExprNode::TPtr BuildYqlColumnOrAccessRef(
+    const TExprNode::TPtr& node,
+    const THashSet<TString>& possibleAliases,
+    TExprContext& ctx);
+
+IGraphTransformer::TStatus YqlColumnRefOrAccessWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+
 IGraphTransformer::TStatus FinalizeYqlColumnRefs(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
@@ -103,6 +100,11 @@ TExprNode::TPtr RebuildLambdaYqlWin(
     const TExprNode::TPtr& row,
     const TExprNode* windows,
     TExprContext& ctx);
+
+bool ValidateYqlAggregationFactoryArity(const TExprNode& input, size_t extractorCount, TExtContext& ctx);
+
+TExprNode::TPtr ExpandYqlAggregationTraits(
+    const TExprNode::TPtr& input, ui32 argumentsOffset, TExtContext& ctx);
 
 IGraphTransformer::TStatus YqlAggFactoryWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);

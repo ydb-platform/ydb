@@ -7,7 +7,7 @@
 #include <ydb/library/yql/dq/common/dq_serialized_batch.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
-#include <ydb/core/kqp/common/result_set_format/kqp_result_set_format_settings.h>
+#include <ydb/core/kqp/common/result_set_format/settings/settings.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -33,7 +33,7 @@ private:
     struct TSelfHosted {
         NMiniKQL::TScopedAlloc Alloc{__LOCATION__};
         NMiniKQL::TTypeEnvironment TypeEnv;
-        NMiniKQL::TMemoryUsageInfo MemInfo;
+        NMiniKQL::TMemoryUsageHolder MemInfo;
         NMiniKQL::THolderFactory HolderFactory;
 
         TSelfHosted();

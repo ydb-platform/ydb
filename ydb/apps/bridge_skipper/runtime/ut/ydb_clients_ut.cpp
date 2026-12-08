@@ -1,10 +1,13 @@
 #include <ydb/apps/bridge_skipper/runtime/ydb_clients.h>
+#include <ydb/apps/bridge_skipper/http/http.h>
 
 #include <ydb/public/api/grpc/draft/ydb_bridge_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_monitoring_v1.grpc.pb.h>
+#include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_config_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/api/protos/draft/ydb_bridge.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -63,6 +66,9 @@ struct TWireCapture {
     Ydb::Bridge::GetClusterStateRequest State;
     Ydb::Monitoring::SelfCheckRequest SelfCheck;
     Ydb::Bridge::UpdateClusterStateRequest Update;
+    Ydb::Bridge::ListDatabaseSynchronizationRequest DatabaseStorage;
+    Ydb::Cms::ListDatabasesRequest DatabaseList;
+    Ydb::Cms::GetDatabaseStatusRequest DatabaseOwner;
     Ydb::Config::FetchConfigRequest Config;
     Ydb::Discovery::ListEndpointsRequest Discovery;
     std::chrono::system_clock::time_point Deadline;
@@ -74,6 +80,7 @@ struct TWireCapture {
 class TWireService final
     : public Ydb::Bridge::V1::BridgeService::Service
     , public Ydb::Monitoring::V1::MonitoringService::Service
+    , public Ydb::Cms::V1::CmsService::Service
     , public Ydb::Config::V1::ConfigService::Service
     , public Ydb::Discovery::V1::DiscoveryService::Service
 {
@@ -81,8 +88,11 @@ public:
     // Answers the next call with this operation status, then SUCCESS again.
     Ydb::StatusIds::StatusCode NextStatus = Ydb::StatusIds::SUCCESS;
     std::atomic<bool> HangSelfCheck{false};
+    std::atomic<bool> SelfCheckEntered{false};
+    bool EchoSelfCheckToken = false;
     std::atomic<bool> HangDiscovery{false};
     bool DedicatedStorage = false;
+    bool IncludeHotStandby = false;
     std::optional<ui16> IpEndpointPort;
 
     grpc::Status FetchConfig(grpc::ServerContext* context, const Ydb::Config::FetchConfigRequest* request,
@@ -136,16 +146,47 @@ public:
             endpoint->set_bridge_pile_name("a");
             endpoint->add_ip_v4("127.0.0.1");
         }
-        auto* operation = response->mutable_operation();
-        operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
-        operation->mutable_result()->PackFrom(result);
-        return grpc::Status::OK;
+        return ReplySuccess(response->mutable_operation(), result);
     }
 
     TWireCapture ReadCapture() {
         std::lock_guard lock(Mutex);
         return Capture;
+    }
+
+    grpc::Status ListDatabaseSynchronization(grpc::ServerContext* context,
+        const Ydb::Bridge::ListDatabaseSynchronizationRequest* request,
+        Ydb::Bridge::ListDatabaseSynchronizationResponse* response) override
+    {
+        std::lock_guard lock(Mutex);
+        Capture.DatabaseStorage = *request;
+        CaptureContext(*context);
+        Ydb::Bridge::ListDatabaseSynchronizationResult result;
+        result.set_cluster_state_generation(42);
+        return ReplySuccess(response->mutable_operation(), result);
+    }
+
+    grpc::Status ListDatabases(grpc::ServerContext* context, const Ydb::Cms::ListDatabasesRequest* request,
+        Ydb::Cms::ListDatabasesResponse* response) override
+    {
+        std::lock_guard lock(Mutex);
+        Capture.DatabaseList = *request;
+        CaptureContext(*context);
+        Ydb::Cms::ListDatabasesResult result;
+        result.add_paths("/Root/tenant");
+        return ReplySuccess(response->mutable_operation(), result);
+    }
+
+    grpc::Status GetDatabaseStatus(grpc::ServerContext* context, const Ydb::Cms::GetDatabaseStatusRequest* request,
+        Ydb::Cms::GetDatabaseStatusResponse* response) override
+    {
+        std::lock_guard lock(Mutex);
+        Capture.DatabaseOwner = *request;
+        CaptureContext(*context);
+        Ydb::Cms::GetDatabaseStatusResult result;
+        result.set_path(request->path());
+        result.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+        return ReplySuccess(response->mutable_operation(), result);
     }
 
     grpc::Status GetClusterState(
@@ -168,6 +209,11 @@ public:
         auto* b = result.add_pile_states();
         b->set_pile_name("b");
         b->set_state(Ydb::Bridge::PileState::SYNCHRONIZED);
+        if (IncludeHotStandby) {
+            auto* standby = result.add_pile_states();
+            standby->set_pile_name("standby");
+            standby->set_state(Ydb::Bridge::PileState::HOT_STANDBY);
+        }
         if (request->include_pile_connectivity()) {
             auto* report = result.mutable_pile_connectivity();
             report->set_generation(42);
@@ -187,12 +233,17 @@ public:
         Ydb::Monitoring::SelfCheckResponse* response) override
     {
         Ydb::StatusIds::StatusCode status;
+        TString echoedToken;
         {
             std::lock_guard lock(Mutex);
             Capture.SelfCheck = *request;
             CaptureContext(*context);
+            if (EchoSelfCheckToken) {
+                echoedToken = Capture.AuthTicket;
+            }
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
+        SelfCheckEntered = true;
         while (HangSelfCheck && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -206,6 +257,9 @@ public:
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
         operation->set_status(status);
+        if (!echoedToken.empty()) {
+            operation->add_issues()->set_message("rejected credential " + std::string(echoedToken.data(), echoedToken.size()));
+        }
         operation->mutable_result()->PackFrom(result);
         return grpc::Status::OK;
     }
@@ -230,6 +284,14 @@ public:
     }
 
 private:
+    template<class TResult>
+    static grpc::Status ReplySuccess(Ydb::Operations::Operation* operation, const TResult& result) {
+        operation->set_ready(true);
+        operation->set_status(Ydb::StatusIds::SUCCESS);
+        operation->mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+
     void CaptureContext(const grpc::ServerContext& context) {
         Capture.Deadline = context.deadline();
         const auto& metadata = context.client_metadata();
@@ -255,6 +317,7 @@ std::unique_ptr<grpc::Server> StartWireServer(TWireService& service, TString& en
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
     builder.RegisterService(static_cast<Ydb::Bridge::V1::BridgeService::Service*>(&service));
     builder.RegisterService(static_cast<Ydb::Monitoring::V1::MonitoringService::Service*>(&service));
+    builder.RegisterService(static_cast<Ydb::Cms::V1::CmsService::Service*>(&service));
     builder.RegisterService(static_cast<Ydb::Config::V1::ConfigService::Service*>(&service));
     builder.RegisterService(static_cast<Ydb::Discovery::V1::DiscoveryService::Service*>(&service));
     auto server = builder.BuildAndStart();
@@ -597,6 +660,91 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         }
     }
 
+    Y_UNIT_TEST(DatabaseSynchronizationMatchesViewerPrecedence) {
+        using NYdb::NBridge::TDatabaseSynchronization;
+        using NYdb::NBridge::TListDatabaseSynchronizationResult;
+        const std::vector<std::pair<NYdb::NBridge::TGroupSyncCounts, ESynchronizationStatus>> cases = {
+            {{}, ESynchronizationStatus::NotRequired}, {{.Required = 2, .Synced = 2}, ESynchronizationStatus::Synced},
+            {{.Required = 3, .Syncing = 1, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Syncing},
+            {{.Required = 2, .Pending = 1, .Unknown = 1}, ESynchronizationStatus::Unknown}, {{.Required = 1, .Pending = 1}, ESynchronizationStatus::Pending}
+        };
+        for (const auto& [counts, expected] : cases) {
+            TDatabaseSynchronization row;
+            row.DatabasePath = "/Root/db";
+            row.PileName = "a";
+            row.StorageMode = NYdb::NBridge::EStorageMode::Bridged;
+            row.Groups = counts;
+            const auto result = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {row}),
+                Rpc(EYdbMethod::DatabaseStorage), TRedactor(TLoadedCredentials{}));
+            UNIT_ASSERT(result.Storage);
+            UNIT_ASSERT(result.Storage->Owners.at("/Root/db").at(TString("a")).Sync == expected);
+        }
+    }
+
+    Y_UNIT_TEST(DatabaseStorageDecodeKeepsPlacementAndAttribution) {
+        using NYdb::NBridge::TDatabaseSynchronization;
+        using NYdb::NBridge::TListDatabaseSynchronizationResult;
+        auto row = [](std::optional<std::string> path, std::optional<std::string> pile, NYdb::NBridge::EStorageMode mode) {
+            TDatabaseSynchronization result;
+            result.DatabasePath = std::move(path);
+            result.PileName = std::move(pile);
+            result.StorageMode = mode;
+            return result;
+        };
+        const TRedactor redactor(TLoadedCredentials{});
+        const auto decoded = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
+            row("/Root/ordinary", std::nullopt, NYdb::NBridge::EStorageMode::Ordinary),
+            row("/Root/ordinary", "", NYdb::NBridge::EStorageMode::Ordinary),
+            row("/Root/mixed", "a", NYdb::NBridge::EStorageMode::Mixed),
+            row("/Root/unspecified", "a", NYdb::NBridge::EStorageMode::Unspecified),
+            row(std::nullopt, "a", NYdb::NBridge::EStorageMode::Bridged),
+            row("", "a", NYdb::NBridge::EStorageMode::Bridged),
+        }), Rpc(EYdbMethod::DatabaseStorage), redactor);
+        UNIT_ASSERT(decoded.Rpc.Success);
+        UNIT_ASSERT(decoded.Storage);
+        UNIT_ASSERT(decoded.Storage->Unattributed);
+        const auto& owners = decoded.Storage->Owners;
+        UNIT_ASSERT_VALUES_EQUAL(owners.size(), 3);
+        // Unknown placement and the unnamed pile are distinct copies.
+        const auto& ordinary = owners.at("/Root/ordinary");
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.size(), 2);
+        UNIT_ASSERT(ordinary.at(std::nullopt).Mode == EStorageMode::Ordinary);
+        UNIT_ASSERT(ordinary.at(TString()).Mode == EStorageMode::Ordinary);
+        UNIT_ASSERT(owners.at("/Root/mixed").at(TString("a")).Mode == EStorageMode::Mixed);
+        UNIT_ASSERT(owners.at("/Root/unspecified").at(TString("a")).Mode == EStorageMode::Unspecified);
+
+        const auto duplicate = DecodeDatabaseStorage(TListDatabaseSynchronizationResult(Status(), {
+            row("/Root/db", "a", NYdb::NBridge::EStorageMode::Bridged),
+            row("/Root/db", "a", NYdb::NBridge::EStorageMode::Bridged),
+        }), Rpc(EYdbMethod::DatabaseStorage), redactor);
+        UNIT_ASSERT(!duplicate.Rpc.Success);
+        UNIT_ASSERT_VALUES_EQUAL(duplicate.Rpc.Status, "AMBIGUOUS_DATABASE_STORAGE");
+        UNIT_ASSERT(!duplicate.Storage);
+    }
+
+    Y_UNIT_TEST(DatabaseOwnerResolvesServerlessSharedDatabase) {
+        const TRedactor redactor(TLoadedCredentials{});
+        auto decode = [&](const TString& path, bool serverless, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            Ydb::Cms::GetDatabaseStatusResult proto;
+            proto.set_path(path);
+            if (serverless) {
+                proto.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+            } else {
+                proto.mutable_required_resources();
+            }
+            return DecodeDatabaseOwner(NYdb::NCms::TGetDatabaseStatusResult(Status(status), proto),
+                Rpc(EYdbMethod::DatabaseOwner), redactor, "/Root/db");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/db", false).Owner, "/Root/db");
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/db", true).Owner, "/Root/shared");
+        // A reply for another path cannot attribute storage to the requested database.
+        UNIT_ASSERT_VALUES_EQUAL(decode("/Root/other", true).Owner, "");
+        const auto failed = decode("/Root/db", false, NYdb::EStatus::UNAUTHORIZED);
+        UNIT_ASSERT(!failed.Rpc.Success);
+        UNIT_ASSERT_VALUES_EQUAL(failed.Owner, "");
+        UNIT_ASSERT_VALUES_EQUAL(failed.Database, "/Root/db");
+    }
+
     Y_UNIT_TEST(DecodeStatePreservesMetadataTimesAndAbsentConnectivity) {
         const auto result = DecodeStateResult(State(), Rpc(), TRedactor(TLoadedCredentials{}));
         UNIT_ASSERT(result.Rpc.Success);
@@ -614,6 +762,28 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Kind, "REMOVE");
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Error, "retry");
         UNIT_ASSERT(!result.Connectivity);
+    }
+
+    Y_UNIT_TEST(WireStateWithHotStandbyPreservesClusterView) {
+        TWireService service;
+        service.IncludeHotStandby = true;
+        TString endpoint;
+        auto server = StartWireServer(service, endpoint);
+        const auto config = ParseConfig("cluster_id: test\nendpoints: {a: ['" + endpoint + "']}\n");
+        auto clients = CreateYdbClients(config, TLoadedCredentials{});
+        const auto result = Await<TStateResult>([&](auto completed) {
+            clients->GetState({endpoint, "a", 1}, EYdbMethod::PlainState, std::move(completed));
+        });
+        clients->Stop();
+        UNIT_ASSERT_C(result.Rpc.Success, result.Rpc.Status);
+        UNIT_ASSERT_C(result.View, result.Error);
+        UNIT_ASSERT(result.Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result.View->Generation, 42);
+        UNIT_ASSERT_VALUES_EQUAL(result.View->Piles.size(), 3);
+        UNIT_ASSERT(result.View->Piles.at("a") == EPileState::Primary);
+        UNIT_ASSERT(result.View->Piles.at("b") == EPileState::Synchronized);
+        UNIT_ASSERT(result.View->Piles.at("standby")
+            == static_cast<EPileState>(Ydb::Bridge::PileState::HOT_STANDBY));
     }
 
     Y_UNIT_TEST(DecodeRejectsDuplicatesUnknownEnumsAndInvalidViewsBeforeMaps) {
@@ -763,6 +933,50 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(result.Rpc.Issues.Contains("[REDACTED]"));
     }
 
+    Y_UNIT_TEST(DatabaseReadsUsePinnedBridgeAndCmsMethodsWithDeadlines) {
+        TWireService service;
+        TString endpoint;
+        auto server = StartWireServer(service, endpoint);
+        UNIT_ASSERT(server);
+        const auto config = ParseConfig("cluster_id: test\nendpoints: {a: ['" + endpoint + "']}\n"
+            "timing: {read_timeout_seconds: 3, evidence_ttl_seconds: 30}\n");
+        auto clients = CreateYdbClients(config, TLoadedCredentials{});
+        auto read = [&](EYdbMethod method, TString database = {}) {
+            const auto started = std::chrono::system_clock::now();
+            auto result = Await<TDatabaseResult>([&](auto completed) {
+                clients->ReadDatabases({endpoint, "a", 1}, method, std::move(database), std::move(completed));
+            });
+            UNIT_ASSERT_C(result.Rpc.Success, result.Rpc.Status);
+            UNIT_ASSERT(result.Rpc.Method == method);
+            AssertDeadline(service.ReadCapture(), started, TDuration::Seconds(5));
+            return result;
+        };
+
+        for (const auto method : {EYdbMethod::DatabaseStorage, EYdbMethod::DatabaseRecheck}) {
+            const auto result = read(method);
+            UNIT_ASSERT(result.Storage);
+            UNIT_ASSERT_VALUES_EQUAL(result.Storage->Generation, 42u);
+            const auto request = service.ReadCapture().DatabaseStorage;
+            UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 3);
+            UNIT_ASSERT(!request.has_database_path() && !request.has_pile_name());
+            UNIT_ASSERT(!request.has_storage_mode() && !request.only_incomplete());
+        }
+        for (const auto method : {EYdbMethod::DatabaseList, EYdbMethod::DatabaseListRecheck}) {
+            const auto list = read(method);
+            UNIT_ASSERT_VALUES_EQUAL(list.Paths.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(list.Paths.front(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().DatabaseList.operation_params().operation_timeout().seconds(), 3);
+        }
+        for (const auto method : {EYdbMethod::DatabaseOwner, EYdbMethod::DatabaseOwnerRecheck}) {
+            const auto owner = read(method, "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(owner.Owner, "/Root/shared");
+            const auto request = service.ReadCapture().DatabaseOwner;
+            UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 3);
+        }
+        clients->Stop();
+    }
+
     Y_UNIT_TEST(WireSettingsAndOwnedRepliesUsePinnedClients) {
         TWireService service;
         TString endpoint;
@@ -870,6 +1084,86 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(next.Reply);
         clients->Stop();
         clients.reset();
+    }
+
+    Y_UNIT_TEST(DelayedReplyRedactsItsTokenAfterTwoRotationsInDiagnosticsAndLogs) {
+        TWireService service;
+        TString endpoint;
+        auto server = StartWireServer(service, endpoint);
+        UNIT_ASSERT(server);
+        TTempFileHandle token;
+        TFileOutput(token.Name()).Write("startup-secret-token\n");
+        const auto config = ParseConfig("cluster_id: test\nendpoints: {a: ['" + endpoint + "']}\n"
+            "auth: {token_file: '" + token.Name() + "'}\n"
+            "timing: {selfcheck_operation_timeout_seconds: 3}\n");
+        auto clients = CreateYdbClients(config, LoadCredentials(config));
+        const TPlan plan{42, {{"a", EPileState::Primary}, {"b", EPileState::Disconnected}}, endpoint};
+        const auto rotate = [&](TStringBuf value) {
+            TFileOutput(token.Name()).Write(value);
+            const auto result = Await<TUpdateResult>([&](auto completed) {
+                clients->Update({endpoint, "a", 1}, plan, {TMonotonic::Max()}, std::move(completed));
+            });
+            UNIT_ASSERT(result.Rpc.Success);
+        };
+        rotate("intermediate-secret-token\n");
+        service.EchoSelfCheckToken = true;
+        service.NextStatus = Ydb::StatusIds::BAD_REQUEST;
+        service.HangSelfCheck = true;
+        auto promise = NThreading::NewPromise<TSelfCheckResult>();
+        auto future = promise.GetFuture();
+        clients->SelfCheck({endpoint, "a", 2}, [promise](auto result) mutable {
+            promise.SetValue(std::move(result));
+        });
+        for (unsigned n = 0; n < 100 && !service.SelfCheckEntered; ++n) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        UNIT_ASSERT(service.SelfCheckEntered);
+        UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "intermediate-secret-token");
+        rotate("final-secret-token\n");
+        UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "final-secret-token");
+        service.HangSelfCheck = false;
+        UNIT_ASSERT(future.Wait(TDuration::Seconds(5)));
+        const auto delayed = future.GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(delayed.Rpc.Status, "BAD_REQUEST");
+        UNIT_ASSERT(!delayed.Rpc.Issues.Contains("intermediate-secret-token"));
+        UNIT_ASSERT(delayed.Rpc.Issues.Contains("[REDACTED]"));
+
+        // The endpoint error and rpc_result log expose the decoded issue text.
+        // Exercise the same public HTTP renderers used by the running process.
+        TSkipperSnapshot snapshot;
+        TEndpointSnapshot failed;
+        failed.Uri = endpoint;
+        failed.Pile = "a";
+        failed.LastError = delayed.Rpc.Status + ": " + delayed.Rpc.Issues;
+        snapshot.Endpoints.push_back(std::move(failed));
+        snapshot.Diagnostics = std::make_shared<TDiagnosticStore>("rotation", "debug");
+        snapshot.Diagnostics->Log("debug", delayed.Rpc.Issues, TInstant::Now());
+        for (const TStringBuf path : {"/api/state", "/api/logs"}) {
+            const auto response = RouteHttpRequest("GET", path, snapshot, TMonotonic::Now(), TInstant::Now());
+            UNIT_ASSERT_VALUES_EQUAL(response.Status, 200);
+            UNIT_ASSERT(!response.Body.Contains("intermediate-secret-token"));
+            UNIT_ASSERT(response.Body.Contains("[REDACTED]"));
+        }
+        clients->Stop();
+    }
+
+    Y_UNIT_TEST(RequestRedactionCoversLateSdkReadsAndReleasesOldCredentials) {
+        TString loaded = "credential-A";
+        auto source = std::make_shared<TTokenSource>(TString("unused"), loaded,
+            [&](const auto&) { return TMaybe<TString>(loaded); });
+        const TRedactor logging(source);
+        std::optional<TRedactor> request(logging.ForRequest());
+        loaded = "credential-A-longer-B";
+        source->Reload();
+        UNIT_ASSERT_VALUES_EQUAL(source->GetAuthInfo(), std::string(loaded.data(), loaded.size()));
+        loaded = "credential-C";
+        source->Reload();
+        const TString text = "credential-A credential-A-longer-B credential-C";
+        UNIT_ASSERT_VALUES_EQUAL(request->Redact(text), "[REDACTED] [REDACTED] [REDACTED]");
+        UNIT_ASSERT_VALUES_EQUAL(logging.Redact(text), "[REDACTED] [REDACTED] [REDACTED]");
+        request.reset();
+        // No completed-request token history is retained by the shared logger.
+        UNIT_ASSERT_VALUES_EQUAL(logging.Redact(text), "credential-A credential-A-longer-B [REDACTED]");
     }
 
     Y_UNIT_TEST(TokenFileIsReReadBeforeUpdateAndAfterUnauthorized) {

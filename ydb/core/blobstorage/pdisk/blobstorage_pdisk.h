@@ -13,12 +13,13 @@
 #include <ydb/core/blobstorage/base/bufferwithgaps.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/pdisk_io/device_io_sample.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 
 namespace NKikimr {
@@ -33,6 +34,10 @@ struct TDiskFormat;
 class IUringRouterClient;
 
 using TDiskFormatPtr = std::unique_ptr<TDiskFormat, void(*)(TDiskFormat*)>;
+
+class TChunkNonces;
+class TFormatContext; // blobstorage_pdisk_format_context.h
+using TFormatContextPtr = std::shared_ptr<const TFormatContext>;
 
 struct TCommitRecord {
     ui64 FirstLsnToKeep = 0; // 0 == not set
@@ -206,6 +211,10 @@ struct TEvYardInitResult : TEventLocal<TEvYardInitResult, TEvBlobStorage::EvYard
     TStatusFlags StatusFlags;
     TIntrusivePtr<TPDiskParams> PDiskParams;
     TVector<TChunkIdx> OwnedChunks;  // Sorted vector of owned chunk identifiers.
+    std::shared_ptr<const TChunkNonces> ChunkNonces; // shared by all owners of this PDisk
+    // For building and checking data sectors outside the PDisk (PreformattedSectors writes, RawSectors
+    // reads). Null for plain data chunks.
+    TFormatContextPtr FormatContext;
     TString ErrorReason;
     TDiskFormatPtr DiskFormat{nullptr, nullptr}; // On-device format for direct disk access offset calculations
 #if defined(__linux__)
@@ -961,6 +970,7 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
     EAllocationPurpose Purpose;
     // DDisk waits for a terminal reply even when PDisk stops with this request queued.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
     // Refuse the reservation unless the owner's colour after it stays strictly better
     // than this, the same sense TSpaceHeadroom::ToPreOrange and GetHeadroomBelow() use.
     // BLACK, the default, is the historical rule: refused only when it would black out
@@ -1000,6 +1010,7 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
 struct TEvChunkReserveResult : TEventLocal<TEvChunkReserveResult, TEvBlobStorage::EvChunkReserveResult> {
     NKikimrProto::EReplyStatus Status;
     TVector<TChunkIdx> ChunkIds;
+    TVector<ui64> ChunkNonces; // nonce of each chunk in ChunkIds, same order
     TStatusFlags StatusFlags;
     TString ErrorReason;
     TSpaceHeadroom Headroom;
@@ -1044,6 +1055,7 @@ struct TEvChunkForget : TEventLocal<TEvChunkForget, TEvBlobStorage::EvChunkForge
     TVector<TChunkIdx> ForgetChunks;
     // Opt in to DDisk lifecycle replies, execution-time session validation, and cookies.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
 
     TEvChunkForget(TOwner owner, TOwnerRound ownerRound)
         : Owner(owner)
@@ -1115,6 +1127,11 @@ struct TEvChunkRead : TEventLocal<TEvChunkRead, TEvBlobStorage::EvChunkRead> {
     ui8 PriorityClass;
     void *Cookie;
     TLogoBlobID BlobId; // when set, this blob id is used to salt sector hash
+    // Return the whole raw sectors that hold [Offset, Offset + Size), unchecked, together with the chunk
+    // nonce; the owner checks and opens them with TFormatContext::TOpener. The read is scheduled as usual.
+    // The result's Offset and Data then cover the raw sectors: Offset = first sector * sector size.
+    // Ignored for plain data chunks, which are returned as they are anyway.
+    bool RawSectors = false;
 
     TEvChunkRead(TOwner owner, TOwnerRound ownerRound, TChunkIdx chunkIdx, ui32 offset, ui32 size,
             ui8 priorityClass, void *cookie)
@@ -1153,6 +1170,9 @@ struct TEvChunkReadResult : TEventLocal<TEvChunkReadResult, TEvBlobStorage::EvCh
     void *Cookie;
     TStatusFlags StatusFlags;
     TString ErrorReason;
+    // For a RawSectors read: the nonce of the chunk, for TFormatContext::TOpener.
+    bool RawSectors = false;
+    ui64 ChunkNonce = 0;
 
     TEvChunkReadResult(NKikimrProto::EReplyStatus status, TChunkIdx chunkIdx, ui32 offset, void *cookie,
                         TStatusFlags statusFlags, TString errorReason)
@@ -1233,6 +1253,11 @@ struct TEvChunkWrite : TEventLocal<TEvChunkWrite, TEvBlobStorage::EvChunkWrite> 
     const TWriteSource WriteSource;
     bool IsSeqWrite; // sequential write to this chunk (normally, it is 'true', for huge blobs -- 'false')
     TLogoBlobID BlobId; // when set, this blob id is used to salt sector hash
+    // The parts already hold whole sealed sectors (TFormatContext::TSealer): one part, aligned for
+    // direct I/O, a multiple of the sector size. Offset stays in payload bytes and must start a sector.
+    // PDisk checks FirstSectorNonce against the chunk and writes the buffer without reading it.
+    bool PreformattedSectors = false;
+    ui64 FirstSectorNonce = 0;
 
     mutable NLWTrace::TOrbit Orbit;
 
@@ -1923,6 +1948,7 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     EPDiskMetadataOutcome Outcome;
     TRcBuf Metadata;
     std::optional<ui64> PDiskGuid;
+    bool Uncertain = false;
 
     TEvReadMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
         : Outcome(outcome)
@@ -1936,22 +1962,32 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     {}
 };
 
+inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
+    const size_t size = actual ? actual->size() : 0;
+    return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
+    // An empty expected payload matches NO_METADATA; an absent condition permits any payload.
+    std::optional<TRcBuf> ExpectedMetadata;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata)
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {})
         : Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
     {}
 };
 
 struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStorage::EvWriteMetadataResult> {
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
+    bool ConditionFailed;
 
-    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
+    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)
         , PDiskGuid(pdiskGuid)
+        , ConditionFailed(conditionFailed)
     {}
 };
 

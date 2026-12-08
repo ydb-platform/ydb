@@ -1,5 +1,7 @@
 #include "yql_facade_run.h"
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
 #include <yql/essentials/providers/common/gateways_utils/gateways_utils.h>
 #include <yql/essentials/providers/pg/provider/yql_pg_provider.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
@@ -18,7 +20,7 @@
 #include <yql/essentials/core/pg_ext/yql_pg_ext.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_out_transformers.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -203,6 +205,8 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     }
 
     THashSet<TString> sqlFlags;
+    TString qstorageDir = ".";
+    bool qstorageCrashAware = false;
 
     NLastGetopt::TOpts opts = NLastGetopt::TOpts::Default();
 
@@ -248,6 +252,9 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     });
     opts.AddLongOption("params-file", "Query parameters values in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         Params = TFileInput(file).ReadAll();
+    });
+    opts.AddLongOption("project-settings-json", "Project settings in JSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        ProjectSettings = ProjectSettingsFromJson(TFileInput(file).ReadAll());
     });
     opts.AddLongOption("yson-attrs", "Provide operation yson attribues").Optional().RequiredArgument("VALUE").StoreResult(&YsonAttrs);
     opts.AddLongOption('G', "gateways", TStringBuilder() << "Used gateways, available: " << JoinSeq(",", SupportedGateways_)).DefaultValue(JoinSeq(",", GatewayTypes)).Handler1T<TString>([this](const TString& gateways) {
@@ -373,6 +380,9 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
         }
     });
     opts.AddLongOption("full-stat", "Output full execution statistics").Optional().NoArgument().SetFlag(&FullStatistics);
+    opts.AddLongOption("flexible-stats-file", "Write flexible statistics as YSON")
+        .RequiredArgument("FILE")
+        .StoreResult(&FlexibleStatsFile);
     opts.AddLongOption("diagnostics", "Output diagnostics").Optional().NoArgument().SetFlag(&PrintDiagnostics);
 
     opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&sqlFlags, ',');
@@ -413,9 +423,10 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
             });
     }
     if (EnableQPlayer) {
-        opts.AddLongOption("qstorage-dir", "Directory for QStorage").RequiredArgument("DIR").Handler1T<TString>([this](const TString& dir) {
-            QPlayerStorage_ = MakeFileQStorage(dir);
-        });
+        opts.AddLongOption("qstorage-dir", "Directory for QStorage").RequiredArgument("DIR").StoreResult(&qstorageDir);
+        opts.AddLongOption("qstorage-crash-aware", "Flush captured QStorage records and index after each write, before commit")
+            .NoArgument()
+            .SetFlag(&qstorageCrashAware);
         opts.AddLongOption("op-id", "QStorage operation id").StoreResult(&OperationId).DefaultValue("dummy_op");
         opts.AddLongOption("capture", "Write query metadata to QStorage").NoArgument().Handler0([this]() {
             if (EQPlayerMode::None != QPlayerMode) {
@@ -476,11 +487,19 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     }
 
     auto res = NLastGetopt::TOptsParseResult(&opts, argc, argv);
+    if (!res.Has("langver") && ProjectSettings.LangVer) {
+        LangVer = *ProjectSettings.LangVer;
+    }
 
+    if (qstorageCrashAware && QPlayerMode != EQPlayerMode::Capture) {
+        throw yexception() << "qstorage-crash-aware requires capture or capture-full";
+    }
     if (QPlayerMode != EQPlayerMode::None) {
-        if (!QPlayerStorage_) {
-            QPlayerStorage_ = MakeFileQStorage(".");
-        }
+        const TFileQStorageSettings settings{
+            .BufferUntilCommit = !qstorageCrashAware,
+            .AlwaysFlushIndex = qstorageCrashAware,
+        };
+        QPlayerStorage_ = MakeFileQStorage(qstorageDir, settings);
         if (EQPlayerMode::Replay == QPlayerMode) {
             try {
                 auto reader = QPlayerStorage_->MakeReader(OperationId, {});
@@ -733,7 +752,7 @@ int TFacadeRunner::DoMain(int argc, const char** argv) {
     TModulesTable modules;
     const auto projectSettings = RunOptions_.QPlayerContext.CanRead()
                                      ? ProjectSettingsFromQContext(RunOptions_.QPlayerContext)
-                                     : TProjectSettings{};
+                                     : RunOptions_.ProjectSettings;
     const auto& mounts = RunOptions_.MountConfig ? RunOptions_.DataTable : defaultMounts;
     if (!CompileLibraries(translators, mounts, ctx, modules, RunOptions_.OptimizeLibs && RunOptions_.Mode >= ERunMode::Validate, projectSettings)) {
         *RunOptions_.ErrStream << "Errors on compile libraries:" << Endl;
@@ -810,6 +829,7 @@ int TFacadeRunner::DoMain(int argc, const char** argv) {
     }
 
     TProgramFactory factory(RunOptions_.UseRepeatableRandomAndTimeProviders, FuncRegistry_.Get(), ctx.NextUniqueId, dataProvidersInit, Name_);
+    factory.SetProjectSettings(projectSettings);
     factory.AddUserDataTable(RunOptions_.DataTable);
     factory.SetModules(moduleResolver);
     factory.SetFileStorage(FileStorage_);
@@ -847,7 +867,23 @@ int TFacadeRunner::DoMain(int argc, const char** argv) {
 }
 
 int TFacadeRunner::DoRun(TProgramFactory& factory) {
-    TProgramPtr program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    TMaybe<TFileOutput> statsFile;
+    const auto program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    const int result = ExecuteProgram(program);
+    if (result != 0) {
+        return result;
+    }
+    if (!RunOptions_.FlexibleStatsFile.empty()) {
+        program->SetFlexibleStatsOutput(&statsFile.ConstructInPlace(RunOptions_.FlexibleStatsFile), NYson::EYsonFormat::Pretty);
+    }
+    program->SaveFlexibleStats();
+    if (statsFile) {
+        statsFile->Finish();
+    }
+    return 0;
+}
+
+int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
     program->SetLanguageVersion(RunOptions_.LangVer);
     program->SetMaxLanguageVersion(RunOptions_.MaxLangVer);
     if (RunOptions_.Params) {

@@ -1,6 +1,8 @@
 #include "imdb.h"
 #include "data_generator.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <library/cpp/resource/resource.h>
 #include <util/string/escape.h>
 #include <util/string/split.h>
@@ -44,9 +46,8 @@ TVector<TString> TImdbWorkloadGenerator::GetAnalyzeQueries() const {
     TVector<TString> queries;
     const auto tables = GetTablesJson();
     for (const auto& table: tables["tables"].GetArray()) {
-        auto path = EscapeC(Params.GetFullTableName(table["name"].GetString().c_str()));
-        SubstGlobal(path, "`", "\\`");
-        queries.emplace_back(TStringBuilder() << "ANALYZE `" << path << "`;");
+        const auto path = Params.GetFullTableName(table["name"].GetString().c_str());
+        queries.emplace_back(TStringBuilder() << "ANALYZE " << NKikimr::QuoteYqlIdentifier(path) << ';');
     }
     return queries;
 }

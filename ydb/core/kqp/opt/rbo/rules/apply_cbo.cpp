@@ -133,7 +133,7 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
         hints,
         shuffleCtx ? shuffleCtx->FSM : nullptr);
 
-    auto providerCtx = NOpt::TRBOProviderContext(ctx.KqpCtx, optLevel, useBlockHashJoin, props.ColumnLineage);
+    auto providerCtx = NOpt::TRBOProviderContext(ctx.KqpCtx, optLevel, useBlockHashJoin, props.ColumnLineage, ctx.ExprCtx, &ctx.TypeCtx);
     auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(
         providerCtx, settings, ctx.ExprCtx,
         enableShuffleElimination && canBuildShuffleCtx,
@@ -162,7 +162,7 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     LogAndTraceJoinTree(ctx, "Optimized join tree", joinTree);
 
     TCompileTraceScope rebuildScope(trace, TCompileTraceLevels::Detail, "Rebuild joins in join order");
-    return ConvertOptimizedTree(joinTree, leaves, cboTree->Pos);
+    return ConvertOptimizedTree(joinTree, leaves, cboTree->Pos, ctx.ExprCtx, props);
 }
 
 } // namespace NKikimr::NKqp

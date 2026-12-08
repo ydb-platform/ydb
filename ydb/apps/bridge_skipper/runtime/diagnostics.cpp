@@ -1,14 +1,59 @@
 #include "diagnostics.h"
+#include "ydb_clients.h"
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
+#include <library/cpp/logger/record.h>
 #include <util/string/cast.h>
 
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 namespace NBridgeSkipper {
 namespace {
+
+class TCaptureBackend final : public TLogBackend {
+public:
+    TCaptureBackend(std::shared_ptr<TDiagnosticStore> store, std::shared_ptr<const TTokenSource> tokens, TAutoPtr<TLogBackend> output)
+        : Store(std::move(store))
+        , Redactor(std::move(tokens))
+        , Output(std::move(output)) {
+    }
+
+    void WriteData(const TLogRecord& record) override {
+        // SDK issue strings have already been redacted at decode. Redact again
+        // before retaining diagnostics, then tee exactly those bytes to the output.
+        const auto text = Redactor.Redact(TStringBuf(record.Data, record.Len), std::numeric_limits<size_t>::max());
+        NJson::TJsonValue json;
+        TString level = "info";
+        if (NJson::ReadJsonTree(text, &json) && json["priority"].IsString()) {
+            level = json["priority"].GetString();
+            level.to_lower();
+            if (level == "warning") {
+                level = "warn";
+            }
+            if (level == "crit" || level == "alert" || level == "emerg") {
+                level = "fatal";
+            }
+        }
+        TInstant eventAt = TInstant::Now();
+        if (json["microseconds"].IsUInteger()) {
+            eventAt = TInstant::MicroSeconds(json["microseconds"].GetUInteger());
+        }
+        Store->Log(level, TString(text.substr(0, 4096)), eventAt);
+        Output->WriteData(TLogRecord(record.Priority, text.data(), text.size(), record.MetaFlags));
+    }
+
+    void ReopenLog() override {
+        Output->ReopenLog();
+    }
+
+private:
+    std::shared_ptr<TDiagnosticStore> Store;
+    TRedactor Redactor;
+    TAutoPtr<TLogBackend> Output;
+};
 
 int Rank(TStringBuf level) {
     if (level == "trace") {
@@ -54,6 +99,12 @@ TString LogSummary(const TString& message) {
             summary += part.GetString();
         }
     }
+    if (structured["event"].GetString() == "mutation_outcome" && structured["status"].GetString() != "SUCCESS") {
+        summary += " · " + structured["status"].GetString();
+        if (!structured["issues"].GetString().empty()) {
+            summary += ": " + structured["issues"].GetString();
+        }
+    }
     return summary;
 }
 
@@ -92,6 +143,9 @@ TString HistorySummary(const NJson::TJsonValue& row) {
         summary = "Requested " + (row["kind"].IsString() ? row["kind"].GetString() : TString("operation"));
     } else if (type == "operation_outcome") {
         summary = row["outcome"].IsString() ? row["outcome"].GetString() : TString("Request outcome");
+        if (!row["issues"].GetString().empty() && row["outcome"].GetString() != "SUCCESS") {
+            summary += " · " + row["issues"].GetString();
+        }
     } else if (type == "view") {
         summary = "Observed state";
     } else {
@@ -107,9 +161,18 @@ TString HistorySummary(const NJson::TJsonValue& row) {
 } // namespace
 
 
-TDiagnosticStore::TDiagnosticStore(TString bootId, TString captureLevel)
+TAutoPtr<TLogBackend> CreateCaptureBackend(
+    std::shared_ptr<TDiagnosticStore> store,
+    std::shared_ptr<const TTokenSource> tokens,
+    TAutoPtr<TLogBackend> output)
+{
+    return new TCaptureBackend(std::move(store), std::move(tokens), std::move(output));
+}
+
+TDiagnosticStore::TDiagnosticStore(TString bootId, TString captureLevel, size_t impactByteLimit)
     : BootId(std::move(bootId))
-    , Level(std::move(captureLevel)) {
+    , Level(std::move(captureLevel))
+    , ImpactByteLimit(impactByteLimit) {
 }
 
 void TDiagnosticStore::History(TString type, NJson::TJsonValue details, TInstant at) {
@@ -146,14 +209,43 @@ void TDiagnosticStore::Log(TString level, TString message, TInstant at) {
     }
 }
 
-void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFlight) {
-    std::lock_guard lock(Mutex);
+void TDiagnosticStore::ReleaseImpact(TOperation& operation) {
+    if (operation.Impact) {
+        const auto it = *operation.Impact;
+        if (--it->second == 0) {
+            ImpactBytes -= it->first.size();
+            ImpactUses.erase(it);
+        }
+        operation.Impact.reset();
+    }
+}
+
+void TDiagnosticStore::Operation(TString id, NJson::TJsonValue value, bool inFlight, const NJson::TJsonValue* impact) {
+    auto serialized = impact ? NJson::WriteJson(*impact, false, true) : TString();
     value["operation_id"] = id;
-    Operations[id] = std::move(value);
-    if (!inFlight) {
+    std::lock_guard lock(Mutex);
+    auto& operation = Operations[id];
+    operation.Details = std::move(value);
+    if (impact) {
+        ReleaseImpact(operation);
+        auto it = ImpactUses.find(serialized);
+        if (it == ImpactUses.end() && serialized.size() <= ImpactByteLimit - ImpactBytes) {
+            it = ImpactUses.try_emplace(std::move(serialized), 0).first;
+            ImpactBytes += it->first.size();
+        }
+        operation.ImpactOmitted = it == ImpactUses.end();
+        if (!operation.ImpactOmitted) {
+            ++it->second;
+            operation.Impact = it;
+        }
+    }
+    if (!inFlight && !operation.Completed) {
+        operation.Completed = true;
         Completed.push_back(std::move(id));
         if (Completed.size() > 1000) {
-            Operations.erase(Completed.front());
+            auto oldest = Operations.find(Completed.front());
+            ReleaseImpact(oldest->second);
+            Operations.erase(oldest);
             Completed.pop_front();
         }
     }
@@ -236,10 +328,27 @@ NJson::TJsonValue TDiagnosticStore::ReadLogs(
     return result;
 }
 
-std::optional<NJson::TJsonValue> TDiagnosticStore::ReadOperation(const TString& id) const {
-    std::lock_guard lock(Mutex);
-    const auto it = Operations.find(id);
-    return it == Operations.end() ? std::nullopt : std::optional(it->second);
+std::optional<NJson::TJsonValue> TDiagnosticStore::ReadOperation(const TString& id, bool includeImpact) const {
+    NJson::TJsonValue details;
+    TString report;
+    {
+        std::lock_guard lock(Mutex);
+        const auto it = Operations.find(id);
+        if (it == Operations.end()) {
+            return {};
+        }
+        details = it->second.Details;
+        if (it->second.ImpactOmitted) {
+            details["database_impact_omitted"] = true;
+        }
+        if (includeImpact && it->second.Impact) {
+            report = (*it->second.Impact)->first;
+        }
+    }
+    if (!report.empty()) {
+        NJson::ReadJsonTree(report, &details["database_impact"], true);
+    }
+    return details;
 }
 
 const TString& TDiagnosticStore::CaptureLevel() const {

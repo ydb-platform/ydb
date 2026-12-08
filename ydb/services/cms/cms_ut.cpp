@@ -4,7 +4,9 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/console_base.pb.h>
 #include <ydb/core/protos/console.pb.h>
@@ -364,8 +366,46 @@ void CheckRemoveDatabase(std::shared_ptr<grpc::Channel> channel,
 
     {
         auto status = WaitForOperationStatus(channel, id, "/Root");
-        UNIT_ASSERT(status == code);
+        UNIT_ASSERT_VALUES_EQUAL_C(status, code, "Remove database operation " << id);
     }
+}
+
+static void WaitForDropDatabaseAccess(TTestActorRuntime& runtime, const TString& path, const TString& sid) {
+    const auto sender = runtime.AllocateEdgeActor();
+    const NACLib::TUserToken token(sid, {});
+    const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+    TString lastResult = "no scheme cache response";
+
+    while (TInstant::Now() < deadline) {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = "Root";
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(path);
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+        entry.RedirectRequired = false;
+        entry.SyncVersion = true;
+        entry.ShowPrivatePath = true;
+
+        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
+            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+        auto ev = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            sender, deadline - TInstant::Now());
+        UNIT_ASSERT_C(ev, "Timed out waiting for scheme cache response: " << lastResult);
+        const auto& results = ev->Get()->Request->ResultSet;
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        const auto& result = results.front();
+        lastResult = TStringBuilder() << "status=" << result.Status << " security object="
+            << (result.SecurityObject ? result.SecurityObject->ToString() : "missing");
+
+        if (result.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
+            && result.SecurityObject && result.SecurityObject->CheckAccess(NACLib::DropDatabase, token)) {
+            return;
+        }
+
+        Sleep(ITERATION_DURATION);
+    }
+
+    UNIT_FAIL("Timed out waiting for DropDatabase for " << sid << " on " << path << ": " << lastResult);
 }
 
 Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
@@ -538,7 +578,7 @@ Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
             acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericFull,
                           "user-1@" BUILTIN_ACL_DOMAIN);
             TClient client(*server.ServerSettings);
-            client.ModifyACL("/", "Root", acl.SerializeAsString());
+            client.TestModifyACL("/", "Root", acl.SerializeAsString());
         }
 
         CheckCreateDatabase(server, channel, "/Root/users/user-1",
@@ -553,9 +593,13 @@ Y_UNIT_TEST_SUITE(TGRpcCmsTest) {
             acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericFull,
                           "user-2@" BUILTIN_ACL_DOMAIN);
             TClient client(*server.ServerSettings);
-            client.ModifyACL("/Root/users", "user-1", acl.SerializeAsString());
-            client.RefreshPathCache(server.Server_->GetRuntime(), "/Root/users/user-1");
+            client.TestModifyACL("/Root/users", "user-1", acl.SerializeAsString());
         }
+
+        // CMS removes the external subdomain through the static node's root-domain cache.
+        // Wait for that view of the ACL, without redirecting to the tenant SchemeShard.
+        WaitForDropDatabaseAccess(*server.Server_->GetRuntime(), "/Root/users/user-1",
+                                  "user-2@" BUILTIN_ACL_DOMAIN);
 
         CheckRemoveDatabase(channel, "/Root/users/user-1",
                             "user-2@" BUILTIN_ACL_DOMAIN);

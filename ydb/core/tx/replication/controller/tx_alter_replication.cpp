@@ -8,6 +8,11 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+bool KeepsRemovingOnAlter(const TReplication::ITarget& target, TReplication::EState desiredState) {
+    return target.GetDstState() == TReplication::EDstState::Removing
+        && desiredState != TReplication::EState::Done;
+}
+
 bool HasRelevantTransferConfigChanges(
         const NKikimrReplication::TReplicationConfig& current,
         const NKikimrReplication::TReplicationConfig& next)
@@ -113,8 +118,12 @@ class TController::TTxAlterReplication: public TTxBase {
             // The DDL may already be committed, so this barrier must survive
             // the lifecycle request. Let its unfinished workers recover.
             target->SetDstState(TReplication::EDstState::Ready);
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
         }
 
         // A failure in any target can stop workers across the replication.
@@ -210,8 +219,12 @@ class TController::TTxAlterReplication: public TTxBase {
         for (const auto targetId : targetsToRecover) {
             auto* target = Replication->FindTarget(targetId);
             target->SetDstState(TReplication::EDstState::Ready);
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
             db.Table<Schema::Targets>().Key(Replication->GetId(), targetId).Update(
-                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
         }
     }
 
@@ -358,6 +371,10 @@ public:
                 continue;
             }
 
+            if (KeepsRemovingOnAlter(*target, desiredState)) {
+                continue;
+            }
+
             if (target->GetDstState() == TReplication::EDstState::WaitingImport
                     && desiredState == TReplication::EState::Paused) {
                 continue;
@@ -478,7 +495,7 @@ public:
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())) {
                 continue;
             }
             target->Shutdown(ctx);

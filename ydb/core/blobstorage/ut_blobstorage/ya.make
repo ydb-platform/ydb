@@ -48,6 +48,7 @@ SRCS(
     recovery.cpp
     sanitize_groups.cpp
     scrub_fast.cpp
+    sector_preparation.cpp
     select_groups.cpp
     self_heal.cpp
     shred.cpp
@@ -105,6 +106,7 @@ RECURSE_FOR_TESTS(
     ut_cluster_balancing
     ut_move_pdisk
     ut_vdisk_internals
+    ut_vdisk_leader
     ut_checksumming
     ut_oos
 )

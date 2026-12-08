@@ -336,8 +336,9 @@ Y_UNIT_TEST_SUITE(KqpRboGeneratedSourcesFallback) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(CompileTimeDefaultsNonKeySerialDependency, NewRbo) {
+    Y_UNIT_TEST_TWIN(CompileTimeDefaultsNonKeyVirtualSerialDependency, NewRbo) {
         auto appConfig = GeneratedColumnsAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(NewRbo);
         appConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
@@ -346,7 +347,7 @@ Y_UNIT_TEST_SUITE(KqpRboGeneratedSourcesFallback) {
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 dep Serial,
-                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) STORED,
+                g Int32 NOT NULL GENERATED ALWAYS AS (dep * 10) VIRTUAL,
                 PRIMARY KEY (k)
             );
         )", "UPSERT INTO TestTable (k, dep) VALUES (1, 50);", appConfig);

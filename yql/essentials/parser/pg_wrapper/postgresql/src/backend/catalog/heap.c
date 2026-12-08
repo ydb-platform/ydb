@@ -32,8 +32,10 @@
 #include "access/genam.h"
 #include "access/multixact.h"
 #include "access/relation.h"
+#include "access/reloptions.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/xlog.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
@@ -56,6 +58,7 @@
 #include "catalog/storage.h"
 #include "commands/tablecmds.h"
 #include "commands/typecmds.h"
+#include "common/int.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -81,6 +84,7 @@ __thread Oid			binary_upgrade_next_heap_pg_class_oid = InvalidOid;
 __thread Oid			binary_upgrade_next_toast_pg_class_oid = InvalidOid;
 __thread RelFileNumber binary_upgrade_next_heap_pg_class_relfilenumber = InvalidRelFileNumber;
 __thread RelFileNumber binary_upgrade_next_toast_pg_class_relfilenumber = InvalidRelFileNumber;
+__thread BinaryUpgradeAttributeVersions *binary_upgrade_next_attribute_versions = NULL;
 
 static void AddNewRelationTuple(Relation pg_class_desc,
 								Relation new_rel_desc,
@@ -546,6 +550,10 @@ CheckAttributeNamesTypes(TupleDesc tupdesc, char relkind,
  * flags can also control the phrasing of the error messages.  If
  * CHKATYPE_IS_PARTKEY is specified, "attname" should be a partition key
  * column number as text, not a real column name.
+ *
+ * attname can be NULL when checking an expression that has no column name,
+ * such as an extended statistics expression. This can't be combined with
+ * CHKATYPE_IS_PARTKEY.
  * --------------------------------
  */
 void
@@ -556,6 +564,8 @@ CheckAttributeType(const char *attname,
 {
 	char		att_typtype = get_typtype(atttypid);
 	Oid			att_typelem;
+
+	Assert(attname != NULL || (flags & CHKATYPE_IS_PARTKEY) == 0);
 
 	/* since this function recurses, it could be driven to stack overflow */
 	check_stack_depth();
@@ -582,11 +592,16 @@ CheckAttributeType(const char *attname,
 				/* translator: first %s is an integer not a name */
 						 errmsg("partition key column %s has pseudo-type %s",
 								attname, format_type_be(atttypid))));
-			else
+			else if (attname)
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 						 errmsg("column \"%s\" has pseudo-type %s",
 								attname, format_type_be(atttypid))));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+						 errmsg("expression has pseudo-type %s",
+								format_type_be(atttypid))));
 		}
 	}
 	else if (att_typtype == TYPTYPE_DOMAIN)
@@ -621,6 +636,11 @@ CheckAttributeType(const char *attname,
 
 		containing_rowtypes = lappend_oid(containing_rowtypes, atttypid);
 
+		/*
+		 * Lock the composite type relation to prevent its attributes from
+		 * being modified in an incompatible way until we record the
+		 * dependency to it and commit.
+		 */
 		relation = relation_open(get_typ_typrelid(atttypid), AccessShareLock);
 
 		tupdesc = RelationGetDescr(relation);
@@ -637,7 +657,7 @@ CheckAttributeType(const char *attname,
 							   flags & ~CHKATYPE_IS_PARTKEY);
 		}
 
-		relation_close(relation, AccessShareLock);
+		relation_close(relation, NoLock);
 
 		containing_rowtypes = list_delete_last(containing_rowtypes);
 	}
@@ -684,11 +704,17 @@ CheckAttributeType(const char *attname,
 					 errmsg("no collation was derived for partition key column %s with collatable type %s",
 							attname, format_type_be(atttypid)),
 					 errhint("Use the COLLATE clause to set the collation explicitly.")));
-		else
+		else if (attname)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 					 errmsg("no collation was derived for column \"%s\" with collatable type %s",
 							attname, format_type_be(atttypid)),
+					 errhint("Use the COLLATE clause to set the collation explicitly.")));
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+					 errmsg("no collation was derived for expression with collatable type %s",
+							format_type_be(atttypid)),
 					 errhint("Use the COLLATE clause to set the collation explicitly.")));
 	}
 }
@@ -821,13 +847,63 @@ InsertPgAttributeTuples(Relation pg_attribute_rel,
 static void
 AddNewAttributeTuples(Oid new_rel_oid,
 					  TupleDesc tupdesc,
-					  char relkind)
+					  char relkind,
+					  XLogRecPtr attversion)
 {
 	Relation	rel;
 	CatalogIndexState indstate;
 	int			natts = tupdesc->natts;
 	ObjectAddress myself,
 				referenced;
+	Datum	   *attoptions = NULL;
+
+	/*
+	 * Attribute versions are passed down to InsertPgAttributeTuples() via its
+	 * attoptions argument, for which we need to allocate space.
+	 */
+	if (!XLogRecPtrIsInvalid(attversion) || IsBinaryUpgrade)
+		attoptions = palloc0_array(Datum, natts);
+
+	/*
+	 * If asked to, set the version of each new attribute to attversion.
+	 */
+	if (!XLogRecPtrIsInvalid(attversion))
+	{
+		Datum		optval = attoptions_set_version((Datum) 0, true, attversion);
+
+		Assert(!IsBinaryUpgrade);
+
+		for (int i = 0; i < natts; i++)
+			attoptions[i] = optval;
+
+		/*
+		 * Note that the relcache entry will not be consistent until the next
+		 * CommandCounterIncrement(). That's fine, nobody will form tuples
+		 * before that.
+		 */
+	}
+	else if (IsBinaryUpgrade)
+	{
+		/*
+		 * Binary upgrade supplies a version per attribute instead, already
+		 * set in the descriptor by SetBinaryUpgradeAttributeVersions().  A
+		 * relation whose attributes are not versioned, never had them set,
+		 * and ends up with the NULL attoptions it would have had anyway.
+		 */
+		for (int i = 0; i < natts; i++)
+		{
+			XLogRecPtr	version = TupleDescGetAttrVersion(tupdesc, i + 1);
+
+			/* an unversioned attribute has no version to store */
+			if (XLogRecPtrIsInvalid(version))
+				attoptions[i] = (Datum) 0;
+			else
+			{
+				attoptions[i] =
+					attoptions_set_version((Datum) 0, true, version);
+			}
+		}
+	}
 
 	/*
 	 * open pg_attribute and its indexes.
@@ -839,11 +915,14 @@ AddNewAttributeTuples(Oid new_rel_oid,
 	/* set stats detail level to a sane default */
 	for (int i = 0; i < natts; i++)
 		tupdesc->attrs[i].attstattarget = -1;
-	InsertPgAttributeTuples(rel, tupdesc, new_rel_oid, NULL, indstate);
+	InsertPgAttributeTuples(rel, tupdesc, new_rel_oid, attoptions, indstate);
 
 	/* add dependencies on their datatypes and collations */
 	for (int i = 0; i < natts; i++)
 	{
+		if (tupdesc->attrs[i].attisdropped)
+			continue;
+
 		/* Add dependency info */
 		ObjectAddressSubSet(myself, RelationRelationId, new_rel_oid, i + 1);
 		ObjectAddressSet(referenced, TypeRelationId,
@@ -883,6 +962,210 @@ AddNewAttributeTuples(Oid new_rel_oid,
 	table_close(rel, RowExclusiveLock);
 }
 
+/*
+ * Stamp the descriptor with the attribute versions pg_dump supplied for this
+ * relation and consume them.
+ *
+ * The versions have to be in the descriptor before AddNewAttributeTuples()
+ * writes the pg_attribute rows, because the same statement can go on to
+ * parse-analyze an expression - a partition key expression, say - embedding a
+ * composite constant of the row type being created.  Such a constant is
+ * stamped with the version in effect at that moment, so a fixup afterwards
+ * would strand the datum.
+ */
+static void
+SetBinaryUpgradeAttributeVersions(TupleDesc tupdesc, const char *relname)
+{
+	BinaryUpgradeAttributeVersions *pending = binary_upgrade_next_attribute_versions;
+
+	if (pending == NULL)
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("attribute version values not set for \"%s\" when in binary upgrade mode",
+					   relname));
+	if (pending->natts != tupdesc->natts)
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("expected %d attribute version values for \"%s\" when in binary upgrade mode, got %d",
+					   tupdesc->natts, relname, pending->natts));
+
+	for (int i = 0; i < tupdesc->natts; i++)
+		TupleDescSetAttrVersion(tupdesc, i + 1, pending->versions[i]);
+
+	/* like RelationBuildTupleDesc(), the aggregate is the last attribute's */
+	if (tupdesc->natts > 0)
+		TupleDescSetVersion(tupdesc,
+							TupleDescGetAttrVersion(tupdesc, tupdesc->natts));
+
+	/* otherwise we'd error out later, which would be harder to debug */
+	CheckAttributeVersions(tupdesc, relname, ERROR);
+
+	binary_upgrade_next_attribute_versions = NULL;
+	pfree(pending);
+}
+
+/*
+ * Return the next attribute version.
+ *
+ * While it would be attractive to always use the LSN of a catalog
+ * modification related to the DDL being run as the version of an attribute,
+ * that is not always viable: E.g. when altering a column type, there
+ * currently is no catalog update before the update of the pg_attribute row.
+ *
+ * To deal with that case, we use GetXLogInsertRecPtr(), which is guaranteed
+ * to be bigger than any already used attribute version (being the LSN of a
+ * future WAL insertion). Another concurrent ALTER could get the same version,
+ * but due to the per-object locking, that would have to be on a different
+ * object.
+ *
+ * We could sometimes use the LSN of a related WAL record and sometimes
+ * GetXLogInsertRecPtr(), but that does not seem advantageous.
+ *
+ * XLogAssignLSN() would be the more direct way to obtain a distinct LSN, but
+ * it isn't available in the back branches. GetXLogInsertRecPtr() suffices, as
+ * the pg_attribute row storing a version is always WAL-logged, which advances
+ * the insert position before the same attribute can be assigned its next
+ * version.
+ */
+XLogRecPtr
+GetNextAttributeVersion(void)
+{
+	return GetXLogInsertRecPtr();
+}
+
+/*
+ * Return a copy of the pg_attribute tuple with the attribute version updated
+ * to version.
+ *
+ * This is used directly by outside code that needs to set the version of an
+ * attribute as part of a larger catalog update, where we do not want to do a
+ * CommandCounterIncrement() making an intermediary state visible.  It also is
+ * used as an implementation detail of SetAttributeVersions().
+ */
+HeapTuple
+SetAttributeVersionInTuple(Relation attrelation, HeapTuple tuple, XLogRecPtr version)
+{
+	bool		isnull;
+	Datum		attoptions;
+	Datum		valuesAtt[Natts_pg_attribute] = {0};
+	bool		nullsAtt[Natts_pg_attribute] = {0};
+	bool		replacesAtt[Natts_pg_attribute] = {0};
+	XLogRecPtr	oldVersion;
+	HeapTuple	newtuple;
+
+	Assert(version != InvalidXLogRecPtr);
+
+	attoptions = heap_getattr(tuple,
+							  Anum_pg_attribute_attoptions,
+							  attrelation->rd_att,
+							  &isnull);
+	oldVersion = attoptions_get_version(attoptions, isnull);
+
+	/*
+	 * Crucial property, so it seems worth verifying this even in non-assert
+	 * builds.
+	 */
+	if (oldVersion >= version)
+		elog(ERROR, "version of attribute is not increasing");
+
+	attoptions = attoptions_set_version(attoptions, isnull,
+										version);
+
+	valuesAtt[Anum_pg_attribute_attoptions - 1] = attoptions;
+	replacesAtt[Anum_pg_attribute_attoptions - 1] = true;
+	nullsAtt[Anum_pg_attribute_attoptions - 1] = false;
+
+	newtuple = heap_modify_tuple(tuple, RelationGetDescr(attrelation),
+								 valuesAtt, nullsAtt, replacesAtt);
+
+	return newtuple;
+}
+
+/*
+ * Update the attribute version for all attributes between fromAttnum and
+ * rd_rel->relnatts (including dropped columns).
+ *
+ * This is used to maintain the invariant that attribute versions are
+ * monotonic.
+ */
+void
+SetAttributeVersions(Relation rel, AttrNumber fromAttnum, XLogRecPtr version)
+{
+	Relation	attrelation;
+	Oid			relid = RelationGetRelid(rel);
+	int			natts = RelationGetNumberOfAttributes(rel);
+
+	/* the caller should still hold a lock */
+	attrelation = table_open(AttributeRelationId, NoLock);
+	Assert(CheckRelationLockedByMe(attrelation, RowExclusiveLock, true));
+
+	for (AttrNumber attnum = fromAttnum; attnum <= natts; attnum++)
+	{
+		HeapTuple	tuple;
+		HeapTuple	newtuple;
+
+		tuple = SearchSysCache2(ATTNUM,
+								ObjectIdGetDatum(relid),
+								Int16GetDatum(attnum));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "could not find attribute %d of relation %u",
+				 attnum, relid);
+
+		newtuple = SetAttributeVersionInTuple(attrelation, tuple, version);
+
+		ReleaseSysCache(tuple);
+
+		CatalogTupleUpdate(attrelation, &newtuple->t_self, newtuple);
+		heap_freetuple(newtuple);
+	}
+
+	table_close(attrelation, NoLock);
+}
+
+/*
+ * Verify that the attribute versions are monotonic / non-decreasing.
+ *
+ * This checks, as much as reasonably possible, the assumptions documented in
+ * src/backend/catalog/README.attver.md and warns / errors.
+ *
+ * This accepts a tuple descriptor + relname instead of a Relation, because we
+ * may not yet have built a valid relcache entry when this is called.
+ */
+bool
+CheckAttributeVersions(TupleDesc td, const char *relname, int elevel)
+{
+	XLogRecPtr	prevAttVersion = InvalidXLogRecPtr;
+
+	for (int attnum = 1; attnum <= td->natts; attnum++)
+	{
+		XLogRecPtr	attVersion = TupleDescGetAttrVersion(td, attnum);
+
+		if (attVersion >= prevAttVersion)
+		{
+			prevAttVersion = attVersion;
+			continue;
+		}
+
+		ereport(elevel,
+				errmsg("attribute versions of relation \"%s\" are non-monotonic",
+					   relname),
+				errdetail("Version %X/%X of attribute \"%s\" at position %d is lower than version %X/%X of attribute \"%s\" at position %d.",
+						  LSN_FORMAT_ARGS(attVersion),
+						  NameStr(TupleDescAttr(td, attnum - 1)->attname),
+						  attnum,
+						  LSN_FORMAT_ARGS(prevAttVersion),
+						  NameStr(TupleDescAttr(td, attnum - 2)->attname),
+						  attnum - 1));
+		return false;
+	}
+
+	/* the descriptor's version is the last attribute's, see callers */
+	Assert(td->natts == 0 ||
+		   TupleDescGetVersion(td) == TupleDescGetAttrVersion(td, td->natts));
+
+	return true;
+}
+
 /* --------------------------------
  *		InsertPgClassTuple
  *
@@ -907,6 +1190,12 @@ InsertPgClassTuple(Relation pg_class_desc,
 	Datum		values[Natts_pg_class];
 	bool		nulls[Natts_pg_class];
 	HeapTuple	tup;
+
+	/*
+	 * Sanity-check RELKIND_HAS_ROWTYPE, quite likely to detect any
+	 * mismatches.
+	 */
+	Assert(RELKIND_HAS_ROWTYPE(rd_rel->relkind) == (rd_rel->reltype != InvalidOid));
 
 	/* This is a tad tedious, but way cleaner than what we used to do... */
 	memset(values, 0, sizeof(values));
@@ -1134,6 +1423,7 @@ heap_create_with_catalog(const char *relname,
 	Oid			existing_relid;
 	Oid			old_type_oid;
 	Oid			new_type_oid;
+	XLogRecPtr	attversion = InvalidXLogRecPtr;
 
 	/* By default set to InvalidOid unless overridden by binary-upgrade */
 	RelFileNumber relfilenumber = InvalidRelFileNumber;
@@ -1424,9 +1714,23 @@ heap_create_with_catalog(const char *relname,
 						reloptions);
 
 	/*
+	 * If the relation has versioned attributes, determine that version.
+	 * During binary upgrade the versions have to come from the old cluster,
+	 * so pg_dump supplies them per attribute ahead of the CREATE; stamp them
+	 * into the descriptor instead.
+	 */
+	if (HasVersionedAttributes(new_rel_desc))
+	{
+		if (IsBinaryUpgrade)
+			SetBinaryUpgradeAttributeVersions(new_rel_desc->rd_att, relname);
+		else
+			attversion = GetNextAttributeVersion();
+	}
+
+	/*
 	 * now add tuples to pg_attribute for the attributes in our new relation.
 	 */
-	AddNewAttributeTuples(relid, new_rel_desc->rd_att, relkind);
+	AddNewAttributeTuples(relid, new_rel_desc->rd_att, relkind, attversion);
 
 	/*
 	 * Make a dependency link to force the relation to be deleted if its
@@ -2138,6 +2442,9 @@ SetAttrMissing(Oid relid, char *attname, char *value)
  * in the pg_class entry for the relation.
  *
  * The OID of the new constraint is returned.
+ *
+ * NB: Caller is responsible for ensuring the user has USAGE on all types expr
+ * depends on.
  */
 static Oid
 StoreRelCheck(Relation rel, const char *ccname, Node *expr,
@@ -2252,7 +2559,7 @@ StoreRelCheck(Relation rel, const char *ccname, Node *expr,
 static void
 StoreConstraints(Relation rel, List *cooked_constraints, bool is_internal)
 {
-	int			numchecks = 0;
+	int16		numchecks = 0;
 	ListCell   *lc;
 
 	if (cooked_constraints == NIL)
@@ -2276,12 +2583,18 @@ StoreConstraints(Relation rel, List *cooked_constraints, bool is_internal)
 											   is_internal, false);
 				break;
 			case CONSTR_CHECK:
+				if (pg_add_s16_overflow(numchecks, 1, &numchecks))
+					ereport(ERROR,
+							errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("too many check constraints on relation \"%s\"",
+								   RelationGetRelationName(rel)));
+
 				con->conoid =
 					StoreRelCheck(rel, con->name, con->expr,
 								  !con->skip_validation, con->is_local,
 								  con->inhcount, con->is_no_inherit,
 								  is_internal);
-				numchecks++;
+
 				break;
 			default:
 				elog(ERROR, "unrecognized constraint type: %d",
@@ -2336,7 +2649,7 @@ AddRelationNewConstraints(Relation rel,
 	int			numoldchecks;
 	ParseState *pstate;
 	ParseNamespaceItem *nsitem;
-	int			numchecks;
+	int16		numchecks;
 	List	   *checknames;
 	ListCell   *cell;
 	Node	   *expr;
@@ -2398,6 +2711,13 @@ AddRelationNewConstraints(Relation rel,
 			 castNode(Const, expr)->constisnull))
 			continue;
 
+		/*
+		 * The below call to StoreAttrDefault() adds the dependencies on
+		 * types.  We are responsible for checking USAGE.
+		 */
+		if (!is_internal)
+			CheckUsageOnTypesInSingleRelExpr(expr, RelationGetRelid(rel), GetUserId());
+
 		defOid = StoreAttrDefault(rel, colDef->attnum, expr, is_internal,
 								  false);
 
@@ -2438,6 +2758,14 @@ AddRelationNewConstraints(Relation rel,
 			 */
 			expr = cookConstraint(pstate, cdef->raw_expr,
 								  RelationGetRelationName(rel));
+
+			/*
+			 * The below call to StoreRelCheck() calls CreateConstraintEntry(),
+			 * which adds the dependencies on types.  We are responsible for
+			 * checking USAGE.
+			 */
+			if (!is_internal)
+				CheckUsageOnTypesInSingleRelExpr(expr, RelationGetRelid(rel), GetUserId());
 		}
 		else
 		{
@@ -2524,13 +2852,21 @@ AddRelationNewConstraints(Relation rel,
 		}
 
 		/*
+		 * pg_class.relchecks stores this count in an int16, so we should
+		 * avoid overflowing that field
+		 */
+		if (pg_add_s16_overflow(numchecks, 1, &numchecks))
+			ereport(ERROR,
+					errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					errmsg("too many check constraints on relation \"%s\"",
+						   RelationGetRelationName(rel)));
+
+		/*
 		 * OK, store it.
 		 */
 		constrOid =
 			StoreRelCheck(rel, ccname, expr, cdef->initially_valid, is_local,
 						  is_local ? 0 : 1, cdef->is_no_inherit, is_internal);
-
-		numchecks++;
 
 		cooked = (CookedConstraint *) palloc(sizeof(CookedConstraint));
 		cooked->contype = CONSTR_CHECK;
@@ -2739,6 +3075,10 @@ SetRelationNumChecks(Relation rel, int numchecks)
 
 	if (relStruct->relchecks != numchecks)
 	{
+		if (numchecks > INT16_MAX || numchecks < 0)
+			elog(ERROR, "invalid new relchecks %d for relation %u",
+				 numchecks, RelationGetRelid(rel));
+
 		relStruct->relchecks = numchecks;
 
 		CatalogTupleUpdate(relrel, &reltup->t_self, reltup);
@@ -3492,12 +3832,16 @@ StorePartitionKey(Relation rel,
 	 * columns, i.e. they become internally dependent on the whole table.
 	 */
 	if (partexprs)
+	{
+		CheckUsageOnTypesInSingleRelExpr((Node *) partexprs, RelationGetRelid(rel),
+										 GetUserId());
 		recordDependencyOnSingleRelExpr(&myself,
 										(Node *) partexprs,
 										RelationGetRelid(rel),
 										DEPENDENCY_NORMAL,
 										DEPENDENCY_INTERNAL,
 										true /* reverse the self-deps */ );
+	}
 
 	/*
 	 * We must invalidate the relcache so that the next

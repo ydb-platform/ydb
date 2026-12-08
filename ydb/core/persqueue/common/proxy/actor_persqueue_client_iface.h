@@ -16,6 +16,13 @@ namespace NKikimr::NPQ {
 
 constexpr ui64 MaxMessageSize = 150_MB;
 
+bool MirrorCredentialsNeedResolution(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+TString GetMirrorCredentialsSecretName(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+bool SetMirrorCredentialsSecretValue(
+    NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials,
+    const TString& value
+);
+
 class IPersQueueMirrorReaderFactory {
 public:
     IPersQueueMirrorReaderFactory()
@@ -26,7 +33,8 @@ public:
         NActors::TActorSystem* actorSystem,
         const NKikimrPQ::TPQConfig::TPQLibSettings& settings
     ) const {
-        AFL_ENSURE(!ActorSystemPtr->load(std::memory_order_relaxed))("d", "Double init");
+        YDB_LOG_ENSURE(!ActorSystemPtr->load(std::memory_order_relaxed),
+            {"d", "Double init"});
         ActorSystemPtr->store(actorSystem, std::memory_order_relaxed);
 
         auto driverConfig = NYdb::TDriverConfig()
@@ -39,6 +47,9 @@ public:
         const NKikimrPQ::TMirrorPartitionConfig::TCredentials& cred
     ) const noexcept {
         try {
+            if (MirrorCredentialsNeedResolution(cred)) {
+                ythrow yexception() << "unresolved secret reference in mirror credentials";
+            }
             return GetCredentialsProviderImpl(cred);
         } catch(...) {
             return NThreading::MakeErrorFuture<NYdb::TCredentialsProviderFactoryPtr>(std::current_exception());
@@ -120,7 +131,7 @@ protected:
         if (config.HasDatabase()) {
             clientSettings.Database(config.GetDatabase());
         }
-        AFL_ENSURE(Driver);
+        YDB_LOG_ENSURE(Driver);
         return NYdb::NTopic::TTopicClient(*Driver, clientSettings);
     }
 
@@ -194,7 +205,7 @@ protected:
         if (config.HasDatabase()) {
             clientSettings.Database(config.GetDatabase());
         }
-        AFL_ENSURE(Driver);
+        YDB_LOG_ENSURE(Driver);
         return NYdb::NTopic::TTopicClient(*Driver, clientSettings);
     }
 };

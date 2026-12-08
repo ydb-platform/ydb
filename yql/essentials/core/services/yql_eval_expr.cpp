@@ -85,6 +85,9 @@ public:
     void Rewind() override;
 
 private:
+    bool CheckPendingArgs(const TExprNode& root, TNodeSet& visited, TNodeMap<const TExprNode*>& activeArgs,
+                          const TNodeMap<ui32>& externalWorlds, TExprContext& ctx, bool underTypeOf, bool& hasUnresolvedTypes) const;
+
     std::shared_ptr<TEvaluateExpressionCache> EvalCache_;
     bool ClearCacheOnRewind_;
     TTypeAnnotationContext& Types_;
@@ -95,8 +98,8 @@ private:
 
 } // namespace
 
-bool CheckPendingArgs(const TExprNode& root, TNodeSet& visited, TNodeMap<const TExprNode*>& activeArgs, const TNodeMap<ui32>& externalWorlds, TExprContext& ctx,
-                      bool underTypeOf, bool& hasUnresolvedTypes) {
+bool TEvaluateExpressionTransformer::CheckPendingArgs(const TExprNode& root, TNodeSet& visited, TNodeMap<const TExprNode*>& activeArgs,
+                                                      const TNodeMap<ui32>& externalWorlds, TExprContext& ctx, bool underTypeOf, bool& hasUnresolvedTypes) const {
     if (!visited.emplace(&root).second) {
         return true;
     }
@@ -105,14 +108,14 @@ bool CheckPendingArgs(const TExprNode& root, TNodeSet& visited, TNodeMap<const T
         underTypeOf = true;
     }
 
-    if (root.IsCallable({"YqlColumnRef", "YqlColumnRefOrType", "PgColumnRef"})) {
+    if (root.IsCallable({"YqlColumnRef", "YqlColumnRefOrType", "YqlColumnOrAccess", "PgColumnRef"})) {
         hasUnresolvedTypes = true;
     }
 
     if (root.Type() == TExprNode::Argument) {
         if (activeArgs.find(&root) == activeArgs.cend()) {
             if (underTypeOf) {
-                if (!root.GetTypeAnn() && !externalWorlds.count(&root)) {
+                if ((Types_.EnableEvaluateExprCache || !root.GetTypeAnn()) && !externalWorlds.count(&root)) {
                     hasUnresolvedTypes = true;
                 }
             } else if (!externalWorlds.count(&root)) {
@@ -1240,7 +1243,7 @@ IGraphTransformer::TStatus TEvaluateExpressionTransformer::DoTransform(TExprNode
                 return nullptr;
             }
 
-            TMemoryUsageInfo memInfo("Eval");
+            TMemoryUsageHolder memInfo("Eval");
             THolderFactory holderFactory(alloc.Ref(), memInfo);
             auto value = NCommon::ParseYsonNodeInResultFormat(holderFactory, dataNode, mkqlType, &err);
             if (!value) {

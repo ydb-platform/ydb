@@ -193,7 +193,7 @@ private:
         }
 
         TStringStream stream;
-        TYsonWriter writer(&stream);
+        TBufferedYsonWriter writer(&stream);
         if (incomplete) {
             writer.OnBeginAttributes();
             writer.OnKeyedItem("incomplete");
@@ -253,7 +253,7 @@ private:
         }
 
         TStringStream stream;
-        TYsonWriter writer(&stream);
+        TBufferedYsonWriter writer(&stream);
         if (incomplete) {
             writer.OnBeginAttributes();
             writer.OnKeyedItem("incomplete");

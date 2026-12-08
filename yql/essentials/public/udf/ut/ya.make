@@ -8,6 +8,7 @@ SRCS(
     udf_registrator_ut.cpp
     udf_value_builder_ut.cpp
     udf_type_printer_ut.cpp
+    udf_type_inspection_ut.cpp
 )
 
 YQL_CURRENT_ABI_VERSION()

@@ -12,7 +12,11 @@
 namespace NKikimr::NKqp::NOpt {
 
 struct TOlapFilterInspection {
+    // The columns the operations read.
     THashSet<TString> Columns;
+    // The columns the projections write, in program order. A projection either overwrites a column it reads or adds
+    // a column to the program row.
+    TVector<TString> ProjectionColumns;
     bool HasOlapFilter = false;
     bool HasOlapApply = false;
     bool HasOlapProjections = false;

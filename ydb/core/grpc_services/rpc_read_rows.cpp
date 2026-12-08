@@ -561,7 +561,7 @@ public:
                 break;
             case Ydb::StatusIds::INTERNAL_ERROR: {
                 ++Retries;
-                if (Retries < MaxTotalRetries) {
+                if (Retries >= MaxTotalRetries) {
                     TStringStream ss;
                     ss << "Reached MaxRetries count for DataShard# " << shardId << ", status# " << statusCode;
                     it->second.Status = statusCode;

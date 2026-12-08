@@ -56,6 +56,22 @@ bool TReaderBufferMetrics::TakeLocked(TReceiptsByResponse::iterator receipt, std
     return taken != 0;
 }
 
+void TReaderBufferMetrics::DropUndecoded(const void* response, std::uint64_t announced) noexcept {
+    if (announced <= 1) {
+        return; // not a Kafka batch, or its header was unreadable and the receipt counted 1
+    }
+    bool changed = false;
+    {
+        std::lock_guard guard(Lock_);
+        if (const auto receipt = ByResponse_.find(response); receipt != ByResponse_.end()) {
+            changed = TakeLocked(receipt, announced - 1);
+        }
+    }
+    if (changed) {
+        MarkDirty();
+    }
+}
+
 void TReaderBufferMetrics::Release(const void* response) noexcept {
     {
         std::lock_guard guard(Lock_);

@@ -37,6 +37,9 @@ public:
     // Once per handled event or GetEvent(s) call, outside every SDK lock.
     template <class TAccumulator>
     void ReleaseDelivered(const TAccumulator& accumulator) noexcept;
+    // Decompression thread: a blob whose Kafka header announced `announced` records failed to decompress and is
+    // delivered as one message.
+    void DropUndecoded(const void* response, std::uint64_t announced) noexcept;
     // Any thread: the response object is destroyed.
     void Release(const void* response) noexcept;
     void Clear() noexcept;

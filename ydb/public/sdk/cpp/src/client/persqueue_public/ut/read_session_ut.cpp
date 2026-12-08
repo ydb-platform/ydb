@@ -33,6 +33,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1152,6 +1153,23 @@ bool WaitBuffered(TMockedTopicReader& reader, double value) {
     });
 }
 
+// A read response for partition session 1 with one batch per codec, each holding one message at the given offset.
+Ydb::Topic::StreamReadMessage::FromServer MakeBlobsResponse(
+    const std::vector<std::tuple<Ydb::Topic::Codec, i64, std::string>>& blobs)
+{
+    Ydb::Topic::StreamReadMessage::FromServer response;
+    auto* data = response.mutable_read_response()->add_partition_data();
+    data->set_partition_session_id(1);
+    for (const auto& [codec, offset, bytes] : blobs) {
+        auto* batch = data->add_batches();
+        batch->set_codec(codec);
+        auto* message = batch->add_message_data();
+        message->set_offset(offset);
+        message->set_data(bytes);
+    }
+    return response;
+}
+
 // A Kafka record batch of `records` one-byte records.
 std::string KafkaBatch(int records) {
     NKafka::TKafkaRecordBatch batch;
@@ -1495,20 +1513,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
         reader.StartPartition(1, "TestTopic", 0);
-        Ydb::Topic::StreamReadMessage::FromServer response;
-        auto* data = response.mutable_read_response()->add_partition_data();
-        data->set_partition_session_id(1);
-        auto* kafka = data->add_batches();
-        kafka->set_codec(Ydb::Topic::CODEC_KAFKA_BATCH);
-        auto* records = kafka->add_message_data();
-        records->set_offset(0);
-        records->set_data(KafkaBatch(10));
-        auto* raw = data->add_batches();
-        raw->set_codec(Ydb::Topic::CODEC_RAW);
-        auto* message = raw->add_message_data();
-        message->set_offset(10);
-        message->set_data("message");
-        reader.Respond(std::move(response));
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
         UNIT_ASSERT(WaitBuffered(reader, 11));
 
         // A byte budget of 1 takes the Kafka blob alone.
@@ -1516,6 +1521,51 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetCompressedMessages().size(), 1u);
         UNIT_ASSERT(WaitBuffered(reader, 1));
+    }
+
+    Y_UNIT_TEST(CorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        const auto decompression = CreateSyncManagedExecutor();
+        TMockedTopicReader reader({}, [&](NTopic::TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
+        reader.StartPartition(1, "TestTopic", 0);
+        // The header announces 10 records, but the records are cut off: the batch fails to decompress.
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10).substr(0, 65)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 11));
+        decompression->RunAllTasks();
+        UNIT_ASSERT(WaitBuffered(reader, 2));
+
+        const auto error = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(error);
+        const auto& messages = std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*error).GetMessages();
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
+        UNIT_ASSERT(messages.front().HasException());
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
+    Y_UNIT_TEST(KafkaBatchWithTruncatedRecordsIsCountedByItsHeaderUntilTaken) {
+        using namespace NTopic::NTests;
+        const auto decompression = CreateSyncManagedExecutor();
+        TMockedTopicReader reader({}, [&](NTopic::TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10).substr(0, 65)}}));
+        UNIT_ASSERT(WaitBuffered(reader, 10));
+        decompression->RunAllTasks();
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
+    Y_UNIT_TEST(KafkaRecordsSkippedAsCommittedLeaveTheBufferWithTheEvent) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 5);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}}));
+        UNIT_ASSERT(WaitBuffered(reader, 10));
+        const auto event = reader.Events->GetEvent(false);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetMessages().size(), 5u);
+        UNIT_ASSERT(WaitBuffered(reader, 0));
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {

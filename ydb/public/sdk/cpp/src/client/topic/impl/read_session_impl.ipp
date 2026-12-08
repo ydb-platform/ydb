@@ -3752,6 +3752,11 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
 
                 if (auto session = parent->CbContext->LockShared()) {
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
+                    if constexpr (!UseMigrationProtocol) {
+                        if (session->ReaderMetrics) {
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), GetReadMessageCount(data, batch.codec()));
+                        }
+                    }
                 }
 
                 if (codecResult.Messages.empty()) {

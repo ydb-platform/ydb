@@ -17,10 +17,6 @@ namespace {
 static constexpr size_t WriteBufferChunkSize = 1 << 16;
 static constexpr size_t RecordBatchLengthOffset =
     sizeof(TKafkaRecordBatch::BaseOffsetMeta::Type);
-static constexpr size_t RecordBatchBodyOffset =
-    RecordBatchLengthOffset + sizeof(TKafkaRecordBatch::BatchLengthMeta::Type);
-static constexpr size_t RecordBatchMagicOffset =
-    RecordBatchBodyOffset + sizeof(TKafkaRecordBatch::PartitionLeaderEpochMeta::Type);
 static constexpr size_t RecordBatchCrcOffset =
     sizeof(TKafkaRecordBatch::BaseOffsetMeta::Type) +
     sizeof(TKafkaRecordBatch::BatchLengthMeta::Type) +
@@ -28,15 +24,6 @@ static constexpr size_t RecordBatchCrcOffset =
     sizeof(TKafkaRecordBatch::MagicMeta::Type);
 static constexpr size_t RecordBatchCrcBodyOffset =
     RecordBatchCrcOffset + sizeof(TKafkaRecordBatch::CrcMeta::Type);
-static constexpr size_t RecordBatchRecordsCountOffset =
-    RecordBatchCrcBodyOffset +
-    sizeof(TKafkaRecordBatch::AttributesMeta::Type) +
-    sizeof(TKafkaRecordBatch::LastOffsetDeltaMeta::Type) +
-    sizeof(TKafkaRecordBatch::BaseTimestampMeta::Type) +
-    sizeof(TKafkaRecordBatch::MaxTimestampMeta::Type) +
-    sizeof(TKafkaRecordBatch::ProducerIdMeta::Type) +
-    sizeof(TKafkaRecordBatch::ProducerEpochMeta::Type) +
-    sizeof(TKafkaRecordBatch::BaseSequenceMeta::Type);
 
 TBuffer TakeRecordBatchBody(TKafkaReadable& readable, TKafkaInt32 batchLength) {
     if (batchLength < 0) {
@@ -63,14 +50,6 @@ void WriteKafkaInt32(TString& data, size_t offset, TKafkaInt32 value) {
     data[offset + 1] = static_cast<char>((static_cast<ui32>(value) >> 16) & 0xff);
     data[offset + 2] = static_cast<char>((static_cast<ui32>(value) >> 8) & 0xff);
     data[offset + 3] = static_cast<char>(static_cast<ui32>(value) & 0xff);
-}
-
-TKafkaInt32 ReadKafkaInt32(TStringBuf data, size_t offset) {
-    ui32 value = 0;
-    for (size_t i = offset; i < offset + sizeof(TKafkaInt32); ++i) {
-        value = (value << 8) | ui32{static_cast<ui8>(data[i])};
-    }
-    return static_cast<TKafkaInt32>(value);
 }
 
 constexpr std::array<ui32, 256> MakeCrc32cTable() {
@@ -999,6 +978,9 @@ TKafkaRecordBatch ReadKafkaRecordBatch(TStringBuf data, TKafkaVersion version) {
 }
 
 TKafkaRecordBatch ReadRecordBatch(TStringBuf data) {
+    static constexpr size_t RecordBatchMagicOffset =
+        sizeof(TKafkaInt64) + sizeof(TKafkaInt32) + sizeof(TKafkaInt32);
+
     if (data.size() <= RecordBatchMagicOffset) {
         ythrow yexception() << "Kafka record batch is too small: " << data.size();
     }
@@ -1080,6 +1062,9 @@ std::pair<EKafkaErrors, ui64> GetBatchMaxSeqNo(const TKafkaBatchHeader& header, 
 }
 
 std::optional<TKafkaBatchHeader> ReadKafkaBatchHeader(TStringBuf data, TKafkaVersion version) {
+    static constexpr size_t RecordBatchMagicOffset =
+        sizeof(TKafkaInt64) + sizeof(TKafkaInt32) + sizeof(TKafkaInt32);
+
     if (data.size() <= RecordBatchMagicOffset) {
         return std::nullopt;
     }
@@ -1101,27 +1086,6 @@ std::optional<TKafkaBatchHeader> ReadKafkaBatchHeader(TStringBuf data, TKafkaVer
     } catch (const yexception&) {
         return std::nullopt;
     }
-}
-
-std::optional<TKafkaInt32> ReadKafkaBatchRecordsCount(TStringBuf data) {
-    if (data.size() <= RecordBatchMagicOffset) {
-        return std::nullopt;
-    }
-    if (static_cast<ui8>(data[RecordBatchMagicOffset]) < TKafkaRecordBatch::MagicMeta::Default) {
-        const auto header = ReadKafkaBatchHeader(data);
-        return header ? std::optional(header->RecordsCount) : std::nullopt;
-    }
-    // The checks of TKafkaBatchHeader::Read: BatchLength fits the data and its body holds the header up to RecordsCount.
-    const TKafkaInt32 batchLength = ReadKafkaInt32(data, RecordBatchLengthOffset);
-    const size_t headerBodySize =
-        RecordBatchRecordsCountOffset + sizeof(TKafkaBatchHeader::RecordsCountMeta::Type) - RecordBatchBodyOffset;
-    if (batchLength < static_cast<TKafkaInt32>(headerBodySize)
-        || static_cast<size_t>(batchLength) > data.size() - RecordBatchBodyOffset)
-    {
-        return std::nullopt;
-    }
-    const TKafkaInt32 recordsCount = ReadKafkaInt32(data, RecordBatchRecordsCountOffset);
-    return recordsCount < 0 ? std::nullopt : std::optional(recordsCount);
 }
 
 ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TKafkaRecord& record) {

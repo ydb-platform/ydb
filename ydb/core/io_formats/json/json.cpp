@@ -9,6 +9,9 @@ namespace NKikimr::NFormats {
 
 namespace {
 
+// NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
+// callback adapter is private to the JSON library. This bridge lets CDC and
+// replication parse doubles exactly with their existing NJson callbacks.
 class TRapidJsonCallbacks {
 public:
     explicit TRapidJsonCallbacks(NJson::TJsonCallbacks& callbacks)

@@ -9,7 +9,7 @@
 
 namespace NJson {
 struct TJsonWriterConfig;
-}
+} // namespace NJson
 
 namespace NYql::NUdf {
 class TUnboxedValue;

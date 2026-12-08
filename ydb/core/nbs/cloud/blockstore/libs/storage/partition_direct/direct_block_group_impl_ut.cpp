@@ -196,6 +196,51 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         vchunk->Stop().GetValue(WaitTimeout);
     }
 
+    Y_UNIT_TEST_F(ShouldCancelPersistentBufferRecoveryOnStop, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto buffers = transport->GetPBufferIds();
+
+        auto pendingList = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[buffers.front()] =
+            pendingList.GetFuture();
+        auto pendingConnect = transport->SetPendingConnect(
+            EConnectionType::PBuffer,
+            buffers.back());
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        RunAndGetInitialReady(dbg, true /* dropScheduledCallbacks */);
+        DrainExecutor(executor);
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        UNIT_ASSERT(!restored.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            buffers.size() - 1,
+            transport->RequestedPBufferIds.size());
+
+        dbg->Stop().GetValue(WaitTimeout);
+        dbg->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            restored.GetValue(WaitTimeout).Error.GetCode());
+
+        std::weak_ptr<TDirectBlockGroup> weakDbg = dbg;
+        dbg.reset();
+        DrainExecutor(executor);
+        UNIT_ASSERT(weakDbg.expired());
+
+        pendingList.SetValue(TStorageTransportMock::MakeListing({}));
+        pendingConnect.SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            buffers.size() - 1,
+            transport->RequestedPBufferIds.size());
+    }
+
     Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)
     {
         auto executor = MakeExecutor();

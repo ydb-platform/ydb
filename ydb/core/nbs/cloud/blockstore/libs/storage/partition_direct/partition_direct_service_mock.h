@@ -75,16 +75,17 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
         return VolumeConfig;
     }
 
-    void ScheduleAfterDelay(
-        TExecutorPtr executor,
-        TDuration delay,
-        TCallback callback) override
+    TDelayedScheduler GetDelayedScheduler() const override
     {
-        Y_UNUSED(delay);
-        if (DropScheduledCallbacks) {
-            return;
-        }
-        executor->ExecuteSimple(std::move(callback));
+        return [drop = DropScheduledCallbacks](
+                   TExecutorPtr executor,
+                   TDuration,
+                   TCallback callback)
+        {
+            if (!drop) {
+                executor->ExecuteSimple(std::move(callback));
+            }
+        };
     }
 
     TPersistResultFuture UpdateVChunkState(

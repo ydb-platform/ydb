@@ -249,6 +249,10 @@ IDirectBlockGroupPtr TFastPathService::GetDirectBlockGroup(ui32 dbgIndex) const
 
 NThreading::TFuture<void> TFastPathService::Stop()
 {
+    if (StopFuture.Initialized()) {
+        return StopFuture;
+    }
+
     LOG_INFO(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
@@ -269,17 +273,30 @@ NThreading::TFuture<void> TFastPathService::Stop()
         stopFutures.push_back(stopFuture);
     }
 
-    auto result = NThreading::WaitAll(stopFutures);
+    StopFuture =
+        NThreading::WaitAll(stopFutures)
+            .Apply(
+                [self = shared_from_this()](const NThreading::TFuture<void>& f)
+                {
+                    f.GetValue();
+                    self->OnAllRegionsStopped();
 
-    result.Subscribe(
-        [self = shared_from_this()]   //
-        (const NThreading::TFuture<void>& f)
-        {
-            Y_UNUSED(f);
-            self->OnAllRegionsStopped();
-        });
+                    TVector<NThreading::TFuture<void>> groupStops;
+                    groupStops.reserve(self->DirectBlockGroups.size());
+                    for (const auto& group: self->DirectBlockGroups) {
+                        groupStops.push_back(group->Stop());
+                    }
 
-    return result;
+                    return NThreading::WaitAll(groupStops)
+                        .Apply(
+                            [self](const NThreading::TFuture<void>& stopped)
+                            {
+                                Y_UNUSED(self);
+                                stopped.GetValue();
+                            });
+                });
+
+    return StopFuture;
 }
 
 NThreading::TFuture<TReadBlocksLocalResponse> TFastPathService::ReadBlocksLocal(
@@ -421,6 +438,21 @@ NWilson::TSpan TFastPathService::CreateRootSpan(TStringBuf name)
         name.data(),
         NWilson::EFlags::AUTO_END,
         ActorSystem);
+}
+
+IPartitionDirectService::TDelayedScheduler
+TFastPathService::GetDelayedScheduler() const
+{
+    return
+        [scheduler = Scheduler,
+         timer =
+             Timer](TExecutorPtr executor, TDuration delay, TCallback callback)
+    {
+        scheduler->Schedule(
+            executor.get(),
+            timer->Now() + delay,
+            std::move(callback));
+    };
 }
 
 void TFastPathService::ScheduleAfterDelay(

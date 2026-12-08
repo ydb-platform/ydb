@@ -312,6 +312,11 @@ NThreading::TFuture<void> TDirectBlockGroupMock::Run(
     return NThreading::MakeFuture();
 }
 
+NThreading::TFuture<void> TDirectBlockGroupMock::Stop()
+{
+    return NThreading::MakeFuture();
+}
+
 NThreading::TFuture<TDBGReadBlocksResponse>
 TDirectBlockGroupMock::ReadBlocksFromDDisk(
     ui32 vChunkIndex,

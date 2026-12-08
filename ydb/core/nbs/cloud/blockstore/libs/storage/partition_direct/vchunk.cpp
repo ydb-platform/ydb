@@ -567,6 +567,9 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
 void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped || HasError(response.Error)) {
+        return;
+    }
 
     for (const auto& meta: response.Meta) {
         BlocksDirtyMap->RestorePBuffer(

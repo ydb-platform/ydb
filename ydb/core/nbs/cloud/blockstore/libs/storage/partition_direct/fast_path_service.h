@@ -58,6 +58,7 @@ private:
 
     // Accessed only from the partition actor thread.
     TChaosConfig ChaosConfig;
+    NThreading::TFuture<void> StopFuture;
 
     TAdaptiveLock DumpLock;
     size_t DumpCount = 0;
@@ -113,10 +114,7 @@ public:
     // IPartitionDirectService implementation
     TVolumeConfigPtr GetVolumeConfig() const override;
 
-    void ScheduleAfterDelay(
-        NYdb::NBS::TExecutorPtr executor,
-        TDuration delay,
-        NYdb::NBS::TCallback callback) override;
+    TDelayedScheduler GetDelayedScheduler() const override;
 
     TPersistResultFuture UpdateVChunkState(
         const TVChunkConfig& cfg,
@@ -192,6 +190,10 @@ public:
 private:
     void OnRegionStopped(size_t regionIndex);
     void OnAllRegionsStopped();
+    void ScheduleAfterDelay(
+        TExecutorPtr executor,
+        TDuration delay,
+        TCallback callback);
 
     void ScheduleDirtyMapDebugPrint();
     void QueryDirtyMapDebugDump();

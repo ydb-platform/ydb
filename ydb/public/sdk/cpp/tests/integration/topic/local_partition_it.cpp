@@ -5,6 +5,9 @@
 #include "utils/trace.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
 
 #include <library/cpp/logger/stream.h>
 
@@ -291,11 +294,20 @@ TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
     EXPECT_GT(responses->GetPlannedCount(), 0u);
     EXPECT_TRUE(sent->Close()); // Its queued response arrives after close.
     const auto ownersBeforeSession = connections.use_count();
+    std::weak_ptr dbState = connections.lock()->GetDriverState({}, {}, {}, {}, {});
+    const auto stateOwnersBeforeSession = dbState.use_count();
     EXPECT_TRUE(write()->Close()); // This lookup has not been dispatched.
     EXPECT_EQ(connections.use_count(), ownersBeforeSession);
-    auto cancelled = write();
+    EXPECT_EQ(dbState.use_count(), stateOwnersBeforeSession);
+    auto cancelled = client.CreateWriteSession(CreateWriteSessionSettings(*this).RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+    auto seqNo = cancelled->GetInitSeqNo();
     driver.Stop(false);
     responses->RunAllTasks();
+    ASSERT_TRUE(seqNo.Wait(TDuration::Seconds(10)));
+    EXPECT_TRUE(seqNo.HasException());
+    auto event = cancelled->GetEvent(false);
+    ASSERT_TRUE(event && std::holds_alternative<TSessionClosedEvent>(*event));
+    EXPECT_EQ(std::get<TSessionClosedEvent>(*event).GetStatus(), EStatus::CLIENT_CANCELLED);
 }
 
 TEST_F(LocalPartition, TEST_NAME(DiscoveryHang)) {

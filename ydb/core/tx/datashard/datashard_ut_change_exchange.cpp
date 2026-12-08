@@ -6221,18 +6221,21 @@ Y_UNIT_TEST_SUITE(Cdc) {
             auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
             runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
         };
+        auto sendHeartbeat = [&](ui64 order) {
+            enqueue(order);
+            supplyBody(order);
+        };
 
-        enqueue(1);
-        supplyBody(1);
+        sendHeartbeat(1);
         runtime.WaitFor("first heartbeat acknowledged by the fast partition", [&] {
             return stalled && fastReady == 2;
         }, TDuration::Seconds(10));
-        enqueue(2);
-        supplyBody(2);
-        enqueue(3);
+        sendHeartbeat(2);
         runtime.WaitFor("second heartbeat acknowledged by the fast partition", [&] {
             return fastReady == 3;
         }, TDuration::Seconds(10));
+
+        enqueue(3);
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
 
         using TWriter = NPQ::TEvPartitionWriter;

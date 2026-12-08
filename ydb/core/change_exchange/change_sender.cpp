@@ -170,8 +170,7 @@ void TChangeSender::ProcessRecords(TVector<IChangeRecord::TPtr>&& records) {
 
 void TChangeSender::SendRecords() {
     if (!PathResolver->IsResolved() || !PendingSent) {
-        RequestRecords();
-        return;
+        return RequestRecords();
     }
 
     auto it = PendingSent.begin();

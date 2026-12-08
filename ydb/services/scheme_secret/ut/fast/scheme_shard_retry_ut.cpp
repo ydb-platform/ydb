@@ -1,0 +1,309 @@
+#include <ydb/services/scheme_secret/service.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+namespace NKikimr::NSecret {
+namespace {
+
+using TDescription = NKqp::TEvDescribeSecretsResponse::TDescription;
+using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
+struct TRetryTest {
+    TTestBasicRuntime Runtime;
+    TActorId Service;
+    TActorId Cache;
+    TActorId Proxy;
+    // The paths returned by the fake SchemeCache do not exist in the runtime's SchemeBoard.
+    TBlockEvents<TSchemeBoardEvents::TEvNotifyDelete> UnpublishedPathDeletes{
+        Runtime, [this](const auto& ev) { return ev->GetRecipientRewrite() == Service; }};
+    struct TRead {
+        ui64 Cookie;
+        TString Path;
+    };
+    TVector<TRead> Reads;
+
+    TRetryTest() {
+        SetupTabletServices(Runtime, nullptr, /* mockDisk */ true);
+        Service = Runtime.Register(new TDescribeSchemaSecretsService);
+        Runtime.EnableScheduleForActor(Service);
+        Cache = Runtime.AllocateEdgeActor();
+        Proxy = Runtime.AllocateEdgeActor();
+        Runtime.RegisterService(MakeSchemeCacheID(), Cache);
+        Runtime.RegisterService(MakeTxProxyID(), Proxy);
+    }
+
+    auto Start(const TVector<TString>& paths, TPathId pathId = {1, 2}, ui64 version = 0,
+        ERetryPolicy policy = ERetryPolicy::ShortRetries)
+    {
+        auto promise = NThreading::NewPromise<TDescription>();
+        Runtime.Send(Service, Cache, new TDescribeSchemaSecretsService::TEvResolveSecret(
+            nullptr, "/Root", paths, promise, {.RetryPolicy = policy}), 0, /* viaActorSystem */ true);
+        auto ev = Runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(Cache, TDuration::Seconds(1));
+        UNIT_ASSERT(ev);
+        auto request = ev->Get()->Request;
+        for (auto& entry : request->ResultSet) {
+            entry.Status = TNavigate::EStatus::Ok;
+            entry.TableId.PathId = pathId;
+            auto info = MakeIntrusive<TNavigate::TSecretInfo>();
+            info->Description.SetVersion(version);
+            entry.SecretInfo = info;
+        }
+        Runtime.Send(new IEventHandle(Service, Cache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request), 0, ev->Cookie));
+        Advance(1);
+        return promise.GetFuture();
+    }
+
+    void Reply(size_t index, NKikimrScheme::EStatus status, const TString& value = {},
+        TPathId pathId = {1, 2}, ui64 version = 0)
+    {
+        const auto& read = Reads.at(index);
+        auto reply = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>(read.Path, pathId);
+        reply->Record.SetStatus(status);
+        if (status == NKikimrScheme::StatusSuccess) {
+            auto* secret = reply->Record.MutablePathDescription()->MutableSecretDescription();
+            secret->SetValue(value);
+            secret->SetVersion(version);
+        }
+        Runtime.Send(new IEventHandle(Service, Proxy, reply.Release(), 0, read.Cookie));
+    }
+
+    void Advance(ui32 milliseconds) {
+        Runtime.SimulateSleep(TDuration::MilliSeconds(milliseconds));
+        for (auto& ev : Runtime.CaptureMailboxEvents(Proxy.Hint(), Proxy.NodeId())) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->GetTypeRewrite(), TEvTxUserProxy::TEvNavigate::EventType);
+            Reads.push_back({ev->Cookie, ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath()});
+        }
+    }
+};
+
+Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
+    Y_UNIT_TEST(JoinDuringBackoffAndInFlight) {
+        TRetryTest t;
+        auto batch = t.Start({"/Root/s", "/Root/s"});
+        auto early = t.Start({"/Root/s"});
+        auto inFlight = t.Start({"/Root/s"});
+        auto late = t.Start({"/Root/s"});
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
+        t.Reply(2, NKikimrScheme::StatusNotAvailable);
+        t.Advance(150);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 6);
+
+        t.Reply(3, NKikimrScheme::StatusNotAvailable);
+        t.Reply(5, NKikimrScheme::StatusNotAvailable);
+        t.Advance(250);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 7);
+        t.Reply(6, NKikimrScheme::StatusSuccess, "shared");
+        t.Reply(4, NKikimrScheme::StatusNotAvailable);
+        t.Advance(200);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 7);
+        UNIT_ASSERT(batch.HasValue() && early.HasValue() && inFlight.HasValue() && late.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetValue().SecretValues, (std::vector<TString>{"shared", "shared"}));
+        for (const auto& result : {early, inFlight, late}) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"shared"}));
+        }
+    }
+
+    Y_UNIT_TEST(LostRetryAndLateReplies) {
+        TRetryTest t;
+        auto first = t.Start({"/Root/a"});
+        auto second = t.Start({"/Root/b"}, {3, 2});
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
+        t.Advance(150);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+        const size_t a = t.Reads[2].Path == "/Root/a" ? 2 : 3;
+        const size_t b = a == 2 ? 3 : 2;
+        t.Reply(b, NKikimrScheme::StatusSuccess, "b", {3, 2});
+        t.Advance(1);
+        UNIT_ASSERT(second.HasValue() && !first.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(second.GetValue().SecretValues.front(), "b");
+
+        t.Advance(5300);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.back().Path, "/Root/a");
+        UNIT_ASSERT_UNEQUAL(t.Reads[a].Cookie, t.Reads.back().Cookie);
+        t.Reply(a, NKikimrScheme::StatusPathDoesNotExist);
+        t.Advance(1);
+        t.Reply(a, NKikimrScheme::StatusSuccess, "stale");
+        t.Advance(1);
+        UNIT_ASSERT(!first.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+        t.Reply(4, NKikimrScheme::StatusSuccess, "a");
+        t.Advance(1);
+        UNIT_ASSERT(first.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(first.GetValue().SecretValues.front(), "a");
+        auto cached = t.Start({"/Root/a"});
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+        UNIT_ASSERT(cached.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(cached.GetValue().SecretValues.front(), "a");
+    }
+
+    Y_UNIT_TEST(CurrentReplyMustMatchRequestedRevision) {
+        TRetryTest t;
+        auto result = t.Start({"/Root/s"}, {1, 2}, 7);
+        t.Reply(0, NKikimrScheme::StatusSuccess, "different revision", {1, 2}, 8);
+        t.Advance(150);
+        UNIT_ASSERT(!result.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+
+        t.Reply(1, NKikimrScheme::StatusSuccess, "expected", {1, 2}, 7);
+        t.Advance(1);
+        UNIT_ASSERT(result.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"expected"}));
+    }
+
+    Y_UNIT_TEST(LateSuccessDuringLongBackoff) {
+        TRetryTest t;
+        auto first = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
+        auto second = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
+        auto noRetries = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::NoRetries);
+        t.Advance(6000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+        UNIT_ASSERT(noRetries.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(noRetries.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        t.Reply(2, NKikimrScheme::StatusSuccess, "unrelated", {1, 2}, 7);
+        t.Advance(1);
+        UNIT_ASSERT(!first.HasValue() && !second.HasValue());
+
+        // Both original sends timed out and joined one group. The second reply wins.
+        t.Reply(1, NKikimrScheme::StatusSuccess, "late", {1, 2}, 7);
+        t.Advance(1);
+        for (const auto& result : {first, second}) {
+            UNIT_ASSERT(result.HasValue());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"late"}));
+        }
+        t.Advance(15000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+    }
+
+    Y_UNIT_TEST(LateSuccessWhileRetryInFlight) {
+        TRetryTest t;
+        auto first = t.Start({"/Root/s"}, {1, 2}, 7);
+        auto second = t.Start({"/Root/s"}, {1, 2}, 7);
+        auto third = t.Start({"/Root/s"}, {1, 2}, 7);
+        t.Advance(6000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+
+        // Delay the current timer past its due time, then deliver an old timer instead.
+        using TWakeup = TDescribeSchemaSecretsService::TEvSchemeShardWakeup;
+        const ui64 current = t.Reads.back().Cookie;
+        TBlockEvents<TWakeup> currentTimer(t.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == t.Service && ev->Get()->AttemptId == current;
+        });
+        t.Advance(5000);
+        t.Runtime.Send(t.Service, t.Proxy, new TWakeup(t.Reads[0].Cookie), 0, /* viaActorSystem */ true);
+        t.Advance(250);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+
+        t.Reply(0, NKikimrScheme::StatusSuccess, "recreated", {1, 3}, 7);
+        t.Reply(1, NKikimrScheme::StatusSuccess, "rotated", {1, 2}, 8);
+        t.Advance(1);
+        UNIT_ASSERT(!first.HasValue() && !second.HasValue() && !third.HasValue());
+
+        t.Reply(2, NKikimrScheme::StatusSuccess, "matching", {1, 2}, 7);
+        t.Advance(1);
+        for (const auto& result : {first, second, third}) {
+            UNIT_ASSERT(result.HasValue());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"matching"}));
+        }
+        t.Reply(3, NKikimrScheme::StatusSuccess, "duplicate", {1, 2}, 7);
+        t.Advance(6000);
+        auto cached = t.Start({"/Root/s"}, {1, 2}, 7);
+        UNIT_ASSERT(cached.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(cached.GetValue().SecretValues, (std::vector<TString>{"matching"}));
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+    }
+
+    Y_UNIT_TEST(LateRetrySuccessRespectsWaiterDeadlines) {
+        TRetryTest t;
+        auto oldest = t.Start({"/Root/s"});
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Advance(3000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+
+        auto later = t.Start({"/Root/s"});
+        t.Reply(2, NKikimrScheme::StatusNotAvailable);
+        t.Advance(7500);
+        UNIT_ASSERT(oldest.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT(!later.HasValue());
+
+        t.Reply(1, NKikimrScheme::StatusSuccess, "late");
+        t.Advance(1);
+        UNIT_ASSERT(later.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(later.GetValue().SecretValues, (std::vector<TString>{"late"}));
+    }
+
+    Y_UNIT_TEST(CacheFillRespectsWaiterDeadlines) {
+        TRetryTest t;
+        auto oldest = t.Start({"/Root/s"});
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Advance(150);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2); // Leave the shared retry in flight.
+        TBlockEvents<TDescribeSchemaSecretsService::TEvSchemeShardWakeup> wakeups(t.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == t.Service; });
+        t.Advance(1850);
+
+        auto later = t.Start({"/Root/s"});
+        auto longPolicy = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::LongRetries);
+        auto otherVersion = t.Start({"/Root/s"}, {1, 2}, 1);
+        t.Reply(2, NKikimrScheme::StatusNotAvailable);
+        t.Reply(3, NKikimrScheme::StatusNotAvailable);
+        t.Reply(4, NKikimrScheme::StatusNotAvailable);
+        t.Advance(8500); // Only the oldest waiter's 10-second budget has expired.
+        UNIT_ASSERT(!oldest.HasValue() && !later.HasValue());
+
+        auto publisher = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::NoRetries);
+        t.Reply(5, NKikimrScheme::StatusSuccess, "cached");
+        t.Advance(1);
+        UNIT_ASSERT(oldest.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        for (const auto& result : {later, longPolicy, publisher}) {
+            UNIT_ASSERT(result.HasValue());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"cached"}));
+        }
+        UNIT_ASSERT(!otherVersion.HasValue());
+
+        t.Reply(1, NKikimrScheme::StatusSuccess, "stale");
+        t.Advance(1);
+        auto cached = t.Start({"/Root/s"});
+        UNIT_ASSERT(cached.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(cached.GetValue().SecretValues, (std::vector<TString>{"cached"}));
+
+        wakeups.Stop().Unblock();
+        t.Advance(2000);
+        UNIT_ASSERT(otherVersion.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(otherVersion.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(IndependentRevisionsPoliciesAndDeadlines) {
+        TRetryTest t;
+        auto oldest = t.Start({"/Root/s"});
+        auto newerRevision = t.Start({"/Root/s"}, {1, 2}, 1);
+        auto longPolicy = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::LongRetries);
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
+        t.Reply(2, NKikimrScheme::StatusNotAvailable);
+        t.Advance(150);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5); // two independent short retries
+        t.Advance(4150);
+        auto late = t.Start({"/Root/s"});
+        t.Reply(t.Reads.size() - 1, NKikimrScheme::StatusNotAvailable);
+        t.Advance(6000);
+        UNIT_ASSERT(oldest.HasValue() && newerRevision.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(newerRevision.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT(!late.HasValue() && !longPolicy.HasValue());
+        t.Advance(4500);
+        UNIT_ASSERT(late.HasValue() && !longPolicy.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(late.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+    }
+}
+
+} // namespace
+} // namespace NKikimr::NSecret

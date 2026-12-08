@@ -24,10 +24,7 @@ We use the following symbols as abbreviations:
 1. ✅ ㉔ **Default values** for table columns (constant defaults released in 24.3; arbitrary default expressions remain a separate task)
 1. ✅ ㉔ **Asynchronous LLVM JIT** query compilation
 1. ✅ ㉔ **Parameters in DECLARE clause are becoming optional**, better SQL compatibility (25.1)
-1. 🚧 ㉔ **``INSERT INTO table FROM SELECT``** for large datasets (supported operations exist; removing large-write limits remains in progress)
-1. 🚧 ㉔ Support for **transactional writes into both row and column tables** (mixed reads are supported; mixed row/column writes remain under development)
 1. 🚧 ㉔ Support for **computed columns in a table** (STORED and VIRTUAL implementations exist behind feature flags; rollout is in progress)
-1. 🚧 ㉔ Support for **temporary tables** (general YQL availability not established ❓)
 1. ✅ ㉔ Support for **VIEW** SQL clause (enabled by default in 24.4)
 1. ✅ ㉔ **Data Spilling** in case there is issufient amount of RAM (disk spilling released in 25.2; operator coverage and resource management continue to evolve)
 1. 🚧 ㉔ **TPC-H, TPC-DS for 100TB** dataset
@@ -58,9 +55,17 @@ We use the following symbols as abbreviations:
 1. ✅ **Allow administrators to stop another user’s query**.
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**
-1. ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
+1. 🚧 ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
+1. 🚧 ㉗ **Faster writes to tables with secondary indexes**
+1. 🚧 ㉗ **Large Writes** for row-oriented tables (already supported for column tables)
+1. 🚧 ㉗? Support for **transactional writes into both row and column tables** (mixed reads are supported; mixed row/column writes remain under development)
+1. 🚧 ㉖ **Don't allow tablet compactions to delete a snapshot if it is used by a query** (✅ ㉖ for column tables, 🚧 ㉖ for row tables)
+1. 🚧 ㉗ **Strict Serializable isolation level & return CommitTimestamp**
+1. 🚧 ㉗ **CollectAffectedRows** (Postgres-like count of modified rows)
+1. 🚧 ㉗ **Don't fail transactions in case of splits/merges**
+1. 🚧 ㉗ **Delete OnlineRO isolation level**
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**

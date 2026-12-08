@@ -65,6 +65,7 @@ struct TReadResult : public TResult {
     {}
 
     std::deque<TReadMessage> Messages;
+    TDuration WaitDuration; // How long the request waited in the consumer for messages to appear
 };
 
 // Extrapolates from the average group density of the in-flight window

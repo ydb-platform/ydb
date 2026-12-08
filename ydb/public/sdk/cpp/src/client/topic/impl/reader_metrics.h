@@ -225,7 +225,7 @@ public:
         size_t Next = 0; // first pair of Backlog with weight left
         std::vector<double> Values; // RecordMany argument, at most MaxRecordManyValues
         std::unique_ptr<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>> Instruments;
-        std::bitset<SeriesCount> Refused; // Histogram() returned null: never asked again, its pairs are dropped
+        std::bitset<SeriesCount> Refused; // null from Histogram(), or a throw in a final pass: never asked again
     };
 
     class TTopic final : public TNode {

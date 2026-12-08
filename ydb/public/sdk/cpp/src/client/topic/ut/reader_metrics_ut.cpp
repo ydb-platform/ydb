@@ -1322,6 +1322,32 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(std::accumulate(chunks.begin(), chunks.end(), size_t{0}), 4'096u);
     }
 
+    Y_UNIT_TEST(FailedRecordManyDefersTheBacklogToTheNextCycle) {
+        std::vector<size_t> chunks; // export thread; read after the exporter stopped
+        auto failed = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnHistogram = [&chunks, failed](const std::string& name, const NMetrics::TLabels&,
+            std::shared_ptr<NMetrics::IHistogram> histogram) -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDurationMetric) {
+                return histogram;
+            }
+            return std::make_shared<TCallbackHistogram>(std::move(histogram), [&chunks, failed](size_t values) mutable {
+                chunks.push_back(values);
+                failed.TrySetValue();
+                throw std::runtime_error("update failed before recording");
+            });
+        };
+        TReaderState state(registry, std::chrono::hours(1));
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(failed.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop(); // the cycle in flight ends first
+
+        UNIT_ASSERT_VALUES_EQUAL(chunks.size(), 2u); // one in the first cycle, one in the last pass
+    }
+
     Y_UNIT_TEST(RefusedHistogramIsNotRequestedAgain) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         registry->OnHistogram = [](const std::string&, const NMetrics::TLabels& labels,
@@ -1343,6 +1369,21 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
         UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 2u);
         UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 4u); // zstd and gzip, compression and processing
+    }
+
+    Y_UNIT_TEST(FinalPassAsksAThrowingRegistryOncePerSeries) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->BeforeHistogram = [] {
+            throw std::runtime_error("registration failed");
+        };
+        TReaderState state(registry);
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::GZIP, 1);
+        RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::GZIP, 1);
+        state.Metrics.reset(); // retired: every pass is final
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->HistogramRegistrations.load(), 2u); // compression and processing
     }
 
     Y_UNIT_TEST(TaskSamplesAreHandedOverWhenTheTaskIsReady) {

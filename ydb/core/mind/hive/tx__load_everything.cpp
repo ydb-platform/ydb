@@ -515,6 +515,10 @@ public:
                 Self->ObjectToTabletMetrics[tablet.ObjectId].IncreaseCount();
                 Self->TabletTypeToTabletMetrics[tablet.Type].IncreaseCount();
                 tablet.NodeFilter.AllowedNodes = tabletRowset.GetValue<Schema::Tablet::AllowedNodes>();
+                tablet.NodeFilter.BackupPileId = TBridgePileId::FromLocalDb(
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileId>());
+                tablet.NodeFilter.BackupPileAddedGeneration =
+                    tabletRowset.GetValueOrDefault<Schema::Tablet::BackupPileAddedGeneration>();
                 tablet.NodeFilter.AllowedDataCenters = tabletRowset.GetValueOrDefault<Schema::Tablet::NewAllowedDataCenterIds>();
                 tablet.DataCentersPreference = tabletRowset.GetValueOrDefault<Schema::Tablet::DataCentersPreference>();
                 TVector<TSubDomainKey> allowedDomains = tabletRowset.GetValueOrDefault<Schema::Tablet::AllowedDomains>();
@@ -915,10 +919,8 @@ public:
                 TStorageGroupId groupId = groupRowset.GetValue<Schema::Group::Id>();
                 TString storagePoolName = groupRowset.GetValue<Schema::Group::StoragePool>();
                 auto& storagePool = Self->GetStoragePool(storagePoolName);
-                auto& group = storagePool.GetStorageGroup(groupId);
-                group.Status = groupRowset.GetValue<Schema::Group::Status>();
-                if (!group.IsActive()) {
-                    storagePool.InactiveGroups.push_back(groupId);
+                if (groupRowset.GetValue<Schema::Group::Status>() == EGroupState::Inactive) {
+                    storagePool.InactiveGroups.insert(groupId);
                 }
                 if (!groupRowset.Next()) {
                     return false;
@@ -1091,7 +1093,12 @@ public:
                 if (domainInfo.HiveId && Self->AreWeRootHive()) {
                     poolInfo.NeedShrinkFromTenant = true;
                 }
-                Self->StartShrinkPool(poolInfo);
+                if (poolInfo.InactiveGroups.empty()) {
+                    Self->StartShrinkPool(poolInfo);
+                } else {
+                    poolInfo.GroupsToRemove.assign(poolInfo.InactiveGroups.begin(), poolInfo.InactiveGroups.end());
+                    poolInfo.ResumeShrinkOnRefresh = true;
+                }
             }
         }
     }

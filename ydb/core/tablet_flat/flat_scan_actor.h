@@ -29,8 +29,7 @@ namespace NTabletFlatExecutor {
 namespace NOps {
 
     class TDriver final
-            : public ::NActors::TActor<TDriver>
-            , public IActorExceptionHandler
+            : public NActors::TActorWithExceptionHandler<::NActors::TActor<TDriver>>
             , private NTable::TFeed
             , private NTable::IDriver
             , private ILoadBlob
@@ -53,7 +52,7 @@ namespace NOps {
         }
 
         TDriver(ui64 serial, TAutoPtr<IScan> scan, TConf args, THolder<TScanSnapshot> snapshot)
-            : TActor(&TDriver::StateBoot)
+            : TActorWithExceptionHandler(&TDriver::StateBoot)
             , NTable::TFeed(scan.Release(), *snapshot->Subset, snapshot->Snapshot)
             , Serial(serial)
             , Args(args)
@@ -194,7 +193,7 @@ namespace NOps {
             void HandleMetadata(TAutoPtr<NActors::IEventHandle>& ev) {
                 TPageCacheMetadataResult metadata;
                 if (!PageCacheProtocol.ReadMetadataResult(*ev, metadata)) {
-                    const ui32 etype = ev->GetTypeRewrite();
+                    [[maybe_unused]] const ui32 etype = ev->GetTypeRewrite();
                     STFUNC_STRICT_UNHANDLED_MSG_HANDLER;
                     return;
                 }

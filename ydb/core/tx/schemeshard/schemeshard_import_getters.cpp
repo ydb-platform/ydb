@@ -458,7 +458,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             case NKikimrSchemeOp::EPathTypeExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeKesus:
                 return AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypePersQueueGroup:
@@ -1033,8 +1033,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         while (size--) repeatedField->Add();
     }
 
-    // Backups made before export learned to skip them may still carry the
-    // changefeed that async replication installed on the source table.
+    // Older backups may contain streams created by async replication or incremental backup.
     void DropOmittedChangefeeds() {
         Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
         auto& changefeeds = *ImportInfo->Items.at(ItemIdx).Changefeeds.MutableChangefeeds();

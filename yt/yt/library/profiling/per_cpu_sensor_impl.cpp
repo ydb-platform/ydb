@@ -108,6 +108,15 @@ void TPerCpuSummary<T>::Record(T value)
 }
 
 template <class T>
+void TPerCpuSummary<T>::RecordBatch(i64 count, T sum, T min, T max, T last)
+{
+    auto& shard = Shards_[GetCurrentAccessStripe(PerCpuShardCount)];
+    auto guard = Guard(shard.Lock);
+    shard.Value.Add(TSummarySnapshot<T>(sum, min, max, last, count));
+    shard.Empty.store(false, std::memory_order::release);
+}
+
+template <class T>
 TSummarySnapshot<T> TPerCpuSummary<T>::GetSummary()
 {
     TSummarySnapshot<T> value;

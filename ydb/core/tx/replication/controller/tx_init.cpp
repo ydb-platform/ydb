@@ -87,10 +87,6 @@ class TController::TTxInit: public TTxBase {
                 Self->DeferredAlters.insert(rid);
             }
 
-            if (!database) {
-                Self->UnresolvedDatabaseReplications.emplace(replication->GetId(), ResolveDatabaseAttemptsLimit);
-            }
-
             if (!rowset.Next()) {
                 return false;
             }
@@ -222,15 +218,19 @@ class TController::TTxInit: public TTxBase {
             return false;
         }
 
-        TMap<TRowVersion, ui64> assignedTxIds;
+        TAssignedTxIds assignedTxIds;
         while (!rowset.EndOfSet()) {
             const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
             const auto version = TRowVersion(
                 rowset.GetValue<Schema::TxIds::VersionStep>(),
                 rowset.GetValue<Schema::TxIds::VersionTxId>()
             );
+            const auto from = TRowVersion(
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionStep>(version.Step),
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
+            );
 
-            auto res = assignedTxIds.emplace(version, txId);
+            auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
             if (!rowset.Next()) {
@@ -421,17 +421,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (Self->UnresolvedDatabaseReplications.empty()) {
-            Self->SwitchToWork(ctx);
-        } else {
-            for (auto& [rid, resolveAttempts] : Self->UnresolvedDatabaseReplications) {
-                auto replication = Self->Find(rid);
-                replication->ResolveDatabase(ctx);
-                --resolveAttempts;
-            }
-
-            Self->SwitchToDatabaseResolve(ctx);
-        }
+        Self->SwitchToWork(ctx);
     }
 
 }; // TTxInit

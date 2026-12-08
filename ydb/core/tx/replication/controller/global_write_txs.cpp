@@ -10,34 +10,44 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 std::optional<TAssignedWriteTx> FindWriteTxForVersion(
-    const TMap<TRowVersion, ui64>& assignedTxIds,
+    const TAssignedTxIds& assignedTxIds,
     const TRowVersion& version)
 {
     const auto it = assignedTxIds.lower_bound(version);
     if (it == assignedTxIds.end()) {
         return std::nullopt;
     }
-    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first};
+    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first.To};
 }
 
-std::optional<TAssignedWriteTx> FindWriteTxEndingAt(
-    const TMap<TRowVersion, ui64>& assignedTxIds,
+std::optional<TAssignedWriteTx> FindWriteTxCoveringVersion(
+    const TAssignedTxIds& assignedTxIds,
     const TRowVersion& version)
 {
     const auto it = assignedTxIds.find(version);
     if (it == assignedTxIds.end()) {
         return std::nullopt;
     }
-    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first};
+    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first.To};
+}
+
+TAssignedTxIds::const_iterator FindWriteTxById(const TAssignedTxIds& assignedTxIds, ui64 writeTxId) {
+    return FindIf(assignedTxIds, [writeTxId](const auto& item) {
+        return item.second == writeTxId;
+    });
 }
 
 bool CanExtendLastWriteTx(
-    const TMap<TRowVersion, ui64>& assignedTxIds,
+    const TAssignedTxIds& assignedTxIds,
     const TRowVersion& joinVersion,
     ui64 committingWriteTxId)
 {
-    const auto& [lastVersion, lastWriteTxId] = *assignedTxIds.rbegin();
-    return lastVersion > joinVersion && lastWriteTxId != committingWriteTxId;
+    const auto& [lastRange, lastWriteTxId] = *assignedTxIds.rbegin();
+    return lastRange.To > joinVersion && lastWriteTxId != committingWriteTxId;
+}
+
+bool IsLastWriteTxCommitting(const TAssignedTxIds& assignedTxIds, ui64 committingWriteTxId) {
+    return assignedTxIds.rbegin()->second == committingWriteTxId;
 }
 
 bool CrossesIndexJoin(
@@ -67,7 +77,7 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 TGlobalWriteTxs::TGlobalWriteTxs(
     const TGlobalWriteTxsConfig& config,
     TAllocatedTxIds::TPtr allocatedTxIds,
-    TMap<TRowVersion, ui64> assignedTxIds)
+    TAssignedTxIds assignedTxIds)
     : Config(config)
     , AllocatedTxIds(std::move(allocatedTxIds))
     , AssignedTxIds(std::move(assignedTxIds))
@@ -77,10 +87,18 @@ TGlobalWriteTxs::TGlobalWriteTxs(
 
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
-    const TIndexBuilds& indexBuilds)
+    const TIndexBuilds& indexBuilds,
+    ui64 committingWriteTxId,
+    const TRowVersion& alreadyCommittedVersion)
 {
     TWriteTxAssignment result;
     auto it = pendingVersions.begin();
+    for (const auto reusable = FindWriteTxToReuse(committingWriteTxId);
+        reusable && it != pendingVersions.end() && it->first <= alreadyCommittedVersion;
+        ++it)
+    {
+        result.PendingWriteTxIds.push_back(reusable->WriteTxId);
+    }
     for (; it != pendingVersions.end(); ++it) {
         const auto writeTx = FindOrOpenTableWriteTx(it->first, !indexBuilds.empty());
         if (!writeTx) {
@@ -99,14 +117,14 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     }
 
     result.StopReason = EWriteTxAssignStop::TooManyOpenTxIds;
-    if (!CoverOverflowVersions(pendingVersions.rbegin()->first, indexBuilds)) {
+    if (!CoverOverflowVersions(pendingVersions.rbegin()->first, indexBuilds, committingWriteTxId)) {
         return result;
     }
 
     for (; it != pendingVersions.end(); ++it) {
         const auto writeTx = FindWriteTxForVersion(AssignedTxIds, it->first);
         Y_ABORT_UNLESS(writeTx);
-        result.PendingWriteTxIds.push_back(writeTx->WriteTxId);
+        result.PendingWriteTxIds.push_back(ExtendWriteTx(writeTx->Version, it->first).WriteTxId);
     }
 
     return result;
@@ -118,7 +136,7 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::AssignIndexWriteTx(
     ui64 committingWriteTxId)
 {
     if (const auto writeTx = FindWriteTxForVersion(AssignedTxIds, version)) {
-        return writeTx;
+        return ExtendWriteTx(writeTx->Version, version);
     }
 
     if (AssignedTxIds.size() >= Config.MaxOpenWriteTxs
@@ -143,18 +161,34 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::GetWriteTxToCommit() const {
         return std::nullopt;
     }
 
-    const auto& [version, writeTxId] = *AssignedTxIds.begin();
-    return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = version};
+    const auto& [range, writeTxId] = *AssignedTxIds.begin();
+    return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = range.To};
+}
+
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindWriteTxToReuse(ui64 committingWriteTxId) const {
+    const auto earliest = GetWriteTxToCommit();
+    if (!earliest || earliest->WriteTxId == committingWriteTxId) {
+        return std::nullopt;
+    }
+    return earliest;
+}
+
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindWriteTx(ui64 writeTxId) const {
+    const auto it = FindWriteTxById(AssignedTxIds, writeTxId);
+    if (it == AssignedTxIds.end()) {
+        return std::nullopt;
+    }
+
+    return TAssignedWriteTx{.WriteTxId = it->second, .Version = it->first.To};
 }
 
 void TGlobalWriteTxs::ConfirmWriteTxCommit(ui64 writeTxId) {
-    Y_ABORT_UNLESS(!AssignedTxIds.empty());
-    const auto [version, firstWriteTxId] = *AssignedTxIds.begin();
-    Y_ABORT_UNLESS(firstWriteTxId == writeTxId);
-    EraseWriteTx(version);
+    const auto it = FindWriteTxById(AssignedTxIds, writeTxId);
+    Y_ABORT_UNLESS(it != AssignedTxIds.end());
+    EraseWriteTx(it);
 }
 
-const TMap<TRowVersion, ui64>& TGlobalWriteTxs::GetAssignedTxIds() const {
+const TAssignedTxIds& TGlobalWriteTxs::GetAssignedTxIds() const {
     return AssignedTxIds;
 }
 
@@ -168,25 +202,31 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(
 {
     const auto writeTx = matchLaterWriteTx
         ? FindWriteTxForVersion(AssignedTxIds, version)
-        : FindWriteTxEndingAt(AssignedTxIds, version);
-    if (writeTx || AssignedTxIds.size() >= Config.MaxOpenWriteTxs) {
-        return writeTx;
+        : FindWriteTxCoveringVersion(AssignedTxIds, version);
+    if (writeTx) {
+        return ExtendWriteTx(writeTx->Version, version);
+    }
+    if (AssignedTxIds.size() >= Config.MaxOpenWriteTxs) {
+        return std::nullopt;
     }
     return OpenWriteTx(version);
 }
 
 bool TGlobalWriteTxs::CoverOverflowVersions(
     const TRowVersion& lastOverflowVersion,
-    const TIndexBuilds& indexBuilds)
+    const TIndexBuilds& indexBuilds,
+    ui64 committingWriteTxId)
 {
-    const auto lastVersion = AssignedTxIds.rbegin()->first;
-    if (lastVersion < lastOverflowVersion && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion)) {
+    const auto lastVersion = AssignedTxIds.rbegin()->first.To;
+    if (lastVersion < lastOverflowVersion && !IsLastWriteTxCommitting(AssignedTxIds, committingWriteTxId)
+        && !CrossesIndexJoin(indexBuilds, lastVersion, lastOverflowVersion))
+    {
         ExtendLastWriteTx(lastOverflowVersion);
     }
 
     // C is a fixed boundary. At the open-transaction limit a
     // separate suffix is necessary instead of extending across C.
-    if (AssignedTxIds.rbegin()->first < lastOverflowVersion && !OpenWriteTx(lastOverflowVersion)) {
+    if (AssignedTxIds.rbegin()->first.To < lastOverflowVersion && !OpenWriteTx(lastOverflowVersion)) {
         return false;
     }
 
@@ -199,28 +239,40 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::OpenWriteTx(const TRowVersion& 
         return std::nullopt;
     }
 
-    InsertWriteTx(version, *writeTxId);
+    InsertWriteTx(TWriteTxRange{.From = version, .To = version}, *writeTxId);
     return TAssignedWriteTx{.WriteTxId = *writeTxId, .Version = version};
 }
 
-TAssignedWriteTx TGlobalWriteTxs::ExtendLastWriteTx(const TRowVersion& version) {
-    const auto [lastVersion, lastWriteTxId] = *AssignedTxIds.rbegin();
-    EraseWriteTx(lastVersion);
-    InsertWriteTx(version, lastWriteTxId);
-    return TAssignedWriteTx{.WriteTxId = lastWriteTxId, .Version = version};
-}
-
-void TGlobalWriteTxs::InsertWriteTx(const TRowVersion& version, ui64 writeTxId) {
-    AssignedTxIds.emplace(version, writeTxId);
-    Changes.Inserted[version] = writeTxId;
-}
-
-void TGlobalWriteTxs::EraseWriteTx(const TRowVersion& version) {
-    AssignedTxIds.erase(version);
-    Changes.Inserted.erase(version);
-    if (::Find(Changes.Deleted, version) == Changes.Deleted.end()) {
-        Changes.Deleted.push_back(version);
+TAssignedWriteTx TGlobalWriteTxs::ExtendWriteTx(const TRowVersion& to, const TRowVersion& version) {
+    const auto it = AssignedTxIds.find(to);
+    const auto [range, writeTxId] = *it;
+    const TWriteTxRange extended{.From = Min(range.From, version), .To = Max(range.To, version)};
+    if (extended.From != range.From || extended.To != range.To) {
+        EraseWriteTx(it);
+        InsertWriteTx(extended, writeTxId);
     }
+    return TAssignedWriteTx{.WriteTxId = writeTxId, .Version = extended.To};
+}
+
+TAssignedWriteTx TGlobalWriteTxs::ExtendLastWriteTx(const TRowVersion& version) {
+    return ExtendWriteTx(AssignedTxIds.rbegin()->first.To, version);
+}
+
+void TGlobalWriteTxs::InsertWriteTx(const TWriteTxRange& range, ui64 writeTxId) {
+    AssignedTxIds.emplace(range, writeTxId);
+    Changes.Inserted[range] = writeTxId;
+    ::Erase(Changes.Deleted, range.To);
+}
+
+void TGlobalWriteTxs::EraseWriteTx(TAssignedTxIds::const_iterator it) {
+    const auto to = it->first.To;
+    if (const auto inserted = Changes.Inserted.find(to); inserted != Changes.Inserted.end()) {
+        Changes.Inserted.erase(inserted);
+    }
+    if (::Find(Changes.Deleted, to) == Changes.Deleted.end()) {
+        Changes.Deleted.push_back(to);
+    }
+    AssignedTxIds.erase(it);
 }
 
 }

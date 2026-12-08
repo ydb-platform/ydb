@@ -197,7 +197,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             case NSchemeCache::TSchemeCacheNavigate::KindExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindColumnTable:
                 return AppData()->FeatureFlags.GetEnableColumnTablesBackup();
             case NSchemeCache::TSchemeCacheNavigate::KindView:
@@ -269,13 +269,18 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             if (fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
-            paths.emplace_back(fullPath);
-            auto [it, inserted] = ExportItems.insert({paths.back(), TExportItemInfo{}});
+            auto [it, inserted] = ExportItems.insert({fullPath, TExportItemInfo{}});
             if (!inserted) {
+                if constexpr (IsS3Export || IsFsExport) {
+                    if (AppData()->FeatureFlags.GetEnableRelativePaths() && it->second.Destination == TTraits::GetDestination(item)) {
+                        continue;
+                    }
+                }
                 this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, TStringBuilder() << "Duplicate export item source path: \"" << item.source_path() << "\"");
                 return false;
             }
             it->second.Destination = TTraits::GetDestination(item);
+            paths.emplace_back(std::move(fullPath));
         }
 
         if constexpr (TTraits::HasSourcePath) {

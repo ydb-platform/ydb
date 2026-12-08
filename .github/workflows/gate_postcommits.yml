@@ -41,14 +41,32 @@ jobs:
         echo "Queue size: $queue_size"
         echo "Queue threshold: ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }}"
 
-        if (( queue_size > ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }} ));then
+        # Labels that share the postcommit gate pool.
+        gated_presets='[
+          "build-preset-relwithdebinfo",
+          "build-preset-release-asan",
+          "build-preset-relwithdebinfo-asan",
+          "build-preset-release-tsan",
+          "build-preset-relwithdebinfo-tsan",
+          "build-preset-release-msan",
+          "build-preset-relwithdebinfo-msan"
+        ]'
+
+        if (( queue_size > ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }} )); then
           gate_action="closed"
           echo "Close gate for postcommits"
-          query='.runners[] | select(any(.labels[].name; .=="build-preset-relwithdebinfo" or .=="build-preset-asan" or .=="build-preset-tsan" or .=="build-preset-msan")) | select(any(.labels[].name; .=="postcommit")) | select((any(.labels[].name; startswith("pool:") and endswith("-postcommit"))) | not) | .id'
+          query='.runners[]
+            | select(any(.labels[].name; . as $n | $presets | index($n)))
+            | select(any(.labels[].name; .=="postcommit"))
+            | select((any(.labels[].name; startswith("pool:") and endswith("-postcommit"))) | not)
+            | .id'
         else
           gate_action="open"
           echo "Open gate for postcommits"
-          query='.runners[] | select(any(.labels[].name; .=="build-preset-relwithdebinfo" or .=="build-preset-asan" or .=="build-preset-tsan" or .=="build-preset-msan")) | select(all(.labels[].name; .!="postcommit")) | .id'
+          query='.runners[]
+            | select(any(.labels[].name; . as $n | $presets | index($n)))
+            | select(all(.labels[].name; .!="postcommit"))
+            | .id'
         fi
 
         echo "gate_action=${gate_action}" >> "$GITHUB_OUTPUT"
@@ -60,26 +78,43 @@ jobs:
           https://api.github.com/repos/${{github.repository}}/actions/runners?per_page=100\&page=1)
         http_code=$(echo "$j1" | tail -n 1)
         echo "Result code: $http_code"
-        if [ "$http_code" != "200" ];then
+        if [ "$http_code" != "200" ]; then
           echo "HTTP result code is not 200, exiting"
           echo "$j1"
           exit 1
         fi
 
-        echo "$j1" | sed '$d' | jq "$query" | while read x;do
+        label_failures=0
+        while read -r x; do
+          [ -z "$x" ] && continue
           echo "Runner: $x"
-          if (( queue_size > ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }} ));then
-            curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -Ls -X DELETE -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{secrets.GH_PERSONAL_ACCESS_TOKEN}}" \
+          if (( queue_size > ${{ vars.POSTCOMMIT_QUEUE_THRESHOLD }} )); then
+            response=$(curl --retry 5 --retry-delay 2 --retry-connrefused -sS -w "\n%{http_code}" -X DELETE -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{secrets.GH_PERSONAL_ACCESS_TOKEN}}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              https://api.github.com/repos/${{github.repository}}/actions/runners/$x/labels/postcommit
+              "https://api.github.com/repos/${{github.repository}}/actions/runners/$x/labels/postcommit" || true)
           else
-            curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -Ls -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{secrets.GH_PERSONAL_ACCESS_TOKEN}}" \
+            response=$(curl --retry 5 --retry-delay 2 --retry-connrefused -sS -w "\n%{http_code}" -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{secrets.GH_PERSONAL_ACCESS_TOKEN}}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              https://api.github.com/repos/${{github.repository}}/actions/runners/$x/labels \
-              -d '{"labels":["postcommit"]}'
+              "https://api.github.com/repos/${{github.repository}}/actions/runners/$x/labels" \
+              -d '{"labels":["postcommit"]}' || true)
           fi
-        done
+          label_http=$(printf '%s\n' "$response" | tail -n 1)
+          if [ "$label_http" = "404" ]; then
+            echo "Runner $x gone (404), skipping"
+            continue
+          fi
+          if [[ ! "$label_http" =~ ^2[0-9][0-9]$ ]]; then
+            echo "Failed to update runner $x: HTTP $label_http"
+            printf '%s\n' "$response" | sed '$d'
+            label_failures=$((label_failures + 1))
+          fi
+        done < <(echo "$j1" | sed '$d' | jq -r --argjson presets "$gated_presets" "$query")
+
         echo "Runner labels synchronized"
+        if (( label_failures > 0 )); then
+          echo "Label update failures: $label_failures"
+          exit 1
+        fi
 
     - name: Write step summary
       if: always() && steps.gate.outcome != 'skipped'

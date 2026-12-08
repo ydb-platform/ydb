@@ -30,6 +30,7 @@
 
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/services/yql_plan.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -463,6 +464,9 @@ public:
         YQL_ENSURE(prepareResult.PreparingQuery->GetVersion() == NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
         prepareResult.QueryPlan = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
         prepareResult.QueryAst = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryAst();
+        if (TransformCtx) {
+            prepareResult.PreCboSnapshot = std::exchange(TransformCtx->PreCboSnapshot, std::nullopt);
+        }
 
         prepareResult.NeedToSplit = false;
         prepareResult.AllowCache = KeepInCache;
@@ -1258,6 +1262,7 @@ public:
         SessionCtx = MakeIntrusive<TKikimrSessionContext>(FuncRegistry, config, TAppData::TimeProvider, TAppData::RandomProvider, userToken, nullptr, userRequestContext);
 
         TypesCtx->LangVer = config->GetDefaultLangVer();
+        TypesCtx->LayersRegistryFactory = NLayers::MakeLayersRegistry;
         TypesCtx->BackportMode = config->GetYqlBackportMode();
         SessionCtx->SetDatabase(database);
         SessionCtx->SetDatabaseId(Gateway->GetDatabaseId());
@@ -2129,7 +2134,6 @@ private:
 
         TString sessionId = CreateGuidAsString();
         auto state = MakeIntrusive<TPqState>(sessionId, TypesCtx->StrictConfigValidation);
-        state->SupportRtmrMode = false;
         state->AddTransparentPrefixToTransparentSystemColumns = false;
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();

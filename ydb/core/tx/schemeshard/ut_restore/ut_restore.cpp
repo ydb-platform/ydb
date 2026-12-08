@@ -8041,6 +8041,27 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImportChangefeeds({{"Table", pkType, countChangefeed, addedScheme, maxPartitions}}, enableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST(ImportLegacyContinuousBackupChangefeed) {
+        const auto addLegacyArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            AddedScheme(bucket, pkType, table);
+            // Keep a user feed whose name has the same suffix as the backup stream.
+            for (const auto& [name, format] : {std::pair{"20261201173517Z_continuousBackupImpl", ""},
+                                               std::pair{"app_continuousBackupImpl", "format: FORMAT_JSON"}}) {
+                NAttr::TAttributes attrs;
+                attrs.emplace(NAttr::EKeys::TOPIC_DESCRIPTION, "retention_period { seconds: 86400 }");
+                const auto description = Sprintf(R"(name: "%s" mode: MODE_UPDATES state: STATE_ENABLED %s)", name, format);
+                bucket.emplace("/" + table + "/" + name, GenerateTestData({EPathTypeCdcStream, description, std::move(attrs)}));
+            }
+            return [table](TTestBasicRuntime& runtime) {
+                const auto result = DescribePath(runtime, "/MyRoot/" + table);
+                const auto& streams = result.GetPathDescription().GetTable().GetCdcStreams();
+                UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(streams.Get(0).GetName(), "app_continuousBackupImpl");
+            };
+        };
+        TestImportChangefeeds(false, 0, addLegacyArchive, "UINT32");
+    }
+
     Y_UNIT_TEST_FLAG(ReplicaImportChangefeeds, EnableDataShardDirectPartImport) {
         TestImportChangefeeds({{"Table", "UTF8", 1, AddedScheme, 3}},
             EnableDataShardDirectPartImport, "", Ydb::StatusIds::SUCCESS, true);
@@ -8161,6 +8182,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         TestCreateCdcStreams(env, runtime, txId, "/MyRoot", 3, isShouldSuccess);
 
+        TestCreateContinuousBackup(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Original"
+            ContinuousBackupDescription { StreamName: "20261201173517Z_continuousBackupImpl" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
         TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
@@ -8173,6 +8200,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
         env.TestWaitNotification(runtime, txId);
         TestGetExport(runtime, txId, "/MyRoot");
+
+        const auto& archive = s3Mock.GetData();
+        UNIT_ASSERT(!archive.at("/metadata.json").Contains("20261201173517Z_continuousBackupImpl"));
+        UNIT_ASSERT(!archive.contains("/20261201173517Z_continuousBackupImpl/changefeed_description.pb"));
+        UNIT_ASSERT(archive.contains("/Stream_1/changefeed_description.pb"));
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -8383,7 +8415,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ImportSkipsChangefeed(ReplicationFeedWithOmitBackupAttrs(), EnableDataShardDirectPartImport, true);
     }
 
-    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false, bool keyRangeHeartbeats = false) {
+    void ExportSkipsChangefeed(const TAttrs& attrs, bool enableDataShardDirectPartImport, bool removeOmitBackup = false, bool keyRangePartitioning = false) {
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
 
@@ -8395,7 +8427,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(keyRangeHeartbeats);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangePartitioning);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -8424,12 +8456,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             RetentionPeriodSeconds: 1
         )", AsyncReplicationChangefeedName.data(), CdcStreamAttrsProto(attrs).c_str(),
-            keyRangeHeartbeats ? "VirtualTimestamps: true ResolvedTimestampsIntervalMs: 1000" : ""));
+            keyRangePartitioning ? "VirtualTimestamps: true ResolvedTimestampsIntervalMs: 1000" : ""));
         env.TestWaitNotification(runtime, txId);
 
-        if (keyRangeHeartbeats) {
+        if (keyRangePartitioning) {
             TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << "/MyRoot/Original/" << AsyncReplicationChangefeedName), {
-                NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+                NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
             });
         }
 
@@ -10712,7 +10744,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     Y_UNIT_TEST_FLAG(ShouldRestoreSystemViewPermissions, InterruptInheritance) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
         ui64 txId = 100;
 
@@ -10784,10 +10815,71 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(acl.GetInterruptInheritance(), InterruptInheritance);
     }
 
+    Y_UNIT_TEST(SystemViewImportIcb) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        auto& controls = runtime.GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsImport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+
+        const auto data = GenerateTestData(
+            {
+                EPathTypeSysView,
+                R"(
+                    sys_view_id: 1
+                    sys_view_name: "partition_stats"
+                )"
+            },
+            {},
+            R"(
+                actions {
+                    grant {
+                        subject: "user@builtin"
+                        permission_names: "ydb.generic.read"
+                    }
+                }
+            )"
+        );
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData(data), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        const auto request = Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items {
+                    source_prefix: ""
+                    destination_path: "/MyRoot/.sys/partition_stats"
+                }
+            }
+        )", port);
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+        TestImport(runtime, ++txId, "/MyRoot", request);
+        env.TestWaitNotification(runtime, txId);
+        const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+            "unsupported scheme object type");
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsImport);
+        TestImport(runtime, ++txId, "/MyRoot", request);
+        env.TestWaitNotification(runtime, txId);
+        TestGetImport(runtime, txId, "/MyRoot");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/.sys/partition_stats"), {
+            NLs::IsSysView,
+            NLs::HasRight("+R:user@builtin"),
+        });
+    }
+
     Y_UNIT_TEST(ShouldFailOnSystemViewWrongPath) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
         ui64 txId = 100;
 
@@ -12464,7 +12556,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
                 runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createdByQuery) {
                     runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
@@ -12787,7 +12878,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TInactiveZone inactive(activeZone);
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
             }
 
             AsyncImport(runtime, ++t.TxId, "/MyRoot", env.Request);
@@ -12831,7 +12921,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createsViews) {
                     runtime.GetAppData().FeatureFlags.SetEnableViews(true);
@@ -13159,7 +13248,6 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 TInactiveZone inactive(activeZone);
                 env.SetupRuntime(runtime);
                 TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
             }
 
             const ui64 importId = ++t.TxId;

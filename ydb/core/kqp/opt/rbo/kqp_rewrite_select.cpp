@@ -1897,7 +1897,7 @@ TExprNode::TPtr RewriteTableEffect(const TExprNode::TPtr& node, TExprContext& ct
                 .ReturningColumns(deleteRows.ReturningColumns())
                 .IsBatch(deleteRows.IsBatch())
                 .DefaultColumns().Add(emptyList).Build()
-                .Settings().Build()
+                .Settings(deleteRows.Settings() ? deleteRows.Settings().Cast().Ptr() : ctx.NewList(node->Pos(), {}))
                 .OnConflict().Build()
             .Build()
             .ColumnOrder(deleteRows.ReturningColumns())
@@ -2111,6 +2111,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         TVector<TString> leftSideAliases;
         TString rightSideAlias;
 
+        THashMap<TString, TExprNode::TListType> implicitUsingColumns;
         if (joinOps) {
             for (ui32 i = 0; i < joinOps->Tail().ChildrenSize(); ++i) {
                 ui32 tableInputsCount = 0;
@@ -2184,6 +2185,18 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         .Build()
                     .Done().Ptr();
                     // clang-format on
+                    // Typed SQL records the equal-named ON keys merged by star
+                    // expansion. A later equality extends the same merged key.
+                    if (join->ChildrenSize() > 2) {
+                        for (const auto& pair : join->Child(2)->Children()) {
+                            const auto name = SplitAliasedMemberName(TString(pair->Head().Content())).second;
+                            auto& columns = implicitUsingColumns[name];
+                            if (columns.empty()) {
+                                columns.push_back(pair->HeadPtr());
+                            }
+                            columns.push_back(pair->TailPtr());
+                        }
+                    }
                     tableInputsCount = 0;
                     leftSideAliases.push_back(rightSideAlias);
                 }
@@ -2529,11 +2542,26 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     auto columnSpec = maybeColumn->Child(i);
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
+                    TExprNode::TPtr mapLambda;
 
                     // Output column is given as the second element of the list
                     if (columnSpec->IsList()) {
                         outputColumn = columnSpec->Child(0);
                         inputColumn = columnSpec->Child(1);
+                        // The bound name still points to an original input,
+                        // while the star row exposes the merged key. Preserve
+                        // its coalescing instead of selecting only that input.
+                        const auto* rowType = resultItem->Tail().GetTypeAnn()->Cast<TStructExprType>();
+                        const auto* columns = implicitUsingColumns.FindPtr(TString(outputColumn->Content()));
+                        if (columns && !rowType->FindItem(inputColumn->Content()) && rowType->FindItem(outputColumn->Content())) {
+                            auto row = ctx.NewArgument(columnSpec->Pos(), "row");
+                            TExprNode::TListType values;
+                            for (const auto& column : *columns) {
+                                values.push_back(ctx.NewCallable(columnSpec->Pos(), "Member", {row, column}));
+                            }
+                            mapLambda = ctx.NewLambda(columnSpec->Pos(), ctx.NewArguments(columnSpec->Pos(), {row}),
+                                ctx.NewCallable(columnSpec->Pos(), "Coalesce", std::move(values)));
+                        }
                     }
                     else {
                         outputColumn = columnSpec;
@@ -2550,15 +2578,17 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         }
                     }
 
-                    // clang-format off
-                    auto mapLambda = Build<TCoLambda>(ctx, node->Pos())
-                        .Args({"arg"})
-                        .Body<TCoMember>()
-                            .Struct("arg")
-                            .Name(inputColumn)
-                        .Build()
-                        .Done().Ptr();
+                    if (!mapLambda) {
+                        // clang-format off
+                        mapLambda = Build<TCoLambda>(ctx, node->Pos())
+                            .Args({"arg"})
+                            .Body<TCoMember>()
+                                .Struct("arg")
+                                .Name(inputColumn)
+                            .Build()
+                            .Done().Ptr();
                         // clang-format on
+                    }
 
                     processResultColumn(outputColumn, mapLambda);
                 }

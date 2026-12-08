@@ -35,6 +35,8 @@
 #include <util/string/escape.h>
 #include <util/generic/overloaded.h>
 
+#include <memory>
+
 // FIXME: this check is obsolete; TEvVGet message generators check expected reply size by their own
 #ifndef BS_EVVGET_SIZE_VERIFY
 #define BS_EVVGET_SIZE_VERIFY 0
@@ -45,6 +47,8 @@
 #endif
 
 namespace NKikimr {
+
+    struct TVDiskLeaderStateSnapshot;
 
     namespace NBackpressure {
 
@@ -512,15 +516,22 @@ namespace NKikimr {
         template<typename TQueryRecord>
         TEvVResultBaseWithQoSPB(TInstant now, const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr,
                 const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel,
-                ui32 recByteSize, TQueryRecord *queryRecord, const TActorIDPtr &skeletonFrontIDPtr)
+                ui32 recByteSize, TQueryRecord *queryRecord, const TActorIDPtr &skeletonFrontIDPtr,
+                bool consumeMsgQoS = false)
             : TBase(GetReceivedTimestamp(queryRecord, now), counterPtr, histoPtr, channel)
             , MsgCtx(queryRecord ? TVMsgContext(recByteSize, queryRecord->GetMsgQoS()) : TVMsgContext())
             , SkeletonFrontIDPtr(skeletonFrontIDPtr)
         {
+            // the received timestamp and MsgCtx are already taken from MsgQoS of the request
             if (queryRecord) {
                 Y_ABORT_UNLESS(queryRecord->HasMsgQoS());
-                auto *resultQoS = TBase::Record.MutableMsgQoS();
-                resultQoS->Swap(queryRecord->MutableMsgQoS());
+                if (consumeMsgQoS) {
+                    // the request is left without MsgQoS
+                    TBase::Record.set_allocated_msgqos(queryRecord->release_msgqos());
+                } else {
+                    TBase::Record.MutableMsgQoS()->Swap(queryRecord->MutableMsgQoS());
+                }
+                NKikimrBlobStorage::TMsgQoS *resultQoS = TBase::Record.MutableMsgQoS();
                 resultQoS->ClearDeadlineSeconds();
                 resultQoS->ClearSendMeCostSettings();
                 resultQoS->ClearInternalMessageId();
@@ -803,6 +814,16 @@ namespace NKikimr {
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
                 const ui64 bufferSizeBytes, ui64 incarnationGuid, const TString& errorReason);
 
+        // Creates a result with status OK out of submessages of the request instead of allocating new ones. The request
+        // loses MsgQoS, BlobID, VDiskID and Timestamps; all other fields stay. The caller must not read these fields or
+        // use the request as a whole (for a retry, an error reply, a log message) after the call. The result does not
+        // refer to the request, so its status can be changed later, when the request does not exist any more.
+        static std::unique_ptr<TEvVPutResult> CreateOkConsumingRequest(const TLogoBlobID &logoBlobId, const TVDiskID &vdisk,
+                const ui64 *cookie, TOutOfSpaceStatus oosStatus, const TInstant &now, ui32 recByteSize,
+                NKikimrBlobStorage::TEvVPut &request, const TActorIDPtr &skeletonFrontIDPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
+                const ui64 bufferSizeBytes, ui64 incarnationGuid);
+
         TString ToString() const override {
             return ToString(Record);
         }
@@ -854,6 +875,13 @@ namespace NKikimr {
                 Record.MutableTimestamps()->CopyFrom(request.GetTimestamps());
             }
         }
+
+    private:
+        TEvVPutResult(const NKikimrProto::EReplyStatus status, const TLogoBlobID &logoBlobId, const TVDiskID &vdisk,
+                const ui64 *cookie, TOutOfSpaceStatus oosStatus, const TInstant &now, ui32 recByteSize,
+                NKikimrBlobStorage::TEvVPut *queryRecord, const TActorIDPtr &skeletonFrontIDPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
+                const ui64 bufferSizeBytes, ui64 incarnationGuid, const TString& errorReason, bool consumeRequest);
     };
 
     struct TEvBlobStorage::TEvVMultiPut
@@ -2671,10 +2699,14 @@ namespace NKikimr {
     {
         TEvVCheckReadinessResult() = default;
 
-        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming) {
+        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming,
+                ui32 leaderElectionProtocolVersion = 0) {
             Record.SetStatus(status);
             Record.SetExtraBlockChecksSupport(true);
             Record.SetChecksumming(checksumming);
+            if (leaderElectionProtocolVersion) {
+                Record.SetLeaderElectionProtocolVersion(leaderElectionProtocolVersion);
+            }
         }
     };
 
@@ -2956,6 +2988,10 @@ namespace NKikimr {
             SyncStateFromSyncState(syncState, Record.MutableSyncState());
             VDiskIDFromVDiskID(sourceVDisk, Record.MutableSourceVDiskID());
             VDiskIDFromVDiskID(targetVDisk, Record.MutableTargetVDiskID());
+        }
+
+        TSyncState GetReadCursor() const {
+            return SyncStateFromSyncState(Record.HasReadAfter() ? Record.GetReadAfter() : Record.GetSyncState());
         }
     };
 
@@ -3346,6 +3382,7 @@ namespace NKikimr {
             TEvBlobStorage::EvGetSkeletonStateResult> {
     public:
         TActorId ChunkKeeperActorId;
+        std::shared_ptr<const TVDiskLeaderStateSnapshot> LeaderState;
 
         TEvGetSkeletonStateResult(TActorId chunkKeeperActorId);
     };

@@ -83,7 +83,7 @@ void CheckFloatingPointRoundTrip(bool reset) {
         .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
     }));
 
-    for (const double expected : {-0.0, 0.0, -1.25, 1.25}) {
+    for (const double expected : {-0.0, 0.0, -1.25, 1.25, -0x1p54, 0x1p54}) {
         NKikimrChangeExchange::TDataChange body;
         body.MutableKey()->AddTags(keyTag);
         body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));

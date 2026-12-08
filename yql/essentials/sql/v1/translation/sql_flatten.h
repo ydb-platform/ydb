@@ -2,6 +2,8 @@
 
 #include "sql_translation.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 namespace NSQLTranslationV1 {
 
 class TSqlFlatten final: public TSqlTranslation {

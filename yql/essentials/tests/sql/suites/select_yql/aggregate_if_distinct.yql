@@ -1,0 +1,12 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT
+    SumIf(DISTINCT value, accepted)
+FROM (
+    VALUES
+        (1, TRUE),
+        (1, FALSE)
+) AS source (
+    value,
+    accepted
+);

@@ -12,6 +12,16 @@
 
 namespace NKikimr::NColumnShard::NLoading {
 
+bool TEssentialStatsInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NOlap::TDbWrapper db(txc.DB, nullptr);
+    return Self->DataStats->LoadEssentials(db);
+}
+
+bool TEssentialStatsInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NIceDb::TNiceDb db(txc.DB);
+    return Schema::Precharge<Schema::EssentialStats>(db, txc.DB.GetScheme());
+}
+
 bool TTxControllerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     auto localTxController = std::make_unique<TTxController>(*Self);
     if (!localTxController->Load(txc)) {
@@ -95,7 +105,7 @@ bool TInFlightReadsInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
     return true;
 }
 
-bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::CurrentSchemeShardId, Self->CurrentSchemeShardId)) {
         return false;
@@ -189,6 +199,11 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         }
     }
 
+    // a finished stage does not run again
+    if (Self->ProcessingParams) {
+        Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+        Self->MediatorTime.RegisterAndStartCatchUp(*Self->ProcessingParams, ctx);
+    }
     return true;
 }
 

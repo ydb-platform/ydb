@@ -90,6 +90,10 @@ struct TPageCollectionMock : public IPageCollection {
         return data.size() == location.Size;
     }
 
+    ui64 GetMetadataMemoryUsage() const noexcept override {
+        return sizeof(TPageCollectionMock);
+    }
+
     size_t BackingSize() const noexcept override {
         return 10 * TotalPages;
     }

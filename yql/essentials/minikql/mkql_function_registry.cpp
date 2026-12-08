@@ -26,6 +26,7 @@ const char* AbiVersionFuncName = "AbiVersion";
 const char* BindSymbolsFuncName = "BindSymbols";
 #endif
 const char* SetBackTraceCallbackName = "SetBackTraceCallback";
+const char* GetUnwindFrameCallbackName = "GetUnwindFrameCallback";
 
 //////////////////////////////////////////////////////////////////////////////
 // TMutableFunctionRegistry
@@ -40,6 +41,7 @@ class TMutableFunctionRegistry: public IMutableFunctionRegistry {
 
     struct TUdfLibrary: public TThrRefBase {
         ui32 AbiVersion = 0;
+        NUdf::TUnwindFrameCallback UnwindFrameCallback = nullptr;
         TDynamicLibrary Lib;
         TUdfLibrary() = default;
     };
@@ -170,6 +172,11 @@ public:
                                                                   << " " << UDF_ABI_VERSION_MINOR << " 0) macro in ya.make");
             lib->AbiVersion = version;
 
+            if (const auto getCallback = reinterpret_cast<NUdf::TGetUnwindFrameCallbackPtr>(
+                    lib->Lib.SymOptional(GetUnwindFrameCallbackName))) {
+                lib->UnwindFrameCallback = getCallback();
+            }
+
 #if defined(_win_) || defined(_darwin_)
             auto bindSymbolsFunc = reinterpret_cast<NUdf::TBindSymbolsFunctionPtr>(lib->Lib.Sym(BindSymbolsFuncName));
             bindSymbolsFunc(NUdf::GetStaticSymbols());
@@ -232,6 +239,16 @@ public:
 
     const IBuiltinFunctionRegistry::TPtr& GetBuiltins() const override {
         return Builtins_;
+    }
+
+    TVector<NUdf::TUnwindFrameCallback> GetUnwindFrameCallbacks() const override {
+        TVector<NUdf::TUnwindFrameCallback> callbacks;
+        for (const auto& [path, library] : LoadedLibraries_) {
+            if (library && library->UnwindFrameCallback) {
+                callbacks.push_back(library->UnwindFrameCallback);
+            }
+        }
+        return callbacks;
     }
 
     TStatus FindFunctionTypeInfo(
@@ -392,7 +409,7 @@ private:
 
     THashMap<TString, TUdfLibraryPtr> LoadedLibraries_;
     TUdfModulesMap UdfModules_;
-    THolder<TMemoryUsageInfo> UdfMemoryInfo_;
+    THolder<TMemoryUsageHolder> UdfMemoryInfo_;
     TUdfModulePathsMap SystemModulePaths_;
     NUdf::TBackTraceCallback BackTraceCallback_ = nullptr;
 };

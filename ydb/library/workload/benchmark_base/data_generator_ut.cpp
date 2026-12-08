@@ -83,6 +83,41 @@ Y_UNIT_TEST_SUITE(BenchmarkFileImport) {
         UNIT_ASSERT_VALUES_EQUAL(std::get<TPortion::TCsv>(remaining.front()->MutableData()).Data, "id\n2\n");
     }
 
+    Y_UNIT_TEST(SavesAndResumesLineCheckpointAcrossBatches) {
+        TTempDir directory;
+        const auto input = TFsPath(directory.Name()) / "input.csv";
+        const auto checkpoint = TFsPath(directory.Name()) / "state.json";
+        {
+            TFileOutput output(input.GetPath());
+            output << "id\n111\n2222\n33333\n";
+        }
+        TTestParams params;
+        params.BulkSize = 1;
+        {
+            TFileInitializer initializer(params, input, checkpoint, TFileInitializer::ESizeUnit::Line);
+            const auto generators = initializer.GetBulkInitialData();
+            auto& generator = *generators.at(0);
+            for (const auto& expected : {"id\n111\n", "id\n2222\n"}) {
+                const auto portion = generator.GenerateDataPortion();
+                UNIT_ASSERT_VALUES_EQUAL(portion.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(std::get<TPortion::TCsv>(portion.front()->MutableData()).Data, expected);
+                portion.front()->SetSendResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()));
+            }
+        }
+
+        TFileInitializer resumed(params, input, checkpoint, TFileInitializer::ESizeUnit::Line);
+        const auto generators = resumed.GetBulkInitialData();
+        auto& generator = *generators.at(0);
+        const auto skipped = generator.GenerateDataPortion();
+        UNIT_ASSERT_VALUES_EQUAL(skipped.size(), 1);
+        UNIT_ASSERT(std::holds_alternative<TPortion::TSkip>(skipped.front()->MutableData()));
+        UNIT_ASSERT_VALUES_EQUAL(skipped.front()->GetSize(), 2);
+        const auto remaining = generator.GenerateDataPortion();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TPortion::TCsv>(remaining.front()->MutableData()).Data, "id\n33333\n");
+        UNIT_ASSERT(generator.GenerateDataPortion().empty());
+    }
+
 #ifndef _win32_
     Y_UNIT_TEST(ResumesParquetFile) {
         TTempDir directory;

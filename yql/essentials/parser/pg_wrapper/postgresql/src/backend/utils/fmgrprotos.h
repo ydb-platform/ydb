@@ -2630,6 +2630,7 @@ extern Datum binary_upgrade_set_next_heap_relfilenode(PG_FUNCTION_ARGS);
 extern Datum binary_upgrade_set_next_index_relfilenode(PG_FUNCTION_ARGS);
 extern Datum binary_upgrade_set_next_toast_relfilenode(PG_FUNCTION_ARGS);
 extern Datum binary_upgrade_set_next_pg_tablespace_oid(PG_FUNCTION_ARGS);
+extern Datum binary_upgrade_set_next_attribute_versions(PG_FUNCTION_ARGS);
 extern Datum pg_event_trigger_table_rewrite_oid(PG_FUNCTION_ARGS);
 extern Datum pg_event_trigger_table_rewrite_reason(PG_FUNCTION_ARGS);
 extern Datum pg_event_trigger_ddl_commands(PG_FUNCTION_ARGS);

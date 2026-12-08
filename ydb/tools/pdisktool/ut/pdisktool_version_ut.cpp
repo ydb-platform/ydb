@@ -5,6 +5,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_rec.h>
+#include <ydb/core/blobstorage/vdisk/hullop/hullop_entryserialize.h>
 #include <ydb/core/blobstorage/vdisk/common/disk_part.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -24,8 +25,8 @@ Y_UNIT_TEST_SUITE(TPDiskToolVersionGuards) {
         constexpr ui32 placeholderSignature = TIdxDiskPlaceHolder::Signature;
         UNIT_ASSERT_VALUES_EQUAL_C(placeholderSignature, 0x12345679u,
             "TIdxDiskPlaceHolder::Signature changed; update pdisktool SST walker");
-        UNIT_ASSERT_VALUES_EQUAL_C(0x93F7ADD5u, 0x93F7ADD5u,
-            "THullDbSignatureRoutines magic; keep in sync with hull.cpp HullEntryMagic");
+        UNIT_ASSERT_VALUES_EQUAL_C(THullDbSignatureRoutines::CurSignature, 0x93F7ADD5u,
+            "Hull entry-point signature changed; update pdisktool HullEntryMagic");
     }
 
     Y_UNIT_TEST(OnDiskStructSizes) {

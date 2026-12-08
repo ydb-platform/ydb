@@ -531,7 +531,11 @@ TDqJoinBase DqMakePhyMapJoin(const TDqJoin& join, const TExprBase& leftInput, co
             .LeftJoinKeyNames(join.LeftJoinKeyNames())
             .RightJoinKeyNames(join.RightJoinKeyNames())
             .Settings()
-            .Build()
+                .Add<TCoNameValueTuple>()
+                    .Name().Build("MapJoin")
+                    .Value<TCoAtom>().Build("true")
+                    .Build()
+                .Build()
             .Done();
     } else if (useGraceCore) {
         auto flags = Build<TCoAtomList>(ctx, join.Pos())

@@ -316,15 +316,30 @@ private:
     NYdb::NQuery::TSession Session;
 };
 
-std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "") {
+// Controls whether the test DDL declares the column referenced by a DEFAULT.
+enum class EOtherColumn {
+    Include,
+    Omit,
+};
+
+std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "", EOtherColumn other = EOtherColumn::Include) {
     return prefix + R"(
         CREATE TABLE TestTable (
             k Int32 NOT NULL,
-            other Int32,
-            )" + columnDef + R"(,
+            )" + (other == EOtherColumn::Include ? "other Int32,\n            " : "") + columnDef + R"(,
             PRIMARY KEY (k)
         );
     )";
+}
+
+template <bool ThroughTableApi>
+void ExecuteDdlThroughApi(TTestFixture& fixture, const TString& query, auto&& getTableSession) {
+    if constexpr (ThroughTableApi) {
+        const auto result = getTableSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    } else {
+        fixture.Exec(query);
+    }
 }
 
 // The table the value tests use: `v` is filled by DefaultExpr when it is absent from the write
@@ -338,8 +353,85 @@ void AssertFromExpression(const NKikimrSchemeOp::TColumnDescription& col, const 
     UNIT_ASSERT(defaultExpression.GetStored());
     UNIT_ASSERT(defaultExpression.GetWritable());
     UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprText(), exprText);
+    UNIT_ASSERT(defaultExpression.HasExprTextVersion());
+    UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprTextVersion(), 1u);
     UNIT_ASSERT_VALUES_EQUAL_C(defaultExpression.DependencyColumnNamesSize(), 0u,
         "a DEFAULT expression must not have dependencies: " << defaultExpression.ShortDebugString());
+}
+
+constexpr ui32 BatchedDefaultColumnCount = 64;
+constexpr ui32 DefaultValueBase = 1000;
+constexpr ui32 OverriddenValueBase = 2000;
+
+TString BatchedDefaultColumnName(ui32 index) {
+    TStringBuilder name;
+    name << "d" << (index < 10 ? "0" : "") << index;
+    return name;
+}
+
+TString ManyDefaultsTableDDL() {
+    TStringBuilder ddl;
+    ddl << "CREATE TABLE TestTable (\n";
+
+    for (ui32 position = 0; position < BatchedDefaultColumnCount; ++position) {
+        const ui32 index = (position * 37 + 11) % BatchedDefaultColumnCount;
+        ddl << "    " << BatchedDefaultColumnName(index) << " Uint64 NOT NULL DEFAULT RandomNumber("
+            << index + 1 << ") * 0ul + " << DefaultValueBase + index << "ul,\n";
+    }
+
+    ddl << "    k Int32 NOT NULL,\n"
+        << "    PRIMARY KEY (k)\n"
+        << ");";
+    return ddl;
+}
+
+TString ManyDefaultsOverrideInsert() {
+    TStringBuilder columns;
+    TStringBuilder values;
+    bool first = true;
+
+    for (ui32 position = BatchedDefaultColumnCount; position > 0; --position) {
+        const ui32 index = position - 1;
+        if (index % 2 == 0) {
+            continue;
+        }
+
+        const TStringBuf separator = first ? "" : ", ";
+        columns << separator << BatchedDefaultColumnName(index);
+        values << separator << OverriddenValueBase + index << "ul";
+        first = false;
+    }
+
+    return TStringBuilder() << "INSERT INTO TestTable (" << columns << ", k) VALUES (" << values << ", 2);";
+}
+
+TString SelectManyDefaults() {
+    TStringBuilder query;
+    query << "SELECT k";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        query << ", " << BatchedDefaultColumnName(index);
+    }
+
+    return query << " FROM TestTable ORDER BY k;";
+}
+
+TString ExpectedManyDefaults() {
+    TStringBuilder expected;
+    expected << "[[1";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        expected << ";" << DefaultValueBase + index << "u";
+    }
+
+    expected << "];[2";
+
+    for (ui32 index = 0; index < BatchedDefaultColumnCount; ++index) {
+        const ui32 value = index % 2 == 0 ? DefaultValueBase + index : OverriddenValueBase + index;
+        expected << ";" << value << "u";
+    }
+
+    return expected << "]]";
 }
 
 enum class ESecondaryIndexKind {
@@ -523,20 +615,23 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST_TWIN(DefaultDialectIsStableAcrossApis, CreateThroughTableApi) {
         TTestFixture fixture;
         const TString expression = "(RandomNumber(1) * 0ul + 2ul) IN AsList(1ul, NULL)";
-        const auto ddl = DefaultExprDDL(TStringBuilder() << "v Bool DEFAULT " << expression);
+        const TString ddl = DefaultExprDDL(TStringBuilder()
+            << "nullable_in Bool DEFAULT 2 IN (1, NULL),\n"
+            << "nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),\n"
+            << "v Bool DEFAULT " << expression, "", EOtherColumn::Omit);
         auto tableClient = fixture.Runner().GetTableClient();
-        if (CreateThroughTableApi) {
-            auto schemeSession = tableClient.CreateSession().ExtractValueSync().GetSession();
-            auto result = schemeSession.ExecuteSchemeQuery(ddl).ExtractValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        } else {
-            fixture.Exec(ddl);
-        }
+        ExecuteDdlThroughApi<CreateThroughTableApi>(fixture, ddl, [&] {
+            return tableClient.CreateSession().ExtractValueSync().GetSession();
+        });
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_in"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_not_in"), "2 NOT IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
 
-        // The unmatched value is NULL under the canonical Query dialect. The legacy
-        // Table dialect would produce false, even though both fit the nullable column.
-        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(R"(
+            PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+            INSERT INTO TestTable (k) VALUES (1);
+        )");
         auto dataSession = tableClient.CreateSession().ExtractValueSync().GetSession();
         auto dataResult = dataSession.ExecuteDataQuery(
             "INSERT INTO `/Root/TestTable` (k) VALUES (2);",
@@ -555,7 +650,64 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
         UNIT_ASSERT_C(preparedResult.IsSuccess(), preparedResult.GetIssues().ToString());
 
-        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;#];[2;#];[3;#]]");
+        fixture.Check("SELECT k, nullable_in, nullable_not_in, v FROM TestTable ORDER BY k;",
+            "[[1;#;#;#];[2;#;#;#];[3;#;#;#]]");
+
+        const auto legacyIn = dataSession.ExecuteDataQuery("SELECT 2 IN (1, NULL) AS matched;",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(legacyIn.IsSuccess(), legacyIn.GetIssues().ToString());
+        TResultSetParser parser(legacyIn.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT(!parser.ColumnParser("matched").GetBool());
+    }
+
+    Y_UNIT_TEST_TWIN(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT true, empty_in Bool DEFAULT true"));
+
+        auto tableClient = fixture.Runner().GetTableClient();
+        auto session = tableClient.CreateSession().ExtractValueSync().GetSession();
+        const auto alter = [&](const TString& query) {
+            ExecuteDdlThroughApi<AlterThroughTableApi>(fixture, query, [&]() -> auto& { return session; });
+        };
+
+        alter("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 2 IN (1, NULL);");
+        const TString emptyIn = "IF(RandomNumber(1) * 0ul = 0ul, NULL, 2) IN ()";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT " << emptyIn << ";");
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "empty_in"), emptyIn);
+
+        auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT k, v, empty_in FROM TestTable;", "[[1;#;[%false]]]");
+
+        const TString expression = "(RandomNumber(1) * 0ul + 2ul) NOT IN AsList(1ul, NULL)";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";");
+
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, empty_in;", "[[2;#;[%false]]]");
+    }
+
+    Y_UNIT_TEST(FoldedDefaultInUsesDdlDialect) {
+        TTestFixture fixture;
+        const TString legacyIn = "PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;\n";
+        const auto assertDefault = [&](bool expected) {
+            const auto column = fixture.ColumnDesc("/Root/TestTable", "v");
+            UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromLiteral().value().bool_value(), expected);
+        };
+
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT EvaluateExpr(2 IN (1, NULL))", legacyIn));
+        assertDefault(false);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        fixture.Exec(legacyIn + "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT EvaluateExpr(2 NOT IN (1, NULL));");
+        assertDefault(true);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
+
+        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[%false]];[2;[%true]]]");
     }
 
     Y_UNIT_TEST(CreateCommitAndWriteNullableDefaultsInScript) {
@@ -608,6 +760,56 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
         fixture.Check("SELECT k, r IS NOT NULL FROM TestTable;", "[[1;%true]]");
+    }
+
+    Y_UNIT_TEST(CreateValidatesEachDefaultExpression) {
+        TTestFixture fixture(TFixtureOptions{.GeneratedStored = true});
+        const auto ddl = [](TStringBuf secondDefault) {
+            return TStringBuilder() << "CREATE TABLE TestTable ("
+                << "k Uint64 NOT NULL, first_default Uint64 DEFAULT RandomNumber(1), "
+                << "derived Uint64 AS (k + 1ul) STORED, "
+                << "second_default Uint64 DEFAULT " << secondDefault << ", PRIMARY KEY (k));";
+        };
+
+        fixture.Rejects(ddl("NoSuchDefaultFunction()"), "Unknown builtin: NoSuchDefaultFunction");
+
+        const auto badType = fixture.Rejects(ddl("ListLength(RandomNumber(2))"),
+            "Expected (optional) list or dict type, but got: Uint64");
+        UNIT_ASSERT_STRING_CONTAINS(badType, "DEFAULT expression of column second_default");
+
+        fixture.Rejects(ddl("1ul + EvaluateExpr(ListLength(1))"),
+            "Expected (optional) list or dict type, but got: Int32");
+
+        const auto unbound = fixture.Rejects(TStringBuilder() << "$factor = 0ul;\n"
+            << ddl("RandomNumber(2) * $factor"), "Unknown name: $factor");
+        UNIT_ASSERT_STRING_CONTAINS(unbound, "Compiling DEFAULT expression of column second_default");
+
+        fixture.Exec(ddl("RandomNumber(2)"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (10ul);");
+        fixture.Check("SELECT first_default IS NOT NULL, second_default IS NOT NULL, derived "
+            "FROM TestTable;", "[[%true;%true;[11u]]]");
+    }
+
+    Y_UNIT_TEST(StoredDefaultIsNotRevalidatedOnWrite) {
+        TTestFixture fixture;
+        // Install an expression accepted by the compiler but disallowed in new SQL definitions.
+        const TString expression = "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)";
+        fixture.Rejects(DefaultExprDDL(TStringBuilder() << "v String DEFAULT " << expression), "uses CurrentLanguageVersion");
+        const auto created = fixture.Runner().GetTestClient().CreateTable("/Root", TStringBuilder() << R"pb(
+            Name: "TestTable"
+            Columns { Name: "k" Type: "Int32" NotNull: true }
+            Columns { Name: "v" Type: "String" DefaultFromExpression {
+                Writable: true Stored: true ExprText: ")pb" << expression << R"pb("
+            } }
+            KeyColumnNames: "k"
+        )pb");
+        UNIT_ASSERT_VALUES_EQUAL(created, NMsgBusProxy::MSTATUS_OK);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (2);");
+        fixture.Check("SELECT k, COALESCE(v, 'missing') = (CurrentLanguageVersion() || '0') FROM TestTable ORDER BY k;",
+            "[[1;%true];[2;%true]]");
+        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression,
+            "uses CurrentLanguageVersion");
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {
@@ -728,6 +930,50 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
         fixture.Exec("INSERT INTO TestTable (k, a) VALUES (2, 100ul);");
         fixture.Check("SELECT k, a, b FROM TestTable ORDER BY k;", "[[1;[1u];[2u]];[2;[100u];[2u]]]");
+    }
+
+    Y_UNIT_TEST(BatchedDefaultsPreserveProjectionOrderAndNullability) {
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                expr_first Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 11ul,
+                ordinary_before Int32,
+                literal_middle Uint64 NOT NULL DEFAULT 22ul,
+                k Int32 NOT NULL,
+                nullable_expr Bool DEFAULT (RandomNumber(2) * 0ul + 2ul) IN AsList(1ul, NULL),
+                ordinary_after Utf8,
+                expr_last Uint64 DEFAULT RandomNumber(3) * 0ul + 33ul,
+                PRIMARY KEY (k)
+            );
+        )");
+
+        fixture.Exec(R"(
+            INSERT INTO TestTable (ordinary_after, k, ordinary_before)
+            VALUES ("first", 1, 7);
+        )");
+        fixture.Exec(R"(
+            INSERT INTO TestTable (expr_last, ordinary_before, k, expr_first, ordinary_after)
+            VALUES (99ul, 8, 2, 88ul, "second");
+        )");
+
+        fixture.Check(R"(
+            SELECT k, expr_first, ordinary_before, literal_middle,
+                nullable_expr, ordinary_after, expr_last
+            FROM TestTable ORDER BY k;
+        )", R"(
+            [[1;11u;[7];22u;#;["first"];[33u]];
+             [2;88u;[8];22u;#;["second"];[99u]]]
+        )");
+    }
+
+    Y_UNIT_TEST(ManyBatchedDefaultsMapToCorrectColumns) {
+        TTestFixture fixture;
+        fixture.Exec(ManyDefaultsTableDDL());
+
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(ManyDefaultsOverrideInsert());
+
+        fixture.Check(SelectManyDefaults(), ExpectedManyDefaults());
     }
 
     Y_UNIT_TEST(CoercibleType) {
@@ -1096,6 +1342,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
         fixture.Check("SELECT k, FromPg(v) FROM TestTable ORDER BY k;", "[[1;[42]];[2;[42]]]");
+    }
+
+    Y_UNIT_TEST(TableApiRecompilesDefaultWithTheCreationDialect) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT (ToPg(CAST(RandomNumber(1) AS String)) LIKE '1%')"));
+        auto session = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync().GetSession();
+        const auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT v IS NOT NULL FROM TestTable;", "[[%true]]");
     }
 
     Y_UNIT_TEST(PersistedPgDefaultUsesCurrentCompatibilityPolicy) {
@@ -1898,6 +2156,40 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "[[1;7u;8u;9u]]");
         fixture.Check("SELECT k, v, s, g FROM TestTable VIEW idx_v ORDER BY k;",
             "[[1;7u;8u;9u];[2;50u;51u;52u]]");
+    }
+
+    Y_UNIT_TEST(BatchedGeneratedExpressionsPreserveStoredVirtualAndDefaultMapping) {
+        auto appConfig = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                virtual_total Uint64 NOT NULL GENERATED ALWAYS AS (
+                    COALESCE(expr_tail, 0ul) + ordinary + literal_middle + expr_head + 2ul
+                ) VIRTUAL,
+                expr_tail Uint64 DEFAULT RandomNumber(2) * 0ul + 20ul,
+                ordinary Uint64 NOT NULL,
+                stored_total Uint64 NOT NULL GENERATED ALWAYS AS (
+                    COALESCE(expr_tail, 0ul) + ordinary + literal_middle + expr_head + 1ul
+                ) STORED,
+                literal_middle Uint64 NOT NULL DEFAULT 30ul,
+                k Int32 NOT NULL,
+                expr_head Uint64 NOT NULL DEFAULT RandomNumber(1) * 0ul + 10ul,
+                PRIMARY KEY (k)
+            );
+        )");
+
+        const TString columns = "k, expr_head, expr_tail, literal_middle, ordinary, stored_total, virtual_total";
+        const TString defaultedInsert = TStringBuilder()
+            << "INSERT INTO TestTable (ordinary, k) VALUES (4ul, 1) RETURNING " << columns << ";";
+        const TString explicitInsert = TStringBuilder()
+            << "INSERT INTO TestTable (expr_tail, k, literal_middle, expr_head, ordinary) "
+            << "VALUES (200ul, 2, 300ul, 100ul, 4ul) RETURNING " << columns << ";";
+        const TString select = TStringBuilder() << "SELECT " << columns << " FROM TestTable ORDER BY k;";
+
+        fixture.Check(defaultedInsert, "[[1;10u;[20u];30u;4u;65u;66u]]");
+        fixture.Check(explicitInsert, "[[2;100u;[200u];300u;4u;605u;606u]]");
+        fixture.Check(select, "[[1;10u;[20u];30u;4u;65u;66u];[2;100u;[200u];300u;4u;605u;606u]]");
     }
 
     Y_UNIT_TEST_TWIN(FailingDefaultIsEvaluatedBeforeUpsert, WithIndex) {
@@ -3114,6 +3406,75 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         checkAfterMaintenance(7, "[[1;[10];[42u]];[2;[20];#];[3;[30];[7u]];[4;[40];[43u]];[5;[50];[43u]];[6;[60];[43u]];[7;[70];[43u]]]");
     }
 
+    void RunTtlPass(Tests::TServer& server) {
+        auto& runtime = *server.GetRuntime();
+        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/TestTable");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        using TEraseResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back([tabletId = shards.front()](IEventHandle& event) {
+            if (event.GetTypeRewrite() != TEraseResponse::EventType) {
+                return false;
+            }
+            const auto& response = event.Get<TEraseResponse>()->Record;
+            if (response.GetTabletID() != tabletId) {
+                return false;
+            }
+            const auto status = response.GetStatus();
+            using TStatus = TEraseResponse::ProtoRecordType;
+            if (status == TStatus::ACCEPTED || status == TStatus::PARTIAL) {
+                return false;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(status, TStatus::OK, response.ShortDebugString());
+            return true;
+        });
+
+        TControlBoard::SetValue(true, runtime.GetAppData().Icb->SchemeShardControls.AllowConditionalEraseOperations);
+        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+        UNIT_ASSERT_C(runtime.DispatchEvents(options, TDuration::Minutes(5)), "conditional erase did not finish");
+    }
+
+    Y_UNIT_TEST_QUAD(TtlOnDefaultOrStoredGeneratedColumn, OnGenerated, WithIndex) {
+        const auto config = DefaultExprAppConfig({.GeneratedStored = true});
+        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& server = fixture.Runner().GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        runtime.SetFastSimulatedTime(false);
+        TControlBoard::SetValue(false, runtime.GetAppData().Icb->SchemeShardControls.AllowConditionalEraseOperations);
+        runtime.AdvanceCurrentTime(TDuration::Minutes(2));
+
+        fixture.Exec(Sprintf(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                created Timestamp DEFAULT IF(RandomNumber(1) * 0ul = 0ul,
+                    Timestamp("1970-01-01T00:00:01Z"), Timestamp("1970-01-01T00:00:00Z")),
+                extended Timestamp,
+                expires Timestamp GENERATED ALWAYS AS (COALESCE(extended, created)) STORED,
+                %s
+                PRIMARY KEY (k)
+            ) WITH (TTL = Interval("PT1M") ON %s);
+        )", WithIndex ? "INDEX by_expires GLOBAL ON (expires) COVER (created)," : "",
+            OnGenerated ? "expires" : "created"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+        fixture.Exec(R"(
+            INSERT INTO TestTable (k, created) VALUES (3, NULL), (4, Timestamp("1970-01-01T01:00:00Z"));
+        )");
+        fixture.Exec(R"(UPDATE TestTable SET extended = Timestamp("1970-01-01T01:00:00Z") WHERE k = 2;)");
+
+        auto checkRows = [&](const char* expected) {
+            fixture.Check("SELECT k, created, expires FROM TestTable ORDER BY k;", expected);
+            if (WithIndex) {
+                fixture.Check("SELECT k, created, expires FROM TestTable VIEW by_expires ORDER BY k;", expected);
+            }
+        };
+        checkRows("[[1;[1000000u];[1000000u]];[2;[1000000u];[3600000000u]];[3;#;#];[4;[3600000000u];[3600000000u]]]");
+        RunTtlPass(server);
+        checkRows(OnGenerated
+            ? "[[2;[1000000u];[3600000000u]];[3;#;#];[4;[3600000000u];[3600000000u]]]"
+            : "[[3;#;#];[4;[3600000000u];[3600000000u]]]");
+    }
+
     Y_UNIT_TEST(TtlUsesStoredTimestampsAfterDefaultChange) {
         TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto& server = fixture.Runner().GetTestServer();
@@ -3145,31 +3506,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const char* rows = "SELECT k, ts FROM TestTable ORDER BY k;";
         fixture.Check(rows, "[[1;[1000000u]];[2;[3600000000u]];[3;#];[4;[7200000000u]]]");
 
-        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/TestTable");
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-
-        using TEraseResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
-        TDispatchOptions options;
-        options.FinalEvents.emplace_back([tabletId = shards.front()](IEventHandle& event) {
-            if (event.GetTypeRewrite() != TEraseResponse::EventType) {
-                return false;
-            }
-            const auto& response = event.Get<TEraseResponse>()->Record;
-            if (response.GetTabletID() != tabletId) {
-                return false;
-            }
-            const auto status = response.GetStatus();
-            using TStatus = TEraseResponse::ProtoRecordType;
-            if (status == TStatus::ACCEPTED || status == TStatus::PARTIAL) {
-                return false;
-            }
-            UNIT_ASSERT_VALUES_EQUAL_C(status, TStatus::OK, response.ShortDebugString());
-            return true;
-        });
-
-        TControlBoard::SetValue(true, allowErase);
-        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
-        UNIT_ASSERT_C(runtime.DispatchEvents(options, TDuration::Minutes(5)), "conditional erase did not finish");
+        RunTtlPass(server);
         fixture.Check(rows, "[[2;[3600000000u]];[3;#];[4;[7200000000u]]]");
     }
 

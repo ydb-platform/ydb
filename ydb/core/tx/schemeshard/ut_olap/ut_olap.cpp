@@ -1046,15 +1046,24 @@ Y_UNIT_TEST_SUITE(TOlap) {
         TTestEnv env(runtime);
         ui64 txId = 100;
 
+        const auto describe = [&] {
+            return DescribePrivatePath(runtime, "/MyRoot/ColumnTable").GetPathDescription().GetColumnTableDescription();
+        };
         auto checkMultiColumnStatistics = [&](const TSet<TString>& expectedNames) {
-            auto descr = DescribePrivatePath(runtime, "/MyRoot/ColumnTable");
-            const auto& tableDesc = descr.GetPathDescription().GetColumnTableDescription();
+            const auto tableDesc = describe();
+            THashMap<TString, ui32> columnIds;
+            for (const auto& column : tableDesc.GetSchema().GetColumns()) {
+                columnIds.emplace(column.GetName(), column.GetId());
+            }
             TSet<TString> names;
             for (const auto& stat : tableDesc.GetMultiColumnStatistics()) {
                 names.insert(stat.GetName());
                 // column names must be resolved to ids on persist
                 UNIT_ASSERT_VALUES_EQUAL(stat.ColumnNamesSize(), stat.ColumnIdsSize());
                 UNIT_ASSERT(stat.ColumnNamesSize() > 0);
+                for (size_t i = 0; i < stat.ColumnNamesSize(); ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(stat.GetColumnIds(i), columnIds.at(stat.GetColumnNames(i)));
+                }
                 UNIT_ASSERT(stat.TypesSize() > 0);
                 for (const auto type : stat.GetTypes()) {
                     UNIT_ASSERT_EQUAL(
@@ -1066,8 +1075,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
         };
 
         auto checkStatisticsColumns = [&](const TString& statName, const TVector<TString>& expectedColumns) {
-            auto descr = DescribePrivatePath(runtime, "/MyRoot/ColumnTable");
-            const auto& tableDesc = descr.GetPathDescription().GetColumnTableDescription();
+            const auto tableDesc = describe();
             for (const auto& stat : tableDesc.GetMultiColumnStatistics()) {
                 if (stat.GetName() != statName) {
                     continue;
@@ -1126,10 +1134,52 @@ Y_UNIT_TEST_SUITE(TOlap) {
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "ColumnTable"
             UpsertMultiColumnStatistics { Name: "s1" ColumnNames: "data" Types: COUNT_MIN_SKETCH }
+            UpsertMultiColumnStatistics { Name: "dependent" ColumnNames: "key1" ColumnNames: "data" Types: COUNT_MIN_SKETCH }
+            UpsertMultiColumnStatistics { Name: "retained" ColumnNames: "timestamp" Types: COUNT_MIN_SKETCH }
         )", {NKikimrScheme::StatusAccepted});
         env.TestWaitNotification(runtime, txId);
-        checkMultiColumnStatistics({"s1"});
+        checkMultiColumnStatistics({"s1", "dependent", "retained"});
         checkStatisticsColumns("s1", {"data"});
+
+        const auto before = describe().SerializeAsString();
+        const auto localId = DescribePath(runtime, "/MyRoot/ColumnTable").GetPathId();
+        for (const auto& field : TVector<TString>{
+                "ReplicationConfig { Mode: REPLICATION_MODE_READ_ONLY }", "Id_Deprecated: 999",
+                TStringBuilder() << "PathId { OwnerId: " << TTestTxConfig::SchemeShard << " LocalId: " << localId << " }"}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                Name: "ColumnTable"
+                DropMultiColumnStatistics: "retained"
+                MultiColumnStatistics { Name: "new_stat" ColumnNames: "data" }
+            )" << field, {{NKikimrScheme::StatusSchemeError, "is not supported alongside statistics on column tables"}});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(describe().SerializeAsString(), before);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { DropColumns { Name: "data" } }
+            UpsertMultiColumnStatistics { Name: "invalid" ColumnNames: "data" }
+        )", {{NKikimrScheme::StatusSchemeError, "Undefined column: data"}});
+        UNIT_ASSERT_VALUES_EQUAL(describe().SerializeAsString(), before);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                DropColumns { Name: "data" }
+                AddColumns { Name: "other" Type: "Utf8" }
+            }
+            UpsertMultiColumnStatistics { Name: "s1" ColumnNames: "other" Types: COUNT_MIN_SKETCH }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkMultiColumnStatistics({"s1", "retained"});
+        checkStatisticsColumns("s1", {"other"});
+
+        runtime.GetAppData().FeatureFlags.SetEnableColumnStatistics(false);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { DropColumns { Name: "other" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        checkMultiColumnStatistics({"retained"});
     }
 
     Y_UNIT_TEST(AlterShardReadFlagsCompletesSynchronously) {
@@ -1171,6 +1221,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         csController->SetForcedGenerateInternalPathId(!Transfer);
         runtime.GetAppData().ColumnShardConfig.SetGenerateInternalPathId(!Transfer);
+        if (Transfer) {
+            runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(false);
+        }
         ui64 txId = 100;
 
         TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
@@ -1291,10 +1344,17 @@ Y_UNIT_TEST_SUITE(TOlap) {
                 return ev->Cookie == alterTxId;
             });
 
-        TestAlterColumnTable(runtime, alterTxId, "/MyRoot", R"(
-            Name: "ColumnTable"
-            UpsertMultiColumnStatistics { Name: "s1" ColumnNames: "data" Types: EQ_HEIGHT_HISTOGRAM }
-        )", {NKikimrScheme::StatusAccepted});
+        if constexpr (Restart) {
+            TestAlterTable(runtime, alterTxId, "/MyRoot", R"(
+                Name: "ColumnTable"
+                MultiColumnStatistics { Name: "s1" ColumnNames: "data" Types: EQ_HEIGHT_HISTOGRAM }
+            )", {NKikimrScheme::StatusAccepted});
+        } else {
+            TestAlterColumnTable(runtime, alterTxId, "/MyRoot", R"(
+                Name: "ColumnTable"
+                UpsertMultiColumnStatistics { Name: "s1" ColumnNames: "data" Types: EQ_HEIGHT_HISTOGRAM }
+            )", {NKikimrScheme::StatusAccepted});
+        }
 
         runtime.WaitFor("statistics publication acknowledgement", [&] { return !publicationAcks.empty(); });
         if constexpr (Restart) {
@@ -2349,6 +2409,118 @@ Y_UNIT_TEST_SUITE(TOlap) {
                 }
             }
         )", {NKikimrScheme::StatusSchemeError});
+    }
+
+    Y_UNIT_TEST(ResetSchemaOptions) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+
+        auto describeOptions = [&]() {
+            auto descr = DescribePrivatePath(runtime, "/MyRoot/ColumnTable");
+            return descr.GetPathDescription().GetColumnTableDescription().GetSchema().GetOptions();
+        };
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                Options {
+                    ScanReaderPolicyName: "SIMPLE"
+                    DeduplicationEnabled: false
+                    CacheBlobsAfterWrite: true
+                    InsertOptions { BuildIndexesEnabled: true BuildIndexesMinBlobBytes: 1024 }
+                    CompactionPlannerConstructor { ClassName: "tiling" Tiling { } }
+                    MetadataManagerConstructor { ClassName: "local_db" LocalDB { } }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "SIMPLE");
+            UNIT_ASSERT(options.HasDeduplicationEnabled());
+            UNIT_ASSERT(!options.GetDeduplicationEnabled());
+            UNIT_ASSERT(options.GetCacheBlobsAfterWrite());
+            UNIT_ASSERT(options.GetInsertOptions().GetBuildIndexesEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetInsertOptions().GetBuildIndexesMinBlobBytes(), 1024u);
+            UNIT_ASSERT(options.HasCompactionPlannerConstructor());
+            UNIT_ASSERT(options.HasMetadataManagerConstructor());
+        }
+
+        // an alter that does not mention an option keeps its value
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { Options { ScanReaderPolicyName: "PLAIN" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(options.GetCacheBlobsAfterWrite());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "PLAIN");
+        }
+
+        // A rejected request leaves the options as they were, including its resets that are fine by themselves
+        // (DEDUPLICATION_ENABLED here). Explicit false and zero values conflict with a reset too.
+        const TVector<std::pair<TString, TString>> rejectedRequests = {
+            {R"(ResetOptions: "UNKNOWN")", "unknown option 'UNKNOWN'; known options: COMPACTION_PLANNER, COMPACTION_PLANNER.CLASS_NAME"},
+            {R"(ResetOptions: "SCHEME_NEED_ACTUALIZATION")", "unknown option 'SCHEME_NEED_ACTUALIZATION'"},
+            {R"(CompactionPlannerConstructor { ClassName: "tiling" Tiling { } } ResetOptions: "COMPACTION_PLANNER")",
+                "option COMPACTION_PLANNER is both set and reset"},
+            {R"(CompactionPlannerConstructor { ClassName: "tiling" Tiling { } } ResetOptions: "COMPACTION_PLANNER.CLASS_NAME")",
+                "option COMPACTION_PLANNER.CLASS_NAME is both set and reset"},
+            {R"(MetadataManagerConstructor { ClassName: "local_db" LocalDB { } } ResetOptions: "METADATA_MEMORY_MANAGER")",
+                "option METADATA_MEMORY_MANAGER is both set and reset"},
+            {R"(ScanReaderPolicyName: "SIMPLE" ResetOptions: "SCAN_READER_POLICY_NAME")", "option SCAN_READER_POLICY_NAME is both set and reset"},
+            {R"(CacheBlobsAfterWrite: false ResetOptions: "CACHE_BLOBS_AFTER_WRITE")", "option CACHE_BLOBS_AFTER_WRITE is both set and reset"},
+            {R"(InsertOptions { BuildIndexesEnabled: false } ResetOptions: "INSERT_OPTIONS")", "option INSERT_OPTIONS is both set and reset"},
+            {R"(InsertOptions { BuildIndexesMinBlobBytes: 0 } ResetOptions: "INSERT_OPTIONS")", "option INSERT_OPTIONS is both set and reset"},
+            {R"(DeduplicationEnabled: false)", "option DEDUPLICATION_ENABLED is both set and reset"},
+        };
+        const auto optionsBeforeRejected = describeOptions().SerializeAsString();
+        for (const auto& [options, reason] : rejectedRequests) {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                Name: "ColumnTable"
+                AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" )" << options << R"( } }
+            )", {{NKikimrScheme::StatusSchemeError, reason}});
+            UNIT_ASSERT_VALUES_EQUAL(describeOptions().SerializeAsString(), optionsBeforeRejected);
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(!options.HasDeduplicationEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "PLAIN");
+            UNIT_ASSERT(options.HasCompactionPlannerConstructor());
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                Options {
+                    ResetOptions: "SCAN_READER_POLICY_NAME"
+                    ResetOptions: "INSERT_OPTIONS"
+                    ResetOptions: "COMPACTION_PLANNER"
+                    ResetOptions: "METADATA_MEMORY_MANAGER.CLASS_NAME"
+                    ResetOptions: "CACHE_BLOBS_AFTER_WRITE"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(!options.HasScanReaderPolicyName());
+            UNIT_ASSERT(!options.HasInsertOptions());
+            UNIT_ASSERT(!options.HasCompactionPlannerConstructor());
+            UNIT_ASSERT(!options.HasMetadataManagerConstructor());
+            UNIT_ASSERT(!options.HasCacheBlobsAfterWrite());
+        }
     }
 
     Y_UNIT_TEST(AlterTtl) {

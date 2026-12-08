@@ -40,7 +40,7 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         NOlap::TBlobManagerDb blobManagerDb(txc.DB);
         changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobManagerDb, true);
 
-        Self->UpdateIndexCounters();
+        Self->PublishShardCounters();
     } else {
         TBlobGroupSelector dsGroupSelector(Self->Info());
         NOlap::TBlobManagerDb blobsDb(txc.DB);
@@ -89,7 +89,7 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
         Ev->Get()->IndexChanges->WriteIndexOnComplete(Self, context);
     }
 
-    Self->EnqueueBackgroundActivities(false);
+    Self->EnqueueBackgroundActivities();
     changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, Ev->Get()->GetPutStatus() == NKikimrProto::OK);
     NYDBTest::TControllers::GetColumnShardController()->OnWriteIndexComplete(*changes, *Self);
 }

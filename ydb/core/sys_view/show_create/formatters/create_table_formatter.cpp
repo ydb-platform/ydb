@@ -1443,6 +1443,20 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
             ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected cdc stream format");
     }
 
+    switch (cdcStream.GetCompression()) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
+            Stream << del << "COMPRESSION = 'ZSTD'";
+            del = ", ";
+            if (cdcStream.HasCompressionLevel()) {
+                Stream << del << "COMPRESSION_LEVEL = " << cdcStream.GetCompressionLevel();
+            }
+            break;
+        default:
+            ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected cdc stream compression codec");
+    }
+
     if (cdcStream.GetVirtualTimestamps()) {
         Stream << del << "VIRTUAL_TIMESTAMPS = TRUE";
         del = ", ";
@@ -1978,6 +1992,8 @@ void TCreateTableFormatter::Format(const NKikimrSchemeOp::TColumnDataLifeCycle& 
                 Stream << ", ";
             }
             switch (tier.GetActionCase()) {
+                case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kMoveToTier:
+                    ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "MoveToTier is supported only for row tables");
                 case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
                     Format(tier.GetApplyAfterSeconds());
                     break;

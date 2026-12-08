@@ -371,6 +371,7 @@ bool FillCreateTableColumnDesc(NKikimrSchemeOp::TTableDescription& tableDesc, co
         if (cMeta.IsDefaultFromExpression()) {
             auto& generated = *columnDesc.MutableDefaultFromExpression();
             generated.SetExprText(cMeta.DefaultExpression->ExprText);
+            generated.SetExprTextVersion(cMeta.DefaultExpression->ExprTextVersion);
             generated.SetStored(cMeta.DefaultExpression->Stored);
             generated.SetWritable(cMeta.DefaultExpression->Writable);
             for (const auto& dependency : cMeta.DefaultExpression->Dependencies) {

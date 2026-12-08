@@ -1,7 +1,7 @@
 LIBRARY()
 
 PEERDIR(
-    yql/essentials/public/purecalc/common
+    yql/essentials/public/purecalc/interface
     yql/essentials/public/purecalc/io_specs/protobuf_raw
 )
 

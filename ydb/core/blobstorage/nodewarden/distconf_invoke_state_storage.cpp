@@ -13,17 +13,15 @@ namespace NKikimr::NStorage {
 
     bool TInvokeRequestHandlerActor::GetRecommendedStateStorageConfig(NKikimrBlobStorage::TStateStorageConfig* currentConfig, bool pileupReplicas, ui32 overrideReplicasInRingCount, ui32 overrideRingsCount, ui32 replicasSpecificVolume) {
         const NKikimrBlobStorage::TStorageConfig& config = *Self->StorageConfig;
+        const auto& selfManagement = config.GetSelfManagementConfig();
         bool result = true;
         std::unordered_set<ui32> usedNodes;
 
 #define GENERATE_CONFIG(NAME) \
     { \
-        std::unordered_set<ui32> nodesToUse; \
-        if (Self->Cfg->SelfManagementConfig && Self->Cfg->SelfManagementConfig->NAME##SelfHealAllowedNodesSize()) { \
-            const auto& allowedNodes = Self->Cfg->SelfManagementConfig->Get##NAME##SelfHealAllowedNodes(); \
-            nodesToUse.insert(allowedNodes.begin(), allowedNodes.end()); \
-        } \
-        const bool automaticManagement = !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(); \
+        const auto& allowedNodes = selfManagement.Get##NAME##SelfHealAllowedNodes(); \
+        const std::unordered_set<ui32> nodesToUse(allowedNodes.begin(), allowedNodes.end()); \
+        const bool automaticManagement = selfManagement.GetAutomatic##NAME##Management(); \
         result &= Self->GenerateStateStorageConfig(currentConfig->Mutable##NAME##Config(), config, usedNodes, nodesToUse, &config.Get##NAME##Config(), automaticManagement, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume); \
         if (pileupReplicas) { \
             usedNodes.clear(); \
@@ -77,8 +75,10 @@ namespace NKikimr::NStorage {
             }
         };
         #define F(NAME) \
-            process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
-                &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info);
+            if (config.GetSelfManagementConfig().GetAutomatic##NAME##Management()) { \
+                process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
+                    &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info); \
+            }
         F(StateStorage)
         F(StateStorageBoard)
         F(SchemeBoard)
@@ -160,12 +160,12 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Failed to generate a nonempty " << name << " configuration";
             }
         };
-        const auto *selfManagement = Self->Cfg->SelfManagementConfig.get();
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageManagement(),
+        const auto& selfManagement = Self->StorageConfig->GetSelfManagementConfig();
+        ensureGenerated(selfManagement.GetAutomaticStateStorageManagement(),
             targetConfig.GetStateStorageConfig(), "StateStorage");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticStateStorageBoardManagement(),
             targetConfig.GetStateStorageBoardConfig(), "StateStorageBoard");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticSchemeBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticSchemeBoardManagement(),
             targetConfig.GetSchemeBoardConfig(), "SchemeBoard");
         if (!goodConfig && !forceHeal) {
             throw TExError() << "Recommended configuration has faulty nodes and can not be applyed";
@@ -178,6 +178,7 @@ namespace NKikimr::NStorage {
             Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, Self->StateStorageSelfHealActor.value(), Self->SelfId(), nullptr, 0));
             Self->StateStorageSelfHealActor.reset();
         }
+        Self->StateStorageSelfHealPermissions = {};
         enum ReconfigType {
             NONE,
             ONE_NODE,
@@ -341,7 +342,7 @@ namespace NKikimr::NStorage {
             return ReconfigType::FULL;
         };
         #define NEED_RECONFIG(NAME) needReconfig( \
-            !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(), \
+            selfManagement.GetAutomatic##NAME##Management(), \
             &NKikimrBlobStorage::TStateStorageConfig::Clear##NAME##Config, \
             &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info)
         auto needReconfigSS = NEED_RECONFIG(StateStorage);
@@ -430,6 +431,35 @@ namespace NKikimr::NStorage {
         Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageSelfhealActor(op->Sender, op->Cookie,
             TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig));
         Finish(TResult::OK, std::nullopt);
+    }
+
+    void TInvokeRequestHandlerActor::FilterStateStorageSelfHealStep(TQuery& command) const {
+        const auto& allowed = Self->StateStorageSelfHealPermissions;
+        if (command.HasReconfigStateStorage()) {
+            auto& step = *command.MutableReconfigStateStorage();
+            if (!allowed.StateStorage) {
+                step.ClearStateStorageConfig();
+            }
+            if (!allowed.StateStorageBoard) {
+                step.ClearStateStorageBoardConfig();
+            }
+            if (!allowed.SchemeBoard) {
+                step.ClearSchemeBoardConfig();
+            }
+            if (step.HasStateStorageConfig() || step.HasStateStorageBoardConfig() || step.HasSchemeBoardConfig()) {
+                return;
+            }
+        } else {
+            Y_ABORT_UNLESS(command.HasReassignStateStorageNode());
+            auto& step = *command.MutableReassignStateStorageNode();
+            step.SetStateStorage(step.GetStateStorage() && allowed.StateStorage);
+            step.SetStateStorageBoard(step.GetStateStorageBoard() && allowed.StateStorageBoard);
+            step.SetSchemeBoard(step.GetSchemeBoard() && allowed.SchemeBoard);
+            if (step.GetStateStorage() || step.GetStateStorageBoard() || step.GetSchemeBoard()) {
+                return;
+            }
+        }
+        throw TExRace() << "Current policy requires a fresh State Storage self-heal plan for all subsystems in this step";
     }
 
     void TInvokeRequestHandlerActor::ReconfigStateStorage(const NKikimrBlobStorage::TStateStorageConfig& cmd) {

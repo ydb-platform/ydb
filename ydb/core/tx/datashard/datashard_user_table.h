@@ -11,6 +11,7 @@
 
 #include <util/generic/ptr.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <optional>
 
@@ -45,8 +46,11 @@ struct TUserTable : public TThrRefBase {
             , Codec(ExtractDbCodec(family))
             , Cache(ExtractDbCache(family))
             , CacheMode(ExtractDbCacheMode(family))
-            , KeyIndexInDescriptor(family.GetKeyIndexInDescriptor())
-            , GroupIndexesInDescriptor(family.GetGroupIndexesInDescriptor())
+            , IsNamedTier(family.GetIsNamedTier())
+            , KeyIndexInDescriptor(IsNamedTier
+                ? (!family.HasKeyIndexInDescriptor() || family.GetKeyIndexInDescriptor()) : false)
+            , GroupIndexesInDescriptor(IsNamedTier
+                ? (!family.HasGroupIndexesInDescriptor() || family.GetGroupIndexesInDescriptor()) : false)
             , Room(new TStorageRoom(family.GetRoom()))
             , Name(family.GetName())
         {
@@ -71,10 +75,10 @@ struct TUserTable : public TThrRefBase {
                 ColumnCacheMode = family.GetColumnCacheMode();
                 CacheMode = ToDbCacheMode(ColumnCacheMode);
             }
-            if (family.HasKeyIndexInDescriptor()) {
+            if (IsNamedTier && family.HasKeyIndexInDescriptor()) {
                 KeyIndexInDescriptor = family.GetKeyIndexInDescriptor();
             }
-            if (family.HasGroupIndexesInDescriptor()) {
+            if (IsNamedTier && family.HasGroupIndexesInDescriptor()) {
                 GroupIndexesInDescriptor = family.GetGroupIndexesInDescriptor();
             }
             if (family.GetStorageConfig().HasDataThreshold()) {
@@ -128,6 +132,14 @@ struct TUserTable : public TThrRefBase {
             Room = room;
         }
 
+        void SerializeIndexPlacement(NKikimrSchemeOp::TFamilyDescription& family) const {
+            if (IsNamedTier) {
+                family.SetIsNamedTier(true);
+            }
+            family.SetKeyIndexInDescriptor(KeyIndexInDescriptor);
+            family.SetGroupIndexesInDescriptor(GroupIndexesInDescriptor);
+        }
+
         NKikimrSchemeOp::EColumnCodec ColumnCodec;
         TMaybe<i32> ColumnCodecLevel;
         NKikimrSchemeOp::EColumnCache ColumnCache;
@@ -141,6 +153,7 @@ struct TUserTable : public TThrRefBase {
         ECodec Codec;
         ECache Cache;
         ECacheMode CacheMode;
+        bool IsNamedTier;
         bool KeyIndexInDescriptor;
         bool GroupIndexesInDescriptor;
         TStorageRoom::TPtr Room;
@@ -387,7 +400,7 @@ struct TUserTable : public TThrRefBase {
         using EMode = NKikimrSchemeOp::ECdcStreamMode;
         using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
         using EState = NKikimrSchemeOp::ECdcStreamState;
-        using EHeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatMode;
+        using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
         using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
 
         TString Name;
@@ -400,7 +413,7 @@ struct TUserTable : public TThrRefBase {
         TMaybe<TString> AwsRegion;
         bool UserSIDs = false;
         bool TraceIds = false;
-        EHeartbeatMode HeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect;
+        EPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
         ui64 AggregatorTabletId = 0;
         ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
         i32 CompressionLevel = 0;
@@ -417,7 +430,7 @@ struct TUserTable : public TThrRefBase {
             , SchemaChanges(streamDesc.GetSchemaChanges())
             , UserSIDs(streamDesc.GetUserSIDs())
             , TraceIds(streamDesc.GetTraceIds())
-            , HeartbeatMode(streamDesc.GetHeartbeatMode())
+            , PartitioningMode(streamDesc.GetPartitioningMode())
             , AggregatorTabletId(streamDesc.GetAggregatorTabletId())
             , Compression(streamDesc.GetCompression())
             , CompressionLevel(streamDesc.HasCompressionLevel() ? streamDesc.GetCompressionLevel() : 0)
@@ -596,7 +609,7 @@ struct TUserTable : public TThrRefBase {
 
     TUserTable() { }
 
-    TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid); // for create
+    TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid); // for create
     TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr); // for alter
 
     void ApplyCreate(NTabletFlatExecutor::TTransactionContext& txc, const TString& tableName,

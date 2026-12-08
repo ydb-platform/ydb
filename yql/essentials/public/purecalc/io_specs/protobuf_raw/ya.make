@@ -1,7 +1,8 @@
 LIBRARY()
 
 PEERDIR(
-    yql/essentials/public/purecalc/common
+    library/cpp/time_provider
+    yql/essentials/public/purecalc/interface
     yql/essentials/public/purecalc/helpers/protobuf
 )
 

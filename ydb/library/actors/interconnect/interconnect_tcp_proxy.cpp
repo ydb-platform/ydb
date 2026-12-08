@@ -153,6 +153,7 @@ namespace NActors {
                 : name;
             Metrics->SetPeerInfo(name, info.Location.GetDataCenterId(), peerLabel);
             PeerBridgePileName = info.Location.GetBridgePileName();
+            PeerDataCenter = info.Location.GetDataCenter();
 
             YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT, "Configured for host",
                 {"logPrefix", LogPrefix},
@@ -201,7 +202,8 @@ namespace NActors {
 
         // create and register handshake actor
         OutgoingHandshakeActor = Register(CreateOutgoingHandshakeActor(Common, GenerateSessionVirtualId(),
-            TActorId(), PeerNodeId, 0, TechnicalPeerHostName, TSessionParams()), TMailboxType::ReadAsFilled);
+            TActorId(), PeerNodeId, 0, TechnicalPeerHostName, TSessionParams(), PeerDataCenter),
+            TMailboxType::ReadAsFilled);
         OutgoingHandshakeActorCreated = TActivationContext::Now();
 
         // prepare for new handshake
@@ -223,7 +225,8 @@ namespace NActors {
 
         // create and register handshake actor
         OutgoingHandshakeActor = Register(CreateOutgoingHandshakeActor(Common, SessionVirtualId,
-            RemoteSessionVirtualId, PeerNodeId, inputCounter, TechnicalPeerHostName, Session->GetParams()),
+            RemoteSessionVirtualId, PeerNodeId, inputCounter, TechnicalPeerHostName, Session->GetParams(),
+            PeerDataCenter),
             TMailboxType::ReadAsFilled);
         OutgoingHandshakeActorCreated = TActivationContext::Now();
     }
@@ -1122,7 +1125,8 @@ namespace NActors {
             return notice;
         };
 
-        LOG_NOTICE_SOURCELESS(ctx, NActorsServices::INTERCONNECT, "[YDBE-02001] %s", makeNotice().data());
+        YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
+            {"notice", makeNotice()});
     }
 
     void TInterconnectProxyTCP::AppendSuppressedErrorStateLogs(TStringBuilder& stream, ui64 globalSuppressed, ui64 perPeerSuppressed) const {
@@ -1179,7 +1183,8 @@ namespace NActors {
                     AppendHandshakeFailDebugInfo(notice, "ICP32", explanation);
                     return notice;
                 };
-                LOG_NOTICE_SOURCELESS(ctx, NActorsServices::INTERCONNECT, "[YDBE-02001] %s", makeNotice().data());
+                YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
+                    {"notice", makeNotice()});
 
                 YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT, "Transit to hold-by-error state",
                     {"logPrefix", LogPrefix},

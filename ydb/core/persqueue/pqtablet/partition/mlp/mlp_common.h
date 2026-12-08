@@ -59,9 +59,14 @@ struct TReadMessage {
 };
 
 struct TReadResult : public TResult {
-    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages)
+    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages, TDuration waitDuration)
         : TResult(sender, cookie)
         , Messages(std::move(messages))
+        , WaitDuration(waitDuration)
+    {}
+
+    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages)
+        : TReadResult(sender, cookie, std::move(messages), TDuration::Zero())
     {}
 
     std::deque<TReadMessage> Messages;

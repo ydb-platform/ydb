@@ -915,7 +915,7 @@ void TConsumerActor::ProcessEventQueue() {
             continue;
         }
 
-        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages)).WaitDuration = waitDuration;
+        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages), waitDuration);
     }
 
     ReadRequestsQueue = std::move(readRequestsQueue);

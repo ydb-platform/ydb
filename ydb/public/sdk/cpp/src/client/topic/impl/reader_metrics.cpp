@@ -213,9 +213,15 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
         std::lock_guard guard(TopicsLock);
         auto& topic = Topics[path];
         if (!topic) {
-            auto labels = Labels;
-            labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-            topic.reset(new TTopic(*this, std::move(labels)));
+            // Built after the insertion: a topic lists itself for good, so it must not die if inserting it throws.
+            try {
+                auto labels = Labels;
+                labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
+                topic.reset(new TTopic(*this, std::move(labels)));
+            } catch (...) {
+                Topics.erase(path); // the map never holds a null topic
+                throw;
+            }
         }
         return std::shared_ptr<TTopic>(shared_from_this(), topic.get());
     } catch (...) {
@@ -360,7 +366,8 @@ bool TReaderMetrics::TTopic::ExportGauge(std::shared_ptr<NMetrics::IObservableGa
 bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
     std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final)
 {
-    if (!counter.Pending.load()) {
+    const auto pending = counter.Pending.load();
+    if (!pending) {
         return true;
     }
     if (!counter.Refused && !counter.Instrument) {
@@ -388,14 +395,16 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
     if (!budget) {
         return false;
     }
-    --budget;
-    const auto delta = counter.Pending.exchange(0);
+    // One unit per item: a registry without an O(1) Add calls Inc() for each. The rest waits for the next turn.
+    const auto delta = std::min<std::uint64_t>(pending, budget);
+    counter.Pending.fetch_sub(delta); // hooks only add, so Pending still holds at least `pending`
+    budget -= delta;
     try {
         counter.Instrument->Add(delta);
     } catch (...) {
         // The registry may have applied a part of the delta, so it is not sent again.
     }
-    return true;
+    return delta == pending;
 }
 
 void TReaderMetrics::TNode::ReleaseCounter(TCounter& counter) noexcept {

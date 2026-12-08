@@ -1,3 +1,4 @@
+#include <ydb/core/backup/common/workload_manager.h>
 #include "schemeshard_info_types.h"
 
 #include "schemeshard_generated_column_utils.h"
@@ -4132,9 +4133,30 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
         return result;
     };
 
-    auto init = [&](const NBackup::TSchemaMapping::TItem& schemaMappingItem, NSchemeShard::TImportInfo::TItem& item) {
+    const auto databaseRoot = TPath::Init(DomainPathId, ss).PathString();
+    auto mappedDestination = [&](const TString& src, NBackup::EWorkloadObject kind) {
+        if (kind == NBackup::EWorkloadObject::None) {
+            return combineDstPath(src, dstRoot);
+        }
+        return TString(TStringBuilder() << databaseRoot << "/" << NBackup::WorkloadDatabaseRoot
+            << TStringBuf(src).SubStr(NBackup::WorkloadArchiveRoot.size()));
+    };
+
+    auto validateDestination = [&](const TString& src, NBackup::EWorkloadObject kind, const TString& dst, TString& explain) {
+        if (kind != NBackup::EWorkloadObject::None) {
+            if (dst == mappedDestination(src, kind)) {
+                return true;
+            }
+            explain = TStringBuilder() << "Cannot relocate database workload object " << src << " to " << dst;
+            return false;
+        }
+        return ValidateImportDstPath(dst, ss, explain);
+    };
+
+    auto init = [&](const NBackup::TSchemaMapping::TItem& schemaMappingItem, NBackup::EWorkloadObject kind, NSchemeShard::TImportInfo::TItem& item) {
         item.SrcPrefix = TStringBuilder() << sourcePrefix << NBackup::NormalizeItemPrefix(schemaMappingItem.ExportPrefix);
         item.SrcPath = schemaMappingItem.ObjectPath;
+        item.WorkloadKind = kind;
         item.ExportItemIV = schemaMappingItem.IV;
     };
 
@@ -4145,15 +4167,21 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                 continue;
             }
 
-            TString dstPath = combineDstPath(schemaMappingItem.ObjectPath, dstRoot);
+            const auto kind = NBackup::WorkloadObjectFromPath(schemaMappingItem.ObjectPath);
+            if (!WorkloadRestoreEnabled && kind != NBackup::EWorkloadObject::None) {
+                result.SkippedWorkload = true;
+                continue;
+            }
+
+            TString dstPath = mappedDestination(schemaMappingItem.ObjectPath, kind);
             TString explain;
-            if (!ValidateImportDstPath(dstPath, ss, explain)) {
+            if (!validateDestination(schemaMappingItem.ObjectPath, kind, dstPath, explain)) {
                 result.AddError(explain);
                 continue;
             }
 
             auto& item = items.emplace_back(dstPath);
-            init(schemaMappingItem, item);
+            init(schemaMappingItem, kind, item);
         }
     } else { // Take existing items from items list
         using TMapping = THashMap<TString, std::vector<std::pair<size_t /* index in schema mapping */, TString /* path suffix */>>>;
@@ -4197,6 +4225,16 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                         continue;
                     }
 
+                    const auto kind = NBackup::WorkloadObjectFromPath(schemaMappingItem.ObjectPath);
+                    if (!WorkloadRestoreEnabled && kind != NBackup::EWorkloadObject::None) {
+                        if (suffix.empty()) {
+                            result.AddError("EnableWorkloadManagerBackupRestore is disabled for " + schemaMappingItem.ObjectPath);
+                        } else {
+                            result.SkippedWorkload = true;
+                        }
+                        continue;
+                    }
+
                     TStringBuilder dstPath;
                     if (item.DstPathName) {
                         if (isDstPathAbsolute) {
@@ -4211,17 +4249,17 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
                             dstPath << suffix;
                         }
                     } else {
-                        dstPath << combineDstPath(schemaMappingItem.ObjectPath, dstRoot);
+                        dstPath << mappedDestination(schemaMappingItem.ObjectPath, kind);
                     }
 
                     TString explain;
-                    if (!ValidateImportDstPath(dstPath, ss, explain)) {
+                    if (!validateDestination(schemaMappingItem.ObjectPath, kind, dstPath, explain)) {
                         result.AddError(explain);
                         continue;
                     }
 
                     auto& item = items.emplace_back(dstPath);
-                    init(schemaMappingItem, item);
+                    init(schemaMappingItem, kind, item);
                 }
             } else {
                 notAllItemsFound = true;
@@ -4235,7 +4273,7 @@ TImportInfo::TFillItemsFromSchemaMappingResult TImportInfo::FillItemsFromSchemaM
     }
 
 
-    if (items.empty()) {
+    if (items.empty() && result.Success && !result.SkippedWorkload) {
         // Schema mapping should not be empty
         result.AddError("no items to import");
     }

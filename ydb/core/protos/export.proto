@@ -26,6 +26,8 @@ message TExport {
 }
 
 message TCreateExportRequest {
+    repeated string ClassifierNames = 5;
+    optional bool WorkloadBackupEnabled = 6;
     optional Ydb.Operations.OperationParams OperationParams = 1;
     oneof Settings {
         Ydb.Export.ExportToYtSettings ExportToYtSettings = 2;

@@ -1,0 +1,10 @@
+{
+  "exportedObjects": {
+    ".../workload_manager/pools/analytics": {
+      "exportPrefix": ".../workload_manager/pools/001"
+    },
+    ".../workload_manager/classifiers/analytics": {
+      "exportPrefix": ".../workload_manager/classifiers/001"
+    }
+  }
+}

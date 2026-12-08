@@ -120,9 +120,9 @@ IActor* CreateExportCompletionUploader(
 template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,
     const TSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 ) {
-    Y_UNUSED(settings, exportMetadata, enableChecksums);
+    Y_UNUSED(settings, exportMetadata, database, enableChecksums);
     return new TExportMetadataUploaderFallback<TSettings>(schemeShard, exportId);
 }
 
@@ -141,13 +141,13 @@ template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
 template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToS3Settings>(
     NActors::TActorId schemeShard, ui64 exportId,
     const Ydb::Export::ExportToS3Settings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 );
 
 template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToFsSettings>(
     NActors::TActorId schemeShard, ui64 exportId,
     const Ydb::Export::ExportToFsSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 );
 
 } // NKikimr::NSchemeShard

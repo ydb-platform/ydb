@@ -260,7 +260,9 @@ void TSchemeShard::PersistCreateImport(NIceDb::TNiceDb& db, const TImportInfo& i
         NIceDb::TUpdate<Schema::Imports::Items>(importInfo.Items.size()),
         NIceDb::TUpdate<Schema::Imports::PeerName>(importInfo.PeerName),
         NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken),
-        NIceDb::TUpdate<Schema::Imports::CanRestoreRateLimiterMetering>(importInfo.CanRestoreRateLimiterMetering)
+        NIceDb::TUpdate<Schema::Imports::CanRestoreRateLimiterMetering>(importInfo.CanRestoreRateLimiterMetering),
+        NIceDb::TUpdate<Schema::Imports::ExecutionIdentity>(importInfo.ExecutionIdentity),
+        NIceDb::TUpdate<Schema::Imports::WorkloadRestoreEnabled>(importInfo.WorkloadRestoreEnabled)
     );
 
     if (importInfo.UserSID) {
@@ -300,7 +302,8 @@ void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const T
             NIceDb::TUpdate<Schema::ImportItems::DstPathName>(item.DstPathName),
             NIceDb::TUpdate<Schema::ImportItems::State>(static_cast<ui8>(item.State)),
             NIceDb::TUpdate<Schema::ImportItems::SrcPrefix>(item.SrcPrefix),
-            NIceDb::TUpdate<Schema::ImportItems::SrcPath>(item.SrcPath)
+            NIceDb::TUpdate<Schema::ImportItems::SrcPath>(item.SrcPath),
+            NIceDb::TUpdate<Schema::ImportItems::WorkloadKind>(static_cast<ui8>(item.WorkloadKind))
         );
         if (item.ExportItemIV) {
             db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(

@@ -9,6 +9,8 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/backup/common/workload_manager.h>
+#include <ydb/library/query_actor/query_actor.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
@@ -18,7 +20,9 @@
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/folder/path.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/ptr.h>
+#include <util/string/printf.h>
 #include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
@@ -151,6 +155,58 @@ struct TExportTraits<TEvExportToYtRequest> {
     }
 };
 
+namespace {
+
+struct TEvWorkloadNames : TEventLocal<TEvWorkloadNames, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+    Ydb::StatusIds::StatusCode Status;
+    NYql::TIssues Issues;
+    TVector<TString> Pools;
+    TVector<TString> Classifiers;
+};
+
+class TReadExportWorkload : public TQueryBase {
+public:
+    TReadExportWorkload(const TString& database, TMaybe<TString> token)
+        : TQueryBase(NKikimrServices::EXPORT, {}, database, false, true, std::move(token))
+    {}
+
+private:
+    NBackup::EWorkloadObject Kind = NBackup::EWorkloadObject::Pool;
+    THolder<TEvWorkloadNames> Result = MakeHolder<TEvWorkloadNames>();
+
+    void OnRunQuery() override {
+        RunStreamQuery(R"(SELECT Name FROM `.sys/resource_pools` WHERE Name != "default" ORDER BY Name)");
+    }
+
+    void OnStreamResult(NYdb::TResultSet&& result) override {
+        const auto& names = NYdb::TProtoAccessor::GetProto(result);
+        Y_ENSURE(!names.truncated(), "Truncated workload object list");
+        auto& objects = Kind == NBackup::EWorkloadObject::Pool ? Result->Pools : Result->Classifiers;
+        for (const auto& row : names.rows()) {
+            Y_ENSURE(row.items_size() == 1 && row.items(0).has_text_value() && !row.items(0).text_value().empty(),
+                "Missing workload object name");
+            objects.push_back(row.items(0).text_value());
+        }
+    }
+
+    void OnQueryResult() override {
+        if (Kind == NBackup::EWorkloadObject::Pool) {
+            Kind = NBackup::EWorkloadObject::Classifier;
+            RunStreamQuery("SELECT Name FROM `.sys/resource_pool_classifiers` ORDER BY Name");
+        } else {
+            Finish();
+        }
+    }
+
+    void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
+        Result->Status = status;
+        Result->Issues = std::move(issues);
+        Send(Owner, Result.Release());
+    }
+};
+
+} // namespace
+
 template <typename TDerived, typename TEvRequest>
 class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, public TExportConv {
     using TTraits = TExportTraits<TEvRequest>;
@@ -160,6 +216,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     struct TExportItemInfo {
         TString Destination;
         bool Resolved = false;
+        bool IsResourcePool = false;
     };
 
     enum class EStage {
@@ -173,12 +230,14 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return "[CreateExport]";
     }
 
-    static bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+    static bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, bool isDiscoveredPool) {
         if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
             return false;
         }
 
         switch (entry.Kind) {
+            case NSchemeCache::TSchemeCacheNavigate::KindResourcePool:
+                return isDiscoveredPool;
             case NSchemeCache::TSchemeCacheNavigate::KindTable: {
                 auto it = entry.Attributes.find("__async_replica");
                 return it == entry.Attributes.end() || it->second != "true";
@@ -228,6 +287,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         auto& createExport = *ev->Record.MutableRequest();
         *createExport.MutableOperationParams() = request.operation_params();
 
+        createExport.SetWorkloadBackupEnabled(WorkloadBackupEnabled);
+        for (const auto& name : ClassifierNames) {
+            createExport.AddClassifierNames(name);
+        }
         auto* exportSettings = TTraits::GetSettings(createExport);
         *exportSettings = request.settings();
 
@@ -240,10 +303,27 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         exportSettings->clear_items();
+        TVector<TString> pools;
         for (const auto& [sourcePath, info] : ExportItems) {
+            if (info.IsResourcePool) {
+                pools.push_back(sourcePath);
+                continue;
+            }
             auto* item = exportSettings->add_items();
             item->set_source_path(sourcePath);
             TTraits::SetDestination(item, info.Destination);
+        }
+        if constexpr (IsS3Export || IsFsExport) {
+            // Keep the existing archive numbering after excluded and omitted pools have been removed.
+            Sort(pools);
+            ui32 index = 0;
+            for (const auto& path : pools) {
+                auto* item = exportSettings->add_items();
+                item->set_source_path(path);
+                if (!exportSettings->has_encryption_settings()) {
+                    TTraits::SetDestination(item, TStringBuilder() << NBackup::WorkloadArchiveDirectory(false) << Sprintf("%03u", ++index));
+                }
+            }
         }
 
         return ev.Release();
@@ -324,6 +404,16 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         if (Stage == EStage::ExpandDirectories && DirectoryItems.empty()) {
             Stage = EStage::ResolveExpandedPaths;
+            if (ReadWorkload) {
+                ReadWorkload = false;
+                TMaybe<TString> token;
+                if (this->UserToken) {
+                    token = this->UserToken->SerializeAsString();
+                }
+                this->Register(new TReadExportWorkload(this->GetDatabaseName(), std::move(token)));
+                this->Become(&TDerived::StateReadWorkload);
+                return;
+            }
         }
 
         if (Stage == EStage::ExpandDirectories) {
@@ -349,7 +439,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
         }
         if (Stage == EStage::AllocateTxId) {
-            if (ExportItems.empty()) {
+            if (ExportItems.empty() && ClassifierNames.empty()) {
                 return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Nothing to export");
             }
 
@@ -437,7 +527,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     ExportItems.erase(it);
                     continue;
                 }
-                if (!IsItemSupportedInExport(entry)) {
+                if (!IsItemSupportedInExport(entry, it->second.IsResourcePool)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown
                         ExportItems.erase(it);
                     } else {
@@ -461,6 +551,12 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                         << path << "\" does not have list entry");
                 }
                 const bool isRoot = path == canonizedDatabasePath;
+                if constexpr (IsS3Export || IsFsExport) {
+                    if (isRoot && WorkloadBackupEnabled && NBackup::IsExportFilteringEnabled(*AppData())
+                        && TTraits::HasDestination(this->GetProtoRequest()->settings())) {
+                        ReadWorkload = true;
+                    }
+                }
                 for (const NSchemeCache::TSchemeCacheNavigate::TListNodeEntry::TChild& child : entry.ListNodeEntry->Children) {
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
                     if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
@@ -513,7 +609,11 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             TString path = CanonizePath(entry.Path);
             const auto it = ExportItems.find(path);
             if (it != ExportItems.end()) {
-                if (!IsItemSupportedInExport(entry)) {
+                if (it->second.IsResourcePool && entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindResourcePool) {
+                    return this->Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
+                        TStringBuilder() << "Resource pool disappeared: " << path);
+                }
+                if (!IsItemSupportedInExport(entry, it->second.IsResourcePool)) {
                     ExportItems.erase(it);
                     continue;
                 }
@@ -611,6 +711,7 @@ public:
         }
 
         const auto& settings = request.settings();
+        WorkloadBackupEnabled = AppData()->FeatureFlags.GetEnableWorkloadManagerBackupRestore();
         InitCommonSourcePath();
 
         if constexpr (TTraits::HasEncryption) {
@@ -711,6 +812,35 @@ public:
         ResolvePaths(specifiedPaths);
     }
 
+    void Handle(TEvWorkloadNames::TPtr& ev) {
+        auto& result = *ev->Get();
+        if (result.Status != StatusIds::SUCCESS) {
+            google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage> issues;
+            NYql::IssuesToMessage(result.Issues, &issues);
+            return this->Reply(result.Status, issues);
+        }
+        const TString database = CanonizePath(this->GetDatabaseName());
+        for (const auto& name : result.Pools) {
+            const TString path = TStringBuilder() << NBackup::WorkloadArchiveDirectory(false) << name;
+            if (!IsExcludedFromExport(path)) {
+                ExportItems[TStringBuilder() << database << "/" << NBackup::WorkloadDatabaseRoot << "pools/" << name].IsResourcePool = true;
+            }
+        }
+        for (auto& name : result.Classifiers) {
+            const TString path = TStringBuilder() << NBackup::WorkloadArchiveDirectory(true) << name;
+            if (!IsExcludedFromExport(path)) {
+                ClassifierNames.push_back(std::move(name));
+            }
+        }
+        NextStage();
+    }
+
+    STATEFN(StateReadWorkload) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvWorkloadNames, Handle);
+        }
+    }
+
     STATEFN(StateResolvePaths) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
@@ -726,6 +856,9 @@ public:
     }
 
 private:
+    bool WorkloadBackupEnabled = false;
+    bool ReadWorkload = false;
+    TVector<TString> ClassifierNames;
     EStage Stage = EStage::ResolvePaths;
     NSchemeCache::TDomainInfo::TPtr DomainInfo;
     TString CommonSourcePath; // Canonized source path

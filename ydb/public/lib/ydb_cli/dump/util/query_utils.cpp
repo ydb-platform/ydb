@@ -319,6 +319,29 @@ bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::T
     return true;
 }
 
+bool ExtractCreateResourcePoolClassifier(TString& query, NYql::TIssues& issues) {
+    TRule_sql_query tree;
+    if (!SqlToProtoAst(query, tree, issues)) {
+        return false;
+    }
+    const auto& statement = tree.GetAlt_sql_query1().GetRule_sql_stmt_list1().GetBlock2().GetRule_sql_stmt1();
+    const auto& core = statement.GetRule_sql_stmt_core2();
+    if (statement.HasBlock1() || !core.HasAlt_sql_stmt_core52()) {
+        issues.AddIssue("Expected CREATE RESOURCE POOL CLASSIFIER");
+        return false;
+    }
+
+    // KQP executes only this statement, even if the archive contains more SQL.
+    TTokenCollector collector;
+    const auto& create = core.GetAlt_sql_stmt_core52().GetRule_create_resource_pool_classifier_stmt1();
+    VisitAllFields(create, [&](const NProtoBuf::Message& node) {
+        collector(node);
+        return true;
+    });
+    query = collector.Tokens;
+    return true;
+}
+
 bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues) {
     google::protobuf::Arena arena;
     NSQLTranslation::TTranslationSettings settings;

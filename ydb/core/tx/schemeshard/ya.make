@@ -379,6 +379,7 @@ PEERDIR(
     ydb/core/actorlib_impl
     ydb/core/audit
     ydb/core/base
+    ydb/core/kqp/common/events
     ydb/core/backup/common
     ydb/core/backup/regexp
     ydb/core/blob_depot
@@ -438,6 +439,7 @@ PEERDIR(
     yql/essentials/providers/common/proto
     yql/essentials/public/issue
     yql/essentials/public/udf
+    ydb/library/query_actor
     ydb/services/bg_tasks
     ydb/core/tx/columnshard/bg_tasks/manager
     ydb/core/tx/tiering/tier

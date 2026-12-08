@@ -4,6 +4,10 @@
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/backup/common/workload_manager.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
@@ -93,6 +97,28 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
             return Finish(Ydb::StatusIds::GENERIC_ERROR, "no scheme operations");
         }
 
+        if (WorkloadKind != NBackup::EWorkloadObject::None) {
+            const auto& operation = transactions[0].GetSchemeOperation();
+            const auto name = TStringBuf(WorkloadPath).RAfter('/');
+            if (WorkloadKind == NBackup::EWorkloadObject::Pool && operation.HasCreateResourcePool()) {
+                auto create = operation.GetCreateResourcePool();
+                if (create.GetCreateResourcePool().GetName() == name) {
+                    create.SetFailOnExist(true);
+                    create.SetWorkingDir(WorkloadPath.substr(0, WorkloadPath.rfind('/')));
+                    return Finish(result->Status, std::move(create));
+                }
+            }
+            if (WorkloadKind == NBackup::EWorkloadObject::Classifier && transactions.size() == 1
+                && operation.HasCreateObject() && operation.GetObjectType() == "RESOURCE_POOL_CLASSIFIER") {
+                for (const auto& column : operation.GetCreateObject().GetColumnValues()) {
+                    if (column.GetColumn() == "name" && column.GetValue().text_value() == name) {
+                        return ExecuteClassifier();
+                    }
+                }
+            }
+            return Finish(Ydb::StatusIds::BAD_REQUEST, "Expected CREATE for " + WorkloadPath);
+        }
+
         if (transactions[0].GetSchemeOperation().HasCreateView()) {
             const auto& createView = transactions[0].GetSchemeOperation().GetCreateView();
             return Finish(result->Status, createView);
@@ -111,6 +137,22 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
         }
 
         return Finish(Ydb::StatusIds::GENERIC_ERROR, "no supported create operation");
+    }
+
+    void ExecuteClassifier() {
+        auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto& query = *request->Record.MutableRequest();
+        query.SetDatabase(Database);
+        query.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        query.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        query.SetQuery(SchemeQuery);
+        query.SetTimeoutMs(60000);
+        if (Identity) {
+            request->Record.SetUserToken(Identity);
+        }
+        ActorIdToProto(SelfId(), request->Record.MutableRequestActorId());
+        Send(MakeKqpProxyID(SelfId().NodeId()), request.Release(), IEventHandle::FlagTrackDelivery);
+        Become(&TThis::StateExecute);
     }
 
     void Finish(Ydb::StatusIds::StatusCode status, std::variant<TString, NKikimrSchemeOp::TModifyScheme> result) {
@@ -150,17 +192,26 @@ public:
         ui64 importId,
         ui32 itemIdx,
         const TString& schemeQuery,
-        const TString& database
+        const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity
     )
         : ReplyTo(replyTo)
         , ImportId(importId)
         , ItemIdx(itemIdx)
         , SchemeQuery(schemeQuery)
         , Database(database)
+        , WorkloadKind(workloadKind)
+        , WorkloadPath(workloadPath)
+        , Identity(identity)
     {
     }
 
     void Bootstrap() {
+        if (WorkloadKind == NBackup::EWorkloadObject::Classifier) {
+            NYql::TIssues issues;
+            if (!NYdb::NDump::ExtractCreateResourcePoolClassifier(SchemeQuery, issues)) {
+                return Finish(Ydb::StatusIds::BAD_REQUEST, issues.ToOneLineString());
+            }
+        }
         PrepareSchemeQuery();
     }
 
@@ -172,6 +223,14 @@ public:
 
     STATEFN(StateExecute) {
         switch (ev->GetTypeRewrite()) {
+            case TEvKqp::TEvQueryResponse::EventType: {
+                const auto& record = ev->Get<TEvKqp::TEvQueryResponse>()->Record;
+                NYql::TIssues issues;
+                NYql::IssuesFromMessage(record.GetResponse().GetQueryIssues(), issues);
+                return Finish(record.GetYdbStatus(), issues.ToOneLineString());
+            }
+            case TEvents::TEvUndelivered::EventType:
+                return Finish(Ydb::StatusIds::UNAVAILABLE, "Query processor unavailable");
             hFunc(NPrivateEvents::TEvCompileResponse, HandleCompileResponse);
         default:
             return StateBase(ev);
@@ -185,6 +244,9 @@ private:
     ui32 ItemIdx;
     TString SchemeQuery;
     TString Database;
+    NBackup::EWorkloadObject WorkloadKind;
+    TString WorkloadPath;
+    TString Identity;
 
     // The following pointer-type event arguments are necessary for constructing the compile request.
     // These pointers must remain valid until the compilation response is received.
@@ -195,8 +257,8 @@ private:
 
 }; // TSchemeQueryExecutor
 
-IActor* CreateSchemeQueryExecutor(NActors::TActorId replyTo, ui64 importId, ui32 itemIdx, const TString& schemeQuery, const TString& database) {
-    return new TSchemeQueryExecutor(replyTo, importId, itemIdx, schemeQuery, database);
+IActor* CreateSchemeQueryExecutor(NActors::TActorId replyTo, ui64 importId, ui32 itemIdx, const TString& schemeQuery, const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity) {
+    return new TSchemeQueryExecutor(replyTo, importId, itemIdx, schemeQuery, database, workloadKind, workloadPath, identity);
 }
 
 } // NKikimr::NSchemeShard

@@ -8,6 +8,8 @@
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 
+#include <ydb/core/backup/common/workload_manager.h>
+#include <ydb/library/query_actor/query_actor.h>
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
@@ -16,6 +18,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/kesus/tablet/events.h>
+#include <ydb/core/protos/export.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/datashard/export_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export_helpers.h>
@@ -232,6 +235,13 @@ private:
     static constexpr TDuration MaxDelay = TDuration::Minutes(10);
 };
 
+TString ExportCompletionContent(ui64 exportId) {
+    NJson::TJsonValue content(NJson::JSON_MAP);
+    content["version"] = 1;
+    content["export_id"] = ToString(exportId);
+    return NJson::WriteJson(content, false, true);
+}
+
 class TExportCompletionUploader: public TExportFilesUploader<TExportCompletionUploader, Ydb::Export::ExportToS3Settings> {
 public:
     TExportCompletionUploader(
@@ -253,10 +263,7 @@ public:
 private:
     void Upload() {
         const TString fileName(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
-        NJson::TJsonValue content(NJson::JSON_MAP);
-        content["version"] = 1;
-        content["export_id"] = ToString(ExportId);
-        if (AddFile(fileName, NJson::WriteJson(content, false, true))) {
+        if (AddFile(fileName, ExportCompletionContent(ExportId))) {
             UploadFiles();
         }
     }
@@ -659,6 +666,12 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
             return;
         }
 
+        if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
+            if (PathType == NKikimrSchemeOp::EPathTypeResourcePool &&
+                !this->AddFile(TString(ExportDataCompleteFileName), ExportCompletionContent(ExportId))) {
+                return;
+            }
+        }
         this->UploadFiles();
     }
 
@@ -760,6 +773,52 @@ private:
     ui64 KesusTabletId = 0;
 }; // TSchemeUploader
 
+struct TEvClassifierQueries : TEventLocal<TEvClassifierQueries, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+    THashMap<TString, TString> Queries;
+    TString Error;
+};
+
+class TReadExportClassifiers : public TQueryBase {
+public:
+    TReadExportClassifiers(const TString& database, TVector<TString> names)
+        : TQueryBase(NKikimrServices::EXPORT, {}, database, true, true)
+        , Names(std::move(names))
+    {}
+
+private:
+    void OnRunQuery() override {
+        // Discovery has already authorized these names under the export user's identity.
+        NYdb::TParamsBuilder params;
+        auto& names = params.AddParam("$names").BeginList();
+        for (const auto& name : Names) {
+            names.AddListItem().Utf8(name);
+        }
+        names.EndList().Build();
+        RunStreamQuery(R"(
+            DECLARE $names AS List<Utf8>;
+            SELECT * FROM `.sys/resource_pool_classifiers` WHERE Name IN $names;
+        )", &params);
+    }
+
+    void OnStreamResult(NYdb::TResultSet&& rows) override {
+        NBackup::BuildClassifierQueries(NYdb::TProtoAccessor::GetProto(rows), Result->Queries);
+    }
+
+    void OnQueryResult() override {
+        Finish();
+    }
+
+    void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
+        if (status != Ydb::StatusIds::SUCCESS) {
+            Result->Error = TStringBuilder() << "Cannot read resource pool classifiers: " << issues.ToOneLineString();
+        }
+        Send(Owner, Result.Release());
+    }
+
+    TVector<TString> Names;
+    THolder<TEvClassifierQueries> Result = MakeHolder<TEvClassifierQueries>();
+};
+
 template <typename TSettings>
 class TExportMetadataUploader: public TExportFilesUploader<TExportMetadataUploader<TSettings>, TSettings> {
 public:
@@ -768,13 +827,14 @@ public:
         ui64 exportId,
         const TSettings& settings,
         const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-        bool enableChecksums
+        const TString& database, bool enableChecksums
     )
         : TExportFilesUploader<TExportMetadataUploader, TSettings>(settings, NBackup::NFieldsWrappers::GetCommonDestination(settings))
         , SchemeShard(schemeShard)
         , ExportId(exportId)
         , EnableChecksums(enableChecksums)
         , ExportMetadata(exportMetadata)
+        , Database(database)
     {
     }
 
@@ -783,14 +843,74 @@ public:
             IV = NBackup::TEncryptionIV::FromBinaryString(ExportMetadata.GetIV());
         }
 
-        if (!AddBackupMetadata() || !AddSchemaMappingMetadata() || !AddSchemaMappingJson()) {
-            return;
+        TVector<TString> names;
+        for (const auto& classifier : ExportMetadata.GetClassifiers()) {
+            names.push_back(classifier.GetName());
         }
-
-        this->UploadFiles();
+        if (names.empty()) {
+            StartUpload({});
+        } else {
+            this->Become(&TExportMetadataUploader::WaitForClassifiers);
+            this->Register(new TReadExportClassifiers(Database, std::move(names)));
+        }
     }
 
 private:
+    STATEFN(WaitForClassifiers) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvClassifierQueries, HandleClassifiers);
+            sFunc(TEvents::TEvPoisonPill, this->PassAway);
+        }
+    }
+
+    void HandleClassifiers(TEvClassifierQueries::TPtr& ev) {
+        if (ev->Get()->Error) {
+            return this->Fail(ev->Get()->Error);
+        }
+        StartUpload(ev->Get()->Queries);
+    }
+
+    void StartUpload(const THashMap<TString, TString>& queries) {
+        if (!AddClassifierFiles(queries) || !AddBackupMetadata() || !AddSchemaMappingMetadata() || !AddSchemaMappingJson()) {
+            return;
+        }
+        this->UploadFiles();
+    }
+
+    bool AddClassifierFiles(const THashMap<TString, TString>& queries) {
+        for (const auto& classifier : ExportMetadata.GetClassifiers()) {
+            const auto* sql = queries.FindPtr(classifier.GetName());
+            if (!sql) {
+                this->Fail(TStringBuilder() << "Classifier disappeared during export: " << classifier.GetName());
+                return false;
+            }
+            const auto& mapping = ExportMetadata.GetSchemaMapping(classifier.GetMappingIndex());
+            TMaybe<NBackup::TEncryptionIV> itemIV;
+            if (mapping.HasIV()) {
+                itemIV = NBackup::TEncryptionIV::FromBinaryString(mapping.GetIV());
+            }
+            const auto add = [&](TStringBuf name, const TString& content, NBackup::EBackupFileType type) {
+                const TString path = TStringBuilder() << mapping.GetDestinationPrefix() << '/' << name;
+                return this->AddFile(path, content, MakeSchemeFileIV(itemIV, type))
+                    && (!EnableChecksums || this->AddFile(NBackup::ChecksumKey(path), NBackup::ComputeChecksum(content)));
+            };
+            NBackup::TMetadata metadata;
+            metadata.SetVersion(EnableChecksums ? 1 : 0);
+            metadata.SetEnablePermissions(false);
+            if (!add(NYdb::NDump::NFiles::CreateResourcePoolClassifier().FileName, *sql, NBackup::EBackupFileType::WorkloadCreate)
+                || !add("metadata.json", metadata.Serialize(), NBackup::EBackupFileType::Metadata)) {
+                return false;
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
+                const TString marker = TStringBuilder() << mapping.GetDestinationPrefix() << '/' << ExportDataCompleteFileName;
+                if (!this->AddFile(marker, ExportCompletionContent(ExportId))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     bool AddBackupMetadata() {
         TString content;
         TStringOutput ss(content);
@@ -869,6 +989,7 @@ private:
     bool EnableChecksums = false;
 
     NKikimrSchemeOp::TExportMetadata ExportMetadata;
+    TString Database;
 
     TMaybe<NBackup::TEncryptionIV> IV;
 };
@@ -885,9 +1006,9 @@ IActor* CreateSchemeUploader(TActorId schemeShard, ui64 exportId, ui32 itemIdx, 
 template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,
     const TSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 ) {
-    return new TExportMetadataUploader(schemeShard, exportId, settings, exportMetadata, enableChecksums);
+    return new TExportMetadataUploader(schemeShard, exportId, settings, exportMetadata, database, enableChecksums);
 }
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToS3Settings>(
@@ -905,13 +1026,13 @@ template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
 template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToS3Settings>(
     NActors::TActorId schemeShard, ui64 exportId,
     const Ydb::Export::ExportToS3Settings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 );
 
 template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToFsSettings>(
     NActors::TActorId schemeShard, ui64 exportId,
     const Ydb::Export::ExportToFsSettings& settings, const NKikimrSchemeOp::TExportMetadata& exportMetadata,
-    bool enableChecksums
+    const TString& database, bool enableChecksums
 );
 
 } // NKikimr::NSchemeShard

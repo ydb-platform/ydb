@@ -2772,6 +2772,12 @@ message TExportMetadata {
         optional bytes IV = 3;
     }
 
+    message TClassifierItem {
+        optional string Name = 1;
+        optional uint32 MappingIndex = 2;
+    }
+    repeated TClassifierItem Classifiers = 5;
+
     repeated TSchemaMappingItem SchemaMapping = 1;
 
     optional string CompressionAlgorithm = 2;

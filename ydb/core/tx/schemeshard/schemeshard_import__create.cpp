@@ -1,3 +1,4 @@
+#include <ydb/core/backup/common/workload_manager.h>
 #include "schemeshard_audit_log.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_import.h"
@@ -323,7 +324,7 @@ struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 }
 
                 TString explain;
-                if (!FillItems(*importInfo, settings, explain)) {
+                if (!FillItems(*importInfo, settings, initialState == TImportInfo::EState::DownloadExportMetadata, explain)) {
                     return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
                 }
             }
@@ -352,7 +353,7 @@ struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 }
 
                 TString explain;
-                if (!FillItems(*importInfo, settings, explain)) {
+                if (!FillItems(*importInfo, settings, initialState == TImportInfo::EState::DownloadExportMetadata, explain)) {
                     return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
                 }
             }
@@ -365,6 +366,11 @@ struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         Y_ABORT_UNLESS(importInfo != nullptr);
 
         importInfo->SanitizedToken = request.GetSanitizedToken();
+        importInfo->WorkloadRestoreEnabled = request.HasWorkloadRestoreEnabled()
+            ? request.GetWorkloadRestoreEnabled() : AppData()->FeatureFlags.GetEnableWorkloadManagerBackupRestore();
+        if (importInfo->WorkloadRestoreEnabled) {
+            importInfo->ExecutionIdentity = request.GetExecutionIdentity();
+        }
         importInfo->CanRestoreRateLimiterMetering = request.GetCanRestoreRateLimiterMetering();
 
         NIceDb::TNiceDb db(txc.DB);
@@ -418,11 +424,21 @@ private:
     }
 
     // Common helper to validate destination path
-    bool ValidateAndAddDestinationPath(const TString& dstPath, THashSet<TString>& dstPaths, TString& explain) {
+    bool ValidateAndAddDestinationPath(const TString& dstPath, const TString& databasePrefix, THashSet<TString>& dstPaths, TString& explain) {
         if (dstPath) {
             if (!dstPaths.insert(NBackup::NormalizeItemPath(dstPath)).second) {
                 explain = TStringBuilder() << "Duplicate destination_path: " << dstPath;
                 return false;
+            }
+
+            // The mapping decides whether this path is a workload object. An existing
+            // pool must reach CREATE so its conflict is reported as an item issue.
+            if (databasePrefix) {
+                TStringBuf relative(dstPath);
+                if (relative.SkipPrefix(databasePrefix)
+                    && NBackup::WorkloadObjectFromPath(relative, NBackup::WorkloadDatabaseRoot) != NBackup::EWorkloadObject::None) {
+                    return true;
+                }
             }
 
             if (!ValidateImportDstPath(dstPath, Self, explain)) {
@@ -434,18 +450,19 @@ private:
 
     // S3-FS-specific FillItems
     template <typename TSettings>
-    bool FillItems(TImportInfo& importInfo, const TSettings& settings, TString& explain) {
+    bool FillItems(TImportInfo& importInfo, const TSettings& settings, bool usesMapping, TString& explain) {
         THashSet<TString> dstPaths;
 
         if (!importInfo.CompileExcludeRegexps(explain)) {
             return false;
         }
 
+        const TString databasePrefix = usesMapping ? TPath::Init(importInfo.DomainPathId, Self).PathString() + "/" : TString();
         importInfo.Items.reserve(settings.items().size());
         for (ui32 itemIdx : xrange(settings.items().size())) {
             const TString& dstPath = settings.items(itemIdx).destination_path();
 
-            if (!ValidateAndAddDestinationPath(dstPath, dstPaths, explain)) {
+            if (!ValidateAndAddDestinationPath(dstPath, databasePrefix, dstPaths, explain)) {
                 return false;
             }
 
@@ -647,6 +664,10 @@ private:
         }
         item.State = EState::Done;
         Self->PersistImportItemState(db, *importInfo, message.ItemIdx);
+        CheckImportCompletion(db, importInfo, ctx);
+    }
+
+    void CheckImportCompletion(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, const TActorContext& ctx) {
         const auto stateCounts = CountItemsByState(importInfo->Items);
         if (AllDone(stateCounts)) {
             importInfo->State = EState::Done;
@@ -660,6 +681,54 @@ private:
             Self->EraseEncryptionKey(db, *importInfo);
             AuditLogImportEnd(*importInfo.Get(), Self);
         }
+    }
+
+    bool HasUnfinishedPool(const TImportInfo& importInfo) const {
+        return AnyOf(importInfo.Items, [](const auto& item) {
+            return item.WorkloadKind == NBackup::EWorkloadObject::Pool && item.State != EState::Done;
+        });
+    }
+
+    void StartWorkloadCreation(TImportInfo& importInfo, ui32 itemIdx, const TActorContext& ctx, bool poolsFinished = false) {
+        auto& item = importInfo.Items.at(itemIdx);
+        if (importInfo.State != EState::Waiting || item.SchemeQueryExecutor || item.PreparedCreationQuery || item.State != EState::CreateSchemeObject) {
+            return;
+        }
+        if (item.WorkloadKind == NBackup::EWorkloadObject::Classifier && !poolsFinished && HasUnfinishedPool(importInfo)) {
+            return;
+        }
+        const auto database = TPath::Init(importInfo.DomainPathId, Self).PathString();
+        TString identity = importInfo.ExecutionIdentity;
+        if (identity.empty() && importInfo.UserSID) {
+            identity = NACLib::TUserToken(*importInfo.UserSID, TVector<NACLib::TSID>{}).SerializeAsString();
+        }
+        item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(Self->SelfId(), importInfo.Id, itemIdx,
+            item.CreationQuery, database, item.WorkloadKind, item.DstPathName, identity));
+        Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
+    }
+
+    void StartReadyClassifiers(TImportInfo& importInfo, const TActorContext& ctx) {
+        for (ui32 i : xrange(importInfo.Items.size())) {
+            const auto& item = importInfo.Items[i];
+            if (item.WorkloadKind == NBackup::EWorkloadObject::Classifier) {
+                StartWorkloadCreation(importInfo, i, ctx, /*poolsFinished=*/true);
+            }
+        }
+    }
+
+    void FinishWorkloadItem(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, ui32 itemIdx,
+        const TString& error, const TActorContext& ctx) {
+        auto& item = importInfo->Items.at(itemIdx);
+        item.State = EState::Done;
+        item.WaitTxId = InvalidTxId;
+        if (error) {
+            item.Issue = TStringBuilder() << item.SrcPath << ": " << error;
+        }
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+        if (item.WorkloadKind == NBackup::EWorkloadObject::Pool && !HasUnfinishedPool(*importInfo)) {
+            StartReadyClassifiers(*importInfo, ctx);
+        }
+        CheckImportCompletion(db, importInfo, ctx);
     }
 
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
@@ -1750,6 +1819,10 @@ private:
                     break;
 
                 case EState::CreateSchemeObject:
+                    if (item.WorkloadKind != NBackup::EWorkloadObject::None && !item.PreparedCreationQuery) {
+                        StartWorkloadCreation(*importInfo, itemIdx, ctx);
+                        break;
+                    }
                     if (item.Kesus && item.WaitTxId == InvalidTxId && item.DstPathId) {
                         // Creation has completed. Reconcile contents using the saved
                         // identity, even if the previous helper's reply was lost.
@@ -1909,6 +1982,17 @@ private:
 
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+
+        if (item.WorkloadKind != NBackup::EWorkloadObject::None) {
+            if (item.WorkloadKind == NBackup::EWorkloadObject::Pool && !AppData()->FeatureFlags.GetEnableResourcePools()) {
+                return FinishWorkloadItem(db, importInfo, msg.ItemIdx, "Resource pools are disabled", ctx);
+            }
+            item.State = EState::CreateSchemeObject;
+            Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
+            Self->PersistImportItemState(db, *importInfo, msg.ItemIdx);
+            StartWorkloadCreation(*importInfo, msg.ItemIdx, ctx);
+            return;
         }
 
         if (IsCreatedByQuery(item)) {
@@ -2122,6 +2206,12 @@ private:
             return CancelAndPersist(db, importInfo, -1, fillResult.ErrorMessage, "invalid items in schema mapping");
         }
 
+        if (fillResult.SkippedWorkload) {
+            importInfo->Issue = "Skipped resource pools and classifiers because EnableWorkloadManagerBackupRestore is disabled";
+            if (importInfo->Items.empty()) {
+                Self->EraseEncryptionKey(db, *importInfo);
+            }
+        }
         importInfo->State = EState::Waiting;
         PersistImportState(db, *importInfo);
         PersistSchemaMappingImportFields(db, *importInfo, itemsSizeBefore);
@@ -2161,6 +2251,9 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         auto& item = importInfo->Items[message.ItemIdx];
+        if (item.SchemeQueryExecutor != SchemeQueryResult->Sender) {
+            return;
+        }
         Self->RunningImportSchemeQueryExecutors.erase(std::exchange(item.SchemeQueryExecutor, {}));
 
         if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
@@ -2170,6 +2263,11 @@ private:
                 {"itemIdx", message.ItemIdx},
             );
             return;
+        }
+
+        if (item.WorkloadKind != NBackup::EWorkloadObject::None && (message.Status != Ydb::StatusIds::SUCCESS ||
+            item.WorkloadKind == NBackup::EWorkloadObject::Classifier)) {
+            return FinishWorkloadItem(db, importInfo, message.ItemIdx, error, ctx);
         }
 
         if (message.Status == Ydb::StatusIds::SCHEME_ERROR) {
@@ -2408,6 +2506,13 @@ private:
 
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+
+        if (item.WorkloadKind != NBackup::EWorkloadObject::None && record.GetStatus() != NKikimrScheme::StatusAccepted) {
+            Self->TxIdToImport.erase(txId);
+            const auto error = record.GetStatus() == NKikimrScheme::StatusSuccess ? TString()
+                : TStringBuilder() << NKikimrScheme::EStatus_Name(record.GetStatus()) << " " << record.GetReason();
+            return FinishWorkloadItem(db, importInfo, itemIdx, error, ctx);
+        }
 
         if (IsCreatedByQuery(item)) {
             // As for created by query objects query must be compiled to execute
@@ -2756,6 +2861,9 @@ private:
             break;
 
         case EState::CreateSchemeObject:
+            if (item.WorkloadKind != NBackup::EWorkloadObject::None) {
+                return FinishWorkloadItem(db, importInfo, itemIdx, {}, ctx);
+            }
             if (item.Kesus) {
                 StartKesusRestore(db, importInfo, itemIdx);
                 return;

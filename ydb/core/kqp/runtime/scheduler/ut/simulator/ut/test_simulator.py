@@ -174,6 +174,30 @@ class TestSimulator(unittest.TestCase):
             ("avail 1", "0"), ("avail 2", "550"),
         ])
 
+    def test_idle_pools_do_not_starve_active_headroom(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p2 1000", "ok"),
+            ("pool p3 1000", "ok"), ("pool p4 1000", "ok"),
+            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            # Active p0 gets all 1000 instead of splitting headroom with 4 idle pools
+            ("avail 1", "800"),
+            ("mem 1 500 1", "ok"),
+            ("avail 1", "300"),
+            # Second active pool (small demand=10) splits remaining 490 headroom with p0 -> 745 / 255; idle p2..p4 get 0
+            ("query 2 p1 80", "ok"), ("demand 2 10", "ok"), ("update", "ok"),
+            ("avail 1", "96"), ("avail 2", "204"),
+            ("state", r"ok p0:\d+:745:500 p1:\d+:255:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
+            # When p1 demands 600, active pools split 500 / 500 while idle p2..p4 stay at 0
+            # (query 2 availability is capped by root elastic budget: 800 - 500 = 300)
+            ("demand 2 600", "ok"), ("update", "ok"),
+            ("avail 1", "-100"), ("avail 2", "300"),
+            ("state", r"ok p0:\d+:500:500 p1:\d+:500:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
+            ("query_end 1", "ok"), ("query_end 2", "ok"), ("update", "ok"),
+            # All pools idle -> leftover budget splits evenly across all 5 pools
+            ("state", r"ok p0:\d+:200:0 p1:\d+:200:0 p2:\d+:200:0 p3:\d+:200:0 p4:\d+:200:0"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

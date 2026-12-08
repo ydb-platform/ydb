@@ -3783,6 +3783,90 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
+    Y_UNIT_TEST(IdlePoolsDoNotStarveActivePoolsOfHeadroom) {
+        /*
+            Scenario:
+            - 10 pools in db1 (p0 active with 1 query, p1..p9 idle with read queries only):
+              p0 gets the entire node budget as headroom instead of ~10%.
+            - When p0 has a finite MemoryLimit below TotalMemoryLimit, the leftover headroom
+              still spills over to the idle pools in pass 3.
+            - Weighted active pools split all headroom by their weights without high-weight idle
+              pools taking any share.
+            - Across databases, default-pool usage in an otherwise idle db2 does not mark db2
+              as an active named-pool consumer.
+            - When all pools become idle, the full budget is split among them.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        for (int i = 0; i < 10; ++i) {
+            const TString poolId = TStringBuilder() << "p" << i;
+            scheduler->AddOrUpdatePool("db1", poolId, {.MemoryLimit = 1'000});
+            // Materialize each pool in the dynamic tree (as happens once a pool has been used).
+            UNIT_ASSERT(scheduler->GetReadQuery("db1", poolId));
+        }
+        auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
+        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        memory1.SetDemand(10);
+        scheduler->UpdateFairShare();
+
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(memory1.GetAvailability(), 800);
+        for (int i = 1; i < 10; ++i) {
+            const auto readSnap = scheduler->GetReadQuery("db1", TStringBuilder() << "p" << i)->GetSnapshot();
+            UNIT_ASSERT(readSnap && readSnap->GetParent());
+            UNIT_ASSERT_VALUES_EQUAL(readSnap->GetParent()->MemoryFairShare, 0);
+        }
+        // Active query can grow freely on an empty node without hitting an artificial ~10% ceiling.
+        UNIT_ASSERT(memory1.TryIncreaseUsage(500, /* optional */ true));
+        memory1.DecreaseUsage(500);
+
+        // When the active pool hits its own MemoryLimit (400), idle pools receive the remaining 600.
+        scheduler->AddOrUpdatePool("db1", "p0", {.MemoryLimit = 400});
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 400);
+        ui64 idleSum = 0;
+        for (int i = 1; i < 10; ++i) {
+            const auto share = scheduler->GetReadQuery("db1", TStringBuilder() << "p" << i)->GetSnapshot()->GetParent()->MemoryFairShare;
+            UNIT_ASSERT_GE(share, 66u);
+            UNIT_ASSERT_LE(share, 67u);
+            idleSum += share;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(idleSum, 600);
+
+        // Weighted active pools (p0 w=1, p1 w=3) split the full 1000 while a heavy idle pool (p2 w=10) gets 0.
+        scheduler->AddOrUpdatePool("db1", "p0", {.Weight = 1.0, .MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "p1", {.Weight = 3.0, .MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "p2", {.Weight = 10.0, .MemoryLimit = 1'000});
+        auto query2 = scheduler->AddOrUpdateQuery("db1", "p1", 2);
+        TSchedulableMemory memory2(query2);
+        memory1.SetDemand(100);
+        memory2.SetDemand(100);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryFairShare, 700);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetReadQuery("db1", "p2")->GetSnapshot()->GetParent()->MemoryFairShare, 0);
+
+        // Default-pool activity in db2 subtracts from total budget (1000 - 200 = 800),
+        // but does not let db2's idle named pool steal headroom from active db1.
+        scheduler->AddOrUpdatePool("db2", "idle_pool", {.MemoryLimit = 1'000});
+        UNIT_ASSERT(scheduler->GetReadQuery("db2", "idle_pool"));
+        auto db2Default = scheduler->GetOrCreateMemoryPool("db2", "");
+        TSchedulableMemory db2DefaultMem(db2Default);
+        UNIT_ASSERT(db2DefaultMem.TryIncreaseUsage(200));
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->GetParent()->GetParent()->MemoryFairShare, 800);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetReadQuery("db2", "idle_pool")->GetSnapshot()->GetParent()->MemoryFairShare, 0);
+
+        // Once all queries finish, idle pools split the available budget again.
+        db2DefaultMem.DecreaseUsage(200);
+        memory1.SetDemand(0);
+        memory2.SetDemand(0);
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_GT(scheduler->GetReadQuery("db1", "p0")->GetSnapshot()->GetParent()->MemoryFairShare, 0u);
+        UNIT_ASSERT_GT(scheduler->GetReadQuery("db2", "idle_pool")->GetSnapshot()->GetParent()->MemoryFairShare, 0u);
+    }
+
     Y_UNIT_TEST(MemoryPoolGetsReadQueryWithConfig) {
         /*
             Scenario:

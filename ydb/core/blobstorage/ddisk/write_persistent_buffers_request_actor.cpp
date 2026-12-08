@@ -58,15 +58,18 @@ namespace NKikimr::NDDisk {
 
     void TWritePersistentBuffersRequestActor::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev) {
         const ui32 node = ev->Get()->NodeId;
-        // A previous session can disconnect after we have sent another write to this node.
+        // Interconnect echoes the last subscription cookie on session loss, or the write's own
+        // cookie if the proxy dropped it. Part cookies increase in send order, so later writes
+        // to the same node may still complete on a replacement session.
+        const ui64 lastPartCookie = ev->Cookie;
         auto subscription = SubscriptionCookieByNode.find(node);
-        if (subscription != SubscriptionCookieByNode.end() && subscription->second == ev->Cookie) {
+        if (subscription != SubscriptionCookieByNode.end() && subscription->second == lastPartCookie) {
             SubscriptionCookieByNode.erase(subscription);
         }
         for (auto it = Inflights.begin(); it != Inflights.end(); ) {
             auto current = it++;
             for (auto& [partCookie, inflight] : current->second.Inflights) {
-                if (!inflight.Received && inflight.NodeId == node) {
+                if (!inflight.Received && inflight.NodeId == node && partCookie <= lastPartCookie) {
                     inflight.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
                     inflight.ErrorReason = TStringBuilder() << "Node " << node << " disconnected";
                     inflight.Received = true;

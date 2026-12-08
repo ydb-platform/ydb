@@ -122,6 +122,25 @@ def test_destination_capacity(strategy, monkeypatch, expected_slot_count, donors
     assert requests == ([True, False] if accepted else [True])
 
 
+def test_space_ratio_accounts_for_donor_allocated_size(strategy):
+    info = strategy.cluster_info
+    source, other, _ = info.base_config.PDisk
+    source.PDiskMetrics.TotalSize = 100
+    source.PDiskMetrics.AvailableSize = 10
+    other.PDiskMetrics.TotalSize = 200
+    other.PDiskMetrics.AvailableSize = 70
+
+    source_vslot, other_vslot, acceptor = info.base_config.VSlot
+    for slot_id, allocated_size in ((2, 10), (3, 20)):
+        donor = acceptor.Donors.add()
+        donor.VSlotId.CopyFrom(source_vslot.VSlotId)
+        donor.VSlotId.VSlotId = slot_id
+        donor.VDiskMetrics.AllocatedSize = allocated_size
+
+    by_space = balance.SpaceRatioBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert by_space.order_candidate_vslots([source_vslot, other_vslot]) == [[other_vslot], [source_vslot]]
+
+
 @pytest.mark.parametrize('strategy_type', [balance.VSlotBalancingStrategy, balance.SpaceRatioBalancingStrategy])
 @pytest.mark.parametrize('only_overpopulated', [False, True])
 def test_unmovable_overpopulated_sources(strategy, monkeypatch, strategy_type, only_overpopulated):

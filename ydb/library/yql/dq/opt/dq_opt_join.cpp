@@ -1847,7 +1847,15 @@ TExprBase DqBuildHashJoin(
         return atomVector;
     };
 
-    const auto buildMap = [&ctx, &join](TDqOutput& input) {
+    const auto buildMap = [&ctx, &join](TDqOutput& input, const TVector<TCoAtom>& joinKeys) {
+        // A single join key has an unambiguous order even when the optimizer
+        // represents an eliminated shuffle with an empty key list.
+        if (joinKeys.size() == 1) {
+            return Build<TDqCnMap>(ctx, join.Pos())
+                .Output(input)
+                .RepartitionKeys().Add(joinKeys).Build()
+                .Done().Ptr();
+        }
         return
             Build<TDqCnMap>(ctx, join.Pos())
                 .Output(input)
@@ -1871,7 +1879,7 @@ TExprBase DqBuildHashJoin(
             );
         }
     } else {
-        leftConnection = buildMap(leftIn);
+        leftConnection = buildMap(leftIn, leftJoinKeys);
     }
 
     TExprNode::TPtr rightConnection;
@@ -1891,7 +1899,7 @@ TExprBase DqBuildHashJoin(
             );
         }
     } else {
-        rightConnection = buildMap(rightIn);
+        rightConnection = buildMap(rightIn, rightJoinKeys);
     }
 
     TString callableName = "GraceJoinCore";

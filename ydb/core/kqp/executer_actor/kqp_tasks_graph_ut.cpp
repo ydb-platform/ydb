@@ -199,6 +199,10 @@ struct TBuildConfig {
     // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
+    bool UseKqpTasksGraphV2 = true;
+    ui32 MaxChannelsPerNode = 9000;
+    ui32 AggregationComputeThreads = 0;
+    TString ExpectedPlanningError;
 };
 
 namespace {
@@ -289,14 +293,17 @@ public:
             Transactions.emplace_back(tx, std::move(params));
         }
 
-        // Empty TAggregationConfig: GetUsableThreads() reads the real user-pool
-        // thread count, which is pinned by TKqpTasksGraphBuildFixture<N>.
+        NKikimrConfig::TTableServiceConfig::TResourceManager resources;
+        resources.SetMaxChannelCountPerNode(Config.MaxChannelsPerNode);
+        NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        if (Config.AggregationComputeThreads) {
+            aggregation.SetAggregationComputeThreads(Config.AggregationComputeThreads);
+        }
         Graph = std::make_unique<TKqpTasksGraph>(
             "/Root", Transactions, TxAlloc,
-            NKikimrConfig::TTableServiceConfig::TResourceManager{},
-            NKikimrConfig::TTableServiceConfig::TAggregationConfig{},
+            resources, aggregation,
             MakeIntrusive<TKqpRequestCounters>(),
-            NActors::TActorId{}, nullptr, true);
+            NActors::TActorId{}, nullptr, Config.UseKqpTasksGraphV2);
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
@@ -395,7 +402,11 @@ public:
             std::reverse(snapshot.begin(), snapshot.end());
         }
 
-        Graph->BuildAllTasks({}, snapshot, nullptr);
+        try {
+            Graph->BuildAllTasks({}, snapshot, nullptr);
+        } catch (const yexception& e) {
+            return ReplyError(ctx, e.what());
+        }
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
         // TKqpPlanner stamps Meta.ExpectedNodeId here; on revisions where BuildAllTasks() already placed every task
@@ -518,7 +529,8 @@ private:
             if (channel.DstInputIndex >= (ui32)dstStage.InputsSize()) {
                 continue;
             }
-            if (!isCopyConnection(dstStage.GetInputs(channel.DstInputIndex).GetTypeCase())) {
+            if (dstStageInfo.Meta.RepartitionedInputs.contains(channel.DstInputIndex) ||
+                !isCopyConnection(dstStage.GetInputs(channel.DstInputIndex).GetTypeCase())) {
                 continue;
             }
 
@@ -728,13 +740,21 @@ public:
         UNIT_ASSERT_C(plan, "Failed to compile: " << sql);
 
         DumpExplain(*plan);
+        return BuildTasks(std::move(plan), std::move(cfg));
+    }
 
+    TTaskDistribution BuildTasks(std::shared_ptr<const TPreparedQueryHolder> plan, TBuildConfig cfg) {
+        const auto expectedError = cfg.ExpectedPlanningError;
         auto edge = Runtime->AllocateEdgeActor();
         Runtime->Register(new TBuildTasksActor(edge, std::move(plan), std::move(cfg)));
 
         auto ev = Runtime->GrabEdgeEvent<TEvBuildTasksDone>(edge, TDuration::Seconds(30));
         UNIT_ASSERT_C(ev, "TBuildTasksActor timed out");
-        UNIT_ASSERT_C(ev->Get()->ErrorMessage.empty(), ev->Get()->ErrorMessage);
+        if (expectedError.empty()) {
+            UNIT_ASSERT_C(ev->Get()->ErrorMessage.empty(), ev->Get()->ErrorMessage);
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(ev->Get()->ErrorMessage, expectedError);
+        }
 
         return ev->Get()->Result;
     }
@@ -917,6 +937,96 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    Y_UNIT_TEST_F(MultipleMapInputsStopAtHashShuffle, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool useV2 : {false, true}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            for (ui32 i = 0; i < 5; ++i) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            auto& shuffledStage = *tx.MutableStages(1);
+            auto& shuffle = *shuffledStage.AddInputs();
+            shuffle.SetStageIndex(0);
+            shuffle.MutableHashShuffle()->MutableHashV2();
+            for (ui32 source = 1; source < 4; ++source) {
+                auto& map = *tx.MutableStages(4)->AddInputs();
+                map.SetStageIndex(source);
+                map.SetInputIndex(source - 1);
+                map.MutableMap();
+            }
+
+            TBuildConfig cfg;
+            cfg.UseKqpTasksGraphV2 = useV2;
+            cfg.ExtraNodeCount = 1;
+            cfg.AggregationComputeThreads = 3;
+            cfg.MaxChannelsPerNode = 16;
+            cfg.NodeComputeActors = 32;
+            cfg.NodeTotalMemoryBytes = 256ULL << 30;
+            auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            UNIT_ASSERT_VALUES_EQUAL(result.Count(0, 0), 1);
+            const auto mappedTasks = result.Count(0, 4);
+            UNIT_ASSERT_VALUES_EQUAL(mappedTasks, useV2 ? 2 : 3);
+            for (ui32 stage = 1; stage < 5; ++stage) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), mappedTasks);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveSharedAndFixedProducers, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool withKeys : {true, false}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            for (ui32 i = 0; i < 8; ++i) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(2);
+            tx.MutableStages(2)->SetOutputsCount(2);
+            tx.MutableStages(4)->AddSources()->MutableExternalSource();
+            tx.MutableStages(5)->SetIsSinglePartition(true);
+            for (const auto& [stage, count, output] : {std::tuple{1, 3, 0}, std::tuple{3, 5, 1}}) {
+                tx.MutableStages(stage)->SetTaskCount(count);
+                auto& edge = *tx.MutableStages(stage)->AddInputs();
+                edge.SetStageIndex(0);
+                edge.SetOutputIndex(output);
+                edge.MutableHashShuffle()->MutableHashV2();
+            }
+            const auto map = [&](ui32 source, ui32 target, ui32 output, bool addKeys) {
+                auto* stage = tx.MutableStages(target);
+                auto& edge = *stage->AddInputs();
+                edge.SetInputIndex(stage->InputsSize() - 1);
+                edge.SetStageIndex(source);
+                edge.SetOutputIndex(output);
+                auto& settings = *edge.MutableMap();
+                if (addKeys) {
+                    settings.AddRepartitionKeyColumns("Key");
+                    settings.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+                }
+            };
+            map(1, 6, 0, false);
+            map(2, 6, 0, true);
+            map(4, 6, 0, false);
+            map(5, 6, 0, withKeys);
+            map(3, 7, 0, false);
+            map(2, 7, 1, false);
+
+            TBuildConfig cfg;
+            cfg.ExtraNodeCount = 1;
+            if (!withKeys) {
+                cfg.ExpectedPlanningError = "no verified repartition keys";
+            }
+            const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            if (withKeys) {
+                const TVector<ui32> expected{1, 3, 5, 5, 0, 1, 3, 5};
+                for (ui32 stage = 0; stage < expected.size(); ++stage) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+                }
+                AssertNoCrossNodeCopyChannels(result);
+            }
+        }
+    }
 
     Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(

@@ -132,6 +132,8 @@ struct TStageInfoMeta {
 
     TColumnShardHashV1Params ColumnShardHashV1Params;
     THashMap<ui32, TColumnShardHashV1Params> HashParamsByOutput;
+    THashMap<ui32, NKqpProto::TKqpPhyConnection> RepartitionedInputs;
+    std::optional<NYql::NDq::TStageId> MapAlignmentAnchor;
 
     TColumnShardHashV1Params& GetColumnShardHashV1Params(ui32 outputIdx) {
         if (!HashParamsByOutput.contains(outputIdx)) {

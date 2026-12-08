@@ -2628,6 +2628,70 @@ PRAGMA ydb.OptimizerHints = '
                              << plan << "\n" << ast);
     }
 
+    Y_UNIT_TEST_TWIN(MultipleMapInputsRepartitionColumnScan, EqualTaskCounts) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto& config = *appConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetAllowOlapDataQuery(true);
+        config.SetUseKqpTasksGraphV2(true);
+        config.SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config.SetDefaultCostBasedOptimizationLevel(4);
+        config.SetBlockChannelsMode(NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_AUTO);
+        config.MutableAggregationConfig()->SetCSScanThreadsPerNode(EqualTaskCounts ? 1 : 8);
+        config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
+        settings.SetKqpSettings({MakeHashCompatibilityStatsSetting({"a", "b"})});
+        TKikimrRunner kikimr(settings);
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/a` (id Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 2);
+            CREATE TABLE `/Root/b` (id Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 8);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        for (const auto* table : {"/Root/a", "/Root/b"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 64; ++id) {
+                rows.AddListItem().BeginStruct().AddMember("id").Int64(id).EndStruct();
+            }
+            rows.EndList();
+            const auto upsert = tableClient.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+        }
+
+        const TString query = R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+            SELECT a.id AS id FROM `/Root/a` AS a
+            JOIN `/Root/b` AS b ON a.id = b.id ORDER BY id;
+        )";
+        const TString enabled = "PRAGMA ydb.OptShuffleElimination = 'true';\n" + query;
+        const auto prepared = CompilePreparedQuery(kikimr, enabled);
+        size_t multiMapStages = 0;
+        for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                if (std::ranges::count_if(stage.GetInputs(), [](const auto& input) { return input.HasMap(); }) == 2) {
+                    ++multiMapStages;
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(multiMapStages, 1);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto run = [&](const TString& text) {
+            const auto result = session.ExecuteQuery(text, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 64);
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto expected = run("PRAGMA ydb.OptShuffleElimination = 'false';\n" + query);
+        UNIT_ASSERT_VALUES_EQUAL(run(enabled), expected);
+    }
+
     Y_UNIT_TEST(ShuffleEliminationCompositeSourceSubsetKeyExecute) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

@@ -2797,6 +2797,33 @@ private:
         }
     }
 
+    bool FillHashKeyTypes(const TDqConnection& connection, const TCoAtomList& keys,
+        TExprContext& ctx, google::protobuf::RepeatedField<ui32>& result)
+    {
+        const auto* outputType = NYql::NDq::GetDqConnectionType(connection, ctx);
+        const auto* structType = outputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+        for (const auto& column : keys.Ptr()->Children()) {
+            auto* type = NYql::NDq::GetColumnType(connection, *structType, column->Content(), column->Pos(), ctx);
+            if (!type) {
+                return false;
+            }
+            if (type->GetKind() == ETypeAnnotationKind::List) {
+                type = type->Cast<TListExprType>()->GetItemType();
+            }
+            if (type->GetKind() == ETypeAnnotationKind::Optional) {
+                type = type->Cast<TOptionalExprType>()->GetItemType();
+                if (type->GetKind() == ETypeAnnotationKind::List) {
+                    type = type->Cast<TListExprType>()->GetItemType();
+                }
+            }
+            if (type->GetKind() != ETypeAnnotationKind::Data) {
+                return false;
+            }
+            result.Add(GetDataTypeInfo(type->Cast<TDataExprType>()->GetSlot()).TypeId);
+        }
+        return true;
+    }
+
     void FillConnection(
         const TDqConnection& connection,
         const TMap<ui64, ui32>& stagesMap,
@@ -2851,39 +2878,8 @@ private:
                 case ColumnShardHashV1: {
                     auto& columnHashV1 = *shuffleProto.MutableColumnShardHashV1();
 
-                    const auto& outputType = NYql::NDq::GetDqConnectionType(connection, ctx);
-                    auto structType = outputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
-                    for (const auto& column: shuffle.KeyColumns().Ptr()->Children()) {
-                        auto ty = NYql::NDq::GetColumnType(connection, *structType, column->Content(), column->Pos(), ctx);
-                        if (ty->GetKind() == ETypeAnnotationKind::List) {
-                            ty = ty->Cast<TListExprType>()->GetItemType();
-                        }
-                        NYql::NUdf::EDataSlot slot;
-                        switch (ty->GetKind()) {
-                            case ETypeAnnotationKind::Data: {
-                                slot = ty->Cast<TDataExprType>()->GetSlot();
-                                break;
-                            }
-                            case ETypeAnnotationKind::Optional: {
-                                auto optionalType = ty->Cast<TOptionalExprType>()->GetItemType();
-                                if (optionalType->GetKind() == ETypeAnnotationKind::List) {
-                                    optionalType = optionalType->Cast<TListExprType>()->GetItemType();
-                                }
-                                Y_ENSURE(
-                                    optionalType->GetKind() == ETypeAnnotationKind::Data,
-                                    TStringBuilder{} << "Can't retrieve type from optional" << static_cast<std::int64_t>(optionalType->GetKind()) << "for ColumnHashV1 Shuffling"
-                                );
-                                slot = optionalType->Cast<TDataExprType>()->GetSlot();
-                                break;
-                            }
-                            default: {
-                                Y_ENSURE(false, TStringBuilder{} << "Can't get type for ColumnHashV1 Shuffling: " << static_cast<std::int64_t>(ty->GetKind()));
-                            }
-                        }
-
-                        auto typeId = GetDataTypeInfo(slot).TypeId;
-                        columnHashV1.AddKeyColumnTypes(typeId);
-                    }
+                    Y_ENSURE(FillHashKeyTypes(connection, shuffle.KeyColumns(), ctx, *columnHashV1.MutableKeyColumnTypes()),
+                        "Unsupported key type for ColumnShardHashV1 shuffle");
                     break;
                 }
             };
@@ -2895,12 +2891,21 @@ private:
             return;
         }
 
-        if (connection.Maybe<TDqCnMap>()) {
+        if (auto map = connection.Maybe<TDqCnMap>()) {
             auto stageID = connection.Output().Stage().Ref().UniqueId();
             auto physicalStage = physicalStageByID[stageID];
             Y_ENSURE(physicalStage != nullptr, TStringBuf{} << "stage#" << stageID);
             physicalStage->SetIsShuffleEliminated(true);
-            connectionProto.MutableMap();
+            auto& mapProto = *connectionProto.MutableMap();
+            if (const auto keys = map.Cast().RepartitionKeys()) {
+                if (FillHashKeyTypes(connection, keys.Cast(), ctx, *mapProto.MutableRepartitionKeyColumnTypes())) {
+                    for (const auto& key : keys.Cast()) {
+                        mapProto.AddRepartitionKeyColumns(TString(key));
+                    }
+                } else {
+                    mapProto.ClearRepartitionKeyColumnTypes();
+                }
+            }
             return;
         }
 

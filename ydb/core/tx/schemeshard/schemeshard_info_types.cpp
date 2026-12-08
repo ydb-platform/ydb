@@ -222,8 +222,11 @@ TSubDomainInfo::TDiskSpaceQuotaView TSubDomainInfo::GetDiskSpaceQuotaView() cons
     view.OverallQuotas = {.HardQuota = quotas.HardQuota, .SoftQuota = quotas.SoftQuota};
     view.OverallUsage = TotalDiskSpaceUsage();
     view.StoragePoolsQuotas = std::move(quotas.StoragePoolsQuotas);
-    for (const auto& [poolKind, usage] : DiskSpaceUsage.StoragePoolsUsage) {
-        view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize);
+    if (view.Mode == TDiskSpaceQuotaView::EMode::StoragePoolKinds) {
+        // the overall mode compares only the total usage
+        for (const auto& [poolKind, usage] : DiskSpaceUsage.StoragePoolsUsage) {
+            view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize);
+        }
     }
     return view;
 }
@@ -283,10 +286,11 @@ bool TSubDomainInfo::ApplyQuotaExceededStatus(EQuotaUsageStatus status, bool& ex
 }
 
 bool TSubDomainInfo::CheckDiskSpaceQuotas(IQuotaCounters* counters) {
-    return ApplyQuotaExceededStatus(
-        CalcDiskSpaceQuotaStatus(GetDiskSpaceQuotaView()),
-        DiskQuotaExceeded, COUNTER_DISK_SPACE_QUOTA_EXCEEDED, counters
-    );
+    // called on every table and topic statistics update: without quotas there is nothing to compare
+    const auto status = DatabaseQuotas
+        ? CalcDiskSpaceQuotaStatus(GetDiskSpaceQuotaView())
+        : EQuotaUsageStatus::BelowSoftQuota;
+    return ApplyQuotaExceededStatus(status, DiskQuotaExceeded, COUNTER_DISK_SPACE_QUOTA_EXCEEDED, counters);
 }
 
 void TSubDomainInfo::FillDiskSpaceQuotaUsage(NKikimrSubDomains::TDiskSpaceQuotaUsage& out) const {

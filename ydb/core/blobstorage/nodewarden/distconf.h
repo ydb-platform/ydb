@@ -64,6 +64,10 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
+        return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
 
 } // NKikimr::NStorage
@@ -405,6 +409,11 @@ namespace NKikimr::NStorage {
         std::set<std::tuple<ui32, ui64>> AddedNodesScatterTasks;
 
         std::optional<TActorId> StateStorageSelfHealActor;
+        struct {
+            bool StateStorage = true;
+            bool StateStorageBoard = true;
+            bool SchemeBoard = true;
+        } StateStorageSelfHealPermissions;
         bool IsCurrentStateStorageSelfHealActor(TActorId actorId) const;
         class TStateStorageSelfHealRefreshActor;
         std::optional<TActorId> StateStorageSelfHealRefreshActor;
@@ -439,6 +448,8 @@ namespace NKikimr::NStorage {
             ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
+            bool Committing = false;
+            std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
         };
         std::optional<TProposition> CurrentProposition;
@@ -778,6 +789,7 @@ namespace NKikimr::NStorage {
             TActorId Sender;
             TActorId SessionId;
             ui64 Cookie;
+            bool LocalStateStorageSelfHealStep = false;
             TStorageConfigPtr SelfHealCommitToConfirm = {};
             std::optional<TStorageConfigMeta> ObservedNewerCommit = {};
             bool FullCommitConfirmationNeeded = false;

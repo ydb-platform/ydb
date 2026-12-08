@@ -1056,9 +1056,13 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitions.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeys.clear();
-        tabletInfo->PreserializedTableSplitBoundaries.clear();
+        tabletInfo->PreserializedTablePartitionsElems.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysElems.clear();
+        tabletInfo->PreserializedTableSplitBoundariesElems.clear();
+        tabletInfo->PreserializedTablePartitionStatsElems.clear();
+        tabletInfo->PreserializedTablePartitionsCompact.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysCompact.clear();
+        tabletInfo->PreserializedTableSplitBoundariesCompact.clear();
     }
 }
 
@@ -5790,7 +5794,7 @@ TSchemeShard::~TSchemeShard() {
 }
 
 TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , AllowConditionalEraseOperations(1, 0, 1)
     , AllowServerlessStorageBilling(0, 0, 1)
@@ -8520,7 +8524,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     NKikimrTxDataShard::TFlatSchemeTransaction tx;
     FillSeqNo(tx, seqNo);
-    auto proto = tx.MutableAlterTable();
+    auto* proto = tx.MutableAlterTable();
     FillTableSchemaVersion(alterData->AlterVersion, proto);
     proto->SetName(path->Name);
 
@@ -8572,6 +8576,10 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
         ApplyPartitionConfigStoragePatch(
             *proto->MutablePartitionConfig(),
             *patch);
+    }
+
+    if (alterData->TableDescriptionFull.Defined()) {
+        *proto->MutableActivateCdcStreams() = alterData->TableDescriptionFull->GetActivateCdcStreams();
     }
 
     if (alterData->TableDescriptionFull.Defined() && alterData->TableDescriptionFull->HasReplicationConfig()) {

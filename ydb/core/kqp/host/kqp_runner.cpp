@@ -523,7 +523,7 @@ private:
             //    .Build(false);
 
             TWrapRboOptimization wrapOptimization;
-            if (useFdwPlan && !OptimizeCtx->OptimizerInput.CacheSnapshot && !OptimizeCtx->OptimizerInput.PeepholeLookup) {
+            if (useFdwPlan && !OptimizeCtx->PreCboSnapshot && !OptimizeCtx->OptimizerInput.CacheSnapshot && !OptimizeCtx->OptimizerInput.PeepholeLookup) {
                 wrapOptimization = [&](TAutoPtr<IGraphTransformer> optimizer) {
                     auto annotate = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                         .AddTypeAnnotationTransformer()
@@ -533,6 +533,11 @@ private:
                 };
             }
 
+            auto rboTransformer = CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
+                SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx);
+            auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx, *rboTransformer);
+            // RewriteSelect keeps a reference to the RBO transformer, so wrap the FDW plan lookup around it only now.
+            auto newRboTransformer = WrapKqpNewRBOOptimization(std::move(rboTransformer), std::move(wrapOptimization));
             auto newRBOPhysicalOptimizeTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
@@ -550,10 +555,9 @@ private:
                     "TraceEndAnnotateKqlQuery")
                 //.AddCommonOptimization()
 
-                .Add(traced(CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx), "Rewrite select",
+                .Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
                     TCompileTraceLevels::Step), "RewriteSelect")
-                .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
-                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx, std::move(wrapOptimization)),
+                .Add(traced(std::move(newRboTransformer),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
                 .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),

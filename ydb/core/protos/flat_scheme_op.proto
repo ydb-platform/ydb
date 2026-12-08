@@ -107,6 +107,7 @@ message TDefaultExpressionColumnDescription {
     repeated string DependencyColumnNames = 2;
     optional bool Stored = 3 [default = false];
     optional bool Writable = 4 [default = false];
+    optional uint32 ExprTextVersion = 5 [default = 1];
 }
 
 message TColumnDescription {
@@ -494,6 +495,11 @@ message TTableDescription {
     // authorizes them for the current posting partition layout.
     optional uint64 HnswInitialBuildId = 57;
     optional uint64 HnswInitialBuildDeadlineUs = 58;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {
@@ -876,6 +882,10 @@ message TColumnTableRequestedOptions {
     optional bool DeduplicationEnabled = 7;
     optional bool CacheBlobsAfterWrite = 8 [default = false];
     optional bool TieringNeedActualization = 9 [default = false];
+    // Names of the options to reset to their defaults: the option is cleared in the stored schema, so the
+    // columnshard falls back to its config. The names are those of ALTER OBJECT ... SET (ACTION=RESET_OPTIONS,
+    // NAME=...), the schemeshard checks them (see TOlapOptionsDescription::ApplyUpdate).
+    repeated string ResetOptions = 10;
 }
 
 message TAlterColumnTableSchema {
@@ -1689,6 +1699,7 @@ message TBackupTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 19;
+    optional bool ComputeTableChecksum = 25;
 }
 
 message TRestoreTask {
@@ -1713,6 +1724,7 @@ message TRestoreTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 8;
+    optional string TableChecksumAlgorithm = 10;
 }
 
 message TPersQueueGroupAllocate {
@@ -2307,6 +2319,7 @@ message TDescribeOptions {
     optional bool ReturnSetVal = 10 [default = false];
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
+    optional bool ReturnSoleTopicReplication = 13 [default = false];
 }
 
 // Request to read scheme for a specific path
@@ -2519,6 +2532,8 @@ message TPathDescription {
     optional TSecretDescription SecretDescription = 33;
     optional TStreamingQueryDescription StreamingQueryDescription = 34;
     optional TTestShardSetDescription TestShardSetDescription = 35;
+    // Set on request when exactly one explicit replication target maps to this standalone topic.
+    optional NKikimrProto.TPathID SoleTopicReplication = 36;
 }
 
 // For persisting AlterTable Tx description in Schemeshard internal DB

@@ -26,7 +26,7 @@ using namespace NYdb::NWasm;
 struct TBridgeEnv {
     TScopedAlloc Alloc{ __LOCATION__ };
     TTypeEnvironment Env{ Alloc };
-    TMemoryUsageInfo MemInfo{ "bridge_runtime_ut" };
+    TMemoryUsageHolder MemInfo{ "bridge_runtime_ut" };
     THolderFactory HolderFactory{ Alloc.Ref(), MemInfo };
     TDefaultValueBuilder ValueBuilder{ HolderFactory };
     ITypeInfoHelper::TPtr TypeHelper{ new TTypeInfoHelper() };

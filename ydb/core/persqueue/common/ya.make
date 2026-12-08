@@ -9,6 +9,7 @@ SRCS(
     microseconds_sliding_window.cpp
     partition_id.cpp
     percentiles.cpp
+    partitioning_keys_manager.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(sourceid_info.h)

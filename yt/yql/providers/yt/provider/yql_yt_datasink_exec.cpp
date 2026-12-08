@@ -94,6 +94,7 @@ public:
                 TYtCopy::CallableName(),
                 TYtMerge::CallableName(),
                 TYtMapReduce::CallableName(),
+                TYtAlter::CallableName(),
             },
             RequireForTransientOp(),
             Hndl(&TYtDataSinkExecTransformer::HandleOutputOp<true>)
@@ -179,7 +180,6 @@ private:
     using TLaunchOpResult = std::variant<TFuture<IYtGateway::TRunResult>, TStatusCallbackPair>;
     TLaunchOpResult LaunchOutputOp(TString& operationHash, const TExprNode::TPtr& input, TExprContext& ctx) {
         TYtOutputOpBase op(input);
-
         if (auto opInput = op.Maybe<TYtTransientOpBase>().Input()) {
             bool error = false;
             for (auto section: opInput.Cast()) {
@@ -918,6 +918,22 @@ private:
                     .Value<TCoAtom>().Value(GetGuidAsString(*realTable.TransactionId_), TNodeFlags::Default).Build()
                 .Build()
                 .Done().Ptr();
+
+            // The YtTryFirst builder supplies FallbackOnError with a native alternative.
+            // Assert recovery only for this delegated Pull's main execution.
+            if (const auto flags = op.Flags(); flags && State_->Configuration->HybridDqExecutionFallback.Get().GetOrElse(true)) {
+                for (const auto& flag : flags.Cast()) {
+                    if (flag.Value() == "FallbackOnError") {
+                        auto children = settings->ChildrenList();
+                        children.push_back(Build<TCoNameValueTuple>(ctx, delegatedNode->Pos())
+                            .Name().Value("dq_can_fallback_locally", TNodeFlags::Default).Build()
+                            .Value<TCoAtom>().Value("true").Build()
+                            .Done().Ptr());
+                        settings = ctx.ChangeChildren(*settings, std::move(children));
+                        break;
+                    }
+                }
+            }
 
             auto atomType = ctx.MakeType<TUnitExprType>();
 

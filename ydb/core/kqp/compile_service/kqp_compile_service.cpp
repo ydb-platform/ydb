@@ -389,7 +389,8 @@ private:
     }
 
     void Handle(TEvKqp::TEvListQueryCacheQueriesRequest::TPtr& ev) {
-        const auto& tenant = ev->Get()->Record.GetTenantName();
+        const auto& request = ev->Get()->Record;
+        const auto& tenant = request.GetTenantName();
         auto response = std::make_unique<TEvKqp::TEvListQueryCacheQueriesResponse>();
 
         // Only expose cache entries for the node's tenant.
@@ -424,6 +425,14 @@ private:
             return;
         }
 
+        // An empty scan checks database eligibility without taking a cache snapshot.
+        if (request.HasLimit() && request.GetLimit() == 0) {
+            response->Record.SetFinished(true);
+            response->Record.SetNodeId(SelfId().NodeId());
+            Send(ev->Sender, response.release());
+            return;
+        }
+
         auto snapshot = QueryCache->GetSnapshot();
         YDB_LOG_DEBUG("Got query compile cache request",
             {"snapshotSize", snapshot.size()});
@@ -433,7 +442,6 @@ private:
             Send(ev->Sender, response.release());
             return;
         }
-        auto request = ev->Get()->Record;
 
         std::sort(snapshot.begin(), snapshot.end(), TKqpQueryCacheSnapshot::TUidComparator{});
 

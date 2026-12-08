@@ -469,7 +469,7 @@ LIMIT $K;
 
 {% if backend_name == "YDB" %}
 
-## Примеры рассчета векторов {#applyremoteembedder-examples}
+## Примеры расчёта векторов {#applyremoteembedder-examples}
 
 ### Вектор для поисковой фразы
 

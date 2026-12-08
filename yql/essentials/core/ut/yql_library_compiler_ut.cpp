@@ -75,6 +75,49 @@ Y_UNIT_TEST(DynamicSqlLibraryUsesOnlyScopedProjectSettings) {
 
 const char* alias = "/lib/ut.yqls";
 
+Y_UNIT_TEST(DynamicLibraryKeepsFirstDeclaration) {
+    for (bool linkBeforeDuplicate : {false, true}) {
+        TModuleResolver resolver(MakeSqlTranslators(), TModulesTable{}, 0, {}, {});
+        TExprContext ctx;
+        UNIT_ASSERT(resolver.AddDynamicLibrary("name.sql", "$value = 1; EXPORT $value;", "yql", GetMaxLangVersion(), ctx, {}));
+        if (linkBeforeDuplicate) {
+            UNIT_ASSERT(resolver.Link(ctx));
+        }
+        UNIT_ASSERT(resolver.AddDynamicLibrary("name.sql", "invalid content", "yqls", GetMaxLangVersion(), ctx, {}));
+        UNIT_ASSERT_C(resolver.Link(ctx), ctx.IssueManager.GetIssues().ToString());
+        const auto* module = resolver.GetModule("/dynlib/name.sql");
+        UNIT_ASSERT(module);
+        UNIT_ASSERT_VALUES_EQUAL(module->Symbols().at("$value")->Head().Content(), "1");
+    }
+}
+
+void CheckDynamicLibraryDependency(bool withSameStem) {
+    for (const TString& name : {"foo.sql", "foo.yql", "foo.yqls"}) {
+        TModuleResolver resolver(MakeSqlTranslators(), TModulesTable{}, 0, {}, {});
+        TExprContext ctx;
+        if (withSameStem) {
+            UNIT_ASSERT(resolver.AddDynamicLibrary("foo", "((let value (Int32 '1)) (export value))", "yqls", GetMaxLangVersion(), ctx, {}));
+        }
+        UNIT_ASSERT(resolver.AddDynamicLibrary(name, "((let value (Int32 '42)) (export value))", "yqls", GetMaxLangVersion(), ctx, {}));
+        UNIT_ASSERT_C(resolver.Link(ctx), ctx.IssueManager.GetIssues().ToString());
+        const TString moduleName = "/dynlib/" + name;
+        const TString source = "((import m '" + moduleName + ") (let value (bind m 'value)) (export value))";
+        UNIT_ASSERT(resolver.AddDynamicLibrary("consumer", source, "yqls", GetMaxLangVersion(), ctx, {}));
+        UNIT_ASSERT_C(resolver.Link(ctx), ctx.IssueManager.GetIssues().ToString());
+        const auto* module = resolver.GetModule("/dynlib/consumer");
+        UNIT_ASSERT(module);
+        UNIT_ASSERT_VALUES_EQUAL(module->Symbols().at("value")->Head().Content(), "42");
+    }
+}
+
+Y_UNIT_TEST(DynamicLibraryDependencyPreservesExtension) {
+    CheckDynamicLibraryDependency(false);
+}
+
+Y_UNIT_TEST(DynamicLibraryDependencyDoesNotUseSameStem) {
+    CheckDynamicLibraryDependency(true);
+}
+
 bool CompileAndLink(const THashMap<TString, TString>& libs, TExprContext& ctx) {
     NSQLTranslation::TTranslators translators(
         nullptr,

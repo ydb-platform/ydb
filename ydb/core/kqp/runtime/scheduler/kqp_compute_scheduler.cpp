@@ -105,15 +105,23 @@ ui64 TComputeScheduler::GetTotalMemoryUsage() const {
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
     // Report live, unclamped demand, including transactions accounted directly on a pool.
+    // Every active leaf demands at least the memory it currently holds.
     TReadGuard lock(Mutex);
-    const auto sum = [](auto&& self, const TTreeElement* node) -> ui64 {
-        ui64 total = node->MemoryDemand.load();
+    const auto sum = [](auto&& self, const TTreeElement* node) -> std::pair<ui64, ui64> {
+        const ui64 usage = node->MemoryUsage.load();
+        ui64 childrenDemand = 0;
+        ui64 childrenUsage = 0;
         node->ForEachChild<TTreeElement>([&](const TTreeElement* child, size_t) {
-            total += Min(self(self, child), NHdrf::Infinity() - total);
+            const auto [childDemand, childUsage] = self(self, child);
+            childrenDemand += Min(childDemand, NHdrf::Infinity() - childrenDemand);
+            childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
         });
-        return total;
+        const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
+        const ui64 localDemand = Max(node->MemoryDemand.load(), localUsage);
+        const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
+        return {totalDemand, usage};
     };
-    return sum(sum, Root.get());
+    return sum(sum, Root.get()).first;
 }
 
 TPoolPtr TComputeScheduler::GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {

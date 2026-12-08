@@ -59,21 +59,29 @@ void TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
         PreciseCpuActualDemand = 0;
         CpuBurstUsage = 0;
         CpuBurstThrottle = 0;
-        MemoryDemand = LocalMemoryDemand;
+        ui64 childrenMemoryUsage = 0;
+        ui64 childrenMemoryDemand = 0;
         ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
             child->UpdateBottomUp(totalCpuLimit, period);
             CpuMaxDemand += child->CpuMaxDemand;
             PreciseCpuActualDemand += child->PreciseCpuActualDemand;
             CpuBurstUsage += child->CpuBurstUsage;
             CpuBurstThrottle += child->CpuBurstThrottle;
+            childrenMemoryUsage += Min(child->MemoryUsage, Infinity() - childrenMemoryUsage);
             if (!dynamic_cast<const TDefaultPool*>(child)) {
-                MemoryDemand += Min(child->MemoryDemand, Infinity() - MemoryDemand);
+                childrenMemoryDemand += Min(child->MemoryDemand, Infinity() - childrenMemoryDemand);
             }
         });
+        const ui64 localMemoryUsage = IsLeaf() && MemoryUsage > childrenMemoryUsage
+            ? MemoryUsage - childrenMemoryUsage : 0;
+        const ui64 localMemoryDemand = Max(LocalMemoryDemand, localMemoryUsage);
+        MemoryDemand = localMemoryDemand + Min(childrenMemoryDemand, Infinity() - localMemoryDemand);
 
         if (CpuMaxDemand > 0) {
             PreciseCpuActualDemand = Max<ui64>(PreciseCpuActualDemand, MicroCoresPerCore);
         }
+    } else {
+        MemoryDemand = Max(MemoryDemand, MemoryUsage);
     }
 
     CpuMaxDemand = Min<ui64>(CpuMaxDemand, GetCpuLimit());

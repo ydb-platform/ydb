@@ -70,6 +70,7 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuUsage = CpuUsage.load();
     newQuery->CpuThrottle = CpuThrottle.load();
 
+    newQuery->MemoryUsage = MemoryUsage.load();
     newQuery->MemoryDemand = MemoryDemand.load();
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
@@ -327,6 +328,8 @@ TDatabase::TDatabase(const TDatabaseId& id)
 NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
     const auto staticPool = GetStaticPool();
     auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
+    newDatabase->MemoryUsage = MemoryUsage.load();
+    newDatabase->LocalMemoryDemand = MemoryDemand.load();
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -364,6 +367,8 @@ NSnapshot::TRoot* TRoot::TakeSnapshot() {
     // The scheduler holds its tree lock until all children have captured the same static version.
     const auto tree = GetStaticTree();
     auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
+    newRoot->MemoryUsage = MemoryUsage.load();
+    newRoot->LocalMemoryDemand = MemoryDemand.load();
     const ui64 totalCpuLimit = tree->TotalCpuLimit;
     const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 

@@ -1728,7 +1728,12 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
-    if (FullConverter && ev->Get()->Account == FullConverter->GetAccount()) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
         CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
     }
 }

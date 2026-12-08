@@ -24,7 +24,7 @@ public:
     const ui16 PqV0Port = PortManager.GetPort();
     NYdbGrpc::TGRpcServer PqV0Server{NYdbGrpc::TServerOptions().SetHost("localhost").SetPort(PqV0Port)};
 
-    explicit TAccountWeightsEnv(bool pqv0) {
+    explicit TAccountWeightsEnv(bool pqv0, const TString& blockedAccount = "blocked") {
         Server.ServerSettings.PQConfig.SetClustersUpdateTimeoutSec(1);
         Server.StartServer();
         if (pqv0) {
@@ -34,7 +34,7 @@ public:
                 NMsgBusProxy::CreatePersQueueMetaCacheV2Id()));
             PqV0Server.Start();
         }
-        for (const auto* account : {"blocked", "allowed", "missing"}) {
+        for (const auto& account : {blockedAccount, TString("allowed"), TString("missing")}) {
             Server.AnnoyingClient->CreateTopic(TStringBuilder() << "rt3.dc1--" << account << "--topic", 1);
             Server.WaitInit(TStringBuilder() << account << "/topic");
         }
@@ -207,32 +207,33 @@ private:
 };
 
 template <EWriteProtocol Protocol>
-void CheckAccountWriteWeights(const TString& disabledWeight) {
-    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0);
-    env.SetWeights("blocked", "dc1:10", 1);
+void CheckAccountWriteWeights(const TString& disabledWeight,
+        const TString& topicAccount = "blocked", const TString& tableAccount = "blocked") {
+    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0, topicAccount);
+    env.SetWeights(tableAccount, "dc1:10", 1);
     env.SetWeights("allowed", "dc1:10,dc2:disabled", 1);
     // Missing local weight must not disable writes, even when the remote cluster is disabled.
     env.SetWeights("missing", "dc2:disabled", 1);
     env.WaitForVersion("missing", 1);
 
-    TAccountWriteSession<Protocol> blocked(env, "blocked", "blocked-producer");
+    TAccountWriteSession<Protocol> blocked(env, topicAccount, "blocked-producer");
     TAccountWriteSession<Protocol> allowed(env, "allowed", "allowed-producer");
     TAccountWriteSession<Protocol> missing(env, "missing", "missing-producer");
     blocked.Write();
     allowed.Write();
     missing.Write();
 
-    env.SetWeights("blocked", "dc1:" + disabledWeight + ",dc2:10", 2);
+    env.SetWeights(tableAccount, "dc1:" + disabledWeight + ",dc2:10", 2);
     blocked.ExpectDisabled();
     allowed.Write();
     missing.Write();
 
     // Re-enable one account and disable another. The latter's closure ensures that
     // the write service processed an update before we check the recovered session.
-    env.SetWeights("blocked", "dc1:10", 3);
+    env.SetWeights(tableAccount, "dc1:10", 3);
     env.SetWeights("allowed", "dc1:" + disabledWeight, 2);
     allowed.ExpectDisabled();
-    TAccountWriteSession<Protocol> recovered(env, "blocked", "recovered-producer");
+    TAccountWriteSession<Protocol> recovered(env, topicAccount, "recovered-producer");
     recovered.Write();
     missing.Write();
 }
@@ -250,6 +251,18 @@ Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
 
     Y_UNIT_TEST_TWIN(Topic, disabledMarker) {
         CheckAccountWriteWeights<EWriteProtocol::Topic>(disabledMarker ? "disabled" : "0");
+    }
+
+    Y_UNIT_TEST_TWIN(PQv0MixedCaseAccount, mixedCaseRow) {
+        CheckAccountWriteWeights<EWriteProtocol::PQv0>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
+    }
+
+    Y_UNIT_TEST_TWIN(PQv1MixedCaseAccount, mixedCaseRow) {
+        CheckAccountWriteWeights<EWriteProtocol::PQv1>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
+    }
+
+    Y_UNIT_TEST_TWIN(TopicMixedCaseAccount, mixedCaseRow) {
+        CheckAccountWriteWeights<EWriteProtocol::Topic>("disabled", "Prod", mixedCaseRow ? "Prod" : "prod");
     }
 }
 

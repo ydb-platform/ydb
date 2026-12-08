@@ -170,7 +170,7 @@ public:
                     NKikimrStateStorage::TEndpointBoardEntry entry;
                     if (entry.ParseFromString(info.Payload)) {
                         entry.SetAddress(TStringBuilder() << "new-" << entry.GetAddress());
-                        entry.SerializeToString(&info.Payload);
+                        info.Payload = entry.SerializeAsString();
                     }
                 }
             }

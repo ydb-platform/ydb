@@ -6,6 +6,8 @@
 
 #include <util/thread/pool.h>
 
+#include <atomic>
+
 
 namespace NYdb::inline V3 {
 
@@ -18,10 +20,13 @@ public:
     void Stop() override;
     void Post(std::function<void()>&& f) override;
     bool IsAsync() const override;
+    bool IsAdaptive() const { return dynamic_cast<TAdaptiveThreadPool*>(ThreadPool_.get()); }
+    bool IsStopped() const { return Stopped_.load(); }
 
 private:
     std::shared_ptr<IThreadPool> ThreadPool_;
 
+    std::atomic<bool> Stopped_ = false;
     const bool IsStarted_;
     const bool DontStop_;
     const std::size_t ThreadCount_ = 0;

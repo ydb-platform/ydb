@@ -6,11 +6,31 @@
 
 namespace NYdb::inline Dev {
 
-namespace {
+thread_local TSdkThreadScope* TSdkThreadScope::Current_ = nullptr;
 
-thread_local std::uint32_t SdkResponseCallbackDepth = 0;
+TSdkThreadScope::TSdkThreadScope(const TDriverScope* driver, bool discoveryWorker, const IExecutor* executor)
+    : Driver_(driver)
+    , Previous_(std::exchange(Current_, this))
+    , DiscoveryWorker_(discoveryWorker)
+    , Executor_(executor)
+{}
 
-} // anonymous namespace
+TSdkThreadScope::~TSdkThreadScope() {
+    auto link = &Current_;
+    while (*link != this) {
+        link = &(*link)->Previous_;
+    }
+    *link = Previous_;
+}
+
+bool TSdkThreadScope::Contains(const TDriverScope* driver, bool workersOnly, const IExecutor* executor) noexcept {
+    for (auto frame = Current_; frame; frame = frame->Previous_) {
+        if ((!driver || frame->Driver_ == driver || (executor && frame->Executor_ == executor)) && (!workersOnly || frame->DiscoveryWorker_)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 class TScopedQueueClientContext final : public NYdbGrpc::IQueueClientContext {
 public:
@@ -119,7 +139,11 @@ void TDriverScope::DeferOrRun(std::function<void()> action) {
 }
 
 bool TDriverScope::IsCurrentThreadInCallback() noexcept {
-    return SdkResponseCallbackDepth != 0;
+    return TSdkThreadScope::Contains();
+}
+
+bool TDriverScope::CanWaitForDiscovery(bool adaptiveExecutor, const IExecutor* executor) const noexcept {
+    return !TSdkThreadScope::Contains(this, adaptiveExecutor && !NYdbGrpc::IsGRpcCompletionThread(), adaptiveExecutor ? nullptr : executor);
 }
 
 bool TDriverScope::TryEnterCallback() noexcept {
@@ -155,23 +179,22 @@ NYdbGrpc::IQueueClientContextPtr TDriverScope::WrapContext(NYdbGrpc::IQueueClien
 TDriverScope::TCallbackGuard::TCallbackGuard(TPtr scope)
     : Scope_(std::move(scope))
 {
-    Entered_ = Scope_ && Scope_->TryEnterCallback();
-    if (Entered_) {
-        ++SdkResponseCallbackDepth;
+    if (Scope_ && Scope_->TryEnterCallback()) {
+        Thread_.emplace(Scope_.get());
     }
 }
 
 TDriverScope::TCallbackGuard::~TCallbackGuard() {
-    if (!Entered_) {
+    if (!Thread_) {
         return;
     }
 
-    --SdkResponseCallbackDepth;
+    Thread_.reset();
     Scope_->LeaveCallback();
 }
 
 bool TDriverScope::TCallbackGuard::IsEntered() const noexcept {
-    return Entered_;
+    return Thread_.has_value();
 }
 
 TDriverScope::TPtr TSdkRuntime::CreateDriverScope(NYdbGrpc::IQueueClientContextProvider& contextProvider) {

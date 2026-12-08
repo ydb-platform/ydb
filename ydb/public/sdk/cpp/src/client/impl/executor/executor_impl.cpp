@@ -31,6 +31,7 @@ void TThreadPoolExecutor::Stop() {
     if (DontStop_) {
         return;
     }
+    Stopped_ = true;
     ThreadPool_->Stop();
 }
 

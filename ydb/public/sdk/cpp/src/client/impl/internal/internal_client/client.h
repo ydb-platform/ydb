@@ -25,12 +25,17 @@ namespace NYdb::inline Dev {
 class TDbDriverState;
 struct TEndpointChannelSettings;
 struct TSslCredentials;
+class TDriverScope;
 struct TListEndpointsResult;
 
 class IInternalClient {
 public:
-    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
+    virtual bool CanWaitForDiscovery() const = 0;
+    virtual TDriverScope* GetDriverScope() const = 0;
+    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState, const std::string& hash, NYdbGrpc::IQueueClientContextPtr context) = 0;
+    virtual void MutateDiscovery(TListEndpointsResult& result, TDbDriverState& state) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
+    virtual void PublishReadiness(NThreading::TPromise<void> ready, NYdbGrpc::IQueueClientContextPtr lifetime, bool onResponseExecutor) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     virtual void DeleteChannels(const std::vector<std::string>& endpoints) = 0;

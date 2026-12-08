@@ -1,5 +1,7 @@
 #pragma once
 
+#include <library/cpp/threading/future/subscription/subscription.h>
+
 #include <ydb/public/sdk/cpp/src/client/impl/internal/internal_header.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/ssl_credentials.h>
 
@@ -40,6 +42,8 @@ constexpr TDeadline::Duration GRPC_KEEP_ALIVE_TIMEOUT_FOR_DISCOVERY = std::chron
 constexpr TDeadline::Duration INITIAL_DEFERRED_CALL_DELAY = std::chrono::milliseconds(10); // The delay before first deferred service call
 constexpr TDeadline::Duration GET_ENDPOINTS_TIMEOUT = std::chrono::seconds(10); // Time wait for ListEndpoints request, after this time we pass error to client
 
+bool IsDiscoveryDeadlineExpired(std::string_view debug, TDeadline deadline);
+
 using NYdbGrpc::TCallMeta;
 using NYdbGrpc::IQueueClientContextPtr;
 using NYdbGrpc::IQueueClientContextProvider;
@@ -57,7 +61,6 @@ class TGRpcConnectionsImpl
     : public IQueueClientContextProvider
     , public IInternalClient
 {
-    friend class TDeferredAction;
     friend class TDriver;
     friend struct TGRpcConnectionsDeleter;
 public:
@@ -68,6 +71,9 @@ public:
 
 public:
     void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) override;
+    bool CanWaitForDiscovery() const override;
+    TDriverScope* GetDriverScope() const override { return DriverScope_.get(); }
+    void PublishReadiness(NThreading::TPromise<void> ready, IQueueClientContextPtr lifetime, bool onResponseExecutor = true) override;
     void PostToResponseQueue(std::function<void()>&& f) override;
 
     void ScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline);
@@ -349,7 +355,7 @@ public:
 
         WithServiceConnection<TService>(
             [this, requestWrapper = std::move(requestWrapper), userResponseCb = std::move(userResponseCb), rpc, 
-             requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)]
+             requestSettings, context, dbState, authInfo = std::move(authInfo)]
                 (TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable -> void {
                     if (!status.Ok()) {
                         context.reset();
@@ -377,7 +383,8 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll,
+                         discovery = requestSettings.InternalDiscovery, deadline = requestSettings.Deadline]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -405,15 +412,20 @@ public:
                                     endpoint.GetEndpoint(),
                                     std::move(metadata));
 
-                                EnqueueResponse(resp);
+                                EnqueueResponse(resp, discovery);
                             } else {
-                                const bool pollEnded = longPoll && !grpcStatus.InternalError &&
-                                    (grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
-                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
+                                if (longPoll && !grpcStatus.InternalError && grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED &&
+                                    IsDiscoveryDeadlineExpired(ctx.debug_error_string(), deadline)) {
+                                    RunResponseCallback<TResponse>(userResponseCb, nullptr, {}, DriverScope_);
+                                    return;
+                                }
+                                const bool pollEnded = discovery && grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled();
                                 if (!pollEnded) {
                                     dbState->StatCollector.IncReqFailDueTransportError();
                                     dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
-                                    dbState->EndpointPool.BanEndpoint(endpoint);
+                                    if (!longPoll) {
+                                        dbState->EndpointPool.BanEndpoint(endpoint);
+                                    }
                                 }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
@@ -423,12 +435,12 @@ public:
                                     std::move(context),
                                     endpoint.GetEndpoint());
 
-                                EnqueueResponse(resp);
+                                EnqueueResponse(resp, discovery);
                             }
                         };
 
                     requestWrapper.DoRequest(serviceConnection, std::move(responseCbLow), rpc, meta, context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, requestSettings.Deadline, context);
     }
 
     template<typename TService, typename TRequest, typename TResponse>
@@ -447,24 +459,15 @@ public:
             return;
         }
 
-        auto responseCb = [this, userResponseCb = std::move(userResponseCb), dbState, delay, deadline = requestSettings.Deadline, poll, context]
+        auto responseCb = [this, userResponseCb = std::move(userResponseCb), dbState, delay, deadline = requestSettings.Deadline, poll, context, discovery = requestSettings.InternalDiscovery, longPoll = requestSettings.DiscoveryLongPoll]
             (TResponse* response, TPlainStatus status) mutable
         {
             if (response) {
                 Ydb::Operations::Operation* operation = response->mutable_operation();
                 Y_ABORT_UNLESS(operation);
                 if (!operation->ready() && poll) {
-                    auto action = MakeIntrusive<TDeferredAction>(
-                        operation->id(),
-                        std::move(userResponseCb),
-                        this,
-                        std::move(context),
-                        delay,
-                        deadline,
-                        dbState,
-                        status.Endpoint);
-
-                    action->Start();
+                    PollOperation(operation->id(), std::move(userResponseCb), std::move(context), delay, deadline,
+                        dbState, status.Endpoint, discovery, longPoll);
                 } else {
                     NYdb::NIssue::TIssues opIssues;
                     NYdb::NIssue::IssuesFromMessage(operation->issues(), opIssues);
@@ -596,7 +599,7 @@ public:
         }
 
         WithServiceConnection<TService>(
-            [this, request, responseCb = std::move(responseCb), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)](TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
+            [this, request, responseCb = std::move(responseCb), rpc, requestSettings, context, dbState, authInfo = std::move(authInfo)](TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
                 if (!status.Ok()) {
                     context.reset();
                     RunStreamCallback(responseCb, std::move(status), nullptr, DriverScope_);
@@ -657,7 +660,7 @@ public:
                     std::move(rpc),
                     std::move(meta),
                     context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, requestSettings.Deadline, context);
     }
 
     template<class TService, class TRequest, class TResponse, class TCallback>
@@ -704,7 +707,7 @@ public:
         }
 
         WithServiceConnection<TService>(
-            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context = std::move(context), dbState, authInfo = std::move(authInfo)]
+            [this, connectedCallback = std::move(connectedCallback), rpc, requestSettings, context, dbState, authInfo = std::move(authInfo)]
                 (TPlainStatus status, TConnection serviceConnection, TEndpointKey endpoint) mutable {
                     if (!status.Ok()) {
                         context.reset();
@@ -765,11 +768,11 @@ public:
                         std::move(rpc),
                         std::move(meta),
                         context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy, requestSettings.Deadline, context);
     }
 
-    TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState) override;
-    TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbDriverState);
+    NThreading::TFuture<TListEndpointsResult> GetEndpoints(TDbDriverStatePtr dbState, const std::string& hash, IQueueClientContextPtr context) override;
+    void MutateDiscovery(TListEndpointsResult& result, TDbDriverState& state) override;
 
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     void DeleteChannels(const std::vector<std::string>& endpoints) override {
@@ -812,11 +815,13 @@ private:
     template <typename TService, typename TCallback>
     YDB_ASAN_SIZE_ATTRIBUTES
     void WithServiceConnection(TCallback callback, TDbDriverStatePtr dbState,
-        const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy)
+        const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy,
+        TDeadline deadline, IQueueClientContextPtr context)
     {
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         TConnection serviceConnection;
         TEndpointKey endpoint;
+        const bool syncReady = dbState->DiscoveryMode == EDiscoveryMode::Sync && dbState->InitialDiscovery.IsReady();
         std::tie(serviceConnection, endpoint) = GetServiceConnection<TService>(dbState, preferredEndpoint, endpointPolicy);
         if (!serviceConnection) {
             if (dbState->DiscoveryMode == EDiscoveryMode::Off) {
@@ -830,7 +835,7 @@ private:
                     TConnection{nullptr},
                     TEndpointKey{},
                     DriverScope_);
-            } else if (dbState->DiscoveryMode == EDiscoveryMode::Sync) {
+            } else if (syncReady) {
                 TStringStream errString;
                 errString << "Endpoint list is empty for database " << dbState->Database;
                 errString << ", cluster endpoint " << dbState->DiscoveryEndpoint;
@@ -856,58 +861,14 @@ private:
                     TEndpointKey{},
                     DriverScope_);
             } else {
-                int64_t newVal;
-                int64_t val;
-                do {
-                    val = QueuedRequests_.load();
-                    if (val >= MaxQueuedRequests_) {
-                        dbState->StatCollector.IncReqFailQueueOverflow();
-                        RunServiceConnectionCallback<TService>(
-                            callback,
-                            TPlainStatus(EStatus::CLIENT_LIMITS_REACHED, "Requests queue limit reached"),
-                            TConnection{nullptr},
-                            TEndpointKey{},
-                            DriverScope_);
-                        return;
+                auto resume = [this, callback = std::move(callback), dbState, preferredEndpoint, endpointPolicy, deadline, context](TPlainStatus status) mutable {
+                    if (status.Ok()) {
+                        WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy, deadline, context);
+                    } else {
+                        RunServiceConnectionCallback<TService>(callback, std::move(status), {}, {}, DriverScope_);
                     }
-                    newVal = val + 1;
-                } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
-
-                // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
-                if (!asyncResult.first.Initialized()) {
-                    --QueuedRequests_;
-                    dbState->StatCollector.IncReqFailNoEndpoint();
-                    ResponseQueue_->Post([callback = std::move(callback), scope = DriverScope_]() mutable {
-                        RunServiceConnectionCallback<TService>(callback, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), {}, {}, scope);
-                    });
-                    return;
-                }
-                const bool needUpdateChannels = asyncResult.second;
-                auto driverScope = DriverScope_;
-                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
-                    (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
-                    --QueuedRequests_;
-                    driverScope->RunGuarded(
-                        [&] {
-                            const auto& updateResult = future.GetValue();
-                            if (needUpdateChannels) {
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                                DeleteChannels(updateResult.Removed);
-#endif
-                            }
-                            auto discoveryStatus = updateResult.DiscoveryStatus;
-                            if (discoveryStatus.Status == EStatus::SUCCESS) {
-                                WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
-                            } else {
-                                callback(
-                                    TPlainStatus(discoveryStatus.Status, std::move(discoveryStatus.Issues)),
-                                    TConnection{nullptr},
-                                    TEndpointKey{});
-                            }
-                        },
-                        [&] { callback(MakeClientStoppedStatus(), TConnection{nullptr}, TEndpointKey{}); });
-                });
+                };
+                AwaitDiscovery(*dbState, deadline, std::move(context), std::move(resume));
             }
             return;
         }
@@ -920,7 +881,15 @@ private:
             DriverScope_);
     }
 
-    void EnqueueResponse(IObjectInQueue* action);
+    void ScheduleAlarm(TDeadline deadline, TDelayedCb cb, IQueueClientContextProvider& provider, bool notifyClosed = false);
+    void SchedulePeriodic(TPeriodicCb cb, TDeadline::Duration period, IQueueClientContextPtr context);
+    void PollOperation(std::string id, TDeferredOperationCb cb, IQueueClientContextPtr context, TDeadline::Duration delay,
+                       TDeadline deadline, TDbDriverStatePtr state, std::string endpoint, bool discovery, bool longPoll);
+    void QueueCallback(TSimpleCb f, IQueueClientContextPtr context);
+    void DispatchDiscoveryResult(const IQueueClientContextPtr& context, std::function<void()> deliver, bool onResponseExecutor);
+    void AwaitDiscovery(TDbDriverState& state, TDeadline deadline, IQueueClientContextPtr context,
+                        std::function<void(TPlainStatus)> resume);
+    void EnqueueResponse(TQueueResponse* action, bool onCompletionThread = false);
     void StopResponseQueue();
 
 private:
@@ -931,8 +900,12 @@ private:
     ::NMonitoring::TMetricRegistry* MetricRegistryPtr_ = nullptr;
 
     const std::size_t ClientThreadsNum_;
+    const bool OwnsResponseQueue_;
     std::shared_ptr<IExecutor> ResponseQueue_;
     std::once_flag ResponseQueueStopOnce_;
+    IExecutor::TPtr DiscoveryPublisher_;
+    IExecutor::TPtr DiscoveryResponsePoster_;
+    const NThreading::TSubscriptionManagerPtr DiscoverySubscriptions_ = NThreading::TSubscriptionManager::NewInstance();
 
     const std::string DefaultDiscoveryEndpoint_;
     const TSslCredentials SslCredentials_;
@@ -968,7 +941,8 @@ private:
     std::shared_ptr<NMetrics::IMetricRegistry> MetricRegistry_;
     std::shared_ptr<NTrace::ITraceProvider> TraceProvider_;
 
-    IDiscoveryMutatorApi::TMutatorCb DiscoveryMutatorCb;
+    std::recursive_mutex MutatorLock_;
+    std::shared_ptr<IDiscoveryMutatorApi::TMutatorCb> DiscoveryMutatorCb;
 
     const std::string BuildInfoWithoutObservability_;
     const std::string BuildInfo_;

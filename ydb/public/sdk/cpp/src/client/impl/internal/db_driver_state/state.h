@@ -40,6 +40,7 @@ public:
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
     void RefreshDiscovery();
+    void CheckDiscovery();
 
     void SignalDiscoveryCompleted();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);
@@ -72,8 +73,10 @@ public:
     NSdkStats::TStatCollector StatCollector;
     TLog Log;
     NThreading::TPromise<void> DiscoveryCompletedPromise;
+    const NThreading::TFuture<TPlainStatus> InitialDiscovery;
 
 private:
+    std::once_flag StartDiscovery_;
     struct TCredentials {
         std::shared_ptr<ICredentialsProvider> Provider;
     };
@@ -101,7 +104,7 @@ class TDbDriverStateTracker {
         }
     };
 public:
-    TDbDriverStateTracker(IInternalClient* client, bool discoveryLongPolling = false);
+    explicit TDbDriverStateTracker(IInternalClient* client);
     using TNotificationCbRunner = std::function<NThreading::TFuture<void>(TDbDriverState::TCb& cb)>;
 
     TDbDriverState::TPtr GetDriverState(
@@ -117,7 +120,6 @@ public:
     void SetMetricRegistry(::NMonitoring::TMetricRegistry *sensorsRegistry);
 private:
     IInternalClient* DiscoveryClient_;
-    const bool DiscoveryLongPolling_;
     std::unordered_map<TStateKey, std::weak_ptr<TDbDriverState>, TStateKeyHash> States_;
     std::shared_mutex Lock_;
     std::condition_variable_any Notify_;

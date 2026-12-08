@@ -9,11 +9,30 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace NYdb::inline Dev {
 
 class TScopedQueueClientContext;
+
+// SDK-owned threads defer blocking driver teardown, including when a user-supplied
+// executor runs its callback inline. This marker does not keep a callback in flight.
+class TDriverScope;
+class IExecutor;
+class TSdkThreadScope : private TNonCopyable {
+public:
+    explicit TSdkThreadScope(const TDriverScope* driver, bool discoveryWorker = false, const IExecutor* executor = nullptr);
+    ~TSdkThreadScope();
+    static bool Contains(const TDriverScope* driver = nullptr, bool workersOnly = false, const IExecutor* executor = nullptr) noexcept;
+
+private:
+    static thread_local TSdkThreadScope* Current_;
+    const TDriverScope* Driver_;
+    TSdkThreadScope* Previous_;
+    const bool DiscoveryWorker_;
+    const IExecutor* Executor_;
+};
 
 class TDriverScope final
     : public NYdbGrpc::IQueueClientContextProvider
@@ -39,6 +58,7 @@ public:
         return std::forward<TOnStopped>(onStopped)();
     }
 
+    bool CanWaitForDiscovery(bool adaptiveExecutor, const IExecutor* executor) const noexcept;
     static bool IsCurrentThreadInCallback() noexcept;
 
 private:
@@ -51,7 +71,7 @@ private:
 
     private:
         TPtr Scope_;
-        bool Entered_ = false;
+        std::optional<TSdkThreadScope> Thread_;
     };
 
     friend class TSdkRuntime;

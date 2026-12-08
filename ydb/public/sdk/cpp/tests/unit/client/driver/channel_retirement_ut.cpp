@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(ChannelRetirement) {
                 ? otherImpl->GetDriverState("/Root", {}, {}, {}, CreateOAuthCredentialsProviderFactory("other")) : nullptr;
             auto publish = [&](bool available) {
                 present = available;
-                UNIT_ASSERT(first->EndpointPool.UpdateAsync().first.GetValue(wait).DiscoveryStatus.Ok());
+                UNIT_ASSERT(first->EndpointPool.Worker->UpdateAsync().GetValue(wait).Ok());
             };
             auto connected = NThreading::NewPromise<NYdbGrpc::IStreamRequestReadProcessor<Ydb::Table::ExecuteScanQueryPartialResponse>::TPtr>();
             impl->StartReadStream<TService, Ydb::Table::ExecuteScanQueryRequest, Ydb::Table::ExecuteScanQueryPartialResponse>({},

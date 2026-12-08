@@ -16,15 +16,13 @@ TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::T
 
 TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::TIamConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
     auto settings = FromConfig(iamConfig);
-    ApplyIamServiceControlDefaults(settings.Config, replicationDefaults.GetIamServiceControl());
+    ApplyIamServiceControlDefaults(replicationDefaults, settings.Config);
     return settings;
 }
 
 namespace {
 
 bool CanUsePlaintext(const TString& endpoint) {
-    // The gRPC name proxy skips unix: targets, but its address proxy can also
-    // remap a resolved Unix socket. The transport must stay local in both stages.
     if (!GetEnv("GRPC_ADDRESS_HTTP_PROXY").empty()) {
         return false;
     }
@@ -38,9 +36,6 @@ bool CanUsePlaintext(const TString& endpoint) {
         && grpc_parse_unix(*uri, &address);
 }
 
-// The identity of YDB as a cloud service, needed by every IAM call this feature makes. All three identity
-// fields are required by IAM: the agent service account a delegation is granted to is named
-// yc.<ServiceId>.<MicroserviceId>.<cloud>.agent, and IAM checks that both exist in its service registry.
 void CollectMissingIdentity(const TIamDelegationSettings& settings, TStringBuilder& missing) {
     if (settings.Config.GetServiceId().empty()) {
         missing << " ServiceId";
@@ -53,7 +48,7 @@ void CollectMissingIdentity(const TIamDelegationSettings& settings, TStringBuild
     }
 }
 
-} // namespace
+}
 
 TString TIamDelegationSettings::ValidateForDelegation() const {
     TStringBuilder missing;
@@ -73,4 +68,4 @@ TString TIamDelegationSettings::ValidateForDelegation() const {
     return {};
 }
 
-} // namespace NKikimr::NIamDelegation
+}

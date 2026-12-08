@@ -9,8 +9,6 @@ inline constexpr TStringBuf AuthenticationFailed =
 inline constexpr TStringBuf PermissionDenied =
     "permission denied (PERMISSION_DENIED): the authenticated request was not authorized";
 
-// Fixed requirements from the IAM ServiceControl contract. A bare refusal does
-// not identify which principal or prerequisite failed. Never copy remote text.
 inline constexpr TStringBuf DelegatorRequiredRights =
     "the calling system service account requires role internal.service-control.delegator on the service registry's iam.gizmo resource; "
     "when references are requested, it also requires role service-control.services.referenceUpdater on the referrer resource type";
@@ -36,4 +34,4 @@ inline TStringBuf RequiredRights(TStringBuf method) {
     return {};
 }
 
-} // namespace NKikimr::NIamDelegation::NDiagnostics
+}

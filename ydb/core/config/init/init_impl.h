@@ -1355,10 +1355,8 @@ public:
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
         Option(nullptr, TCfg::TIamConfigFieldTag{});
-        // In positional files only IAM delegation consumes these replication defaults.
-        // A replication section already loaded from YAML or CMS supplies its own defaults at startup.
         if (AppConfig.HasIamConfig() && !AppConfig.HasReplicationConfig() &&
-            NIamDelegation::ApplyIamServiceControlDefaults(*AppConfig.MutableIamConfig(), BaseConfig.GetReplicationConfig().GetIamServiceControl()))
+            NIamDelegation::ApplyIamServiceControlDefaults(BaseConfig.GetReplicationConfig(), *AppConfig.MutableIamConfig()))
         {
             ConfigUpdateTracer.AddUpdate(TCfg::kIamConfigFieldNumber, TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig);
         }
@@ -1533,8 +1531,6 @@ public:
     }
 
     void ApplyConfigForNode(NKikimrConfig::TAppConfig& appConfig, TConfigItemInfo::EUpdateKind source) {
-        // Dynamic startup replaces the bootstrap section, including when the remote config clears it.
-        // Static resolution uses the same YAML source that was already traced for top-level fields.
         if (appConfig.HasIamConfig() != AppConfig.HasIamConfig() ||
             (appConfig.HasIamConfig() && !CommonAppOptions.IsStaticNode()))
         {

@@ -11,23 +11,23 @@
 
 namespace NKikimr::NIamDelegation {
 
-// Parameters of one IAM delegation: "the agent service account of YDB in cloud CloudId may impersonate
-// ServiceAccountId; the delegation is referenced by ReferrerId". The IAM types of the cloud and of the
-// referrer are constants of the service (TIamDelegationSettings), not part of a delegation's record.
 struct TDelegationSpec {
     TString ServiceAccountId;
     TString CloudId;
     TString ReferrerId;
 
+public:
     TString ToString() const {
         return TStringBuilder() << "{sa: " << ServiceAccountId << ", cloud: " << CloudId << ", referrer: " << ReferrerId << "}";
     }
 };
 
-// Accepted means the transport delivered an IAM operation ID and the final
-// outcome could not be observed before the deadline. A lost or timed-out
-// submission without a receipt stays Unknown.
-enum class EDelegationOperationOutcome { Unknown, Accepted, Succeeded, Failed };
+enum class EDelegationOperationOutcome {
+    Unknown,
+    Accepted,
+    Succeeded,
+    Failed,
+};
 
 struct TDelegationResult {
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
@@ -35,18 +35,20 @@ struct TDelegationResult {
     EDelegationOperationOutcome Outcome = EDelegationOperationOutcome::Succeeded;
     TString OperationId;
 
+public:
     bool IsSuccess() const {
         return Status == Ydb::StatusIds::SUCCESS;
     }
 
-    static TDelegationResult Success(TString operationId = {}) {
+    static TDelegationResult Success(TString operationId) {
         TDelegationResult result;
         result.OperationId = std::move(operationId);
         return result;
     }
 
     static TDelegationResult Error(Ydb::StatusIds::StatusCode status, const TString& message,
-            EDelegationOperationOutcome outcome, TString operationId = {}) {
+        EDelegationOperationOutcome outcome, TString operationId)
+    {
         TDelegationResult result;
         result.Status = status;
         result.Issues.AddIssue(message);
@@ -58,7 +60,6 @@ struct TDelegationResult {
 
 struct TEvIamDelegation {
     enum EEv {
-        // delegation service
         EvSetupDelegation = EventSpaceBegin(TKikimrEvents::ES_IAM_DELEGATION),
         EvSetupDelegationResult,
         EvRevokeDelegation,
@@ -71,8 +72,9 @@ struct TEvIamDelegation {
 
     struct TEvSetupDelegation : NActors::TEventLocal<TEvSetupDelegation, EvSetupDelegation> {
         TDelegationSpec Spec;
-        TString SubjectId; // IAM subject of the user on whose behalf the delegation is set up
+        TString SubjectId;
 
+    public:
         TEvSetupDelegation(TDelegationSpec spec, TString subjectId)
             : Spec(std::move(spec))
             , SubjectId(std::move(subjectId))
@@ -82,6 +84,7 @@ struct TEvIamDelegation {
     struct TEvSetupDelegationResult : NActors::TEventLocal<TEvSetupDelegationResult, EvSetupDelegationResult> {
         TDelegationResult Result;
 
+    public:
         explicit TEvSetupDelegationResult(TDelegationResult result)
             : Result(std::move(result))
         {}
@@ -90,6 +93,7 @@ struct TEvIamDelegation {
     struct TEvRevokeDelegation : NActors::TEventLocal<TEvRevokeDelegation, EvRevokeDelegation> {
         TDelegationSpec Spec;
 
+    public:
         explicit TEvRevokeDelegation(TDelegationSpec spec)
             : Spec(std::move(spec))
         {}
@@ -98,6 +102,7 @@ struct TEvIamDelegation {
     struct TEvRevokeDelegationResult : NActors::TEventLocal<TEvRevokeDelegationResult, EvRevokeDelegationResult> {
         TDelegationResult Result;
 
+    public:
         explicit TEvRevokeDelegationResult(TDelegationResult result)
             : Result(std::move(result))
         {}
@@ -105,11 +110,8 @@ struct TEvIamDelegation {
 
 };
 
-// Node-local service for privileged components performing SetupDelegation / RevokeDelegation.
-// Callers must authorize the subject and the target service account/cloud before sending a request.
-// This transport service does not perform YDB ACL checks or authenticate the sending actor.
 inline NActors::TActorId MakeIamDelegationServiceId(ui32 nodeId = 0) {
     return NActors::TActorId(nodeId, "iam_dlg_srv");
 }
 
-} // namespace NKikimr::NIamDelegation
+}

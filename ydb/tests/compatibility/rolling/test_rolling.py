@@ -120,7 +120,6 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
         if os.getenv("YDB_DRIVER_BINARY") != source_binary:
             if compatibility.current_name != "current":
                 pytest.skip("Set YDB_COMPAT_TARGET_REF=current for the IAM rollout with a custom driver")
-            # The compatibility target bundles ydbd from this checkout even with a prebuilt driver.
             source_binary = "ydb/tests/library/compatibility/binaries/ydbd-target"
         self.all_binary_paths = [request.param, yatest.common.binary_path(source_binary)]
         self.positional_config = tmp_path / "startup.pb.txt"
@@ -132,7 +131,6 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
 
     def _wait_for_readiness(self, *, probe_data=True):
         super()._wait_for_readiness(probe_data=probe_data)
-        # An SDK session can succeed through a peer while a restarted node is still down.
         for node in self.cluster.nodes.values():
             with grpc.insecure_channel(node.endpoint) as channel:
                 grpc.channel_ready_future(channel).result(timeout=60)
@@ -147,13 +145,11 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
         original = nodes[1].read_node_config()
         original_proto = self.positional_config.read_bytes()
         steps = self.roll()
-        next(steps)  # All nodes on the previous version, reading both original files.
+        next(steps)
         for node in nodes.values():
             next(steps)
             assert node.binary_path == self.all_binary_paths[1]
 
-        # Every reader now supports IamConfig. Nodes 2 and 3 use the positional
-        # protobuf, and node 1 overrides its endpoint with explicit YAML.
         self.positional_config.write_text(
             'IamConfig { SystemTokenName: "offline-test" ServiceControlEndpoint: "127.0.0.1:1" EnableSsl: true }\n'
             'ReplicationConfig { IamServiceControl { ServiceId: "ydb" MicroserviceId: "data-plane" '
@@ -193,7 +189,6 @@ class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
         for node in nodes.values():
             next(steps)
             assert node.binary_path == self.all_binary_paths[0]
-        # All staged and disabled processes have exited and flushed their logs.
         for log_path in inactive_logs:
             assert not self.service_started(log_path), log_path
 

@@ -77,7 +77,7 @@ bool IsServiceNotEnabled(const google::protobuf::Any& detail) {
     TFailure failure;
     return detail.UnpackTo(&failure) && failure.reason() == TFailure::SERVICE_NOT_ENABLED;
 }
-} // namespace
+}
 
 bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status) {
     if (status.InternalError || status.GRpcStatusCode != grpc::StatusCode::NOT_FOUND ||
@@ -114,7 +114,6 @@ bool IsDelegationReferenceNotFound(const google::rpc::Status& status) {
 TVector<EDelegationFailureReason> ExtractIamFailureReasons(const google::rpc::Status& status) {
     TVector<EDelegationFailureReason> reasons;
     if (status.code() == grpc::StatusCode::UNAUTHENTICATED) {
-        // Rejected credentials cannot establish a business prerequisite failure.
         reasons.push_back(EDelegationFailureReason::AuthenticationFailed);
         return reasons;
     }
@@ -158,7 +157,6 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const NYdbGrpc::TGrpc
     if (status.Details.size() > MaxIamFailureDetailsBytes || !details.ParseFromString(status.Details)) {
         details.Clear();
     }
-    // The actual reply code wins over an untrusted or malformed details payload.
     details.set_code(status.GRpcStatusCode);
     return ExtractIamFailureReasons(details);
 }
@@ -187,7 +185,7 @@ TString ExplainFailureReasons(const TVector<EDelegationFailureReason>& reasons, 
     }
     return out;
 }
-} // namespace
+}
 
 TString ExplainIamFailure(const google::rpc::Status& status, TStringBuf method) {
     return ExplainFailureReasons(ExtractIamFailureReasons(status), method);
@@ -204,8 +202,6 @@ EIamServiceHealth IamServiceHealth(const NYdbGrpc::TGrpcStatus& status) {
     if (status.GRpcStatusCode == grpc::StatusCode::UNAUTHENTICATED) {
         return EIamServiceHealth::CredentialsRejected;
     }
-    // A binding refusal proves the service is reachable; it cannot throttle
-    // unrelated bindings just because they share the same system identity.
     return EIamServiceHealth::Healthy;
 }
 
@@ -220,8 +216,6 @@ bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status, EIamMutation
                     || details.code() != status.GRpcStatusCode) {
                 return false;
             }
-            // The provider emits one business detail, optionally alongside
-            // request/debug metadata. Mixed or unfamiliar reasons are inconclusive.
             const google::protobuf::Any* reason = nullptr;
             for (const auto& detail : details.details()) {
                 if (detail.Is<google::rpc::DebugInfo>() || detail.Is<google::rpc::RequestInfo>()) {
@@ -282,9 +276,9 @@ Ydb::StatusIds::StatusCode MapGrpcStatus(int code) {
         case grpc::StatusCode::INTERNAL:
         case grpc::StatusCode::DATA_LOSS:
             return Ydb::StatusIds::INTERNAL_ERROR;
-        default: // UNAVAILABLE, UNKNOWN, ABORTED and anything new: a transport-level problem
+        default:
             return Ydb::StatusIds::UNAVAILABLE;
     }
 }
 
-} // namespace NKikimr::NIamDelegation
+}

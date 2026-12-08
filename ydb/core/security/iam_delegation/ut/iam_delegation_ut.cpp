@@ -33,8 +33,6 @@ using namespace Tests;
 
 namespace {
 
-// Subscription stand-in for the gRPC integration tests. Deterministic update, timeout and
-// shutdown coverage lives in iam_delegation_actor_ut.cpp.
 class TFakeTokenManager : public TActor<TFakeTokenManager> {
 public:
     explicit TFakeTokenManager(TString error = {})
@@ -62,7 +60,7 @@ struct TFixture {
     TTestActorRuntime* Runtime = nullptr;
     TActorId Sender;
 
-    TTempDir IamSocketDir = TTempDir::NewTempDir("/tmp"); // sockaddr_un has a short path limit
+    TTempDir IamSocketDir = TTempDir::NewTempDir("/tmp");
     NTesting::TScopedEnvironment NoAddressProxy{"GRPC_ADDRESS_HTTP_PROXY", ""};
     TServiceControlServiceMock ServiceControlMock;
     TOperationServiceMock OperationMock;
@@ -120,7 +118,6 @@ struct TFixture {
         return spec;
     }
 
-    // Sends the request to the service and returns the result it answers with.
     template <class TResultEv>
     TDelegationResult Call(const TActorId& service, IEventBase* request) {
         Runtime->Send(new IEventHandle(service, Sender, request, 0, 42));
@@ -139,7 +136,6 @@ struct TFixture {
         return Call<TEvIamDelegation::TEvRevokeDelegationResult>(service, new TEvIamDelegation::TEvRevokeDelegation(spec));
     }
 
-    // The same on the default service, started with the current Settings on first use.
     TDelegationResult Setup(const TDelegationSpec& spec = Spec()) {
         return Setup(DefaultService(), spec);
     }
@@ -169,7 +165,7 @@ void ExpectError(const TDelegationResult& result, Ydb::StatusIds::StatusCode sta
     UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToOneLineString(), text);
 }
 
-} // namespace
+}
 
 Y_UNIT_TEST_SUITE(IamDelegationService) {
     Y_UNIT_TEST(SetupDone) {
@@ -197,7 +193,6 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         UNIT_ASSERT_VALUES_EQUAL(call.Revoke.referrer().id(), "ref-1");
         UNIT_ASSERT_VALUES_EQUAL(call.Revoke.target_service_account_id(), "sa-1");
 
-        // an already revoked delegation is not an error
         f.ServiceControlMock.FailCount = 1;
         f.ServiceControlMock.FailStatus = grpc::StatusCode::NOT_FOUND;
         f.ServiceControlMock.FailureType = "DELEGATION_REFERENCE_NOT_FOUND";
@@ -240,7 +235,6 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         UNIT_ASSERT(invalidRevoke.OperationId.empty());
     }
 
-    // An operation that is not done at once is polled until it is, for Setup and Revoke alike.
     Y_UNIT_TEST(OperationIsPolled) {
         TFixture f;
         f.ServiceControlMock.NotDoneCount = 2;
@@ -251,7 +245,6 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         UNIT_ASSERT_VALUES_EQUAL(f.OperationMock.GetCalls.load(), 6u);
     }
 
-    // The error of an operation is mapped whether the operation is done at once or after polling.
     Y_UNIT_TEST(OperationErrorIsMapped) {
         TFixture f;
         f.ServiceControlMock.OperationErrorCount = 1;
@@ -264,7 +257,6 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         UNIT_ASSERT_VALUES_EQUAL(f.OperationMock.GetCalls.load(), 1u);
     }
 
-    // The IAM failure types the user can act on come with a hint, in a direct answer and in an operation.
     Y_UNIT_TEST(IamFailuresAreExplained) {
         TFixture f;
         f.ServiceControlMock.FailCount = 1;
@@ -318,8 +310,6 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
 
 }
 
-// The proxy starts the delegation service at bootstrap or on dynamic feature enable, using the
-// independently initialized token manager. Repeated notifications must preserve the same actor.
 Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
     struct TProxyNode {
         TPortManager PortManager;
@@ -340,13 +330,11 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
             Ping();
         }
 
-        // A request the proxy has answered proves that it has handled everything sent to it before (FIFO).
         void Ping() {
             Runtime->Send(new IEventHandle(Proxy, Sender, new NKqp::TEvKqp::TEvCreateSessionRequest()));
             UNIT_ASSERT(Runtime->GrabEdgeEvent<NKqp::TEvKqp::TEvCreateSessionResponse>(Sender, TDuration::Seconds(120)));
         }
 
-        // The proxy acknowledges a notification and then re-initializes the services in the same handler.
         void Notify(bool flag) {
             auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             request->Record.MutableConfig()->MutableFeatureFlags()->SetEnableIamDelegationSecrets(flag);
@@ -383,7 +371,7 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
     NKikimrConfig::TAppConfig FullConfig() {
         NKikimrConfig::TAppConfig appConfig;
         auto& iam = *appConfig.MutableIamConfig();
-        iam.SetTokenServiceEndpoint("localhost:1"); // never called: only the registration is checked
+        iam.SetTokenServiceEndpoint("localhost:1");
         iam.SetServiceControlEndpoint("localhost:1");
         iam.SetServiceId("ydb");
         iam.SetMicroserviceId("data-plane");
@@ -440,7 +428,6 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
     Y_UNIT_TEST(NothingWithoutSystemTokenName) {
         auto appConfig = FullConfig();
         appConfig.MutableIamConfig()->ClearSystemTokenName();
-        // An AccessService identity is not an implicit delegation identity.
         appConfig.MutableAuthConfig()->SetAccessServiceTokenName("access-service-account");
         UNIT_ASSERT(!TProxyNode(appConfig, true).Started());
     }
@@ -476,7 +463,6 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         UNIT_ASSERT(localNodeId);
         for (const auto& address : {MakeIamDelegationServiceId(), MakeIamDelegationServiceId(localNodeId)}) {
             UNIT_ASSERT_VALUES_EQUAL(node.Runtime->GetLocalServiceId(address), service);
-            // An incomplete binding gets a reply from the service without an external IAM call.
             node.Runtime->Send(address, node.Sender, new TEvIamDelegation::TEvRevokeDelegation(TDelegationSpec{}));
             auto reply = node.Runtime->GrabEdgeEvent<TEvIamDelegation::TEvRevokeDelegationResult>(node.Sender, TDuration::Seconds(10));
             UNIT_ASSERT(reply);
@@ -498,8 +484,6 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
         UNIT_ASSERT(TProxyNode(appConfig, true).Started());
     }
 
-    // A config notification turning the flag on starts the services, a second one changes nothing, and
-    // turning the flag off is not followed.
     Y_UNIT_TEST(ConfigNotificationWithTheFlagStartsTheServices) {
         TProxyNode node(FullConfig(), false);
         UNIT_ASSERT(!node.Started());
@@ -516,4 +500,4 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
     }
 }
 
-} // namespace NKikimr::NIamDelegation
+}

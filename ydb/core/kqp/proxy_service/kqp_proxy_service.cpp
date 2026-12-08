@@ -2401,12 +2401,6 @@ private:
             MakeKqpDescribeResourceIdServiceId(), DescribeResourceIdService);
     }
 
-    // IAM delegation secrets: the node-local delegation service (SetupDelegation/RevokeDelegation for
-    // CREATE/ALTER/DROP SECRET) using the existing token manager for YDB's own service account.
-    //
-    // Runs at bootstrap and on every config notification, so that turning the feature flag on takes effect
-    // at once: a service not running yet is started. Turning the flag off, or changing IamConfig, takes effect
-    // at the next start of the node: a running service is never stopped or restarted.
     void InitIamDelegationServices() {
         IamDelegationStartupIssue.clear();
         if (!FeatureFlags.GetEnableIamDelegationSecrets()) {

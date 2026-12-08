@@ -12,7 +12,7 @@ NActors::async<void> WaitSystemToken(TIamCallCredentials& credentials) {
     }
 }
 
-} // namespace
+}
 
 void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage, EDelegationOperationOutcome outcome) {
     if (now < deadline) {
@@ -31,8 +31,6 @@ void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage sta
 
 TMonotonic GetIamGrpcDeadline(TMonotonic deadline, TMonotonic actorBefore, TMonotonic grpcNow, TMonotonic actorAfter) {
     CheckIamCallDeadline(actorAfter, deadline, EIamCallStage::BeforeDispatch);
-    // On the real clock grpcNow is between the actor samples, preserving the absolute deadline.
-    // In a virtual runtime the actor samples are equal during dispatch, preserving the remaining budget.
     const auto actorAtGrpcSample = std::clamp(grpcNow, actorBefore, actorAfter);
     return grpcNow + (deadline - actorAtGrpcSample);
 }
@@ -56,4 +54,4 @@ NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonot
     co_return credentials.Token;
 }
 
-} // namespace NKikimr::NIamDelegation
+}

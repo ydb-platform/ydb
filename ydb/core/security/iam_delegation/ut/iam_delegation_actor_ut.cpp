@@ -24,11 +24,7 @@ using TTokenStatus = TEvTokenManager::TStatus;
 using TControl = NCloud::TEvServiceControlService;
 using TOperation = NCloud::TEvOperationService;
 
-// Real delegation actor and event scheduler, virtual monotonic time. Only external actor
-// requests are intercepted: no injected production factories, clocks or timeout settings.
 struct TFixture {
-    // Unlike edge mailboxes, an ordinary mailbox is observed even when a reply was already
-    // queued before DispatchEvents. The observer below captures every result with virtual time.
     class TRecipient : public TActor<TRecipient> {
     public:
         TRecipient()
@@ -124,7 +120,6 @@ struct TFixture {
         });
         Service = Runtime.Register(CreateIamDelegationService(Settings, Runtime.GetMonotonicTimeProvider()));
         Runtime.EnableScheduleForActor(Service);
-        // A missing local service routes the subscription to undelivered before the observer.
         if (tokenManager == ETokenManager::Present) {
             Until([&] { return Subscriptions == 1; });
         } else {
@@ -143,7 +138,6 @@ struct TFixture {
     }
 
     void AssertTransportBudget(TMonotonic deadline, TDuration budget) const {
-        // Dispatch occurred between fixture construction and receipt of the RPC.
         UNIT_ASSERT_GE(deadline, ProcessStart + budget);
         UNIT_ASSERT_LE(deadline, TMonotonic::Now() + budget);
     }
@@ -258,17 +252,71 @@ struct TFixture {
     }
 };
 
-} // namespace
+}
 
 Y_UNIT_TEST_SUITE(IamDelegationActor) {
+    Y_UNIT_TEST(InvalidRequestsIdentifyTheMissingFields) {
+        TFixture f;
+        auto check = [&](TDelegationSpec spec, TString subject, TFixture::ECall call, TStringBuf fields) {
+            IEventBase* request;
+            if (call == TFixture::ECall::Setup) {
+                request = new TEvIamDelegation::TEvSetupDelegation(std::move(spec), std::move(subject));
+            } else {
+                request = new TEvIamDelegation::TEvRevokeDelegation(std::move(spec));
+            }
+            f.Runtime.Send(new IEventHandle(f.Service, f.Sender, request, 0, 42));
+            const auto result = f.Result(Ydb::StatusIds::BAD_REQUEST).Result;
+            UNIT_ASSERT(result.Outcome == EDelegationOperationOutcome::Failed);
+            UNIT_ASSERT(result.OperationId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(result.Issues.Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(result.Issues.begin()->GetMessage(), TStringBuilder() << "Missing IAM delegation fields:" << fields);
+        };
+        check({}, {}, TFixture::ECall::Setup, " ServiceAccountId CloudId ReferrerId SubjectId");
+        check({}, {}, TFixture::ECall::Revoke, " ServiceAccountId CloudId ReferrerId");
+        check(f.Spec(), {}, TFixture::ECall::Setup, " SubjectId");
+        auto spec = f.Spec();
+        spec.CloudId.clear();
+        check(spec, "user", TFixture::ECall::Setup, " CloudId");
+        UNIT_ASSERT(f.Setups.empty() && f.Revokes.empty());
+    }
+
+    Y_UNIT_TEST(TimeoutLogDistinguishesSubmissionFromPolling) {
+        for (auto call : {TFixture::ECall::Setup, TFixture::ECall::Revoke}) {
+            TFixture f;
+            std::optional<NStructuredLog::TStructuredMessage> fields;
+            auto observer = f.Runtime.AddObserver<NLog::TEvLog>([&](NLog::TEvLog::TPtr& event) {
+                const auto& log = *event->Get();
+                if (log.Component == NKikimrServices::IAM_DELEGATION && log.Line == "IAM delegation failed") {
+                    UNIT_ASSERT(log.StructuredMessage);
+                    fields = *log.StructuredMessage;
+                }
+            });
+            f.Update();
+            if (call == TFixture::ECall::Setup) {
+                f.Setup();
+                f.Take(f.Setups);
+                f.Result(Ydb::StatusIds::TIMEOUT, 42);
+            } else {
+                f.Revoke();
+                auto revoke = f.Take(f.Revokes);
+                f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke, false);
+                f.Take(f.Polls);
+                f.Result(Ydb::StatusIds::TIMEOUT, 43);
+            }
+            f.Until([&] { return fields.has_value(); });
+            UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("outcome").value(),
+                call == TFixture::ECall::Setup ? "Unknown" : "Accepted");
+            UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("operationId").value(),
+                call == TFixture::ECall::Setup ? "" : "operation");
+        }
+    }
+
     Y_UNIT_TEST(PreemptionDoesNotShortenGrpcDeadlineOnTheProcessClock) {
         const auto deadline = TMonotonic::Seconds(111);
-        // The actor and gRPC use the same clock, with a pause on either side of the gRPC read.
         for (const auto processNow : {TMonotonic::Seconds(100), TMonotonic::Seconds(106)}) {
             UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, TMonotonic::Seconds(100),
                 processNow, TMonotonic::Seconds(106)), deadline);
         }
-        // Virtual actor time stands still while the process clock is sampled.
         const auto actorNow = TMonotonic::Seconds(106);
         const auto processNow = TMonotonic::Seconds(1);
         UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, actorNow, processNow, actorNow),
@@ -277,7 +325,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
 
     Y_UNIT_TEST(SubscribesOnceAndUsesConfiguredSystemIdentity) {
         TFixture f;
-        // The real gRPC adapter uses process time even in a virtual-time actor test.
         f.Runtime.AdvanceCurrentTime(TDuration::Days(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriber, f.Service);
         UNIT_ASSERT_VALUES_EQUAL(f.SubscribedId, "delegation-system-account");
@@ -286,7 +333,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(f.Setups.empty());
         UNIT_ASSERT(f.Results.empty());
-        // Updates for another provider must not authorize this service.
         f.Update(TTokenStatus::ECode::SUCCESS, "other-token", {}, "access-service-account");
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(f.Setups.empty());
@@ -349,7 +395,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
     Y_UNIT_TEST(ErrorInvalidatesCachedTokenUntilSuccess) {
         TFixture f;
         f.Update();
-        // Token manager can include the old token with an error; it must not be reused.
         f.Update(TTokenStatus::ECode::ERROR, "first-token", "refresh failed");
         f.Setup();
         auto error = f.Result(Ydb::StatusIds::UNAVAILABLE);
@@ -398,13 +443,11 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
 
     Y_UNIT_TEST(UnknownProviderIsReportedByRealTokenManager) {
         TFixture f;
-        // Exercise the actual manager's missing-provider response, without a network provider.
         f.Runtime.RegisterService(MakeTokenManagerID(), f.Runtime.Register(CreateTokenManager({})));
         f.Runtime.SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
         const auto service = f.Runtime.Register(CreateIamDelegationService(f.Settings, f.Runtime.GetMonotonicTimeProvider()));
         f.Runtime.EnableScheduleForActor(service);
         const auto edge = f.Runtime.AllocateEdgeActor();
-        // Queue the request behind bootstrap instead of bypassing the actor's initial state.
         f.Runtime.Send(new IEventHandle(service, edge, new TEvIamDelegation::TEvSetupDelegation(f.Spec(), "user-subject"), 0, 71), 0, true);
         auto result = f.Runtime.GrabEdgeEvent<TEvIamDelegation::TEvSetupDelegationResult>(edge, TDuration::Seconds(20));
         UNIT_ASSERT(result);
@@ -428,7 +471,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Setup(42);
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(f.Setups.empty());
-        f.Update(); // one SUCCESS resumes both subscription waiters
+        f.Update();
         auto first = f.Take(f.Setups);
         auto second = f.Take(f.Setups);
         UNIT_ASSERT(first->Cookie != second->Cookie);
@@ -475,11 +518,11 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         TFixture f;
         const auto deadline = f.BeginPolling();
         f.Runtime.AdvanceCurrentTime(TIamDelegationSettings::OperationPollTimeout - TDuration::Seconds(2));
-        auto poll = f.Take(f.Polls); // only two seconds remain, less than RequestTimeout
+        auto poll = f.Take(f.Polls);
         f.AssertTransportBudget(poll->Get<TOperation::TEvGetOperationRequest>()->Deadline, deadline - f.Now());
         f.BeforeDeadline(deadline);
         f.ExpectDeadline(deadline);
-        f.Reply<TOperation::TEvGetOperationResponse>(*poll); // late success must not create a second reply
+        f.Reply<TOperation::TEvGetOperationResponse>(*poll);
         f.Runtime.SimulateSleep(TDuration::Seconds(20));
         UNIT_ASSERT(f.Results.empty());
         UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
@@ -558,7 +601,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         TFixture f;
         f.Setup();
         f.Poison();
-        f.Update(); // token manager retains the long-lived subscriber ID; late updates are harmless
+        f.Update();
         f.Runtime.SimulateSleep(TDuration::Minutes(2));
         UNIT_ASSERT(f.Setups.empty());
         UNIT_ASSERT(f.Results.empty());
@@ -582,7 +625,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(f.Setups.empty());
         UNIT_ASSERT(f.Results.empty());
-        // Destruction tears down the actor system with a live credential wait.
     }
 }
 
@@ -590,7 +632,6 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
     Y_UNIT_TEST(FreshRevokeProbesWhileOlderSetupTimesOutBeforeDispatch) {
         TFixture f;
         f.Update();
-        // The ninth failure gives us a 34–42.5 second cooldown.
         for (size_t i = 0; i < 9; ++i) {
             f.Setup();
             auto request = f.Take(f.Setups);
@@ -603,7 +644,6 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Runtime.SimulateSleep(TDuration::Seconds(30));
         f.Revoke(45);
         f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
-        // A delayed mailbox observes the cooldown just before the older setup expires.
         f.Runtime.AdvanceCurrentTime(setupDeadline - f.Now() - TDuration::MilliSeconds(100));
         f.Until([&] { return !f.Setups.empty() || !f.Revokes.empty(); });
         UNIT_ASSERT_C(f.Setups.empty(), "The older setup dispatched a mutation with only 100ms left");
@@ -628,7 +668,6 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Reply<TControl::TEvSetupDelegationResponse>(*setup, false, grpc::StatusCode::UNAVAILABLE);
         f.Result(Ydb::StatusIds::UNAVAILABLE, 44);
         const auto failedAt = f.Now();
-        // A healthy reply from the previous version cannot reset this failure.
         f.Reply<TOperation::TEvGetOperationResponse>(*oldPoll, false);
         f.Revoke();
         f.Runtime.SimulateSleep(TDuration::MilliSeconds(999));
@@ -921,7 +960,6 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         error.set_message("private-provider-message");
         auto* detail = error.add_details();
         detail->set_type_url("type.googleapis.com/yandex.cloud.priv.iam.v1.ServiceRequiredFailure");
-        // Provider wire: services[0].service_id = "hidden", is_admin = true, reason = SERVICE_NOT_ENABLED (4:1).
         detail->set_value("\x12\x08\x0a\x06" "hidden" "\x18\x01\x20\x01");
         const auto expectDisabled = [&] {
             const auto result = f.Result(Ydb::StatusIds::BAD_REQUEST);
@@ -976,7 +1014,6 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         UNIT_ASSERT(terminalError.Result.Outcome == EDelegationOperationOutcome::Failed);
         UNIT_ASSERT_VALUES_EQUAL(terminalError.Result.OperationId, "operation");
 
-        // A failed Get identifies the operation record, not the delegation reference.
         f.BeginPolling(TFixture::ECall::Revoke);
         poll = f.Take(f.Polls);
         auto failedGet = MakeHolder<TOperation::TEvGetOperationResponse>();
@@ -1041,8 +1078,6 @@ Y_UNIT_TEST_SUITE(IamEventLifecycle) {
         f.Update(TTokenStatus::ECode::NOT_READY);
         f.Runtime.SimulateSleep(TDuration::Seconds(2));
         UNIT_ASSERT(f.Setups.empty());
-        // Delivery is delayed past the dispatch reservation, but not past the
-        // overall call budget. Deliver credentials ahead of the queued timer.
         f.Runtime.AdvanceCurrentTime(TDuration::Seconds(30));
         const auto tokenAt = f.Now();
         f.Update();
@@ -1099,10 +1134,7 @@ Y_UNIT_TEST_SUITE(IamEventLifecycle) {
         for (const size_t count : {512, 4096}) {
             TFixture f;
             f.Update();
-            // Reach the standard backoff's 60-second floor (with jitter).
             for (size_t i = 0; i < 11; ++i) {
-                // Let part of the previous cooldown elapse before creating a
-                // call, so jitter cannot exhaust its own admission budget.
                 f.Runtime.SimulateSleep(TDuration::Seconds(30));
                 f.Setup();
                 auto request = f.Take(f.Setups);
@@ -1139,7 +1171,6 @@ Y_UNIT_TEST_SUITE(IamEventLifecycle) {
         f.Setup(44);
         f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
         UNIT_ASSERT(f.Results.empty());
-        // Fixture destruction forces node teardown with both kinds of work live.
     }
 }
 
@@ -1162,8 +1193,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             new TEvTokenManager::TEvUpdateToken("delegation-system-account", "first-token", {code, {}})), 0, true);
     }
 
-    // Publish captured scheduler events without processing the service mailbox.
-    // Both implementations use their real timers; only the delivery order is controlled.
     static void Publish(TFixture& f, const TScheduledEventQueueItem& item) {
         if (item.Event && item.Event->Recipient == f.Service
                 && (!item.Cookie->Get() || item.Cookie->Detach())) {
@@ -1186,7 +1215,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         const auto secondDeadline = f.BeginPolling(TFixture::ECall::Revoke);
         auto secondTimers = f.Runtime.CaptureScheduledEvents();
 
-        // Let the first operation take the recovery slot with less than one second left.
         f.Runtime.AdvanceCurrentTime(firstDeadline - f.Now() - TDuration::Seconds(2));
         for (const auto& item : firstTimers) {
             Publish(f, item);
@@ -1202,7 +1230,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         }
         f.BeforeDeadline(firstDeadline);
         UNIT_ASSERT(f.Polls.empty());
-        // The mailbox observes expiry late. Charge the cooldown from the probe's deadline.
         const auto observedAt = firstDeadline + TDuration::MilliSeconds(500);
         f.Runtime.AdvanceCurrentTime(observedAt - f.Now());
         const auto expired = f.Result(Ydb::StatusIds::TIMEOUT);
@@ -1214,7 +1241,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT(f.Now() < firstDeadline + TDuration::MilliSeconds(1250));
         UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "operation");
         f.AssertTransportBudget(next->Get<TOperation::TEvGetOperationRequest>()->Deadline, secondDeadline - f.Now());
-        f.Reply<TOperation::TEvGetOperationResponse>(*probe); // late reply for the first operation
+        f.Reply<TOperation::TEvGetOperationResponse>(*probe);
         f.Reply<TOperation::TEvGetOperationResponse>(*next);
         f.Result(Ydb::StatusIds::SUCCESS, 43);
         UNIT_ASSERT(f.Setups.empty());
@@ -1306,7 +1333,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         f.Setup();
         auto request = f.Take(f.Setups);
         auto retired = f.Runtime.CaptureScheduledEvents();
-        // Release the scheduler's references now: these events may already be queued.
         for (const auto& item : retired) {
             if (item.Cookie->Get()) {
                 item.Cookie->Detach();
@@ -1339,7 +1365,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT(f.Setups.empty());
         auto scheduled = f.Runtime.CaptureScheduledEvents();
         f.Runtime.AdvanceCurrentTime(TDuration::Seconds(9));
-        // An obsolete RPC reply cannot wake callers still waiting on the gate.
         QueueReply<TControl::TEvSetupDelegationResponse>(f, *failed);
         QueueReply<TControl::TEvSetupDelegationResponse>(f, *probe);
         f.Runtime.AdvanceCurrentTime(mailboxDelay);
@@ -1357,7 +1382,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
 
     Y_UNIT_TEST(ObsoleteReplyCannotStealRecoveryFromQueuedSuccess) {
         TFixture f;
-        // The reply is processed after the RPC timeout is due but within the recovery reservation.
         ProcessQueuedRecoverySuccess(f, TDuration::Seconds(3));
         UNIT_ASSERT_VALUES_EQUAL_C(f.Setups.size(), 2,
             "Queued successful recovery must release both remaining callers");
@@ -1365,7 +1389,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
 
     Y_UNIT_TEST(QueuedSuccessAfterProbeExpiryRequiresAnotherRecoveryCall) {
         TFixture f;
-        // The same reply still succeeds for its caller when processed after the reservation expires.
         ProcessQueuedRecoverySuccess(f, TDuration::Seconds(6));
         UNIT_ASSERT_VALUES_EQUAL(f.Setups.size(), 1);
         auto replacement = f.Take(f.Setups);
@@ -1407,7 +1430,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             const auto result = f.Result(Ydb::StatusIds::TIMEOUT, 44);
             UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "before dispatch");
             UNIT_ASSERT(f.Setups.empty());
-            // The queued revoke still has half a second. An unused recovery reservation would exhaust it.
             auto next = f.Take(f.Revokes);
             UNIT_ASSERT_VALUES_EQUAL(f.Now(), deadline);
             QueueReply<TControl::TEvRevokeDelegationResponse>(f, *next);
@@ -1504,7 +1526,6 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
             }
             auto timers = f.Runtime.CaptureScheduledEvents();
             UNIT_ASSERT(!timers.empty());
-            // Deliver the queued reply with the worker's published clock one tick behind the deadline.
             f.Runtime.AdvanceCurrentTime(deadline - f.Now() - TDuration::MicroSeconds(1));
             f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
             const auto result = f.Result(Ydb::StatusIds::TIMEOUT);
@@ -1550,9 +1571,8 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetSystemTokenName(), "system-account");
         UNIT_ASSERT(settings.Config.GetEnableSsl());
         UNIT_ASSERT(!settings.Config.HasEnableSsl());
-        UNIT_ASSERT(!config.HasServiceId()); // normalization does not mutate caller config
+        UNIT_ASSERT(!config.HasServiceId());
 
-        // A node normalizing settings must retain fields from newer versions.
         config.GetReflection()->MutableUnknownFields(&config)->AddLengthDelimited(50000, "future-config");
         config.SetEnableSsl(true);
         config.SetTokenServiceEndpoint("own-token");
@@ -1592,4 +1612,4 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
     }
 }
 
-} // namespace NKikimr::NIamDelegation
+}

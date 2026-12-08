@@ -18,7 +18,7 @@ void CheckAuthenticationFailure(const NYdbGrpc::TGrpcStatus& status, TStringBuf 
     UNIT_ASSERT(!ExplainIamFailure(status).Contains(Sentinel));
 }
 
-} // namespace
+}
 
 Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
     Y_UNIT_TEST(OnlyAnUnambiguousMissingReferenceAcknowledgesRevoke) {
@@ -205,4 +205,4 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
     }
 }
 
-} // namespace NKikimr::NIamDelegation
+}

@@ -212,7 +212,11 @@ void TMetricExporter::DetachAll() noexcept {
         lock.lock();
         Unlink(*source);
         if (source->Retired.load()) {
-            delete source; // Retire() left the deletion to this thread; plain memory after Detach()
+            // Retire() left the deletion to this thread; plain memory after Detach(). No lock is held
+            // across it: the source may hold the last reference to this exporter, whose Stop() takes Mutex.
+            lock.unlock();
+            delete source;
+            lock.lock();
         }
     }
 }

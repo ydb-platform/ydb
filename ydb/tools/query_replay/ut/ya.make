@@ -1,5 +1,7 @@
 PY3TEST()
 
+SIZE(MEDIUM)
+
 PY_SRCS(
     TOP_LEVEL
     helpers.py

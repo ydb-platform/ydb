@@ -356,6 +356,14 @@ void TTargetWithStream::Shutdown(const TActorContext& ctx) {
     TTargetBase::Shutdown(ctx);
 }
 
+void TTargetWithStream::SetStreamState(EStreamState value) {
+    TTargetBase::SetStreamState(value);
+    if (value != EStreamState::Removing) {
+        // A drop that ended, even in a failure kept for a retry: the next Removing starts a new remover.
+        Reset(StreamRemover);
+    }
+}
+
 bool TTargetWithStream::IsExpectedStreamCreator(const TActorId& actorId) const {
     return actorId && (actorId == StreamCreator || actorId == CreateCanceller);
 }

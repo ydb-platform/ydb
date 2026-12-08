@@ -516,6 +516,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
     }
 
+    // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
+    Y_UNIT_TEST(FailedStreamDropOfBlockedJoinIsRetriedByNewRemover) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        const auto streamState = [&] {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+            UNIT_ASSERT_C(row.HasOptional(), "stream row removed");
+            return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+        };
+        const auto alter = [&](const TString& settings) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        };
+
+        alter("STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        alter("TOKEN = 'nobody@builtin'");
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return streamState() == ui32(TReplication::EStreamState::Error); }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
+
+        alter("TOKEN = 'root@builtin'");
+        alter("STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "stream dropped by a new remover");
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

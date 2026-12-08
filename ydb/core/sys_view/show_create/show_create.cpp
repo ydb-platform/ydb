@@ -114,8 +114,9 @@ private:
         YDB_LOG_INFO("TShowCreateScan::ProceedToScan: scan prepared",
             {"actorId", TBase::SelfId()});
 
-        ProceedToScan();
-        return;
+        if (!FinishIfEmpty()) {
+            ProceedToScan();
+        }
     }
 
     bool OnUnhandledException(const std::exception_ptr& exception) override {

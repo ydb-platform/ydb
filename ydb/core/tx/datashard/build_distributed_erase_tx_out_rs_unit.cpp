@@ -87,11 +87,14 @@ public:
         Y_ENSURE(tx, "cannot cast operation of kind " << op->GetKind());
 
         const auto& eraseTx = tx->GetDistributedEraseTx();
-        if (!eraseTx->HasDependents()) {
+        if (eraseTx->HasDependencies()) {
+            // Index table transactions are confirmed by the main table transaction.
             return EExecutionStatus::Executed;
         }
 
+        Y_ENSURE(eraseTx->HasEraseRequest());
         const auto& request = eraseTx->GetRequest();
+        Y_ENSURE(request.KeyColumnsSize() > 0);
         const ui64 tableId = request.GetTableId();
         const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
 

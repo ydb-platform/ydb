@@ -118,7 +118,11 @@ public:
         , QueryAst(std::move(queryAst))
         // Drawn once per actor: fallback retries rebuild the config from this value.
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
-        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
+        // Detailed fallback policies require a retry with the legacy optimizer.
+        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
+            || tableServiceConfig.GetEnableFallbackOnDML()
+            || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
+            || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
     {
         Config = BuildConfiguration(tableServiceConfig);
@@ -409,9 +413,10 @@ private:
 
         Config->FeatureFlags = AppData(ctx)->FeatureFlags;
 
+        // Retain the session's temporary-table snapshot for compilation retries.
         KqpHost = CreateKqpHost(Gateway, QueryId.Cluster, QueryId.Database, Config, ModuleResolverState->ModuleResolver,
             FederatedQuerySetup, UserToken, GUCSettings, QueryServiceConfig, ApplicationName, AppData(ctx)->FunctionRegistry,
-            false, false, std::move(TempTablesState), nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
+            false, false, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = QueryId.Settings.DocumentApiRestricted;

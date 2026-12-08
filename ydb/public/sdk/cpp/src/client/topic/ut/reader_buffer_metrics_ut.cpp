@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
         const int response = 0;
-        buffer.Receive(&response, 1000);
+        buffer.Receive(&response, 1000, TClock::now());
         state.Exporter->Start();
         UNIT_ASSERT(WaitCount(*registry, labels, 1000));
         buffer.Take(&response, 1000);
@@ -260,8 +260,8 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         auto& buffer = state.Metrics->GetBufferMetrics();
         const int corrupt = 0;
         const int replayed = 0;
-        buffer.Receive(&corrupt, 10); // Kafka header record counts
-        buffer.Receive(&replayed, 10);
+        buffer.Receive(&corrupt, 10, TClock::now()); // Kafka header record counts
+        buffer.Receive(&replayed, 10, TClock::now());
         topic->OnMessagesTaken(&corrupt, {}, 1); // one message carries the decompression error
         topic->OnMessagesTaken(&replayed, {}, 10); // 5 delivered and 5 skipped as already committed
         state.Exporter->Start();

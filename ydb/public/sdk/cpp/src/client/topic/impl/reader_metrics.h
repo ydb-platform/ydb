@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/src/client/impl/observability/metric_exporter.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev {
@@ -204,6 +206,18 @@ public:
         return *Buffer;
     }
 
+    // Session lock. Direct Read: the control session hands over the time the subsession stamped.
+    void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {
+        DirectReceivedAt = receivedAt;
+    }
+
+    // Session lock; first statement of OnReadDoneImpl(ReadResponse&&). The handed-over time of a
+    // Direct Read response, taken once; the current time for a plain read.
+    std::chrono::steady_clock::time_point ResponseReceivedAt() noexcept {
+        const auto direct = std::exchange(DirectReceivedAt, {});
+        return direct == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : direct;
+    }
+
 private:
     friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused
 
@@ -230,6 +244,8 @@ private:
 
     std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
+
+    std::chrono::steady_clock::time_point DirectReceivedAt; // session lock
 
     const std::unique_ptr<TReaderBufferMetrics> Buffer; // last: its constructor enlists it in Nodes
 };

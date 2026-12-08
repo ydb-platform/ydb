@@ -23,7 +23,7 @@ public:
 
     // Reader threads. A response is the object that owns one partition's data of a read response;
     // its address is only an identity.
-    void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt = TClock::now()) noexcept;
+    void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt) noexcept;
     void Take(const void* response, std::uint64_t count) noexcept;
     void Release(const void* response) noexcept;
     void Clear() noexcept;

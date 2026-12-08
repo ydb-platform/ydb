@@ -247,8 +247,9 @@ reported as non-failing coverage gaps because plan equivalence cannot be establi
 
 - `effects/KqpRboYql_InsertSelectColumnOrder_Distinct_{002,008}.sql`: the
   legacy INSERT wrapper moved ORDER BY outside the source SELECT but left its
-  top-level LIMIT/OFFSET inside. Extraction now moves LIMIT/OFFSET with ORDER BY,
-  preserving sort-before-limit order in the pre-CBO plan.
+  top-level LIMIT/OFFSET inside. KQP lowering now defers the source LIMIT/OFFSET
+  until after the generated INSERT wrapper's sort, preserving sort-before-limit
+  order in the pre-CBO plan without changing the SQL frontend.
 - `physical/KqpRboYql_PushFilterThroughUnionAll_007.sql`: legacy set-operation
   conversion widened non-nullable inputs only for immediate Map producers.
   It now adds the same edge-local nullable conversion for nested UNIONs and

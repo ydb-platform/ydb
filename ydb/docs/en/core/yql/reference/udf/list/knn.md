@@ -473,7 +473,7 @@ LIMIT $K;
 
 ### Compute vector for a search phrase
 
-This query compute vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+This query computes the vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
 
 ```yql
 SELECT Knn::ApplyRemoteEmbedder(

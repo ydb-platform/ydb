@@ -257,8 +257,30 @@ namespace NKikimr::NDDisk {
             payload = ev->Get()->GetPayload(*instr.PayloadId);
         }
 
+        std::vector<ui64> invalidPartCookies;
         for (auto& pbId : record.GetPersistentBufferIds()) {
             auto partCookie = NextCookie++;
+            auto [_, inserted2] = InflightParts.try_emplace(partCookie, cookie);
+            Y_ABORT_UNLESS(inserted2);
+
+            auto [__, inserted3] = it->second.Inflights.try_emplace(partCookie, TInflight::TPersistentBufferInflight{
+                pbId.GetNodeId(),
+                pbId.GetPDiskId(),
+                pbId.GetDDiskSlotId(),
+                false,
+                false,
+                NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN,
+                "",
+                -1,
+                -1,
+            });
+            Y_ABORT_UNLESS(inserted3);
+
+            if (pbId.GetNodeId() > TActorId::MaxNodeId) {
+                invalidPartCookies.push_back(partCookie);
+                continue;
+            }
+
             auto msg = std::make_unique<TEvWritePersistentBuffer>(creds, selector, lsn, NDDisk::TWriteInstruction(0));
             msg->AddPayload(TRope(payload));
             msg->Record.MutableChecksums()->CopyFrom(record.GetChecksums());
@@ -275,21 +297,11 @@ namespace NKikimr::NDDisk {
                 subscription.LastPartCookie = partCookie;
                 subscription.PendingParts.emplace_hint(subscription.PendingParts.end(), partCookie);
             }
-            auto [_, inserted2] = InflightParts.try_emplace(partCookie, cookie);
-            Y_ABORT_UNLESS(inserted2);
-
-            auto [__, inserted3] = it->second.Inflights.try_emplace(partCookie, TInflight::TPersistentBufferInflight{
-                pbId.GetNodeId(),
-                pbId.GetPDiskId(),
-                pbId.GetDDiskSlotId(),
-                false,
-                false,
-                NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN,
-                "",
-                -1,
-                -1,
-            });
-            Y_ABORT_UNLESS(inserted3);
+        }
+        // Register all siblings before completing a part because the last completion erases the request.
+        for (ui64 partCookie : invalidPartCookies) {
+            CompletePart(partCookie, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
+                "Invalid PersistentBuffer node id", -1, -1);
         }
         Schedule(TDuration::MicroSeconds(record.GetReplyTimeoutMicroseconds()), new TEvents::TEvWakeup(cookie));
     }

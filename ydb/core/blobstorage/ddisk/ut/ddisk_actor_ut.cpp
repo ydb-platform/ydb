@@ -3754,6 +3754,44 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertCoordinatorUnsubscribesOnStop(ctx, second, proxy);
     }
 
+    Y_UNIT_TEST(PersistentBufferFanOutRejectsUnrepresentableNodeId) {
+        TTestContext ctx;
+        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
+        constexpr ui32 invalidNodeId = TActorId::MaxNodeId + 1;
+        const auto fanOut = StartPersistentBufferFanOut(ctx, NodeId, invalidNodeId);
+        const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+        ReplyToPersistentBufferFanOutPart(ctx, fanOut, destination, part->Cookie);
+
+        const auto reply = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_LT(ctx.Runtime.GetClock(), fanOut.ReplyDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, fanOut.RequestCookie);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.ResultSize(), 2);
+        std::set<ui32> nodeIds;
+        for (const auto& result : reply->Get()->Record.GetResult()) {
+            const ui32 node = result.GetPersistentBufferId().GetNodeId();
+            nodeIds.insert(node);
+            if (node == invalidNodeId) {
+                UNIT_ASSERT(result.GetResult().GetStatus() == TReplyStatus::ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResult().GetErrorReason(), "node id");
+            } else {
+                UNIT_ASSERT(result.GetResult().GetStatus() == TReplyStatus::OK);
+            }
+        }
+        const std::set<ui32> expectedNodes{NodeId, invalidNodeId};
+        UNIT_ASSERT(nodeIds == expectedNodes);
+
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), destination);
+        const auto next = SendPersistentBufferFanOut(ctx, fanOut.Coordinator, NodeId, NodeId, 124);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto nextPart = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
+            ReplyToPersistentBufferFanOutPart(ctx, next, destination, nextPart->Cookie);
+        }
+        const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::OK}, {7, TReplyStatus::OK}};
+        UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, next) == expected);
+        AssertPersistentBufferFanOutFinished(ctx, next);
+    }
+
     Y_UNIT_TEST(PersistentBufferFanOutCompletesPartForNodeWithoutInterconnectProxy) {
         // https://github.com/ydb-platform/ydb/issues/60302
         // The test actor system has no Interconnect proxy for node NodeId + 1 and no proxy factory to

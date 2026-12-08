@@ -75,22 +75,18 @@ public:
         , Labels_(std::move(labels))
     {}
 
+    // The value moves only after the delta reached OTel: when building the attributes throws, a repeated Set
+    // sends the whole change.
     void Add(double delta) override {
-        {
-            std::lock_guard lock(Mutex_);
-            Value_ += delta;
-        }
+        std::lock_guard lock(Mutex_);
         Counter_->Add(delta, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+        Value_ += delta;
     }
 
     void Set(double value) override {
-        double delta;
-        {
-            std::lock_guard lock(Mutex_);
-            delta = value - Value_;
-            Value_ = value;
-        }
-        Counter_->Add(delta, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+        std::lock_guard lock(Mutex_);
+        Counter_->Add(value - Value_, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
+        Value_ = value;
     }
 
 private:

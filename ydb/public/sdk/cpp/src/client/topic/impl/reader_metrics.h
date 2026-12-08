@@ -131,8 +131,8 @@ public:
         const NMetrics::TLabels Labels;
     };
 
-    // Returns nullptr unless the driver has a metric registry and the reader has a name, and when
-    // the driver is stopping.
+    // Returns nullptr unless the driver has a metric registry and the reader has a name, when the
+    // driver is stopping, and when out of memory.
     static std::shared_ptr<TReaderMetrics> Create(
         const std::shared_ptr<TGRpcConnectionsImpl>& connections,
         const std::string& endpoint,

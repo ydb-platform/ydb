@@ -994,6 +994,22 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         ExpectPartitionStart(*replacement);
     }
 
+    Y_UNIT_TEST(ReleasingANameKeepsTheOtherNamesTaken) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TTopicClient client(driver);
+        auto other = client.CreateReadSession(MakeReadSettings(setup, "other-reader", 0));
+        auto named = client.CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        other.reset();
+
+        auto duplicate = client.CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        ExpectDuplicateName(*duplicate);
+        auto replacement = client.CreateReadSession(MakeReadSettings(setup, "other-reader", 0));
+        ExpectPartitionStart(*replacement);
+    }
+
     Y_UNIT_TEST(SameNameOnDifferentRegistriesIsAllowed) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
         setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);

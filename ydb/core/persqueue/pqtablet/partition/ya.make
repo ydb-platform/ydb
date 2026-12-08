@@ -52,6 +52,7 @@ PEERDIR(
     ydb/library/kll_median
     ydb/library/persqueue/counter_time_keeper
     ydb/library/persqueue/topic_parser
+    yql/essentials/parser/pg_wrapper/interface/type_desc
 )
 
 GENERATE_ENUM_SERIALIZATION(deduplication_write_queue.h)

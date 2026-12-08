@@ -7,9 +7,12 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+#include <ydb/public/sdk/cpp/tests/common/otel_metric_reader.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/scope.h>
 
 #include <atomic>
 #include <chrono>
@@ -493,6 +496,137 @@ void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) 
     UNIT_ASSERT(!threads.empty());
     UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
     UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
+}
+
+namespace sdkmetrics = opentelemetry::sdk::metrics;
+using NYdb::NTests::AssignmentGaugesAre;
+using NYdb::NTests::MakeFixture;
+using NYdb::NTests::TPoints;
+
+// Forwards to the OTel registry and counts the observable gauges registered and released through it,
+// so that a test can wait for the export thread of a reader.
+class TNotifyingGauges final : public NMetrics::IMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    struct TState {
+        NYdb::NTests::TFakeMetricUpdates Updates;
+        std::atomic<int> Registrations = 0;
+        std::atomic<int> Releases = 0;
+    };
+
+    struct TCountedGauge final : NMetrics::IObservableGauge {
+        TCountedGauge(std::shared_ptr<NMetrics::IObservableGauge> gauge, std::shared_ptr<TState> state)
+            : Gauge(std::move(gauge))
+            , State(std::move(state))
+        {}
+
+        ~TCountedGauge() override {
+            Gauge.reset();
+            ++State->Releases;
+            State->Updates.Notify();
+        }
+
+        std::shared_ptr<NMetrics::IObservableGauge> Gauge;
+        const std::shared_ptr<TState> State;
+    };
+
+public:
+    explicit TNotifyingGauges(std::shared_ptr<NMetrics::IMetricRegistry> registry)
+        : Registry_(std::move(registry))
+    {}
+
+    std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Counter(name, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IGauge> Gauge(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Gauge(name, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Histogram(name, buckets, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(const std::string& name,
+        TObservableGaugeCallback callback, const NMetrics::TLabels& labels, const std::string& description,
+        const std::string& unit) override
+    {
+        auto gauge = dynamic_cast<NMetrics::IObservableGaugeRegistry&>(*Registry_).ObservableGauge(
+            name, std::move(callback), labels, description, unit);
+        if (!gauge) {
+            return nullptr;
+        }
+        ++State_->Registrations;
+        State_->Updates.Notify();
+        return std::make_shared<TCountedGauge>(std::move(gauge), State_);
+    }
+
+    // False when the counts are not reached within 30 s.
+    bool Wait(int registrations, int releases) const {
+        std::unique_lock lock(State_->Updates.Mutex);
+        return State_->Updates.Changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return State_->Registrations == registrations && State_->Releases == releases;
+        });
+    }
+
+private:
+    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    const std::shared_ptr<TState> State_ = std::make_shared<TState>();
+};
+
+// The caller stops it before the reader states it exports are dropped for good.
+std::shared_ptr<TMetricExporter> StartExporter() {
+    auto exporter = std::make_shared<TMetricExporter>(TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+    exporter->Start();
+    return exporter;
+}
+
+std::shared_ptr<TReaderMetrics> MakeReaderMetrics(const std::shared_ptr<TNotifyingGauges>& gauges,
+    std::shared_ptr<TMetricExporter> exporter, const std::string& readerName)
+{
+    return TReaderMetrics::Create(std::move(exporter), gauges, NMetrics::TLabels{
+        {"endpoint", "endpoint:2135"}, {"database", "/Root"}, {"consumer", "consumer"}, {"reader.name", readerName}});
+}
+
+void RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+    const auto exporter = StartExporter();
+    Y_DEFER { exporter->Stop(); };
+    auto reader = MakeReaderMetrics(gauges, exporter, "reader");
+    auto orders = reader->GetTopic("orders");
+    auto returns = reader->GetTopic("returns");
+    orders->StartPartitionAssignment(1, 10);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 15);
+    returns->StartPartitionAssignment(2, 20);
+    returns->UpdateCommitOffsetLagMaxRequestedEnd(2, 22);
+    UNIT_ASSERT(gauges->Wait(4, 0));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 5}, {"returns", 2}}));
+
+    // The reader callback omits the topic once its last partition is gone, or the pass has released it.
+    orders->RemovePartitionAssignment(1);
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+    UNIT_ASSERT(AssignmentGaugesAre(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}}));
+    UNIT_ASSERT(gauges->Wait(4, 2));
+
+    // The export pass releases the handles before any collection has seen the revocation.
+    orders->StartPartitionAssignment(3, 30);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(3, 34);
+    UNIT_ASSERT(gauges->Wait(6, 2));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}}));
+    orders->RemovePartitionAssignment(3);
+    UNIT_ASSERT(gauges->Wait(6, 4));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+    UNIT_ASSERT(AssignmentGaugesAre(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}}));
 }
 
 } // namespace
@@ -1352,6 +1486,107 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RegistryIsNeverCalledOnDriverThreadsWithInlineExecutor) {
         CheckRegistryThreads(TEST_CASE_NAME, true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceCumulative) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kCumulative);
+    }
+
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceDelta) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesFollowPartitionSessions) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+        const auto exporter = StartExporter();
+        Y_DEFER { exporter->Stop(); };
+
+        auto neverAssigned = MakeReaderMetrics(gauges, exporter, "reader");
+        neverAssigned->GetTopic("orders");
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+        neverAssigned.reset();
+
+        auto reader = MakeReaderMetrics(gauges, exporter, "reader");
+        auto orders = reader->GetTopic("orders");
+        auto returns = reader->GetTopic("returns");
+
+        orders->StartPartitionAssignment(1, 10);
+        UNIT_ASSERT(gauges->Wait(2, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}}, {{"orders", 0}}));
+        orders->StartPartitionAssignment(2, 20);
+        returns->StartPartitionAssignment(3, 30);
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 17);
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(2, 24);
+        returns->UpdateCommitOffsetLagMaxRequestedEnd(3, 32);
+        UNIT_ASSERT(gauges->Wait(4, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 2}, {"returns", 1}}, {{"orders", 7}, {"returns", 2}}));
+
+        orders->RemovePartitionAssignment(1);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}}));
+        orders->RemovePartitionAssignment(2);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+        UNIT_ASSERT(gauges->Wait(4, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"returns", 1}}, {{"returns", 2}}));
+
+        orders->StartPartitionAssignment(4, 100);
+        UNIT_ASSERT(gauges->Wait(6, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 106);
+        orders->UpdateCommitOffsetLagMaxAcknowledged(4, 103);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 3}, {"returns", 2}}));
+
+        reader->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 0}}, {{"orders", 0}, {"returns", 0}}));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+        UNIT_ASSERT(gauges->Wait(6, 6));
+        orders->StartPartitionAssignment(5, 103);
+        UNIT_ASSERT(gauges->Wait(8, 6));
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}}, {{"orders", 0}}));
+
+        reader->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}}, {}));
+        orders.reset();
+        returns.reset();
+        reader.reset();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesForNamedReadersOnTheSameTopicAreIndependent) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+        const auto exporter = StartExporter();
+        Y_DEFER { exporter->Stop(); };
+        auto first = MakeReaderMetrics(gauges, exporter, "first");
+        auto second = MakeReaderMetrics(gauges, exporter, "second");
+        auto firstTopic = first->GetTopic("orders");
+        auto secondTopic = second->GetTopic("orders");
+        firstTopic->StartPartitionAssignment(11, 100);
+        secondTopic->StartPartitionAssignment(22, 50);
+        firstTopic->UpdateCommitOffsetLagMaxRequestedEnd(11, 107);
+        secondTopic->UpdateCommitOffsetLagMaxRequestedEnd(22, 53);
+        UNIT_ASSERT(gauges->Wait(4, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 7}, {"second/orders", 3}}, true, true));
+
+        first->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 0}, {"second/orders", 1}},
+            {{"first/orders", 0}, {"second/orders", 3}}, true, true));
+        UNIT_ASSERT(gauges->Wait(4, 2));
+        firstTopic.reset();
+        first.reset();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true));
+
+        auto replacement = MakeReaderMetrics(gauges, exporter, "first");
+        const auto topic = replacement->GetTopic("orders");
+        topic->StartPartitionAssignment(23, 50);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(23, 56);
+        UNIT_ASSERT(gauges->Wait(6, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 6}, {"second/orders", 3}}, true, true));
     }
 }
 

@@ -2959,7 +2959,9 @@ namespace NKikimr {
         {
             Record.SetStatus(status);
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
-            Record.SetErrorReason(errorReason);
+            if (!errorReason.empty()) {
+                Record.SetErrorReason(errorReason);
+            }
         }
 
         void Output(IOutputStream &str) const {

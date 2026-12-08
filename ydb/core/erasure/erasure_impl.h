@@ -11,9 +11,12 @@ bool ErasureSplitFallback(TErasureType::ECrcMode crcMode, TErasureType erasure,
 void ErasureRestoreFallback(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize,
     TRope* whole, std::span<TRope> parts, ui32 restoreMask, ui32 offset = 0, bool isFragment = false);
 
-bool ErasureSplitBlock82(const TRope& whole, std::span<TRope> parts,
-    TErasureSplitContext* context, IRcBufAllocator* allocator);
-void ErasureRestoreBlock82(ui32 fullSize, TRope* whole, std::span<TRope> parts,
-    ui32 restoreMask, ui32 offset, bool isFragment);
+// Common buffer handling for block codes without CRC. Geometry comes from
+// erasure; unsupported kernels use the existing scalar adapters above.
+// The original block-4-2 path is kept separately in split/restore.cpp.
+bool ErasureSplitBlock(TErasureType erasure, const TRope& whole, std::span<TRope> parts,
+    TErasureSplitContext* context, IRcBufAllocator* allocator, EErasureBackend backend);
+void ErasureRestoreBlock(TErasureType erasure, ui32 fullSize, TRope* whole, std::span<TRope> parts,
+    ui32 restoreMask, ui32 offset, bool isFragment, EErasureBackend backend);
 
 } // namespace NKikimr

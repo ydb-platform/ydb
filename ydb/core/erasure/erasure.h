@@ -384,10 +384,15 @@ struct TErasureSplitContext {
     static TErasureSplitContext Init(ui32 maxSizeAtOnce) { return {maxSizeAtOnce, 0}; }
 };
 
+// Explicit backend selection. Unsupported CPUs/operations fall back to Scalar;
+// existing callers use Scalar until they supply a backend.
+enum class EErasureBackend { Scalar, Avx2, Avx512 };
+
 bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure, const TRope& whole, std::span<TRope> parts,
-    TErasureSplitContext *context, IRcBufAllocator* allocator);
+    TErasureSplitContext *context, IRcBufAllocator* allocator, EErasureBackend backend = EErasureBackend::Scalar);
 
 void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope *whole,
-    std::span<TRope> parts, ui32 restoreMask, ui32 offset = 0, bool isFragment = false);
+    std::span<TRope> parts, ui32 restoreMask, ui32 offset = 0, bool isFragment = false,
+    EErasureBackend backend = EErasureBackend::Scalar);
 
 }

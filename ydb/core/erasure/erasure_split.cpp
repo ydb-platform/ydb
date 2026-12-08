@@ -1,4 +1,5 @@
 #include "erasure_impl.h"
+#include "kernels/kernels.h"
 
 static const char ZeroData[4096] = {0};
 
@@ -79,12 +80,25 @@ namespace NKikimr {
         }
     }
 
-    size_t ErasureSplitBlock42(std::span<TRope> parts, size_t offset, size_t size) {
+    size_t ErasureSplitBlock42(std::span<TRope> parts, size_t offset, size_t size,
+            EErasureBackend backend) {
         const ui32 blockSize = 32;
 
         Y_DEBUG_ABORT_UNLESS(parts[0].size() == parts[1].size());
         Y_DEBUG_ABORT_UNLESS(parts[1].size() == parts[2].size());
         Y_DEBUG_ABORT_UNLESS(parts[2].size() == parts[3].size());
+
+        const auto kernel = NErasure::GetSimdKernel(backend, 4, 0, 48);
+        if (kernel) {
+            const size_t bytes = Min(size, parts[0].size() - offset) / blockSize * blockSize;
+            if (bytes) {
+                NErasure::TOutput output{};
+                output[4] = parts[4].GetContiguousSpanMut().data() + offset;
+                output[5] = parts[5].GetContiguousSpanMut().data() + offset;
+                NErasure::Process(parts, 15, output, offset, bytes, blockSize, kernel);
+            }
+            return bytes;
+        }
 
         auto ptrSpan = parts[4].GetContiguousSpanMut();
         Y_DEBUG_ABORT_UNLESS(ptrSpan.size() == parts[0].size());
@@ -177,24 +191,24 @@ namespace NKikimr {
         return bytesProcessed;
     }
 
-    bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure, const TRope& whole, std::span<TRope> parts,
-            TErasureSplitContext *context, IRcBufAllocator* allocator) {
+    bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure,
+            const TRope& whole, std::span<TRope> parts,
+            TErasureSplitContext* context, IRcBufAllocator* allocator, EErasureBackend backend) {
         Y_ABORT_UNLESS(parts.size() == erasure.TotalPartCount());
-
         if (erasure.GetErasure() == TErasureType::Erasure4Plus2Block && crcMode == TErasureType::CrcModeNone) {
             ErasureSplitBlock42Prepare(whole, parts, allocator);
             if (context) {
                 Y_ABORT_UNLESS(context->MaxSizeAtOnce % 32 == 0);
-                context->Offset += ErasureSplitBlock42(parts, context->Offset, context->MaxSizeAtOnce);
+                context->Offset += ErasureSplitBlock42(parts, context->Offset, context->MaxSizeAtOnce, backend);
                 return context->Offset == parts[0].size();
             } else {
-                ErasureSplitBlock42(parts, 0, Max<size_t>());
+                ErasureSplitBlock42(parts, 0, Max<size_t>(), backend);
                 return true;
             }
         }
 
-        if (erasure.GetErasure() == TErasureType::Erasure8Plus2Block && crcMode == TErasureType::CrcModeNone) {
-            return ErasureSplitBlock82(whole, parts, context, allocator);
+        if (erasure.ErasureFamily() == TErasureType::ErasureParityBlock && crcMode == TErasureType::CrcModeNone) {
+            return ErasureSplitBlock(erasure, whole, parts, context, allocator, backend);
         }
         return ErasureSplitFallback(crcMode, erasure, whole, parts);
     }

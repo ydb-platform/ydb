@@ -36,6 +36,8 @@ class TPQWriteServiceImpl : public IPQClustersUpdaterCallback, public std::enabl
         ui64 GetCookie() const;
         void DestroyStream(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode) override;
         void NotifyAccountDisabled(const TString& account);
+        void NotifyDieCommand(const TString& reason, NPersQueue::NErrorCode::EErrorCode errorCode,
+            THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides = {});
         bool IsShuttingDown() const override;
 
     private:
@@ -99,7 +101,6 @@ private:
         auto g(Guard(Lock));
         return DatacenterClassifier;
     }
-    void CheckClusterChange(const TString& localCluster, const bool enabled) override;
     void CheckAccountChange(const TString& account, const bool enabled) override;
     void ClustersListUpdated(NPQ::NClusterTracker::TClustersList::TConstPtr list) override;
     void NetClassifierUpdated(NAddressClassifier::TLabeledAddressClassifier::TConstPtr classifier) override;

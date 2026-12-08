@@ -721,13 +721,17 @@ void TWriteSessionActor<Protocol>::Handle(
     }
     TString account = FullConverter->GetAccount();
     account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
     const auto it = list->Accounts.find(account);
     if (it != list->Accounts.end()) {
-        const auto disabled = it->second.ClustersDisabled.find(list->LocalCluster->Name);
-        if (disabled != it->second.ClustersDisabled.end() && disabled->second) {
-            CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
-            return;
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
         }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+        return;
     }
     DiscoverPartition(ctx);
 }
@@ -1754,6 +1758,24 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
+            && !ev->Get()->AccountClusterClientWriteOverrides.empty()) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accountClusterClientWriteOverrides = ev->Get()->AccountClusterClientWriteOverrides;
+        const auto it = accountClusterClientWriteOverrides.find(account);
+        if (it != accountClusterClientWriteOverrides.end()) {
+            const auto writeOverride = it->second.find(TopicsController.GetLocalCluster());
+            if (writeOverride != it->second.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
+
     if constexpr (Protocol == EProtocol::PQv1) {
         if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
             // Wait for the resolved account; the service retries rebalancing on the next poll.
@@ -1762,11 +1784,11 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
             }
             TString account = FullConverter->GetAccount();
             account.to_lower();
-            const auto& accounts = ev->Get()->AccountClustersDisabled;
+            const auto& accounts = ev->Get()->AccountClusterClientWriteOverrides;
             const auto it = accounts.find(account);
             if (it != accounts.end()) {
-                const auto disabled = it->second.find(InitRequest.preferred_cluster());
-                if (disabled != it->second.end() && disabled->second) {
+                const auto writeOverride = it->second.find(InitRequest.preferred_cluster());
+                if (writeOverride != it->second.end() && !writeOverride->second) {
                     return;
                 }
             }

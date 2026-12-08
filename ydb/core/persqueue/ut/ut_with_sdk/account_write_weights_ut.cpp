@@ -97,7 +97,8 @@ class TAccountWriteSession {
 
 public:
     TAccountWriteSession(TAccountWeightsEnv& env, const TString& account, const TString& producer,
-            const TString& preferredCluster = {}, bool expectDisabled = false) {
+            const TString& preferredCluster = {}, bool expectDisabled = false,
+            TStringBuf disabledReason = "account disabled") {
         Context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
         const auto channel = env.Channel(Protocol);
         if constexpr (Protocol == EWriteProtocol::PQv0) {
@@ -127,7 +128,7 @@ public:
         }
         UNIT_ASSERT(Stream->Write(request));
         if (expectDisabled) {
-            ExpectDisabled();
+            ExpectDisabled(disabledReason);
             return;
         }
         TResponse response;
@@ -191,20 +192,20 @@ public:
         }
     }
 
-    void ExpectDisabled() {
+    void ExpectDisabled(TStringBuf reason = "account disabled") {
         TResponse response;
         UNIT_ASSERT_C(Stream->Read(&response), "Session did not report account disabling");
         if constexpr (Protocol == EWriteProtocol::PQv0) {
             UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()),
                 static_cast<int>(::NPersQueue::NErrorCode::CLUSTER_DISABLED));
-            UNIT_ASSERT_STRING_CONTAINS(response.error().description(), "account disabled");
+            UNIT_ASSERT_STRING_CONTAINS(response.error().description(), reason);
         } else {
             UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::UNAVAILABLE, response.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL(response.issues_size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(response.issues(0).issue_code(),
                 static_cast<ui32>(Ydb::PersQueue::ErrorCode::CLUSTER_DISABLED));
-            UNIT_ASSERT_STRING_CONTAINS(response.issues(0).message(), "account disabled");
+            UNIT_ASSERT_STRING_CONTAINS(response.issues(0).message(), reason);
         }
         UNIT_ASSERT(!Stream->Read(&response));
         UNIT_ASSERT(Stream->Finish().ok());
@@ -286,9 +287,49 @@ void CheckInitiallyDisabledAccount(bool positiveWeight) {
     recovered.Write();
 }
 
+template <EWriteProtocol Protocol>
+void CheckWriteOverrideOnDisabledCluster(bool removeOverride) {
+    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0, "Prod");
+    env.SetWeights("prod", "dc1:+", 1);
+    env.SetWeights("missing", "dc1:0", 1);
+    env.WaitForVersion("prod", 1);
+
+    TAccountWriteSession<Protocol> allowed(env, "Prod", "allowed");
+    TAccountWriteSession<Protocol> missing(env, "missing", "missing");
+    allowed.Write();
+    missing.Write();
+
+    env.Server.AnnoyingClient->DisableDC();
+    // The closure confirms that the write service processed global disabling.
+    missing.ExpectDisabled("cluster disabled");
+    allowed.Write();
+
+    TAccountWriteSession<Protocol> reconnect(env, "Prod", "reconnect");
+    reconnect.Write();
+    TAccountWriteSession<Protocol> rejected(env, "missing", "rejected", {}, true, "disabled");
+
+    // Both removing the permission and explicitly denying writes revoke access.
+    env.SetWeights("prod", removeOverride ? "dc1:10" : "dc1:-", 2);
+    allowed.ExpectDisabled("disabled");
+    reconnect.ExpectDisabled("disabled");
+    TAccountWriteSession<Protocol> revoked(env, "Prod", "revoked", {}, true, "disabled");
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
+    Y_UNIT_TEST_TWIN(PQv0WriteOverrideOnDisabledCluster, removeOverride) {
+        CheckWriteOverrideOnDisabledCluster<EWriteProtocol::PQv0>(removeOverride);
+    }
+
+    Y_UNIT_TEST_TWIN(PQv1WriteOverrideOnDisabledCluster, removeOverride) {
+        CheckWriteOverrideOnDisabledCluster<EWriteProtocol::PQv1>(removeOverride);
+    }
+
+    Y_UNIT_TEST_TWIN(TopicWriteOverrideOnDisabledCluster, removeOverride) {
+        CheckWriteOverrideOnDisabledCluster<EWriteProtocol::Topic>(removeOverride);
+    }
+
     Y_UNIT_TEST_TWIN(PQv0InitiallyDisabled, positiveWeight) {
         CheckInitiallyDisabledAccount<EWriteProtocol::PQv0>(positiveWeight);
     }

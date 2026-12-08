@@ -508,13 +508,17 @@ void TWriteSessionActor::Handle(
     }
     TString account = FullConverter->GetAccount();
     account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
     const auto it = list->Accounts.find(account);
     if (it != list->Accounts.end()) {
-        const auto disabled = it->second.ClustersDisabled.find(list->LocalCluster->Name);
-        if (disabled != it->second.ClustersDisabled.end() && disabled->second) {
-            CloseSession("account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, ctx);
-            return;
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
         }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, ctx);
+        return;
     }
     DiscoverPartition(ctx);
 }
@@ -947,6 +951,23 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWrite::TPtr& ev, const TActorCont
 
 
 void TWriteSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == NPersQueue::NErrorCode::CLUSTER_DISABLED
+            && !ev->Get()->AccountClusterClientWriteOverrides.empty()) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& overrides = ev->Get()->AccountClusterClientWriteOverrides;
+        const auto it = overrides.find(account);
+        if (it != overrides.end()) {
+            const auto writeOverride = it->second.find(LocalDC);
+            if (writeOverride != it->second.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
 }
 

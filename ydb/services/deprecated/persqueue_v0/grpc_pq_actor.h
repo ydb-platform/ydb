@@ -329,13 +329,16 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode,
+                THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides = {})
         : Reason(reason)
         , ErrorCode(errorCode)
+        , AccountClusterClientWriteOverrides(std::move(accountClusterClientWriteOverrides))
         { }
 
         TString Reason;
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
+        THashMap<TString, THashMap<TString, bool>> AccountClusterClientWriteOverrides;
     };
 
     struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {

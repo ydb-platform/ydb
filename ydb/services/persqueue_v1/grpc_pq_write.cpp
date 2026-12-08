@@ -75,6 +75,14 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
 
     const auto& clusters = ev->Get()->ClustersList->Clusters;
 
+    AccountClusterClientWriteOverrides.clear();
+    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
+        if (!accountClusters.ClusterClientWriteOverrides.empty()) {
+            auto& overrides = AccountClusterClientWriteOverrides[accountName];
+            overrides.insert(accountClusters.ClusterClientWriteOverrides.begin(), accountClusters.ClusterClientWriteOverrides.end());
+        }
+    }
+
     LocalCluster = "";
     Enabled = false;
 
@@ -109,8 +117,11 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
     }
 
     if (!Enabled) {
+        NotifiedDisabledAccounts.clear();
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
-            Send(it->second, new TEvPQProxy::TEvDieCommand("cluster disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
+            auto accountClusterClientWriteOverrides = AccountClusterClientWriteOverrides;
+            Send(it->second, new TEvPQProxy::TEvDieCommand("cluster disabled", PersQueue::ErrorCode::CLUSTER_DISABLED,
+                std::move(accountClusterClientWriteOverrides)));
         }
         return;
     }
@@ -127,14 +138,10 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             for (const auto& session : sessionsByPreferredCluster.second) {
                 const auto& createdAt = session.second;
                 if (createdAt <= closeUpToCreatedAt) {
-                    THashMap<TString, THashMap<TString, bool>> accountClustersDisabled;
-                    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
-                        auto& clustersDisabled = accountClustersDisabled[accountName];
-                        clustersDisabled.insert(accountClusters.ClustersDisabled.begin(), accountClusters.ClustersDisabled.end());
-                    }
+                    auto accountClusterClientWriteOverrides = AccountClusterClientWriteOverrides;
                     const auto& workerID = Sessions[session.first];
                     Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason,
-                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountClustersDisabled)));
+                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountClusterClientWriteOverrides)));
                 }
             }
         }
@@ -145,8 +152,8 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
         if (!LocalCluster) {
             continue;
         }
-        const auto disabled = accountClusters.ClustersDisabled.find(*LocalCluster);
-        if (disabled != accountClusters.ClustersDisabled.end() && disabled->second) {
+        const auto writeOverride = accountClusters.ClusterClientWriteOverrides.find(*LocalCluster);
+        if (writeOverride != accountClusters.ClusterClientWriteOverrides.end() && !writeOverride->second) {
             disabledAccounts.emplace(accountName);
         }
     }

@@ -28,59 +28,59 @@ Y_UNIT_TEST_SUITE(TClusterSelectTest) {
 
     Y_UNIT_TEST(ParseClusterWeightsCsv) {
         using TWeights = absl::flat_hash_map<TString, ui64>;
-        using TDisabled = absl::flat_hash_map<TString, bool>;
-        using TParsed = std::pair<TWeights, TDisabled>;
+        using TOverrides = absl::flat_hash_map<TString, bool>;
+        using TParsed = std::pair<TWeights, TOverrides>;
         UNIT_ASSERT(ParseClusterWeightsCsv("").first.empty());
         UNIT_ASSERT(ParseClusterWeightsCsv("").second.empty());
         UNIT_ASSERT(ParseClusterWeightsCsv(",,;").first.empty());
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,sas:4") == TParsed(TWeights{{"klg", 2}, {"sas", 4}}, TDisabled{{"klg", false}, {"sas", false}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv(" klg : 2 ; sas:4,") == TParsed(TWeights{{"klg", 2}, {"sas", 4}}, TDisabled{{"klg", false}, {"sas", false}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:0") == TParsed(TWeights{{"klg", 0}}, TDisabled{{"klg", false}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,sas:4") == TParsed(TWeights{{"klg", 2}, {"sas", 4}}, {}));
+        UNIT_ASSERT(ParseClusterWeightsCsv(" klg : 2 ; sas:4,") == TParsed(TWeights{{"klg", 2}, {"sas", 4}}, {}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:0") == TParsed(TWeights{{"klg", 0}}, {}));
         UNIT_ASSERT(ParseClusterWeightsCsv("klg:18446744073709551615")
-            == TParsed(TWeights{{"klg", Max<ui64>()}}, TDisabled{{"klg", false}}));
+            == TParsed(TWeights{{"klg", Max<ui64>()}}, {}));
         // Malformed pairs are skipped, the rest is kept.
         UNIT_ASSERT(ParseClusterWeightsCsv("klg,sas:4,:5,vla:,myt:x,iva:-1,man:1:2")
-            == TParsed(TWeights{{"sas", 4}}, TDisabled{{"sas", false}}));
+            == TParsed(TWeights{{"sas", 4}}, {}));
     }
 
     Y_UNIT_TEST(ParseClusterWeightsCsvDisabled) {
         using TWeights = absl::flat_hash_map<TString, ui64>;
-        using TDisabled = absl::flat_hash_map<TString, bool>;
-        using TParsed = std::pair<TWeights, TDisabled>;
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,sas:4") == TParsed(TWeights{{"sas", 4}}, TDisabled{{"klg", true}, {"sas", false}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:0,sas:-") == TParsed(TWeights{{"klg", 0}}, TDisabled{{"klg", false}, {"sas", true}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv(":-,klg:-:4,sas:4") == TParsed(TWeights{{"sas", 4}}, TDisabled{{"sas", false}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:disabled,sas:4") == TParsed(TWeights{{"sas", 4}}, TDisabled{{"sas", false}}));
+        using TOverrides = absl::flat_hash_map<TString, bool>;
+        using TParsed = std::pair<TWeights, TOverrides>;
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,sas:4") == TParsed(TWeights{{"sas", 4}}, TOverrides{{"klg", false}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:0,sas:-") == TParsed(TWeights{{"klg", 0}}, TOverrides{{"sas", false}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv(":-,klg:-:4,sas:4") == TParsed(TWeights{{"sas", 4}}, {}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:disabled,sas:4") == TParsed(TWeights{{"sas", 4}}, {}));
     }
 
     Y_UNIT_TEST(ParseClusterWeightsCsvDisabledAndNumericWeight) {
         using TWeights = absl::flat_hash_map<TString, ui64>;
-        using TDisabled = absl::flat_hash_map<TString, bool>;
-        using TParsed = std::pair<TWeights, TDisabled>;
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,klg:-") == TParsed(TWeights{{"klg", 2}}, TDisabled{{"klg", true}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,klg:2") == TParsed(TWeights{{"klg", 2}}, TDisabled{{"klg", false}}));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,klg:-") == TParsed({}, TDisabled{{"klg", true}}));
+        using TOverrides = absl::flat_hash_map<TString, bool>;
+        using TParsed = std::pair<TWeights, TOverrides>;
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,klg:-") == TParsed(TWeights{{"klg", 2}}, TOverrides{{"klg", false}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,klg:2") == TParsed(TWeights{{"klg", 2}}, TOverrides{{"klg", false}}));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,klg:-") == TParsed({}, TOverrides{{"klg", false}}));
     }
 
     Y_UNIT_TEST(ParseClusterWeightsCsvDisabledWithWhitespace) {
         using TWeights = absl::flat_hash_map<TString, ui64>;
-        using TDisabled = absl::flat_hash_map<TString, bool>;
-        using TParsed = std::pair<TWeights, TDisabled>;
+        using TOverrides = absl::flat_hash_map<TString, bool>;
+        using TParsed = std::pair<TWeights, TOverrides>;
         UNIT_ASSERT(ParseClusterWeightsCsv(" klg : - , sas : 4 ")
-            == TParsed(TWeights{{"sas", 4}}, TDisabled{{"klg", true}, {"sas", false}}));
+            == TParsed(TWeights{{"sas", 4}}, TOverrides{{"klg", false}}));
     }
 
     Y_UNIT_TEST(ParseClusterWeightsCsvEnabled) {
-        const auto [weights, disabled] = ParseClusterWeightsCsv("klg:0,klg:+,sas:-,vla:10,vla:+");
+        const auto [weights, overrides] = ParseClusterWeightsCsv("klg:0,klg:+,sas:-,vla:10,vla:+");
         UNIT_ASSERT_VALUES_EQUAL(weights.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(weights.at("klg"), 0);
         UNIT_ASSERT_VALUES_EQUAL(weights.at("vla"), 10);
-        UNIT_ASSERT_VALUES_EQUAL(disabled.size(), 3);
-        UNIT_ASSERT(!disabled.at("klg"));
-        UNIT_ASSERT(disabled.at("sas"));
-        UNIT_ASSERT(!disabled.at("vla"));
-        UNIT_ASSERT(!ParseClusterWeightsCsv("klg:-,klg:+").second.at("klg"));
-        UNIT_ASSERT(ParseClusterWeightsCsv("klg:+,klg:-").second.at("klg"));
+        UNIT_ASSERT_VALUES_EQUAL(overrides.size(), 3);
+        UNIT_ASSERT(overrides.at("klg"));
+        UNIT_ASSERT(!overrides.at("sas"));
+        UNIT_ASSERT(overrides.at("vla"));
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:-,klg:+").second.at("klg"));
+        UNIT_ASSERT(!ParseClusterWeightsCsv("klg:+,klg:-").second.at("klg"));
     }
 
     static TClustersList::TCluster MakeCluster(const TString& name, bool fnx) {
@@ -193,11 +193,11 @@ Y_UNIT_TEST_SUITE(TClusterSelectTest) {
         right.WriteWeights = {{"sas", 4}};
         UNIT_ASSERT(!(left == right));
         right.WriteWeights.clear();
-        right.ClustersDisabled = {{"sas", true}};
+        right.ClusterClientWriteOverrides = {{"sas", true}};
         UNIT_ASSERT(!(left == right));
-        left.ClustersDisabled = {{"sas", false}};
+        left.ClusterClientWriteOverrides = {{"sas", false}};
         UNIT_ASSERT(!(left == right));
-        right.ClustersDisabled = left.ClustersDisabled;
+        right.ClusterClientWriteOverrides = left.ClusterClientWriteOverrides;
         UNIT_ASSERT(left == right);
 
         TClustersList list;

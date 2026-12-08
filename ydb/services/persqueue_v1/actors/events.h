@@ -449,15 +449,15 @@ struct TEvPQProxy {
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
         TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
-                THashMap<TString, THashMap<TString, bool>> accountClustersDisabled = {})
+                THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides = {})
             : Reason(reason)
             , ErrorCode(errorCode)
-            , AccountClustersDisabled(std::move(accountClustersDisabled))
+            , AccountClusterClientWriteOverrides(std::move(accountClusterClientWriteOverrides))
         { }
 
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
-        THashMap<TString, THashMap<TString, bool>> AccountClustersDisabled;
+        THashMap<TString, THashMap<TString, bool>> AccountClusterClientWriteOverrides;
     };
 
     struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {

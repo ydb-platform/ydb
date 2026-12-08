@@ -208,7 +208,7 @@ void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noex
         points.reserve(Series.size()); // at most one point per key
         for (auto it = Series.begin(); it != Series.end();) {
             if (!it->second.Live.empty()) {
-                calls.push_back(TCall{it->second.Live.back()});
+                calls.push_back(TCall{it->second.Live.back(), std::nullopt, false});
                 ++it;
             } else {
                 points.emplace_back(0.0, std::move(it->second.Labels));

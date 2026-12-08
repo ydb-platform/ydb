@@ -442,7 +442,7 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         }
         if (!status.Ok()) {
             auto nextDelay = RetryState->GetNextRetryDelay(status.Status);
-            if (ReaderMetrics && !Closing && !ClientContext->IsCancelled()) {
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
                 ReaderMetrics->RecordSessionError(
                     nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
             }
@@ -2154,6 +2154,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
 
     if (!Aborting) {
         Aborting = true;
+        // The only terminal mark: a Direct Read error raised while the session aborts is not a session error.
         if (ReaderMetrics) {
             ReaderMetrics->MarkSessionErrorsTerminal();
         }
@@ -2196,9 +2197,6 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::Close(std::function<vo
 
     if (!Closing) {
         Closing = true;
-        if (ReaderMetrics) {
-            ReaderMetrics->MarkSessionErrorsTerminal();
-        }
 
         CloseCallback = std::move(callback);
 

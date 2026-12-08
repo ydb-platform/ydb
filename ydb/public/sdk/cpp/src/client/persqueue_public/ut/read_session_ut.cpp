@@ -1364,6 +1364,24 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         }), 1);
     }
 
+    Y_UNIT_TEST(CodecLookupErrorIsCountedWithLazyTaskState) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        auto response = TMockedTopicReader::MakeReadResponse({1, 1});
+        // No codec is registered for CODEC_CUSTOM, so its lookup fails before any codec call.
+        response.mutable_read_response()->mutable_partition_data(0)->mutable_batches(1)->set_codec(Ydb::Topic::CODEC_CUSTOM);
+        reader.Respond(std::move(response));
+        reader.StopExport();
+
+        auto labels = MockedTopicLabels;
+        labels.insert({{"codec", "custom"}, {"outcome", "error"}, {"error.type", "codec_lookup_error"}});
+        const auto processing = reader.Registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(processing);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1u);
+        UNIT_ASSERT(!reader.Registry->GetHistogram("ydb.topic.reader.compression.duration", labels));
+    }
+
     void SuccessfulInitImpl(bool thenTimeout) {
         TReadSessionImplTestSetup setup;
         setup.Settings

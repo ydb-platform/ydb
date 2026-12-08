@@ -2,7 +2,6 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
-#include <ydb/public/sdk/cpp/src/client/topic/common/executor_impl.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
@@ -984,52 +983,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         state.Exporter->Stop();
 
         UNIT_ASSERT(!state.Registry->GetCounter(DeliveredMessagesMetric, UnitTopicLabels));
-    }
-
-    Y_UNIT_TEST(CodecLookupErrorIsCountedWithLazyTaskState) {
-        TReadSessionSettings settings;
-        auto counters = MakeIntrusive<TReaderCounters>();
-        MakeCountersNotNull(*counters);
-        settings.MaxMemoryUsageBytes(1_MB).Counters(counters);
-        auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
-        auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
-            settings, "", "read-session", "", TLog{}, nullptr, events, nullptr, 1, 1);
-        auto session = context->TryGet();
-        auto partition = MakeIntrusive<TPartitionStreamImpl<false>>(
-            ui64{1}, UnitTopic, "read-session", 0, 1, 0, std::nullopt, context);
-
-        TReaderState state;
-        partition->SetMetricsTopic(state.Metrics->GetTopic(UnitTopic));
-
-        TPartitionData<false> data;
-        auto* raw = data.add_batches();
-        raw->set_codec(Ydb::Topic::CODEC_RAW);
-        raw->add_message_data()->set_data("raw");
-        // No codec is registered for CODEC_CUSTOM, so its lookup fails before any codec call.
-        auto* custom = data.add_batches();
-        custom->set_codec(Ydb::Topic::CODEC_CUSTOM);
-        custom->add_message_data()->set_data("custom");
-        auto info = std::make_shared<TDataDecompressionInfo<false>>(std::move(data), context, true);
-        info->ReceivedAt = TReaderDecompressionMetrics::TClock::now();
-        {
-            TDeferredActions<false> actions;
-            UNIT_ASSERT(info->PlanDecompressionTasks(1.0, partition, actions));
-        }
-        {
-            TDeferredActions<false> actions;
-            const auto estimatedSize = info->StartDecompressionTasks(std::make_shared<TSyncExecutor>(), 1_MB, actions);
-            // StartDecompressionTasksImpl normally reserves this estimated size.
-            session->OnDataDecompressed(0, 0, estimatedSize, 0);
-        } // The sync executor runs the tasks here.
-        state.Exporter->Start();
-        state.Exporter->Stop();
-
-        const NMetrics::TLabels labels{
-            {"topic", UnitTopic}, {"codec", "custom"}, {"outcome", "error"}, {"error.type", "codec_lookup_error"}};
-        const auto processing = state.Registry->GetHistogram(ProcessingDurationMetric, labels);
-        UNIT_ASSERT(processing);
-        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1u);
-        UNIT_ASSERT(!state.Registry->GetHistogram(CompressionDurationMetric, labels));
     }
 
     Y_UNIT_TEST(CountsReadAndCommittedMessages) {

@@ -219,7 +219,11 @@ namespace NActors {
     template<class TEvType>
     struct TTestEventObserverTraits {
         static bool Match(IEventHandle::TPtr& ev) noexcept {
-            return ev->GetTypeRewrite() == TEvType::EventType;
+            if (ev->GetTypeRewrite() != TEvType::EventType) {
+                return false;
+            }
+            // Private event ids collide across components, so check the local event's real type
+            return !ev->HasEvent() || dynamic_cast<TEvType*>(ev->StaticCastAsLocal<IEventBase>()) != nullptr;
         }
 
         static typename TEvType::TPtr& Convert(IEventHandle::TPtr& ev) noexcept {

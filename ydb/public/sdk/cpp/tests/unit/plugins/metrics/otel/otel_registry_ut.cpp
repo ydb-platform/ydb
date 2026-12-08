@@ -302,6 +302,29 @@ void NewGenerationRegisteredBeforeOldReleaseOwnsSeries(sdkmetrics::AggregationTe
     ASSERT_TRUE(AssignmentGaugesAre(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false));
 }
 
+void OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    ASSERT_NE(registry, nullptr);
+    auto oldest = registry->ObservableGauge(PartitionSessionCountName, [] { return 10.0; }, {{"topic", "orders"}});
+    auto older = registry->ObservableGauge(PartitionSessionCountName, [] { return 11.0; }, {{"topic", "orders"}});
+    auto newer = registry->ObservableGauge(PartitionSessionCountName, [] { return 12.0; }, {{"topic", "orders"}});
+    auto newest = registry->ObservableGauge(PartitionSessionCountName, [] { return 13.0; }, {{"topic", "orders"}});
+    ASSERT_TRUE(oldest && older && newer && newest);
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 13}}, {}, false));
+
+    older.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 13}}, {}, false));
+    newest.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 12}}, {}, false));
+    newer.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 10}}, {}, false));
+    oldest.reset();
+    ASSERT_TRUE(AssignmentGaugesAre(f, {{"orders", 0}}, {}, false));
+    ASSERT_TRUE(AssignmentGaugesAre(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false));
+}
+
 void ThrowingCallbackReportsNoPoint(sdkmetrics::AggregationTemporality temporality) {
     auto f = MakeFixture(temporality);
     const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
@@ -592,6 +615,14 @@ TEST(OtelObservableGauge, NewGenerationRegisteredBeforeOldReleaseOwnsSeriesCumul
 
 TEST(OtelObservableGauge, NewGenerationRegisteredBeforeOldReleaseOwnsSeriesDelta) {
     NewGenerationRegisteredBeforeOldReleaseOwnsSeries(sdkmetrics::AggregationTemporality::kDelta);
+}
+
+TEST(OtelObservableGauge, OverlappingGenerationsReleasedOutOfOrderCumulative) {
+    OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality::kCumulative);
+}
+
+TEST(OtelObservableGauge, OverlappingGenerationsReleasedOutOfOrderDelta) {
+    OverlappingGenerationsReleasedOutOfOrder(sdkmetrics::AggregationTemporality::kDelta);
 }
 
 TEST(OtelObservableGauge, ThrowingCallbackReportsNoPointCumulative) {

@@ -12,6 +12,7 @@
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/async_instruments.h>
 
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -133,6 +134,8 @@ struct TGaugeRegistration {
     const std::string Key;
     std::mutex CallLock; // held while a collection calls Callback and while a release takes it away
     IObservableGaugeRegistry::TObservableGaugeCallback Callback; // empty once the handle is released
+    // Its node among the generations of Key; set under TObservableSeries::Lock once published.
+    std::optional<std::list<std::shared_ptr<TGaugeRegistration>>::iterator> Position;
 };
 
 // The series of one gauge descriptor. Its single OTel callback observes all of them.
@@ -150,7 +153,7 @@ public:
             if (inserted) {
                 it->second.Labels = std::make_shared<const TLabels>(labels);
             }
-            it->second.Live.push_back(registration);
+            registration->Position = it->second.Live.insert(it->second.Live.end(), registration);
         } catch (...) {
             if (inserted) {
                 Series.erase(it);
@@ -161,11 +164,12 @@ public:
 
     void Remove(const TGaugeRegistration& registration) noexcept {
         std::lock_guard guard(Lock);
-        const auto it = Series.find(registration.Key);
-        if (it == Series.end()) {
-            return;
+        if (!registration.Position) {
+            return; // Add threw: never published
         }
-        std::erase_if(it->second.Live, [&](const auto& live) { return live.get() == &registration; });
+        // A published generation keeps the entry of its key.
+        const auto it = Series.find(registration.Key);
+        it->second.Live.erase(*registration.Position);
         if (it->second.Live.empty() && !it->second.LastNonZero) {
             Series.erase(it);
         }
@@ -179,8 +183,9 @@ private:
     struct TSeries {
         std::shared_ptr<const TLabels> Labels;
         // Generations in registration order. Only the newest is observed; an older one that is still
-        // live (a reader name reused before the old state released its gauge) does not report.
-        std::vector<std::shared_ptr<TGaugeRegistration>> Live;
+        // live (a reader name reused before the old state released its gauge) does not report. Each
+        // generation holds its own node, so a release unlinks it without visiting the others.
+        std::list<std::shared_ptr<TGaugeRegistration>> Live;
         // The last point of this key, of any generation, was not 0. Cumulative OTel readers keep the
         // last value of a key that is no longer observed, so a key that stops owes one 0.
         bool LastNonZero = false;

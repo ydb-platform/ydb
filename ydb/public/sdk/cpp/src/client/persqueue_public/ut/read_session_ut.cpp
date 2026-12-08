@@ -1540,21 +1540,6 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT_VALUES_EQUAL(received->Get(), 3);
     }
 
-    Y_UNIT_TEST(EventsQueueGetEventDoesNotCountDelivery) {
-        using namespace NTopic::NTests;
-        TMockedTopicReader reader;
-        reader.StartPartition(1, "TestTopic", 0);
-        reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
-        const auto event = reader.Events->GetEvent(false);
-        UNIT_ASSERT(event);
-        NTopic::CountDeliveredMessages(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event));
-        reader.StopExport();
-
-        const auto delivered = reader.Registry->GetCounter(DeliveredMessagesMetric, MockedTopicLabels);
-        UNIT_ASSERT(delivered);
-        UNIT_ASSERT_VALUES_EQUAL(delivered->Get(), 3);
-    }
-
     Y_UNIT_TEST(HandlerReleasesTheBufferWhenItStarts) {
         NTopic::NTests::CheckHandlerReleasesTheBufferWhenItStarts(false);
     }

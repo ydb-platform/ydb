@@ -105,7 +105,6 @@ public:
 
     // Returns % of pessimized endpoints
     int GetPessimizationRatio() const;
-    bool HasPessimizedEndpoints() const;
 
     // Associate object with the endpoint
     // Returns false if no required endpoint, or object already registered

@@ -69,20 +69,23 @@ bool CheckEqHeightHistogramColumnTypes(
     const TVector<TString>& columnNames,
     const TMap<TString, TKikimrColumnMetadata>& columns,
     TPositionHandle pos,
-    TExprContext& ctx)
+    TExprContext& ctx,
+    const TMap<TString, TKikimrColumnMetadata>* addedColumns = nullptr)
 {
     for (const auto& name : columnNames) {
-        auto it = columns.find(name);
-        if (it == columns.end()) {
+        const auto* column = columns.FindPtr(name);
+        if (!column && addedColumns) {
+            column = addedColumns->FindPtr(name);
+        }
+        if (!column) {
             ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                 << "Statistics column: " << name << " was not found in the table"));
             return false;
         }
-        const auto& col = it->second;
-        if (!NKikimr::NScheme::NTypeIds::IsPresortEncodable(col.TypeInfo.GetTypeId())) {
+        if (!NKikimr::NScheme::NTypeIds::IsPresortEncodable(column->TypeInfo.GetTypeId())) {
             ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                 << "EQ_HEIGHT_HISTOGRAM is not supported for column '" << name
-                << "' of type " << col.Type));
+                << "' of type " << column->Type));
             return false;
         }
     }
@@ -2555,9 +2558,17 @@ private:
             return TStatus::Error;
         }
 
-        YQL_ENSURE(!node.Actions().Empty());
+        const auto actions = node.Actions();
+        YQL_ENSURE(!actions.Empty());
 
-        for (const auto& action : node.Actions()) {
+        TMap<TString, TKikimrColumnMetadata> addedColumns;
+        THashSet<TString> droppedColumns;
+        // Statistics use the resulting schema in either ALTER action order.
+        TVector<TCoNameValueTuple> validationOrder(actions.begin(), actions.end());
+        std::stable_partition(validationOrder.begin(), validationOrder.end(), [](const auto& action) {
+            return action.Name().Value() != "addStatistics";
+        });
+        for (const auto& action : validationOrder) {
             auto name = action.Name().Value();
             if (name == "renameTo") {
                 YQL_ENSURE(action.Value().Cast<TCoAtom>().Value());
@@ -2637,6 +2648,11 @@ private:
                             "Column FAMILY is not supported for column tables"));
                         return TStatus::Error;
                     }
+                    if (!addedColumns.emplace(name, std::move(columnMeta)).second) {
+                        ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                            << "Duplicate column: " << name << "."));
+                        return TStatus::Error;
+                    }
                 }
             } else if (name == "dropColumns") {
                 auto listNode = action.Value().Cast<TCoAtomList>();
@@ -2660,6 +2676,7 @@ private:
                             << " Column: \"" << name << "\" is a key column. Key column drop is not supported"));
                         return TStatus::Error;
                     }
+                    droppedColumns.insert(std::move(name));
                 }
             } else if (name == "alterColumns") {
                 auto listNode = action.Value().Cast<TExprList>();
@@ -2981,7 +2998,12 @@ private:
                         columnsPos = columnList.Pos();
                         for (auto column : columnList) {
                             TString columnName(column.Value());
-                            if (!table->Metadata->Columns.contains(columnName)) {
+                            if (droppedColumns.contains(columnName)) {
+                                const auto code = table->Metadata->IsOlap() ? TIssuesIds::KIKIMR_SCHEME_ERROR : TIssuesIds::KIKIMR_BAD_REQUEST;
+                                ctx.AddError(YqlIssue(ctx.GetPosition(column.Pos()), code, TStringBuilder() << "Undefined column: " << columnName));
+                                return TStatus::Error;
+                            }
+                            if (!table->Metadata->Columns.contains(columnName) && !addedColumns.contains(columnName)) {
                                 ctx.AddError(TIssue(ctx.GetPosition(column.Pos()), TStringBuilder()
                                     << "Statistics column: " << columnName << " was not found in the table"));
                                 return TStatus::Error;
@@ -3003,7 +3025,7 @@ private:
                 }
                 if (IsIn(typeNames, "EQ_HEIGHT_HISTOGRAM")
                         && !CheckEqHeightHistogramColumnTypes(
-                            columnNames, table->Metadata->Columns, columnsPos, ctx)) {
+                            columnNames, table->Metadata->Columns, columnsPos, ctx, &addedColumns)) {
                     return TStatus::Error;
                 }
             } else if (name == "setTableSettings" && table->Metadata->IsOlap()) {

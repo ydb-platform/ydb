@@ -931,6 +931,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
+    THashSet<TString> droppedColumns;
     if (source) {
         for (const auto& col : op.GetDropColumns()) {
             TString colName = col.GetName();
@@ -981,6 +982,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
             alterData->Columns[colId] = colIt->second;
             alterData->Columns[colId].DeleteVersion = alterData->AlterVersion;
+            droppedColumns.insert(std::move(colName));
         }
 
         THashSet<TStringBuf> sequenceDefaultColumns;
@@ -1049,10 +1051,15 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         THashSet<TString> resultNames;
         auto* outMultiColumnStatistics = alterData->TableDescriptionFull->MutableMultiColumnStatistics();
 
-        // Carry over existing statistics, skipping the dropped ones.
+        // Carry over statistics unless the request drops them or one of their columns.
         if (source) {
             for (const auto& stat : source->MultiColumnStatistics()) {
                 if (dropNames.erase(stat.GetName())) {
+                    continue;
+                }
+                if (!droppedColumns.empty() && AnyOf(stat.GetColumnNames(), [&](const auto& name) {
+                    return droppedColumns.contains(name);
+                })) {
                     continue;
                 }
                 outMultiColumnStatistics->Add()->CopyFrom(stat);
@@ -1082,7 +1089,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             desc->SetName(add.GetName());
             for (const auto& colName : add.GetColumnNames()) {
                 auto it = colName2Id.find(colName);
-                if (it == colName2Id.end()) {
+                if (it == colName2Id.end() || droppedColumns.contains(colName)) {
                     errStr = TStringBuilder() << "Undefined column: " << colName;
                     return nullptr;
                 }

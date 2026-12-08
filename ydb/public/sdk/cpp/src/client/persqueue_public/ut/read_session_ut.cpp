@@ -1150,25 +1150,25 @@ public:
         auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(parentContext);
         auto factory = std::make_shared<::TMockProcessorFactory<TDirectReadClientMessage, TDirectReadServerMessage>>();
         auto context = MakeWithCallbackContext<TDirectReadSession>(0, "", settings, callbacks,
-            parent->ClientContext->CreateContext(), factory, TLog{});
+            parent->ClientContext->CreateContext(), factory, TLog{}, nullptr);
         auto session = context->TryGet();
-        auto& manager = parent->DirectReadSessionManager.emplace("", settings, callbacks, parent->ClientContext, factory, TLog{});
+        auto& manager = parent->DirectReadSessionManager.emplace("", settings, callbacks, parent->ClientContext, factory, TLog{}, nullptr);
         manager.NodeSessions[0] = context;
         auto stream = MakeIntrusive<TPartitionStreamImpl<false>>(ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
         stream->SetLastDirectReadId(3);
         parent->PartitionStreams[1] = stream;
         EXPECT_CALL(*factory, OnCreateProcessor(1));
         manager.StartPartitionSession({.PartitionSessionId = 1, .Location = {0, 1}});
-        auto responses = std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>();
+        auto responses = std::make_shared<TLockFreeQueue<TDirectReadResponse>>();
         callbacks->OnDirectReadDone(responses);
         Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
         response.set_partition_session_id(1);
         response.mutable_partition_data()->set_partition_session_id(1);
         response.set_direct_read_id(1);
-        responses->Enqueue(response);
+        responses->Enqueue(TDirectReadResponse{response, {}});
         callbacks->OnDirectReadDone(responses);
         response.set_direct_read_id(2);
-        responses->Enqueue(std::move(response));
+        responses->Enqueue(TDirectReadResponse{response, {}});
         if (failure == EFailure::Connect) {
             factory->FailCreation(EStatus::UNAVAILABLE, {}, true);
         } else {
@@ -1205,6 +1205,24 @@ public:
         auto event = parent->GetEventsQueue()->GetEvent(false);
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(), failure == EFailure::Read ? EStatus::TRANSPORT_UNAVAILABLE : EStatus::UNAVAILABLE);
+    }
+
+    // What a subsession enqueues for the control session when it receives one response.
+    static TDirectReadResponse ReceiveResponse(std::shared_ptr<TReaderMetrics> metrics) {
+        TDirectReadSession session(0, "", TReadSessionSettings(), std::make_shared<IDirectReadSessionControlCallbacks>(),
+            nullptr, nullptr, TLog{}, std::move(metrics));
+        session.PartitionSessions.emplace(1, TDirectReadPartitionSession{.PartitionSessionId = 1});
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.mutable_partition_data()->set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        TDeferredActions<false> deferred;
+        with_lock (session.Lock) {
+            session.OnReadDoneImpl(std::move(response), deferred);
+        }
+        TDirectReadResponse item;
+        UNIT_ASSERT(session.IncomingMessagesForControlSession->Dequeue(&item));
+        return item;
     }
 };
 } // namespace NYdb::NTopic::NTests
@@ -1298,6 +1316,20 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         for (auto failure : {TSetup::EFailure::Connect, TSetup::EFailure::Read, TSetup::EFailure::Start, TSetup::EFailure::Reconnect}) {
             TSetup::CheckTerminalCallback(failure);
         }
+    }
+
+    Y_UNIT_TEST(SubsessionStampsOnlyWithMetrics) {
+        using TSetup = NTopic::NTests::TDirectReadSessionImplTestSetup;
+        auto exporter = std::make_shared<NObservability::TMetricExporter>();
+        exporter->Start();
+        const auto before = std::chrono::steady_clock::now();
+        const auto stamped = TSetup::ReceiveResponse(
+            NTopic::TReaderMetrics::Create(exporter, std::make_shared<NYdb::NTests::TFakeMetricRegistry>(), {}));
+        const auto unstamped = TSetup::ReceiveResponse(nullptr);
+        exporter->Stop();
+
+        UNIT_ASSERT(stamped.ReceivedAt >= before);
+        UNIT_ASSERT(unstamped.ReceivedAt == std::chrono::steady_clock::time_point{});
     }
 
     void SuccessfulInitImpl(bool thenTimeout) {

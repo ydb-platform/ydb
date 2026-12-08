@@ -909,6 +909,17 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(!TReaderMetrics::Create(state.Exporter, state.Registry, {}));
     }
 
+    Y_UNIT_TEST(ResponseReceivedAtTakesTheDirectTimeOnce) {
+        TReaderState state;
+        state.Exporter->Start();
+        const auto direct = std::chrono::steady_clock::now() - std::chrono::hours(1);
+        state.Metrics->SetDirectReceivedAt(direct);
+
+        UNIT_ASSERT(state.Metrics->ResponseReceivedAt() == direct);
+        const auto before = std::chrono::steady_clock::now();
+        UNIT_ASSERT(state.Metrics->ResponseReceivedAt() >= before);
+    }
+
     Y_UNIT_TEST(CountDeliveredMessagesAddsLogicalCountOfCompressedEvent) {
         TReaderState state;
         const auto partition = MakePartitionStream(*state.Metrics);

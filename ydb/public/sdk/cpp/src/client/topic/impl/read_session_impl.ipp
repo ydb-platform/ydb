@@ -1407,7 +1407,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
     Ydb::Topic::StreamReadMessage::ReadResponse&& msg,
     TDeferredActions<false>& deferred
 ) {
-    const auto receivedAt = ReaderMetrics && Settings.Decompress_ ? std::optional(std::chrono::steady_clock::now()) : std::nullopt;
+    const auto receivedAt = ReaderMetrics ? ReaderMetrics->ResponseReceivedAt() : std::chrono::steady_clock::time_point{};
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     if (Closing || Aborting) {
@@ -1559,16 +1559,17 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
 
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
     TDeferredActions<false> deferred;
     with_lock (Lock) {
-        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
-        if (Aborting || !responses->Dequeue(&response)) {
+        TDirectReadResponse item;
+        if (Aborting || !responses->Dequeue(&item)) {
             return;
         }
+        auto& response = item.Response;
 
         auto partitionStreamIt = PartitionStreams.find(response.partition_session_id());
         if (partitionStreamIt == PartitionStreams.end()) {
@@ -1610,6 +1611,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
             r.set_bytes_size(response.bytes_size());
             auto* data = r.add_partition_data();
             data->Swap(response.mutable_partition_data());
+            if (ReaderMetrics) {
+                ReaderMetrics->SetDirectReceivedAt(item.ReceivedAt);
+            }
             OnReadDoneImpl(std::move(r), deferred);
             stopIfGotLastResponse();
         }
@@ -1657,7 +1661,8 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             std::make_shared<TDirectReadSessionControlCallbacks>(this->SelfContext),
             ClientContext->CreateContext(),
             DirectReadProcessorFactory,
-            Log
+            Log,
+            ReaderMetrics
         );
     }
 

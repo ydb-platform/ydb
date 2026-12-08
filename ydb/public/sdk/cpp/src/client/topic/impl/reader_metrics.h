@@ -256,6 +256,18 @@ public:
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
 
+    // Session lock. Direct Read: the control session hands over the time the subsession stamped.
+    void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {
+        DirectReceivedAt = receivedAt;
+    }
+
+    // Session lock; first statement of OnReadDoneImpl(ReadResponse&&). The handed-over time of a
+    // Direct Read response, taken once; the current time for a plain read.
+    std::chrono::steady_clock::time_point ResponseReceivedAt() noexcept {
+        const auto direct = std::exchange(DirectReceivedAt, {});
+        return direct == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : direct;
+    }
+
 private:
     using EPass = NObservability::TMetricExporter::EPass;
 
@@ -278,6 +290,8 @@ private:
 
     std::mutex TopicsLock; // GetTopic only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
+
+    std::chrono::steady_clock::time_point DirectReceivedAt; // session lock
 };
 
 } // namespace NTopic

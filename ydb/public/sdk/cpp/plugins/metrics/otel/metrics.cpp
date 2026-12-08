@@ -129,15 +129,12 @@ private:
 
 // One registration of an observable gauge: the generation of its series that one handle owns.
 struct TGaugeRegistration {
-    TGaugeRegistration(std::string key, std::shared_ptr<const TLabels> labels,
-        IObservableGaugeRegistry::TObservableGaugeCallback callback)
+    TGaugeRegistration(std::string key, IObservableGaugeRegistry::TObservableGaugeCallback callback)
         : Key(std::move(key))
-        , Labels(std::move(labels))
         , Callback(std::move(callback))
     {}
 
     const std::string Key;
-    const std::shared_ptr<const TLabels> Labels;
     std::mutex CallLock; // held while a collection calls Callback and while a release takes it away
     IObservableGaugeRegistry::TObservableGaugeCallback Callback; // empty once the handle is released
 };
@@ -150,19 +147,19 @@ public:
     {}
 
     // Throws only when out of memory, and then leaves the table unchanged.
-    void Add(const std::shared_ptr<TGaugeRegistration>& registration) {
+    void Add(const std::shared_ptr<TGaugeRegistration>& registration, const TLabels& labels) {
         std::lock_guard guard(Lock);
         auto [it, inserted] = Series.try_emplace(registration->Key);
         try {
+            if (inserted) {
+                it->second.Labels = std::make_shared<const TLabels>(labels);
+            }
             it->second.Live.push_back(registration);
         } catch (...) {
             if (inserted) {
                 Series.erase(it);
             }
             throw;
-        }
-        if (inserted) {
-            it->second.Labels = registration->Labels;
         }
     }
 
@@ -224,7 +221,7 @@ void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noex
     for (auto& call : calls) {
         std::lock_guard guard(call.Registration->CallLock);
         if (!call.Registration->Callback) {
-            continue; // released after the snapshot: the release decides what is owed
+            continue; // released after the snapshot: the commit below settles what is owed
         }
         try {
             call.Value = call.Registration->Callback();
@@ -236,14 +233,20 @@ void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noex
         std::lock_guard guard(Lock);
         for (const auto& call : calls) {
             const auto it = Series.find(call.Registration->Key);
-            if (call.Failed || it == Series.end() || it->second.Live.empty()
-                || it->second.Live.back() != call.Registration)
-            {
-                // Failed: no point, and what is owed does not change. Released or superseded since the
-                // snapshot: the next collection observes the series as it is then.
-                continue;
+            if (call.Failed || it == Series.end()) {
+                continue; // failed: no point, and what is owed does not change
             }
             auto& series = it->second;
+            if (series.Live.empty()) {
+                // Released after the snapshot, and Remove kept the entry: its 0 is owed in this collection.
+                // The key produced no point in the snapshot, so this stays within the reserved capacity.
+                points.emplace_back(0.0, std::move(series.Labels));
+                Series.erase(it);
+                continue;
+            }
+            if (series.Live.back() != call.Registration) {
+                continue; // superseded since the snapshot: the next collection observes the new generation
+            }
             if (call.Value) {
                 points.emplace_back(*call.Value, series.Labels);
                 series.LastNonZero = *call.Value != 0.0;
@@ -338,11 +341,10 @@ std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::str
         }
         series = it->second.get();
     }
-    auto registration = std::make_shared<TGaugeRegistration>(
-        MakeKey(name, labels), std::make_shared<const TLabels>(labels), std::move(callback));
+    auto registration = std::make_shared<TGaugeRegistration>(MakeKey(name, labels), std::move(callback));
     // Created first: if Add throws, its destructor releases a registration that was never published.
     auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), *series, registration);
-    series->Add(registration);
+    series->Add(registration, labels);
     return gauge;
 }
 

@@ -15,6 +15,7 @@
 #include <ydb/services/lib/actors/type_definitions.h>
 
 #include <util/generic/guid.h>
+#include <util/generic/hash.h>
 #include <util/generic/maybe.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -447,13 +448,16 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
+                THashMap<TString, THashMap<TString, ui64>> accountWeights = {})
             : Reason(reason)
             , ErrorCode(errorCode)
+            , AccountWeights(std::move(accountWeights))
         { }
 
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
+        THashMap<TString, THashMap<TString, ui64>> AccountWeights;
     };
 
     struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {

@@ -1723,6 +1723,24 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if constexpr (Protocol == EProtocol::PQv1) {
+        if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
+            // Wait for the resolved account; the service retries rebalancing on the next poll.
+            if (!FullConverter) {
+                return;
+            }
+            TString account = FullConverter->GetAccount();
+            account.to_lower();
+            const auto& accounts = ev->Get()->AccountWeights;
+            const auto it = accounts.find(account);
+            if (it != accounts.end()) {
+                const auto weight = it->second.find(InitRequest.preferred_cluster());
+                if (weight != it->second.end() && weight->second == 0) {
+                    return;
+                }
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
 }
 

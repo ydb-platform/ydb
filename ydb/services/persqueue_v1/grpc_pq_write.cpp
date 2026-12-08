@@ -115,7 +115,6 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
         return;
     }
 
-    THashSet<TActorId> sessionsToDie;
     for (const auto& sessionsByPreferredCluster : SessionsByRemotePreferredCluster) {
         const auto& cluster = sessionsByPreferredCluster.first;
         if (rebalanceClusters.contains(cluster) || !remoteClusters.contains(cluster)) {
@@ -128,9 +127,14 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             for (const auto& session : sessionsByPreferredCluster.second) {
                 const auto& createdAt = session.second;
                 if (createdAt <= closeUpToCreatedAt) {
+                    THashMap<TString, THashMap<TString, ui64>> accountWeights;
+                    for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
+                        auto& weights = accountWeights[accountName];
+                        weights.insert(accountClusters.WriteWeights.begin(), accountClusters.WriteWeights.end());
+                    }
                     const auto& workerID = Sessions[session.first];
-                    Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason, PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED));
-                    sessionsToDie.emplace(workerID);
+                    Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason,
+                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountWeights)));
                 }
             }
         }
@@ -152,9 +156,6 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             continue;
         }
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
-            if (sessionsToDie.contains(it->second)) {
-                continue;
-            }
             Send(it->second, new TEvPQProxy::TEvDieIfAccountDisabled(disabledAccount, "account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED));
         }
     }

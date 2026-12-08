@@ -26,6 +26,8 @@ public:
 
     explicit TAccountWeightsEnv(bool pqv0, const TString& blockedAccount = "blocked") {
         Server.ServerSettings.PQConfig.SetClustersUpdateTimeoutSec(1);
+        Server.ServerSettings.PQConfig.SetRemoteClusterEnabledDelaySec(0);
+        Server.ServerSettings.PQConfig.SetCloseClientSessionWithEnabledRemotePreferredClusterDelaySec(0);
         Server.StartServer();
         if (pqv0) {
             PqV0Server.AddService(new NGRpcService::TGRpcPersQueueService(
@@ -92,7 +94,8 @@ class TAccountWriteSession {
             Ydb::Topic::StreamWriteMessage::FromServer>>;
 
 public:
-    TAccountWriteSession(TAccountWeightsEnv& env, const TString& account, const TString& producer) {
+    TAccountWriteSession(TAccountWeightsEnv& env, const TString& account, const TString& producer,
+            const TString& preferredCluster = {}) {
         Context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
         const auto channel = env.Channel(Protocol);
         if constexpr (Protocol == EWriteProtocol::PQv0) {
@@ -117,6 +120,7 @@ public:
                 init->set_producer_id(producer);
             } else {
                 init->set_topic(account + "/topic");
+                init->set_preferred_cluster(preferredCluster);
             }
         }
         UNIT_ASSERT(Stream->Write(request));
@@ -200,6 +204,18 @@ public:
         UNIT_ASSERT(Stream->Finish().ok());
     }
 
+    void ExpectPreferredClusterMismatch() {
+        static_assert(Protocol == EWriteProtocol::PQv1);
+        TResponse response;
+        UNIT_ASSERT_C(Stream->Read(&response), "Session did not report preferred cluster mismatch");
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::ABORTED, response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response.issues_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response.issues(0).issue_code(),
+            static_cast<ui32>(Ydb::PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED));
+        UNIT_ASSERT(!Stream->Read(&response));
+        UNIT_ASSERT(Stream->Finish().ok());
+    }
+
 private:
     grpc::ClientContext Context;
     std::unique_ptr<grpc::ClientReaderWriter<TRequest, TResponse>> Stream;
@@ -247,6 +263,40 @@ void CheckAccountWriteWeights(const TString& disabledWeight,
 } // namespace
 
 Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
+    Y_UNIT_TEST(PreferredAndLocalClustersDisabled) {
+        TAccountWeightsEnv env(false, "Prod");
+        TAccountWriteSession<EWriteProtocol::PQv1> beforePolicy(env, "allowed", "before-policy");
+        env.SetWeights("prod", "dc1:10,dc2:disabled", 1);
+        env.SetWeights("allowed", "dc1:disabled", 1);
+        beforePolicy.ExpectDisabled();
+
+        TAccountWriteSession<EWriteProtocol::PQv1> preferred(env, "Prod", "preferred", "dc2");
+        preferred.Write();
+        env.SetWeights("prod", "dc1:disabled,dc2:disabled", 2);
+        // Ignoring a rebalance must not suppress disabling writes in the local cluster.
+        preferred.ExpectDisabled();
+    }
+
+    Y_UNIT_TEST_QUAD(PreferredClusterAccountPolicy, disabledMarker, removePreferredWeight) {
+        TAccountWeightsEnv env(false, "Prod");
+        TAccountWriteSession<EWriteProtocol::PQv1> beforePolicy(env, "allowed", "before-policy");
+        env.SetWeights("prod", disabledMarker ? "dc1:10,dc2:disabled" : "dc1:10,dc2:0", 1);
+        env.SetWeights("allowed", "dc1:disabled", 1);
+        // Wait until the write service has processed the account policy.
+        beforePolicy.ExpectDisabled();
+
+        TAccountWriteSession<EWriteProtocol::PQv1> preferred(env, "Prod", "preferred", "dc2");
+        TAccountWriteSession<EWriteProtocol::PQv1> afterInit(env, "missing", "after-init");
+        env.SetWeights("missing", "dc1:disabled", 1);
+        // Force a refresh after registration of the preference.
+        afterInit.ExpectDisabled();
+        preferred.Write();
+
+        // Both a positive weight and an absent weight permit rebalancing again.
+        env.SetWeights("prod", removePreferredWeight ? "dc1:10" : "dc1:10,dc2:10", 2);
+        preferred.ExpectPreferredClusterMismatch();
+    }
+
     Y_UNIT_TEST_TWIN(PQv0, disabledMarker) {
         CheckAccountWriteWeights<EWriteProtocol::PQv0>(disabledMarker ? "disabled" : "0");
     }

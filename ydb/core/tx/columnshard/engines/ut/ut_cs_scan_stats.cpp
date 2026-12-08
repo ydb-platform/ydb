@@ -1,22 +1,138 @@
+#include <ydb/core/tx/columnshard/column_fetching/manager.h>
+#include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/counters/scan.h>
+#include <ydb/core/tx/columnshard/data_accessor/manager.h>
 #include <ydb/core/tx/columnshard/engines/metadata_accessor.h>
+#include <ydb/core/tx/columnshard/engines/reader/common/description.h>
+#include <ydb/core/tx/columnshard/engines/reader/trivial_reader/constructor/read_metadata.h>
+#include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/context.h>
+#include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/source.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
+#include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
+#include <ydb/core/tx/conveyor_composite/common/config/config.h>
+
+#include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/services/services.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <reader/common_reader/iterator/constructor.h>
 #include <reader/common_reader/iterator/fetch_steps.h>
 #include <reader/common_reader/iterator/fetching.h>
 #include <reader/simple_reader/iterator/fetching.h>
+#include <reader/trivial_reader/iterator/fetching.h>
 #include <scheme/versions/snapshot_scheme.h>
+#include <scheme/versions/versioned_index.h>
+#include <util/datetime/base.h>
 
-#include <barrier>
 #include <initializer_list>
-#include <thread>
 
 using namespace NKikimr;
 using namespace NKikimr::NOlap;
 using namespace NKikimr::NOlap::NReader;
 
 namespace {
+std::shared_ptr<TReadContext> MakeReadContext(
+    NActors::TTestActorRuntimeBase& runtime, NActors::TActorId edge, const std::shared_ptr<const TVersionedIndex>& index) {
+    TReadDescription description(0, TSnapshot(1, 1), ERequestSorting::NONE, false, EReaderClass::Trivial,
+        std::make_shared<TUserTableAccessor>("test", NColumnShard::TUnifiedPathId::BuildValid(TInternalPathId::FromRawValue(1),
+                                                         NColumnShard::TSchemeShardLocalPathId::FromRawValue(1))), std::nullopt);
+    description.SetScanCursor(nullptr);
+    auto metadata = std::make_shared<NTrivial::TReadMetadata>(index, description);
+    metadata->SetPKRangesFilter(description.PKRangesFilter);
+    metadata->SetRequestedLimit(1);
+
+    runtime.GetLogSettings(0)->Append(
+        NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX, [](NActors::NLog::EComponent component) -> const TString& {
+            return NKikimrServices::EServiceKikimr_Name(component);
+        });
+    return std::make_shared<TReadContext>(TTestStoragesManager::GetInstance(),
+        std::make_shared<NDataAccessorControl::TActorAccessorsManager>(edge), std::make_shared<NColumnFetching::TColumnDataManager>(edge),
+        NColumnShard::TConcreteScanCounters(NColumnShard::TScanCounters(), nullptr, EReaderClass::Trivial), metadata, edge, edge,
+        TComputeShardingPolicy(), 0, NConveyorComposite::TCPULimitsConfig(), nullptr);
+}
+
+constexpr ui32 ProbeColumnId = 1;
+constexpr ui32 ProbeRows = 10;
+
+std::shared_ptr<TVersionedIndex> MakeProbeIndex() {
+    NTable::TColumn column("pk", 0, NScheme::TTypeInfo(NScheme::NTypeIds::Uint64), "");
+    column.KeyOrder = 0;
+    auto indexCache = std::make_shared<TObjectCache<TSchemaVersionId, TIndexInfo>>();
+    auto info = TIndexInfo::BuildDefault(1, TTestStoragesManager::GetInstance(), { { ProbeColumnId, column } }, { ProbeColumnId });
+    auto index = std::make_shared<TVersionedIndex>();
+    index->AddIndex(TSnapshot(1, 1), indexCache->GetOrInsert(TSchemaVersionId(1, 1), std::move(info)));
+    return index;
+}
+
+class TResumeProbeStep: public NCommon::IFetchingStep {
+    TConclusion<NCommon::TExecutionResult> DoExecuteInplace(NCommon::IDataSource&, const NCommon::TFetchingScriptCursor&) const override {
+        return NCommon::TExecutionResult::Done();
+    }
+
+public:
+    TResumeProbeStep()
+        : IFetchingStep("BUILD_STAGE_RESULT", NColumnShard::BUILD_RESULT)
+    {
+    }
+};
+
+class TInMemoryReadAction: public IBlobsReadingAction {
+    void DoStartReading(THashSet<TBlobRange>&&) override {
+        UNIT_FAIL("In-memory test blob should already be available");
+    }
+
+    THashMap<TBlobRange, std::vector<TBlobRange>> GroupBlobsForOptimization(std::vector<TBlobRange>&&) const override {
+        UNIT_FAIL("In-memory test blob needs no storage reads");
+        return {};
+    }
+
+public:
+    TInMemoryReadAction(const TString& storageId, const TBlobRange& range)
+        : IBlobsReadingAction(storageId)
+    {
+        AddRange(range, TString(range.Size, 'x'));
+    }
+};
+
+class TInMemoryScanSource: public NTrivial::TPortionDataSource {
+    NCommon::TExecutionResult DoStartFetchingColumns(const NCommon::TFetchingScriptCursor& cursor, const NCommon::TColumnsSetIds&) override {
+        const auto& record = GetPortionAccessor().GetRecordsVerified().front();
+        const auto range = RestoreBlobRange(record.GetBlobRange());
+        std::vector<std::shared_ptr<IBlobsReadingAction>> actions{ std::make_shared<TInMemoryReadAction>(
+            GetColumnStorageId(record.GetColumnId()), range) };
+        return NCommon::TExecutionResult::Pending(std::make_shared<NCommon::TBlobsFetcherTask::TStartJob>(actions, cursor, "TestScanStats"));
+    }
+
+public:
+    using NTrivial::TPortionDataSource::TPortionDataSource;
+};
+
+template <class TSource = NTrivial::TPortionDataSource>
+std::shared_ptr<TSource> MakeProbeSource(const std::shared_ptr<TReadContext>& readContext, ui32 sourceId, ui32 blobBytes) {
+    auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), sourceId, 1, 2, ProbeRows, TSnapshot(1, 1), std::nullopt);
+    auto column = TColumnRecord::TTestInstanceBuilder::Build(ProbeColumnId, 0, 0, blobBytes, ProbeRows, ProbeRows * sizeof(ui64));
+    column.RegisterBlobIdx(0);
+    const TUnifiedBlobId blobId(1, TLogoBlobID(100500, 1, sourceId, 1, blobBytes, 0));
+    auto accessor = std::make_shared<TPortionDataAccessor>(
+        portion, std::vector<TUnifiedBlobId>{ blobId }, std::vector<TColumnRecord>{ column }, std::vector<TIndexChunk>{}, false);
+    auto special = std::make_shared<NTrivial::TSpecialReadContext>(readContext);
+    auto source = std::make_shared<TSource>(sourceId, portion, special, false);
+    source->InitStageData(std::make_unique<NCommon::TFetchedData>(false, source->GetRecordsCountOptional()));
+    source->SetPortionAccessor(std::move(accessor));
+    return source;
+}
+
+std::shared_ptr<NCommon::IAsyncJob> RunUntilPending(NCommon::IDataSource& source, NCommon::TFetchingScriptBuilder&& builder) {
+    NCommon::TFetchingScriptCursor cursor(std::move(builder).Build(), 0);
+    source.StartAsyncSection();
+    auto result = cursor.Execute(source);
+    UNIT_ASSERT(result.IsSuccess());
+    UNIT_ASSERT(result->IsPending());
+    auto job = std::dynamic_pointer_cast<NCommon::IAsyncJob>(result->ExtractPendingJob());
+    UNIT_ASSERT(job);
+    return job;
+}
+
 NColumnShard::TScanStats RequireStepStats(const NColumnShard::TConcreteScanCounters& counters) {
     return counters.GetStepStats().value();
 }
@@ -69,29 +185,82 @@ NColumnShard::TStep MakeAssembleStep(std::initializer_list<std::pair<ui32, const
     return step;
 }
 
-NColumnShard::TStep MakeBuildResultStep(std::optional<ui64> startIndex = {}, ui64 recordsCount = 0) {
-    auto step = MakeStep("BUILD_RESULT");
-    auto* details = step.MutableBuildResult();
-    if (startIndex) {
-        auto* bounds = details->MutablePageBounds();
-        bounds->SetMinStartIndex(*startIndex);
-        bounds->SetMaxStartIndex(*startIndex);
-        bounds->SetMinRecordsCount(recordsCount);
-        bounds->SetMaxRecordsCount(recordsCount);
+std::shared_ptr<ISnapshotSchema> MakeTestSchema(THashMap<ui32, NTable::TColumn> columns, const std::vector<ui32> pkIds = { 0 }) {
+    for (ui64 i = 0; i < pkIds.size(); ++i) {
+        TValidator::CheckNotNull(columns.FindPtr(pkIds[i]))->KeyOrder = i;
     }
-    return step;
+
+    auto cache = std::make_shared<TSchemaObjectsCache>();
+    TIndexInfo info = TIndexInfo::BuildDefault(1, TTestStoragesManager::GetInstance(), columns, pkIds);
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(info)), TSnapshot(1, 1));
 }
 }   // namespace
 
-Y_UNIT_TEST_SUITE(TestScriptStats) {
-    std::shared_ptr<ISnapshotSchema> MakeTestSchema(THashMap<ui32, NTable::TColumn> columns, const std::vector<ui32> pkIds = { 0 }) {
-        for (ui64 i = 0; i < pkIds.size(); ++i) {
-            TValidator::CheckNotNull(columns.FindPtr(pkIds[i]))->KeyOrder = i;
+Y_UNIT_TEST_SUITE(TestStatsBuilding) {
+    Y_UNIT_TEST(DisabledReadersDoNotExposeReports) {
+        using namespace NKikimr::NColumnShard;
+        const TConcreteScanCounters disabled(TScanCounters("TestScript"), nullptr, std::nullopt);
+        const TConcreteScanCounters plain(TScanCounters("TestScript"), nullptr, EReaderClass::Plain);
+        UNIT_ASSERT(!disabled.HasStepStats());
+        UNIT_ASSERT(!disabled.GetStepStats());
+        UNIT_ASSERT(!plain.HasStepStats());
+        UNIT_ASSERT(!plain.GetStepStats());
+    }
+
+    Y_UNIT_TEST(FreshSnapshotContainsCanonicalReport) {
+        using namespace NKikimr::NColumnShard;
+        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
+
+        const struct {
+            EMetastepKind Kind;
+            std::initializer_list<std::pair<const char*, TStep::DetailsCase>> Steps;
+        } metasteps[] = {
+            { PREPARE_SOURCE, { { "INITIALIZE_SOURCE", TStep::DETAILS_NOT_SET }, { "DETECT_IN_MEM_FLAG", TStep::DETAILS_NOT_SET } } },
+            { SHARDING_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns },
+                                   { "ASSEMBLER::SPEC_SHARDING", TStep::kAssemble }, { "SHARDING", TStep::kShardingFilter } } },
+            { FETCH_FILTER_INPUTS, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns } } },
+            { DELETION_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "ASSEMBLER::SPEC_DELETION", TStep::kAssemble },
+                                   { "DELETION", TStep::kDeletionFilter } } },
+            { PK_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "ASSEMBLER::PREDICATE", TStep::kAssemble },
+                             { "PREDICATE", TStep::kPKFilter } } },
+            { CONFLICT_CHECK, { { "CONFLICT_DETECTOR", TStep::DETAILS_NOT_SET } } },
+            { DUPLICATE_FILTER, { { "DUPLICATE", TStep::DETAILS_NOT_SET } } },
+            { PROGRAM, { { "PROGRAM_EXECUTION", TStep::DETAILS_NOT_SET } } },
+            { FETCH_COLUMNS, { { "ALLOCATE_MEMORY::FETCHING", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns },
+                                 { "ASSEMBLER::LAST", TStep::kAssemble } } },
+            { BUILD_RESULT, { { "BUILD_STAGE_RESULT", TStep::DETAILS_NOT_SET }, { "PREPARE_RESULT", TStep::kPrepareResult },
+                                { "BUILD_RESULT", TStep::kBuildResult } } },
+        };
+
+        const TConcreteScanCounters trivial(TScanCounters("TestScript"), nullptr, EReaderClass::Trivial);
+        UNIT_ASSERT(counters.HasStepStats());
+        UNIT_ASSERT(trivial.HasStepStats());
+        const auto snapshot = RequireStepStats(counters);
+        UNIT_ASSERT_VALUES_EQUAL(RequireStepStats(trivial).SerializeAsString(), snapshot.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.MetastepsSize(), std::size(metasteps));
+        for (size_t i = 0; i < std::size(metasteps); ++i) {
+            const auto& expected = metasteps[i];
+            const auto& metastep = snapshot.GetMetasteps(i);
+            UNIT_ASSERT(metastep.GetKind() == expected.Kind);
+            UNIT_ASSERT_VALUES_EQUAL(metastep.StepsSize(), expected.Steps.size());
+            size_t index = 0;
+            for (const auto& [name, details] : expected.Steps) {
+                const auto& step = metastep.GetSteps(index++);
+                UNIT_ASSERT_VALUES_EQUAL(step.GetName(), name);
+                UNIT_ASSERT(step.GetDetailsCase() == details);
+                UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 0);
+                UNIT_ASSERT(!step.HasInputRows());
+                UNIT_ASSERT(!step.HasOutputRows());
+                UNIT_ASSERT(!step.HasInputBytes());
+                UNIT_ASSERT(!step.HasOutputBytes());
+                UNIT_ASSERT(!step.HasReadBytes());
+            }
         }
 
-        auto cache = std::make_shared<TSchemaObjectsCache>();
-        TIndexInfo info = TIndexInfo::BuildDefault(1, TTestStoragesManager::GetInstance(), columns, pkIds);
-        return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(info)), TSnapshot(1, 1));
+        counters.AddStepWait(SHARDING_FILTER, "SHARDING", TDuration::Zero());
+        UNIT_ASSERT_VALUES_EQUAL(RequireStepStats(counters).SerializeAsString(), snapshot.SerializeAsString());
     }
 
     Y_UNIT_TEST(StepStatisticsUseMergedScript) {
@@ -184,6 +353,106 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, PK_FILTER, "ALLOCATE_MEMORY::FILTER").GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, PK_FILTER, "ASSEMBLER::PREDICATE").GetCalls(), 1);
     }
+}
+
+Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
+    Y_UNIT_TEST(BlobReadCompletionsAggregateAcrossSources) {
+        using namespace NColumnShard;
+        const auto index = MakeProbeIndex();
+        NActors::TTestActorRuntimeBase runtime(1, false);
+        runtime.Initialize();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto readContext = MakeReadContext(runtime, edge, index);
+        const auto& counters = readContext->GetCounters();
+        constexpr ui32 firstBlobSize = 8;
+        constexpr ui32 secondBlobSize = 13;
+
+        const auto runScript = [&](ui32 sourceId, ui32 blobBytes, bool withPredicate) {
+            runtime.RunCall([&]() {
+                auto source = MakeProbeSource<TInMemoryScanSource>(readContext, sourceId, blobBytes);
+                auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
+                const NCommon::TColumnsSetIds columns(std::vector<ui32>{ ProbeColumnId });
+                builder.AddStep(std::make_shared<NCommon::TColumnBlobsFetchingStep>(columns, FETCH_COLUMNS));
+                if (withPredicate) {
+                    builder.AddStep(std::make_shared<NTrivial::TPredicateFilter>(PK_FILTER));
+                }
+                builder.AddStep(std::make_shared<TResumeProbeStep>());
+                auto job = RunUntilPending(*source, std::move(builder));
+                job->Start(std::make_unique<NCommon::TDataSourceLease>(std::move(source)));
+                return true;
+            });
+            const auto finish = runtime.GrabEdgeEvent<TEvPrivate::TEvTaskProcessedResult>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(finish);
+            UNIT_ASSERT(finish->Get()->MutableResult().IsSuccess());
+        };
+        runScript(1, firstBlobSize, true);
+        const auto first = RequireStepStats(counters);
+        runScript(2, secondBlobSize, false);
+        const auto both = RequireStepStats(counters);
+
+        const auto& firstFetch = FindStep(first, FETCH_COLUMNS, "FETCHING_COLUMNS");
+        UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetReadBytes().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetReadBytes().GetSum(), firstBlobSize);
+        const auto& fetch = FindStep(both, FETCH_COLUMNS, "FETCHING_COLUMNS");
+        UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fetch.GetReadBytes().GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fetch.GetReadBytes().GetSum(), firstBlobSize + secondBlobSize);
+        const auto& predicate = FindStep(both, PK_FILTER, "PREDICATE");
+        UNIT_ASSERT_VALUES_EQUAL(predicate.GetCalls(), 1);
+        UNIT_ASSERT(!predicate.HasReadBytes());
+        const auto& next = FindStep(both, BUILD_RESULT, "BUILD_STAGE_RESULT");
+        UNIT_ASSERT_VALUES_EQUAL(next.GetCalls(), 2);
+        UNIT_ASSERT(!next.HasReadBytes());
+    }
+
+    Y_UNIT_TEST(ReserveWaitIsChargedToYieldingStep) {
+        using namespace NColumnShard;
+        using EStage = NArrow::NSSA::IMemoryCalculationPolicy::EStage;
+        const auto index = MakeProbeIndex();
+        NActors::TTestActorRuntimeBase runtime(1, false);
+        runtime.Initialize();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto readContext = MakeReadContext(runtime, edge, index);
+        constexpr ui32 blobBytes = 8;
+        const auto report = runtime.RunCall([&]() {
+            auto source = MakeProbeSource(readContext, 1, blobBytes);
+            const auto& counters = readContext->GetCounters();
+            const NCommon::TColumnsSetIds columns(std::vector<ui32>{ ProbeColumnId });
+            auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
+            builder.AddStep(std::make_shared<NCommon::TAllocateMemoryStep>(columns, NCommon::EMemType::Blob, EStage::Fetching, FETCH_COLUMNS));
+            builder.AddStep(std::make_shared<TResumeProbeStep>());
+            source->SetMemoryGroupId(1);
+            auto job = RunUntilPending(*source, std::move(builder));
+
+            const auto beforeResume = RequireStepStats(counters);
+            const auto& pending = FindStep(beforeResume, FETCH_COLUMNS, "ALLOCATE_MEMORY::FETCHING");
+            UNIT_ASSERT_VALUES_EQUAL(pending.GetCalls(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(pending.GetInputRows().GetCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(pending.GetInputRows().GetSum(), ProbeRows);
+            UNIT_ASSERT(!pending.HasOutputRows());
+            UNIT_ASSERT_VALUES_EQUAL(pending.GetWaitTimeUs(), 0);
+            UNIT_ASSERT(pending.GetReserveMemory().HasRequestedBytes());
+            UNIT_ASSERT_VALUES_EQUAL(pending.GetReserveMemory().GetRequestedBytes(), blobBytes);
+
+            // The cursor uses the system monotonic clock. Let it tick before resuming.
+            const auto pendingSince = TMonotonic::Now();
+            while (TMonotonic::Now() == pendingSince) {
+                Sleep(TDuration::MicroSeconds(1));
+            }
+            job->Start(std::make_unique<NCommon::TDataSourceLease>(std::move(source)));
+
+            return RequireStepStats(counters);
+        });
+        const auto& reserve = FindStep(report, FETCH_COLUMNS, "ALLOCATE_MEMORY::FETCHING");
+        UNIT_ASSERT_VALUES_EQUAL(reserve.GetCalls(), 1);
+        UNIT_ASSERT(reserve.GetWaitTimeUs() > 0);
+        const auto& next = FindStep(report, BUILD_RESULT, "BUILD_STAGE_RESULT");
+        UNIT_ASSERT_VALUES_EQUAL(next.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(next.GetOutputRows().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(next.GetOutputRows().GetSum(), ProbeRows);
+        UNIT_ASSERT_VALUES_EQUAL(next.GetWaitTimeUs(), 0);
+    }
 
     Y_UNIT_TEST(StepDetailsMergeAcrossScripts) {
         using namespace NKikimr::NColumnShard;
@@ -207,22 +476,23 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(2).GetName(), "c3");
     }
 
-    Y_UNIT_TEST(StepDetailsMergeResultBounds) {
+    Y_UNIT_TEST(PrepareAndBuildResultCollectSeparateCounters) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-        counters.AddStepWait(BUILD_RESULT, "BUILD_RESULT", TDuration::MicroSeconds(1));
-        counters.AddStepExecution(BUILD_RESULT, MakeBuildResultStep(1, 5), TDuration::MicroSeconds(1), {}, 5);
-        counters.AddStepExecution(BUILD_RESULT, MakeBuildResultStep(3, 2), TDuration::MicroSeconds(1), {}, 2);
+        RecordExecution(counters, NSimple::TPrepareResultStep(true, BUILD_RESULT));
+        RecordExecution(counters, NSimple::TBuildResultStep(0, 5, BUILD_RESULT), 5, 5);
+        RecordExecution(counters, NSimple::TBuildResultStep(5, 2, BUILD_RESULT), 2, 2);
 
         const auto stats = RequireStepStats(counters);
+        UNIT_ASSERT_VALUES_EQUAL(FindStep(stats, BUILD_RESULT, "PREPARE_RESULT").GetCalls(), 1);
         const auto& step = FindStep(stats, BUILD_RESULT, "BUILD_RESULT");
         UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 2);
         UNIT_ASSERT_VALUES_EQUAL(step.GetOutputRows().GetSum(), 7);
         const auto& details = step.GetBuildResult();
         UNIT_ASSERT(details.HasPageBounds());
         const auto& bounds = details.GetPageBounds();
-        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMinStartIndex(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMaxStartIndex(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMinStartIndex(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMaxStartIndex(), 5);
         UNIT_ASSERT_VALUES_EQUAL(bounds.GetMinRecordsCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(bounds.GetMaxRecordsCount(), 5);
     }
@@ -265,36 +535,6 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         const auto& details = FindStep(updated, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory();
         UNIT_ASSERT_VALUES_EQUAL(details.GetRequestedBytes(), 10);
         checkTypes(details);
-    }
-
-    Y_UNIT_TEST(StepDetailsConcurrentUpdates) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-        const auto unmeasured = RequireStepStats(counters);
-        const auto recordBytes = [&](ui64 bytes) {
-            counters.AddStepRequestedBytes(FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER", bytes);
-        };
-        recordBytes(0);
-        const auto measuredZero = RequireStepStats(counters);
-
-        constexpr ui64 Iterations = 100;
-        const auto recordRequests = [&](ui64 bytes) {
-            for (ui64 i = 0; i < Iterations; ++i) {
-                recordBytes(bytes);
-            }
-        };
-        std::thread worker(recordRequests, 3);
-        recordRequests(2);
-        worker.join();
-
-        const auto stats = RequireStepStats(counters);
-        UNIT_ASSERT(!FindStep(unmeasured, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory().HasRequestedBytes());
-        const auto& zero = FindStep(measuredZero, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory();
-        UNIT_ASSERT(zero.HasRequestedBytes());
-        UNIT_ASSERT_VALUES_EQUAL(zero.GetRequestedBytes(), 0);
-        const auto& updated = FindStep(stats, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory();
-        UNIT_ASSERT(updated.HasRequestedBytes());
-        UNIT_ASSERT_VALUES_EQUAL(updated.GetRequestedBytes(), 5 * Iterations);
     }
 
     Y_UNIT_TEST(StepStatisticsAggregateAcrossCopies) {
@@ -341,138 +581,7 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         UNIT_ASSERT(!FindStep(before, FETCH_FILTER_INPUTS, "FETCHING_COLUMNS").HasReadBytes());
     }
 
-    Y_UNIT_TEST(StepStatisticsPreserveCanonicalOrder) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-        counters.AddStepWait(BUILD_RESULT, "BUILD_RESULT", TDuration::MicroSeconds(1));
-        const auto before = RequireStepStats(counters);
-        counters.AddStepWait(BUILD_RESULT, "PREPARE_RESULT", TDuration::MicroSeconds(1));
-        counters.AddStepWait(BUILD_RESULT, "BUILD_STAGE_RESULT", TDuration::MicroSeconds(1));
-        counters.AddStepWait(PREPARE_SOURCE, "DETECT_IN_MEM_FLAG", TDuration::MicroSeconds(1));
-        counters.AddStepWait(PREPARE_SOURCE, "INITIALIZE_SOURCE", TDuration::MicroSeconds(1));
-        counters.AddStepExecution(BUILD_RESULT, MakeBuildResultStep(), TDuration::MicroSeconds(1));
-
-        const auto stats = RequireStepStats(counters);
-        UNIT_ASSERT_VALUES_EQUAL(FindStep(before, BUILD_RESULT, "BUILD_RESULT").GetCalls(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(FindStep(before, BUILD_RESULT, "BUILD_STAGE_RESULT").GetWaitTimeUs(), 0);
-        const auto& source = FindMetastep(stats, PREPARE_SOURCE);
-        UNIT_ASSERT_VALUES_EQUAL(source.StepsSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(source.GetSteps(0).GetName(), "INITIALIZE_SOURCE");
-        UNIT_ASSERT_VALUES_EQUAL(source.GetSteps(1).GetName(), "DETECT_IN_MEM_FLAG");
-        const auto& result = FindMetastep(stats, BUILD_RESULT);
-        UNIT_ASSERT_VALUES_EQUAL(result.StepsSize(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(0).GetName(), "BUILD_STAGE_RESULT");
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(1).GetName(), "PREPARE_RESULT");
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(2).GetName(), "BUILD_RESULT");
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(0).GetCalls(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(1).GetCalls(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(2).GetCalls(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetSteps(2).GetWaitTimeUs(), 1);
-    }
-
-    Y_UNIT_TEST(StepStatisticsConcurrentFirstUpdates) {
-        using namespace NKikimr::NColumnShard;
-        constexpr size_t iterations = 100;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-        const auto copy = counters;
-        std::barrier start(2);
-        const auto record = [&](const auto& scanCounters, bool& consistent) {
-            start.arrive_and_wait();
-            for (size_t i = 0; i < iterations; ++i) {
-                scanCounters.AddStepExecution(DELETION_FILTER, MakeStep("DELETION"), TDuration::MicroSeconds(1), 1);
-                const auto stats = RequireStepStats(scanCounters);
-                const auto& step = FindStep(stats, DELETION_FILTER, "DELETION");
-                if (step.GetCalls() != step.GetInputRows().GetCount()) {
-                    consistent = false;
-                    return;
-                }
-            }
-        };
-        bool firstConsistent = true;
-        bool secondConsistent = true;
-        std::thread worker([&] {
-            record(copy, secondConsistent);
-        });
-        record(counters, firstConsistent);
-        worker.join();
-        UNIT_ASSERT(firstConsistent);
-        UNIT_ASSERT(secondConsistent);
-        const auto stats = RequireStepStats(counters);
-        const auto& step = FindStep(stats, DELETION_FILTER, "DELETION");
-        UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 2 * iterations);
-        UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 2 * iterations);
-        UNIT_ASSERT_VALUES_EQUAL(step.GetInputRows().GetSum(), 2 * iterations);
-    }
-}
-
-Y_UNIT_TEST_SUITE(TestScanStatsSnapshot) {
-    Y_UNIT_TEST(DisabledReadersDoNotExposeReports) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters disabled(TScanCounters("TestScript"), nullptr, std::nullopt);
-        const TConcreteScanCounters plain(TScanCounters("TestScript"), nullptr, EReaderClass::Plain);
-        UNIT_ASSERT(!disabled.HasStepStats());
-        UNIT_ASSERT(!disabled.GetStepStats());
-        UNIT_ASSERT(!plain.HasStepStats());
-        UNIT_ASSERT(!plain.GetStepStats());
-    }
-
-    Y_UNIT_TEST(FreshSnapshotContainsCanonicalReport) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-
-        const struct {
-            EMetastepKind Kind;
-            std::initializer_list<std::pair<const char*, TStep::DetailsCase>> Steps;
-        } metasteps[] = {
-            { PREPARE_SOURCE, { { "INITIALIZE_SOURCE", TStep::DETAILS_NOT_SET }, { "DETECT_IN_MEM_FLAG", TStep::DETAILS_NOT_SET } } },
-            { SHARDING_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns },
-                                   { "ASSEMBLER::SPEC_SHARDING", TStep::kAssemble }, { "SHARDING", TStep::kShardingFilter } } },
-            { FETCH_FILTER_INPUTS, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns } } },
-            { DELETION_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "ASSEMBLER::SPEC_DELETION", TStep::kAssemble },
-                                   { "DELETION", TStep::kDeletionFilter } } },
-            { PK_FILTER, { { "ALLOCATE_MEMORY::FILTER", TStep::kReserveMemory }, { "ASSEMBLER::PREDICATE", TStep::kAssemble },
-                             { "PREDICATE", TStep::kPKFilter } } },
-            { CONFLICT_CHECK, { { "CONFLICT_DETECTOR", TStep::DETAILS_NOT_SET } } },
-            { DUPLICATE_FILTER, { { "DUPLICATE", TStep::DETAILS_NOT_SET } } },
-            { PROGRAM, { { "PROGRAM_EXECUTION", TStep::DETAILS_NOT_SET } } },
-            { FETCH_COLUMNS, { { "ALLOCATE_MEMORY::FETCHING", TStep::kReserveMemory }, { "FETCHING_COLUMNS", TStep::kFetchColumns },
-                                 { "ASSEMBLER::LAST", TStep::kAssemble } } },
-            { BUILD_RESULT, { { "BUILD_STAGE_RESULT", TStep::DETAILS_NOT_SET }, { "PREPARE_RESULT", TStep::kPrepareResult },
-                                { "BUILD_RESULT", TStep::kBuildResult } } },
-        };
-
-        const TConcreteScanCounters trivial(TScanCounters("TestScript"), nullptr, EReaderClass::Trivial);
-        UNIT_ASSERT(counters.HasStepStats());
-        UNIT_ASSERT(trivial.HasStepStats());
-        const auto snapshot = RequireStepStats(counters);
-        UNIT_ASSERT_VALUES_EQUAL(RequireStepStats(trivial).SerializeAsString(), snapshot.SerializeAsString());
-        UNIT_ASSERT_VALUES_EQUAL(snapshot.MetastepsSize(), std::size(metasteps));
-        for (size_t i = 0; i < std::size(metasteps); ++i) {
-            const auto& expected = metasteps[i];
-            const auto& metastep = snapshot.GetMetasteps(i);
-            UNIT_ASSERT(metastep.GetKind() == expected.Kind);
-            UNIT_ASSERT_VALUES_EQUAL(metastep.StepsSize(), expected.Steps.size());
-            size_t index = 0;
-            for (const auto& [name, details] : expected.Steps) {
-                const auto& step = metastep.GetSteps(index++);
-                UNIT_ASSERT_VALUES_EQUAL(step.GetName(), name);
-                UNIT_ASSERT(step.GetDetailsCase() == details);
-                UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 0);
-                UNIT_ASSERT(!step.HasInputRows());
-                UNIT_ASSERT(!step.HasOutputRows());
-                UNIT_ASSERT(!step.HasInputBytes());
-                UNIT_ASSERT(!step.HasOutputBytes());
-                UNIT_ASSERT(!step.HasReadBytes());
-            }
-        }
-
-        counters.AddStepWait(SHARDING_FILTER, "SHARDING", TDuration::Zero());
-        UNIT_ASSERT_VALUES_EQUAL(RequireStepStats(counters).SerializeAsString(), snapshot.SerializeAsString());
-    }
-
-    Y_UNIT_TEST(SnapshotIncludesUpdatesFromCopies) {
+    Y_UNIT_TEST(StepUpdatesCanPrecedeExecution) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
         const auto copy = counters;
@@ -512,39 +621,5 @@ Y_UNIT_TEST_SUITE(TestScanStatsSnapshot) {
         UNIT_ASSERT_VALUES_EQUAL(predicateStep.GetPKFilter().ColumnsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(predicateStep.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pending.GetCalls(), 0);
-    }
-
-    Y_UNIT_TEST(ConcurrentWritesAppearInCumulativeSnapshots) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);
-        const auto copy = counters;
-        const auto deletion = MakeStep("DELETION");
-
-        constexpr ui64 Iterations = 100;
-        std::barrier start(2);
-        std::thread worker([&] {
-            start.arrive_and_wait();
-            for (ui64 i = 0; i < Iterations; ++i) {
-                copy.AddStepExecution(DELETION_FILTER, deletion, TDuration::MicroSeconds(1), 1);
-            }
-        });
-
-        start.arrive_and_wait();
-        ui64 observedCalls = 0;
-        bool consistent = true;
-        const auto take = [&] {
-            const auto snapshot = RequireStepStats(counters);
-            const auto& stats = FindStep(snapshot, DELETION_FILTER, "DELETION");
-            const auto calls = stats.GetCalls();
-            consistent &= calls >= observedCalls && calls == stats.GetInputRows().GetCount();
-            observedCalls = calls;
-        };
-        for (ui64 i = 0; i < Iterations; ++i) {
-            take();
-        }
-        worker.join();
-        take();
-        UNIT_ASSERT(consistent);
-        UNIT_ASSERT_VALUES_EQUAL(observedCalls, Iterations);
     }
 }

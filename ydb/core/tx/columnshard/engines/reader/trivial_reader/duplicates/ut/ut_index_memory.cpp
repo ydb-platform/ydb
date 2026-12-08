@@ -180,9 +180,8 @@ void RunReserveProbe(const std::function<void(NTrivial::TPortionDataSource&)>& c
         });
     const auto edge = runtime.AllocateEdgeActor();
     auto readContext = std::make_shared<TReadContext>(TTestStoragesManager::GetInstance(), std::make_shared<TMockDataAccessorsManager>(edge),
-        std::make_shared<NColumnFetching::TColumnDataManager>(edge),
-        NColumnShard::TConcreteScanCounters(NColumnShard::TScanCounters(), nullptr, std::nullopt), readMetadata, edge, edge,
-        TComputeShardingPolicy(), 0, NConveyorComposite::TCPULimitsConfig(), nullptr);
+        std::make_shared<NColumnFetching::TColumnDataManager>(edge), NColumnShard::TConcreteScanCounters(NColumnShard::TScanCounters(), nullptr),
+        readMetadata, edge, edge, TComputeShardingPolicy(), 0, NConveyorComposite::TCPULimitsConfig(), nullptr);
 
     auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), 1, 1, 2, 10, TSnapshot(1, 1), std::nullopt);
     const TString bloomPayload(BloomPayloadBytes, 'b');

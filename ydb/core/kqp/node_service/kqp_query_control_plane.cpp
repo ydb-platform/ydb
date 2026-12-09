@@ -82,7 +82,7 @@ public:
         const __int128 callerReserved = caller.ReservedMemory.load(std::memory_order_relaxed);
         const __int128 estimated = callerReserved * TaskCount.load(std::memory_order_relaxed);
         return std::clamp<__int128>(base + actual - estimated,
-            std::numeric_limits<i64>::min(), std::numeric_limits<i64>::max());
+            std::numeric_limits<i64>::min(), base);
     }
 
     TQueryMemoryDetails GetDetails() const {

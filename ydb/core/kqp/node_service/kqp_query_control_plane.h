@@ -50,7 +50,7 @@ public:
     explicit IQueryQuotaManager(bool enableTaskAwareMemoryAvailability);
 
     using NYql::NDq::IMemoryQuotaManager::GetMemoryAvailability;
-    // Estimate availability if every registered task on this node reserved as much memory as the caller.
+    // Cap query availability at the estimate obtained if every local task reserved as much as the caller.
     i64 GetMemoryAvailability(const TQueryMemoryTaskSlot& caller) const;
 
     // Independent atomic counters. Concurrent reads can observe values from different updates.

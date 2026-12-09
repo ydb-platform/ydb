@@ -951,13 +951,13 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAwa
     const i64 beforeChannelGrowth = query->GetMemoryAvailability();
     UNIT_ASSERT(channels->AllocateQuota(11, false));
     UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), beforeChannelGrowth - 16);
-    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + (taskAware ? 10 : 0) + 20);
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 20);
     UNIT_ASSERT(first->AllocateQuota(10, true));
     UNIT_ASSERT(second->AllocateQuota(33, true));
     check(26, {{11, {20, 10}}, {22, {46, 33}}});
 
     // The reservations differ by 26 bytes. The local prepaid leftovers are 10 and 13 bytes.
-    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + (taskAware ? 26 : 0) + 10);
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 10);
     UNIT_ASSERT_VALUES_EQUAL(second->GetMemoryAvailability(), query->GetMemoryAvailability() - (taskAware ? 26 : 0) + 13);
 
     first->UpdateMemInfo(first.get(), 99, 0);
@@ -3654,6 +3654,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), memory->GetAvailability());
         // The larger task projects 2 * 164 bytes against 264 reserved. A negative result dominates its leftover.
         UNIT_ASSERT_VALUES_EQUAL(t1->GetMemoryAvailability(), -162);
+        UNIT_ASSERT_VALUES_EQUAL(t2->GetMemoryAvailability(), -98); // The smaller task still sees full query pressure.
 
         // and not past it: a failure
         UNIT_ASSERT(!query->AllocateQuota(10, /* isOptional = */ false));

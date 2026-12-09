@@ -59,6 +59,18 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         Become(&TThis::StateDescribeTopic);
     }
 
+    STATEFN(StateDescribeTopic) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleTopic);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        HandleTopicDescription(ev, false);
+    }
+
     void DescribeSoleTopicReplication() {
         // A foreign marker can survive DROP or belong to a paused replication.
         // SchemeShard can distinguish them by checking the live destination mappings.
@@ -68,24 +80,12 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         Become(&TThis::StateDescribeSoleTopicReplication);
     }
 
-    STATEFN(StateDescribeTopic) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleTopic);
-        default:
-            return StateBase(ev);
-        }
-    }
-
     STATEFN(StateDescribeSoleTopicReplication) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleTopicWithSoleReplication);
         default:
             return StateBase(ev);
         }
-    }
-
-    void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
-        HandleTopicDescription(ev, false);
     }
 
     void HandleTopicWithSoleReplication(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {

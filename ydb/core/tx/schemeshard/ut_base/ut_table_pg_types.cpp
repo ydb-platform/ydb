@@ -102,6 +102,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardPgTypesInTables) {
         UNIT_ASSERT_STRING_CONTAINS(pgData.GetIssues(0).message(), "PostgreSQL compatibility is disabled for index column 'legacy'");
     }
 
+    Y_UNIT_TEST(CreateTableRejectsStoredGeneratedPostgreSQLType) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "pgint4" }
+            Columns { Name: "g" Type: "pgint4"
+                DefaultFromExpression { ExprText: "value" Stored: true DependencyColumnNames: ["value"] } }
+            KeyColumnNames: ["key"]
+        )", {{NKikimrScheme::StatusSchemeError, "PostgreSQL types are not supported for STORED GENERATED columns"}});
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST_FLAG(CreateTableWithPgTypeColumn, EnableTablePgTypes) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(EnableTablePgTypes).DisablePgCompatibility(false));

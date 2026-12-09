@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import os
+import re
 import signal
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 START_TIMEOUT = 45
 SAMPLE_SECONDS = 15
+STALL_SECONDS = 5
 MIN_DIRECT_BPS = 1_000_000
 REPO_URL = "https://github.com/ydb-platform/ydb.git"
+
+
+@dataclass(frozen=True)
+class Result:
+    size: int
+    bps: float | None
+    reason: str
+    failed: bool = False
 
 
 def pack_size(directory):
@@ -25,35 +38,56 @@ def pack_size(directory):
     return max(sizes)
 
 
+def receive_finished(progress):
+    # --progress emits these markers before local delta resolution/indexing ends.
+    # Read a tail without moving the child's write offset or logging Git output.
+    size = os.fstat(progress.fileno()).st_size
+    offset = max(0, size - 65536)
+    tail = os.pread(progress.fileno(), size - offset, offset)
+    return bool(re.search(rb"(?:^|[\r\n])(?:Receiving objects:\s+100%[^\r\n]*, done\.|Resolving deltas:)", tail))
+
+
 def probe(config):
-    with tempfile.TemporaryDirectory(prefix="gh-probe-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="gh-probe-") as temp_dir, tempfile.TemporaryFile() as progress:
         directory = Path(temp_dir)
         started = time.monotonic()
         clone = subprocess.Popen(
             ["git", *config, "clone", "--depth", "1", "--no-tags", "--no-checkout",
-             REPO_URL, temp_dir],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+             "--progress", REPO_URL, temp_dir],
+            stdout=subprocess.DEVNULL, stderr=progress, start_new_session=True,
+            env={**os.environ, "LC_ALL": "C"},
         )
         peak = baseline = 0
-        sample_start = None
+        sample_start = last_growth = None
+
+        def receive_speed():
+            if sample_start is not None and last_growth > sample_start:
+                return (peak - baseline) / (last_growth - sample_start)
+            return None
+
         try:
             while True:
                 status = clone.poll()
-                peak = max(peak, pack_size(directory))
+                size = pack_size(directory)
                 now = time.monotonic()
-                if status is not None and status != 0:
-                    return peak, 0, f"git error ({status})"
-                if status == 0:
-                    if sample_start is None or peak == baseline:
-                        return peak, None, "clone completed"
-                    return peak, (peak - baseline) / (now - sample_start), "clone completed"
-                if sample_start is None:
-                    if peak:
+                if size > peak:
+                    peak, last_growth = size, now
+                    if sample_start is None:
                         sample_start, baseline = now, peak
-                    elif now - started >= START_TIMEOUT:
-                        return 0, 0, "timeout waiting for pack"
+                if status is not None and status != 0:
+                    return Result(peak, receive_speed() or 0, f"git error ({status})", failed=True)
+                if status == 0:
+                    return Result(peak, receive_speed(), "clone completed")
+                if sample_start is None:
+                    if now - started >= START_TIMEOUT:
+                        return Result(0, 0, "timeout waiting for pack", failed=True)
                 elif now - sample_start >= SAMPLE_SECONDS:
-                    return peak, (peak - baseline) / (now - sample_start), "sample completed"
+                    if receive_finished(progress):
+                        return Result(peak, receive_speed(), "pack received")
+                    bps = (peak - baseline) / (now - sample_start)
+                    if now - last_growth >= STALL_SECONDS:
+                        return Result(peak, bps, "pack stalled", failed=True)
+                    return Result(peak, bps, "sample completed")
                 time.sleep(0.25)
         finally:
             if clone.returncode is None:
@@ -66,9 +100,8 @@ def probe(config):
 
 
 def report(route, result):
-    size, bps, reason = result
-    speed = "speed not measured" if bps is None else f"{bps / 1e6:.2f} MB/s"
-    print(f"git pack {route}: {size} bytes, {speed} ({reason})")
+    speed = "speed not measured" if result.bps is None else f"{result.bps / 1e6:.2f} MB/s"
+    print(f"git pack {route}: {result.size} bytes, {speed} ({result.reason})")
 
 
 def main(export_fetch_url):
@@ -79,19 +112,19 @@ def main(export_fetch_url):
     rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
     direct = probe([])
     report("GitHub", direct)
-    direct_bps = direct[1]
-    proxy_probed = direct_bps is not None and direct_bps < MIN_DIRECT_BPS
-    proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else (0, None, "skipped")
+    proxy_probed = direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS)
+    proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else Result(0, None, "skipped")
     report("proxy", proxy)
-    proxy_bps = proxy[1]
     # A completed but unmeasured proxy is evidence of availability, not of better speed.
-    use_proxy = proxy_probed and (direct_bps == 0 if proxy_bps is None else proxy_bps > direct_bps)
+    use_proxy = proxy_probed and not proxy.failed and (
+        direct.failed or (proxy.bps is not None and proxy.bps > direct.bps)
+    )
     print(f"use_proxy={str(use_proxy).lower()}")
     with open(os.environ["GITHUB_ENV"], "a") as env:
         print("GH_PROXY_MEASURED=1", file=env)
         print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
-        print(f"GH_PROXY_DIRECT_MBPS={(direct_bps or 0) / 1e6:.2f}", file=env)
-        print(f"GH_PROXY_PROXY_MBPS={(proxy_bps or 0) / 1e6:.2f}", file=env)
+        print(f"GH_PROXY_DIRECT_MBPS={(direct.bps or 0) / 1e6:.2f}", file=env)
+        print(f"GH_PROXY_PROXY_MBPS={(proxy.bps or 0) / 1e6:.2f}", file=env)
         if use_proxy:
             print("GIT_CONFIG_COUNT=1", file=env)
             print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)

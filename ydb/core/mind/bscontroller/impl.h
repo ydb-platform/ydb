@@ -1468,7 +1468,17 @@ public:
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
+
+        void FillVDiskOverrides(auto *pb) const {
+            if (VDiskHeapAllocatorNumLeadingDisks) {
+                pb->SetVDiskHeapAllocatorNumLeadingDisks(*VDiskHeapAllocatorNumLeadingDisks);
+            }
+            if (VDiskFreshLogoBlobBTreeNumLeadingDisks) {
+                pb->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(*VDiskFreshLogoBlobBTreeNumLeadingDisks);
+            }
+        }
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1590,6 +1600,7 @@ public:
                     Table::BackupPileName,
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
+                    Table::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
@@ -1622,6 +1633,7 @@ public:
                     &TStoragePoolInfo::BackupPileName,
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
+                    &TStoragePoolInfo::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::UserIds

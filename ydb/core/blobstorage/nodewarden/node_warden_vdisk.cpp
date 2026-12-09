@@ -472,9 +472,13 @@ namespace NKikimr::NStorage {
             const ui32 numLeadingDisks = vdisk.Config.HasVDiskHeapAllocatorNumLeadingDisks()
                 ? vdisk.Config.GetVDiskHeapAllocatorNumLeadingDisks()
                 : VDiskHeapAllocatorNumLeadingDisks;
-            const ui32 heapOrderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            const ui32 btreeLeadingDisks = vdisk.Config.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                ? vdisk.Config.GetVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                : VDiskFreshLogoBlobBTreeNumLeadingDisks;
+            const ui32 orderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            vdiskConfig->UseFreshLogoBlobBTree = orderNumber < btreeLeadingDisks;
             vdiskConfig->UseHeapAllocator = Cfg->FeatureFlags->GetEnableVDiskHeapAllocator()
-                && heapOrderNumber < numLeadingDisks;
+                && orderNumber < numLeadingDisks;
 
             // issue initial report to whiteboard before creating actor to avoid races
             Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate(vdiskId, groupInfo->GetStoragePoolName(),

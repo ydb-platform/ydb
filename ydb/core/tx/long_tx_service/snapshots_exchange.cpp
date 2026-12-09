@@ -269,7 +269,8 @@ namespace {
     public:
         TSnapshotCollectorActor(const TLocalSnapshotsStorage::TView& localSnapshotsView, TInstant now, TActorId parentActorId, TEvLongTxService::TEvCollectSnapshots* event, const TSubtreeSplitter& subtreeSplitter)
             : TTreeNodeActor(parentActorId, event, subtreeSplitter)
-            , LocalCollectionTime(now) {
+            , LocalCollectionTime(now)
+            , ParentSupportsCompleteResult(event->Record.GetSupportsCompleteResult()) {
             for (const auto& localSnapshot : localSnapshotsView) {
                 TRemoteSnapshotInfo remoteSnapshot(
                     localSnapshot.Snapshot,
@@ -285,11 +286,13 @@ namespace {
         }
 
         std::unique_ptr<TEvLongTxService::TEvCollectSnapshots> GetChildEvent() override {
-            return std::make_unique<TEvLongTxService::TEvCollectSnapshots>();
+            auto event = std::make_unique<TEvLongTxService::TEvCollectSnapshots>();
+            event->Record.SetSupportsCompleteResult(true);
+            return event;
         }
 
         bool DiscardIncompleteResult() const override {
-            return true;
+            return ParentSupportsCompleteResult;
         }
 
         std::unique_ptr<TEvLongTxService::TEvCollectSnapshotsResult> GetParentEvent() override {
@@ -384,6 +387,7 @@ namespace {
         };
         TVector<TNodeWithCollectionTime> NodesWithCollectionTimes;
         TInstant LocalCollectionTime;
+        bool ParentSupportsCompleteResult;
         TSet<TRemoteSnapshotInfo, TReverseComparatorBySnapshotAndSessionId> CollectedSnapshots;
         TRowVersion SnapshotBorder = TRowVersion::Max();
     };
@@ -741,6 +745,7 @@ private:
         YDB_LOG_ENSURE(ev->Sender.NodeId() == SelfId().NodeId());
 
         if (!ev->Get()->Record.GetComplete()) {
+            RemoteSnapshotsStorage->MarkNotReady();
             UpdateInflight = false;
             return;
         }
@@ -802,10 +807,11 @@ private:
                 {"nodeIdToCollectionTimeSize", nodeIdToCollectionTime.size()},
                 {"borderStep", border.Step},
                 {"borderTxId", border.TxId});
-            RemoteSnapshotsStorage->UpdateBorder(border);
             std::sort(std::begin(remoteSnapshots), std::end(remoteSnapshots),
                 TRemoteSnapshotInfo::TComparatorBySnapshotAndSessionId{});
-            RemoteSnapshotsStorage->UpdateAndCleanExpired(remoteSnapshots, nodeIdToCollectionTime);
+            if (RemoteSnapshotsStorage->UpdateAndCleanExpired(remoteSnapshots, nodeIdToCollectionTime)) {
+                RemoteSnapshotsStorage->UpdateBorder(border);
+            }
 
             LastRemoteSnapshotsUpdate = AppData()->TimeProvider->Now();
             if (Counters.TimeSinceLastRemoteSnapshotsUpdateMs) {
@@ -916,6 +922,7 @@ private:
             YDB_LOG_DEBUG("Starting snapshot collection",
                 {"logPrefix", LogPrefix});
             auto collectSnapshotsEvent = std::make_unique<TEvLongTxService::TEvCollectSnapshots>();
+            collectSnapshotsEvent->Record.SetSupportsCompleteResult(true);
             FillTreeExchangeActors(collectSnapshotsEvent->Record.MutableTree());
 
             Send(SelfId(), collectSnapshotsEvent.release());

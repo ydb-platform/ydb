@@ -143,6 +143,8 @@ message TPropagationTree {
 
 message TEvCollectSnapshots {
     optional TPropagationTree Tree = 1;
+    // Absent on legacy parents, which expect a response even for an incomplete collection.
+    optional bool SupportsCompleteResult = 2;
 }
 
 message TEvCollectSnapshotsResult {

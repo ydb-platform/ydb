@@ -146,8 +146,8 @@ struct TTransactionsEnv: TEnv<> {
         return result->Get()->Record.GetVersionTxIds(0).GetTxId();
     }
 
-    void Heartbeat() {
-        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(10000, 0));
+    void Heartbeat(ui64 step = 10000) {
+        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(step, 0));
         heartbeat->Record.MutableWorker()->CopyFrom(Worker);
         SendAsync(Controller, heartbeat);
     }
@@ -166,6 +166,36 @@ struct TTransactionsEnv: TEnv<> {
                 && ev.Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().HasCommitWrites();
         })));
     }
+};
+
+class TCommitProposals {
+public:
+    explicit TCommitProposals(TTransactionsEnv& env)
+        : Env(env)
+        , Observer(env.GetRuntime().AddObserver<TEvTxUserProxy::TEvProposeTransaction>([this](auto& ev) {
+            if (ev->Sender == Env.Controller && ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ProposedAt.push_back(Env.GetRuntime().GetCurrentTime());
+                ev.Reset();
+            }
+        }))
+    {
+    }
+
+    void WaitForProposals(size_t count) {
+        Env.GetRuntime().WaitFor("commit proposals", [&] { return ProposedAt.size() == count; });
+    }
+
+    TDuration FailAndWaitForRetry(ui64 txId) {
+        const auto failedAt = Env.GetRuntime().GetCurrentTime();
+        Env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
+        WaitForProposals(ProposedAt.size() + 1);
+        return ProposedAt.back() - failedAt;
+    }
+
+private:
+    TTransactionsEnv& Env;
+    TVector<TInstant> ProposedAt;
+    NActors::TTestActorRuntimeBase::TEventObserverHolder Observer;
 };
 } // namespace
 
@@ -317,6 +347,95 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
         UNIT_ASSERT_VALUES_EQUAL(env.Count(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.SdkTransactions(true).value().Assigned.size(), 0);
+    }
+
+    Y_UNIT_TEST(ShouldDelayCommitRetryWhenCommitFails) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+
+        // when
+        const auto delay = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(delay, TDuration::MilliSeconds(100), "A failed commit was proposed again without a delay");
+    }
+
+    Y_UNIT_TEST(ShouldIncreaseCommitRetryDelayWhenCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        proposals.FailAndWaitForRetry(txId);
+        proposals.FailAndWaitForRetry(txId);
+
+        // when
+        const auto third = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(third, TDuration::MilliSeconds(200), "Repeated commit failures must back off further");
+    }
+
+    Y_UNIT_TEST(ShouldCapCommitRetryDelayWhenCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        constexpr ui32 failuresBeforeCap = 11;
+        constexpr auto retryCap = TDuration::Seconds(10);
+        constexpr auto tolerance = TDuration::MilliSeconds(10);
+        for (ui32 failure = 0; failure < failuresBeforeCap; ++failure) {
+            proposals.FailAndWaitForRetry(txId);
+        }
+
+        // when
+        const auto capped = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(capped, retryCap, "Repeated commit failures must reach the retry cap");
+        UNIT_ASSERT_LT_C(capped, retryCap + tolerance, "Commit retry delay must not exceed its cap");
+    }
+
+    Y_UNIT_TEST(ShouldCompleteCommitWhenEarlierWriteTxIsOpenedDuringIt) {
+        // given
+        TTransactionsEnv env;
+        const auto committing = env.Assign(10001);
+        env.HoldCommits();
+        env.Heartbeat(20000);
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto earlier = env.Assign(1);
+        UNIT_ASSERT_VALUES_UNEQUAL(earlier, committing);
+
+        // when
+        env.CommitStatus(committing, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        Check(env, {{10000, earlier}});
+    }
+
+    Y_UNIT_TEST(ShouldReuseOpenTxIdWhenCommittedVersionIsReplayed) {
+        // given
+        TTransactionsEnv env;
+        env.HoldCommits();
+        const auto committed = env.Assign(1);
+        env.Heartbeat(10000);
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(committed, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        const auto openTxId = env.Assign(10001);
+
+        // when
+        const auto replayed = env.Assign(1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replayed, openTxId);
+        Check(env, {{20000, openTxId}});
     }
 
     Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {

@@ -46,13 +46,12 @@ TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
         for(const auto& it : itTable.second.Families) {
             auto &family = it.second;
 
-            delta.AddFamily(table, it.first, family.Room);
+            delta.AddFamily(table, it.first, family.Room, family.IsNamedTier);
             delta.SetFamilyCompression(table, it.first, family.Codec, family.CodecLevel);
             delta.SetFamilyCacheMode(table, it.first, family.CacheMode);
             delta.SetFamilyCache(table, it.first, family.Cache);
             delta.SetFamilyBlobs(table, it.first, family.Small, family.Large);
-            if (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor) {
-                // Only when changed, so that snapshots of tables without tiers stay as they were
+            if (family.IsNamedTier && (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor)) {
                 delta.SetFamilyIndexPlacement(table, it.first, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
             }
         }
@@ -216,13 +215,16 @@ TAlter& TAlter::AddColumnToFamily(ui32 table, ui32 column, ui32 family)
     return ApplyLastRecord();
 }
 
-TAlter& TAlter::AddFamily(ui32 table, ui32 family, ui32 room)
+TAlter& TAlter::AddFamily(ui32 table, ui32 family, ui32 room, bool isNamedTier)
 {
     TAlterRecord& delta = *Log.AddDelta();
     delta.SetDeltaType(TAlterRecord::AddFamily);
     delta.SetTableId(table);
     delta.SetFamilyId(family);
     delta.SetRoomId(room);
+    if (isNamedTier) {
+        delta.SetIsNamedTier(true);
+    }
 
     return ApplyLastRecord();
 }

@@ -10,6 +10,11 @@
 /.cursorindexingignore-personal @ydb-platform/ai-reviewers
 
 /.github/ @ydb-platform/ci
+/.github/codecov.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/workflows/cpp_codecov.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/workflows/cpp_codecov_checks.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/actions/run_clang_codecov/ @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/scripts/codecov/ @ydb-platform/cli @ydb-platform/cpp-sdk
 /.github/config/nbs_sync_tags.json @ydb-platform/nbsreleaseapprovers
 /.github/workflows/docs_* @ydb-platform/docs
 /.github/workflows/ydbdoc-* @ydb-platform/docs

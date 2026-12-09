@@ -80,7 +80,6 @@ protected:
     TBatchRowsUploader Uploader;
 
     TBufferData* LevelBuf = nullptr;
-    TBufferData* OutputBuf = nullptr;
     TBufferData* PrefixBuf = nullptr;
 
     ui32 Dimensions = 0;
@@ -122,7 +121,7 @@ protected:
     std::unique_ptr<IClusters> Clusters;
     Ydb::Table::VectorIndexSettings DeferredSettings;
     ui32 DeferredRounds = 0;
-    std::vector<std::pair<ui32, double>> TmpClusters;
+    TPostingWriter PostingWriter{Uploader, ScanSettings};
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType()
@@ -197,7 +196,7 @@ public:
         {
             auto outputTypes = MakeOutputTypes(table, UploadState, embedding,
                 dataColumns, request.GetSourcePrimaryKeyColumns(), OutForeign);
-            OutputBuf = Uploader.AddDestination(request.GetOutputName(), outputTypes);
+            PostingWriter.SetOutput(Uploader.AddDestination(request.GetOutputName(), std::move(outputTypes)));
         }
         {
             auto types = GetAllTypes(table);
@@ -306,7 +305,7 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
-        if (NextCachedRow && !ReplayPrefixRows(*NextCachedRow)) {
+        if (PostingWriter.HasPending() || (NextCachedRow && !ReplayPrefixRows(*NextCachedRow))) {
             return EScan::Sleep;
         }
 
@@ -355,7 +354,7 @@ public:
             return EScan::Final;
         }
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return PostingWriter.HasPending() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -408,6 +407,9 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
+            if (!PostingWriter.Resume()) {
+                return;
+            }
             if (batchUploaded && PendingCheckpointKey.GetBuffer() && Uploader.AllFlushed()
                 && Uploader.GetUploadBytes() >= NextCheckpointAtBytes)
             {
@@ -505,6 +507,10 @@ protected:
                 const auto& [key, value] = rows[pos];
                 TSerializedCellVec row(value);
                 Feed(key.GetCells(), row.GetCells());
+                if (PostingWriter.HasPending()) {
+                    NextCachedRow = pos + 1;
+                    return false;
+                }
             }
             NextCachedRow.reset();
             if (FinishPrefixImpl()) {
@@ -640,18 +646,13 @@ protected:
             }
             return;
         }
-        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), TmpClusters, OverlapClusters, OverlapRatio);
+        auto& matches = PostingWriter.GetMatches();
+        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), matches, OverlapClusters, OverlapRatio);
+        std::optional<bool> firstForeign;
         if (OutForeign) {
-            bool foreign = false;
-            for (auto& [pos, distance]: TmpClusters) {
-                AddRowToDataWithForeign(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, foreign, distance, isPostingLevel);
-                foreign = true;
-            }
-        } else {
-            for (auto& [pos, _]: TmpClusters) {
-                AddRowToData(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, isPostingLevel);
-            }
+            firstForeign = false;
         }
+        PostingWriter.WriteRow(Child, sourcePk, dataColumns, origKey, isPostingLevel, firstForeign);
     }
 
     void FeedBuildToBuild(TArrayRef<const TCell> key, TArrayRef<const TCell> row)

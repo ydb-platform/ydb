@@ -31,11 +31,50 @@ inline bool HasReachedPrefixCacheLimits(const TBufferData& rows, const TIndexBui
 bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
     TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
 
-void AddRowToData(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isPostingLevel);
+class TPostingWriter {
+public:
+    TPostingWriter(TBatchRowsUploader& uploader, const TIndexBuildScanSettings& settings)
+        : Uploader(uploader)
+        , Settings(settings)
+    {}
 
-void AddRowToDataWithForeign(TBufferData& buffer, TClusterId parent, TArrayRef<const TCell> sourcePk,
-    TArrayRef<const TCell> dataColumns, TArrayRef<const TCell> origKey, bool isForeign, double distance, bool isPostingLevel);
+    void SetOutput(TBufferData* output) {
+        Output = output;
+    }
+
+    std::vector<std::pair<ui32, double>>& GetMatches() {
+        return Matches;
+    }
+
+    bool HasPending() const {
+        return Pending.has_value();
+    }
+
+    // firstForeign is present when the output table stores foreign flags and distances.
+    void WriteRow(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+        TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign);
+    bool Resume();
+
+private:
+    size_t WriteMatches(TClusterId child, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> data,
+        TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> firstForeign, size_t next);
+
+    struct TPendingRow {
+        TClusterId Child;
+        TOwnedCellVec SourceKey;
+        TOwnedCellVec Data;
+        TOwnedCellVec OriginalKey;
+        bool IsPostingLevel;
+        std::optional<bool> FirstForeign;
+        size_t Next;
+    };
+
+    TBatchRowsUploader& Uploader;
+    const TIndexBuildScanSettings& Settings;
+    TBufferData* Output = nullptr;
+    std::vector<std::pair<ui32, double>> Matches;
+    std::optional<TPendingRow> Pending;
+};
 
 google::protobuf::RepeatedPtrField<TProtoStringType> MakeUploadDataColumns(const TUserTable& table,
     const TProtoStringType& embedding, const google::protobuf::RepeatedPtrField<TProtoStringType>& data,

@@ -75,8 +75,6 @@ protected:
 
     TBatchRowsUploader Uploader;
 
-    TBufferData* OutputBuf = nullptr;
-
     const ui32 Dimensions = 0;
     NTable::TPos EmbeddingPos = 0;
     NTable::TPos DataPos = 1;
@@ -100,7 +98,7 @@ protected:
     bool IsExhausted = false;
 
     std::unique_ptr<IClusters> Clusters;
-    std::vector<std::pair<ui32, double>> TmpClusters;
+    TPostingWriter PostingWriter{Uploader, ScanSettings};
     std::vector<bool> EmptyClusters;
 
 public:
@@ -154,7 +152,8 @@ public:
         const auto data = MakeUploadDataColumns(table, embedding, request.GetDataColumns(), request.GetIndexType());
         ScanTags = MakeScanTags(table, embedding, data, toBuild, EmbeddingPos, DataPos, InForeign ? &IsForeignPos : nullptr);
         Lead.SetTags(ScanTags);
-        OutputBuf = Uploader.AddDestination(request.GetOutputName(), MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign));
+        PostingWriter.SetOutput(Uploader.AddDestination(request.GetOutputName(),
+            MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign)));
 
         EmptyClusters.resize(Clusters->GetClusters().size(), true);
     }
@@ -269,7 +268,7 @@ public:
             return EScan::Final;
         }
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return PostingWriter.HasPending() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -318,6 +317,10 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
+            // This row cannot be checkpointed while any of its postings are pending.
+            if (!PostingWriter.Resume()) {
+                return;
+            }
             if (batchUploaded && !IsExhausted && LastProcessedKey.GetBuffer()
                 && LastProcessedKey.GetBuffer() != LastAckedKey.GetBuffer() && Uploader.AllFlushed()
                 && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
@@ -400,23 +403,16 @@ protected:
             }
             return;
         }
-        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), TmpClusters, OverlapClusters, OverlapRatio);
-        if (OutForeign) {
-            bool foreign = false;
-            if (InForeign) {
-                foreign = row.at(IsForeignPos).AsValue<bool>();
-            }
-            for (auto& [pos, distance]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToDataWithForeign(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, foreign, distance, isPostingLevel);
-                foreign = true;
-            }
-        } else {
-            for (auto& [pos, _]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToData(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, isPostingLevel);
-            }
+        auto& matches = PostingWriter.GetMatches();
+        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), matches, OverlapClusters, OverlapRatio);
+        for (const auto& [pos, _] : matches) {
+            EmptyClusters[pos] = false;
         }
+        std::optional<bool> firstForeign;
+        if (OutForeign) {
+            firstForeign = InForeign && row.at(IsForeignPos).AsValue<bool>();
+        }
+        PostingWriter.WriteRow(Child, sourcePk, dataColumns, origKey, isPostingLevel, firstForeign);
     }
 
     void FeedMainToBuild(TArrayRef<const TCell> key, TArrayRef<const TCell> row)

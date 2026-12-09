@@ -74,7 +74,6 @@ protected:
     TBatchRowsUploader Uploader;
 
     TBufferData* LevelBuf = nullptr;
-    TBufferData* OutputBuf = nullptr;
     TBufferData* UploadBuf = nullptr;
 
     ui32 Dimensions = 0;
@@ -119,7 +118,7 @@ protected:
     std::unique_ptr<IClusters> Clusters;
     Ydb::Table::VectorIndexSettings DeferredSettings;
     ui32 DeferredRounds = 0;
-    std::vector<std::pair<ui32, double>> TmpClusters;
+    TPostingWriter PostingWriter{Uploader, ScanSettings};
     std::vector<bool> EmptyClusters;
 
 public:
@@ -179,7 +178,8 @@ public:
             (*levelTypes)[2] = {NTableIndex::NKMeans::CentroidColumn, type};
             LevelBuf = Uploader.AddDestination(request.GetLevelName(), std::move(levelTypes));
         }
-        OutputBuf = Uploader.AddDestination(request.GetOutputName(), MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign));
+        PostingWriter.SetOutput(Uploader.AddDestination(request.GetOutputName(),
+            MakeOutputTypes(table, UploadState, embedding, data, {}, OutForeign)));
     }
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme>) final
@@ -264,7 +264,7 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
-        if (NextCachedRow && !ReplayPrefixRows(*NextCachedRow)) {
+        if (PostingWriter.HasPending() || (NextCachedRow && !ReplayPrefixRows(*NextCachedRow))) {
             return EScan::Sleep;
         }
 
@@ -316,7 +316,7 @@ public:
             return EScan::Final;
         }
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return PostingWriter.HasPending() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -369,6 +369,9 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
+            if (!PostingWriter.Resume()) {
+                return;
+            }
             if (batchUploaded && PendingCheckpointKey.GetBuffer() && Uploader.AllFlushed()
                 && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
                 NextCheckpointAtBytes = Uploader.GetUploadBytes() + ScanSettings.GetMaxCheckpointBytes();;
@@ -453,6 +456,10 @@ protected:
                 const auto& [key, value] = rows[pos];
                 TSerializedCellVec row(value);
                 Feed(key.GetCells(), row.GetCells());
+                if (PostingWriter.HasPending()) {
+                    NextCachedRow = pos + 1;
+                    return false;
+                }
             }
             NextCachedRow.reset();
             if (FinishPrefixImpl()) {
@@ -599,23 +606,16 @@ protected:
             }
             return;
         }
-        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), TmpClusters, OverlapClusters, OverlapRatio);
-        if (OutForeign) {
-            bool foreign = false;
-            if (InForeign) {
-                foreign = row.at(IsForeignPos).AsValue<bool>();
-            }
-            for (auto& [pos, distance]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToDataWithForeign(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, foreign, distance, isPostingLevel);
-                foreign = true;
-            }
-        } else {
-            for (auto& [pos, _]: TmpClusters) {
-                EmptyClusters[pos] = false;
-                AddRowToData(*OutputBuf, Child + pos, sourcePk, dataColumns, origKey, isPostingLevel);
-            }
+        auto& matches = PostingWriter.GetMatches();
+        Clusters->FindClusters(row.at(EmbeddingPos).AsBuf(), matches, OverlapClusters, OverlapRatio);
+        for (const auto& [pos, _] : matches) {
+            EmptyClusters[pos] = false;
         }
+        std::optional<bool> firstForeign;
+        if (OutForeign) {
+            firstForeign = InForeign && row.at(IsForeignPos).AsValue<bool>();
+        }
+        PostingWriter.WriteRow(Child, sourcePk, dataColumns, origKey, isPostingLevel, firstForeign);
     }
 
     void FeedMainToBuild(TArrayRef<const TCell> key, TArrayRef<const TCell> row)

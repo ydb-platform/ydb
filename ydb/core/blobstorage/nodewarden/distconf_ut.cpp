@@ -15,6 +15,7 @@
 #include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
 #include <ydb/core/protos/node_broker.pb.h>
+#include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/util/actorsys_test/testactorsys.h>
 #include <ydb/core/util/random.h>
@@ -22,10 +23,13 @@
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/testlib/helpers.h>
 
+#include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <google/protobuf/text_format.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/scope.h>
+
+#include <contrib/libs/yaml-cpp/include/yaml-cpp/yaml.h>
 
 #include <array>
 
@@ -194,9 +198,22 @@ namespace {
                         found ? it->second : NKikimrBlobStorage::TPDiskMetadataRecord()), 0, ev->Cookie);
                 } else if (type == NStorage::TEvNodeWardenWriteMetadata::EventType) {
                     const auto *msg = ev->Get<NStorage::TEvNodeWardenWriteMetadata>();
-                    State.Metadata[std::make_pair(SelfId().NodeId(), msg->Path)] = msg->Record;
-                    Send(ev->Sender, new NStorage::TEvNodeWardenWriteMetadataResult(
-                        std::nullopt, NPDisk::EPDiskMetadataOutcome::OK), 0, ev->Cookie);
+                    const auto key = std::make_pair(SelfId().NodeId(), msg->Path);
+                    auto result = std::make_unique<NStorage::TEvNodeWardenWriteMetadataResult>(
+                        std::nullopt, NPDisk::EPDiskMetadataOutcome::OK);
+                    if (const auto& vote = msg->Vote) {
+                        auto it = State.Metadata.find(key);
+                        if (it != State.Metadata.end() && NStorage::ApplyConfigBallot(it->second, vote->Ballot,
+                                vote->Config ? &*vote->Config : nullptr)) {
+                            result->Record = it->second;
+                        } else {
+                            result->Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+                            result->Rejected = true;
+                        }
+                    } else {
+                        State.Metadata[key] = msg->Record;
+                    }
+                    Send(ev->Sender, result.release(), 0, ev->Cookie);
                 } else if (type == TEvNodeWardenStorageConfig::EventType) {
                     State.NodeWardenConfigs[SelfId().NodeId()] = ev->Get<TEvNodeWardenStorageConfig>()->Config;
                 }
@@ -3445,12 +3462,13 @@ selector_config: []
         }
 
         TString MakeReplacementYaml(const NKikimrBlobStorage::TStorageConfig& config, ui64 version,
-                                    TStringBuf erasure) const {
+                                    TStringBuf erasure, bool automaticSchemeBoard = true) const {
             TStringBuilder yaml;
             yaml << "metadata: {kind: MainConfig, version: " << version << ", cluster: ''}\n"
                  << "config:\n"
                  << "  erasure: " << erasure << '\n'
-                 << "  self_management_config: {enabled: true, erasure_species: " << erasure << "}\n"
+                 << "  self_management_config: {enabled: true, erasure_species: " << erasure
+                 << (automaticSchemeBoard ? "" : ", automatic_scheme_board_management: false") << "}\n"
                  << "  default_disk_type: ROT\n"
                  << "  hosts:\n";
             for (const auto& node : config.GetAllNodes()) {
@@ -3485,9 +3503,10 @@ selector_config: []
             return MakeReplacementYaml(Config, version, erasure);
         }
 
-        auto MakeReplaceRequest(ui64 version = 0, TStringBuf erasure = "none", const TString& suffix = {}) const {
+        auto MakeReplaceRequest(ui64 version = 0, TStringBuf erasure = "none", const TString& suffix = {},
+                                bool automaticSchemeBoard = true) const {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-            request->Record.MutableReplaceStorageConfig()->SetYAML(MakeReplacementYaml(version, erasure) + suffix);
+            request->Record.MutableReplaceStorageConfig()->SetYAML(MakeReplacementYaml(Config, version, erasure, automaticSchemeBoard) + suffix);
             request->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(true);
             return request;
         }
@@ -3651,6 +3670,48 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig().GetFingerprint(),
                                  updated.GetFingerprint());
         CheckDurableConfigConverges(fixture, updated);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyRecoveryOfProposedStorageConfig, hasAcceptedBallot) {
+        TCommitConfirmationFixture fixture(true);
+        fixture.Start(true);
+        const auto proposed = MakeNextConfig(fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            if constexpr (hasAcceptedBallot) {
+                NKikimrBlobStorage::TConfigBallot ballot;
+                ballot.SetRound(7);
+                ActorIdToProto(fixture.Root(), ballot.MutableRootId());
+                const TString path = "/dev/disk" + std::to_string(nodeId) + "_1";
+                const auto vote = [&](std::optional<NKikimrBlobStorage::TStorageConfig> value) {
+                    const auto edge = fixture.Runtime.AllocateEdgeActor(nodeId);
+                    fixture.Runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
+                        new NStorage::TEvNodeWardenWriteMetadata(path, ballot, value)), nodeId);
+                    const auto reply = fixture.Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge);
+                    UNIT_ASSERT(reply && reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK && reply->Get()->Record);
+                    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record->HasAcceptedBallot(), value.has_value());
+                };
+                vote(std::nullopt);
+                vote(proposed);
+            } else {
+                fixture.Metadata(nodeId).MutableProposedStorageConfig()->CopyFrom(proposed);
+            }
+        }
+
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig()->SetRequireFresh(true);
+        const auto response = InvokeKeeper(fixture.Runtime, fixture.Root(), std::move(query));
+        UNIT_ASSERT_C(response->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            response->Get()->Record.DebugString());
+        const auto& expected = hasAcceptedBallot ? fixture.Config : proposed;
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetQueryConfig().GetConfig().GetFingerprint(), expected.GetFingerprint());
+        CheckDurableConfigConverges(fixture, expected);
+        if constexpr (hasAcceptedBallot) {
+            for (ui32 nodeId : {1, 2, 3}) {
+                const auto& record = fixture.Metadata(nodeId);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetAcceptedBallot().GetRound(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetProposedStorageConfig().GetFingerprint(), proposed.GetFingerprint());
+            }
+        }
     }
 
     Y_UNIT_TEST(RecoveryExcludesEmptyDisks) {
@@ -5295,7 +5356,187 @@ selector_config: []
             || (edge && CaptureInvokeResult(ev, edge, response));
     }
 
+    Y_UNIT_TEST(ReplaceDryRunWithNumericClusterName) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture;
+        fixture.Start();
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        UNIT_ASSERT(runtime.WrapInActorContext(root, [](IActor*) {
+            AppData()->ClusterName = "2452520";
+        }));
+
+        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
+        std::optional<TResult> response;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return !HandleReplaceEvent(runtime, nodeId, *ev, edge, response);
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+
+        const auto replace = [&](const char* clusterField) {
+            response.reset();
+            auto request = fixture.MakeReplaceRequest();
+            auto& command = *request->Record.MutableReplaceStorageConfig();
+            command.SetDryRun(true);
+            auto& yaml = *command.MutableYAML();
+            constexpr TStringBuf emptyCluster = "cluster: ''";
+            const auto pos = yaml.find(emptyCluster);
+            UNIT_ASSERT(pos != TString::npos);
+            yaml.replace(pos, emptyCluster.size(), clusterField);
+            runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+            UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+            return std::move(*response);
+        };
+
+        const auto accepted = replace("cluster: \"2452520\"");
+        UNIT_ASSERT_C(accepted.GetStatus() == TResult::OK, accepted.DebugString());
+        const auto rejected = replace("cluster: \"+2452520\"");
+        UNIT_ASSERT_C(rejected.GetStatus() == TResult::ERROR, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.GetErrorReason(), "cluster name mismatch: provided# \"+2452520\" expected# 2452520");
+    }
+
+    auto ReplaceStateStorageYaml(TCommitConfirmationFixture& fixture, ui64 version, const TString& suffix,
+                                 bool automaticSchemeBoard = true) {
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto edge = runtime.AllocateEdgeActor(1);
+        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> response;
+        auto previousFilter = std::move(runtime.FilterFunction);
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return !HandleReplaceEvent(runtime, nodeId, *ev, edge, response);
+        };
+        Y_DEFER { runtime.FilterFunction = std::move(previousFilter); };
+        auto request = fixture.MakeReplaceRequest(version, "none", suffix, automaticSchemeBoard);
+        runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+        return std::move(*response);
+    }
+
     enum class EDisableDistconfCase { Normal, QueuedRepeat, LostPublication };
+
+    void CheckYamlReplacementPreservesSelfHealedSchemeBoard(bool duringMigration) {
+        TCommitConfirmationFixture fixture(true);
+        const TString section = "  domains_config:\n    explicit_scheme_board_config:\n";
+        const TString layout = section + "      ring_groups: [{nto_select: 1, ring: [{node: [1, 2]}]}]\n";
+        const TString explicitDefaults = section + "      ssid: 1\n"
+            "      ring_groups: [{nto_select: 1, write_only: false, use_ring_index_for_node_selection: false, ring: [{node: [1, 2], is_disabled: false}]}]\n";
+        const TString yaml = fixture.MakeReplacementYaml(0) + layout;
+        const auto error = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(fixture.Config, yaml, yaml);
+        UNIT_ASSERT_C(!error, error.value_or(""));
+
+        // The other two subsystems also have live layouts used by the recommendation query below.
+        auto* stateStorage = fixture.Config.MutableStateStorageConfig()->MutableRing();
+        stateStorage->SetNToSelect(1);
+        stateStorage->AddNode(1);
+        *fixture.Config.MutableStateStorageBoardConfig() = fixture.Config.GetStateStorageConfig();
+
+        // SelfHeal has introduced a new group since this YAML was installed.
+        auto *group = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
+        group->SetNToSelect(1);
+        auto *ring = group->AddRing();
+        ring->AddNode(1);
+        ring->AddNode(2);
+        if (duringMigration) {
+            // Keep the readable group in its original position.
+            auto *target = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
+            target->CopyFrom(*group);
+            group = target;
+            group->SetWriteOnly(true);
+        }
+        group->SetRingGroupActorIdOffset(1);
+        group->SetUseRingIndexForNodeSelection(true);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            fixture.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
+        }
+        fixture.Start();
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        for (ui64 version : {1, 2}) {
+            const TString& declared = version == 1 ? explicitDefaults : layout;
+            const auto response = ReplaceStateStorageYaml(fixture, version,
+                declared + "  log_config: {default_level: 5}\n", version == 1);
+            UNIT_ASSERT_C(response.GetStatus() == TResult::OK, response.DebugString());
+            const auto committed = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetGeneration(), fixture.Config.GetGeneration() + version);
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(), version == 1);
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetSchemeBoardConfig().SerializeAsString(),
+                fixture.Config.GetSchemeBoardConfig().SerializeAsString());
+        }
+        // A plan made after the opt-out must use the committed management settings.
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
+        const auto recommended = InvokeKeeper(fixture.Runtime, fixture.Root(), std::move(query));
+        UNIT_ASSERT_VALUES_EQUAL(recommended->Get()->Record.GetStateStorageConfig().GetSchemeBoardConfig().SerializeAsString(),
+            fixture.Config.GetSchemeBoardConfig().SerializeAsString());
+        // A deliberate in-place routing change must still pass migration validation.
+        const auto before = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
+        const auto response = ReplaceStateStorageYaml(fixture, 3, "  domains_config:\n"
+            "    explicit_scheme_board_config:\n"
+            "      ring_groups: [{nto_select: 1, ring: [{node: [2, 1]}]}]\n", false);
+        UNIT_ASSERT_C(response.GetStatus() == TResult::ERROR, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "Error while deriving StorageConfig");
+        const auto after = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetFingerprint(), before.GetFingerprint());
+    }
+
+    Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {
+        CheckYamlReplacementPreservesSelfHealedSchemeBoard(false);
+    }
+
+    Y_UNIT_TEST(FullYamlOptOutPreservesWriteOnlySchemeBoard) {
+        CheckYamlReplacementPreservesSelfHealedSchemeBoard(true);
+    }
+
+    Y_UNIT_TEST(NodeWardenRestartsWithPromotedExplicitSchemeBoard) {
+        TString persistedYaml;
+        NKikimrBlobStorage::TStorageConfig committed;
+        {
+            TCommitConfirmationFixture fixture(true);
+            fixture.Start();
+            const TString shared = "  domains_config:\n"
+                "    state_storage: [{ssid: 1, ring_groups: [{nto_select: 1, node: [1]}]}]\n";
+            const TString explicitGroups = shared + "    explicit_scheme_board_config:\n"
+                "      ring_groups:\n"
+                "      - {nto_select: 1, node: [1]}\n";
+            const std::array<TString, 3> layouts = {
+                shared,
+                explicitGroups + "      - {nto_select: 1, node: [2], write_only: true}\n",
+                explicitGroups + "      - {nto_select: 1, node: [2]}\n",
+            };
+            for (ui32 version : xrange(layouts.size())) {
+                const auto response = ReplaceStateStorageYaml(fixture, version, layouts[version], false);
+                UNIT_ASSERT_C(response.GetStatus() == response.OK, response.DebugString());
+            }
+            committed = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
+            const auto error = NStorage::DecomposeConfig(committed.GetConfigComposite(), &persistedYaml, nullptr, nullptr);
+            UNIT_ASSERT_C(!error, error.value_or(""));
+        }
+
+        // Start a fresh NodeWarden with the sections read from the YAML persisted by the last replace.
+        const auto parsed = NYaml::Parse(persistedYaml);
+        auto cfg = MakeIntrusive<TNodeWardenConfig>();
+        *cfg->BlobStorageConfig = parsed.GetBlobStorageConfig();
+        *cfg->NameserviceConfig = parsed.GetNameserviceConfig();
+        cfg->DomainsConfig = std::make_unique<NKikimrConfig::TDomainsConfig>(parsed.GetDomainsConfig());
+        cfg->SelfManagementConfig = std::make_unique<NKikimrConfig::TSelfManagementConfig>(parsed.GetSelfManagementConfig());
+        cfg->StartupConfigYaml = persistedYaml;
+        TTestBasicRuntime restart(1, false);
+        TAppPrepare app;
+        app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("dc-1").Release());
+        app.AddHive(0);
+        SetupPDiskSubsystem(&restart);
+        app.InitIcb(restart.GetNodeCount());
+        restart.Initialize(app.Unwrap());
+        const auto warden = restart.Register(CreateBSNodeWarden(cfg));
+        const auto edge = restart.AllocateEdgeActor();
+        restart.Send(warden, edge, new TEvNodeWardenQueryStorageConfig(false), 0, true);
+        const auto result = restart.GrabEdgeEventRethrow<TEvNodeWardenStorageConfig>(edge);
+        const auto& config = *result->Get()->Config;
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSchemeBoardConfig().RingGroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSchemeBoardConfig().SerializeAsString(), committed.GetSchemeBoardConfig().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetStateStorageConfig().SerializeAsString(), committed.GetStateStorageConfig().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetStateStorageBoardConfig().SerializeAsString(), committed.GetStateStorageBoardConfig().SerializeAsString());
+    }
 
     void CheckDisableDistconfVersion(ui64 version, EDisableDistconfCase testCase = EDisableDistconfCase::Normal) {
         TCommitConfirmationFixture fixture(true);
@@ -9521,6 +9762,22 @@ selector_config: []
         }), "the expansion did not become durable on the healthy nodes");
     }
 
+    auto MakeThreeNodeStateStorageSelfHealRequest() {
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *heal = request->Record.MutableSelfHealNodesStateUpdate();
+        heal->SetEnableSelfHealStateStorage(true);
+        heal->SetPileupReplicas(true);
+        heal->SetWaitForConfigStep(1);
+        heal->SetOverrideRingsCount(3);
+        heal->SetOverrideReplicasInRingCount(1);
+        for (ui32 nodeId : {1, 2, 3}) {
+            auto *node = heal->AddNodesState();
+            node->SetNodeId(nodeId);
+            node->SetState(NKikimr::GOOD);
+        }
+        return request;
+    }
+
     Y_UNIT_TEST(OldNodeDisconnectPreservesAddedNodeResponses) {
         CheckDisconnectPreservesOtherAddedNodeResponses(2);
     }
@@ -9529,23 +9786,125 @@ selector_config: []
         CheckDisconnectPreservesOtherAddedNodeResponses(10);
     }
 
+    enum class ESchemeBoardOptOut { BeforeMigration, AfterWriteOnlyCommit, DisableAndReenable };
+
+    void CheckSelfHealSchemeBoardOptOut(ESchemeBoardOptOut optOut) {
+        const bool disableDuringMigration = optOut != ESchemeBoardOptOut::BeforeMigration;
+        TCommitConfirmationFixture fixture(true);
+        auto *group = fixture.Config.MutableStateStorageConfig()->AddRingGroups();
+        group->SetNToSelect(1);
+        group->AddRing()->AddNode(1);
+        *fixture.Config.MutableStateStorageBoardConfig() = fixture.Config.GetStateStorageConfig();
+        *fixture.Config.MutableSchemeBoardConfig() = fixture.Config.GetStateStorageConfig();
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        for (ui32 nodeId : {1, 2, 3}) {
+            fixture.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
+        }
+        fixture.Start();
+        const auto replaced = ReplaceStateStorageYaml(fixture, 0, {}, disableDuringMigration);
+        UNIT_ASSERT_C(replaced.GetStatus() == replaced.OK, replaced.DebugString());
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto before = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(before.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(), disableDuringMigration);
+        auto frozenSchemeBoard = before.GetSchemeBoardConfig();
+        UNIT_ASSERT_VALUES_EQUAL(frozenSchemeBoard.RingGroupsSize(), 1);
+        std::unique_ptr<IEventHandle> readWriteStep;
+        unsigned stepCount = 0;
+        const auto forwardSelfHeal = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(nodeId, *ev);
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType &&
+                    ev->Recipient == MakeBlobStorageNodeWardenID(root.NodeId()) &&
+                    ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record.HasReconfigStateStorage()) {
+                ev->Rewrite(NStorage::TEvNodeConfigInvokeOnRoot::EventType, root);
+                if (disableDuringMigration && ++stepCount == 2) {
+                    readWriteStep = std::move(ev);
+                    return false;
+                }
+            }
+            return true;
+        };
+        runtime.FilterFunction = forwardSelfHeal;
+        Y_DEFER { runtime.FilterFunction = {}; };
+        InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest());
+        if (disableDuringMigration) {
+            UNIT_ASSERT(SimUntil(runtime, [&] { return readWriteStep != nullptr; }));
+            frozenSchemeBoard = QueryKeeper(runtime, root).GetQueryConfig().GetConfig().GetSchemeBoardConfig();
+            UNIT_ASSERT_VALUES_EQUAL(frozenSchemeBoard.RingGroupsSize(), 2);
+            UNIT_ASSERT(frozenSchemeBoard.GetRingGroups(1).GetWriteOnly());
+            UNIT_ASSERT(frozenSchemeBoard.GetRingGroups(1).GetNToSelect() == 3);
+            const auto response = ReplaceStateStorageYaml(fixture, 1, {}, false);
+            UNIT_ASSERT_C(response.GetStatus() == response.OK, response.DebugString());
+            if (optOut == ESchemeBoardOptOut::DisableAndReenable) {
+                // A fresh SelfHeal may resume this subsystem. The old plan may not skip phases.
+                const auto enabled = ReplaceStateStorageYaml(fixture, 2, {}, true);
+                UNIT_ASSERT_C(enabled.GetStatus() == enabled.OK, enabled.DebugString());
+            }
+            runtime.Send(readWriteStep.release(), root.NodeId());
+        }
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetStateStorageBoardConfig();
+            // A completed non-Bridge migration stores its single group in Ring.
+            return board.HasRing() && board.GetRing().GetNToSelect() == 3;
+        }));
+        const auto after = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(),
+            optOut == ESchemeBoardOptOut::DisableAndReenable);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), frozenSchemeBoard.SerializeAsString());
+        if (optOut == ESchemeBoardOptOut::DisableAndReenable) {
+            InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest());
+            UNIT_ASSERT(SimUntil(runtime, [&] {
+                const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetSchemeBoardConfig();
+                return board.HasRing() && !board.RingGroupsSize() && !board.GetRing().GetWriteOnly()
+                    && board.GetRing().GetNToSelect() == 3;
+            }));
+        } else {
+            auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
+            const auto response = InvokeKeeper(runtime, root, std::move(query));
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStateStorageConfig().GetSchemeBoardConfig().SerializeAsString(),
+                frozenSchemeBoard.SerializeAsString());
+        }
+    }
+
+    Y_UNIT_TEST(SelfHealHonorsLiveSchemeBoardOptOut) {
+        CheckSelfHealSchemeBoardOptOut(ESchemeBoardOptOut::BeforeMigration);
+    }
+
+    Y_UNIT_TEST(SelfHealMigrationStopsSchemeBoardAfterWriteOnlyCommit) {
+        CheckSelfHealSchemeBoardOptOut(ESchemeBoardOptOut::AfterWriteOnlyCommit);
+    }
+
+    Y_UNIT_TEST(SelfHealMigrationNeedsFreshPlanAfterReenable) {
+        CheckSelfHealSchemeBoardOptOut(ESchemeBoardOptOut::DisableAndReenable);
+    }
+
     enum class EBoardHealAdvance { None, Confirmed, LostReplies };
 
-    void CheckBridgeBoardFullSelfHeal(EBoardHealAdvance advanceCase) {
+    void CheckBridgeBoardFullSelfHeal(EBoardHealAdvance advanceCase, bool migrateSelection = false) {
         TCommitConfirmationFixture fixture(false);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageManagement(false);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageBoardManagement(true);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticSchemeBoardManagement(false);
-        const auto makeConfig = [](auto *config, ui32 nodeId, ui32 actorIdOffset) {
+        const auto makeConfig = [](auto *config, std::initializer_list<ui32> nodes, ui32 actorIdOffset) {
             config->SetSSId(1);
             auto *group = config->MutableRing();
-            group->SetNToSelect(1);
+            group->SetNToSelect(nodes.size());
             group->SetRingGroupActorIdOffset(actorIdOffset);
-            group->AddRing()->AddNode(nodeId);
+            for (ui32 nodeId : nodes) {
+                group->AddRing()->AddNode(nodeId);
+            }
         };
-        makeConfig(fixture.Config.MutableStateStorageConfig(), 1, 7);
-        makeConfig(fixture.Config.MutableStateStorageBoardConfig(), 2, 3);
-        makeConfig(fixture.Config.MutableSchemeBoardConfig(), 3, 5);
+        makeConfig(fixture.Config.MutableStateStorageConfig(), {1}, 7);
+        // For a policy-only migration Board already occupies all three recommended rings.
+        if (migrateSelection) {
+            makeConfig(fixture.Config.MutableStateStorageBoardConfig(), {1, 2, 3}, 3);
+        } else {
+            makeConfig(fixture.Config.MutableStateStorageBoardConfig(), {2}, 3);
+        }
+        makeConfig(fixture.Config.MutableSchemeBoardConfig(), {3}, 5);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
         const auto beforeConversion = fixture.Config;
         auto& runtime = fixture.Runtime;
@@ -9604,6 +9963,13 @@ selector_config: []
                     UNIT_ASSERT_C(!config.HasStateStorageConfig(), config.DebugString());
                     UNIT_ASSERT_C(!config.HasSchemeBoardConfig(), config.DebugString());
                     UNIT_ASSERT_C(config.HasStateStorageBoardConfig(), config.DebugString());
+                    if (migrateSelection && reconfigurationRequests.empty()) {
+                        const auto& board = config.GetStateStorageBoardConfig();
+                        UNIT_ASSERT_VALUES_EQUAL(board.RingGroupsSize(), 2);
+                        UNIT_ASSERT(!board.GetRingGroups(0).GetUseRingIndexForNodeSelection());
+                        UNIT_ASSERT(board.GetRingGroups(1).GetUseRingIndexForNodeSelection());
+                        UNIT_ASSERT(board.GetRingGroups(1).GetWriteOnly());
+                    }
                     reconfigurationRequests.push_back(runtime.GetClock());
                 }
             }
@@ -9628,27 +9994,22 @@ selector_config: []
             }
             return true;
         };
+        auto request = MakeThreeNodeStateStorageSelfHealRequest();
         runtime.Start();
         for (ui32 nodeId : {1, 2, 3}) {
             fixture.Keepers.push_back(RegisterKeeper(runtime, fixture.Config, nodeId, fixture.State, {}, &bridge, &policy));
+        }
+        if (migrateSelection) {
+            request->Record.MutableSelfHealNodesStateUpdate()->SetPileupReplicas(false);
+            UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
+                AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
+            }));
         }
         UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
         if (loseAdvanceReplies) {
             CheckStaysConverged(runtime, fixture.Keepers);
         }
         edge = runtime.AllocateEdgeActor(1);
-        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto *command = request->Record.MutableSelfHealNodesStateUpdate();
-        command->SetEnableSelfHealStateStorage(true);
-        command->SetWaitForConfigStep(1);
-        command->SetPileupReplicas(true);
-        command->SetOverrideRingsCount(3);
-        command->SetOverrideReplicasInRingCount(1);
-        for (ui32 nodeId : {1, 2, 3}) {
-            auto *nodeState = command->AddNodesState();
-            nodeState->SetNodeId(nodeId);
-            nodeState->SetState(0);
-        }
         runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
         if (advanceCase != EBoardHealAdvance::None) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return releaseCommit.has_value(); }));
@@ -9682,11 +10043,27 @@ selector_config: []
         UNIT_ASSERT(!committed.GetStateStorageBoardConfig().HasRing());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetStateStorageBoardConfig().RingGroupsSize(), 1);
         const auto& boardGroup = committed.GetStateStorageBoardConfig().GetRingGroups(0);
+        UNIT_ASSERT_VALUES_EQUAL(boardGroup.GetUseRingIndexForNodeSelection(), migrateSelection);
         UNIT_ASSERT_VALUES_EQUAL(boardGroup.GetNToSelect(), 3);
         UNIT_ASSERT_VALUES_EQUAL(boardGroup.RingSize(), 3);
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&boardGroup,
             &NKikimrConfig::TStateStorageConfig::TRing::GetBridgePileId), TBridgePileId::FromPileIndex(0));
         CheckDurableConfigConverges(fixture, committed);
+        if (migrateSelection) {
+            UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
+                AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(false);
+            }));
+            auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
+            const auto response = InvokeKeeper(runtime, fixture.Keepers.front(), std::move(query));
+            const auto& recommended = response->Get()->Record.GetStateStorageConfig().GetStateStorageBoardConfig();
+            UNIT_ASSERT_VALUES_EQUAL(recommended.RingGroupsSize(), 1);
+            UNIT_ASSERT(recommended.GetRingGroups(0).GetUseRingIndexForNodeSelection());
+        }
+    }
+
+    Y_UNIT_TEST(SelfHealMigratesHealthyBoardToRingIndexSelection) {
+        CheckBridgeBoardFullSelfHeal(EBoardHealAdvance::None, true);
     }
 
     Y_UNIT_TEST(BridgeBoardFullSelfHealLeavesDisabledSubsystemsUnchanged) {
@@ -9988,6 +10365,32 @@ selector_config: []
         fixture.CheckNoReplacementFor(TDuration::Seconds(31));
         fixture.ReleaseDisableCommit();
         fixture.CheckReplacement(3, fixture.Runtime.GetClock());
+    }
+
+    Y_UNIT_TEST(SelfHealReassignmentHonorsNarrowedAllowedNodes) {
+        TSelfHealReassignFixture fixture;
+        fixture.StartSelfHeal();
+        const auto root = fixture.Keepers.front();
+        const auto replaceClient = fixture.Runtime.AllocateEdgeActor(1);
+        auto replace = fixture.MakeReplaceRequest();
+        auto yaml = YAML::Load(replace->Record.GetReplaceStorageConfig().GetYAML());
+        yaml["config"]["self_management_config"]["state_storage_self_heal_allowed_nodes"] = std::vector<ui32>{1, 2, 5};
+        replace->Record.MutableReplaceStorageConfig()->SetYAML(YAML::Dump(yaml));
+        fixture.InjectFault = [&](ui32 nodeId, auto& ev) {
+            return !ReplyToReplaceController(fixture.Runtime, nodeId, *ev, replaceClient);
+        };
+        fixture.Runtime.Send(new IEventHandle(root, replaceClient, replace.release()), 1);
+        fixture.ReleaseDisableCommit();
+        const auto result = fixture.WaitForReply(replaceClient);
+        UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] { return fixture.SelfHealReplies.size() == 2; }));
+        const auto& completion = fixture.SelfHealReplies.back();
+        UNIT_ASSERT_C(completion.GetStatus() == completion.ERROR, completion.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(completion.GetErrorReason(), "fresh State Storage self-heal plan");
+        const auto committed = QueryKeeper(fixture.Runtime, root).GetQueryConfig().GetConfig();
+        const auto& ring = committed.GetStateStorageConfig().GetRing().GetRing(2);
+        UNIT_ASSERT(ring.GetIsDisabled());
+        UNIT_ASSERT_VALUES_EQUAL(ring.GetNode(0), 3);
     }
 
     Y_UNIT_TEST(SelfHealResumesDisableRingAfterAdvanceGeneration) {
@@ -13323,6 +13726,13 @@ Y_UNIT_TEST_SUITE(TDeriveStorageConfigCleanupTest) {
                         : domains->MutableExplicitSchemeBoardConfig();
                     target->CopyFrom(proposed);
                 } else {
+                    // Earlier subsystems have valid overrides, so the shared declaration reaches the one under test.
+                    if (entity >= 1) {
+                        domains->MutableExplicitStateStorageConfig()->CopyFrom(*current);
+                    }
+                    if (entity >= 2) {
+                        domains->MutableExplicitStateStorageBoardConfig()->CopyFrom(*current);
+                    }
                     domains->AddStateStorage()->CopyFrom(proposed);
                 }
                 TString error;

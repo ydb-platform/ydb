@@ -68,7 +68,17 @@ namespace NKikimr::NStorage {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasProposedStorageConfig() && !record.HasAcceptedBallot();
+    }
+
+    inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
+    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config);
 
 } // NKikimr::NStorage
 
@@ -409,6 +419,11 @@ namespace NKikimr::NStorage {
         std::set<std::tuple<ui32, ui64>> AddedNodesScatterTasks;
 
         std::optional<TActorId> StateStorageSelfHealActor;
+        struct {
+            bool StateStorage = true;
+            bool StateStorageBoard = true;
+            bool SchemeBoard = true;
+        } StateStorageSelfHealPermissions;
         bool IsCurrentStateStorageSelfHealActor(TActorId actorId) const;
         class TStateStorageSelfHealRefreshActor;
         std::optional<TActorId> StateStorageSelfHealRefreshActor;
@@ -784,6 +799,7 @@ namespace NKikimr::NStorage {
             TActorId Sender;
             TActorId SessionId;
             ui64 Cookie;
+            bool LocalStateStorageSelfHealStep = false;
             TStorageConfigPtr SelfHealCommitToConfirm = {};
             std::optional<TStorageConfigMeta> ObservedNewerCommit = {};
             bool FullCommitConfirmationNeeded = false;

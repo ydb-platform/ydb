@@ -260,7 +260,7 @@ void InitViewerNbsDiscoveryJsonHandler(TJsonHandlers& jsonHandlers) {
 }
 
 void InitViewerClusterJsonHandler(TJsonHandlers& handlers) {
-    handlers.AddHandler("/viewer/cluster", new THttpHandler<TJsonCluster>(TJsonCluster::GetSwagger()), 11);
+    handlers.AddHandler("/viewer/cluster", new THttpHandler<TJsonCluster>(TJsonCluster::GetSwagger()), 12);
 }
 
 void InitViewerLabeledCountersJsonHandler(TJsonHandlers &handlers) {

@@ -126,6 +126,7 @@
 #include <ydb/services/bridge/grpc_service.h>
 #include <ydb/services/cms/grpc_service.h>
 #include <ydb/services/config/grpc_service.h>
+#include <ydb/services/database_management/grpc_service.h>
 #include <ydb/services/dynamic_config/grpc_service.h>
 #include <ydb/services/datastreams/grpc_service.h>
 #include <ydb/services/discovery/grpc_service.h>
@@ -933,6 +934,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["cms"] = &hasCms;
         TServiceCfg hasMaintenance = services.empty();
         names["maintenance"] = &hasMaintenance;
+        TServiceCfg hasDatabaseManagement = false;
+        names["database_management"] = &hasDatabaseManagement;
         TServiceCfg hasKesus = services.empty();
         names["locking"] = names["kesus"] = &hasKesus;
         TServiceCfg hasMonitoring = services.empty();
@@ -1239,6 +1242,11 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasMaintenance) {
             server.AddService(new NGRpcService::TGRpcMaintenanceService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasMaintenance.IsRlAllowed()));
+        }
+
+        if (hasDatabaseManagement) {
+            server.AddService(new NGRpcService::TGRpcDatabaseManagementService(ActorSystem.Get(), Counters,
+                grpcRequestProxies[0], hasDatabaseManagement.IsRlAllowed()));
         }
 
         if (hasDiscovery) {
@@ -1928,11 +1936,10 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
 
-    if (LogSettings->Format == NLog::TSettings::JSON_FORMAT) {
-        TString fullHostName = HostName();
-        size_t firstDot = fullHostName.find_first_of('.');
-        LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
-    }
+    // Configure short host name in all log formats
+    TString fullHostName = HostName();
+    size_t firstDot = fullHostName.find_first_of('.');
+    LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)

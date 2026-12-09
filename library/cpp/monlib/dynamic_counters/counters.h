@@ -6,10 +6,12 @@
 
 #include <util/generic/cast.h>
 #include <util/generic/map.h>
+#include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
 #include <util/string/cast.h>
 #include <util/system/rwlock.h>
 
+#include <atomic>
 #include <functional>
 
 namespace NMonitoring {
@@ -104,13 +106,20 @@ namespace NMonitoring {
             MemOnly_ = memOnly;
         }
 
+        struct TLazyRateTag {};
+        TCounterForPtr(TLazyRateTag, EVisibility vis, bool memOnly)
+            : TCounterForPtr(true, vis, memOnly)
+        {
+            StartTimeState_.store(Idle, std::memory_order_relaxed);
+        }
+
         TCounterForPtr(const TCounterForPtr&) = delete;
         TCounterForPtr& operator=(const TCounterForPtr& other) = delete;
 
         void Accept(
             const TString& labelName, const TString& labelValue,
             ICountableConsumer& consumer) const override {
-            if (IsVisible(Visibility(), consumer.Visibility())) {
+            if (!IsIdleLazy() && IsVisible(Visibility(), consumer.Visibility())) {
                 consumer.OnCounter(labelName, labelValue, this);
             }
         }
@@ -119,22 +128,73 @@ namespace NMonitoring {
             return Visibility_;
         }
 
-        using TDeprecatedCounter::operator++;
+        bool IsLazy() const noexcept {
+            return StartTimeState_.load(std::memory_order_relaxed) != Inherit;
+        }
+
+        bool IsIdleLazy() const noexcept {
+            return StartTimeState_.load(std::memory_order_acquire) == Idle;
+        }
+
+        TMaybe<ui32> StartTimeSeconds() const noexcept {
+            const i64 state = StartTimeState_.load(std::memory_order_acquire);
+            if (state < 0) {
+                return Nothing();
+            }
+            return static_cast<ui32>(state);
+        }
+
+        TValueBase Add(TValueBase delta) { return AddWithStart(delta, Nothing()); }
+        TValueBase Add(TValueBase delta, ui32 start) { return AddWithStart(delta, start); }
+        TValueBase Inc() { return Add(1); }
+        void operator++() { Inc(); }
+        void operator++(int) { Inc(); }
+        void operator+=(TValueBase delta) { Add(delta); }
+
+        void Set(TValueBase total) {
+            TDeprecatedCounter::Set(total);
+            if (IsLazy()) {
+                StartTimeState_.store(0, std::memory_order_release);
+            }
+        }
+        TValueBase operator=(TValueBase total) {
+            Set(total);
+            return total;
+        }
+        void Restore(TValueBase total) { Set(total); }
+
+        void Reset() {
+            TDeprecatedCounter::Set(0);
+            if (IsLazy()) {
+                StartTimeState_.store(Idle, std::memory_order_release);
+            }
+        }
+
         using TDeprecatedCounter::operator--;
-        using TDeprecatedCounter::operator+=;
         using TDeprecatedCounter::operator-=;
         using TDeprecatedCounter::operator=;
         using TDeprecatedCounter::operator!;
+
+    private:
+        TValueBase AddWithStart(TValueBase delta, TMaybe<ui32> start) {
+            if (delta > 0 && StartTimeState_.load(std::memory_order_relaxed) == Idle) {
+                i64 expected = Idle;
+                const ui32 seconds = start ? *start : static_cast<ui32>(TInstant::Now().Seconds());
+                StartTimeState_.compare_exchange_strong(expected, seconds, std::memory_order_acq_rel, std::memory_order_relaxed);
+            }
+            return TDeprecatedCounter::Add(delta);
+        }
+
+        static constexpr i64 Inherit = -2; // Eager counter uses the stream's start.
+        static constexpr i64 Idle = -1;
+        // Nonnegative values are per-counter starts in seconds. Zero means unknown.
+        std::atomic<i64> StartTimeState_{Inherit};
     };
 
     struct TExpiringCounter: public TCounterForPtr {
         explicit TExpiringCounter(bool derivative = false, EVisibility vis = EVisibility::Public, bool memOnly = false)
             : TCounterForPtr{derivative, vis, memOnly}
         {
-        }
-
-        void Reset() {
-            TDeprecatedCounter::operator=(0);
         }
     };
 
@@ -292,8 +352,8 @@ namespace NMonitoring {
             return items;
         }
 
-        // Get* return an existing entry as is: derivative, visibility, memOnly
-        // and collector apply only on creation.
+        // Get* reject mixed eager/lazy registration. FindCounter retrieves either kind.
+        // Derivative, visibility, memOnly and collector apply only on creation.
         TCounterPtr GetCounter(
             const TString& value,
             bool derivative = false,
@@ -306,6 +366,12 @@ namespace NMonitoring {
             bool derivative = false,
             TCountableBase::EVisibility visibility = TCountableBase::EVisibility::Public,
             bool memOnly = false);
+
+        // Lookup returns the registered handle even while scrapes omit it. Use positive increments for events
+        // and Set/Restore for absolute totals. Raw/base writes bypass start tracking. Serialize Reset or
+        // Restore with writers when a lifetime boundary matters; a scrape reads start and total separately.
+        TCounterPtr GetLazyRate(const TString& sensor, EVisibility visibility = EVisibility::Public, bool memOnly = false);
+        TCounterPtr GetNamedLazyRate(const TString& name, const TString& value, EVisibility visibility = EVisibility::Public, bool memOnly = false);
 
         THistogramPtr GetHistogram(
             const TString& value,

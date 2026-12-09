@@ -27,6 +27,9 @@ SRCS(
     ut_table_decimal_types.cpp
     ut_table_info.cpp
     ut_table_pg_types.cpp
+    ut_tiering_policy.cpp
+    ut_tiering_policy_ranges.cpp
+    ut_tiering_channels.cpp
     ut_commit_redo_limit.cpp
     ut_database_schema_version.cpp
     ut_db_ref_map.cpp

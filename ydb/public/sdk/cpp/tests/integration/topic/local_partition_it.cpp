@@ -310,6 +310,38 @@ TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
     EXPECT_EQ(std::get<TSessionClosedEvent>(*event).GetStatus(), EStatus::CLIENT_CANCELLED);
 }
 
+TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDrainsDuringDriverShutdown)) {
+    class TDrainingExecutor final : public TManagedExecutor {
+    public:
+        TDrainingExecutor()
+            : TManagedExecutor(CreateSyncExecutor())
+        {}
+
+        void Stop() override {
+            RunAllTasks();
+            TManagedExecutor::Stop();
+        }
+    };
+
+    auto responses = std::make_shared<TDrainingExecutor>();
+    std::weak_ptr<TGRpcConnectionsImpl> connections;
+    {
+        TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
+        connections = CreateInternalInterface(driver);
+        TTopicClient client(driver);
+        EXPECT_TRUE(client.CreateWriteSession(CreateWriteSessionSettings(*this))->Close());
+        EXPECT_EQ(responses->GetPlannedCount(), 1u);
+    }
+
+    EXPECT_EQ(responses->GetExecutedCount(), 1u);
+    EXPECT_TRUE(connections.expired());
+    if (auto retained = connections.lock()) {
+        // Keep cleanup off the response callback even if the lookup retained the driver.
+        retained->Stop(false);
+        responses->RunAllTasks();
+    }
+}
+
 TEST_F(LocalPartition, TEST_NAME(DiscoveryHang)) {
     TMockDiscoveryService discovery;
     discovery.SetGoodEndpoints(*this);

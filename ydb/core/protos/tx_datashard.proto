@@ -2341,6 +2341,23 @@ message TEvFilterKMeansRequest {
     // and thus not copied directly but returned to the schemeshard
     optional bool SkipFirstKey = 14;
     optional bool SkipLastKey = 15;
+
+    // Older SchemeShards receive the original complete border rows.
+    optional bool AcceptCompactBorders = 16;
+}
+
+message TKMeansFilterBorder {
+    message TCandidate {
+        optional fixed64 Parent = 1;
+        optional double Distance = 2;
+        optional bool Foreign = 3;
+        optional uint32 PayloadIndex = 4;
+    }
+
+    optional bytes SourceKey = 1;
+    // Serialized value cells without the per-candidate foreign flag.
+    repeated bytes Payloads = 2;
+    repeated TCandidate Candidates = 3;
 }
 
 message TEvFilterKMeansResponse {
@@ -2360,6 +2377,7 @@ message TEvFilterKMeansResponse {
     // First and last key rows if skipped in the scan
     repeated bytes FirstKeyRows = 9;
     repeated bytes LastKeyRows = 10;
+    repeated TKMeansFilterBorder CompactBorders = 11;
 }
 
 enum EFulltextIndexType {

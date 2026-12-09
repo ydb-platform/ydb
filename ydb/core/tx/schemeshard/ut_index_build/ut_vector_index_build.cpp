@@ -574,9 +574,11 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        constexpr ui32 clusters = 128;
-        const TString largePayload(512_KB, 'a');
-        const TString updatedPayload(512_KB, 'b');
+        constexpr ui32 clusters = Prefixed ? 300 : 128;
+        constexpr size_t payloadBytes = 512_KB;
+        static_assert(!Prefixed || clusters * payloadBytes > NActors::EventMaxByteSize);
+        const TString largePayload(payloadBytes, 'a');
+        const TString updatedPayload(payloadBytes, 'b');
         TVector<TString> embeddings(Reserve(clusters));
         TVector<TCell> cells(Reserve(4 * clusters));
         TVector<float> coordinates(clusters);
@@ -641,15 +643,50 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         const ui64 postingId = posting.GetPathDescription().GetSelf().GetPathId();
 
         // The build snapshot is already fixed. Catch-up must replace the payload
-        // in all 128 postings while keeping each upload within the byte limit.
+        // in all postings while keeping each upload within the byte limit.
         const TVector<TCell> updatedCells{TCell::Make(ui32(0)), TCell(updatedPayload)};
         WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
             {1, 4}, TSerializedCellMatrix(updatedCells, 1, 2), true);
 
         bool sawFinalFilter = false;
+        bool restarted = false;
         auto filterRequests = runtime.AddObserver<TEvDataShard::TEvFilterKMeansRequest>([&](const auto& ev) {
-            sawFinalFilter |= ev->Get()->Record.GetOutputName() == postingPath;
+            auto& record = ev->Get()->Record;
+            if (record.GetOutputName() == postingPath) {
+                sawFinalFilter = true;
+                if (restarted) {
+                    // Simulate the legacy response path after restarting the build.
+                    record.ClearAcceptCompactBorders();
+                }
+            }
+        });
+        bool sawCompactWideBorder = false;
+        bool sawLegacyWideBorder = false;
+        auto filterReplies = runtime.AddObserver<TEvDataShard::TEvFilterKMeansResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            for (const auto& border : record.GetCompactBorders()) {
+                const TSerializedCellVec key(border.GetSourceKey());
+                if (key.GetCells().front().AsValue<ui32>() == 0) {
+                    UNIT_ASSERT(!restarted);
+                    UNIT_ASSERT(record.GetFirstKeyRows().empty() && record.GetLastKeyRows().empty());
+                    UNIT_ASSERT_VALUES_EQUAL(border.CandidatesSize(), clusters);
+                    UNIT_ASSERT_VALUES_EQUAL(border.PayloadsSize(), 1);
+                    UNIT_ASSERT_LT(ev->Get()->CalculateSerializedSize(), payloadBytes + 64_KB);
+                    sawCompactWideBorder = true;
+                }
+            }
+            for (const auto& row : record.GetFirstKeyRows()) {
+                const TSerializedCellVec cells(row);
+                if (cells.GetCells().front().AsValue<ui32>() == 0) {
+                    UNIT_ASSERT(restarted);
+                    sawLegacyWideBorder = true;
+                    break;
+                }
+            }
+        });
+        TBlockEvents<TEvIndexBuilder::TEvUploadSampleKResponse> borderUploadReplies(runtime, [&](const auto& ev) {
+            return sawCompactWideBorder && ev->Get()->Record.GetId() == buildId;
         });
         bool sawDelta = false;
         auto deltaRequests = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansRequest>([&](const auto& ev) {
@@ -712,6 +749,13 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             sawDeltaCheckpoint = true;
         });
         scan.Stop().Unblock();
+        if constexpr (Prefixed) {
+            runtime.WaitFor("compact borders uploaded", [&] { return !borderUploadReplies.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(finalParents.size(), clusters);
+            borderUploadReplies.Stop();
+            restarted = true;
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
         env.TestWaitNotification(runtime, buildId);
 
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
@@ -720,6 +764,8 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         UNIT_ASSERT_VALUES_EQUAL(largeRowParents.size(), clusters);
         UNIT_ASSERT_VALUES_EQUAL(domesticParents.size(), withForeign ? 1 : 0);
         UNIT_ASSERT_VALUES_EQUAL(sawFinalFilter, Prefixed);
+        UNIT_ASSERT_VALUES_EQUAL(sawCompactWideBorder, Prefixed);
+        UNIT_ASSERT_VALUES_EQUAL(sawLegacyWideBorder, Prefixed);
         UNIT_ASSERT(sawDelta);
         UNIT_ASSERT(sawDeltaCheckpoint);
         UNIT_ASSERT_VALUES_EQUAL(finalParents.size(), clusters);

@@ -26,6 +26,7 @@
     {% endif %}
 
     * `DEBEZIUM_JSON` — записывать данные в {% if oss == true and backend_name == "YDB" %}[JSON-формате, аналогичном Debezium формату](../../../../concepts/cdc.md#debezium-json-record-structure){% else %}JSON-формате, аналогичном Debezium формату{% endif %}.
+* `ENCODE_JSON_AS_TEXT` — при значении `TRUE` поток передаёт исходный текст каждой колонки типа `Json` в JSON-строке, сохраняя пробелы, экранирование и запись чисел. Документ `null` передаётся строкой `"null"`, а SQL `NULL` — значением `null`. Настройка доступна для форматов `JSON` и `DEBEZIUM_JSON`. По умолчанию выключена. В формате `JSON` записи об изменениях данных с включённой настройкой содержат поле `"jsonAsText":true`.
 * `VIRTUAL_TIMESTAMPS` — включение-выключение {% if oss == true and backend_name == "YDB" %}[виртуальных меток времени](../../../../concepts/cdc.md#virtual-timestamps){% else %}виртуальных меток времени{% endif %}.
 * `USER_SIDS` — включение-выключение выгрузки идентификаторов безопасности [SID](../../../../concepts/cdc.md#record-structure). По умолчанию выключено.
 * `TRACE_IDS` — включение-выключение [идентификатора трассировки OpenTelemetry](../../../../concepts/cdc.md#record-structure). По умолчанию выключено.

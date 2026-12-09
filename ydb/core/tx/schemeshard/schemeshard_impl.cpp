@@ -2388,6 +2388,7 @@ void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) 
         NIceDb::TUpdate<Schema::CdcStream::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStream::UserSIDs>(alterData->UserSIDs),
         NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStream::EncodeJsonAsText>(alterData->EncodeJsonAsText),
         NIceDb::TUpdate<Schema::CdcStream::Compression>(alterData->Compression),
         NIceDb::TUpdate<Schema::CdcStream::CompressionLevel>(alterData->CompressionLevel),
         NIceDb::TUpdate<Schema::CdcStream::PartitioningMode>(alterData->PartitioningMode)
@@ -2420,6 +2421,7 @@ void TSchemeShard::PersistCdcStreamAlterData(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::CdcStreamAlterData::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::UserSIDs>(alterData->UserSIDs),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds),
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::EncodeJsonAsText>(alterData->EncodeJsonAsText),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::Compression>(alterData->Compression),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::CompressionLevel>(alterData->CompressionLevel),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::PartitioningMode>(alterData->PartitioningMode)

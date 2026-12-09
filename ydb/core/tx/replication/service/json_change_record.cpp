@@ -182,11 +182,30 @@ ui64 TChangeRecord::GetTxId() const {
 }
 
 bool TChangeRecord::IsValidJson(TString& error) const {
-    if (JsonParsed) {
-        return true;
+    if (!JsonParsed) {
+        error = JsonError;
+        return false;
     }
-    error = JsonError;
-    return false;
+    if (JsonBody.Has("jsonAsText") && !JsonBody["jsonAsText"].IsBoolean()) {
+        error = "jsonAsText must be a boolean";
+        return false;
+    }
+    if (Schema && JsonBody["jsonAsText"].GetBoolean()) {
+        for (const auto section : {"update", "reset"}) {
+            for (const auto& [column, value] : JsonBody[section].GetMap()) {
+                const auto it = Schema->ValueColumns.find(column);
+                if (it == Schema->ValueColumns.end() || it->second.Type.GetTypeId() != NScheme::NTypeIds::Json || value.IsNull()) {
+                    continue;
+                }
+                const auto& text = value.GetString();
+                if (!value.IsString() || !NFormats::CheckCellValue(TCell(text.data(), text.size()), it->second.Type)) {
+                    error = TStringBuilder() << "invalid text-encoded Json in column " << column;
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 NChangeExchange::IChangeRecord::EKind TChangeRecord::GetKind() const {
@@ -234,12 +253,15 @@ static bool TransformKey(T& to,
     return true;
 }
 
-static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
-        const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
+static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
+        const NJson::TJsonValue& json, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
-    tags.reserve(value.size());
-    cells.reserve(value.size());
+    const auto& value = json[section].GetMap();
+    const auto& ysonValues = json["yson"][section];
+    const bool jsonAsText = json["jsonAsText"].GetBoolean();
+    TVector<NTable::TTag> tags(Reserve(value.size()));
+    TVector<TCell> cells(Reserve(value.size()));
 
     for (const auto& [column, value] : value) {
         auto it = schema->ValueColumns.find(column);
@@ -254,22 +276,15 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
             continue;
         }
 
+        if (jsonAsText && it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
+            const auto& text = value.GetStringSafe();
+            cells.emplace_back(text.data(), text.size());
+            continue;
+        }
+
         if (!NFormats::MakeCell(cells.emplace_back(), value, it->second.Type, pool, error)) {
             return false;
         }
-    }
-
-    return true;
-}
-
-static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
-        const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
-        TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
-{
-    TVector<NTable::TTag> tags;
-    TVector<TCell> cells;
-    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
-        return false;
     }
 
     *to.MutableTags() = {tags.begin(), tags.end()};
@@ -295,10 +310,10 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
     }
 
     if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableUpsert(), JsonBody, "update", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableReset(), JsonBody, "reset", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("erase")) {
         record.MutableErase();

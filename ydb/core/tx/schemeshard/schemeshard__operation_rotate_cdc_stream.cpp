@@ -342,6 +342,15 @@ public:
             }
         }
 
+        if (newStreamDesc.GetEncodeJsonAsText()
+            && newStreamDesc.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatJson
+            && newStreamDesc.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatDebeziumJson)
+        {
+            result->SetError(NKikimrScheme::StatusInvalidParameter,
+                "ENCODE_JSON_AS_TEXT requires JSON or DEBEZIUM_JSON format");
+            return result;
+        }
+
         if (newStreamDesc.GetVirtualTimestamps()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:

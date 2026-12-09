@@ -1945,6 +1945,7 @@ struct Schema : NIceDb::Schema {
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
+        struct EncodeJsonAsText: Column<16, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1962,7 +1963,8 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            PartitioningMode
+            PartitioningMode,
+            EncodeJsonAsText
         >;
     };
 
@@ -1982,6 +1984,7 @@ struct Schema : NIceDb::Schema {
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
+        struct EncodeJsonAsText: Column<16, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1999,7 +2002,8 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            PartitioningMode
+            PartitioningMode,
+            EncodeJsonAsText
         >;
     };
 

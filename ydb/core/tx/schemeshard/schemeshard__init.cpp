@@ -3523,6 +3523,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithState(rowset.GetValue<Schema::CdcStream::State>())
                     .WithUserSIDs(rowset.GetValueOrDefault<Schema::CdcStream::UserSIDs>(false))
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStream::TraceIds>(false))
+                    .WithEncodeJsonAsText(rowset.GetValueOrDefault<Schema::CdcStream::EncodeJsonAsText>(false))
                     .WithCompression(rowset.GetValueOrDefault<Schema::CdcStream::Compression>(NKikimrSchemeOp::ECdcStreamCompressionNone))
                     .WithCompressionLevel(rowset.GetValueOrDefault<Schema::CdcStream::CompressionLevel>(0))
                     .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStream::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));
@@ -3577,6 +3578,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithState(rowset.GetValue<Schema::CdcStreamAlterData::State>())
                     .WithUserSIDs(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::UserSIDs>(false))
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::TraceIds>(false))
+                    .WithEncodeJsonAsText(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::EncodeJsonAsText>(false))
                     .WithCompression(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::Compression>(NKikimrSchemeOp::ECdcStreamCompressionNone))
                     .WithCompressionLevel(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::CompressionLevel>(0))
                     .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));

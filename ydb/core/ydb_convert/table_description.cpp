@@ -2968,6 +2968,7 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_schema_changes(in.GetSchemaChanges());
     out.set_user_sids(in.GetUserSIDs());
     out.set_trace_ids(in.GetTraceIds());
+    out.set_encode_json_as_text(in.GetEncodeJsonAsText());
     out.set_aws_region(in.GetAwsRegion());
 
     switch (in.GetCompression()) {
@@ -3051,6 +3052,7 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     out.SetAwsRegion(in.aws_region());
     out.SetUserSIDs(in.user_sids());
     out.SetTraceIds(in.trace_ids());
+    out.SetEncodeJsonAsText(in.encode_json_as_text());
 
     if (in.has_compression()) {
         const auto& compression = in.compression();

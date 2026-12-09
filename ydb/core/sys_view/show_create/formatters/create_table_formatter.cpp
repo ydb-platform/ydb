@@ -1476,6 +1476,10 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
         Stream << del << "TRACE_IDS = TRUE";
         del = ", ";
     }
+    if (cdcStream.GetEncodeJsonAsText()) {
+        Stream << del << "ENCODE_JSON_AS_TEXT = TRUE";
+        del = ", ";
+    }
 
     if (cdcStream.HasAwsRegion() && !cdcStream.GetAwsRegion().empty()) {
         Stream << del << "AWS_REGION = \'" << cdcStream.GetAwsRegion() << "\'";

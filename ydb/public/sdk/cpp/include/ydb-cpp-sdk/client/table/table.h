@@ -772,6 +772,8 @@ public:
     TChangefeedDescription& WithUserSIDs();
     // Enable TraceIds
     TChangefeedDescription& WithTraceIds();
+    // Encode Json columns as strings containing the original document text.
+    TChangefeedDescription& WithEncodeJsonAsText();
     // Attributes
     TChangefeedDescription& AddAttribute(const std::string& key, const std::string& value);
     TChangefeedDescription& SetAttributes(const std::unordered_map<std::string, std::string>& attrs);
@@ -792,6 +794,7 @@ public:
     bool GetInitialScan() const;
     bool GetUserSIDs() const;
     bool GetTraceIds() const;
+    bool GetEncodeJsonAsText() const;
     const std::unordered_map<std::string, std::string>& GetAttributes() const;
     const std::string& GetAwsRegion() const;
     const TChangefeedCompression& GetCompression() const;
@@ -824,6 +827,7 @@ private:
     bool InitialScan_ = false;
     bool UserSIDs_ = false;
     bool TraceIds_ = false;
+    bool EncodeJsonAsText_ = false;
     std::unordered_map<std::string, std::string> Attributes_;
     std::string AwsRegion_;
     TChangefeedCompression Compression_ = TChangefeedCompressionNone{};

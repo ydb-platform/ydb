@@ -42,6 +42,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
             .WithRetentionPeriod(retentionPeriod)
+            .WithEncodeJsonAsText()
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
         if (enableOmitBackupAttribute) {

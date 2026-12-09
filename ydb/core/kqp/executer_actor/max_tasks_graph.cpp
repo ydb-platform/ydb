@@ -203,6 +203,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     std::vector<bool> fixed(stageCount);
     std::vector<std::optional<size_t>> externalCapacity(stageCount);
     std::vector<std::vector<std::optional<TNodeId>>> pins(stageCount);
+    std::vector<std::optional<TStageIdx>> transformSources(stageCount);
+    std::vector<TStageIdx> transformRoots(stageCount);
+    std::vector<std::vector<TStageIdx>> transformGroups(stageCount);
     for (TStageIdx stage = 0; stage < stageCount; ++stage) {
         const auto& draft = Drafts[stage];
         const auto& meta = draft.Info->Meta;
@@ -215,7 +218,8 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             }
             return edge.HasUnionAll() || edge.HasMerge();
         });
-        const bool hardConstraint = draft.Type == FIXED || gathers || physical.GetIsSinglePartition() ||
+        const bool inputless = physical.InputsSize() == 0 && physical.SourcesSize() == 0;
+        const bool hardConstraint = draft.Type == FIXED || gathers || inputless || physical.GetIsSinglePartition() ||
             physical.GetIsEffectsStage() || meta.IsCsWriteAffinitySink();
         if (!hardConstraint && physical.SourcesSize() == 1 && physical.GetSources(0).HasExternalSource()) {
             externalCapacity[stage] = physical.GetSources(0).GetExternalSource().GetPartitionedTaskParams().size();
@@ -227,6 +231,23 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             }
             std::ranges::sort(pins[stage]);
         }
+        // These transforms pair tasks positionally. Their producer and every
+        // follower must agree on count and placement before a map can join them.
+        auto& transformRoot = transformRoots[stage];
+        transformRoot = stage;
+        if (draft.CopyInput) {
+            const auto source = DraftIds.at(*draft.CopyInput);
+            for (const auto& edge : physical.GetInputs()) {
+                if ((edge.HasStreamLookup() || edge.HasVectorResolve() || edge.HasSequencer()) &&
+                    producer(stage, edge) == source) {
+                    transformSources[stage] = source;
+                    transformRoot = transformRoots[source];
+                    break;
+                }
+            }
+        }
+        transformGroups[transformRoot].push_back(stage);
+
         columnReads[stage] = meta.TasksType == TStageInfoMeta::SCAN_TASKS && meta.ColumnTableInfoPtr != nullptr;
         if (!columnReads[stage] || !physical.GetIsShuffleEliminated() || !meta.Tx.Body->EnableShuffleElimination()) {
             continue;
@@ -269,10 +290,12 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     };
     std::vector<std::optional<TTarget>> targets(stageCount);
     const auto canResize = [&](TStageIdx stage, size_t count) {
-        if (externalCapacity[stage]) {
-            return count <= *externalCapacity[stage] && (count || !*externalCapacity[stage]);
-        }
-        return !fixed[stage] || Drafts[stage].Tasks.size() == count;
+        return std::ranges::all_of(transformGroups[transformRoots[stage]], [&](TStageIdx member) {
+            if (externalCapacity[member]) {
+                return count <= *externalCapacity[member] && (count || !*externalCapacity[member]);
+            }
+            return !fixed[member] || Drafts[member].Tasks.size() == count;
+        });
     };
     const auto mapInput = [&](TStageIdx stage, const TConnection& edge) {
         return edge.HasMap() && !Drafts[stage].Info->Meta.RepartitionedInputs.contains(edge.GetInputIndex());
@@ -290,7 +313,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         return left.Placement == right.Placement || (left.Placement && right.Placement &&
             pins[*left.Placement] == pins[*right.Placement]);
     };
-    const auto placementConflicts = [&](TStageIdx stage, const TTarget& target) {
+    const auto pinConflicts = [&](TStageIdx stage, const TTarget& target) {
         if (pins[stage].empty() || !target.Placement) {
             return false;
         }
@@ -308,12 +331,17 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         }
         return false;
     };
+    const auto placementConflicts = [&](TStageIdx stage, const TTarget& target) {
+        return std::ranges::any_of(transformGroups[transformRoots[stage]], [&](TStageIdx member) {
+            return pinConflicts(member, target);
+        });
+    };
 
     const auto setShuffle = [&](TStageIdx stage, const TConnection& edge, const TTarget& target) {
         const auto source = producer(stage, edge);
         const auto& from = Drafts[source];
         const bool empty = targets[source] ? !targets[source]->Count
-            : from.Tasks.empty() && (fixed[source] || externalCapacity[source] == 0);
+            : from.Tasks.empty() && !canResize(source, 1);
         Y_ENSURE(empty || outputUses[source].at(edge.GetOutputIndex()) == 1,
             "Cannot repartition shared output " << edge.GetOutputIndex() << " of stage " << from.Info->Id.StageId
             << " into stage " << Drafts[stage].Info->Id.StageId);
@@ -390,9 +418,16 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         }
         if (!target.Placement) {
             for (TStageIdx candidate = 0; candidate <= stage; ++candidate) {
-                if (visited[candidate] && !pins[candidate].empty() && pins[candidate].size() == target.Count) {
-                    target.Placement = candidate;
-                    break;
+                if (visited[candidate]) {
+                    for (const auto member : transformGroups[transformRoots[candidate]]) {
+                        if (!pins[member].empty() && pins[member].size() == target.Count) {
+                            target.Placement = member;
+                            break;
+                        }
+                    }
+                    if (target.Placement) {
+                        break;
+                    }
                 }
             }
         }
@@ -413,13 +448,20 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             if (target.Anchor) {
                 meta.MapAlignmentAnchor = Drafts[*target.Anchor].Info->Id;
             }
+            if (const auto source = transformSources[current]; source && !targets[*source]) {
+                pending.push_back(*source);
+            }
 
             for (const auto& edge : physicalStage(current).GetInputs()) {
                 const auto source = producer(current, edge);
                 if (mapInput(current, edge) || isLookupMap(edge)) {
-                    const bool differentScan = columnReads[source] && target.Count &&
-                        (!scans[source] || !target.Anchor || *scans[source] != *scans[*target.Anchor]);
-                    const bool sharedConflict = targets[source] && !compatibleTargets(*targets[source], target);
+                    const auto& members = transformGroups[transformRoots[source]];
+                    const bool differentScan = target.Count && std::ranges::any_of(members, [&](TStageIdx member) {
+                        return columnReads[member] && (!scans[member] || !target.Anchor || *scans[member] != *scans[*target.Anchor]);
+                    });
+                    const bool sharedConflict = std::ranges::any_of(members, [&](TStageIdx member) {
+                        return targets[member] && !compatibleTargets(*targets[member], target);
+                    });
                     const bool incompatible = differentScan || sharedConflict ||
                         !canResize(source, target.Count) || placementConflicts(source, target);
                     if (incompatible) {
@@ -505,20 +547,16 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                 merge(stage, producer(stage, edge));
             }
         }
-        if (Drafts[stage].CopyInput) {
-            const auto source = DraftIds.at(*Drafts[stage].CopyInput);
-            for (const auto& edge : physicalStage(stage).GetInputs()) {
-                if ((edge.HasStreamLookup() || edge.HasVectorResolve() || edge.HasSequencer()) &&
-                    producer(stage, edge) == source) {
-                    merge(stage, source);
-                }
-            }
+        if (const auto source = transformSources[stage]) {
+            merge(stage, *source);
         }
     }
 
     struct TPlacementGroup {
         std::optional<size_t> Count;
         bool Fixed = false;
+        bool Aligned = false;
+        bool HasHardConstraint = false;
     };
     std::vector<TPlacementGroup> groups(stageCount);
     for (TStageIdx stage = 0; stage < stageCount; ++stage) {
@@ -528,7 +566,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             Y_ENSURE(!group.Count || *group.Count == count, "Incompatible map task counts at stage " << Drafts[stage].Info->Id.StageId);
             group.Count = count;
         }
-        group.Fixed |= Drafts[stage].Type == FIXED || (targets[stage] && fixed[stage]);
+        group.Fixed |= Drafts[stage].Type == FIXED;
+        group.Aligned |= targets[stage].has_value();
+        group.HasHardConstraint |= fixed[stage];
     }
 
     DeferGroups = false;
@@ -541,7 +581,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         Y_ENSURE(canResize(stage, count), "Cannot resize fixed stage " << draft.Info->Id.StageId);
 
         // Align slot order across independently counted branches before adding their pins.
-        if (targets[stage] && !pins[stage].empty()) {
+        if (group.Aligned && !pins[stage].empty()) {
             std::ranges::stable_sort(draft.Tasks, {}, [](const auto& task) { return task.second; });
         }
         const auto node = draft.Tasks.empty() ? std::nullopt : draft.Tasks.front().second;
@@ -554,7 +594,8 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         }
 
         if (root == stage) {
-            AddStage(*draft.Info, group.Fixed ? FIXED : ANY, draft.Inputs);
+            const bool fixedCount = group.Fixed || (group.Aligned && group.HasHardConstraint);
+            AddStage(*draft.Info, fixedCount ? FIXED : ANY, draft.Inputs);
         } else {
             AddStage(*draft.Info, COPY, draft.Inputs, Drafts[root].Info->Id);
         }

@@ -15,6 +15,7 @@ PEERDIR(
     ydb/library/yverify_stream
     ydb/public/api/protos
     yql/essentials/minikql/computation
+    yql/essentials/providers/common/structured_token
     yql/essentials/public/types
 )
 

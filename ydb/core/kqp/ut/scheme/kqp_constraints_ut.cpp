@@ -3121,6 +3121,46 @@ Y_UNIT_TEST_SUITE(KqpConstraints) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(AlterColumnDropDefaultAndNotNull, DropDefaultFirst) {
+        TConstraintsFixture fixture;
+        fixture.Exec("CREATE TABLE TestTable (id Uint64 NOT NULL, value Int32 NOT NULL DEFAULT 5, PRIMARY KEY (id));");
+        fixture.Exec(DropDefaultFirst
+            ? "ALTER TABLE TestTable ALTER COLUMN value DROP DEFAULT, ALTER COLUMN value DROP NOT NULL;"
+            : "ALTER TABLE TestTable ALTER COLUMN value DROP NOT NULL, ALTER COLUMN value DROP DEFAULT;");
+        fixture.CheckNoDefault("/Root/TestTable", {"value"});
+
+        fixture.Exec("INSERT INTO TestTable (id) VALUES (1u);");
+        fixture.Exec("INSERT INTO TestTable (id, value) VALUES (2u, NULL);");
+        fixture.Check("SELECT id, value FROM TestTable ORDER BY id;", "[[1u;#];[2u;#]]");
+    }
+
+    Y_UNIT_TEST(TableServiceAlterSequenceDefaultAndNullability) {
+        TConstraintsFixture fixture;
+        fixture.Exec("CREATE TABLE TestTable (k Serial, seq_first Int64 NOT NULL, null_first Int64 NOT NULL, "
+                     "both Int64 NOT NULL, PRIMARY KEY (k));");
+        Ydb::Table::AlterTableRequest request;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            path: "/Root/TestTable"
+            alter_columns { name: "seq_first" from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+            alter_columns { name: "seq_first" not_null: false }
+            alter_columns { name: "null_first" not_null: false }
+            alter_columns { name: "null_first" from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+            alter_columns { name: "both" not_null: false from_sequence { name: "/Root/TestTable/_serial_column_k" } }
+        )", &request));
+        const auto result = fixture.TableRpc<Ydb::Table::AlterTableResponse>(std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::SUCCESS, result.DebugString());
+
+        const auto describe = fixture.Kikimr.GetTestClient().Ls("/Root/TestTable");
+        const auto& table = describe->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 4);
+        for (const auto& column : table.GetColumns()) {
+            if (column.GetName() != "k") {
+                UNIT_ASSERT_C(!column.GetNotNull(), column.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/Root/TestTable/_serial_column_k");
+            }
+        }
+    }
+
     Y_UNIT_TEST(AlterTableSetDefaultNull) {
         NKikimrConfig::TAppConfig appConfig;
 

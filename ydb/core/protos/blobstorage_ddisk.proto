@@ -11,6 +11,8 @@ message TReplyStatus {
         OK = 1;
 
         // Generic unrecoverable I/O error (e.g. EIO on a write, or an unexpected io_uring failure).
+        // A WritePersistentBuffers destination also gets it when its write wasn't delivered, or when
+        // the Interconnect session with its node ended and the outcome is unknown.
         ERROR = 2;
 
         // The connecting tablet's generation is lower than the maximum generation DDisk has seen for

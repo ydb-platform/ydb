@@ -502,8 +502,10 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
             const auto& tableData = tablesData->ExistingTable(cluster, table);
             YQL_ENSURE(tableData.Metadata);
 
-            bool needMainTableRead = bool(tableOp & KikimrReadOps());
-            if (!needMainTableRead && tableOp != TYdbOperation::Replace && !write.ReturningColumns().Empty()) {
+            const bool hasReturning = !write.ReturningColumns().Empty();
+            bool needMainTableRead = bool(tableOp & KikimrReadOps())
+                || (hasReturning && tableOp != TYdbOperation::Replace && tableOp != TYdbOperation::Upsert);
+            if (hasReturning && tableOp == TYdbOperation::Upsert) {
                 auto inputColumnsSetting = GetSetting(write.Settings().Ref(), "input_columns");
                 YQL_ENSURE(inputColumnsSetting);
                 auto inputColumns = TCoNameValueTuple(inputColumnsSetting).Value().Cast<TCoAtomList>();

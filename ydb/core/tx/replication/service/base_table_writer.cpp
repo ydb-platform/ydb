@@ -617,9 +617,7 @@ class TLocalTableWriter
 
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records;
         if (IndexBuild) {
-            for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
-                RewritePendingTxIds(assignment);
-            }
+            RewritePendingTxIds(ev->Get()->Record);
             if (PendingTxId.empty()) {
                 // Replies can cross in flight at C. Preserve topic order by
                 // draining the batch only after both scopes have answered.
@@ -639,8 +637,8 @@ class TLocalTableWriter
         if (ev->Get()->Record.VersionTxIdsSize() && ev->Get()->Record.GetVersionTxIds(0).HasBegin()) {
             for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
                 TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
-                RewritePendingTxIds(kv);
             }
+            RewritePendingTxIds(ev->Get()->Record);
 
             for (auto it = BlockedRecords.begin();
                 it != BlockedRecords.end()
@@ -720,14 +718,20 @@ class TLocalTableWriter
         }
     }
 
-    void RewritePendingTxIds(const NKikimrReplication::TEvTxIdResult::TVersionTxId& assignment) {
-        const auto begin = TRowVersion::FromProto(assignment.GetBegin());
-        const auto end = TRowVersion::FromProto(assignment.GetVersion());
+    void RewritePendingTxIds(const NKikimrReplication::TEvTxIdResult& result) {
+        TMap<TRowVersion, const NKikimrReplication::TEvTxIdResult::TVersionTxId*> endToAssignment;
+        for (const auto& assignment : result.GetVersionTxIds()) {
+            endToAssignment.emplace(TRowVersion::FromProto(assignment.GetVersion()), &assignment);
+        }
+
         for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
             auto& record = PendingRecords.at(*it);
             const auto version = TRowVersion(record->GetStep(), record->GetTxId());
-            if (begin <= version && version < end) {
-                record->RewriteTxId(assignment.GetTxId());
+            const auto assignment = endToAssignment.upper_bound(version);
+            if (assignment != endToAssignment.end()
+                && TRowVersion::FromProto(assignment->second->GetBegin()) <= version)
+            {
+                record->RewriteTxId(assignment->second->GetTxId());
                 BlockedRecords.insert(*it);
                 it = PendingTxId.erase(it);
             } else {

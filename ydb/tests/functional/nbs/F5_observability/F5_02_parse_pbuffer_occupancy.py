@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 from ydb.tests.functional.nbs.lib.fixtures.base import NbsCase
-from ydb.tests.functional.nbs.lib.fixtures.mon import parse_pbuffer_occupancy
 
 
 class TestF5_02ParsePbufferOccupancy(NbsCase):
@@ -8,15 +7,21 @@ class TestF5_02ParsePbufferOccupancy(NbsCase):
 
     def test_parse_pbuffer_occupancy(self):
         disk = self.make_disk()
-        self.write_blocks(disk, 0, self.generate_random_data(4096))
 
         listing = self.fetch_partition_dbg_page(disk.tablet_id)
         indexes = self.parse_dbg_indexes(listing)
         pb_ids = self.collect_pbuffer_service_ids(disk.tablet_id, indexes[: min(3, len(indexes))])
         assert pb_ids, 'expected PBuffer service ids on DBG pages'
 
-        html = self.fetch_pbuffer_page(pb_ids)
-        snapshot = parse_pbuffer_occupancy(html)
-        assert disk.tablet_id in html or disk.tablet_id in snapshot['tablet_ids'], (
-            'expected tablet {} on PBuffer mon; html={}'.format(disk.tablet_id, html[:2000])
-        )
+        payload = self.generate_random_data(disk.block_size)
+
+        def write_and_check_occupancy():
+            # Background cleanup can erase LSNs between probes.
+            self.write_blocks(disk, 0, payload)
+            tablets = self.fetch_pbuffer_tablets(pb_ids, disk.tablet_id)
+            assert any(row['tabletId'] == str(disk.tablet_id) and int(row['lsnsCount']) > 0 for row in tablets), (
+                f'expected tablet {disk.tablet_id} LSNs on PBuffers; tablets={tablets}'
+            )
+            return True
+
+        self.wait_until(write_and_check_occupancy, timeout_seconds=30, description='PBuffer tablet LSN presence')

@@ -40,7 +40,6 @@ public:
     std::string GetDatabase() const override { return Database; }
     std::shared_ptr<ICredentialsProviderFactory> GetCredentialsProviderFactory() const override { return CredentialsProviderFactory; }
     EDiscoveryMode GetDiscoveryMode() const override { return DiscoveryMode; }
-    TDuration GetDiscoveryLongPollTimeout() const override { return DiscoveryLongPollTimeout; }
     size_t GetMaxQueuedRequests() const override { return MaxQueuedRequests; }
     TTcpKeepAliveSettings GetTcpKeepAliveSettings() const override { return TcpKeepAliveSettings; }
     bool GetTcpNoDelay() const override { return TcpNoDelay; }
@@ -51,6 +50,7 @@ public:
     std::string GetGRpcLoadBalancingPolicy() const override { return GRpcLoadBalancingPolicy; }
     EGrpcCompressionAlgorithm GetGRpcCompressionAlgorithm() const override { return GRpcCompressionAlgorithm; }
     TDuration GetSocketIdleTimeout() const override { return SocketIdleTimeout; }
+    TDuration GetGrpcChannelCloseTimeout() const override { return GrpcChannelCloseTimeout; }
     uint64_t GetMemoryQuota() const override { return MemoryQuota; }
     uint64_t GetMaxInboundMessageSize() const override { return MaxInboundMessageSize; }
     uint64_t GetMaxOutboundMessageSize() const override { return MaxOutboundMessageSize; }
@@ -70,7 +70,6 @@ public:
     std::string Database;
     std::shared_ptr<ICredentialsProviderFactory> CredentialsProviderFactory = CreateInsecureCredentialsProviderFactory();
     EDiscoveryMode DiscoveryMode = EDiscoveryMode::Sync;
-    TDuration DiscoveryLongPollTimeout = ENDPOINT_UPDATE_PERIOD;
     size_t MaxQueuedRequests = 100;
     NYdbGrpc::TTcpKeepAliveSettings TcpKeepAliveSettings =
         {
@@ -87,6 +86,7 @@ public:
     std::string GRpcLoadBalancingPolicy = "round_robin";
     EGrpcCompressionAlgorithm GRpcCompressionAlgorithm = EGrpcCompressionAlgorithm::None;
     TDuration SocketIdleTimeout = TDuration::Minutes(6);
+    TDuration GrpcChannelCloseTimeout = TDuration::Max();
     uint64_t MemoryQuota = 0;
     uint64_t MaxInboundMessageSize = 0;
     uint64_t MaxOutboundMessageSize = 0;
@@ -173,11 +173,6 @@ TDriverConfig& TDriverConfig::SetDiscoveryMode(EDiscoveryMode discoveryMode) {
     return *this;
 }
 
-TDriverConfig& TDriverConfig::SetDiscoveryLongPolling(bool enabled, TDuration timeout) {
-    Impl_->DiscoveryLongPollTimeout = enabled ? timeout : TDuration::Zero();
-    return *this;
-}
-
 TDriverConfig& TDriverConfig::SetMaxQueuedRequests(size_t sz) {
     Impl_->MaxQueuedRequests = sz;
     return *this;
@@ -237,6 +232,11 @@ TDriverConfig& TDriverConfig::SetGRpcCompressionAlgorithm(EGrpcCompressionAlgori
 
 TDriverConfig& TDriverConfig::SetSocketIdleTimeout(TDuration timeout) {
     Impl_->SocketIdleTimeout = timeout;
+    return *this;
+}
+
+TDriverConfig& TDriverConfig::SetGrpcChannelCloseTimeout(TDuration timeout) {
+    Impl_->GrpcChannelCloseTimeout = timeout;
     return *this;
 }
 
@@ -393,7 +393,6 @@ TDriverConfig TDriver::GetConfig() const {
     config.SetCredentialsProviderFactory(Impl_->DefaultCredentialsProviderFactory_);
     config.SetDatabase(Impl_->DefaultDatabase_);
     config.SetDiscoveryMode(Impl_->DefaultDiscoveryMode_);
-    config.SetDiscoveryLongPolling(Impl_->DiscoveryLongPollTimeout_ != TDuration::Zero(), Impl_->DiscoveryLongPollTimeout_);
     config.SetMaxQueuedRequests(Impl_->MaxQueuedRequests_);
     config.SetGrpcMemoryQuota(Impl_->MemoryQuota_);
     config.SetTcpKeepAliveSettings(
@@ -410,6 +409,7 @@ TDriverConfig TDriver::GetConfig() const {
     config.SetGRpcLoadBalancingPolicy(Impl_->GRpcLoadBalancingPolicy_);
     config.SetGRpcCompressionAlgorithm(Impl_->GRpcCompressionAlgorithm_);
     config.SetSocketIdleTimeout(std::chrono::duration_cast<std::chrono::microseconds>(Impl_->SocketIdleTimeout_));
+    config.SetGrpcChannelCloseTimeout(Impl_->GrpcChannelCloseTimeout_);
     config.SetMaxInboundMessageSize(Impl_->MaxInboundMessageSize_);
     config.SetMaxOutboundMessageSize(Impl_->MaxOutboundMessageSize_);
     config.SetMaxMessageSize(Impl_->MaxMessageSize_);

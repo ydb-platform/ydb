@@ -12,32 +12,50 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx) {
-    auto& record = ev->Get()->Record;
+    const auto& record = ev->Get()->Record;
     ui64 txId = record.GetTxId();
     const auto& scanId = record.GetScanId();
-    const auto& snapshot = record.GetSnapshot();
-
-    NOlap::TSnapshot readVersion(snapshot.GetStep(), snapshot.GetTxId());
-    NOlap::TSnapshot maxReadVersion = GetMaxReadVersion();
+    const auto pathId = TSchemeShardLocalPathId::FromProto(record);
+    const auto& kqpSnapshot = record.GetSnapshot();
+    const NOlap::TSnapshot requestedSnapshot(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
+    const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
+    auto readVersion = requestedSnapshot;
+    if (const auto copySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
+        // Every backup scan of the copy must see the snapshot at which it was created.
+        readVersion = *copySnapshot;
+    } else if (requestedSnapshot.IsZero()) {
+        // Backup tests skip the read-only copy used by normal exports and send a snapshotless scan to the writable table.
+        readVersion = maxReadVersion;
+    }
+    if (!readVersion.Valid()) {
+        NOlap::NReader::SendScanError(
+            TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "invalid scan snapshot", readVersion.DebugString(), ctx);
+        return;
+    }
 
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},
         {"scanId", scanId},
+        {"requested", requestedSnapshot},
         {"version", readVersion},
         {"readable", maxReadVersion},
         {"tabletID", TabletID()});
 
-    if (!ScanGate.PassReadableSnapshot(ev, readVersion, maxReadVersion)) {
-        WaitPlanStep(readVersion.GetPlanStep());
+    // A copy has frozen data, but its path may be dropped by the requested snapshot.
+    const auto& requiredSnapshot = std::max(requestedSnapshot, readVersion);
+    if (!ScanGate.PassReadableSnapshot(ev, requiredSnapshot, maxReadVersion)) {
+        WaitPlanStep(requiredSnapshot.GetPlanStep());
         return;
     }
 
-    auto targetConclusion = NOlap::NReader::BuildScanTarget(*this, record);
+    auto targetConclusion = NOlap::NReader::BuildScanTarget(*this, record, readVersion);
     if (targetConclusion.IsFail()) {
         NOlap::NReader::SendScanError(TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "cannot build scan target",
             targetConclusion.GetErrorMessage(), ctx);
@@ -48,6 +66,7 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         return;
     }
 
+    SnapshotOrdering.OnScanAdmitted(readVersion);
     ScanTxInFlight.insert({ txId, TAppData::TimeProvider->Now() });
     Counters.GetTabletCounters()->SetCounter(COUNTER_SCAN_IN_FLY, ScanTxInFlight.size());
     Execute(new NOlap::NReader::TTxScan(this, ev, std::move(target)), ctx);
@@ -55,8 +74,11 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
 
 void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActorContext& ctx) {
     const auto& request = *ev->Get();
-    const NOlap::TSnapshot readSnapshot =
-        TablesManager.ResolveReadSnapshot(request.GetPathId().GetSchemeShardLocalPathId(), request.GetSnapshot());
+    const auto& readSnapshot = request.GetSnapshot();
+    if (!ScanGate.PassReadableSnapshot(ev, readSnapshot, SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+        WaitPlanStep(readSnapshot.GetPlanStep());
+        return;
+    }
     NOlap::NReader::TScanTarget target{ readSnapshot,
         TablesManager.BuildTableMetadataAccessor(
             "internal_request", request.GetPathId().GetInternalPathId(), request.GetPathId().GetSchemeShardLocalPathId(), readSnapshot),
@@ -64,6 +86,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActo
     if (!ScanGate.PassLoadedPortions(ev, target)) {
         return;
     }
+    SnapshotOrdering.OnScanAdmitted(readSnapshot);
     Execute(new NOlap::NReader::TTxInternalScan(this, ev, std::move(target)), ctx);
 }
 

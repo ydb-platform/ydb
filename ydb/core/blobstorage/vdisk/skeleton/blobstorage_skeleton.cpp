@@ -606,7 +606,7 @@ namespace NKikimr {
         }
 
         template <typename TLoggedRec, typename TResult>
-        std::pair<std::unique_ptr<NPDisk::TEvLog>, NWilson::TTraceId> CreatePutLogEvent(const TActorContext &ctx, TStringBuf evPrefix,
+        NPDisk::TEvMultiLog::TItem CreatePutLogEvent(const TActorContext &ctx, TStringBuf evPrefix,
                 NActors::TActorId sender, ui64 cookie, NLWTrace::TOrbit &&orbit, NKikimrBlobStorage::EPutHandleClass handleClass,
                 TVPutInfo &info, TResult result)
         {
@@ -642,7 +642,7 @@ namespace NKikimr {
 
             bool confirmSyncLogAlso = static_cast<bool>(syncLogMsg);
             const ui64 partBytes = buffer.GetSize();
-            auto loggedRec = new TLoggedRec(seg, confirmSyncLogAlso, id, ingress,
+            TLoggedRec* loggedRec = new TLoggedRec(seg, confirmSyncLogAlso, id, ingress,
                 std::move(buffer), info.Checksum, std::move(result), sender, cookie, std::move(info.TraceId), handleClass,
                 SelfVDiskId, Config, VCtx);
             loggedRec->FreshAdmission = TakeFreshAdmission(FreshAdmissionForPut(partBytes));
@@ -653,7 +653,7 @@ namespace NKikimr {
                     seg, loggedRecCookie, std::move(syncLogMsg), nullptr, info.WriteSource);
             // send prepared message to recovery log
             logMsg->Orbit = std::move(orbit);
-            return {std::move(logMsg), loggedRec->GetTraceId()};
+            return {THolder<NPDisk::TEvLog>(logMsg.release()), loggedRec->GetTraceId()};
         }
 
         std::unique_ptr<TEvHullWriteHugeBlob> CreateHullWriteHugeBlob(NActors::TActorId sender,
@@ -934,7 +934,7 @@ namespace NKikimr {
 
             if (!lsnCount && !hasPostponed) {
                 TBatchedVec<NKikimrProto::EReplyStatus> statuses;
-                for (const auto& info : putsInfo) {
+                for (const TVPutInfo& info : putsInfo) {
                     statuses.push_back(info.HullStatus.Status);
                 }
                 YDB_LOG_INFO_CTX_COMP(ctx, BS_VDISK_PUT, "TEvVMultiPut: all items have errors",
@@ -950,13 +950,13 @@ namespace NKikimr {
             std::unique_ptr<NPDisk::TEvMultiLog> evLogs = std::make_unique<NPDisk::TEvMultiLog>();
             ui64 cookie = ev->Cookie;
 
-            auto reply = std::make_unique<TMultiPutReply>(ev, oosStatus, SkeletonFrontIDPtr,
+            std::unique_ptr<TMultiPutReply> reply = std::make_unique<TMultiPutReply>(ev, oosStatus, SkeletonFrontIDPtr,
                 IFaceMonGroup->MultiPutResMsgsPtr(), Db->GetVDiskIncarnationGuid());
-            const bool directReply = !hasPostponed && lsnCount == putsInfo.size();
+            bool directReply = !hasPostponed && lsnCount == putsInfo.size();
             TActorId vMultiPutActorId;
             if (!directReply) {
                 for (size_t i = 0; i < putsInfo.size(); ++i) {
-                    const auto& status = putsInfo[i].HullStatus;
+                    const THullCheckStatus& status = putsInfo[i].HullStatus;
                     reply->Items[i].Status = status.Postponed ? NKikimrProto::OK : status.Status;
                 }
                 vMultiPutActorId = ctx.Register(CreateSkeletonVMultiPutActor(SelfId(), std::move(reply), VCtx));
@@ -1001,9 +1001,9 @@ namespace NKikimr {
 
                 info.Lsn = TLsnSeg(lsnBatch.First, lsnBatch.First);
                 lsnBatch.First++;
-                auto [logMsg, traceId] = CreatePutLogEvent<TLoggedRecVMultiPutItem>(ctx, "TEvVMultiPut", vMultiPutActorId,
+                NPDisk::TEvMultiLog::TItem log = CreatePutLogEvent<TLoggedRecVMultiPutItem>(ctx, "TEvVMultiPut", vMultiPutActorId,
                     cookie, (itemIdx ? NLWTrace::TOrbit{} : std::move(orbit)), record.GetHandleClass(), info, std::move(result));
-                evLogs->AddLog(THolder<NPDisk::TEvLog>(logMsg.release()), std::move(traceId));
+                evLogs->AddLog(std::move(log.Event), std::move(log.TraceId));
             }
 
             // Manage PDisk scheduler weights
@@ -1170,9 +1170,9 @@ namespace NKikimr {
             OverloadHandler->ActualizeWeights(ctx, Mask(EHullDbType::LogoBlobs));
 
             if (!info.IsHugeBlob) {
-                auto [logMsg, traceId] = CreatePutLogEvent<TLoggedRecVPut>(ctx, "TEvVPut", ev->Sender, ev->Cookie,
+                NPDisk::TEvMultiLog::TItem log = CreatePutLogEvent<TLoggedRecVPut>(ctx, "TEvVPut", ev->Sender, ev->Cookie,
                     std::move(ev->Get()->Orbit), handleClass, info, std::move(result));
-                ctx.Send(Db->LoggerID, logMsg.release(), 0, 0, std::move(traceId));
+                ctx.Send(Db->LoggerID, log.Event.Release(), 0, 0, std::move(log.TraceId));
             } else if (info.Buffer) {
                 auto traceId = std::move(info.TraceId);
                 // pass the work to huge blob writer

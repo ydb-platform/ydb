@@ -54,7 +54,7 @@ CREATE OR REPLACE EXTERNAL DATA SOURCE TestDataSource WITH (
   AUTH_METHOD="BASIC",
   LOGIN="admin",
   PASSWORD_SECRET_PATH="new_test_secret"
-);
+)
 ```
 
 ## Подключение к ClickHouse {#clickhouse}

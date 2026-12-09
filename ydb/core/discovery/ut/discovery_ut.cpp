@@ -9,7 +9,7 @@ namespace NKikimr::NDiscovery {
 Y_UNIT_TEST_SUITE(DiscoveryCache) {
     Y_UNIT_TEST(ResetOnlyParkedPolls) {
         NActors::TTestActorRuntime runtime;
-        TAppPrepare app(TAppPrepare::TLightweightTag{});
+        TAppPrepare app;
         app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
         app.FeatureFlags.SetEnableDiscoveryLongPolling(true);
         app.FeatureFlags.SetEnableSubscriptionsInDiscovery(true);

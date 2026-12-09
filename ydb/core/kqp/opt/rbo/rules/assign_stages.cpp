@@ -188,9 +188,9 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             }
             const auto leftMapKeys = leftShuffleEliminated ? GetMapRepartitionKeys(*join->GetLeftInput()) : TOrderedIUs<>{};
             const auto rightMapKeys = rightShuffleEliminated ? GetMapRepartitionKeys(*join->GetRightInput()) : TOrderedIUs<>{};
-            const auto& leftPartitionKeys = leftShuffleEliminated ? leftMapKeys.Items() : effectiveLeftShuffleKeys.Items();
-            const auto& rightPartitionKeys = rightShuffleEliminated ? rightMapKeys.Items() : effectiveRightShuffleKeys.Items();
-            const bool repartitionKeysMatch = matchingKeys(leftPartitionKeys, rightPartitionKeys);
+            const auto& leftInputShuffleKeys = leftShuffleEliminated ? leftMapKeys.Items() : effectiveLeftShuffleKeys.Items();
+            const auto& rightInputShuffleKeys = rightShuffleEliminated ? rightMapKeys.Items() : effectiveRightShuffleKeys.Items();
+            const bool shuffleKeysMatch = matchingKeys(leftInputShuffleKeys, rightInputShuffleKeys);
 
             // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
             // is preferred. There are two exceptions to this:
@@ -205,7 +205,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
 
             if (leftShuffleEliminated) {
                 props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage,
-                    MakeIntrusive<TMapConnection>(leftOutput, repartitionKeysMatch ? leftMapKeys : TOrderedIUs<>{})));
+                    MakeIntrusive<TMapConnection>(leftOutput, shuffleKeysMatch ? leftMapKeys : TOrderedIUs<>{})));
             } else {
                 auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
                     effectiveLeftShuffleKeys, leftOutput,
@@ -216,7 +216,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
 
             if (rightShuffleEliminated) {
                 props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage,
-                    MakeIntrusive<TMapConnection>(rightOutput, repartitionKeysMatch ? rightMapKeys : TOrderedIUs<>{})));
+                    MakeIntrusive<TMapConnection>(rightOutput, shuffleKeysMatch ? rightMapKeys : TOrderedIUs<>{})));
             } else {
                 auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
                     effectiveRightShuffleKeys, rightOutput,

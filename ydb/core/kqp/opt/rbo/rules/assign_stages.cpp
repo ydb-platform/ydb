@@ -75,6 +75,26 @@ bool IsColumnScan(const IOperator& input) {
     return producer.Kind == EOperator::Source && CastOperator<TOpRead>(producer).StorageType == NYql::EStorageType::ColumnStorage;
 }
 
+bool HasColumnScanLayout(const TStage& stage, const TStageGraph& graph) {
+    const TStage* current = &stage;
+    while (!current->IsSource()) {
+        const TStage* source = nullptr;
+        for (const auto* edge : graph.IncomingEdges(*current)) {
+            if (const auto* map = dynamic_cast<const TMapConnection*>(&edge->Connection()); map && !map->AlignScanToExistingMap) {
+                if (source || map->RepartitionKeys.Items().empty()) {
+                    return false;
+                }
+                source = &edge->Producer();
+            }
+        }
+        if (!source) {
+            return false;
+        }
+        current = source;
+    }
+    return current->StorageType() == NYql::EStorageType::ColumnStorage;
+}
+
 TOrderedIUs<> GetMatchingJoinShuffleKeys(TOpJoin& join, bool reuseLeft, TExprContext& ctx) {
     auto& input = *(reuseLeft ? join.GetLeftInput() : join.GetRightInput());
     auto& other = *(reuseLeft ? join.GetRightInput() : join.GetLeftInput());
@@ -236,16 +256,28 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             };
             bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
             bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
-            // CBO still prices at least one shuffle. For two directly sharded scans,
-            // task planning can defer that shuffle until the actual layouts are known.
+            bool alignLeftScan = false;
+            bool alignRightScan = false;
+            // Defer the shuffle for two scans or for a scan that might match a layout
+            // already carried through a chain of maps.
             if (ctx.KqpCtx.Config->GetUseKqpTasksGraphV2() && (leftShuffleEliminated || rightShuffleEliminated) &&
-                IsColumnScan(*join->GetLeftInput()) && IsColumnScan(*join->GetRightInput())) {
+                (IsColumnScan(*join->GetLeftInput()) || IsColumnScan(*join->GetRightInput()))) {
                 const auto leftKeys = GetMapRepartitionKeys(*join->GetLeftInput());
                 const auto rightKeys = GetMapRepartitionKeys(*join->GetRightInput());
                 if (matchingKeys(leftKeys.Items(), rightKeys.Items()) &&
                     (leftShuffleEliminated || leftKeys.Items() == effectiveLeftShuffleKeys.Items()) &&
                     (rightShuffleEliminated || rightKeys.Items() == effectiveRightShuffleKeys.Items())) {
-                    leftShuffleEliminated = rightShuffleEliminated = true;
+                    const bool leftScan = IsColumnScan(*join->GetLeftInput());
+                    const bool rightScan = IsColumnScan(*join->GetRightInput());
+                    if (leftScan && rightScan) {
+                        leftShuffleEliminated = rightShuffleEliminated = true;
+                    } else if (leftScan && rightShuffleEliminated && !leftShuffleEliminated &&
+                        HasColumnScanLayout(props.GetStage(*join->GetRightInput()), props.StageGraph)) {
+                        alignLeftScan = leftShuffleEliminated = true;
+                    } else if (rightScan && leftShuffleEliminated && !rightShuffleEliminated &&
+                        HasColumnScanLayout(props.GetStage(*join->GetLeftInput()), props.StageGraph)) {
+                        alignRightScan = rightShuffleEliminated = true;
+                    }
                 }
             }
             const auto leftMapKeys = leftShuffleEliminated ? GetMapRepartitionKeys(*join->GetLeftInput()) : TOrderedIUs<>{};
@@ -267,7 +299,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
 
             if (leftShuffleEliminated) {
                 props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage,
-                    MakeIntrusive<TMapConnection>(leftOutput, shuffleKeysMatch ? leftMapKeys : TOrderedIUs<>{})));
+                    MakeIntrusive<TMapConnection>(leftOutput, shuffleKeysMatch ? leftMapKeys : TOrderedIUs<>{}, alignLeftScan)));
             } else {
                 auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
                     effectiveLeftShuffleKeys, leftOutput,
@@ -278,7 +310,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
 
             if (rightShuffleEliminated) {
                 props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage,
-                    MakeIntrusive<TMapConnection>(rightOutput, shuffleKeysMatch ? rightMapKeys : TOrderedIUs<>{})));
+                    MakeIntrusive<TMapConnection>(rightOutput, shuffleKeysMatch ? rightMapKeys : TOrderedIUs<>{}, alignRightScan)));
             } else {
                 auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
                     effectiveRightShuffleKeys, rightOutput,

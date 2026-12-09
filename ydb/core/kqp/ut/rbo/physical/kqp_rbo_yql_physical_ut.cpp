@@ -2684,7 +2684,7 @@ PRAGMA ydb.OptimizerHints = '
             WHERE EXISTS (SELECT * FROM `/Root/c` AS c WHERE c.id = b.k AND c.payload != b.payload)
               AND NOT EXISTS (SELECT * FROM `/Root/d` AS d WHERE d.id = b.k AND d.payload != b.payload)
             ORDER BY b.k;
-        )", 3, "[[11]]");
+        )", UseTasksGraphV2 ? 1 : 3, "[[11]]");
 
         // Only the right input is partitioned by its join key. The left outer join still keeps unmatched b rows.
         check(R"(

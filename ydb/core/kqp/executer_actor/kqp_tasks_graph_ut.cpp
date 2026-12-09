@@ -203,6 +203,7 @@ struct TBuildConfig {
     bool UseKqpTasksGraphV2 = true;
     ui32 MaxChannelsPerNode = 9000;
     ui32 AggregationComputeThreads = 0;
+    ui32 ColumnScanThreadsPerNode = 0;
     TString ExpectedPlanningError;
 };
 
@@ -299,6 +300,9 @@ public:
         NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
         if (Config.AggregationComputeThreads) {
             aggregation.SetAggregationComputeThreads(Config.AggregationComputeThreads);
+        }
+        if (Config.ColumnScanThreadsPerNode) {
+            aggregation.SetCSScanThreadsPerNode(Config.ColumnScanThreadsPerNode);
         }
         Graph = std::make_unique<TKqpTasksGraph>(
             "/Root", Transactions, TxAlloc,
@@ -782,6 +786,7 @@ private:
         queryPlanPrinter.Print(physQuery.GetQueryPlan());
     }
 
+protected:
     std::shared_ptr<const TPreparedQueryHolder> CompileQuery(const TString& sql) {
         auto result = CompileQueryFull(sql);
         return result ? result->PreparedQuery : nullptr;
@@ -943,6 +948,73 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    Y_UNIT_TEST_F(AlignScanTasksThroughMapOrKeepShuffle, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE A (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+            CREATE TABLE B (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+        )");
+        const auto readStage = [&](const TString& query) {
+            const auto plan = CompileQuery(query);
+            UNIT_ASSERT(plan);
+            for (const auto& tx : plan->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    if (stage.TableOpsSize()) {
+                        return std::pair{stage, tx.GetTables()};
+                    }
+                }
+            }
+            ythrow yexception() << "No table scan stage in " << query;
+        };
+        const auto [anchor, anchorTables] = readStage("SELECT k FROM A");
+        const auto [candidate, candidateTables] = readStage("SELECT k FROM B");
+        for (const bool fixed : {false, true}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            tx.SetEnableShuffleElimination(true);
+            tx.MutableTables()->CopyFrom(anchorTables);
+            tx.MutableTables()->MergeFrom(candidateTables);
+            tx.AddStages()->CopyFrom(anchor);
+            tx.AddStages()->CopyFrom(candidate);
+            for (auto& scan : *tx.MutableStages()) {
+                scan.SetIsShuffleEliminated(true);
+                scan.SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetTaskCount(4);
+            if (fixed) {
+                tx.MutableStages(1)->SetTaskCount(2);
+            }
+
+            auto* intermediate = tx.AddStages();
+            intermediate->SetOutputsCount(1);
+            intermediate->AddInputs()->MutableMap();
+            auto* joined = tx.AddStages();
+            joined->SetOutputsCount(1);
+            auto* mapped = joined->AddInputs();
+            mapped->SetStageIndex(2);
+            mapped->MutableMap();
+            auto* scanInput = joined->AddInputs();
+            scanInput->SetInputIndex(1);
+            scanInput->SetStageIndex(1);
+            auto* map = scanInput->MutableMap();
+            map->SetAlignScanToExistingMap(true);
+            map->AddRepartitionKeyColumns("k");
+            map->AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Int64);
+
+            TBuildConfig cfg;
+            cfg.ColumnScanThreadsPerNode = 1;
+            const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 4);
+            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), fixed ? 2 : 4);
+            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), 4);
+            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), 4);
+            UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), fixed);
+            AssertNoCrossNodeCopyChannels(dist);
+        }
+    }
 
     Y_UNIT_TEST_F(MultipleMapInputsStopAtHashShuffle, TKqpTasksGraphBuildFixture<4>) {
         for (const bool useV2 : {false, true}) {

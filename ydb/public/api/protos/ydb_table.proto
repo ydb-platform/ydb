@@ -622,6 +622,8 @@ message Changefeed {
     bool trace_ids = 13;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 14;
+    // Encode Json columns as strings containing their original text. Defaults to false.
+    bool encode_json_as_text = 15;
 }
 
 message ChangefeedDescription {
@@ -671,6 +673,8 @@ message ChangefeedDescription {
     bool trace_ids = 12;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 13;
+    // Encode Json columns as strings containing their original text. Defaults to false.
+    bool encode_json_as_text = 14;
 }
 
 message StoragePool {

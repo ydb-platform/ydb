@@ -240,6 +240,113 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(JsonAsTextRoundTrip, Reset, Images) {
+        const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint32);
+        const NScheme::TTypeInfo jsonType(NScheme::NTypeIds::Json);
+        auto sourceSchema = MakeIntrusive<NDataShard::TUserTable>();
+        sourceSchema->KeyColumnIds = {1};
+        sourceSchema->KeyColumnTypes = {keyType};
+        sourceSchema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "key", true));
+        sourceSchema->Columns.emplace(2, NDataShard::TUserTable::TUserColumn(jsonType, "", "doc"));
+        auto destinationSchema = MakeIntrusive<TLightweightSchema>();
+        destinationSchema->KeyColumns = {keyType};
+        destinationSchema->ValueColumns = {{"doc", {2, jsonType}}};
+
+        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+            .StreamMode = Images ? NKikimrSchemeOp::ECdcStreamModeNewAndOldImages : NKikimrSchemeOp::ECdcStreamModeUpdate,
+            .EncodeJsonAsText = true,
+        }));
+        // Include inputs from JSONTestSuite's test_transform and the CDC escaping regressions.
+        const TStringBuf documents[] = {
+            {}, "null", R"("null")", R"("")", R"("42")", "42", "true", "-0", "-0.1",
+            "[1.000000000000000005,1E-999,18446744073709551616]",
+            R"({"indexes":{"v":1,"v":2},"columnFamilies":{"":1,"":2}})",
+            R"({"é":"NFD","é":"NFC"})",
+            R"({"before\u0000after":"\u0000","s":"a\"b\\c\n","doc":"{\"n\":1}"})",
+            R"(["\b","\f","\n","\r","\t","\u001f","\u007F","\/","/"])",
+            R"(["\u0061","a","\uD83D\uDE03","😃"])",
+            "\"one\u2028two\u2029three\"", " \r\n{\n\t\"s\" : \"a\\tb\"\r\n} \t",
+            TStringBuf("42\0", 3),
+        };
+        for (const auto doc : documents) {
+            const TCell cell = doc.empty() ? TCell() : TCell(doc.data(), doc.size());
+            NKikimrChangeExchange::TDataChange body;
+            body.MutableKey()->AddTags(1);
+            body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
+            auto* values = Reset ? body.MutableReset() : body.MutableUpsert();
+            values->AddTags(2);
+            values->SetData(TSerializedCellVec::Serialize(TVector<TCell>{cell}));
+            if (Images) {
+                *body.MutableOldImage() = *values;
+                *body.MutableNewImage() = *values;
+            }
+            auto source = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+                .WithOrder(1).WithSchema(sourceSchema).WithBody(body.SerializeAsString()).Build();
+            NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+            serializer->Serialize(command, *source);
+            NKikimrPQClient::TDataChunk chunk;
+            UNIT_ASSERT(chunk.ParseFromString(command.GetData()));
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
+            UNIT_ASSERT(json["jsonAsText"].GetBooleanSafe());
+            const auto check = [&](TStringBuf section) {
+                UNIT_ASSERT(json[section].Has("doc"));
+                const auto& value = json[section]["doc"];
+                UNIT_ASSERT_VALUES_EQUAL(value.IsNull(), cell.IsNull());
+                if (!cell.IsNull()) {
+                    UNIT_ASSERT_VALUES_EQUAL(value.GetStringSafe(), doc);
+                }
+            };
+            if (Images) {
+                check("oldImage");
+                check("newImage");
+                continue;
+            }
+
+            check(Reset ? "reset" : "update");
+            auto destination = TChangeRecordBuilder().WithBody(chunk.GetData()).WithSchema(destinationSchema).Build();
+            TString error;
+            UNIT_ASSERT_C(destination->IsValidJson(error), error);
+            TMemoryPool pool(256);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+            destination->Serialize(change, pool);
+            const TSerializedCellVec stored((Reset ? change.GetReset() : change.GetUpsert()).GetData());
+            UNIT_ASSERT_VALUES_EQUAL(stored.GetCells().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(stored.GetCells()[0].IsNull(), cell.IsNull());
+            if (!cell.IsNull()) {
+                UNIT_ASSERT_VALUES_EQUAL(stored.GetCells()[0].AsBuf(), doc);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LegacyJsonStringIsNotTextEncoded) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns = {NScheme::TTypeInfo(NScheme::NTypeIds::Uint32)};
+        schema->ValueColumns = {{"doc", {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)}}};
+        auto record = TChangeRecordBuilder().WithSchema(schema).WithBody(R"({"key":[1],"update":{"doc":"42"}})").Build();
+        TMemoryPool pool(256);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+        record->Serialize(change, pool);
+        const TSerializedCellVec stored(change.GetUpsert().GetData());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetCells()[0].AsBuf(), R"("42")");
+    }
+
+    Y_UNIT_TEST(InvalidJsonAsTextRecord) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->ValueColumns = {{"doc", {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)}}};
+        for (const auto* body : {
+            R"({"jsonAsText":"true","key":[1],"update":{"doc":"42"}})",
+            R"({"jsonAsText":true,"key":[1],"reset":{"doc":42}})",
+            R"({"jsonAsText":true,"key":[1],"update":{"doc":"{"}})",
+        }) {
+            auto record = TChangeRecordBuilder().WithSchema(schema).WithBody(body).Build();
+            TString error;
+            UNIT_ASSERT_C(!record->IsValidJson(error), body);
+            UNIT_ASSERT(error);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(YsonRoundTrip, Reset, VirtualTimestamps) {
         constexpr ui32 KeyTag = 1;
         constexpr ui32 YsonTag = 2;

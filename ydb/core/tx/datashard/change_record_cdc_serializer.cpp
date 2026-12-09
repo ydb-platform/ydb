@@ -145,7 +145,7 @@ protected:
         return NJson::TJsonValue(ss.Str());
     }
 
-    static NJson::TJsonValue ToJson(const TCell& cell, NScheme::TTypeInfo type) {
+    static NJson::TJsonValue ToJson(const TCell& cell, NScheme::TTypeInfo type, bool encodeJsonAsText = false) {
         if (cell.IsNull()) {
             return NJson::TJsonValue(NJson::JSON_NULL);
         }
@@ -198,7 +198,7 @@ protected:
         case NScheme::NTypeIds::Utf8:
             return NJson::TJsonValue(cell.AsBuf());
         case NScheme::NTypeIds::Json:
-            return StringToJson(cell.AsBuf());
+            return encodeJsonAsText ? NJson::TJsonValue(cell.AsBuf()) : StringToJson(cell.AsBuf());
         case NScheme::NTypeIds::JsonDocument:
             return BinaryJsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Yson:
@@ -266,9 +266,9 @@ protected:
         return true;
     }
 
-    static void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
+    void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
-        NJson::TJsonValue* ysonValues = nullptr)
+        NJson::TJsonValue* ysonValues = nullptr) const
     {
         TSerializedCellVec cells;
         Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
@@ -282,7 +282,7 @@ protected:
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
-            auto projection = ToJson(cell, column.Type);
+            auto projection = ToJson(cell, column.Type, Opts.EncodeJsonAsText);
             if (ysonValues && column.Type.GetTypeId() == NScheme::NTypeIds::Yson && !cell.IsNull()) {
                 (*ysonValues)[column.Name] = Base64Encode(cell.AsBuf());
                 // YSON strings and map keys may contain arbitrary bytes. Keep
@@ -406,7 +406,7 @@ protected:
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
-    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
+    void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
     {
         NJson::TJsonValue ysonValues;
@@ -468,6 +468,11 @@ protected:
             break;
         default:
             Y_ENSURE(false, "Unexpected row operation: " << static_cast<int>(body.GetRowOperationCase()));
+        }
+
+        if (Opts.EncodeJsonAsText) {
+            // Legacy Json string scalars and text-encoded documents can look identical.
+            json["jsonAsText"] = true;
         }
 
         if (Opts.VirtualTimestamps) {

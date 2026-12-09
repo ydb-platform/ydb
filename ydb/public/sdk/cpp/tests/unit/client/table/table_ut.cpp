@@ -278,6 +278,26 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, ChangefeedEncodeJsonAsTextRoundTrip) {
+    using namespace NTable;
+    const auto legacy = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    auto text = legacy;
+    text.WithEncodeJsonAsText();
+    EXPECT_NE(legacy, text);
+
+    Ydb::Table::Changefeed request;
+    text.SerializeTo(request);
+    EXPECT_TRUE(request.encode_json_as_text());
+    EXPECT_EQ(TProtoAccessor::FromProto(request), text);
+    legacy.SerializeTo(request);
+    EXPECT_FALSE(request.encode_json_as_text());
+
+    Ydb::Table::ChangefeedDescription description;
+    EXPECT_FALSE(TProtoAccessor::FromProto(description).GetEncodeJsonAsText());
+    description.set_encode_json_as_text(true);
+    EXPECT_TRUE(TProtoAccessor::FromProto(description).GetEncodeJsonAsText());
+}
+
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     using namespace NTable;
 

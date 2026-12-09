@@ -1300,6 +1300,7 @@ message TCdcStreamDescription {
     optional int32 CompressionLevel = 16;
     optional ECdcStreamPartitioningMode PartitioningMode = 17;
     optional fixed64 AggregatorTabletId = 18;
+    optional bool EncodeJsonAsText = 19 [default = false];
 }
 
 message TCreateCdcStream {

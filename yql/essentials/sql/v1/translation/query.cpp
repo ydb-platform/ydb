@@ -414,6 +414,9 @@ INode::TPtr CreateChangefeedDesc(const TChangefeedDescription& desc, const INode
     if (desc.Settings.TraceIds) {
         settings = node.L(settings, node.Q(node.Y(node.Q("trace_ids"), desc.Settings.TraceIds)));
     }
+    if (desc.Settings.EncodeJsonAsText) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("encode_json_as_text"), desc.Settings.EncodeJsonAsText)));
+    }
     if (desc.Settings.VirtualTimestamps) {
         settings = node.L(settings, node.Q(node.Y(node.Q("virtual_timestamps"), desc.Settings.VirtualTimestamps)));
     }

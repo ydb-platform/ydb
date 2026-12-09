@@ -1361,6 +1361,7 @@ struct TChangefeedSettings {
     TNodePtr InitialScan;
     TNodePtr UserSIDs;
     TNodePtr TraceIds;
+    TNodePtr EncodeJsonAsText;
     TNodePtr VirtualTimestamps;
     TNodePtr BarriersInterval;
     TNodePtr SchemaChanges;

@@ -23,6 +23,7 @@
 {% if audience == "tech" %}
    * `DYNAMODB_STREAMS_JSON`: Write data in the [JSON format compatible with Amazon DynamoDB Streams](../../../../concepts/cdc.md#dynamodb-streams-json-record-structure).
 {% endif %}
+* `ENCODE_JSON_AS_TEXT` defaults to `FALSE`. Set it to `TRUE` to emit each `Json` column as a JSON string containing the original document text, including whitespace, escapes and number spelling. The document `null` becomes the string `"null"`, while SQL `NULL` becomes JSON `null`. The option supports `JSON` and `DEBEZIUM_JSON`. In the `JSON` format, data change records with this option enabled include `"jsonAsText":true`.
 * `VIRTUAL_TIMESTAMPS`: Enabling/disabling [virtual timestamps](../../../../concepts/cdc.md#virtual-timestamps). Disabled by default.
 * `USER_SIDS`: Enabling/disabling user [SIDs](../../../../concepts/cdc.md#record-structure). Disabled by default.
 * `TRACE_IDS`: Enabling/disabling OpenTelemetry [trace identifiers](../../../../concepts/cdc.md#record-structure). Disabled by default.

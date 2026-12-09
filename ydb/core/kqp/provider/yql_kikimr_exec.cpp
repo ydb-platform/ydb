@@ -3278,6 +3278,12 @@ public:
                                     );
 
                                     add_changefeed->set_trace_ids(FromString<bool>(to_lower(value)));
+                                } else if (name == "encode_json_as_text") {
+                                    auto value = TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    );
+
+                                    add_changefeed->set_encode_json_as_text(FromString<bool>(to_lower(value)));
                                 } else if (name == "virtual_timestamps") {
                                     auto value = TString(
                                         setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()

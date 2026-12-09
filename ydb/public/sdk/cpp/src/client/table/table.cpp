@@ -3837,6 +3837,11 @@ TChangefeedDescription& TChangefeedDescription::WithTraceIds() {
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithEncodeJsonAsText() {
+    EncodeJsonAsText_ = true;
+    return *this;
+}
+
 TChangefeedDescription& TChangefeedDescription::AddAttribute(const std::string& key, const std::string& value) {
     Attributes_[key] = value;
     return *this;
@@ -3901,6 +3906,10 @@ bool TChangefeedDescription::GetUserSIDs() const {
 
 bool TChangefeedDescription::GetTraceIds() const {
     return TraceIds_;
+}
+
+bool TChangefeedDescription::GetEncodeJsonAsText() const {
+    return EncodeJsonAsText_;
 }
 
 const std::unordered_map<std::string, std::string>& TChangefeedDescription::GetAttributes() const {
@@ -3972,6 +3981,9 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     if (proto.trace_ids()) {
         ret.WithTraceIds();
     }
+    if (proto.encode_json_as_text()) {
+        ret.WithEncodeJsonAsText();
+    }
     if (proto.has_resolved_timestamps_interval()) {
         ret.WithResolvedTimestamps(TDuration::MilliSeconds(
             ::google::protobuf::util::TimeUtil::DurationToMilliseconds(proto.resolved_timestamps_interval())));
@@ -4037,6 +4049,7 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
+    proto.set_encode_json_as_text(EncodeJsonAsText_);
 
     proto.clear_compression();
     if (!CompressionCodecValid_) {
@@ -4144,6 +4157,10 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
         }
     }
 
+    if (EncodeJsonAsText_) {
+        o << ", encode_json_as_text: on";
+    }
+
     if (ResolvedTimestamps_) {
         o << ", resolved_timestamps: " << *ResolvedTimestamps_;
     }
@@ -4169,6 +4186,7 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetFormat() == rhs.GetFormat()
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
+        && lhs.GetEncodeJsonAsText() == rhs.GetEncodeJsonAsText()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
         && lhs.GetAwsRegion() == rhs.GetAwsRegion()
         && lhs.GetCompression() == rhs.GetCompression()

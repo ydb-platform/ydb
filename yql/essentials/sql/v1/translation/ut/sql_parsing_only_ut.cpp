@@ -4254,6 +4254,7 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
                         INITIAL_SCAN = TRUE,
                         USER_SIDS = TRUE,
                         TRACE_IDS = TRUE,
+                        ENCODE_JSON_AS_TEXT = TRUE,
                         VIRTUAL_TIMESTAMPS = FALSE,
                         BARRIERS_INTERVAL = Interval("PT1S"),
                         SCHEMA_CHANGES = FALSE,
@@ -4277,6 +4278,7 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("initial_scan"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("user_sids"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("trace_ids"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("encode_json_as_text"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("true"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("virtual_timestamps"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("false"));

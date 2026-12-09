@@ -35,6 +35,7 @@ struct TChangeRecordSerializerOpts {
     bool Debug = false;
     bool UserSIDs = false;
     bool TraceIds = false;
+    bool EncodeJsonAsText = false;
     TUserTable::TCdcStream::ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
     i32 CompressionLevel = 0;
     bool WriteRowKeys = false;

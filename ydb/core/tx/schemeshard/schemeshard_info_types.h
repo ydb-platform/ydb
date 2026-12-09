@@ -3734,6 +3734,7 @@ struct TCdcStreamSettings {
     OPTION(EState, State);
     OPTION(bool, UserSIDs);
     OPTION(bool, TraceIds);
+    OPTION(bool, EncodeJsonAsText);
     OPTION(ECompression, Compression);
     OPTION(i32, CompressionLevel);
     OPTION(EPartitioningMode, PartitioningMode);
@@ -3786,6 +3787,7 @@ struct TCdcStreamInfo
             .WithAwsRegion(desc.GetAwsRegion())
             .WithUserSIDs(desc.GetUserSIDs())
             .WithTraceIds(desc.GetTraceIds())
+            .WithEncodeJsonAsText(desc.GetEncodeJsonAsText())
             .WithCompression(desc.GetCompression())
             .WithCompressionLevel(desc.HasCompressionLevel()
                 ? desc.GetCompressionLevel()
@@ -3817,6 +3819,7 @@ struct TCdcStreamInfo
         }
         desc.SetUserSIDs(UserSIDs);
         desc.SetTraceIds(TraceIds);
+        desc.SetEncodeJsonAsText(EncodeJsonAsText);
         desc.SetCompression(Compression);
         if (CompressionLevel) {
             desc.SetCompressionLevel(CompressionLevel);

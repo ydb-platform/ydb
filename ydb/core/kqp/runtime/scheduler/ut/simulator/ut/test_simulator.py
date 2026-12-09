@@ -198,6 +198,35 @@ class TestSimulator(unittest.TestCase):
             ("state", r"ok p0:\d+:200:0 p1:\d+:200:0 p2:\d+:200:0 p3:\d+:200:0 p4:\d+:200:0"),
         ])
 
+    def test_cold_start_with_zero_pool_fair_share(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p_zero 0", "ok"),
+            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            # S3.1: idle p1 has MemoryFairShare=0 after B2, but gets MemoryStartShare=500 -> cold start works before update
+            ("query 2 p1 80", "ok"),
+            ("avail 2", "400"),
+            ("mem 2 50 0", "ok"),
+            ("query_end 2", "ok"),
+            # S3.2: saturated p0 (demand=1000, usage=200) -> cold start in p1 works before update
+            ("demand 1 1000", "ok"), ("mem 1 200 0", "ok"), ("update", "ok"),
+            ("query 3 p1 80", "ok"),
+            ("avail 3", "400"),
+            ("mem 3 50 0", "ok"),
+            ("query_end 3", "ok"),
+            # S3.3: saturated p0 + update ticks BEFORE q4 allocates -> initial demand 300 keeps q4 alive
+            ("update", "ok"),
+            ("query 4 p1 80 300", "ok"),
+            ("update", "ok"),
+            ("avail 4", "240"),
+            ("mem 4 50 0", "ok"),
+            ("query_end 4", "ok"),
+            # S3.4: hard MemoryLimit=0 pool stays strictly refused
+            ("query 5 p_zero 80", "ok"),
+            ("avail 5", "0"),
+            ("mem 5 1 0", "no"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

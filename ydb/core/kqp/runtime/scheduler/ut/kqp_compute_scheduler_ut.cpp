@@ -3867,6 +3867,171 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_GT(scheduler->GetReadQuery("db2", "idle_pool")->GetSnapshot()->GetParent()->MemoryFairShare, 0u);
     }
 
+    Y_UNIT_TEST(ColdStartMemoryStartShareCoversIdleAndSaturatedPools) {
+        /*
+            Scenario:
+            - Active p0 takes 100% of node budget (either via B2 headroom or via saturated demand=1000),
+              leaving idle pools with MemoryFairShare == 0.
+            - Each eligible idle pool gets a weighted MemoryStartShare capped by its MemoryLimit;
+              a pool with MemoryLimit == 0 keeps MemoryStartShare == 0.
+            - A newly arriving query uses MemoryStartShare via CreateSnapshot() so it can allocate
+              startup memory before the next UpdateFairShare(), while honoring MemoryLimit == 0.
+            - Across databases, an idle db2 propagates its MemoryStartShare to its child pools.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->AddOrUpdatePool("db1", "p0", {.Weight = 3.0, .MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "p1", {.Weight = 1.0, .MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "p_small", {.Weight = 1.0, .MemoryLimit = 100});
+        scheduler->AddOrUpdatePool("db1", "p_zero", {.Weight = 1.0, .MemoryLimit = 0});
+        scheduler->AddOrUpdatePool("db2", "p_db2", {.Weight = 1.0, .MemoryLimit = 300});
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p0"));
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p1"));
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p_small"));
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p_zero"));
+        UNIT_ASSERT(scheduler->GetReadQuery("db2", "p_db2"));
+
+        auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
+        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        memory1.SetDemand(10);
+        scheduler->UpdateFairShare();
+
+        // p0 takes all 1000; idle pools have MemoryFairShare == 0 and weighted MemoryStartShare.
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 1'000);
+        const auto* p1Snap = scheduler->GetReadQuery("db1", "p1")->GetSnapshot()->GetParent();
+        const auto* pSmallSnap = scheduler->GetReadQuery("db1", "p_small")->GetSnapshot()->GetParent();
+        const auto* pZeroSnap = scheduler->GetReadQuery("db1", "p_zero")->GetSnapshot()->GetParent();
+        const auto* pDb2Snap = scheduler->GetReadQuery("db2", "p_db2")->GetSnapshot()->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(p1Snap->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(p1Snap->MemoryStartShare, 250); // 1000 * 1 / (3 + 1)
+        UNIT_ASSERT_VALUES_EQUAL(pSmallSnap->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pSmallSnap->MemoryStartShare, 100); // capped by MemoryLimit
+        UNIT_ASSERT_VALUES_EQUAL(pZeroSnap->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pZeroSnap->MemoryStartShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pDb2Snap->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pDb2Snap->MemoryStartShare, 300); // db2 start share 500, capped by pool limit 300
+
+        // Cold start in idle p1 works immediately before UpdateFairShare().
+        auto query2 = scheduler->AddOrUpdateQuery("db1", "p1", 2);
+        UNIT_ASSERT(query2->GetSnapshot());
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryFairShare, 250);
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryPoolFairShare, 250);
+        TSchedulableMemory memory2(query2);
+        UNIT_ASSERT(memory2.TryIncreaseUsage(200));
+        UNIT_ASSERT(!memory2.TryIncreaseUsage(51)); // cannot exceed weighted MemoryStartShare
+        memory2.DecreaseUsage(200);
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+
+        // Cold start in p_zero is still strictly refused.
+        auto queryZero = scheduler->AddOrUpdateQuery("db1", "p_zero", 3);
+        UNIT_ASSERT_VALUES_EQUAL(queryZero->GetSnapshot()->MemoryFairShare, 0);
+        TSchedulableMemory memoryZero(queryZero);
+        UNIT_ASSERT(!memoryZero.TryIncreaseUsage(1));
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
+
+        // Cold start in idle db2/p_db2 works before UpdateFairShare().
+        auto queryDb2 = scheduler->AddOrUpdateQuery("db2", "p_db2", 4);
+        UNIT_ASSERT_VALUES_EQUAL(queryDb2->GetSnapshot()->MemoryFairShare, 300);
+        TSchedulableMemory memoryDb2(queryDb2);
+        UNIT_ASSERT(memoryDb2.TryIncreaseUsage(250));
+        memoryDb2.DecreaseUsage(250);
+        UNIT_ASSERT(scheduler->RemoveQuery(4));
+
+        // Saturated demand on p0 (usage=200, demand=1000): cold start in p1 still succeeds before update.
+        memory1.SetDemand(1'000);
+        UNIT_ASSERT(memory1.TryIncreaseUsage(200));
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetReadQuery("db1", "p1")->GetSnapshot()->GetParent()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetReadQuery("db1", "p1")->GetSnapshot()->GetParent()->MemoryStartShare, 250);
+
+        auto querySat = scheduler->AddOrUpdateQuery("db1", "p1", 5);
+        TSchedulableMemory memorySat(querySat);
+        UNIT_ASSERT(memorySat.TryIncreaseUsage(250));
+        memorySat.DecreaseUsage(250);
+        UNIT_ASSERT(scheduler->RemoveQuery(5));
+
+        memory1.DecreaseUsage(200);
+        memory1.SetDemand(0);
+    }
+
+    Y_UNIT_TEST(InitialMemoryDemandSurvivesUpdateBeforeAllocation) {
+        /*
+            Scenario:
+            - Cross-pool saturation: p0 demands 1000 (usage 200); q2 registers in p1 with initialMemoryDemand=300.
+              Even if UpdateFairShare() runs before q2 allocates, q2 receives its fair share (not 0).
+            - Same-pool saturation: q1 demands 600 (usage 100) in pool limit 600; q3 registers in the same pool
+              with initialMemoryDemand=200 and survives an intervening UpdateFairShare().
+            - Handoff to TSchedulableMemory::SetDemand() clears InitialMemoryDemand without double-counting.
+            - Re-registering an existing query (e.g. executer with 0 -> tick -> node_service with initialDemand)
+              populates InitialMemoryDemand and refreshes a zero snapshot so startup succeeds immediately.
+            - RemoveQuery() drops InitialMemoryDemand from GetTotalMemoryDemand().
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->AddOrUpdatePool("db1", "p0", {.MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "p1", {.MemoryLimit = 1'000});
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p0"));
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "p1"));
+
+        auto q1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
+        TSchedulableMemory m1(q1);
+        m1.SetDemand(1'000);
+        UNIT_ASSERT(m1.TryIncreaseUsage(200));
+        scheduler->UpdateFairShare();
+
+        // Cross-pool: register q2 with initial demand 300, tick UpdateFairShare() BEFORE allocating.
+        auto q2 = scheduler->AddOrUpdateQuery("db1", "p1", 2, /* initialMemoryDemand = */ 300);
+        UNIT_ASSERT_VALUES_EQUAL(q2->InitialMemoryDemand.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'300);
+
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryDemand, 300);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
+        TSchedulableMemory m2(q2);
+        UNIT_ASSERT(m2.TryIncreaseUsage(50));
+
+        // SetDemand() takes over cleanly without double-counting.
+        m2.SetDemand(250);
+        UNIT_ASSERT_VALUES_EQUAL(q2->InitialMemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'250);
+
+        m2.DecreaseUsage(50);
+        m2.SetDemand(0);
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+
+        // Same-pool saturation + executer(0) -> tick -> node_service(200) re-registration race.
+        scheduler->AddOrUpdatePool("db1", "p0", {.MemoryLimit = 600});
+        m1.SetDemand(600);
+        scheduler->UpdateFairShare();
+
+        auto q3 = scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 0);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 0);
+
+        // Second registration (node_service) brings initialMemoryDemand=200 and refreshes the zero snapshot.
+        UNIT_ASSERT_EQUAL(scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 200), q3);
+        UNIT_ASSERT_VALUES_EQUAL(q3->InitialMemoryDemand.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 600);
+
+        // Even if another tick fires before AllocateTasks(), q3 keeps its fair share (200) inside p0.
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 200);
+        TSchedulableMemory m3(q3);
+        UNIT_ASSERT(m3.TryIncreaseUsage(50));
+        m3.DecreaseUsage(50);
+
+        // Removing a query with pending InitialMemoryDemand clears it.
+        auto q4 = scheduler->AddOrUpdateQuery("db1", "p1", 4, /* initialMemoryDemand = */ 400);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
+        UNIT_ASSERT(scheduler->RemoveQuery(4));
+        UNIT_ASSERT_VALUES_EQUAL(q4->InitialMemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
+
+        UNIT_ASSERT(scheduler->RemoveQuery(3, /* isForceRemove = */ true));
+        m1.DecreaseUsage(200);
+        m1.SetDemand(0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
+    }
+
     Y_UNIT_TEST(MemoryPoolGetsReadQueryWithConfig) {
         /*
             Scenario:

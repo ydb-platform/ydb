@@ -117,7 +117,11 @@ ui64 TComputeScheduler::GetTotalMemoryDemand() const {
             childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
         });
         const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
-        const ui64 localDemand = Max<ui64>(node->MemoryDemand, localUsage);
+        ui64 declaredDemand = node->MemoryDemand;
+        if (const auto* query = dynamic_cast<const TQuery*>(node)) {
+            declaredDemand = Max<ui64>(declaredDemand, query->InitialMemoryDemand);
+        }
+        const ui64 localDemand = Max(declaredDemand, localUsage);
         const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
         return {totalDemand, usage};
     };
@@ -178,7 +182,7 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     if (const auto snapshot = MemoryEnabled ? Root->GetSnapshot() : nullptr) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(poolId.DatabaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId.PoolId)) {
-                query->InitSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
+                query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
             }
         }
     }
@@ -186,7 +190,9 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     return query;
 }
 
-TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId) {
+TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+    const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand)
+{
     Y_ENSURE(!poolId.empty());
 
     TWriteGuard lock(Mutex);
@@ -219,12 +225,21 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
         Y_ENSURE(Queries.emplace(queryId, TQueryState{1, query}).second);
     }
 
+    if (MemoryEnabled && initialMemoryDemand > 0 && query->MemoryDemand == 0 && query->MemoryUsage == 0) {
+        ui64 prev = query->InitialMemoryDemand;
+        while (prev < initialMemoryDemand && !query->InitialMemoryDemand.compare_exchange_weak(prev, initialMemoryDemand)) {
+        }
+    }
+
     // Reuse the pool's shares for subsequent queries without recalculating the whole tree.
     if (const auto snapshot = Root->GetSnapshot()) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(databaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId)) {
-                if (MemoryEnabled && !query->GetSnapshot()) {
-                    query->InitSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
+                const auto querySnapshot = query->GetSnapshot();
+                if (MemoryEnabled && (!querySnapshot
+                    || (initialMemoryDemand > 0 && querySnapshot->MemoryFairShare == 0 && query->MemoryUsage == 0)))
+                {
+                    query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
                 }
                 return query;
             }
@@ -276,6 +291,7 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId, const bool i
         auto& state = queryIt->second;
         Y_ENSURE(state.AddQueryCount > 0, "Query has no registrations: " << queryId);
         if (isForceRemove || --state.AddQueryCount == 0) {
+            state.Query->InitialMemoryDemand = 0;
             state.Query->GetParent()->RemoveQuery(queryId);
             Queries.erase(queryIt);
         }

@@ -233,7 +233,7 @@ public:
         // Register both in one actor turn so a pool update cannot remove policy between them.
         EnsurePoolRegistered(databaseId, poolId);
         if (Scheduler->IsEnabled()) {
-            auto query = Scheduler->AddOrUpdateQuery(databaseId, poolId, queryId);
+            auto query = Scheduler->AddOrUpdateQuery(databaseId, poolId, queryId, ev->Get()->InitialMemoryDemand);
             response->Query = query;
             YDB_LOG_DEBUG("Add",
                 {"query", databaseId},

@@ -70,7 +70,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         // Gives the new query the fair-share of its pool right away - not to wait for its first snapshot.
         // The initial snapshot is not attached to the snapshot tree, so it has no parent.
-        void InitSnapshot(const NSnapshot::TPool& pool);
+        void CreateSnapshot(const NSnapshot::TPool& pool);
 
         TFullPoolId GetFullPoolId() const;
 
@@ -81,6 +81,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
         std::atomic<ui64> WaitingTasksTime = 0; // sum of average execution time for all throttled tasks
+        // Startup memory demand supplied at registration until TSchedulableMemory::SetDemand() takes over.
+        std::atomic<ui64> InitialMemoryDemand = 0;
 
         const TDelayParams* const DelayParams; // owned by scheduler
 

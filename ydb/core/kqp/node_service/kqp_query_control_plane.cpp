@@ -291,6 +291,7 @@ public:
         }
 
         if (!TryIncreaseUsage(externalMemory, /* isOptional = */ false)) {
+            PublishDemand();
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
             Tx->Counters->RmNotEnoughMemory->Inc();
             AckFailedAllocation(externalMemory);
@@ -836,6 +837,32 @@ public:
             Y_DEBUG_ABORT("TxId: %" PRIu64 ", query of the resource pool %s without the database id", txId, poolId.c_str());
         }
 
+        const ui64 lightLimit = CaFactory_ ? CaFactory_->MkqlLightProgramMemoryLimit.load() : 0;
+        const ui64 heavyLimit = CaFactory_ ? CaFactory_->MkqlHeavyProgramMemoryLimit.load() : 0;
+        const ui32 tasksCount = msg.GetTasks().size();
+
+        // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by
+        struct TTaskMemory {
+            ui64 Initial = 0;
+            ui64 Elastic = 0;
+        };
+        auto taskMemoryOf = [this, lightLimit, heavyLimit](const NYql::NDqProto::TDqTask& dqTask) {
+            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
+            return TTaskMemory{
+                .Initial = initialLimit,
+                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
+            };
+        };
+
+        ui64 externalMemory = 0;
+        ui64 elasticMemory = 0;
+        for (const auto& dqTask: msg.GetTasks()) {
+            const auto taskMemory = taskMemoryOf(dqTask);
+            externalMemory += taskMemory.Initial;
+            elasticMemory += taskMemory.Elastic;
+        }
+        const ui64 initialChannelMemory = (!QueryQuotaManager && EnableChannelMemoryTracking) ? tasksCount * lightLimit : 0;
+
         NScheduler::NHdrf::NDynamic::TQueryPtr query;
         if (!databaseId.empty() && (poolId != NResourcePool::DEFAULT_POOL_ID || CaFactory_->AccountDefaultPoolInScheduler.load())) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
@@ -844,6 +871,7 @@ public:
             addQueryEvent->DatabaseId = databaseId;
             addQueryEvent->PoolId = poolId;
             addQueryEvent->QueryId = txId;
+            addQueryEvent->InitialMemoryDemand = externalMemory + elasticMemory + initialChannelMemory;
             Send(schedulerServiceId, addQueryEvent.Release(), 0, txId);
 
             query = (co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(txId))->Get()->Query;
@@ -897,30 +925,6 @@ public:
             rlPath.ConstructInPlace(runtimeSettings.GetRlPath());
         }
 
-        auto lightLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
-        auto heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
-        const ui32 tasksCount = msg.GetTasks().size();
-
-        // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by
-        struct TTaskMemory {
-            ui64 Initial = 0;
-            ui64 Elastic = 0;
-        };
-        auto taskMemoryOf = [&](const NYql::NDqProto::TDqTask& dqTask) {
-            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
-            return TTaskMemory{
-                .Initial = initialLimit,
-                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
-            };
-        };
-
-        ui64 externalMemory = 0;
-        ui64 elasticMemory = 0;
-        for (const auto& dqTask: msg.GetTasks()) {
-            const auto taskMemory = taskMemoryOf(dqTask);
-            externalMemory += taskMemory.Initial;
-            elasticMemory += taskMemory.Elastic;
-        }
         ui64 channelMemory = 0;
 
         if (!QueryQuotaManager) {

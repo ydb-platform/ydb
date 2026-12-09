@@ -20,6 +20,7 @@
 
 #include <util/system/user.h>
 #include <util/stream/file.h>
+#include <util/string/printf.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
 
@@ -567,6 +568,31 @@ Y_UNIT_TEST(SExpr) {
         )";
     auto res = Run(s, TSettings{.SExpr = true, .Pretty = true});
     UNIT_ASSERT_NO_DIFF(res, Strip(expectedRes));
+}
+
+Y_UNIT_TEST(PartitionByKeyEmptyInput) {
+    for (const auto input : {"rows", "(Iterator rows)", "(ToFlow rows)"}) {
+        for (const auto handlerResult : {"(AsList marker)", "(Just marker)", "(Iterator (AsList marker))"}) {
+            for (const bool empty : {true, false}) {
+                const auto query = Sprintf(R"((
+                    (let threshold (Int32 '%d))
+                    (let rows (Filter (AsList (Int32 '1) (Int32 '2)) (lambda '(x) (> x threshold))))
+                    (let marker (Int32 '42))
+                    (let result (PartitionByKey %s (lambda '(x) x) (Void) (Void)
+                        (lambda '(groups) %s)))
+                    (let sink (DataSink 'result))
+                    (let world (Write! world sink (Key) (Collect result) '()))
+                    (return (Commit! world sink))
+                ))", empty ? 2 : 0, input, handlerResult);
+                const auto result = Run(query, {.SExpr = true});
+                const auto rows = NYT::NodeFromYsonString(result)[0]["Write"][0]["Data"].AsList();
+                UNIT_ASSERT_VALUES_EQUAL_C(rows.size(), empty ? 0u : 1u, query);
+                if (!empty) {
+                    UNIT_ASSERT_VALUES_EQUAL(rows.front().AsString(), "42");
+                }
+            }
+        }
+    }
 }
 
 Y_UNIT_TEST(Sql0Rows) {

@@ -18,6 +18,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
+#include <util/string/printf.h>
 
 namespace NYql {
 
@@ -1491,6 +1492,25 @@ Y_UNIT_TEST(PartitionsByKeysPreservesVariantConstraints) {
             TExprContext ctx;
             const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
             CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionByKeyEmptyInput) {
+    for (const auto input : {"rows", "(Iterator rows)", "(ToFlow rows)"}) {
+        for (const bool empty : {true, false}) {
+            const auto rows = empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))";
+            const auto program = Sprintf(R"((
+                (let rows %s)
+                (let result (PartitionByKey %s (lambda '(x) x) (Void) (Void)
+                    (lambda '(groups) (AsList (Int32 '42)))))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))", rows, input);
+            TExprContext exprCtx;
+            const auto exprRoot = ParseAndAnnotate(program, exprCtx);
+            CheckConstraint<TEmptyConstraintNode>(exprRoot, "PartitionByKey", empty ? "Empty" : "");
         }
     }
 }

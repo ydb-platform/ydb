@@ -696,7 +696,8 @@ namespace NKikimr::NBsController {
         }
         if (query.GetView() == TQuery::PILES) {
             // A pool filter can hide other pools of the same owner and change its apparent mode.
-            const bool reportBridgeDatabases = !query.HasStoragePool() && !query.StoragePoolIdsSize() && !query.GetFilterPools();
+            const bool reportDatabaseModeCounts = !query.HasStoragePool() && !query.StoragePoolIdsSize() && !query.GetFilterPools();
+            ui64 nonBridgeDatabases = 0;
             NBridgeStorage::TCounts bridgeDatabasesBySyncStatus;
             std::map<TBridgePileId, NBridgeStorage::TCounts> bridgeDatabaseCounts;
             for (auto& [key, owner] : owners) {
@@ -707,7 +708,7 @@ namespace NKikimr::NBsController {
                 if (owner.Mode == NKikimrBridge::ORDINARY && owner.Copies.empty() && !query.HasPileName()) {
                     owner.Copies.try_emplace(TBridgePileId());
                 }
-                const bool bridged = reportBridgeDatabases && owner.Mode == NKikimrBridge::BRIDGED;
+                const bool bridged = reportDatabaseModeCounts && owner.Mode == NKikimrBridge::BRIDGED;
                 NBridgeStorage::TCounts ownerCopies;
                 for (const auto& [pileId, copy] : owner.Copies) {
                     if (!pileId && owner.Mode == NKikimrBridge::MIXED) {
@@ -725,11 +726,14 @@ namespace NKikimr::NBsController {
                 }
                 if (bridged) {
                     bridgeDatabasesBySyncStatus.CountDatabase(ownerCopies.GetStatus());
+                } else if (owner.Mode == NKikimrBridge::ORDINARY) {
+                    ++nonBridgeDatabases;
                 }
             }
             report.MutablePiles()->set_unattributed_storage_pools(unattributedPools);
-            if (reportBridgeDatabases) {
+            if (reportDatabaseModeCounts) {
                 report.MutablePiles()->set_bridge_databases(bridgeDatabasesBySyncStatus.Total);
+                report.MutablePiles()->set_non_bridge_databases(nonBridgeDatabases);
                 if (!query.HasPileName()) {
                     bridgeDatabasesBySyncStatus.ToProto(report.MutablePiles()->mutable_bridge_databases_by_sync_status());
                 }
@@ -742,7 +746,7 @@ namespace NKikimr::NBsController {
                 row.set_pile_name(pile->Name);
                 row.set_pending_backup_configs(pendingBackupConfigs[pile->BridgePileId]);
                 databaseCounts[pile->BridgePileId].ToProto(row.mutable_databases());
-                if (reportBridgeDatabases) {
+                if (reportDatabaseModeCounts) {
                     bridgeDatabaseCounts[pile->BridgePileId].ToProto(row.mutable_bridge_databases());
                 }
                 if (!budget.Account(row)) {

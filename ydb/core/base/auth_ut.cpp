@@ -276,3 +276,37 @@ Y_UNIT_TEST_SUITE(AuthDatabaseAdmin) {
     }
 
 }
+
+Y_UNIT_TEST_SUITE(ClientSchemaModificationPolicy) {
+    Y_UNIT_TEST(FlagsAndCaller) {
+        for (bool enableClientModifications : {false, true}) {
+            for (bool enableClientSchemaRestrictions : {false, true}) {
+                TAppData appData(0, 0, 0, 0, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr);
+                appData.AdministrationAllowedSIDs = {"admin@builtin", "admins@builtin"};
+                appData.FeatureFlags.SetEnableClientModifications(enableClientModifications);
+                appData.FeatureFlags.SetEnableClientSchemaRestrictions(enableClientSchemaRestrictions);
+
+                const NACLib::TUserToken user("user@builtin", {});
+                const NACLib::TUserToken admin("admin@builtin", {});
+                const NACLib::TUserToken member("member@builtin", {"admins@builtin"});
+                UNIT_ASSERT_VALUES_EQUAL(IsClientSchemaModificationAllowed(&appData, &user),
+                    enableClientModifications && !enableClientSchemaRestrictions);
+                UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, &admin));
+                UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, &member));
+                UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, &NACLib::TSystemUsers::Tmp()));
+                UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, nullptr));
+
+                appData.AdministrationAllowedSIDs.clear();
+                UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, &user));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DefaultIsUnrestricted) {
+        TAppData appData(0, 0, 0, 0, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr);
+        appData.AdministrationAllowedSIDs = {"admin@builtin"};
+        const NACLib::TUserToken user("user@builtin", {});
+        UNIT_ASSERT(!appData.FeatureFlags.GetEnableClientSchemaRestrictions());
+        UNIT_ASSERT(IsClientSchemaModificationAllowed(&appData, &user));
+    }
+}

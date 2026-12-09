@@ -538,4 +538,5 @@ message TFeatureFlags {
     // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
     // before starting older binaries. A write-only group can already carry the new policy.
     optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
+    optional bool EnableClientSchemaRestrictions = 421 [default = false];
 }

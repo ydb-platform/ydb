@@ -5,61 +5,34 @@
 namespace NKikimr {
 
     ////////////////////////////////////////////////////////////////////////////
-    // TLevelSegment::TMemIterator
+    // TFlatSstIndex::TIterator
     ////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TLevelSegment<TKey, TMemRec>::TMemIterator {
-    protected:
-        typedef ::NKikimr::TLevelSegment<TKey, TMemRec> TLevelSegment;
-        typedef typename TLevelSegment::TRec TRec;
-
-        const TLevelSegment *Segment;
-        const TRec *Ptr;
+    class TFlatSstIndex<TKey, TMemRec>::TIterator {
+        const TFlatSstIndex *Index = nullptr;
+        const TRec *Ptr = nullptr;
 
         const TRec *Begin() const {
-            return Segment->LoadedIndex.data();
+            return Index->Recs.data();
         }
 
         const TRec *End() const {
-            return Segment->LoadedIndex.data() + Segment->LoadedIndex.size();
-        }
-
-        TRec *Begin() {
-            return const_cast<TLevelSegment *>(Segment)->LoadedIndex.data();
-        }
-
-        TRec *End() {
-            return const_cast<TLevelSegment *>(Segment)->LoadedIndex.data() + Segment->LoadedIndex.size();
+            return Index->Recs.data() + Index->Recs.size();
         }
 
     public:
-        TMemIterator(const TLevelSegment *segment)
-            : Segment(segment)
-            , Ptr(nullptr)
+        TIterator() = default;
+
+        TIterator(const TFlatSstIndex *index)
+            : Index(index)
         {}
-
-        TMemIterator()
-            : Segment(nullptr)
-            , Ptr(nullptr)
-        {}
-
-        TMemIterator(const TMemIterator &i) {
-            Segment = i.Segment;
-            Ptr = i.Ptr;
-        }
-
-        TMemIterator &operator=(const TMemIterator &i) {
-            Segment = i.Segment;
-            Ptr = i.Ptr;
-            return *this;
-        }
 
         bool Valid() const {
             return Ptr && Ptr >= Begin() && Ptr < End();
         }
 
         void Next() {
-            Y_DEBUG_ABORT_UNLESS(Ptr && Ptr < End() && Ptr >= Begin());
+            Y_DEBUG_ABORT_UNLESS(Valid());
             ++Ptr;
         }
 
@@ -73,7 +46,7 @@ namespace NKikimr {
             return Ptr->GetKey();
         }
 
-        const TMemRec GetMemRec() const {
+        TMemRec GetMemRec() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
             return Ptr->GetMemRec();
         }
@@ -92,66 +65,142 @@ namespace NKikimr {
             Ptr = ::LowerBound(Begin(), End(), key);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            merger->AddFromSegment(Ptr->GetMemRec(), Segment->GetOutbound(), GetCurKey(), Segment->Info.LastLsn, Segment);
-        }
-
-        template <class Heap>
-        void PutToHeap(Heap& heap) {
-            heap.Add(this);
-        }
-
-        bool operator == (const TMemIterator &it) const {
-            Y_ABORT_UNLESS(Segment == it.Segment);
+        bool operator == (const TIterator &it) const {
             return Ptr == it.Ptr;
-        }
-
-        bool operator != (const TMemIterator &it) const {
-            return !operator == (it);
-        }
-
-        TDiskDataExtractor *GetDiskData(TDiskDataExtractor *extr) const {
-            return Ptr->GetMemRec().GetDiskData(extr, Segment->GetOutbound());
-        }
-
-        const TLevelSegment *GetSstPtr() const {
-            return Segment;
-        }
-
-        const TDiskPart *GetOutbound() const {
-            return Segment->GetOutbound();
         }
     };
 
-    template <>
-    class TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator : private NLogoBlobIndex::TSplitIndex::TIterator {
-        using TBase = NLogoBlobIndex::TSplitIndex::TIterator;
-        using TLevelSegment = ::NKikimr::TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>;
+    ////////////////////////////////////////////////////////////////////////////
+    // TLogoBlobSstIndex::TIterator: the iterator of whichever form the index holds
+    ////////////////////////////////////////////////////////////////////////////
+    class TLogoBlobSstIndex::TIterator {
+        using TIterators = std::variant<
+            TTwoLevelLogoBlobSstIndex::TIterator,
+            TPackedLogoBlobSstIndex::TIterator>;
+
+        TIterators It; // default: an iterator over no index, i.e. invalid
+
+        // Not std::visit: libc++ dispatches through a function-pointer table that the compiler does not always fold
+        // away (4x slower scans in a benchmark). Not std::get either: the variant is never valueless (no iterator
+        // constructor throws), and with Y_ASSUME saying so the compiler tests the stored index once, with no throw path.
+        template <class TFunc>
+        decltype(auto) Visit(TFunc&& f) const {
+            static_assert(std::variant_size_v<TIterators> == 2);
+            Y_ASSUME(std::get_if<0>(&It) || std::get_if<1>(&It));
+            if (const auto* it = std::get_if<0>(&It)) {
+                return f(*it);
+            }
+            return f(*std::get_if<1>(&It));
+        }
+
+        template <class TFunc>
+        decltype(auto) Visit(TFunc&& f) {
+            static_assert(std::variant_size_v<TIterators> == 2);
+            Y_ASSUME(std::get_if<0>(&It) || std::get_if<1>(&It));
+            if (auto* it = std::get_if<0>(&It)) {
+                return f(*it);
+            }
+            return f(*std::get_if<1>(&It));
+        }
 
     public:
-        TMemIterator(const TLevelSegment* segment)
-            : TBase(segment)
+        TIterator() = default;
+
+        TIterator(const TLogoBlobSstIndex* index)
+            : It(std::visit([](const auto& form) { return TIterators(&form); }, index->Form))
         {}
 
-        TMemIterator() = default;
+        bool Valid() const {
+            return Visit([](const auto& it) { return it.Valid(); });
+        }
 
-        using TBase::GetMemRec;
-        using TBase::Next;
-        using TBase::Prev;
-        using TBase::Seek;
-        using TBase::SeekToFirst;
-        using TBase::SeekToLast;
-        using TBase::Valid;
+        void Next() {
+            Visit([](auto& it) { it.Next(); });
+        }
+
+        void Prev() {
+            Visit([](auto& it) { it.Prev(); });
+        }
 
         TKeyLogoBlob GetCurKey() const {
-            return GetKey();
+            return Visit([](const auto& it) { return it.GetCurKey(); });
+        }
+
+        TMemRecLogoBlob GetMemRec() const {
+            return Visit([](const auto& it) { return it.GetMemRec(); });
+        }
+
+        void SeekToFirst() {
+            Visit([](auto& it) { it.SeekToFirst(); });
+        }
+
+        void SeekToLast() {
+            Visit([](auto& it) { it.SeekToLast(); });
+        }
+
+        void Seek(const TKeyLogoBlob& key) {
+            Visit([&](auto& it) { it.Seek(key); });
+        }
+
+        bool operator == (const TIterator& it) const {
+            return It == it.It;
+        }
+    };
+
+    ////////////////////////////////////////////////////////////////////////////
+    // TLevelSegment::TMemIterator
+    //
+    // Value-type iterator over one SST: the index iterator plus what needs the segment (outbound, lsn)
+    ////////////////////////////////////////////////////////////////////////////
+    template <class TKey, class TMemRec>
+    class TLevelSegment<TKey, TMemRec>::TMemIterator {
+    protected:
+        const TLevelSegment *Segment = nullptr;
+        typename TIndex::TIterator It; // default: invalid
+
+    public:
+        TMemIterator() = default;
+
+        explicit TMemIterator(const TLevelSegment *segment)
+            : Segment(segment)
+            , It(&segment->Index)
+        {}
+
+        bool Valid() const {
+            return It.Valid();
+        }
+
+        void Next() {
+            It.Next();
+        }
+
+        void Prev() {
+            It.Prev();
+        }
+
+        TKey GetCurKey() const {
+            return It.GetCurKey();
+        }
+
+        TMemRec GetMemRec() const {
+            return It.GetMemRec();
+        }
+
+        void SeekToFirst() {
+            It.SeekToFirst();
+        }
+
+        void SeekToLast() {
+            It.SeekToLast();
+        }
+
+        void Seek(const TKey& key) {
+            It.Seek(key);
         }
 
         template <class TRecordMerger>
         void PutToMerger(TRecordMerger* merger) {
-            const auto* segment = GetSstPtr();
-            merger->AddFromSegment(GetMemRec(), segment->GetOutbound(), GetCurKey(), segment->Info.LastLsn, segment);
+            merger->AddFromSegment(GetMemRec(), Segment->GetOutbound(), GetCurKey(), Segment->Info.LastLsn, Segment);
         }
 
         template <class Heap>
@@ -160,37 +209,17 @@ namespace NKikimr {
         }
 
         bool operator == (const TMemIterator& it) const {
-            return TBase::operator==(it);
+            Y_ABORT_UNLESS(Segment == it.Segment);
+            return It == it.It;
         }
 
         TDiskDataExtractor* GetDiskData(TDiskDataExtractor* extr) const {
-            return GetMemRec().GetDiskData(extr, GetOutbound());
+            return GetMemRec().GetDiskData(extr, Segment->GetOutbound());
         }
 
         const TLevelSegment* GetSstPtr() const {
-            return static_cast<const TLevelSegment*>(GetIndex());
-        }
-
-        const TDiskPart* GetOutbound() const {
-            return GetSstPtr()->GetOutbound();
+            return Segment;
         }
     };
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSegment methods
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    TKey TLevelSegment<TKey, TMemRec>::FirstKey() const {
-        TMemIterator it(this);
-        it.SeekToFirst();
-        return it.GetCurKey();
-    }
-
-    template <class TKey, class TMemRec>
-    TKey TLevelSegment<TKey, TMemRec>::LastKey() const {
-        TMemIterator it(this);
-        it.SeekToLast();
-        return it.GetCurKey();
-    }
 
 } // NKikimr

@@ -538,4 +538,6 @@ message TFeatureFlags {
     // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
     // before starting older binaries. A write-only group can already carry the new policy.
     optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
+    // Selects the packed in-memory LogoBlob SST index at VDisk startup; the on-disk format is unchanged.
+    optional bool EnableVDiskPackedSstIndex = 421 [default = false, (RequireRestart) = true];
 }

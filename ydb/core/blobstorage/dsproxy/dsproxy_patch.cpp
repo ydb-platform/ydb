@@ -314,12 +314,15 @@ public:
 
         ui64 expectedCookie = ((ui64)OriginalId.Hash() << 32) | PatchedId.Hash();
         bool incorrectCookie = ev->Cookie != expectedCookie;
-        Y_ABORT_UNLESS(record.HasStatus());
+        bool missingStatus = !record.HasStatus();
         bool fail = incorrectCookie
+            || missingStatus
             || record.GetStatus() != NKikimrProto::OK;
         if (fail) {
             if (incorrectCookie) {
                 ErrorReason = "Couldn't put the patched blob; Received TEvVMovedPatchResult with wrong cookie";
+            } else if (missingStatus) {
+                ErrorReason = "Couldn't put the patched blob; Received TEvVMovedPatchResult without status";
             } else {
                 TString subErrorReason;
                 if (record.HasErrorReason()) {
@@ -341,20 +344,21 @@ public:
     }
 
     void Handle(TEvBlobStorage::TEvVPatchFoundParts::TPtr &ev) {
-        ReceivedFoundParts++;
-
-        if (Info->Type.ErasureFamily() != TErasureType::ErasureMirror) {
-            if (ReceivedFoundParts == SentStarts / 2 + SentStarts % 2) {
-                ScheduleWakeUp(VPatchStartTag);
-            }
-        }
-
         NKikimrBlobStorage::TEvVPatchFoundParts &record = ev->Get()->Record;
 
-        Y_ABORT_UNLESS(record.HasCookie());
+        if (!record.HasCookie() || !record.HasStatus() || record.GetCookie() >= VDisks.size()) {
+            YDB_LOG_PATCH_LOG(PRI_WARN, "Received malformed VPatchFoundParts, start fallback",
+                {"marker", "BPPA44"},
+                {"HasCookie", record.HasCookie()},
+                {"Cookie", record.HasCookie() ? record.GetCookie() : 0},
+                {"HasStatus", record.HasStatus()},
+                {"VDisks", VDisks.size()});
+            StopVPatch();
+            StartFallback();
+            return;
+        }
         ui8 subgroupIdx = record.GetCookie();
 
-        Y_ABORT_UNLESS(record.HasStatus());
         NKikimrProto::EReplyStatus status = record.GetStatus();
 
         TString errorReason;
@@ -362,8 +366,37 @@ public:
             errorReason = record.GetErrorReason();
         }
 
-        bool wasReceived = std::exchange(ReceivedResponseFlags[subgroupIdx], true);
-        Y_ABORT_UNLESS(!wasReceived);
+        if (std::exchange(ReceivedResponseFlags[subgroupIdx], true)) {
+            YDB_LOG_PATCH_LOG(PRI_WARN, "Received repeated VPatchFoundParts, start fallback",
+                {"marker", "BPPA45"},
+                {"SubgroupIdx", (ui32)subgroupIdx},
+                {"VDiskId", VDisks[subgroupIdx]});
+            StopVPatch();
+            StartFallback();
+            return;
+        }
+
+        for (auto &partId : record.GetOriginalParts()) {
+            if (partId == 0 || partId > Info->Type.TotalPartCount()) {
+                YDB_LOG_PATCH_LOG(PRI_WARN, "Received VPatchFoundParts with invalid part id, start fallback",
+                    {"marker", "BPPA46"},
+                    {"SubgroupIdx", (ui32)subgroupIdx},
+                    {"VDiskId", VDisks[subgroupIdx]},
+                    {"PartId", partId},
+                    {"TotalPartCount", Info->Type.TotalPartCount()});
+                StopVPatch();
+                StartFallback();
+                return;
+            }
+        }
+
+        ReceivedFoundParts++;
+
+        if (Info->Type.ErasureFamily() != TErasureType::ErasureMirror) {
+            if (ReceivedFoundParts == SentStarts / 2 + SentStarts % 2) {
+                ScheduleWakeUp(VPatchStartTag);
+            }
+        }
 
         if (status == NKikimrProto::ERROR) {
             ErrorResponses++;
@@ -408,13 +441,31 @@ public:
     void Handle(TEvBlobStorage::TEvVPatchResult::TPtr &ev) {
         NKikimrBlobStorage::TEvVPatchResult &record = ev->Get()->Record;
 
-        Y_ABORT_UNLESS(record.HasCookie());
+        if (!record.HasCookie() || !record.HasStatus() || record.GetCookie() >= VDisks.size()) {
+            YDB_LOG_PATCH_LOG(PRI_WARN, "Received malformed VPatchResult, start fallback",
+                {"marker", "BPPA47"},
+                {"HasCookie", record.HasCookie()},
+                {"Cookie", record.HasCookie() ? record.GetCookie() : 0},
+                {"HasStatus", record.HasStatus()},
+                {"VDisks", VDisks.size()});
+            StartFallback();
+            return;
+        }
         ui8 subgroupIdx = record.GetCookie();
         if (ForceStopFlags[subgroupIdx]) {
             return; // ignore force stop response
         }
-        ReceivedResults++;
 
+        if (std::exchange(ReceivedResponseFlags[subgroupIdx], true)) {
+            YDB_LOG_PATCH_LOG(PRI_WARN, "Received repeated VPatchResult, start fallback",
+                {"marker", "BPPA48"},
+                {"SubgroupIdx", (ui32)subgroupIdx},
+                {"VDiskId", VDisks[subgroupIdx]});
+            StartFallback();
+            return;
+        }
+
+        ReceivedResults++;
 
         if (Info->Type.ErasureFamily() != TErasureType::ErasureMirror) {
             if (ReceivedResults == SentVPatchDiff / 2 + SentVPatchDiff % 2) {
@@ -423,7 +474,6 @@ public:
         }
 
         PullOutStatusFlagsAndFressSpace(record);
-        Y_ABORT_UNLESS(record.HasStatus());
         NKikimrProto::EReplyStatus status = record.GetStatus();
         TString errorReason;
         if (record.HasErrorReason()) {
@@ -437,9 +487,6 @@ public:
             {"VDiskID", VDisks[subgroupIdx]},
             {"ReceivedResults", static_cast<TString>(TStringBuilder() << ReceivedResults << '/' << Info->Type.TotalPartCount())},
             {"ErrorReason", errorReason});
-
-        bool wasReceived = std::exchange(ReceivedResponseFlags[subgroupIdx], true);
-        Y_ABORT_UNLESS(!wasReceived);
 
         if (status != NKikimrProto::OK) {
             YDB_LOG_PATCH_LOG(PRI_DEBUG, "Start Fallback strategy from handling VPatchResult",

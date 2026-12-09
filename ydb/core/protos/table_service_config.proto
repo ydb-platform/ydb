@@ -670,4 +670,7 @@ message TTableServiceConfig {
 
     // Capture and return the new RBO operator plan at the pre-CBO checkpoint.
     optional bool EnableNewRboPreCboSnapshot = 160 [default = false];
+
+    // Estimate memory availability for a task as if all local tasks of its query had the same reservation.
+    optional bool EnableTaskAwareMemoryAvailability = 161 [default = true, (InvalidateCompileCache) = false];
 };

@@ -1841,13 +1841,8 @@ private:
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
-<<<<<<< HEAD
-                    && !localDefaultColumnsIds.contains(columnName)) {
-                AFL_ENSURE(isDefaultColumn(columnName));
-=======
                     && !localDefaultColumns.contains(columnName)) {
-                YDB_LOG_ENSURE(isDefaultColumn(columnName));
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+                AFL_ENSURE(isDefaultColumn(columnName));
                 columnToOrder[columnName] = number++;
             }
         }
@@ -1855,12 +1850,7 @@ private:
         // Default columns with local processing
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName) && !columnToOrder.contains(columnName)) {
-<<<<<<< HEAD
-                AFL_ENSURE(isDefaultColumn(columnName));
-                AFL_ENSURE(localDefaultColumnsIds.contains(columnName));
-=======
-                YDB_LOG_ENSURE(localDefaultColumns.contains(columnName));
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+                AFL_ENSURE(localDefaultColumns.contains(columnName));
                 columnToOrder[columnName] = number++;
             }
         }
@@ -2106,13 +2096,8 @@ private:
     TVector<TStringBuf> FillLookupColumns(const TKqpTableSinkSettings& settings, NKikimrKqp::TKqpTableSinkSettings& settingsProto,
             const TKikimrTableMetadataPtr& tableMeta, const TSinkInputShape& shape,
             const THashSet<TStringBuf>& columnsSet, const THashSet<TStringBuf>& mainKeyColumnsSet, THashSet<TStringBuf>& localDefaultColumns,
-<<<<<<< HEAD
-            const bool streamIndexWrite) {
-        AFL_ENSURE(settings.Mode().StringValue() != "insert");
-=======
             const THashSet<TStringBuf>& sequenceColumnsToRead, const bool streamIndexWrite) {
-        YDB_LOG_ENSURE(settings.Mode().StringValue() != "insert");
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+        AFL_ENSURE(settings.Mode().StringValue() != "insert");
 
         THashSet<TStringBuf> lookupColumnsSet = sequenceColumnsToRead;
         if (streamIndexWrite) {

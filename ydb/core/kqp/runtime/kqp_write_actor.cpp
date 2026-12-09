@@ -2217,12 +2217,8 @@ public:
         , Alloc(std::move(alloc))
         , Database(std::move(database)) {
 
-<<<<<<< HEAD
-        AFL_ENSURE(!keyColumns.empty());
-=======
         SequenceDefaultColumns.Swap(sequenceDefaultColumns);
-        YDB_LOG_ENSURE(!keyColumns.empty());
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+        AFL_ENSURE(!keyColumns.empty());
         for (const auto& keyColumn : keyColumns) {
             NScheme::TTypeInfo typeInfo = NScheme::TypeInfoFromProto(keyColumn.GetTypeId(), keyColumn.GetTypeInfo());
             KeyColumnTypes.push_back(typeInfo);
@@ -2476,11 +2472,7 @@ private:
         auto filteredBatch = rowsBatcher->Flush();
         ProcessBatches.push_back(std::move(filteredBatch));
         ProcessCells.clear();
-<<<<<<< HEAD
-        KeyToIndexes.clear();
-=======
         KeyToFirstIndex.clear();
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
 
         if (ProcessBatches.back()->GetRowsCount() == 0) {
             ProcessBatches.clear();
@@ -2496,18 +2488,10 @@ private:
 
     using TPrimaryKeysSet = THashSet<TConstArrayRef<TCell>, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals>;
 
-<<<<<<< HEAD
-    TPrimaryKeysSet PrepareProcessCellsAndKeys() {
-        TPrimaryKeysSet primaryKeysSet;
-        size_t index = 0;
-        ProcessCells.clear();
-        KeyToIndexes.clear();
-=======
     std::vector<TConstArrayRef<TCell>> PrepareProcessCellsAndKeys() {
         std::vector<TConstArrayRef<TCell>> primaryKeys;
         ProcessCells.clear();
         KeyToFirstIndex.clear();
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
         for (const auto& batch : ProcessBatches) {
             for (const auto& row : GetRows(batch)) {
                 const auto& key = row.first(KeyColumnTypes.size());
@@ -2515,62 +2499,33 @@ private:
                     primaryKeys.push_back(key);
                 }
                 ProcessCells.push_back(row);
-<<<<<<< HEAD
-                primaryKeysSet.insert(key);
-                KeyToIndexes[key].push_back(index++);
-=======
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
             }
         }
         return primaryKeys;
     }
 
     bool StartMainTableLock() {
-<<<<<<< HEAD
         AFL_ENSURE(NeedLock());
         AFL_ENSURE(ProcessCells.empty());
-        AFL_ENSURE(KeyToIndexes.empty());
-        TPrimaryKeysSet primaryKeysSet = PrepareProcessCellsAndKeys();
+        AFL_ENSURE(KeyToFirstIndex.empty());
+        const auto primaryKeys = PrepareProcessCellsAndKeys();
         AFL_ENSURE(!ProcessCells.empty());
 
         auto& lockInfo = PathLockInfo.at(PathId);
-        lockInfo.LockActor->AddLockTask(
-            Cookie,
-            std::vector<TConstArrayRef<TCell>>(primaryKeysSet.begin(), primaryKeysSet.end()));
-=======
-        YDB_LOG_ENSURE(NeedLock());
-        YDB_LOG_ENSURE(ProcessCells.empty());
-        YDB_LOG_ENSURE(KeyToFirstIndex.empty());
-        const auto primaryKeys = PrepareProcessCellsAndKeys();
-        YDB_LOG_ENSURE(!ProcessCells.empty());
-
-        auto& lockInfo = PathLockInfo.at(PathId);
-        lockInfo.LockActor->AddLockTask(Cookie, primaryKeys, /*collectRows=*/true);
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+        lockInfo.LockActor->AddLockTask(Cookie, primaryKeys);
         State = EState::LOCK_MAIN_TABLE;
         return true;
     }
 
     bool StartMainTableLookup() {
-<<<<<<< HEAD
         AFL_ENSURE(NeedLookup());
         AFL_ENSURE(ProcessCells.empty());
-        AFL_ENSURE(KeyToIndexes.empty());
+        AFL_ENSURE(KeyToFirstIndex.empty());
         AFL_ENSURE(OperationType != NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT);
         AFL_ENSURE(PathLookupInfo.at(PathId).KeyIndexes.empty());
 
-        TPrimaryKeysSet primaryKeysSet = PrepareProcessCellsAndKeys();
-        AFL_ENSURE(!ProcessCells.empty());
-=======
-        YDB_LOG_ENSURE(NeedLookup());
-        YDB_LOG_ENSURE(ProcessCells.empty());
-        YDB_LOG_ENSURE(KeyToFirstIndex.empty());
-        YDB_LOG_ENSURE(OperationType != NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT);
-        YDB_LOG_ENSURE(PathLookupInfo.at(PathId).KeyIndexes.empty());
-
         const auto primaryKeys = PrepareProcessCellsAndKeys();
-        YDB_LOG_ENSURE(!ProcessCells.empty());
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
+        AFL_ENSURE(!ProcessCells.empty());
 
         auto& lookupInfo = PathLookupInfo.at(PathId);
         lookupInfo.Lookup->AddLookupTask(Cookie, primaryKeys);
@@ -2611,11 +2566,7 @@ private:
         }
         ProcessBatches.clear();
         ProcessCells.clear();
-<<<<<<< HEAD
-        KeyToIndexes.clear();
-=======
         KeyToFirstIndex.clear();
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
 
         if (!PathLookupInfo.empty()) {
             // Need to lookup unique indexes.
@@ -2677,10 +2628,10 @@ private:
 
     void BuildLookupRowMissing(size_t index, size_t firstKeyIndex,
             size_t lookupColumnsCount, IRowsBatcher& rowsBatcher) {
-        YDB_LOG_ENSURE(firstKeyIndex <= index);
+        AFL_ENSURE(firstKeyIndex <= index);
         const auto& cells = ProcessCells[index];
         const auto& firstCells = ProcessCells[firstKeyIndex];
-        YDB_LOG_ENSURE(firstCells.size() == cells.size());
+        AFL_ENSURE(firstCells.size() == cells.size());
         for (size_t i = 0; i < cells.size(); ++i) {
             if (firstKeyIndex != index && SequenceDefaultColumns.Test(i)) {
                 rowsBatcher.AddCell(firstCells[i]);
@@ -2752,11 +2703,7 @@ private:
 
         readCells.clear();
         keyToReadCellsIndex.clear();
-<<<<<<< HEAD
-        KeyToIndexes.clear();
-=======
         KeyToFirstIndex.clear();
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
         ProcessBatches.clear();
         ProcessCells.clear();
 
@@ -3209,8 +3156,7 @@ private:
     };
     std::vector<TWrite> Writes;
     std::vector<TConstArrayRef<TCell>> ProcessCells;
-<<<<<<< HEAD
-    THashMap<TConstArrayRef<TCell>, std::vector<ui32>, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> KeyToIndexes;
+    THashMap<TConstArrayRef<TCell>, size_t, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> KeyToFirstIndex;
 };
 
 class TWriteTasksPlanner {
@@ -3332,9 +3278,6 @@ private:
     THashMap<TPathId, TTableLock> TableLocks;
     TMap<i64, std::reference_wrapper<TKqpWriteTask>> PriorityToBlockedTask;
     i64 FirstUnknownPriority = 0;
-=======
-    THashMap<TConstArrayRef<TCell>, size_t, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> KeyToFirstIndex;
->>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
 };
 
 class TKqpDirectWriteActor : public TActorBootstrapped<TKqpDirectWriteActor>, public NYql::NDq::IDqComputeActorAsyncOutput, public IKqpTableWriterCallbacks {
@@ -4633,7 +4576,7 @@ public:
         TDynBitMap sequenceDefaultColumns;
         if (!settings.LookupColumns.empty() && !settings.DefaultColumns.empty()) {
             defaultMap = BuildDefaultMap(settings.DefaultColumns, settings.Columns, settings.LookupColumns);
-            YDB_LOG_ENSURE(defaultMap.size() == settings.Columns.size());
+            AFL_ENSURE(defaultMap.size() == settings.Columns.size());
             for (size_t i = settings.KeyColumns.size(); i < settings.Columns.size(); ++i) {
                 // Only omitted defaults have a lookup position in defaultMap.
                 if (defaultMap[i] != 0

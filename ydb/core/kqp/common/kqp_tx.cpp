@@ -12,8 +12,10 @@ namespace {
 template <typename TFunc>
 void ForEachWrittenTable(const TKqpPhyTxHolder& tx, TFunc&& visit) {
     auto visitSink = [&](const NKqpProto::TKqpInternalSink& sink) {
-        if (sink.HasTableSinkSettings()) {
-            const auto& settings = sink.GetTableSinkSettings();
+        const auto& sinkSettings = sink.GetSettings();
+        if (sinkSettings.Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+            NKikimrKqp::TKqpTableSinkSettings settings;
+            AFL_ENSURE(sinkSettings.UnpackTo(&settings));
             const auto& table = settings.GetTable();
             visit(TPathId(table.GetOwnerId(), table.GetTableId()));
             for (const auto& index : settings.GetIndexes()) {

@@ -132,6 +132,7 @@ public:
         Functions_["ToStream"] = &TCallableConstraintTransformer::CopyAllFrom<0>;
         Functions_["ToSequence"] = &TCallableConstraintTransformer::CopyAllFrom<0>;
         Functions_["Collect"] = &TCallableConstraintTransformer::CopyAllFrom<0>;
+        Functions_["Block"] = &TCallableConstraintTransformer::BlockWrap;
         Functions_["PruneAdjacentKeys"] = &TCallableConstraintTransformer::PruneKeysWrap<true>;
         Functions_["PruneKeys"] = &TCallableConstraintTransformer::PruneKeysWrap<false>;
         Functions_["FilterNullMembers"] = &TCallableConstraintTransformer::FromFirst<TSortedConstraintNode, TPartOfSortedConstraintNode, TChoppedConstraintNode, TPartOfChoppedConstraintNode, TEmptyConstraintNode, TUniqueConstraintNode, TPartOfUniqueConstraintNode, TDistinctConstraintNode, TPartOfDistinctConstraintNode, TPartOfStreamingConstraintNode, TVarIndexConstraintNode, TStreamingConstraintNode>;
@@ -244,8 +245,8 @@ public:
         Functions_["Condense"] = &TCallableConstraintTransformer::CondenseWrap;
         Functions_["Condense1"] = &TCallableConstraintTransformer::Condense1Wrap<false>;
         Functions_["GroupingCore"] = &TCallableConstraintTransformer::InheriteEmptyFromInput;
-        Functions_["Chopper"] = &TCallableConstraintTransformer::InheriteEmptyFromInput;
-        Functions_["WideChopper"] = &TCallableConstraintTransformer::InheriteEmptyFromInput;
+        Functions_["Chopper"] = &TCallableConstraintTransformer::ChopperWrap;
+        Functions_["WideChopper"] = &TCallableConstraintTransformer::ChopperWrap;
         Functions_["WideCombiner"] = &TCallableConstraintTransformer::InheriteEmptyFromInput;
         Functions_["WideCondense1"] = &TCallableConstraintTransformer::Condense1Wrap<true>;
         Functions_["Aggregate"] = &TCallableConstraintTransformer::AggregateWrap<true>;
@@ -381,6 +382,13 @@ private:
         return TStatus::Ok;
     }
 
+    TStatus BlockWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
+        if (const auto status = UpdateLambdaConstraints(input->Head()); status != TStatus::Ok) {
+            return status;
+        }
+        return CopyAllFrom<0>(input, output, ctx);
+    }
+
     template <class... TConstraints>
     TStatus FromFirst(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
         Y_UNUSED(output);
@@ -457,6 +465,28 @@ private:
         if (status != TStatus::Ok) {
             return status;
         }
+        return FromFirst<TEmptyConstraintNode>(input, output, ctx);
+    }
+
+    TStatus ChopperWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
+        const auto& chop = input->Child(2)->Tail();
+        if (!chop.IsCallable("Bool") || chop.Head().Content() != "false") {
+            return InheriteEmptyFromInput(input, output, ctx);
+        }
+
+        // A constant-false switch passes the entire input to a single handler invocation.
+        for (size_t i = 1; i < 3; ++i) {
+            if (const auto status = UpdateLambdaConstraints(*input->Child(i)); status != TStatus::Ok) {
+                return status;
+            }
+        }
+        auto& handler = input->TailRef();
+        TSmallVec<TConstraintNode::TListType> argConstraints(handler->Head().ChildrenSize());
+        argConstraints.back() = input->Head().GetAllConstraints();
+        if (const auto status = UpdateLambdaConstraints(handler, ctx, argConstraints); status != TStatus::Ok) {
+            return status;
+        }
+        input->CopyConstraints(input->Tail());
         return FromFirst<TEmptyConstraintNode>(input, output, ctx);
     }
 

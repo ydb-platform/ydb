@@ -9,6 +9,7 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_constraint_streaming.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -16,14 +17,21 @@
 #include <library/cpp/iterator/zip.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/cast.h>
+#include <util/string/builder.h>
 
 namespace NYql {
 
 Y_UNIT_TEST_SUITE(TYqlExprConstraints) {
 
+void EnableFixedPartitionsByKeysBehavior(TTypeAnnotationContext& types) {
+    types.FixedPartitionsByKeysBehavior = true;
+}
+
 struct TParseAndAnnotateSettings {
+    void (*ConfigureTypes)(TTypeAnnotationContext&) = nullptr;
     bool EnableMatchRecognize = false;
     bool EnableOptimization = false;
+    bool EnablePeephole = false;
     bool EnableKeepWorld = false;
     TLangVersion LangVer = MinLangVersion;
     TStringBuf ExpectedError;
@@ -40,6 +48,9 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
     typeAnnotationContext->RandomProvider = CreateDeterministicRandomProvider(1);
     typeAnnotationContext->MatchRecognize = settings.EnableMatchRecognize;
+    if (settings.ConfigureTypes) {
+        settings.ConfigureTypes(*typeAnnotationContext);
+    }
     if (settings.OptimizerFlag) {
         typeAnnotationContext->OptimizerFlags.insert(to_lower(TString(settings.OptimizerFlag)));
     }
@@ -65,6 +76,14 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
         .AddPostTypeAnnotation();
     if (settings.EnableOptimization) {
         pipeline.AddCommonOptimization();
+    }
+    if (settings.EnablePeephole) {
+        pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+                         bool hasNonDeterministicFunctions = false;
+                         // The final stage deliberately removes AssumeUnique and AssumeDistinct.
+                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, nullptr,
+                                                     hasNonDeterministicFunctions, {.WithFinalStageRules = false});
+                     }), "Peephole");
     }
     auto transformer = pipeline.Build();
 
@@ -1411,6 +1430,178 @@ Y_UNIT_TEST(DistinctExOverWideFlow) {
     TExprContext exprCtx;
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraint<TDistinctConstraintNode>(exprRoot, "LazyList", "Distinct((one,{two,xxx},yyy))");
+}
+
+Y_UNIT_TEST(PartitionsByKeysEmptyConstraint) {
+    for (const bool emptyInput : {false, true}) {
+        for (const bool emptyHandler : {false, true}) {
+            const TString query = TStringBuilder() << R"((
+                (let input )" << (emptyInput ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))")
+                                                   << R"()
+                (let result (PartitionsByKeys input (lambda '(item) item) (Void) (Void)
+                    (lambda '(items) )" << (emptyHandler ? "(List (ListType (DataType 'String)))" : "(AsList (String 'result))")
+                                                   << R"()))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) result '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior});
+            CheckConstraint<TEmptyConstraintNode>(root, "PartitionsByKeys", emptyInput || emptyHandler ? "Empty" : "");
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysEmptyInput) {
+    const TStringBuf query = R"((
+        (let input (EmptyIterator (FlowType (DataType 'Int32))))
+        (let result (PartitionsByKeys input (lambda '(item) item) (Void) (Void)
+            (lambda '(items) (ToFlow (AsList (String 'result))))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    for (const bool optimize : {false, true}) {
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        const auto write = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+        UNIT_ASSERT(write);
+        CheckConstraint<TEmptyConstraintNode>(*write->Child(3), "Empty");
+        UNIT_ASSERT_VALUES_EQUAL(bool(FindNode(root, [](const TExprNode::TPtr& node) {
+                                     return node->IsCallable("PartitionsByKeys");
+                                 })), !optimize);
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysPreservesVariantConstraints) {
+    for (const bool peephole : {false, true}) {
+        for (const TStringBuf partition : {
+                 "(PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) (Take items (Uint64 '1))))",
+                 "(Chopper (ToFlow input) (lambda '(item) (Int32 '0)) (lambda '(key item) (Bool 'false)) (lambda '(key items) (Take items (Uint64 '1))))"}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (AssumeDistinct (AssumeUnique
+                    (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                        (Pickle (AsList (AsStruct '('key (Int32 '1)))))) '('key)) '('key)))
+                (let input (Mux '(list list)))
+                (let result )" << partition << R"()
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+            CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
+        }
+    }
+}
+
+Y_UNIT_TEST(ChopperIndependentHandlerPreservesUnique) {
+    const TStringBuf query = R"((
+        (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+        (let rows (AssumeUnique (AsList (AsStruct '('key (Int32 '42)))) '('key)))
+        (let count (Unpickle (DataType 'Uint64) (Pickle (Uint64 '2))))
+        (let result (Chopper (Take (ToFlow input) count) (lambda '(item) (Int32 '0))
+            (lambda '(key item) (Bool 'false)) (lambda '(key group) (ToFlow rows))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    for (const bool optimize : {false, true}) {
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysIndependentHandlerConstraints) {
+    for (const bool peephole : {false, true}) {
+        const TStringBuf query = R"((
+            (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let rows (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '42)))))) '('key)) '('key)))
+            (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) rows)))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", "Distinct((key))");
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysIndependentHandlerVariantConstraints) {
+    for (const bool peephole : {false, true}) {
+        const TStringBuf query = R"((
+            (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let rows (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '42)))))) '('key)) '('key)))
+            (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) (Mux '(rows rows)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
+    }
+}
+
+Y_UNIT_TEST(BlockEmptyConstraint) {
+    for (const bool empty : {false, true}) {
+        const TString query = TStringBuilder() << R"((
+            (let input )" << (empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))")
+                                               << R"()
+            (let result (Block (lambda '(parent) (Collect (ToFlow input (DependsOn parent))))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TEmptyConstraintNode>(root, "Block", empty ? "Empty" : "");
+    }
+}
+
+void CheckWideChopperSingleGroupConstraints(TStringBuf keys, TStringBuf keyArgs) {
+    for (const TStringBuf chop : {"false", "true"}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '1)))))) '('key)) '('key)))
+            (let input (ExpandMap (ToFlow list) (lambda '(item) (Member item 'key))))
+            (let result (WideChopper input (lambda '(item) )"
+                                               << keys << R"()
+                (lambda '()" << keyArgs << " item) (Bool '"
+                                               << chop
+                                               << R"())
+                (lambda '()" << keyArgs << R"( items) (Take items (Uint64 '1)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key)
+                (Collect (NarrowMap result (lambda '(item) (AsStruct '('key item))))) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", chop == "false" ? "Distinct((key))" : "");
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", chop == "false" ? "Unique((key))" : "");
+    }
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraints) {
+    CheckWideChopperSingleGroupConstraints("item", "key");
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithoutKeys) {
+    CheckWideChopperSingleGroupConstraints("", "");
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithMultipleKeys) {
+    CheckWideChopperSingleGroupConstraints("item (Int32 '0)", "key1 key2");
 }
 
 Y_UNIT_TEST(PartitionsByKeysWithCondense1) {

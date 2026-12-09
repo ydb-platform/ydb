@@ -465,7 +465,13 @@ message TFeatureFlags {
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
+<<<<<<< HEAD
     optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
+=======
+    // Disables client access to built-in PostgreSQL compatibility in YDB.
+    optional bool DisablePgCompatibility = 400 [default = true];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
+>>>>>>> 6b5ae50f06c (Enable interpile get traffic optimizations by default in Bridge mode (#62271))
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];

@@ -185,6 +185,121 @@ namespace {
 
 Y_UNIT_TEST_SUITE(BridgeRouting) {
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(ClientRequestCounters) {
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        const auto pool = GetBridgeRequestCounters(env, 1);
+        const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        const TString data(300, 'x');
+        const TLogoBlobID first(100500, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID second(100500, 1, 2, 0, data.size(), 0);
+        const TLogoBlobID missing(100500, 1, 3, 0, 19, 0);
+        const auto put = GetBridgeHandleCounters(pool, "PutUserData", "4096");
+        const auto get = GetBridgeHandleCounters(pool, "GetFast", "256");
+        auto send = [&](IEventBase *ev) {
+            env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, groupId, ev); });
+        };
+        auto bunch = std::make_unique<TEvBlobStorage::TEvBunchOfEvents>();
+        for (const auto& id : {first, second}) {
+            bunch->Bunch.emplace_back(new IEventHandle(MakeBlobStorageProxyID(groupId), edge,
+                new TEvBlobStorage::TEvPut(id, data, TInstant::Max(), NKikimrBlobStorage::UserData)));
+        }
+        send(bunch.release());
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(put->GetCounter("bridgeRequestBytes", true)->Val(), 2 * data.size());
+        // The existing physical DSProxy selectors aggregate across subsystem labels.
+        UNIT_ASSERT(!put->FindCounter("requestBytes"));
+        UNIT_ASSERT(!put->FindHistogram("responseTimeMs"));
+        UNIT_ASSERT_VALUES_EQUAL(GetBridgeCompletedRequests(put, "OK")->Val(), 2);
+
+        TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[2]);
+        queries[0].Set(first, 4, 13);
+        queries[1].Set(missing, 3); // read the remaining 16 bytes
+        send(new TEvBlobStorage::TEvGet(queries, 2, TInstant::Max(), NKikimrBlobStorage::FastRead));
+        const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Buffer.size(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[1].Status, NKikimrProto::NODATA);
+        UNIT_ASSERT_VALUES_EQUAL(get->GetCounter("bridgeRequestBytes", true)->Val(), 29);
+        UNIT_ASSERT_VALUES_EQUAL(get->GetCounter("bridgeResponseBytes", true)->Val(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(GetBridgeCompletedRequests(get, "OK")->Val(), 1);
+    }
+
+    Y_UNIT_TEST(LatencyIncludesQueueAndRoutingRestart) {
+        TQueuedRoutingTest test;
+        const auto start = test.Env.Runtime->GetClock();
+        test.SendGet(1);
+        test.Env.Sim(TDuration::MilliSeconds(1300));
+        test.HoldResults = true;
+        test.MakeRoutingAvailable();
+        WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "dispatched read", TDuration::MilliSeconds(10), 100);
+        // A lagging pile routes the original request back through the service id, to a different bridge proxy.
+        test.ReleaseResults([](auto& result) {
+            result.Status = NKikimrProto::RACE;
+            result.RacingGeneration = 0;
+        });
+        test.CheckSuccess(1);
+        const auto pool = GetBridgeRequestCounters(test.Env, 1);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCounter("RoutingRestarts", true)->Val(), 1);
+        const auto get = GetBridgeHandleCounters(pool, "GetFast", "256");
+        UNIT_ASSERT_VALUES_EQUAL(get->GetCounter("bridgeRequestBytes", true)->Val(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(GetBridgeCompletedRequests(get, "OK")->Val(), 1);
+        CheckSingleBridgeResponseLatency(get, test.ResultAt.at(1) - start);
+    }
+
+    Y_UNIT_TEST(RoutingRestartAnsweredByEjectedProxy) {
+        TQueuedRoutingTest test;
+        const ui32 groupId = test.Group.GetGroupID();
+        TDataChecker(test.Env).Write(groupId);
+        const auto registeredProxy = test.Env.Runtime->GetNode(1)->ActorSystem->LookupLocalService(
+            MakeBlobStorageProxyID(groupId));
+        UNIT_ASSERT(registeredProxy && registeredProxy != test.Proxy);
+
+        // The bridge has received the next pile generation before the physical proxies.
+        for (auto& pile : *test.Group.MutableBridgeGroupState()->MutablePile()) {
+            pile.SetGroupGeneration(pile.GetGroupGeneration() + 1);
+        }
+        test.MakeRoutingAvailable();
+        test.HoldResults = true;
+        const auto relay = std::make_shared<TEvBlobStorage::TExecutionRelay>();
+        const TLogoBlobID id(100501, 1, 1, 0, 10, 0);
+        auto request = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::LowRead);
+        request->ExecutionRelay = relay;
+        const auto start = test.Env.Runtime->GetClock();
+        constexpr ui64 cookie = 42;
+        test.Env.Runtime->Send(new IEventHandle(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
+        WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "first pile reply",
+            TDuration::MilliSeconds(10), 100);
+
+        // Eject the group while the original bridge still holds the read. Its retry goes to the public group service.
+        NKikimrBlobStorage::TConfigRequest deletion;
+        deletion.AddCommand()->MutableDeleteSpecificGroups()->AddGroupIds(groupId);
+        const auto deleted = test.Env.Invoke(deletion);
+        UNIT_ASSERT_C(deleted.GetSuccess(), deleted.GetErrorDescription());
+        WaitUntil(test.Env, [&] { return !test.Env.Runtime->GetActor(registeredProxy); }, "group proxy stopped",
+            TDuration::MilliSeconds(100), 600);
+        test.ReleaseResults([](const auto& result) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Status, NKikimrProto::RACE);
+        });
+        WaitUntil(test.Env, [&] { return test.Results.contains(cookie); }, "ejected group reply",
+            TDuration::MilliSeconds(10), 100);
+        const auto& result = *test.Results.at(cookie);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, NKikimrProto::NO_GROUP, result.ToString());
+        UNIT_ASSERT(result.ExecutionRelay == relay);
+        const auto pool = GetBridgeRequestCounters(test.Env, 1);
+        const auto get = GetBridgeHandleCounters(pool, "GetLow", "262144");
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCounter("RoutingRestarts", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetBridgeCompletedRequests(get, "NO_GROUP")->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(get->GetCounter("bridgeRequestBytes", true)->Val(), id.BlobSize());
+        CheckSingleBridgeResponseLatency(get, test.ResultAt.at(cookie) - start);
+    }
+
+>>>>>>> 6b5ae50f06c (Enable interpile get traffic optimizations by default in Bridge mode (#62271))
     Y_UNIT_TEST(RestartLimitReturnsError) {
         TQueuedRoutingTest test;
         test.MakeRoutingAvailable();
@@ -592,7 +707,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         test.Env.Sim(TDuration::MilliSeconds(1500)); // the read waits for the cluster state of its group state
         test.HoldResults = true;
         test.MakeRoutingAvailable();
-        WaitUntil(test.Env, [&] { return test.HeldResults.size() == 2; }, "dispatched read",
+        WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "dispatched read",
             TDuration::MilliSeconds(10), 100);
 
         // the group state made for the cluster state newer than the one disconnecting the pile makes the restarted read

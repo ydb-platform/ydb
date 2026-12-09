@@ -9090,19 +9090,27 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         ).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
+        const auto fastLevel = TChangefeedDescription(
+            "fast", EChangefeedMode::Updates, EChangefeedFormat::Json)
+            .WithCompression(TChangefeedCompressionZstd{-1});
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(fastLevel)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
         auto describeResult = session.DescribeTable("/Root/table").ExtractValueSync();
         UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
 
         const auto& changefeeds = describeResult.GetTableDescription().GetChangefeedDescriptions();
-        UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), 3);
         for (const auto& changefeed : changefeeds) {
             const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&changefeed.GetCompression());
             UNIT_ASSERT(zstd);
             UNIT_ASSERT(zstd->Level);
             if (changefeed.GetName() == "explicit") {
                 UNIT_ASSERT_VALUES_EQUAL(*zstd->Level, 7);
-            } else if (changefeed.GetName() == "default") {
-                UNIT_ASSERT_VALUES_EQUAL(*zstd->Level, 3);
+            } else if (changefeed.GetName() == "default" || changefeed.GetName() == "fast") {
+                UNIT_ASSERT_VALUES_EQUAL(*zstd->Level, -1);
             } else {
                 UNIT_FAIL(TStringBuilder() << "Unexpected changefeed: " << changefeed.GetName());
             }
@@ -9116,7 +9124,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 .AppendAddChangefeeds(invalidLevel)
             ).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "level's value is not [1; 22]");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "level's value is not == -1 || [1; 22]");
         }
 
         Ydb::Table::Changefeed invalidCodecProto;

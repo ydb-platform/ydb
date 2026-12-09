@@ -26,6 +26,7 @@
 #include <yql/essentials/utils/url_builder.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <limits>
 #include <queue>
 #include <variant>
 
@@ -68,9 +69,8 @@ struct TDqSolomonWriteParams {
 };
 
 struct TPendingBatch {
-    TUnboxedValueVector Rows;
-    size_t NextRow = 0;
-    i64 ReservedBytes = 0;
+    TUnboxedValueBatch Rows;
+    i64 DataSize = 0;
 };
 
 struct TMetricsToSend {
@@ -87,6 +87,7 @@ struct TMetricsInflight {
 class TDqSolomonWriteActor: public NActors::TActor<TDqSolomonWriteActor>, public IDqComputeActorAsyncOutput {
 public:
     static constexpr char ActorName[] = "DQ_SOLOMON_WRITE_ACTOR";
+    static constexpr size_t MaxPendingBatches = 10;
 
     TDqSolomonWriteActor(ui64 outputIndex, TCollectStatsLevel statsLevel, const TTxId& txId, ui64 taskId, TDqSolomonWriteParams&& writeParams,
         NYql::NDq::IDqComputeActorAsyncOutput::ICallbacks* callbacks, const ::NMonitoring::TDynamicCounterPtr& counters,
@@ -147,34 +148,9 @@ public:
         if (!batch.empty()) {
             YQL_ENSURE(dataSize >= 0, "Negative input batch size");
             const auto rowCount = batch.RowCount();
-            i64 estimatedRowsSize = rowCount * (1 + WriteParams.Shard.GetScheme().LabelsSize() + WriteParams.Shard.GetScheme().SensorsSize()) *
-                                    sizeof(NUdf::TUnboxedValue);
-            auto* pending = SendingBuffer.empty() ? nullptr : std::get_if<TPendingBatch>(&SendingBuffer.back());
-            const auto sensorsPerRow = WriteParams.Shard.GetScheme().SensorsSize();
-            if (!pending || (pending->Rows.size() - pending->NextRow + rowCount) * sensorsPerRow > MaxPointsPerRequest) {
-                SendingBuffer.emplace(TPendingBatch{});
-                pending = &std::get<TPendingBatch>(SendingBuffer.back());
-            }
-
-            const auto capacityBefore = pending->Rows.capacity();
-            if (pending->Rows.empty()) {
-                pending->Rows.reserve(rowCount);
-            }
-            // ForEachRow can dereference end() after the last row of a full page.
-            while (!batch.empty()) {
-                auto& value = *batch.Head();
-                for (const auto& label : WriteParams.Shard.GetScheme().GetLabels()) {
-                    const auto labelValue = value.GetElement(label.GetIndex());
-                    estimatedRowsSize += labelValue.AsStringRef().Size();
-                }
-                pending->Rows.emplace_back(std::move(value));
-                batch.Pop();
-            }
-            batch.clear();
-            dataSize = Max(dataSize, estimatedRowsSize);
-            const i64 storageGrowth = (pending->Rows.capacity() - capacityBefore) * sizeof(NUdf::TUnboxedValue);
-            pending->ReservedBytes += dataSize + storageGrowth;
-            FreeSpace -= dataSize + storageGrowth;
+            SendingBuffer.emplace(TPendingBatch{ std::move(batch), dataSize });
+            ++PendingBatchesCount;
+            FreeSpace -= dataSize;
             EgressStats.Rows += rowCount;
         }
 
@@ -199,6 +175,10 @@ public:
     }
 
     i64 GetFreeSpace() const override {
+        if (PendingBatchesCount >= MaxPendingBatches) {
+            // The compute actor adds a ui32-sized overcommit to this budget.
+            return -static_cast<i64>(std::numeric_limits<ui32>::max());
+        }
         return FreeSpace;
     };
 
@@ -365,10 +345,11 @@ private:
         auto guard = Guard(*Alloc);
         while (!SendingBuffer.empty()) {
             if (const auto* pending = std::get_if<TPendingBatch>(&SendingBuffer.front())) {
-                FreeSpace += pending->ReservedBytes;
+                FreeSpace += pending->DataSize;
             }
             SendingBuffer.pop();
         }
+        PendingBatchesCount = 0;
     }
 
     TMetricsToSend BuildMetricsBatch() {
@@ -379,14 +360,14 @@ private:
         while (!SendingBuffer.empty() && std::holds_alternative<TPendingBatch>(SendingBuffer.front()) &&
                result.MetricsCount + sensorsPerRow <= MaxPointsPerRequest) {
             auto& pending = std::get<TPendingBatch>(SendingBuffer.front());
-            auto& row = pending.Rows[pending.NextRow];
+            auto& row = *pending.Rows.Head();
             result.MetricsCount += UserMetricsEncoder.Append(row);
             row.Clear();
-            ++pending.NextRow;
-            if (pending.NextRow == pending.Rows.size()) {
-                // Keep the complete reservation, including vector capacity, until the batch is removed:
-                // the upstream size estimate cannot be safely released proportionally to consumed rows.
-                FreeSpace += pending.ReservedBytes;
+            pending.Rows.Pop();
+            if (pending.Rows.empty()) {
+                // Keep the input estimate until the complete batch has been consumed.
+                FreeSpace += pending.DataSize;
+                --PendingBatchesCount;
                 SendingBuffer.pop();
             }
         }
@@ -447,7 +428,7 @@ private:
 
         // Encoding pending rows can consume the space released by an ACK.
         // Notify the producer only after all available slots have been filled.
-        if (FreeSpace <= 0) {
+        if (GetFreeSpace() <= 0) {
             ShouldNotifyNewFreeSpace = true;
         } else if (ShouldNotifyNewFreeSpace) {
             ShouldNotifyNewFreeSpace = false;
@@ -641,6 +622,7 @@ private:
     bool ShouldNotifyNewFreeSpace = false;
     std::optional<NDqProto::TCheckpoint> CheckpointInProgress = std::nullopt;
     std::queue<std::variant<TPendingBatch, NDqProto::TCheckpoint>> SendingBuffer;
+    size_t PendingBatchesCount = 0;
     THashMap<ui64, TMetricsInflight> InflightBuffer;
 
     TMetricsEncoder UserMetricsEncoder;

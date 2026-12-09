@@ -729,19 +729,22 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         }
         const ui32 source = peers[0].size() >= 2 ? 0 : 1;
 
-        // Charge time to actual compression steps so offload sees sustained worker load on fast hosts too.
+        // The rope precedes the inline protobuf, so a handoff can happen while only XDC has compressed
+        // payload-sized batches. Observe both streams and keep the source busy until the balancer runs.
         NLWTrace::TManager trace(*Singleton<NLWTrace::TProbeRegistry>(), true);
         NLWTrace::TQuery query;
         query.SetPerThreadLogSize(4096);
-        auto *block = query.AddBlocks();
-        block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
-        block->MutableProbeDesc()->SetName("IO");
-        auto *op = block->MutablePredicate()->AddOperators();
-        op->SetType(NLWTrace::OT_EQ);
-        op->AddArgument()->SetParam("operation");
-        op->AddArgument()->SetValue("compress-main");
-        block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
-        block->AddAction()->MutableSleepAction()->SetNanoSeconds(2'000'000);
+        for (const char *operation : {"compress-main", "compress-xdc"}) {
+            auto *block = query.AddBlocks();
+            block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
+            block->MutableProbeDesc()->SetName("IO");
+            auto *op = block->MutablePredicate()->AddOperators();
+            op->SetType(NLWTrace::OT_EQ);
+            op->AddArgument()->SetParam("operation");
+            op->AddArgument()->SetValue(operation);
+            block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
+            block->AddAction()->MutableSleepAction()->SetNanoSeconds(2'000'000);
+        }
         trace.New("compression-load", query);
 
         // A single request spans many serialization windows, so the two workers must handle the same event.

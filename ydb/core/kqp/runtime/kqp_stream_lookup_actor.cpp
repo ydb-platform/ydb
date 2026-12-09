@@ -578,9 +578,8 @@ private:
     TMaybe<google::protobuf::Any> ExtraData() override {
         auto info = LockInfo.GetExtraData();
         for (const auto& [shardId, meta] : ShardMetas) {
-            if (meta.IsKnown()) {
-                FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta, StreamLookupWorker->GetTableId().SchemaVersion);
-            }
+            // The borders identify the lock's creation range even when the scheme cache supplies version zero.
+            FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta, StreamLookupWorker->GetTableId().SchemaVersion);
         }
         google::protobuf::Any result;
         result.PackFrom(info);
@@ -983,7 +982,19 @@ private:
                 && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
                 && IsolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
-            StreamLockWorker->BuildLockRequests(Partitioning.GetPartitioning(), OperationId);
+            const auto shardIds = StreamLockWorker->BuildLockRequests(Partitioning.GetPartitioning(), OperationId);
+            if (CollectShardMetas) {
+                // A queued request may first be sent during a re-resolve. Use the partitioning that routed it.
+                for (const ui64 shardId : shardIds) {
+                    if (ShardMetas.contains(shardId)) {
+                        continue;
+                    }
+                    auto meta = MakeShardMeta(StreamLookupWorker->GetTableId().PathId, Partitioning, shardId,
+                        StreamLookupWorker->GetKeyColumnTypes().size());
+                    YDB_LOG_ENSURE(!meta.Borders.From.empty(), {"shardId", shardId});
+                    ShardMetas.emplace(shardId, std::move(meta));
+                }
+            }
             DrainPendingLocks();
         }
     }
@@ -1019,25 +1030,6 @@ private:
             {"logPrefix", this->LogPrefix},
             {"shard", shardId});
         Counters->SentLocks->Inc();
-
-        // Remember the partitioning metadata of every shard that received a lock
-        // request: it is shipped to the executer together with the collected locks.
-        // Note: only pessimistic (ReadCommitted) lock requests carry metas here.
-        // Optimistic locks ride inside EvRead requests and their shards are registered
-        // by the executer without metas, so repartitioning during an optimistic tx is
-        // not verified (not currently supported).
-        // The only consumer of the registered metadata is the split/merge handling,
-        // enabled only under the WriteSeqNum protocol, so it is
-        // collected only then.
-        // During a re-resolve Partitioning is reset until the scheme cache replies: a
-        // scheduled lock retry may fire here and compute a version-less (unknown) meta
-        // against the empty partitioning, clobbering the meta remembered at send time.
-        // Keep the first (correct) one — same pattern as the buffer lock actor.
-        if (CollectShardMetas && !ShardMetas.contains(shardId)) {
-            ShardMetas.emplace(shardId, MakeShardMeta(
-                StreamLookupWorker->GetTableId().PathId, Partitioning, shardId,
-                StreamLookupWorker->GetKeyColumnTypes().size()));
-        }
 
         ui64 requestId = request->Record.GetRequestId();
 
@@ -1479,7 +1471,7 @@ private:
     const TDuration SchemeCacheRequestTimeout;
     NActors::TActorId SchemeCacheRequestTimeoutTimer;
     TReadLockInfo LockInfo;
-    // Partitioning metadata of every shard that received a pessimistic (ReadCommitted)
+    // Partitioning metadata of every shard selected for a pessimistic (ReadCommitted)
     // lock request, shipped to the executer together with the collected locks via
     // ExtraData(). Optimistic locks ride inside EvRead requests and are registered
     // without metas: repartitioning is not verified for optimistic transactions

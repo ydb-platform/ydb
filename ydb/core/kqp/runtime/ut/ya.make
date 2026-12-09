@@ -9,6 +9,7 @@ SRCS(
     kqp_arrow_memory_pool_ut.cpp
     kqp_scan_data_ut.cpp
     kqp_scan_fetcher_ut.cpp
+    kqp_stream_lookup_actor_ut.cpp
     kqp_write_actor_ut.cpp
     kqp_write_table_ut.cpp
 )

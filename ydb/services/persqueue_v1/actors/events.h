@@ -5,6 +5,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/grpc_services/rpc_calls_topic.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/key.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -449,15 +450,15 @@ struct TEvPQProxy {
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
         TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
-                THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides = {})
+                NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {})
             : Reason(reason)
             , ErrorCode(errorCode)
-            , AccountClusterClientWriteOverrides(std::move(accountClusterClientWriteOverrides))
+            , ClustersList(std::move(clustersList))
         { }
 
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
-        THashMap<TString, THashMap<TString, bool>> AccountClusterClientWriteOverrides;
+        NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
     };
 
     struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {

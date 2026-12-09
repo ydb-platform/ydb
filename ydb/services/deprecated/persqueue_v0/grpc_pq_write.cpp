@@ -108,9 +108,9 @@ void TPQWriteServiceImpl::TSession::NotifyAccountDisabled(const TString& account
 }
 
 void TPQWriteServiceImpl::TSession::NotifyDieCommand(const TString& reason, NPersQueue::NErrorCode::EErrorCode errorCode,
-        THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides) {
+        NPQ::NClusterTracker::TClustersList::TConstPtr clustersList) {
     SendEvent(new TEvPQProxy::TEvDieCommand(reason, errorCode,
-        std::move(accountClusterClientWriteOverrides)));
+        std::move(clustersList)));
 }
 
 bool TPQWriteServiceImpl::TSession::IsShuttingDown() const {
@@ -275,16 +275,16 @@ void TPQWriteServiceImpl::ClustersListUpdated(NPQ::NClusterTracker::TClustersLis
     if (localCluster.empty()) {
         return;
     }
-    THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides;
+    NPQ::NClusterTracker::TClustersList::TConstPtr clustersListWithWriteOverrides;
     for (const auto& [accountName, accountClusters] : list->Accounts) {
         if (!accountClusters.ClusterClientWriteOverrides.empty()) {
-            auto& overrides = accountClusterClientWriteOverrides[accountName];
-            overrides.insert(accountClusters.ClusterClientWriteOverrides.begin(), accountClusters.ClusterClientWriteOverrides.end());
+            clustersListWithWriteOverrides = list;
+            break;
         }
     }
     TVector<TSessionRef> sessions;
     with_lock (Lock) {
-        AvailableLocalClusterName = enabled || !accountClusterClientWriteOverrides.empty() ? localCluster : TString();
+        AvailableLocalClusterName = enabled || clustersListWithWriteOverrides ? localCluster : TString();
         if (!enabled) {
             NotifiedDisabledAccounts.clear();
             sessions.reserve(Sessions.size());
@@ -306,8 +306,7 @@ void TPQWriteServiceImpl::ClustersListUpdated(NPQ::NClusterTracker::TClustersLis
         }
     }
     for (const auto& session : sessions) {
-        auto overrides = accountClusterClientWriteOverrides;
-        session->NotifyDieCommand("cluster disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, std::move(overrides));
+        session->NotifyDieCommand("cluster disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, clustersListWithWriteOverrides);
     }
 }
 

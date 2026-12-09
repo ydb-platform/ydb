@@ -703,7 +703,8 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
-    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
         DiscoverPartition(ctx);
         return;
     }
@@ -1759,18 +1760,19 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
     if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
-            && !ev->Get()->AccountClusterClientWriteOverrides.empty()) {
+            && ev->Get()->ClustersList) {
         // Check the account at init once the topic schema is resolved.
         if (!FullConverter) {
             return;
         }
         TString account = FullConverter->GetAccount();
         account.to_lower();
-        const auto& accountClusterClientWriteOverrides = ev->Get()->AccountClusterClientWriteOverrides;
-        const auto it = accountClusterClientWriteOverrides.find(account);
-        if (it != accountClusterClientWriteOverrides.end()) {
-            const auto writeOverride = it->second.find(TopicsController.GetLocalCluster());
-            if (writeOverride != it->second.end() && writeOverride->second) {
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(TopicsController.GetLocalCluster());
+            if (writeOverride != overrides.end() && writeOverride->second) {
                 return;
             }
         }
@@ -1784,12 +1786,15 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
             }
             TString account = FullConverter->GetAccount();
             account.to_lower();
-            const auto& accounts = ev->Get()->AccountClusterClientWriteOverrides;
-            const auto it = accounts.find(account);
-            if (it != accounts.end()) {
-                const auto writeOverride = it->second.find(InitRequest.preferred_cluster());
-                if (writeOverride != it->second.end() && !writeOverride->second) {
-                    return;
+            if (ev->Get()->ClustersList) {
+                const auto& accounts = ev->Get()->ClustersList->Accounts;
+                const auto it = accounts.find(account);
+                if (it != accounts.end()) {
+                    const auto& overrides = it->second.ClusterClientWriteOverrides;
+                    const auto writeOverride = overrides.find(InitRequest.preferred_cluster());
+                    if (writeOverride != overrides.end() && !writeOverride->second) {
+                        return;
+                    }
                 }
             }
         }

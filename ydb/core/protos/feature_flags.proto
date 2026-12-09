@@ -533,4 +533,6 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexTtl = 418 [default = true];
     // Logical table checksums for server-side S3 and FS export/import
     optional bool EnableBackupTableChecksum = 419 [default = false];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 420 [default = false];
 }

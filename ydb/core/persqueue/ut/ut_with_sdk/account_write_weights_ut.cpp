@@ -24,10 +24,11 @@ public:
     const ui16 PqV0Port = PortManager.GetPort();
     NYdbGrpc::TGRpcServer PqV0Server{NYdbGrpc::TServerOptions().SetHost("localhost").SetPort(PqV0Port)};
 
-    explicit TAccountWeightsEnv(bool pqv0, const TString& blockedAccount = "blocked") {
+    explicit TAccountWeightsEnv(bool pqv0, const TString& blockedAccount = "blocked", bool checkClusterTracker = true) {
         Server.ServerSettings.PQConfig.SetClustersUpdateTimeoutSec(1);
         Server.ServerSettings.PQConfig.SetRemoteClusterEnabledDelaySec(0);
         Server.ServerSettings.PQConfig.SetCloseClientSessionWithEnabledRemotePreferredClusterDelaySec(0);
+        Server.ServerSettings.FeatureFlags.SetEnablePQWriteSessionClusterTrackerCheck(checkClusterTracker);
         Server.StartServer();
         if (pqv0) {
             PqV0Server.AddService(new NGRpcService::TGRpcPersQueueService(
@@ -315,9 +316,35 @@ void CheckWriteOverrideOnDisabledCluster(bool removeOverride) {
     TAccountWriteSession<Protocol> revoked(env, "Prod", "revoked", {}, true, "disabled");
 }
 
+template <EWriteProtocol Protocol>
+void CheckInitClusterTrackerFeatureFlag(bool enabled) {
+    TAccountWeightsEnv env(Protocol == EWriteProtocol::PQv0, "blocked", enabled);
+    TAccountWriteSession<Protocol> existing(env, "blocked", "existing");
+    env.SetWeights("blocked", "dc1:-", 1);
+    // Wait until the write service has sent the account-disable notification.
+    existing.ExpectDisabled();
+
+    TAccountWriteSession<Protocol> session(env, "blocked", "flag-check", {}, enabled);
+    if (!enabled) {
+        session.Write();
+    }
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TAccountWriteWeights) {
+    Y_UNIT_TEST_TWIN(PQv0InitClusterTrackerCheck, enabled) {
+        CheckInitClusterTrackerFeatureFlag<EWriteProtocol::PQv0>(enabled);
+    }
+
+    Y_UNIT_TEST_TWIN(PQv1InitClusterTrackerCheck, enabled) {
+        CheckInitClusterTrackerFeatureFlag<EWriteProtocol::PQv1>(enabled);
+    }
+
+    Y_UNIT_TEST_TWIN(TopicInitClusterTrackerCheck, enabled) {
+        CheckInitClusterTrackerFeatureFlag<EWriteProtocol::Topic>(enabled);
+    }
+
     Y_UNIT_TEST_TWIN(PQv0WriteOverrideOnDisabledCluster, removeOverride) {
         CheckWriteOverrideOnDisabledCluster<EWriteProtocol::PQv0>(removeOverride);
     }

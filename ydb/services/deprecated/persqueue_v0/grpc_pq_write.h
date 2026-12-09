@@ -37,7 +37,7 @@ class TPQWriteServiceImpl : public IPQClustersUpdaterCallback, public std::enabl
         void DestroyStream(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode) override;
         void NotifyAccountDisabled(const TString& account);
         void NotifyDieCommand(const TString& reason, NPersQueue::NErrorCode::EErrorCode errorCode,
-            THashMap<TString, THashMap<TString, bool>> accountClusterClientWriteOverrides = {});
+            NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {});
         bool IsShuttingDown() const override;
 
     private:

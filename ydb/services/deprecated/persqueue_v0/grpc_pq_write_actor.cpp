@@ -491,7 +491,8 @@ void TWriteSessionActor::Handle(TEvTicketParser::TEvAuthorizeTicketResult::TPtr&
 
 
 void TWriteSessionActor::CheckAccountWriteAccess(const TActorContext& ctx) {
-    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
         DiscoverPartition(ctx);
         return;
     }
@@ -952,18 +953,19 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWrite::TPtr& ev, const TActorCont
 
 void TWriteSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
     if (ev->Get()->ErrorCode == NPersQueue::NErrorCode::CLUSTER_DISABLED
-            && !ev->Get()->AccountClusterClientWriteOverrides.empty()) {
+            && ev->Get()->ClustersList) {
         // Check the account at init once the topic schema is resolved.
         if (!FullConverter) {
             return;
         }
         TString account = FullConverter->GetAccount();
         account.to_lower();
-        const auto& overrides = ev->Get()->AccountClusterClientWriteOverrides;
-        const auto it = overrides.find(account);
-        if (it != overrides.end()) {
-            const auto writeOverride = it->second.find(LocalDC);
-            if (writeOverride != it->second.end() && writeOverride->second) {
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(LocalDC);
+            if (writeOverride != overrides.end() && writeOverride->second) {
                 return;
             }
         }

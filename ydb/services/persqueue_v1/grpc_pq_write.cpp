@@ -75,11 +75,11 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
 
     const auto& clusters = ev->Get()->ClustersList->Clusters;
 
-    AccountClusterClientWriteOverrides.clear();
+    ClustersListWithWriteOverrides = nullptr;
     for (const auto& [accountName, accountClusters] : ev->Get()->ClustersList->Accounts) {
         if (!accountClusters.ClusterClientWriteOverrides.empty()) {
-            auto& overrides = AccountClusterClientWriteOverrides[accountName];
-            overrides.insert(accountClusters.ClusterClientWriteOverrides.begin(), accountClusters.ClusterClientWriteOverrides.end());
+            ClustersListWithWriteOverrides = ev->Get()->ClustersList;
+            break;
         }
     }
 
@@ -119,9 +119,8 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
     if (!Enabled) {
         NotifiedDisabledAccounts.clear();
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
-            auto accountClusterClientWriteOverrides = AccountClusterClientWriteOverrides;
             Send(it->second, new TEvPQProxy::TEvDieCommand("cluster disabled", PersQueue::ErrorCode::CLUSTER_DISABLED,
-                std::move(accountClusterClientWriteOverrides)));
+                ClustersListWithWriteOverrides));
         }
         return;
     }
@@ -138,10 +137,9 @@ void TPQWriteService::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluster
             for (const auto& session : sessionsByPreferredCluster.second) {
                 const auto& createdAt = session.second;
                 if (createdAt <= closeUpToCreatedAt) {
-                    auto accountClusterClientWriteOverrides = AccountClusterClientWriteOverrides;
                     const auto& workerID = Sessions[session.first];
                     Send(workerID, new TEvPQProxy::TEvDieCommand(closeReason,
-                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, std::move(accountClusterClientWriteOverrides)));
+                        PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED, ClustersListWithWriteOverrides));
                 }
             }
         }

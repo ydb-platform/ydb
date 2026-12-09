@@ -2617,7 +2617,7 @@ namespace NKikimr {
             // Donors stay at zero, so the gauges count the disks that serve the group. A donor never touches them:
             // its counter chain may coincide with the acceptor's when both live on the same PDisk.
             if (!Config->BaseInfo.DonorMode) {
-                VDiskMonGroup.SetHeapAllocatorStripe(Config->UseHeapAllocator);
+                VDiskMonGroup.SetIndexAndAllocatorModes(Config->UseFreshLogoBlobBTree, Config->UseHeapAllocator);
             }
         }
 
@@ -2627,7 +2627,7 @@ namespace NKikimr {
             ActiveActors.KillAndClear(ctx);
             // Zero before the unlink so a scrape during teardown does not keep a stale 1.
             if (!Config->BaseInfo.DonorMode) {
-                VDiskMonGroup.ClearHeapAllocatorMode();
+                VDiskMonGroup.ClearIndexAndAllocatorModes();
             }
             VDiskCountersBase->RemoveSubgroupChain(CountersChain);
             VDiskAsyncCountersBase->RemoveSubgroupChain(CountersChain);

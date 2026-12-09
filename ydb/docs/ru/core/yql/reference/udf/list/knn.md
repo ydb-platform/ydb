@@ -253,7 +253,7 @@ Error: Failed to find UDF function: Knn.CosineDistance, reason: Error: Module: K
 CREATE TABLE Facts (
     id Uint64,        -- Id of fact
     user Utf8,        -- User name
-    fact Utf8,        -- Human-readable description of a user fact
+    fact Utf8 NULL,   -- Human-readable description of a user fact
     embedding String, -- Binary representation of embedding vector (result of Knn::ToBinaryStringFloat)
     PRIMARY KEY (id)
 );
@@ -483,7 +483,7 @@ SELECT Knn::ApplyRemoteEmbedder(
 
 ### Пакетный расчёт векторов
 
-Следующий запрос читает колонку `fact` типа `Utf8?` из [таблицы `Facts`](#exact-vector-search-examples-create) и пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST` даёт значение типа `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
+Колонка `fact` в [таблице `Facts`](#exact-vector-search-examples-create) допускает значения `NULL`. Запрос пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST(fact AS String)` возвращает `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
 
 Конструкция `PROCESS ... USING` передаёт строки в функцию через `TableRows()`. Итоговый `SELECT` возвращает каждый успешно полученный вектор с идентификатором факта.
 

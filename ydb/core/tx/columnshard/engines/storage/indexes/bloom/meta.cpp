@@ -24,6 +24,7 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
     const ui32 hashesCount = Request.ResolvedHashesCount();
     std::deque<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> dataOwners;
     ui32 indexHitsCount = 0;
+    bool hasSubColumnPaths = false;
     for (reader.Start(); reader.IsCorrect();) {
         YDB_LOG_VERIFY(reader.GetColumnsCount() == 1);
         for (auto&& i : reader) {
@@ -31,6 +32,7 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
             auto indexHitsCountLocal = GetDataExtractor()->GetIndexHitsCount(dataOwners.back());
             for (auto&& hc : indexHitsCountLocal) {
                 indexHitsCount += hc.second;
+                hasSubColumnPaths |= hc.first != 0;
             }
         }
         reader.ReadNext(reader.begin()->GetCurrentChunk()->GetRecordsCount());
@@ -40,7 +42,11 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
     const ui32 bitsCount = filterBits.Size();
     const ui32 pow2BitsCount = std::bit_floor(bitsCount - 1);
     std::unique_ptr<TArrayPower2BitsStorage> pow2Bits;
-    if (pow2BitsCount >= TArrayPower2BitsStorage::MinBitSize) {
+    // JSON subcolumns can put several path-prefixed values in one bitmap. CombineHashes XORs the same path mask into
+    // every seeded value hash, so paths with matching low mask bits share all probes in a power-of-two bitmap.
+    // Occupancy cannot detect these cross-path false positives; retain the original bitmap for subcolumn indexes.
+    // This problem may still happen if filterBits size is a power of 2.
+    if (!hasSubColumnPaths && pow2BitsCount >= TArrayPower2BitsStorage::MinBitSize) {
         pow2Bits = std::make_unique<TArrayPower2BitsStorage>(pow2BitsCount);
     }
 

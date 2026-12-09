@@ -1,3 +1,5 @@
+#include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/sub_column_name.h>
 #include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/abstract.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/array_power2.h>
@@ -6,8 +8,10 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/types/binary_json/write.h>
 
 #include <climits>
 #include <cmath>
@@ -21,22 +25,29 @@ constexpr ui32 PkColumnId = 1;
 constexpr ui32 ValueColumnId = 2;
 constexpr ui32 BloomIndexId = 1002;
 
-ISnapshotSchema::TPtr MakeBloomSchema() {
+ISnapshotSchema::TPtr MakeBloomSchema(
+    const NScheme::TTypeInfo& valueType, const double falsePositiveProbability, const std::optional<ui32> subColumnsLimit) {
     auto storages = TTestStoragesManager::GetInstance();
     auto cache = std::make_shared<TSchemaObjectsCache>();
 
     NKikimrSchemeOp::TColumnTableSchema proto;
     const std::vector<NArrow::NTest::TTestColumn> columns = {
         NArrow::NTest::TTestColumn("pk", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)),
-        NArrow::NTest::TTestColumn("value", NScheme::TTypeInfo(NScheme::NTypeIds::Int32)),
+        NArrow::NTest::TTestColumn("value", valueType),
     };
     *proto.MutableColumns()->Add() = columns[0].CreateColumn(PkColumnId);
-    *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
+    auto valueColumn = columns[1].CreateColumn(ValueColumnId);
+    if (subColumnsLimit) {
+        auto* accessor = valueColumn.MutableDataAccessorConstructor();
+        accessor->SetClassName(NArrow::NAccessor::TGlobalConst::SubColumnsDataAccessorName);
+        accessor->MutableSubColumns()->MutableSettings()->SetColumnsLimit(*subColumnsLimit);
+    }
+    *proto.MutableColumns()->Add() = std::move(valueColumn);
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(1);
 
     NIndexes::TRequestSettings bloomRequest;
-    bloomRequest.FalsePositiveProbability = NIndexes::NDefaults::FalsePositiveProbability;
+    bloomRequest.FalsePositiveProbability = falsePositiveProbability;
     *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
         std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom_value", IStoragesManager::DefaultStorageId, false, ValueColumnId,
             bloomRequest, NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
@@ -76,7 +87,8 @@ ui32 GetBloomHashesCount(const ISnapshotSchema& schema) {
 
 Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
     Y_UNIT_TEST(BloomShrinksRepeatedValuesAcrossChunks) {
-        const auto schema = MakeBloomSchema();
+        const auto schema =
+            MakeBloomSchema(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
         const std::vector<i32> values(512, 42);
         const auto data = BuildBloomData(*schema, { values, values });
         UNIT_ASSERT_VALUES_EQUAL(data.size() * CHAR_BIT, NIndexes::TArrayPower2BitsStorage::MinBitSize);
@@ -92,7 +104,8 @@ Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
     }
 
     Y_UNIT_TEST(BloomKeepsOriginalSizeForDistinctValues) {
-        const auto schema = MakeBloomSchema();
+        const auto schema =
+            MakeBloomSchema(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
         std::vector<i32> values(40);
         std::iota(values.begin(), values.end(), 0);
         const auto data = BuildBloomData(*schema, { values });
@@ -119,7 +132,8 @@ Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
             values[i] = FirstValue + i % UniqueValues;
         }
 
-        const auto schema = MakeBloomSchema();
+        const auto schema =
+            MakeBloomSchema(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), NIndexes::NDefaults::FalsePositiveProbability, std::nullopt);
         const auto data = BuildBloomData(*schema, { values });
         auto restored = NIndexes::IBitsStorageConstructor::GetDefault()->Restore(data);
         UNIT_ASSERT(restored);
@@ -142,6 +156,40 @@ Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
         const double estimatedFalsePositiveProbability = std::pow(setBitsRatio, GetBloomHashesCount(*schema));
         UNIT_ASSERT_C(estimatedFalsePositiveProbability <= NIndexes::NDefaults::FalsePositiveProbability,
             "13 distinct values across 1024 rows exceed the false-positive target by occupancy estimate: " << estimatedFalsePositiveProbability);
+    }
+
+    Y_UNIT_TEST(JsonDocumentKeepsUnfoldedSizeForPathHashCollision) {
+        constexpr ui32 RowsCount = 1024;
+        constexpr ui32 PathsCount = 10;
+        constexpr double FalsePositiveProbability = 0.001;
+        const auto schema = MakeBloomSchema(NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument), FalsePositiveProbability, PathsCount);
+
+        // "mode" and "result" are chosen because their mixed canonical-path hashes share the low eight bits.
+        // In a 256-bit filter, the same value under either path probes identical positions.
+        const auto binaryJson = NBinaryJson::SerializeToBinaryJson(
+            R"({"result":"active","mode":"unknown","status":"unknown","phase":"unknown","state":"unknown","region":"unknown","level":"unknown","type":"unknown","category":"unknown","priority":"unknown"})");
+        UNIT_ASSERT(std::holds_alternative<NBinaryJson::TBinaryJson>(binaryJson));
+        const auto& value = std::get<NBinaryJson::TBinaryJson>(binaryJson);
+        arrow::BinaryBuilder builder;
+        for (ui32 i = 0; i < RowsCount; ++i) {
+            UNIT_ASSERT(builder.Append(value.data(), value.size()).ok());
+        }
+        auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, builder.Finish().ValueOrDie());
+        const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };
+        const auto result = schema->GetIndexInfo().GetIndexVerified(BloomIndexId)->BuildIndexOptional(data, RowsCount, schema->GetIndexInfo());
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
+        const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId).GetObjectPtrVerifiedAs<NIndexes::TBloomIndexMeta>();
+        const auto valueToCheck = std::make_shared<arrow::StringScalar>("unknown");
+        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+        const auto modeCategory = index->CalcCategory(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$.mode"));
+        const auto resultCategory = index->CalcCategory(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$.result"));
+        UNIT_ASSERT(modeCategory);
+        UNIT_ASSERT(resultCategory);
+        UNIT_ASSERT(index->CheckValue(result->front()->GetData(), modeCategory, valueToCheck, operation, schema->GetIndexInfo()));
+        UNIT_ASSERT(!index->CheckValue(result->front()->GetData(), resultCategory, valueToCheck, operation, schema->GetIndexInfo()));
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            result->front()->GetData().size() * CHAR_BIT, 132992, "ten paths in each of 1024 rows require the original non-power-of-two bitmap");
     }
 }
 

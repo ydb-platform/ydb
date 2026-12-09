@@ -10,6 +10,7 @@ PEERDIR(
     ydb/core/tx/columnshard/engines/storage/indexes/bits_storage
     ydb/core/tx/columnshard/test_helper
     yql/essentials/sql/pg_dummy
+    yql/essentials/types/binary_json
 )
 
 END()

@@ -176,6 +176,8 @@ public:
         }
         if (tx.State == TTxState::Waiting) {
             if (context.SS->HasDatabaseReadOnlySchemaWork(tx.TargetPathId)) {
+                context.SS->DatabaseReadOnlyProgress[tx.TargetPathId] =
+                    "Waiting for previously accepted schema operations; participants are not fixed";
                 Retry(context);
                 return false;
             }

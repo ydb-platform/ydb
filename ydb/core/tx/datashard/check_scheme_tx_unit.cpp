@@ -281,7 +281,10 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::ExecutedNoMoreRestarts;
     }
 
-    if (!op->IsReadOnly() && DataShard.TxPlanWaiting() > 0) {
+    // READ_ONLY preserves accepted prepares for its later write drain. Unlike
+    // schema changes, installing the admission fence must not cancel them or
+    // wait for their plan deadlines before it can prepare.
+    if (!setDatabaseReadOnly && !op->IsReadOnly() && DataShard.TxPlanWaiting() > 0) {
         // Eagerly stop any waiting volatile transactions
         // Note: this may immediate reactivate this operation
         std::vector<std::unique_ptr<IEventHandle>> replies;

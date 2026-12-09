@@ -634,7 +634,7 @@ void CheckGlobalBarrier(TStage::EStage heldStage) {
 
 Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
 
-    Y_UNIT_TEST(FreezeAllTablesReadWriteAndThaw) {
+    Y_UNIT_TEST(ReadOnlyAllTablesAndRestoreReadWrite) {
         TFreezeEnv env;
         env.CreateTable("Table", 2);
         env.CreateTable("Other");
@@ -732,7 +732,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("NewTable");
     }
 
-    Y_UNIT_TEST(FreezeWaitsForEarlierCdcRemovalCleanup) {
+    Y_UNIT_TEST(ReadOnlyWaitsForEarlierCdcRemovalCleanup) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -873,7 +873,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningExportFinishesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningExportFinishesBeforeReadOnly) {
         const auto port = NTesting::GetFreePort();
         using NWrappers::NTestHelpers::TS3Mock;
         TS3Mock s3(TS3Mock::TSettings{port});
@@ -997,7 +997,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         UNIT_ASSERT(s3.GetData().contains("/after-thaw/data_00.csv"));
     }
 
-    Y_UNIT_TEST(AlreadyRunningImportBuildsIndexesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningImportBuildsIndexesBeforeReadOnly) {
         const auto port = NTesting::GetFreePort();
         using NWrappers::NTestHelpers::TS3Mock;
         const THashMap<TString, TString> backup = {
@@ -1132,7 +1132,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("Imported", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningIndexBuildFinishesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningIndexBuildFinishesBeforeReadOnly) {
         TFreezeEnv env;
         env.CreateTable();
         env.Write();
@@ -1151,7 +1151,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningSplitFreezesSuccessorsAndExcludesRetiredSource) {
+    Y_UNIT_TEST(AlreadyRunningSplitMakesSuccessorsReadOnlyAndExcludesRetiredSource) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -1228,7 +1228,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         });
     }
 
-    Y_UNIT_TEST(HistogramRequestedBeforeFreezeIsIgnoredUntilThaw) {
+    Y_UNIT_TEST(HistogramRequestedBeforeReadOnlyIsIgnoredUntilReadWrite) {
         TPartitioningFreezeEnv env;
         env.CreatePartitioningTable();
         const auto tableId = env.TableId();
@@ -1332,7 +1332,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(env.Shards().size(), 2);
     }
 
-    Y_UNIT_TEST(PendingFreezeAndCompletedStateSurviveSchemeShardRestart) {
+    Y_UNIT_TEST(PendingReadOnlyAndCompletedStateSurviveSchemeShardRestart) {
         TFreezeEnv env;
         env.CreateTable();
         TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [](const auto& ev) {
@@ -1357,7 +1357,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.CheckSchemaAvailable();
     }
 
-    Y_UNIT_TEST(PendingFreezeSurvivesDataShardRestart) {
+    Y_UNIT_TEST(PendingReadOnlySurvivesDataShardRestart) {
         TFreezeEnv env;
         env.CreateTable();
         const auto shard = env.Shards().front();
@@ -1379,7 +1379,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
 
 
 
-    Y_UNIT_TEST(FailedFreezeKeepsSchemaFencedUntilThaw) {
+    Y_UNIT_TEST(FailedReadOnlyKeepsSchemaFencedUntilReadWrite) {
         TFreezeEnv env;
         env.CreateTable();
         auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& ev) {
@@ -1401,7 +1401,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write();
     }
 
-    Y_UNIT_TEST(PendingFreezeReportsParticipantsAndPipeDisconnect) {
+    Y_UNIT_TEST(PendingReadOnlyReportsParticipantsAndPipeDisconnect) {
         TFreezeEnv env;
         env.CreateTable("Table", 2);
         const auto shard = env.Shards().front();
@@ -1517,7 +1517,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.CheckSchemaAvailable();
     }
 
-    Y_UNIT_TEST(SharedSchemeShardFreezesOnlyRequestedDatabase) {
+    Y_UNIT_TEST(SharedSchemeShardMakesOnlyRequestedDatabaseReadOnly) {
         TFreezeEnv env;
         for (const auto name : {"First", "Second"}) {
             TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", Sprintf(R"(
@@ -1655,7 +1655,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write();
     }
 
-    Y_UNIT_TEST(FreezeWaitsForTopicAcknowledgement) {
+    Y_UNIT_TEST(ReadOnlyWaitsForTopicAcknowledgement) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -1675,7 +1675,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(UnrelatedCdcScanPayloadCannotBypassFreeze) {
+    Y_UNIT_TEST(UnrelatedCdcScanPayloadCannotBypassReadOnly) {
         TFreezeEnv env;
         env.CreateTable();
         env.Wait(1, true);
@@ -1740,7 +1740,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         CheckGlobalBarrier(TStage::FENCE_WRITES);
     }
 
-    Y_UNIT_TEST(FailedFreezeCanBeRetriedWithNewVersion) {
+    Y_UNIT_TEST(FailedReadOnlyCanBeRetriedWithNewVersion) {
         TFreezeEnv env;
         env.CreateTable();
         auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& ev) {

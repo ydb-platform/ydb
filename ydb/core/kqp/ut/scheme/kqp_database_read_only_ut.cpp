@@ -75,7 +75,7 @@ public:
 } // namespace
 
 Y_UNIT_TEST_SUITE(DatabaseDataReadOnly) {
-    Y_UNIT_TEST_TWIN(SqlFreezeAndThaw, generic) {
+    Y_UNIT_TEST_TWIN(SqlReadOnlyAndReadWrite, generic) {
         TKikimrRunner kikimr(ReadOnlySettings());
         auto query = kikimr.GetQueryClient();
         auto tables = kikimr.GetTableClient();

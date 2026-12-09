@@ -243,6 +243,18 @@ auto SendFreezeTestWrite(TFreezeEnv& env, ui64 shard, ui64 txId, ui32 key, ui32 
     return env.Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender)->Get()->Record;
 }
 
+ui64 PreparedWriteStepAfterReadOnly(TFreezeEnv& env, ui64 minStep) {
+    // The mode helper injects its plan directly, bypassing the test
+    // coordinator. A later volatile plan must not reuse that same step.
+    for (const auto shard : env.Shards) {
+        const auto actor = ResolveTablet(env.Runtime, shard);
+        auto* tablet = dynamic_cast<TDataShard*>(env.Runtime.FindActor(actor));
+        UNIT_ASSERT(tablet);
+        minStep = Max(minStep, tablet->GetDatabaseReadOnlyState().GetModeStep() + 1);
+    }
+    return minStep;
+}
+
 void FinishFreezeTestDrain(TFreezeEnv& env) {
     for (const auto stage : {TStage::FENCE_WRITES, TStage::DRAIN_CDC}) {
         for (const auto shard : env.Shards) {
@@ -251,7 +263,7 @@ void FinishFreezeTestDrain(TFreezeEnv& env) {
     }
 }
 
-void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = false) {
+void CheckPreparedTransactionReadOnlyRestart(bool afterPlan, bool isVolatile = false) {
     TFreezeEnv env(TShardedTableOptions().Shards(2));
     // Exercise recovery from storage, without migrating the old actor's memory.
     env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
@@ -273,7 +285,7 @@ void CheckPreparedTransactionFreezeRestart(bool afterPlan, bool isVolatile = fal
         SendProposeToCoordinator(env.Runtime, env.Sender, env.Shards, {
             .TxId = txId,
             .Coordinator = first.GetDomainCoordinators(0),
-            .MinStep = Max(first.GetMinStep(), second.GetMinStep()),
+            .MinStep = PreparedWriteStepAfterReadOnly(env, Max(first.GetMinStep(), second.GetMinStep())),
             .MaxStep = Min(first.GetMaxStep(), second.GetMaxStep()),
             .Volatile = isVolatile,
         });
@@ -890,7 +902,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         env.WaitStage(TStage::DRAIN_CDC);
     }
 
-    Y_UNIT_TEST(FreezeReadWriteThaw) {
+    Y_UNIT_TEST(ReadOnlyReadWrite) {
         TFreezeEnv env;
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         env.Freeze();
@@ -1069,29 +1081,34 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
 
     Y_UNIT_TEST(WriteAlreadyInProposeQueueIsRejected) {
         TFreezeEnv env;
+        constexpr ui64 modeTxId = 900200;
+        const auto prepared = PrepareReadOnlyMode(env, modeTxId, 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED,
+            prepared.ShortDebugString());
         const auto shardActor = ResolveTablet(env.Runtime, env.Shards.at(0), 0, false);
+        // TEvDelayedProposeTransaction is private; its +2 event ID is reserved
+        // for tests in datashard_impl.h. Hold the queued write before acceptance.
+        TBlockEvents<IEventHandle> proposals(env.Runtime, [&](const auto& event) {
+            return event->GetTypeRewrite() == EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 2
+                && event->GetRecipientRewrite() == shardActor;
+        });
         auto request = MakeWriteRequest(100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, env.TableId,
             std::vector<ui32>{1, 2}, std::vector<TCell>{TCell::Make(ui32(1)), TCell::Make(ui32(10))});
-        // Queue both public requests before dispatch. The write handler appends its
-        // delayed proposal after the fence that is already in the same mailbox.
         env.Runtime.Send(new IEventHandle(shardActor, env.Sender, request.release()), 0, true);
-        auto fence = MakeHolder<TEvDataShard::TEvDatabaseReadOnly>();
-        fence->Record.SetVersion(1);
-        fence->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
-        fence->Record.SetDomainOwnerId(env.Domain().OwnerId);
-        fence->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
-        fence->Record.SetStage(TStage::FENCE_WRITES);
-        env.Runtime.Send(new IEventHandle(shardActor, env.Sender, fence.Release()), 0, true);
-        auto frozen = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseReadOnlyResult>(env.Sender);
-        UNIT_ASSERT_VALUES_EQUAL(frozen->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
-        auto result = env.Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(env.Sender);
+        env.Runtime.WaitFor("write queued before READ_ONLY plan", [&] { return !proposals.empty(); });
+        PlanReadOnlyMode(env, modeTxId, prepared.GetMinStep());
+        const auto fenced = SendDatabaseReadOnly(env.Runtime, env.Shards.front(), env.TableId.PathId.OwnerId,
+            env.Domain(), 1, TStage::FENCE_WRITES);
+        UNIT_ASSERT_VALUES_EQUAL_C(fenced.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), fenced.ShortDebugString());
+        proposals.Stop().Unblock();
+        const auto result = env.Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
         env.Freeze();
         UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId), "");
     }
 
-    Y_UNIT_TEST(MissingSubdomainReportsFreezeWaitReason) {
+    Y_UNIT_TEST(MissingSubdomainReportsReadOnlyWaitReason) {
         TFreezeEnv env;
         SetFreezeTestSys(env, {{33, 0}, {34, 0}});
         TBlockEvents<NSchemeShard::TEvSchemeShard::TEvSubDomainPathIdFound> discovery(env.Runtime);
@@ -1115,7 +1132,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "SubDomainPathId is unknown");
     }
 
-    Y_UNIT_TEST_TWIN(MissingSchemeShardReportsFreezeWaitReason, InvalidId) {
+    Y_UNIT_TEST_TWIN(MissingSchemeShardReportsReadOnlyWaitReason, InvalidId) {
         TFreezeEnv env;
         SetFreezeTestSys(env, {{11, InvalidId ? INVALID_TABLET_ID : 0}});
         RebootTablet(env.Runtime, env.Shards.at(0), env.Sender);
@@ -1130,15 +1147,15 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "CurrentSchemeShardId is unknown");
     }
 
-    Y_UNIT_TEST_TWIN(PreparedTransactionSurvivesFreezeRestart, AfterPlan) {
-        CheckPreparedTransactionFreezeRestart(AfterPlan);
+    Y_UNIT_TEST_TWIN(PreparedTransactionSurvivesReadOnlyRestart, AfterPlan) {
+        CheckPreparedTransactionReadOnlyRestart(AfterPlan);
     }
 
-    Y_UNIT_TEST(PlannedVolatileTransactionSurvivesFreezeRestart) {
-        CheckPreparedTransactionFreezeRestart(true, true);
+    Y_UNIT_TEST(PlannedVolatileTransactionSurvivesReadOnlyRestart) {
+        CheckPreparedTransactionReadOnlyRestart(true, true);
     }
 
-    Y_UNIT_TEST(LostVolatilePrepareDoesNotBypassFreezeAfterRestart) {
+    Y_UNIT_TEST(LostVolatilePrepareDoesNotBypassReadOnlyAfterRestart) {
         TFreezeEnv env(TShardedTableOptions().Shards(2));
         env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
         const auto mode = NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE;
@@ -1334,7 +1351,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
 
-    Y_UNIT_TEST(UnknownFreezeStageDoesNotDeserializeAsOpen) {
+    Y_UNIT_TEST(UnknownReadOnlyStageDoesNotDeserializeAsOpen) {
         const auto check = [](auto message) {
             UNIT_ASSERT(!message.HasStage());
             UNIT_ASSERT_VALUES_EQUAL(ui32(message.GetStage()), ui32(TStage::UNKNOWN));
@@ -1406,7 +1423,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
 
-    Y_UNIT_TEST_TWIN(PreparedTransactionFinishesBeforeFreeze, Volatile) {
+    Y_UNIT_TEST_TWIN(PreparedTransactionFinishesBeforeReadOnly, Volatile) {
         TFreezeEnv env(TShardedTableOptions().Shards(2));
         const auto mode = Volatile
             ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE
@@ -1438,7 +1455,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
         SendProposeToCoordinator(env.Runtime, env.Sender, env.Shards, {
             .TxId = prepared.GetTxId(),
             .Coordinator = prepared.GetDomainCoordinators(0),
-            .MinStep = Max(prepared.GetMinStep(), second.GetMinStep()),
+            .MinStep = PreparedWriteStepAfterReadOnly(env, Max(prepared.GetMinStep(), second.GetMinStep())),
             .MaxStep = Min(prepared.GetMaxStep(), second.GetMaxStep()),
             .Volatile = Volatile,
         });
@@ -1669,7 +1686,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseReadOnly) {
             "key = 1, value = 10\n");
     }
 
-    Y_UNIT_TEST(InvalidFreezeStageCannotThawOrAdvanceVersion) {
+    Y_UNIT_TEST(InvalidReadOnlyStageCannotThawOrAdvanceVersion) {
         TFreezeEnv env;
         env.Runtime.GetAppData(0).FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
         UNIT_ASSERT_VALUES_EQUAL(env.Write(1, 10).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);

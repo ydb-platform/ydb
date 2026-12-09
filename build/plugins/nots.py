@@ -33,6 +33,7 @@ TS_LINT_DART_FIELDS = (
     df.CustomDependencies.test_depends_only,  # from macro DEPENDS()
     df.NodejsRootVarName.value,
     df.TsResources.value,
+    df.TsTestForPath.value,
     df.TsCheckType.value,
     df.TsCheckHasCoverage.value,
     df.TsCheckCommand.value,
@@ -43,7 +44,6 @@ TS_TEST_DART_FIELDS = TS_LINT_DART_FIELDS + (
     df.TestEnv.value,  # from macro ENV()
     df.TestTimeout.from_unit,  # from macro TIMEOUT()
     df.Tag.from_unit,  # from macro TAG()
-    df.TsTestForPath.value,
     df.DockerImage.value,  # from macro DOCKER_IMAGE()
 )
 
@@ -616,14 +616,14 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
         supported_architectures=settings.get("supportedArchitectures"),
     )
     ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
-    outs = [out for out in outs if os.path.basename(out) not in ("package.json", "pnpm-workspace.yaml")]
     if use_hermetic_node_modules:
         from lib.nots.package_manager import constants
 
         _configure_hermetic_node_modules(unit)
         if pj.get_use_prebuilder():
             _setup_prebuilder_resource(unit)
-        __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS}")
+        unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+        __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS} ${hide:PEERS_LATE_OUTS}")
         ins.extend(
             s_rooted(os.path.normpath(os.path.join(pm.module_path, patch_path)))
             for patch_path in pj.get_pnpm_patched_dependencies().values()
@@ -635,15 +635,6 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
             unit.set(["_PREPARE_DEPS_BUNDLE_ARGS", "$_TS_OUTPUT_PREFIX_ARG"])
             outs.append(b_rooted(os.path.join(pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME)))
 
-    local_peers = pm.get_local_peers_from_package_json(pj, settings)
-    if local_peers:
-        # The primary peer output provides the prepared workspace catalogs.
-        unit.onpeerdir(local_peers)
-        if use_hermetic_node_modules:
-            # The cached injected snapshot must contain built workspace peers,
-            # not their source/pre-build state.
-            unit.ondepends(local_peers)
-            __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS_LATE_OUTS}")
     if has_deps:
         unit.set(["_PREPARE_DEPS_RESOURCES", " ".join([f'${{resource:"{uri}"}}' for uri in sorted(resources)])])
         unit.set(["_PREPARE_DEPS_USE_RESOURCES_FLAG", "--resource-root $(RESOURCE_ROOT)"])
@@ -657,23 +648,19 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
 @ymake.macro
 @_with_report_configure_error
 def _TS_PROTO_AUTO_PREPARE_DEPS_CONFIGURE(unit: ymake.Unit) -> None:
+    from lib.nots.package_manager import constants
+    from lib.nots.package_manager.utils import b_rooted, s_rooted
+
     deps_path = unit.get("_TS_PROTO_AUTO_DEPS")
     unit.onpeerdir([deps_path])
-
-    pm = _create_pm(unit)
-    local_cli = unit.get_subst("TS_LOCAL_CLI") == "yes"
-    _, outs, resources = pm.calc_prepare_deps_inouts_and_resources(store_path="", has_deps=False, local_cli=local_cli)
-    outs = [out for out in outs if os.path.basename(out) not in ("package.json", "pnpm-workspace.yaml")]
+    moddir = unit.get("MODDIR")
+    manifests = (constants.PACKAGE_JSON_FILENAME, constants.PNPM_LOCKFILE_FILENAME)
+    inputs = [s_rooted(os.path.join(deps_path, name)) for name in manifests]
+    outs = [b_rooted(os.path.join(moddir, name)) for name in manifests]
     if _use_hermetic_node_modules(unit):
-        from lib.nots.package_manager import constants
-        from lib.nots.package_manager.utils import b_rooted, s_rooted
-
         _configure_hermetic_node_modules(unit)
-        outs.append(b_rooted(os.path.join(pm.module_path, constants.NODE_MODULES_LAYER_FILENAME)))
-        deps_lockfile_path = unit.resolve(s_rooted(os.path.join(deps_path, constants.PNPM_LOCKFILE_FILENAME)))
-        resources.extend(pkg.to_uri() for pkg in pm.extract_packages_meta_from_lockfiles([deps_lockfile_path]))
-        unit.set(["_PREPARE_DEPS_RESOURCES", " ".join([f'${{resource:"{uri}"}}' for uri in sorted(resources)])])
-        unit.set(["_PREPARE_DEPS_USE_RESOURCES_FLAG", "--resource-root $(RESOURCE_ROOT)"])
+        outs.append(b_rooted(os.path.join(moddir, constants.NODE_MODULES_LAYER_FILENAME)))
+    __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "input"], inputs))
     __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
 
     package_name = unit.get("_TS_PROTO_AUTO_PACKAGE_NAME")
@@ -719,23 +706,26 @@ def _TS_LIBRARY_FOR_ARGS(unit: ymake.Unit, source: str) -> None:
     unit.set(["_TS_LIBRARY_OUTPUT_FILE", '${output:"$B/' + build + '/output.tar"}'])
     unit.set(["_TS_LIBRARY_FOR_BUILD_DIR", "${ARCADIA_BUILD_ROOT}/" + build])
     unit.set(["_TS_LIBRARY_FOR", "yes"])
-    unit.set(["_TS_LIBRARY_MANIFEST_INPUT", '${hide;input:"$S/' + source + '/package.json"}'])
     unit.set(["_TS_LIBRARY_OUTPUT_ARGS", '${hide;output:"$B/' + build + '/output.tar.uuid"}'])
-    unit.onpeerdir([source])
     for filename in ("package.json", "pnpm-lock.yaml"):
         __set_append(unit, "_MAKEFILE_INCLUDE_LIKE_DEPS", "${ARCADIA_ROOT}/" + source + "/" + filename)
     unit.set(["_TS_LIBRARY_FOR_BASE_ARGS", "--moddir " + source + " --build-suffix " + build[len(source) :]])
-    if _use_hermetic_node_modules(unit):
-        _configure_hermetic_node_modules(unit)
     pm = _create_pm(unit)
     pj = pm.load_package_json_from_dir(unit.resolve("$S/" + source))
     _configure_pnpm_settings(unit, pm, pj)
     if pj.get_use_prebuilder():
         _setup_prebuilder_resource(unit)
-    peers = pm.get_local_peers_from_package_json()
-    if peers:
-        unit.ondepends(peers)
-        __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
+
+
+@ymake.macro
+@_with_report_configure_error
+def _TS_LIBRARY_FOR_INSTALL(unit: ymake.Unit) -> None:
+    if _use_hermetic_node_modules(unit):
+        _configure_hermetic_node_modules(unit)
+    else:
+        # A workspace package exports output.tar as its primary target-platform result.
+        peers = _create_pm(unit).get_workspace_package_paths()
+        __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "result"], peers))
 
 
 def _configure_ts_program(unit: ymake.Unit) -> None:
@@ -898,6 +888,7 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
         return
 
     pm = _create_pm(unit)
+    pj = pm.load_package_json_from_dir(pm.sources_path)
     # User recipes may consume node_modules and build outputs (e.g. container contexts).
     user_recipes = unit.get_subst("TEST_RECIPES_VALUE").strip()
     unit.set(["TEST_RECIPES_VALUE", ""])
@@ -906,16 +897,14 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
     else:
         from lib.nots.package_manager.common_config import common_config_inputs
 
-        pj = pm.load_package_json_from_dir(pm.sources_path)
         # The recipe installs from the isolated test source sandbox, not build inputs.
         unit.ondata(["arcadia/" + filename for filename in common_config_inputs(pj, pm.sources_root)])
         unit.on_setup_install_node_modules_recipe(pm.module_path)
-    unit.on_setup_extract_output_tars_recipe(pm.module_path)
+    # Checks can read siblings by path even when node_modules comes from a layer.
+    peers = pm.get_workspace_package_paths(pj)
+    unit.ondepends(peers)
+    unit.on_setup_extract_output_tars_recipe([pm.module_path, *peers])
     __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
-
-    peers = pm.get_local_peers_from_package_json()
-    if peers:
-        unit.ondepends(peers)
 
     test_env_value = None
 
@@ -924,7 +913,7 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
         nodejs_resource = unit.get("NODEJS-ROOT-VAR-NAME")
         test_env_value = df.prepare_env(f'{declared_env} "LD_LIBRARY_PATH=${nodejs_resource}/libs"')
 
-    pj_scripts = pm.load_package_json_from_dir(pm.sources_path).data.get("scripts", {})
+    pj_scripts = pj.data.get("scripts", {})
 
     for script_name, check_type, timeout_medium, command in ts_check_list:
         cov_script_name = f"{script_name}:coverage"
@@ -966,11 +955,6 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
     if use_hermetic_node_modules:
         _configure_hermetic_node_modules(unit)
 
-    local_peers = pm.get_local_peers_from_package_json(pj, settings)
-    if local_peers:
-        unit.onpeerdir(local_peers)
-        __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS} ${hide:PEERS_LATE_OUTS}")
-
     if not has_deps and settings.get("pnpmfile"):
         from lib.nots.package_manager.common_config import common_config_inputs
         from lib.nots.package_manager.utils import s_rooted
@@ -1004,14 +988,11 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
                 bundle_args += " --nm-bundle-prod yes"
             unit.set(["_NODE_MODULES_BUNDLE_ARG", bundle_args])
 
-        ins, outs = pm.calc_node_modules_inouts(nm_bundle_needed and not copy_prepared_bundle)
+        if not use_hermetic_node_modules and (unit.get("_TS_PACKAGE") != "yes" or nm_bundle_needed):
+            unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+            __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
 
-        source_manifests = {
-            s_rooted(os.path.join(pm.module_path, constants.PACKAGE_JSON_FILENAME)),
-            s_rooted(os.path.join(pm.module_path, constants.PNPM_LOCKFILE_FILENAME)),
-        }
-        ins = [path for path in ins if path not in source_manifests]
-
+        ins = []
         if not use_hermetic_node_modules or settings.get("pnpmfile"):
             from lib.nots.package_manager.common_config import common_config_inputs
 
@@ -1025,8 +1006,11 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
             )
 
         __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "input"], sorted(ins)))
-        if not unit.get("TS_FOR"):
-            __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
+        if nm_bundle_needed and not copy_prepared_bundle and not unit.get("TS_FOR"):
+            from lib.nots.package_manager.utils import build_nm_bundle_path
+
+            bundle = b_rooted(build_nm_bundle_path(pm.module_path))
+            __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "output"], [bundle]))
 
         lf = pm.load_lockfile_from_dir(pm.sources_path)
 

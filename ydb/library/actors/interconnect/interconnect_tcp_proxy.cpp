@@ -153,6 +153,7 @@ namespace NActors {
                 : name;
             Metrics->SetPeerInfo(name, info.Location.GetDataCenterId(), peerLabel);
             PeerBridgePileName = info.Location.GetBridgePileName();
+            PeerDataCenter = info.Location.GetDataCenter();
 
             YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT, "Configured for host",
                 {"logPrefix", LogPrefix},
@@ -201,7 +202,8 @@ namespace NActors {
 
         // create and register handshake actor
         OutgoingHandshakeActor = Register(CreateOutgoingHandshakeActor(Common, GenerateSessionVirtualId(),
-            TActorId(), PeerNodeId, 0, TechnicalPeerHostName, TSessionParams()), TMailboxType::ReadAsFilled);
+            TActorId(), PeerNodeId, 0, TechnicalPeerHostName, TSessionParams(), PeerDataCenter),
+            TMailboxType::ReadAsFilled);
         OutgoingHandshakeActorCreated = TActivationContext::Now();
 
         // prepare for new handshake
@@ -223,7 +225,8 @@ namespace NActors {
 
         // create and register handshake actor
         OutgoingHandshakeActor = Register(CreateOutgoingHandshakeActor(Common, SessionVirtualId,
-            RemoteSessionVirtualId, PeerNodeId, inputCounter, TechnicalPeerHostName, Session->GetParams()),
+            RemoteSessionVirtualId, PeerNodeId, inputCounter, TechnicalPeerHostName, Session->GetParams(),
+            PeerDataCenter),
             TMailboxType::ReadAsFilled);
         OutgoingHandshakeActorCreated = TActivationContext::Now();
     }
@@ -1370,6 +1373,7 @@ namespace NActors {
         stats.TotalOutputQueueSize = Session ? Session->GetTotalOutputQueueSize() : 0;
         stats.Connected = Session ? (bool)Session->GetSocket() : false;
         if (Session) {
+            stats.Compression = Session->GetParams().GetCompressionName();
             if (const auto xdcFlags = Session->GetXDCFlags()) {
                 stats.ExternalDataChannel = true;
                 stats.XDCFlags = *xdcFlags;

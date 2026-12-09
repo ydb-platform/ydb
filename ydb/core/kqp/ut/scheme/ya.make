@@ -43,7 +43,9 @@ PEERDIR(
     ydb/library/yql/dq/transform
     ydb/core/tx/replication/service
     ydb/public/lib/ydb_cli/dump/util
+    ydb/library/yql/udfs/common/hybrid_search
     ydb/library/yql/udfs/common/knn
+    ydb/library/yql/udfs/common/roaring
     ydb/services/workload_manager/ut/common
     ydb/core/tx/columnshard/hooks/testing
     ydb/public/sdk/cpp/src/client/arrow
@@ -52,6 +54,10 @@ PEERDIR(
     yql/essentials/sql/pg
     yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf
+    yql/essentials/udfs/common/compress_base
+    yql/essentials/udfs/common/set
+    yql/essentials/udfs/common/url_base
+    yql/essentials/udfs/common/yson2
 )
 
 YQL_LAST_ABI_VERSION()

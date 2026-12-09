@@ -6,3 +6,5 @@ ELSE()
     SIZE(MEDIUM)
     TIMEOUT(600)
 ENDIF()
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)

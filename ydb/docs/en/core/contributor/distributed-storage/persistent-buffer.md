@@ -36,7 +36,9 @@ The current record format allows at most 128 data sectors, or 512 KiB at 4 KiB p
 
 `TEvWritePersistentBuffers` delegates fan-out to a coordinator PB. Its `TWritePersistentBuffersRequestActor` sends a single-record write to each explicit destination and aggregates their statuses. The caller remains responsible for quorum and retries.
 
-The reply timeout is an aggregation deadline, not cancellation. At that deadline the coordinator reports the destinations that have replied so far, potentially none. Outstanding operations remain tracked; once their results arrive, a later response can carry additional destination results. Clients must merge results by destination and request identity and must not assume exactly one response per plural-write request.
+The reply timeout is an aggregation deadline, not cancellation. At that deadline the coordinator reports the destinations that have replied so far and those it has already failed with `ERROR` as described below; there may be none. Outstanding operations remain tracked; once their results arrive, a later response can carry additional destination results. Clients must merge results by destination and request identity and must not assume exactly one response per plural-write request.
+
+The coordinator reports a destination with `ERROR` without waiting for its result in two cases. In the first, the write could not be delivered to the destination PB, for example because no PB with this identifier runs on that node or the coordinator's node has no route to that node; the destination did not get the write. In the second, the Interconnect session with the destination node ended; the write may still have been applied, so clients must treat this `ERROR` as an unknown outcome.
 
 `TEvReadThenWritePersistentBuffers` first reads a record from the coordinator's PB and then sends its payload and persisted checksums to the destination list. This supports client-directed re-replication without routing the data through the client.
 

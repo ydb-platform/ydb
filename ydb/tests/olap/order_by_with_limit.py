@@ -30,6 +30,8 @@ class TestOrderBy(object):
                 "compaction_enabled": False,
                 "deduplication_enabled": True,
                 "reader_class_name": "SIMPLE",
+                # test_stress_sorting runs 10k sequential single-row bulk upserts; each waits for a buffer flush.
+                "writing_buffer_duration_ms": 0,
             }
         )
         cls.cluster = KiKiMR(config)

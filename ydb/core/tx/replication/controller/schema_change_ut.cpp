@@ -5363,7 +5363,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         NKikimrMiniKQL::TResult result;
         UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controllerId, Sprintf(R"((
-            (let key '('('ReplicationId (Uint64 '%lu)) ('Id (Uint64 '%lu))))
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
             (return (AsList (UpdateRow 'Targets key '('('SchemaBarrierPhase (Uint8 '5))))))
         ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
         if (TargetFlushed) {

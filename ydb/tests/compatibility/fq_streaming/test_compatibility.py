@@ -1,9 +1,16 @@
 import logging
+import operator
 import pytest
 import time
 from typing import Callable
 
-from ydb.tests.fq.streaming_common.common import StreamingTestBase, get_streaming_query_diagnostics
+from ydb.tests.fq.streaming_common.common import (
+    StreamingTestBase,
+    counter_nodes,
+    get_sensors,
+    get_streaming_query_diagnostics,
+)
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.tools.datastreams_helpers.control_plane import create_read_rule
 
 logger = logging.getLogger(__name__)
@@ -59,7 +66,46 @@ Queries = [
 ]
 
 
+class LookupTest(SimpleTest):
+    def __init__(self, table):
+        super().__init__("test_lookup_compatibility_")
+        self.table = table
+
+    def get_query_text(self, inp, out, consumer_name=None):
+        return f'''
+            CREATE STREAMING QUERY `{self.get_name()}` AS DO BEGIN
+                $in = SELECT time FROM {inp} WITH (
+                    FORMAT="json_each_row", SCHEMA=(time String NOT NULL))
+                    WHERE time LIKE "%{self.filter}%";
+                $first = SELECT t.value AS key FROM $in AS i
+                LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */
+                    ANY `{self.table}` AS t ON i.time = t.key;
+                INSERT INTO {out}
+                SELECT t.value ?? "missing" AS Data FROM $first AS i
+                LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */
+                    ANY `{self.table}` AS t ON i.key = t.key;
+            END DO;
+        '''
+
+    def get_test_data(self):
+        data, _ = super().get_test_data()
+        return data, [f"{self.filter} joined"]
+
+
 class TestStreamingCompatibility(StreamingTestBase):
+
+    def lookup_misses(self, kikimr, query):
+        path = f"{kikimr.get_database_name()}/{query.get_name()}"
+        return sum(
+            get_sensors(kikimr.cluster, node_id, "kqp")
+            .find_sensors(
+                labels={"subsystem": "DqLookup", "tx_id": path, "component": "Lookup"},
+                key_label="sensor",
+                combine=operator.add,
+            )
+            .get("Miss", 0)
+            for node_id in counter_nodes(kikimr.cluster)
+        )
 
     def start_query(self, kikimr, query):
         self.current_query_name = query.get_name()
@@ -92,11 +138,14 @@ class TestStreamingCompatibility(StreamingTestBase):
         [
             {
                 "is_compatibility_tests": True,
+                "use_legacy_binary": use_legacy_binary,
                 "enable_streaming_query_scheme_operations": False,
                 "enable_shared_reading_in_streaming_queries": True,
             }
+            for use_legacy_binary in (False, True)
         ],
         indirect=["kikimr"],
+        ids=["stable", "26.3.1.30"],
     )
     @pytest.mark.parametrize("local_topics", [True, False])
     def test_compatibility(
@@ -111,6 +160,7 @@ class TestStreamingCompatibility(StreamingTestBase):
         self.create_source(kikimr, shared_source, shared=True, endpoint=self.topic_endpoint)
         self.shared_inp = f"`{shared_source}`.`{self.input_topic}`"
         create_read_rule(self.input_topic, self.consumer_name, default_endpoint=self.topic_endpoint)
+        lookup_query = LookupTest(entity_name("lookup_table"))
 
         try:
             for query in Queries:
@@ -129,15 +179,43 @@ class TestStreamingCompatibility(StreamingTestBase):
                     self.check_data(kikimr, query)
 
                 kikimr.recreate_driver()
+                if i == 1:
+                    # Both slots now run the old binary. The pinned 26.3.1.30
+                    # predates #53046. Two dependent joins put a lookup in a
+                    # middle stage, which has neither source nor sink query_path.
+                    kikimr.ydb_client.query(f'''
+                        CREATE TABLE `{lookup_query.table}` (
+                            key String, value String, PRIMARY KEY (key));
+                    ''')
+                    kikimr.ydb_client.query(f'''
+                        UPSERT INTO `{lookup_query.table}` (key, value)
+                        VALUES ("{lookup_query.filter} time", "{lookup_query.filter} intermediate"),
+                            ("{lookup_query.filter} intermediate", "{lookup_query.filter} joined");
+                    ''')
+                    self.start_query(kikimr, lookup_query)
+                    self.check_data(kikimr, lookup_query)
+                elif i == 2:
+                    # Both slots have restarted on the current binary, restoring
+                    # the stable plan. Check fresh lookup activity under the query
+                    # path. Both lookups must report a miss for the new message:
+                    # without #61080 the middle stage uses the transaction ID.
+                    misses = self.lookup_misses(kikimr, lookup_query)
+                    self.check_data(kikimr, lookup_query)
+                    assert wait_for(
+                        lambda: self.lookup_misses(kikimr, lookup_query) >= misses + 2,
+                        timeout_seconds=30,
+                    ), f"Both lookup counters must advance for {lookup_query.get_name()}"
+
                 tmp_queries = [SimpleTest("test_compatibility_")]
                 for query in tmp_queries:
                     self.start_query(kikimr, query)
                     self.check_data(kikimr, query)
                     self.stop_query(kikimr, query)
 
-            for query in Queries:
+            for query in [*Queries, lookup_query]:
                 self.stop_query(kikimr, query)
                 time.sleep(0.5)
+            kikimr.ydb_client.query(f"DROP TABLE `{lookup_query.table}`;")
 
         except AssertionError as error:
             path = f"{kikimr.get_database_name()}/{self.current_query_name}"

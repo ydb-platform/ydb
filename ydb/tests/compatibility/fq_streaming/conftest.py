@@ -2,6 +2,7 @@ import logging
 import pytest
 import random
 import string
+import yatest.common
 
 from ydb.tests.library.harness.param_constants import kikimr_driver_path
 from ydb.tests.library.compatibility.fixtures import inter_stable_binary_path
@@ -16,9 +17,14 @@ def kikimr(request):
     set_test_env(request)
 
     main_binary_path = kikimr_driver_path()
+    stable_binary_path = (
+        yatest.common.binary_path("ydb/tests/compatibility/fq_streaming/binaries/ydbd-26.3.1.30")
+        if param.get("use_legacy_binary")
+        else inter_stable_binary_path
+    )
 
     logger.info(f"Main binary path: {main_binary_path}")
-    logger.info(f"Stable binary path: {inter_stable_binary_path}")
+    logger.info(f"Stable binary path: {stable_binary_path}")
 
     config = get_ydb_config(request)
     config.set_binary_paths([main_binary_path])
@@ -34,7 +40,7 @@ def kikimr(request):
     kikimr = Kikimr(
         config,
         main_binary_path=main_binary_path,
-        stable_binary_path=inter_stable_binary_path,
+        stable_binary_path=stable_binary_path,
         enable_discovery=param.get("enable_discovery", True),
         tenant_database="/Root/my_tenant",
         is_compatibility_tests=param.get("is_compatibility_tests", False),

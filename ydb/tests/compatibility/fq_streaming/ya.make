@@ -39,6 +39,7 @@ PEERDIR(
 
 DEPENDS(
     ydb/apps/ydb
+    ydb/tests/compatibility/fq_streaming/binaries
     ydb/tests/library/compatibility/binaries
 )
 

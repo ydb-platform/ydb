@@ -5509,7 +5509,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         SendHeartbeat(env, controllerId, barrierWorker, assignedVersion);
         SendHeartbeat(env, controllerId, siblingWorker, assignedVersion);
 
-        constexpr ui32 VerifyingPhase = 6;
+        constexpr ui32 VerifyingPhase = 5;
         for (const auto writeTxId : {earlierTxId, laterTxId}) {
             const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
             const auto& commitWrites = commit->Get()->Record.GetTransaction().GetCommitWrites();

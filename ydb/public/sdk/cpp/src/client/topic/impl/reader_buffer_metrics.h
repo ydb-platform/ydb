@@ -216,6 +216,9 @@ void ReleaseLocalBuffer(const std::optional<TEventInfo>& info, const TAccumulato
 
 template <class TEventInfo, class TAccumulator>
 void ReleaseLocalBuffer(const std::vector<TEventInfo>& infos, const TAccumulator& accumulator) noexcept {
+    if (accumulator.GetCounters().empty()) {
+        return; // before the search, so a call that took no data does not walk its events
+    }
     // The first such stream: the topic of another may have failed to build, and the session-closed event has no stream.
     const auto owner = std::find_if(infos.begin(), infos.end(),
         [](const TEventInfo& info) { return info.PartitionStream && info.PartitionStream->GetMetricsTopic(); });

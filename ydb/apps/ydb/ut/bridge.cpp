@@ -324,8 +324,8 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(jsonSummary["cluster_state_generation"].GetUInteger(), 42);
         UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][1]["databases"]["synced"].GetUInteger(), 1);
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--format", "csv"}),
-            "Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation\n"
-            "primary,PRIMARY,2/2,,,42\nsecondary,SYNCHRONIZED,1/2,,,42\n");
+            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n"
+            "primary,PRIMARY,REGULAR,2/2,,,42\nsecondary,SYNCHRONIZED,REGULAR,1/2,,,42\n");
         const auto filtered = RunList({"--pile", "secondary", "--columns", "Pile,PileState"});
         UNIT_ASSERT_STRING_CONTAINS(filtered, "secondary");
         UNIT_ASSERT_STRING_CONTAINS(filtered, "SYNCHRONIZED");
@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         service.ClusterResult.mutable_pile_states(1)->set_pile_name("");
         secondary->set_pile_name("");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "--pile", "", "--format", "csv"}),
-            "Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation\n,SYNCHRONIZED,1/2,,,42\n");
+            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n,SYNCHRONIZED,REGULAR,1/2,,,42\n");
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 4);
         UNIT_ASSERT_VALUES_EQUAL(service.UnbridgedStatusRequests.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(service.Summary.Calls.load(), 3);
@@ -359,6 +359,56 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(operation["kind"].GetString(), "rollback");
         UNIT_ASSERT_VALUES_EQUAL(operation["error_reason"].GetString(), "storage controller unavailable");
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 2);
+    }
+
+    Y_UNIT_TEST_F(BackupPileAndVirtualMemberDiagnostics, TBridgeCliFixture) {
+        auto& service = Service<TBridgeService>();
+        service.ClusterResult.mutable_pile_states(1)->set_type(Ydb::Bridge::PileState::BACKUP);
+        auto* pile = PrepareSummary().add_piles();
+        pile->set_pile_name("secondary");
+        pile->set_pending_backup_configs(17);
+
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--detailed", "--format", "json"}), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["piles"][1]["type"].GetString(), "BACKUP");
+        UNIT_ASSERT_VALUES_EQUAL(json["synchronization_summary"]["piles"][0]["pending_backup_configs"].GetUInteger(), 17);
+        const auto pileTable = RunList({"--pile", "secondary", "--detailed"});
+        UNIT_ASSERT_STRING_CONTAINS(pileTable, "PendingBackupConfigs");
+        UNIT_ASSERT_STRING_CONTAINS(pileTable, "BACKUP");
+        UNIT_ASSERT_STRING_CONTAINS(pileTable, "17");
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"--pile", "secondary", "--columns", "PendingBackupConfigs", "--format", "csv"}),
+            "PendingBackupConfigs\n17\n");
+
+        pile->set_pending_backup_configs(0);
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--pile", "secondary", "--detailed", "--format", "json"}), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["synchronization_summary"]["piles"][0]["pending_backup_configs"].GetUIntegerSafe(), 0);
+
+        auto* group = PrepareGroups().add_groups();
+        group->set_group_id(100);
+        group->set_pile_name("secondary");
+        group->set_virtual_group_id(200);
+        group->set_blob_depot_id(72075186224037889ULL);
+        group->set_virtual_group_state("WORKING");
+        group->set_desired_config_revision(4);
+        group->set_applied_config_revision(3);
+        group->set_provisioning_error("configuration pending");
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"groups", "--database-path", "/Root/app", "--format", "json"}), &json));
+        const auto& row = json["groups"][0];
+        UNIT_ASSERT_VALUES_EQUAL(row["virtual_group_id"].GetUInteger(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(row["blob_depot_id"].GetStringSafe(), "72075186224037889");
+        UNIT_ASSERT_VALUES_EQUAL(row["desired_config_revision"].GetUInteger(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(row["applied_config_revision"].GetUInteger(), 3);
+        UNIT_ASSERT(!row.Has("physical_group_id"));
+        UNIT_ASSERT_VALUES_EQUAL(row["virtual_group_state"].GetString(), "WORKING");
+        UNIT_ASSERT_VALUES_EQUAL(row["provisioning_error"].GetString(), "configuration pending");
+        const auto pretty = RunList({"groups", "--database-path", "/Root/app", "--detailed"});
+        UNIT_ASSERT_STRING_CONTAINS(pretty, "BlobDepotId");
+        UNIT_ASSERT_STRING_CONTAINS(pretty, "72075186224037889");
+        UNIT_ASSERT_STRING_CONTAINS(pretty, "configuration pending");
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"groups", "--database-path", "/Root/app", "--detailed", "--format", "csv"}),
+            "GroupId,Pool,Pile,DataSync,Phase,PhysicalGroupId,PoolId,LastError,LastErrorAt,VirtualGroupId,BlobDepotId,"
+            "VirtualGroupState,DesiredConfigRevision,AppliedConfigRevision,ProvisioningError,PileNamePresent\n"
+            "100,,secondary,STATUS_UNAVAILABLE,,,,,,200,72075186224037889,WORKING,4,3,configuration pending,true\n");
     }
 
     Y_UNIT_TEST_F(ListHelpShowsViewsAndOptions, TBridgeCliFixture) {
@@ -445,7 +495,7 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_STRING_CONTAINS(csv, "DatabasesNotApplicable");
         UNIT_ASSERT(!csv.Contains("false"));
         const auto all = RunList({"-A", "--format", "csv"});
-        UNIT_ASSERT_STRING_CONTAINS(all, ",,0/1,0,0,0,1,,,false,2,42\n");
+        UNIT_ASSERT_STRING_CONTAINS(all, "\n,,,0/1,0,0,0,1,0,,,false,2,42\n");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--detailed", "--format", "csv"}), all);
         UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().Summary.Calls.load(), 5);
         UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().ClusterCalls.load(), 5);
@@ -481,9 +531,9 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         ExpectFail();
         TString error;
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--detailed", "--format", "csv"}, &error),
-            "Pile,PileState,DatabasesSync,DatabasesSyncing,DatabasesPending,DatabasesStatusUnavailable,DatabasesNotApplicable,"
-            "CurrentOperation,LastError,PileNamePresent,ClusterUnattributedStoragePools,Generation\n"
-            "primary,PRIMARY,,,,,,,,true,,42\nsecondary,SYNCHRONIZED,,,,,,,,true,,42\n");
+            "Pile,PileState,PileType,DatabasesSync,DatabasesSyncing,DatabasesPending,DatabasesStatusUnavailable,DatabasesNotApplicable,"
+            "PendingBackupConfigs,CurrentOperation,LastError,PileNamePresent,ClusterUnattributedStoragePools,Generation\n"
+            "primary,PRIMARY,REGULAR,,,,,,,,,true,,42\nsecondary,SYNCHRONIZED,REGULAR,,,,,,,,,true,,42\n");
         UNIT_ASSERT_STRING_CONTAINS(error, "controller unavailable");
     }
 
@@ -605,8 +655,8 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_STRING_CONTAINS(csv, "124,\"pool,ssd\",,NOT_APPLICABLE,,\n");
         const auto full = RunList({"groups", "--database-path", "/Root/app", "-A", "--format", "csv"});
         UNIT_ASSERT_STRING_CONTAINS(full, "PileNamePresent");
-        UNIT_ASSERT_STRING_CONTAINS(full, "123,\"pool,ssd\",,STATUS_UNAVAILABLE,,,1:2,,,true\n");
-        UNIT_ASSERT_STRING_CONTAINS(full, "124,\"pool,ssd\",,NOT_APPLICABLE,,,1:2,,,false\n");
+        UNIT_ASSERT_STRING_CONTAINS(full, "123,\"pool,ssd\",,STATUS_UNAVAILABLE,,,1:2,,,,,,,,,true\n");
+        UNIT_ASSERT_STRING_CONTAINS(full, "124,\"pool,ssd\",,NOT_APPLICABLE,,,1:2,,,,,,,,,false\n");
         UNIT_ASSERT_STRING_CONTAINS(RunList({"groups", "--database-path", "/Root/app"}), "NOT_APPLICABLE");
         result.mutable_groups()->RemoveLast();
         Service<TBridgeService>().Groups.ExpectedRequest->set_pile_name("");
@@ -629,8 +679,9 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         row->mutable_last_sync_error()->mutable_occurred_at()->set_nanos(77000);
         TString error;
         UNIT_ASSERT_VALUES_EQUAL(RunList({"groups", "--pool", "pool,ssd", "--pile", "secondary", "--detailed", "--format", "csv"}, &error),
-            "GroupId,Pool,Pile,DataSync,Phase,PhysicalGroupId,PoolId,LastError,LastErrorAt,PileNamePresent\n"
-            "123,\"pool,ssd\",secondary,SYNCING,DATA,456,1:2,\"retry \"\"dc,2\"\"\r\nlater\",1970-01-01T00:00:00.000077Z,true\n");
+            "GroupId,Pool,Pile,DataSync,Phase,PhysicalGroupId,PoolId,LastError,LastErrorAt,VirtualGroupId,BlobDepotId,"
+            "VirtualGroupState,DesiredConfigRevision,AppliedConfigRevision,ProvisioningError,PileNamePresent\n"
+            "123,\"pool,ssd\",secondary,SYNCING,DATA,456,1:2,\"retry \"\"dc,2\"\"\r\nlater\",1970-01-01T00:00:00.000077Z,,,,,,,true\n");
         UNIT_ASSERT(!error.Contains("Next page token:"));
         const auto pretty = RunList({"groups", "--pool", "pool,ssd", "--pile", "secondary", "--detailed"});
         UNIT_ASSERT_STRING_CONTAINS(pretty, "PhysicalGroupId");
@@ -944,11 +995,11 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
 
         TString error;
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--format", "csv"}, &error),
-            "Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation\n");
+            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n");
         UNIT_ASSERT_VALUES_EQUAL(error, "Node configuration status is available with --format json.\n");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--detailed", "--format", "csv"}, &error),
-            "Pile,PileState,DatabasesSync,DatabasesSyncing,DatabasesPending,DatabasesStatusUnavailable,DatabasesNotApplicable,"
-            "CurrentOperation,LastError,PileNamePresent,ClusterUnattributedStoragePools,Generation\n");
+            "Pile,PileState,PileType,DatabasesSync,DatabasesSyncing,DatabasesPending,DatabasesStatusUnavailable,DatabasesNotApplicable,"
+            "PendingBackupConfigs,CurrentOperation,LastError,PileNamePresent,ClusterUnattributedStoragePools,Generation\n");
         UNIT_ASSERT_VALUES_EQUAL(error, "Node configuration status is available with --format json.\n");
         const auto& service = Service<TBridgeService>();
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 5);

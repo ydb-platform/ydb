@@ -202,10 +202,11 @@ Y_UNIT_TEST_SUITE(BridgeList) {
     Y_UNIT_TEST(SelectedColumnsSkipSummaryAndKeepPileRows) {
         TBridgeListService service;
         service.SummaryStatus = Ydb::StatusIds::UNAVAILABLE;
-        const auto result = RunList(service, {"--columns", "PileState,Pile", "--format", "csv"});
+        service.Cluster.mutable_pile_states(1)->set_type(Ydb::Bridge::PileState::BACKUP);
+        const auto result = RunList(service, {"--columns", "PileState,Pile,PileType", "--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(result.Code, EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(service.SummaryCalls.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(result.Text, "PileState,Pile\nPRIMARY,dc1\nSYNCHRONIZED,dc2\n");
+        UNIT_ASSERT_VALUES_EQUAL(result.Text, "PileState,Pile,PileType\nPRIMARY,dc1,REGULAR\nSYNCHRONIZED,dc2,BACKUP\n");
     }
 
     Y_UNIT_TEST(AllColumnsAndPileFilter) {
@@ -217,13 +218,13 @@ Y_UNIT_TEST_SUITE(BridgeList) {
         const auto result = RunList(service, {"piles", "-A", "--pile", "dc2", "--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(result.Code, EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(result.Text,
-                                 "Pile,PileState,DatabasesSync,DatabasesSyncing,DatabasesPending,"
-                                 "DatabasesStatusUnavailable,DatabasesNotApplicable,CurrentOperation,LastError,"
+                                 "Pile,PileState,PileType,DatabasesSync,DatabasesSyncing,DatabasesPending,"
+                                 "DatabasesStatusUnavailable,DatabasesNotApplicable,PendingBackupConfigs,CurrentOperation,LastError,"
                                  "PileNamePresent,ClusterUnattributedStoragePools,Generation\n"
-                                 "dc2,SYNCHRONIZED,1/3,1,1,0,0,,,true,2,118\n");
+                                 "dc2,SYNCHRONIZED,REGULAR,1/3,1,1,0,0,0,,,true,2,118\n");
         const auto allPiles = RunList(service, {"piles", "-A", "--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(allPiles.Code, EXIT_SUCCESS);
-        UNIT_ASSERT_STRING_CONTAINS(allPiles.Text, ",,0/1,0,0,0,1,,,false,2,118\n");
+        UNIT_ASSERT_STRING_CONTAINS(allPiles.Text, "\n,,,0/1,0,0,0,1,0,,,false,2,118\n");
     }
 
     Y_UNIT_TEST(PileOperationAndErrorStayInRow) {
@@ -278,8 +279,8 @@ Y_UNIT_TEST_SUITE(BridgeList) {
         const auto csv = RunList(service, {"--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(csv.Code, EXIT_FAILURE);
         UNIT_ASSERT_VALUES_EQUAL(csv.Text,
-                                 "Pile,PileState,DatabasesSync,CurrentOperation,LastError,Generation\n"
-                                 "dc1,PRIMARY,,,,118\ndc2,NOT_PROVISIONED,,,,118\n");
+                                 "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n"
+                                 "dc1,PRIMARY,REGULAR,,,,118\ndc2,NOT_PROVISIONED,REGULAR,,,,118\n");
 
         const auto pretty = RunList(service, {});
         UNIT_ASSERT_VALUES_EQUAL(pretty.Code, EXIT_FAILURE);

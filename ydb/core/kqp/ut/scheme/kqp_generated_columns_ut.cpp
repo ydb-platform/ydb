@@ -3233,16 +3233,16 @@ CREATE TABLE TestTable (
         fixture.Rejects("UPSERT INTO TestTable (k, v) VALUES (1, 99);", "cannot be set explicitly");
     }
 
-    Y_UNIT_TEST(TtlRejected) {
+    Y_UNIT_TEST(TtlOnStoredColumnChecksType) {
         CheckGeneratedColumnRejected(R"(
             CREATE TABLE TestTable (
                 k Int32,
-                base Timestamp,
-                ts Timestamp GENERATED ALWAYS AS (base) STORED,
+                base String,
+                ts String GENERATED ALWAYS AS (base) STORED,
                 PRIMARY KEY (k)
             ) WITH (TTL = Interval("PT1H") ON ts);
         )",
-            "can not be a GENERATED column");
+            "Unsupported column type");
     }
 
     Y_UNIT_TEST(BulkUpsertRejected) {
@@ -5454,26 +5454,24 @@ CREATE TABLE TestTable (
         fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
     }
 
-    Y_UNIT_TEST(TtlOnDependencyRejected) {
+    Y_UNIT_TEST(AlterTtlOnGeneratedColumnsAndTheirDependency) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                created Timestamp NOT NULL,
-                expires Timestamp NOT NULL GENERATED ALWAYS AS (created) STORED,
+                created Timestamp,
+                expires Timestamp GENERATED ALWAYS AS (created) STORED,
+                projected Timestamp GENERATED ALWAYS AS (created) VIRTUAL,
                 PRIMARY KEY (k)
             );
         )");
 
-        fixture.Rejects(R"(
-            ALTER TABLE TestTable
-            SET (TTL = Interval("PT1H") ON created);
-        )", "used by generated column 'expires'");
-
-        fixture.Exec(R"(
-            UPSERT INTO TestTable (k, created)
-            VALUES (1, Timestamp("2021-01-01T00:00:00Z"));
-        )");
-        fixture.Check("SELECT k, created = expires FROM TestTable;", "[[1;%true]]");
+        fixture.Exec(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON expires);)");
+        fixture.Rejects("ALTER TABLE TestTable DROP COLUMN expires;", "Can't drop TTL column");
+        fixture.Exec(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON created);)");
+        fixture.Rejects(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON projected);)",
+            "Cannot enable TTL on virtual generated column");
+        fixture.Exec("ALTER TABLE TestTable RESET (TTL);");
+        fixture.Exec("ALTER TABLE TestTable DROP COLUMN expires;");
     }
 
     Y_UNIT_TEST(TtlOnIndependentColumnWorks) {
@@ -7567,7 +7565,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     expires Timestamp GENERATED ALWAYS AS (ts) VIRTUAL,
                     PRIMARY KEY (k)
                 ) WITH (TTL = Interval("PT1H") ON expires);
-            )", "TTL column expires can not be a GENERATED column");
+            )", "TTL column expires can not be a VIRTUAL GENERATED column");
             rejects(R"(
                 CREATE TABLE VirtualOlap (
                     k Int32 NOT NULL,

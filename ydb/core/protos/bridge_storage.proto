@@ -127,6 +127,7 @@ message TPileSynchronization {
     // Same classification as databases, restricted to fully bridged storage owners.
     // Shared storage counts once. Omitted for pool-filtered reports.
     TDatabaseSyncCounts bridge_databases = 3;
+    // Number of backup group members in this pile awaiting configuration.
     uint64 pending_backup_configs = 5;
 }
 

@@ -76,6 +76,6 @@ While rollback is in progress, the output contains:
 Rollback: storage in progress
 ```
 
-If the last attempt failed, the output contains `Rollback last error (being retried): <error>`. Resolve the specified cause; the storage controller retries automatically. Calling `rollback` again while rollback is already in progress does not create another operation.
+If the last attempt failed, the output contains `Last attempt has failed (being retried): <error>`. Resolve the specified cause; the storage controller retries automatically. Calling `rollback` again while rollback is already in progress does not create another operation.
 
-After the bridge cluster state is removed, `list` reports `Bridge configuration: present on <N> nodes` and shows how many nodes still run with `bridge_config`. At this stage, remove the bridge settings and restart the nodes using the [complete procedure](../../../../devops/deployment-options/manual/bridge-management.md#rollback). When rollback is complete, the command prints `Cluster mode: non-bridged`.
+After the bridge cluster state is removed, `list` reports `Bridge configuration still in use` and shows how many nodes still run with `bridge_config`. At this stage, remove the bridge settings and restart the nodes using the [complete procedure](../../../../devops/deployment-options/manual/bridge-management.md#rollback). When rollback is complete, the command prints `Cluster mode: ordinary`.

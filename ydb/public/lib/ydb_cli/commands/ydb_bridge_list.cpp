@@ -186,9 +186,9 @@ namespace NYdb::NConsoleClient {
         const TColumns& PileColumns() {
             using enum EColumnVisibility;
             static const TColumns columns = {
-                {"Pile", Basic}, {"PileState", Basic}, {"DatabasesSync", Basic}, {"DatabasesSyncing"}, {"DatabasesPending"},
-                {"DatabasesStatusUnavailable"}, {"DatabasesNotApplicable"}, {"CurrentOperation", Basic}, {"LastError", Basic},
-                {"PileNamePresent", CsvDetail}, {"ClusterUnattributedStoragePools", CsvDetail}, {"Generation", CsvBasic},
+                {"Pile", Basic}, {"PileState", Basic}, {"PileType", Basic}, {"DatabasesSync", Basic}, {"DatabasesSyncing"}, {"DatabasesPending"},
+                {"DatabasesStatusUnavailable"}, {"DatabasesNotApplicable"}, {"PendingBackupConfigs"}, {"CurrentOperation", Basic},
+                {"LastError", Basic}, {"PileNamePresent", CsvDetail}, {"ClusterUnattributedStoragePools", CsvDetail}, {"Generation", CsvBasic},
             };
             return columns;
         }
@@ -206,7 +206,8 @@ namespace NYdb::NConsoleClient {
             using enum EColumnVisibility;
             static const TColumns columns = {
                 {"GroupId", Basic}, {"Pool", Basic}, {"Pile", Basic}, {"DataSync", Basic}, {"Phase", Basic}, {"PhysicalGroupId"}, {"PoolId"},
-                {"LastError", Basic}, {"LastErrorAt"}, {"PileNamePresent", CsvDetail},
+                {"LastError", Basic}, {"LastErrorAt"}, {"VirtualGroupId"}, {"BlobDepotId"}, {"VirtualGroupState"}, {"DesiredConfigRevision"},
+                {"AppliedConfigRevision"}, {"ProvisioningError"}, {"PileNamePresent", CsvDetail},
             };
             return columns;
         }
@@ -392,10 +393,19 @@ namespace NYdb::NConsoleClient {
                     item.InsertValue("pile_name", *pile.PileName);
                 }
                 item.InsertValue("databases", DatabaseCountsToJson(pile.Databases));
+                item.InsertValue("pending_backup_configs", pile.PendingBackupConfigs);
                 piles.AppendValue(item);
             }
             json.InsertValue("piles", piles);
             return json;
+        }
+
+        TString PileTypeToString(NBridge::EPileType type) {
+            switch (type) {
+                case NBridge::EPileType::REGULAR: return "REGULAR";
+                case NBridge::EPileType::BACKUP: return "BACKUP";
+            }
+            return "UNKNOWN";
         }
 
         NJson::TJsonValue ClusterStateToJson(const NBridge::TGetClusterStateResult& result, const std::vector<NBridge::TPileStateUpdate>& state) {
@@ -406,6 +416,7 @@ namespace NYdb::NConsoleClient {
                 NJson::TJsonValue item(NJson::JSON_MAP);
                 item.InsertValue("pile_name", pile.PileName);
                 item.InsertValue("state", PileStateToString(pile.State));
+                item.InsertValue("type", PileTypeToString(pile.Type));
                 piles.AppendValue(item);
             }
             json.InsertValue("piles", piles);
@@ -448,6 +459,24 @@ namespace NYdb::NConsoleClient {
                 item.InsertValue("group_id", group.GroupId);
                 if (group.PhysicalGroupId) {
                     item.InsertValue("physical_group_id", *group.PhysicalGroupId);
+                }
+                if (group.VirtualGroupId) {
+                    item.InsertValue("virtual_group_id", *group.VirtualGroupId);
+                }
+                if (group.BlobDepotId) {
+                    item.InsertValue("blob_depot_id", ToString(*group.BlobDepotId));
+                }
+                if (group.VirtualGroupState) {
+                    item.InsertValue("virtual_group_state", *group.VirtualGroupState);
+                }
+                if (group.DesiredConfigRevision) {
+                    item.InsertValue("desired_config_revision", *group.DesiredConfigRevision);
+                }
+                if (group.AppliedConfigRevision) {
+                    item.InsertValue("applied_config_revision", *group.AppliedConfigRevision);
+                }
+                if (group.ProvisioningError) {
+                    item.InsertValue("provisioning_error", *group.ProvisioningError);
                 }
                 if (group.StoragePool) {
                     item.InsertValue("storage_pool", StoragePoolToJson(*group.StoragePool));
@@ -540,6 +569,9 @@ namespace NYdb::NConsoleClient {
         }
 
         void PrintGroupRows(const std::vector<NBridge::TGroupSynchronization>& groups, const TVector<TString>& columns, bool csv) {
+            const auto number = [csv](const auto& value) {
+                return value ? ToString(*value) : OptionalText({}, csv);
+            };
             TVector<TVector<TString>> rows;
             for (const auto& item : groups) {
                 const TString poolId = item.StoragePool
@@ -548,9 +580,11 @@ namespace NYdb::NConsoleClient {
                 rows.push_back({ToString(item.GroupId), item.StoragePool ? TString(item.StoragePool->Name) : OptionalText({}, csv),
                                 OptionalName(item.PileName, csv), SyncStatusToString(item.SyncStatus),
                                 OptionalText(SyncPhaseToString(item.SyncPhase), csv),
-                                item.PhysicalGroupId ? ToString(*item.PhysicalGroupId) : OptionalText({}, csv), OptionalText(poolId, csv),
+                                number(item.PhysicalGroupId), OptionalText(poolId, csv),
                                 OptionalText(SyncErrorMessage(item.LastSyncError), csv), SyncErrorTime(item.LastSyncError, csv),
-                                item.PileName ? "true" : "false"});
+                                number(item.VirtualGroupId), number(item.BlobDepotId), OptionalName(item.VirtualGroupState, csv),
+                                number(item.DesiredConfigRevision), number(item.AppliedConfigRevision),
+                                OptionalName(item.ProvisioningError, csv), item.PileName ? "true" : "false"});
             }
             PrintRows(GroupColumns(), rows, columns, csv);
         }
@@ -571,32 +605,28 @@ namespace NYdb::NConsoleClient {
             const auto& operation = result.GetPendingPileOperation();
             const bool rollback = operation && operation->Kind == NBridge::TPendingPileOperation::EKind::ROLLBACK;
             const auto generation = ToString(result.GetGeneration());
-            const auto unattributed = summary ? ToString(summary->GetUnattributedStoragePools()) : OptionalText({}, csv);
+            const auto missing = OptionalText({}, csv);
+            const auto unattributed = summary ? ToString(summary->GetUnattributedStoragePools()) : missing;
             TVector<TVector<TString>> rows;
-            const auto addRow = [&](const std::optional<std::string>& name,
-                                    std::optional<NBridge::EPileState> pileState,
-                                    const NBridge::TPileSynchronization* counts) {
-                if (pileState == NBridge::EPileState::INACTIVE) {
-                    counts = nullptr;
-                }
-                const bool hasOperation = name && operation && !rollback && operation->PileName == *name;
-                rows.push_back({OptionalName(name, csv), pileState ? PileStateToString(*pileState) : OptionalText({}, csv),
-                                counts ? DatabaseSyncRatioToString(counts->Databases) : OptionalText({}, csv),
-                                counts ? ToString(counts->Databases.Syncing) : OptionalText({}, csv),
-                                counts ? ToString(counts->Databases.Pending) : OptionalText({}, csv),
-                                counts ? ToString(counts->Databases.Unknown) : OptionalText({}, csv),
-                                counts ? ToString(counts->Databases.NotRequired) : OptionalText({}, csv),
-                                hasOperation ? PileOperationToString(operation->Kind) : OptionalText({}, csv),
-                                hasOperation ? OptionalText(TString(operation->ErrorReason), csv) : OptionalText({}, csv),
-                                name ? "true" : "false", unattributed, generation});
+            const auto addRow = [&](const NBridge::TPileStateUpdate* pile, const NBridge::TPileSynchronization* counts) {
+                const auto* databases = counts && (!pile || pile->State != NBridge::EPileState::INACTIVE) ? &counts->Databases : nullptr;
+                const bool hasOperation = pile && operation && !rollback && operation->PileName == pile->PileName;
+                rows.push_back({pile ? OptionalName(pile->PileName, csv) : missing, pile ? PileStateToString(pile->State) : missing,
+                                pile ? PileTypeToString(pile->Type) : missing, databases ? DatabaseSyncRatioToString(*databases) : missing,
+                                databases ? ToString(databases->Syncing) : missing, databases ? ToString(databases->Pending) : missing,
+                                databases ? ToString(databases->Unknown) : missing, databases ? ToString(databases->NotRequired) : missing,
+                                counts ? ToString(counts->PendingBackupConfigs) : missing,
+                                hasOperation ? PileOperationToString(operation->Kind) : missing,
+                                hasOperation ? OptionalText(TString(operation->ErrorReason), csv) : missing,
+                                pile ? "true" : "false", unattributed, generation});
             };
             for (const auto& pile : state) {
-                addRow(pile.PileName, pile.State, FindPile(summary, pile.PileName));
+                addRow(&pile, FindPile(summary, pile.PileName));
             }
             if (csv && summary && !filtered) {
                 for (const auto& pile : summary->GetPiles()) {
                     if (!pile.PileName) {
-                        addRow(std::nullopt, std::nullopt, &pile);
+                        addRow(nullptr, &pile);
                     }
                 }
             }
@@ -808,7 +838,7 @@ namespace NYdb::NConsoleClient {
             std::optional<NBridge::TListPileSynchronizationResult> summary;
             TString incompleteReason;
             const bool needsSummary = std::any_of(Columns.begin(), Columns.end(), [](const TString& column) {
-                return column.StartsWith("Databases") || column == "ClusterUnattributedStoragePools";
+                return column.StartsWith("Databases") || column == "PendingBackupConfigs" || column == "ClusterUnattributedStoragePools";
             });
             if (needsSummary) {
                 auto response = client.ListPileSynchronization().GetValueSync();

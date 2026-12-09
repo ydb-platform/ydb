@@ -2,6 +2,7 @@
 
 #include <ydb/core/scheme/scheme_borders.h>
 #include <ydb/core/scheme/scheme_types_defs.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
@@ -35,7 +36,13 @@ std::optional<TKeyRangePartitionKey> TKeyRangePartitionKey::Parse(const TString&
         return std::nullopt;
     }
     for (size_t i = 0; i < keyTypes.size(); ++i) {
-        if (NScheme::HasUnexpectedValueSize(cells.GetCells()[i], keyTypes[i])) {
+        const TCell& cell = cells.GetCells()[i];
+        if (NScheme::HasUnexpectedValueSize(cell, keyTypes[i])) {
+            return std::nullopt;
+        }
+        if (!cell.IsNull() && keyTypes[i].GetTypeId() == NScheme::NTypeIds::Pg
+            && NPg::PgNativeBinaryValidate(cell.AsBuf(), keyTypes[i].GetPgTypeDesc()))
+        {
             return std::nullopt;
         }
     }

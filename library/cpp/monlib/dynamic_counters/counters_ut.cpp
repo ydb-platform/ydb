@@ -2,6 +2,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <barrier>
+#include <thread>
+
 using namespace NMonitoring;
 
 class TCountersPrinter: public ICountableConsumer {
@@ -54,6 +57,71 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
+    Y_UNIT_TEST(LazyRateRegistrationAndStart) {
+        TDynamicCounters group;
+        TDynamicCounters::TCounterPtr rate = group.GetLazyRate("bytes");
+        const auto found = group.FindCounter("bytes");
+        UNIT_ASSERT(found == rate);
+        found->Add(0, 10);
+        TStringStream idle;
+        group.OutputPlainText(idle);
+        UNIT_ASSERT(idle.Str().empty());
+        found->Add(7, 10);
+        *rate += 3;
+        UNIT_ASSERT_VALUES_EQUAL(found->Val(), 7 + 3);
+        UNIT_ASSERT_VALUES_EQUAL(*found->StartTimeSeconds(), 10);
+        found->Restore(0);
+        UNIT_ASSERT_VALUES_EQUAL(*found->StartTimeSeconds(), 0);
+        TStringStream active;
+        group.OutputPlainText(active);
+        UNIT_ASSERT_VALUES_EQUAL(active.Str(), "sensor=bytes: 0\n");
+
+        group.ResetCounters(true);
+        UNIT_ASSERT(group.FindCounter("bytes") == rate);
+        UNIT_ASSERT(!rate->StartTimeSeconds());
+        rate->Restore(0);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 0);
+        rate->Reset();
+        (*found)++;
+        UNIT_ASSERT_VALUES_EQUAL(found->Val(), 1);
+        UNIT_ASSERT(*found->StartTimeSeconds() > 0);
+        *found = 3;
+        UNIT_ASSERT_VALUES_EQUAL(*found->StartTimeSeconds(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 3);
+    }
+
+    Y_UNIT_TEST(NamedLazyRateRegistration) {
+        TDynamicCounters group;
+        const auto rate = group.GetNamedLazyRate("method", "retry", TCountableBase::EVisibility::Private, true);
+        UNIT_ASSERT(group.FindNamedCounter("method", "retry") == rate);
+        UNIT_ASSERT(rate->IsMemOnly());
+        UNIT_ASSERT_EQUAL(rate->Visibility(), TCountableBase::EVisibility::Private);
+        UNIT_ASSERT_EXCEPTION(group.GetNamedCounter("method", "retry", true), yexception);
+        group.GetExpiringCounter("other");
+        UNIT_ASSERT_EXCEPTION(group.GetLazyRate("other"), yexception);
+    }
+
+    Y_UNIT_TEST(ConcurrentLazyRateWriters) {
+        TDynamicCounters group;
+        constexpr size_t incrementsPerWriter = 1000;
+        std::barrier start(2);
+        auto write = [&](ui32 birth) {
+            const auto rate = group.GetLazyRate("rate");
+            start.arrive_and_wait();
+            for (size_t i = 0; i < incrementsPerWriter; ++i) {
+                rate->Add(1, birth);
+            }
+        };
+        std::thread other(write, 10);
+        write(20);
+        other.join();
+
+        const auto rate = group.FindCounter("rate");
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), incrementsPerWriter + incrementsPerWriter);
+        const auto birth = *rate->StartTimeSeconds();
+        UNIT_ASSERT(birth == 10 || birth == 20);
+    }
+
     Y_UNIT_TEST(CountersConsumer) {
         TDynamicCounterPtr rootGroup(new TDynamicCounters());
 

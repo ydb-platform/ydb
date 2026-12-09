@@ -334,7 +334,7 @@ namespace NKikimr::NStorage {
         return (LocalCommittedStorageConfig && LocalCommittedStorageConfig->GetGeneration())
                || std::ranges::any_of(MetadataByPath | std::views::values, [](const auto& record) {
                    return record.GetCommittedStorageConfig().GetGeneration()
-                          || record.GetProposedStorageConfig().GetGeneration();
+                          || (HasLegacyProposal(record) && record.GetProposedStorageConfig().GetGeneration());
                });
     }
 
@@ -856,11 +856,11 @@ namespace NKikimr::NStorage {
         auto proposition = *std::exchange(CurrentProposition, std::nullopt);
         Y_ABORT_UNLESS(proposition.ActorId);
 
-        auto finishWithError = [&](TString error) {
+        auto finishWithError = [&](TString error, bool noQuorum = false) {
             if (ShouldYieldToFailover(proposition.ActorId)) {
                 MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
             }
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error)));
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error), noQuorum));
         };
 
         std::vector<TSuccessfulDisk> successfulDisks;
@@ -913,7 +913,7 @@ namespace NKikimr::NStorage {
                 {"actorId", proposition.ActorId},
                 {"error", err.Str()});
             const char *reason = proposition.Committing ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:";
-            finishWithError(TStringBuilder() << reason << err.Str());
+            finishWithError(TStringBuilder() << reason << err.Str(), /*noQuorum=*/ true);
             if (proposition.RecoveryProposition) {
                 ScheduleConfigRecovery();
             }
@@ -1171,8 +1171,11 @@ namespace NKikimr::NStorage {
                         if (config) {
                             EnumerateConfigDrives(*config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
                                 const TString& path = drive.GetPath();
+                                const auto it = MetadataByPath.find(path);
+                                if (it != MetadataByPath.end() && HasConfigBallot(it->second)) {
+                                    return;
+                                }
                                 if (duplicate || request.GetCommit()) {
-                                    const auto it = MetadataByPath.find(path);
                                     if (it == MetadataByPath.end()) {
                                         return;
                                     }

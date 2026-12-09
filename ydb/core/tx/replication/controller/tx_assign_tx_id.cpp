@@ -22,11 +22,21 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
     }
 }
 
+TRowVersion FindAlreadyCommittedVersion(
+    const TMap<ui64, TRowVersion>& committedVersions,
+    const TReplication::TPtr& replication)
+{
+    return replication
+        ? committedVersions.Value(replication->GetId(), TRowVersion::Min())
+        : TRowVersion::Min();
+}
+
 }
 
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
@@ -50,6 +60,16 @@ class TController::TTxAssignTxId: public TTxBase {
 
             Self->PendingTxId.erase(it++);
         }
+    }
+
+    bool ShouldAssignAgain() const {
+        if (!Self->PendingTxId) {
+            return false;
+        }
+        if (!TxIdsExhausted) {
+            return true;
+        }
+        return Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
     }
 
 public:
@@ -79,8 +99,11 @@ public:
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
+        const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
+
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
+        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
+            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 
@@ -95,6 +118,7 @@ public:
             break;
         }
         TxIdsExhausted = !Self->PendingTxId.empty();
+        AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
 
@@ -118,7 +142,7 @@ public:
 
         Self->AllocateTxIds(ctx);
 
-        if (!TxIdsExhausted && Self->PendingTxId) {
+        if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
         } else {
             Self->AssignTxIdInFlight = false;

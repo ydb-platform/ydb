@@ -8,6 +8,7 @@
 #include <yt/yt/core/net/config.h>
 #include <yt/yt/core/net/private.h>
 
+#include <yt/yt/core/concurrency/async_stream_helpers.h>
 #include <yt/yt/core/concurrency/poller.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
@@ -21,6 +22,8 @@
 #include <yt/yt/core/http/config.h>
 #include <yt/yt/core/http/stream.h>
 
+#include <util/stream/input.h>
+
 #include <util/system/env.h>
 
 namespace NYT {
@@ -32,6 +35,15 @@ using namespace NNet;
 using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+class TMockListener
+    : public IListener
+{
+public:
+    MOCK_METHOD(const TNetworkAddress&, GetAddress, (), (const, override));
+    MOCK_METHOD(TFuture<IConnectionPtr>, Accept, (), (override));
+    MOCK_METHOD(void, Shutdown, (), (override));
+};
 
 class TTlsTest
     : public ::testing::Test
@@ -54,6 +66,37 @@ public:
     ~TTlsTest()
     {
         Poller->Shutdown();
+    }
+
+    std::pair<IConnectionPtr, IConnectionPtr> ConnectTlsPeer()
+    {
+        auto tcpListener = CreateListener(TNetworkAddress::CreateIPv6Loopback(/*port*/ 0), /*poller*/ Poller, /*acceptor*/ Poller);
+        Dialer = Context->CreateDialer(New<TDialerConfig>(), Poller, NetLogger());
+        auto peer = WaitForFast(Dialer->Dial(tcpListener->GetAddress()))
+            .ValueOrThrow();
+        auto transport = WaitForFast(tcpListener->Accept())
+            .ValueOrThrow();
+        return {std::move(peer), std::move(transport)};
+    }
+
+    IConnectionPtr AcceptTlsConnection(IConnectionPtr transport)
+    {
+        auto listener = New<TMockListener>();
+        EXPECT_CALL(*listener, Accept()).WillOnce(testing::Return(MakeFuture(std::move(transport))));
+        Listener = Context->CreateListener(listener, Poller);
+        return WaitForFast(Listener->Accept())
+            .ValueOrThrow();
+    }
+
+    void WriteAndCheckPayload(const IConnectionPtr& sender, const IConnectionPtr& peer, const TSharedRef& payload)
+    {
+        auto written = sender->Write(payload);
+        std::string received(payload.Size(), '\0');
+        peer->SetReadDeadline(TInstant::Now() + TDuration::Seconds(10));
+        CreateSyncAdapter(peer)->LoadOrFail(received.data(), received.size());
+        WaitForFast(written.WithTimeout(TDuration::Seconds(10)))
+            .ThrowOnError();
+        EXPECT_EQ(payload.ToStringBuf(), received);
     }
 
     void PingPong()
@@ -124,6 +167,111 @@ TEST_F(TTlsTest, CreateDialer)
 TEST_F(TTlsTest, SimplePingPong)
 {
     PingPong();
+}
+
+TEST_F(TTlsTest, WriteThenCloseDeliversFullPayload)
+{
+    Listener = Context->CreateListener(TNetworkAddress::CreateIPv6Loopback(/*port*/ 0), /*poller*/ Poller, /*acceptor*/ Poller);
+    Dialer = Context->CreateDialer(New<TDialerConfig>(), Poller, NetLogger());
+    auto receiver = WaitForFast(Dialer->Dial(Listener->GetAddress()))
+        .ValueOrThrow();
+    auto sender = WaitForFast(Listener->Accept())
+        .ValueOrThrow();
+
+    // The ciphertext spans several writes to the underlying socket.
+    auto payload = TSharedRef::FromString(std::string(4_MB, 'x'));
+    auto written = sender->Write(payload);
+    auto closed = written.Apply(BIND(&IConnection::Close, std::move(sender)));
+
+    receiver->SetReadDeadline(TInstant::Now() + TDuration::Seconds(10));
+    std::string received(payload.Size(), '\0');
+    CreateSyncAdapter(receiver)->LoadOrFail(received.data(), received.size());
+    WaitForFast(closed.WithTimeout(TDuration::Seconds(10)))
+        .ThrowOnError();
+    EXPECT_EQ(payload.ToStringBuf(), received);
+}
+
+TEST_F(TTlsTest, WriteReturnsTransportError)
+{
+    auto [peer, transport] = ConnectTlsPeer();
+    auto sender = AcceptTlsConnection(transport);
+
+    // Complete the handshake before failing the transport underneath the TLS writer.
+    auto ping = TSharedRef::FromString(std::string("ping"));
+    WriteAndCheckPayload(sender, peer, ping);
+
+    WaitForFast(transport->Abort())
+        .ThrowOnError();
+    auto error = WaitForFast(sender->Write(ping));
+    EXPECT_TRUE(error.FindMatching(NNet::EErrorCode::Aborted)) << ToString(error);
+}
+
+class TMockTransport
+    : public IConnection
+{
+public:
+    MOCK_METHOD(TFuture<size_t>, Read, (const TSharedMutableRef&), (override));
+    MOCK_METHOD(TFuture<void>, Write, (const TSharedRef&), (override));
+    MOCK_METHOD(TFuture<void>, WriteV, (const TSharedRefArray&), (override));
+    MOCK_METHOD(TFuture<void>, CloseRead, (), (override));
+    MOCK_METHOD(TFuture<void>, CloseWrite, (), (override));
+    MOCK_METHOD(TFuture<void>, Close, (), (override));
+    MOCK_METHOD(TFuture<void>, Abort, (), (override));
+    MOCK_METHOD(int, GetHandle, (), (const, override));
+    MOCK_METHOD(TConnectionId, GetId, (), (const, override));
+    MOCK_METHOD(const TNetworkAddress&, GetLocalAddress, (), (const, override));
+    MOCK_METHOD(const TNetworkAddress&, GetRemoteAddress, (), (const, override));
+    MOCK_METHOD(i64, GetReadByteCount, (), (const, override));
+    MOCK_METHOD(i64, GetWriteByteCount, (), (const, override));
+    MOCK_METHOD(TConnectionStatistics, GetReadStatistics, (), (const, override));
+    MOCK_METHOD(TConnectionStatistics, GetWriteStatistics, (), (const, override));
+    MOCK_METHOD(void, SetReadDeadline, (std::optional<TInstant>), (override));
+    MOCK_METHOD(void, SetWriteDeadline, (std::optional<TInstant>), (override));
+    MOCK_METHOD(bool, IsIdle, (), (const, override));
+    MOCK_METHOD(bool, IsReusable, (), (const, override));
+    MOCK_METHOD(bool, SetNoDelay, (), (override));
+    MOCK_METHOD(bool, SetKeepAlive, (), (override));
+    MOCK_METHOD(void, SubscribePeerDisconnect, (TCallback<void()>), (override));
+};
+
+TEST_F(TTlsTest, WriteWaitsForFinalTransportResult)
+{
+    auto [peer, socket] = ConnectTlsPeer();
+    auto transport = New<TMockTransport>();
+    auto payloadStarted = NewPromise<void>();
+    auto firstPayloadWrite = NewPromise<void>();
+    auto tailResult = NewPromise<void>();
+    EXPECT_CALL(*transport, Read).WillRepeatedly(testing::Invoke(socket.Get(), &IConnection::Read));
+    EXPECT_CALL(*transport, Write)
+        .WillRepeatedly([socket, payloadStarted, firstPayloadWrite, tailResult] (const TSharedRef& chunk) {
+            bool isTail = payloadStarted.IsSet() && !firstPayloadWrite.TrySet();
+            auto written = socket->Write(chunk);
+            if (isTail) {
+                return written.Apply(BIND([tailResult] {
+                    return tailResult.ToFuture();
+                }));
+            }
+            return written;
+        });
+    auto sender = AcceptTlsConnection(transport);
+
+    auto ping = TSharedRef::FromString(std::string("ping"));
+    WriteAndCheckPayload(sender, peer, ping);
+
+    // The payload is one byte larger than TlsBufferSize, so the second transport
+    // write carries the tail. Keep its result pending after the peer receives it.
+    auto payload = TSharedRef::FromString(std::string(1_MB + 1, 'x'));
+    payloadStarted.Set();
+    auto written = sender->Write(payload);
+    std::string received(payload.Size(), '\0');
+    peer->SetReadDeadline(TInstant::Now() + TDuration::Seconds(10));
+    CreateSyncAdapter(peer)->LoadOrFail(received.data(), received.size());
+    ASSERT_EQ(payload.ToStringBuf(), received);
+    EXPECT_FALSE(written.IsSet());
+
+    TError error(NNet::EErrorCode::Aborted, "Last transport write failed");
+    tailResult.Set(error);
+    EXPECT_EQ(error, WaitForFast(written.WithTimeout(TDuration::Seconds(10))));
 }
 
 TEST_F(TTlsTest, FailedCompressedWriteReleasesConnection)

@@ -7,6 +7,7 @@
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 
+#include <contrib/libs/simdjson/include/simdjson.h>
 #include <contrib/libs/zstd/include/zstd.h>
 
 #include <library/cpp/json/json_writer.h>
@@ -15,6 +16,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
+#include <util/string/ascii.h>
 
 namespace NKikimr::NReplication::NService {
 
@@ -35,7 +37,8 @@ public:
     }
 
     bool OnOpenMap() override {
-        const bool isSchemaMap = CurrentState == AFTER_MAP_KEY && (Key == "columnFamilies" || Key == "indexes");
+        const bool isSchemaMap = CurrentState == AFTER_MAP_KEY && Value.Has("tableChanges")
+            && (Key == "columnFamilies" || Key == "indexes");
         const TString mapKind = isSchemaMap ? Key : TString();
         if (!TParserCallbacks::OnOpenMap()) {
             return false;
@@ -234,13 +237,72 @@ static bool TransformKey(T& to,
     return true;
 }
 
+// Read each changed Json column from the original message. JsonBody is used for
+// the typed columns, but its double values cannot reproduce decimal literals.
+static simdjson::error_code ReadJsonCells(TStringBuf body, TStringBuf section,
+        const TLightweightSchema& schema, TMemoryPool& pool, THashMap<TString, TCell>& cells)
+{
+    simdjson::padded_string padded(body.data(), body.size());
+    simdjson::ondemand::parser parser;
+    simdjson::ondemand::document doc;
+    if (auto err = parser.iterate(padded).get(doc)) {
+        return err;
+    }
+    for (auto entry : doc.get_object()) {
+        std::string_view key;
+        if (auto err = entry.unescaped_key().get(key)) {
+            return err;
+        }
+        if (TStringBuf(key) != section) {
+            continue;
+        }
+        // Match the DOM reader's last-wins behavior for duplicate keys.
+        cells.clear();
+        simdjson::ondemand::object row;
+        if (auto err = entry.value().get_object().get(row)) {
+            if (err == simdjson::INCORRECT_TYPE) {
+                continue;
+            }
+            return err;
+        }
+        for (auto field : row) {
+            std::string_view name;
+            if (auto err = field.unescaped_key().get(name)) {
+                return err;
+            }
+            const auto* info = schema.ValueColumns.FindPtr(TStringBuf(name));
+            if (!info || info->Type.GetTypeId() != NScheme::NTypeIds::Json) {
+                continue;
+            }
+            std::string_view raw;
+            if (auto err = field.value().raw_json().get(raw)) {
+                return err;
+            }
+            // The native CDC writer places the cell immediately after ':'.
+            // Include the cell's own padding on either side of the JSON token.
+            const char* begin = raw.data();
+            const char* end = begin + raw.size();
+            while (begin > padded.data() && IsAsciiSpace(begin[-1])) {
+                --begin;
+            }
+            while (end < padded.data() + padded.size() && IsAsciiSpace(*end)) {
+                ++end;
+            }
+            const auto text = pool.AppendString(TStringBuf(begin, end));
+            cells[TStringBuf(name)] = TCell(text.data(), text.size());
+        }
+    }
+    return simdjson::SUCCESS;
+}
+
 static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
-        const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
+        const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues, TStringBuf body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     tags.reserve(value.size());
     cells.reserve(value.size());
 
+    TMaybe<THashMap<TString, TCell>> jsonCells;
     for (const auto& [column, value] : value) {
         auto it = schema->ValueColumns.find(column);
         Y_ABORT_UNLESS(it != schema->ValueColumns.end());
@@ -254,6 +316,21 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
             continue;
         }
 
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
+            if (!jsonCells) {
+                if (auto err = ReadJsonCells(body, section, *schema, pool, jsonCells.ConstructInPlace())) {
+                    error = simdjson::error_message(err);
+                    return false;
+                }
+            }
+            const auto* cell = jsonCells->FindPtr(column);
+            if (!cell) {
+                error = TStringBuilder() << "Missing Json column: " << column;
+                return false;
+            }
+            cells.push_back(*cell);
+            continue;
+        }
         if (!NFormats::MakeCell(cells.emplace_back(), value, it->second.Type, pool, error)) {
             return false;
         }
@@ -263,12 +340,12 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
 }
 
 static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
-        const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
+        const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues, TStringBuf body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     TVector<NTable::TTag> tags;
     TVector<TCell> cells;
-    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
+    if (!ParseValue(tags, cells, from, ysonValues, body, section, schema, pool, error)) {
         return false;
     }
 
@@ -295,10 +372,10 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
     }
 
     if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], GetBody(), "update", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], GetBody(), "reset", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("erase")) {
         record.MutableErase();

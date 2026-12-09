@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             .StreamFormat = Debezium ? NKikimrSchemeOp::ECdcStreamFormatDebeziumJson : NKikimrSchemeOp::ECdcStreamFormatJson,
             .StreamMode = Debezium ? NKikimrSchemeOp::ECdcStreamModeNewAndOldImages : NKikimrSchemeOp::ECdcStreamModeUpdate,
         }));
-        const TString nested = R"({"array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567,true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"})";
+        const TString nested = R"(  { "id": 9007199254740993, "ratio": 1.00000000000000025, "indexes":{"v":1,"v":2}, "array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567,true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"} )";
         const TString text = "-0\n\"\\строка";
         const auto writeScalar = [](const NJson::TJsonValue& value) {
             TStringStream out;
@@ -234,9 +234,37 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 UNIT_ASSERT_VALUES_EQUAL(zero->GetDouble(), 0.0);
                 UNIT_ASSERT(std::signbit(zero->GetDouble()));
             }
+            if (!Debezium) {
+                UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), nested);
+                auto destinationSchema = MakeIntrusive<TLightweightSchema>();
+                destinationSchema->KeyColumns = {keyType};
+                for (const auto& [tag, column] : schema->Columns) {
+                    if (tag != 1) {
+                        destinationSchema->ValueColumns[column.Name] = {tag, column.Type};
+                    }
+                }
+                auto destination = TChangeRecordBuilder().WithBody(chunk.GetData()).WithSchema(destinationSchema).Build();
+                TString error;
+                UNIT_ASSERT_C(destination->IsValidJson(error), error);
+                NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+                TMemoryPool pool(256);
+                destination->Serialize(change, pool);
+                const auto& updates = Reset ? change.GetReset() : change.GetUpsert();
+                const TSerializedCellVec stored(updates.GetData());
+                bool foundJson = false;
+                for (size_t i = 0; i < stored.GetCells().size(); ++i) {
+                    if (updates.GetTags(i) == 4) {
+                        UNIT_ASSERT_VALUES_EQUAL(stored.GetCells()[i].AsBuf(), nested);
+                        foundJson = true;
+                    }
+                }
+                UNIT_ASSERT(foundJson);
+            }
             NJson::TJsonValue expectedNested;
             UNIT_ASSERT(NJson::ReadJsonTree(nested, &expectedNested));
-            UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(update["json"]), NJson::WriteJson(expectedNested));
+            UNIT_ASSERT_VALUES_EQUAL(
+                NJson::WriteJson(update["json"], /*formatOutput=*/false, /*sortkeys=*/true),
+                NJson::WriteJson(expectedNested, /*formatOutput=*/false, /*sortkeys=*/true));
         }
     }
 

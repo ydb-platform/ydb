@@ -14,6 +14,6 @@ bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     const NKikimrReplication::TSchemaChange& rhs);
 
 bool IsValidIndexColumns(const NKikimrReplication::TSchemaChange_TIndex& index,
-    const THashSet<TString>& tableColumns);
+    const THashSet<TString>& tableColumns, const THashSet<TString>& tablePrimaryKeyColumns);
 
 }

@@ -53,7 +53,7 @@ bool IsSubset(const THashSet<TString>& subset, const THashSet<TString>& set) {
 }
 
 bool IsValidIndexColumns(const NKikimrReplication::TSchemaChange::TIndex& index,
-        const THashSet<TString>& tableColumns)
+        const THashSet<TString>& tableColumns, const THashSet<TString>& tablePrimaryKeyColumns)
 {
     const auto [onColumns, coverColumns] = AsSets(index.GetIndexColumns(), index.GetDataColumns());
     if (!CheckValidInput(onColumns, coverColumns, index)) {
@@ -61,6 +61,9 @@ bool IsValidIndexColumns(const NKikimrReplication::TSchemaChange::TIndex& index,
     }
 
     if (IsSecondaryIndex(index.GetType()) && Intersects(onColumns, coverColumns)) {
+        return false;
+    }
+    if (Intersects(coverColumns, tablePrimaryKeyColumns)) {
         return false;
     }
     return IsSubset(onColumns, tableColumns) && IsSubset(coverColumns, tableColumns);

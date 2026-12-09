@@ -631,6 +631,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             R"({"idx":{"type":"GlobalSync","indexColumns":["key"],"dataColumns":["key"]}})",
             R"({"idx":{"type":"GlobalAsync","indexColumns":["value"],"dataColumns":["value"]}})",
             R"({"idx":{"type":"GlobalVectorKmeansTree","indexColumns":["value"],"dataColumns":["value","value"]}})",
+            R"({"idx":{"type":"GlobalFulltextPlain","indexColumns":["key"],"dataColumns":["key"]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key"]}})",
             R"({"idx":{},"idx":{"type":"GlobalSync","indexColumns":["key"],"dataColumns":[]}})",
         }) {

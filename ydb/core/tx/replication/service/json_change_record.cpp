@@ -638,7 +638,7 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
             for (const auto& column : definition["dataColumns"].GetArray()) {
                 index->AddDataColumns(column.GetString());
             }
-            if (!IsValidIndexColumns(*index, columns)) {
+            if (!IsValidIndexColumns(*index, columns, keys)) {
                 error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
                 return false;
             }

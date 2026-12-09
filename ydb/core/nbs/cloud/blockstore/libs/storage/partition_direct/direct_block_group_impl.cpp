@@ -61,6 +61,21 @@ NProto::TError MakeSessionError(ui32 nodeId, THostIndex host)
     return MakeError(E_REJECTED, result);
 }
 
+NProto::TError MakeBlockedGenerationError()
+{
+    return MakeError(E_REJECTED, "Tablet generation is blocked");
+}
+
+// A completion callback may modify state that the caller is still traversing.
+template <typename TResponse>
+TFuture<TResponse> ReplyAfterCurrentTask(
+    TExecutor& executor,
+    TResponse response)
+{
+    return executor.Execute([response = std::move(response)]() mutable
+                            { return std::move(response); });
+}
+
 bool MatchesBalanceStrategy(
     const TVChunk& vChunk,
     EDDiskBalanceStrategy strategy)
@@ -398,6 +413,12 @@ TDirectBlockGroup::ReadBlocksFromDDisk(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGReadBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
+
     using TEvReadResultFuture =
         TFuture<NKikimrBlobStorage::NDDisk::TEvReadResult>;
     using TDBGReadBlocksResponseFuture =
@@ -600,6 +621,12 @@ TDirectBlockGroup::WriteBlocksToDDisk(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGWriteBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
 
     using TEvWriterResultFuture =
         NThreading::TFuture<NKikimrBlobStorage::NDDisk::TEvWriteResult>;
@@ -969,6 +996,15 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGFlushResponse{
+                .Errors = TVector<NProto::TError>(
+                    segments.size(),
+                    MakeBlockedGenerationError())});
+    }
 
     auto childSpan = CreateChildSpan(traceId, "NbsPartition.SyncWithPBuffer");
     auto promise = NewPromise<TDBGFlushResponse>();

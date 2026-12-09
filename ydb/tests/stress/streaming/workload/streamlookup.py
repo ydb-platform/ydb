@@ -89,6 +89,7 @@ class StreamLookupWorkload:
         self.rows = table_rows()
         self.sequence = 0
         self.batch = 0
+        self.batch_history = {}
         self.reader = None
         self.writers = []
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
@@ -185,6 +186,7 @@ class StreamLookupWorkload:
         return result
 
     def receive_batch(self, events):
+        self.remember_batch(events, (self.rows,))
         scenarios = {s.name: s for s in SCENARIOS}
         remaining = {
             (s.name, seq): expected_rows(s, event, self.rows) for s in SCENARIOS for seq, event in events.items()
@@ -198,6 +200,7 @@ class StreamLookupWorkload:
             # Topic output can replay after recovery. Validate contents, but do
             # not interpret identical replay as an extra SQL match.
             if result["batch"] < self.batch:
+                self.validate_late_result(result)
                 continue
             assert result["batch"] == self.batch, result
             seq = result["seq"]
@@ -217,6 +220,23 @@ class StreamLookupWorkload:
 
     def probe(self):
         self.receive_batch(self.send_batch())
+
+    def remember_batch(self, events, versions):
+        # Keep compact inputs and shared table snapshots, rather than a result
+        # set per scenario. Recovery may replay any previously completed batch.
+        self.batch_history[self.batch] = (events, versions)
+
+    def validate_late_result(self, result):
+        assert result["batch"] in self.batch_history, result
+        events, versions = self.batch_history[result["batch"]]
+        seq, name = result["seq"], result["scenario"]
+        scenarios = {s.name: s for s in SCENARIOS}
+        assert seq in events and name in scenarios, result
+        # A replay can perform a fresh lookup against the current RHS. Delayed
+        # output can still contain values from the batch's original versions.
+        allowed = set().union(*(expected_rows(scenarios[name], events[seq], rows) for rows in (*versions, self.rows)))
+        actual = (result["right_id"], result["payload"])
+        assert actual in allowed, (name, events[seq], allowed, actual)
 
     def mutate(self):
         # Mutate payloads only after draining the previous probes. Readers may
@@ -242,18 +262,21 @@ class StreamLookupWorkload:
         deadline = time.monotonic() + PROBE_TIMEOUT
         while time.monotonic() < deadline:
             events = self.send_batch()
+            self.remember_batch(events, (old_rows, self.rows))
             needed = {(s.name, seq): expected_rows(s, e, self.rows) for s in SCENARIOS for seq, e in events.items()}
             current = {key: set() for key in needed}
             done = set()
-            round_deadline = min(deadline, time.monotonic() + 10)
-            while len(done) < len(needed) and time.monotonic() < round_deadline:
+            while len(done) < len(needed) and time.monotonic() < deadline:
                 try:
                     result = self.read_result()
                 except TimeoutError:
                     continue
-                if result["batch"] != self.batch:
+                if result["batch"] < self.batch:
+                    self.validate_late_result(result)
                     continue
+                assert result["batch"] == self.batch, result
                 name, seq = result["scenario"], result["seq"]
+                assert seq in events and name in scenarios, result
                 scenario = scenarios[name]
                 pair = (name, seq)
                 actual = (result["right_id"], result["payload"])

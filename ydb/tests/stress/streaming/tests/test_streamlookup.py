@@ -34,6 +34,7 @@ def make_workload(results):
     workload = object.__new__(slj.StreamLookupWorkload)
     workload.rows = slj.table_rows()
     workload.batch = 0
+    workload.batch_history = {}
     messages = iter(SimpleNamespace(data=json.dumps(result)) for result in results)
     workload.reader = SimpleNamespace(receive_message=lambda **kwargs: next(messages), commit=lambda _: None)
     return workload
@@ -88,6 +89,58 @@ def test_refresh_requires_new_values(monkeypatch):
     workload.send_batch = send
     workload.wait_for_refresh()
     assert calls == ["payload-1", "updated", "updated"]
+
+
+@pytest.mark.parametrize("payload,passes", [("payload-1", True), ("updated", True), ("impossible", False)])
+def test_late_batch_results_are_validated_across_mutation(monkeypatch, payload, passes):
+    monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
+    workload = make_workload([result("pk", 1, "payload-1")])
+    workload.receive_batch({1: {"key": 1, "tenant": 1}})
+    workload.rows = {**workload.rows, 1: (1, 0, "updated")}
+    outputs = iter([result("pk", 1, payload), dict(result("pk", 1, "updated"), batch=1, seq=2)])
+    workload.read_result = lambda: next(outputs)
+    if passes:
+        workload.receive_batch({2: {"key": 1, "tenant": 1}})
+        assert workload.batch == 2
+    else:
+        with pytest.raises(AssertionError, match="impossible"):
+            workload.receive_batch({2: {"key": 1, "tenant": 1}})
+
+
+def test_refresh_waits_for_slow_batch_and_validates_late_output(monkeypatch):
+    monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
+    workload = make_workload([result("pk", 1, "payload-1")])
+    workload.receive_batch({1: {"key": 1, "tenant": 1}})
+    workload.rows = {**workload.rows, 1: (1, 0, "updated")}
+    now = [0]
+    monkeypatch.setattr(slj.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(slj.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    sent = []
+
+    def send():
+        sent.append(workload.batch)
+        outputs = iter([result("pk", 1, "payload-1"), dict(result("pk", 1, "updated"), batch=workload.batch)])
+
+        def read():
+            now[0] += 11  # Valid results arrive after the former per-round timeout.
+            return next(outputs)
+
+        workload.read_result = read
+        return {1: {"key": 1, "tenant": 1}}
+
+    workload.send_batch = send
+    workload.wait_for_refresh()
+    assert sent == [1, 2]
+
+
+def test_refresh_rejects_impossible_late_output(monkeypatch):
+    monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
+    workload = make_workload([result("pk", 1, "payload-1")])
+    workload.receive_batch({1: {"key": 1, "tenant": 1}})
+    workload.send_batch = lambda: {2: {"key": 1, "tenant": 1}}
+    workload.read_result = lambda: result("pk", 1, "impossible")
+    with pytest.raises(AssertionError, match="impossible"):
+        workload.wait_for_refresh()
 
 
 @pytest.mark.parametrize("fullscans,passes", [(0, True), (1, False)])

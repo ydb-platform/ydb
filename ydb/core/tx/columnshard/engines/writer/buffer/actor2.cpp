@@ -78,6 +78,7 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
     if (it->second.GetSumSize() > (ui64)columnShardConfig.GetWritingBufferVolumeBytes() || !FlushDuration || forceFlush) {
         SumSize -= it->second.GetSumSize();
         it->second.Flush(TabletId);
+        Aggregations.erase(it);
     } else {
         ScheduleFlush();
     }

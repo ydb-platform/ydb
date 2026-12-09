@@ -291,7 +291,7 @@ public:
         : TBase("PROJECTION")
         , ColumnIds(columnIds)
     {
-        YDB_LOG_VERIFY(ColumnIds.size());
+        AFL_VERIFY(ColumnIds.size());
     }
 };
 

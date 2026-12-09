@@ -5334,6 +5334,7 @@ partitioning_settings {
         Env().TestWaitNotification(Runtime(), txId);
 
         TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/permissions.pb"));
         CheckPermissions(GetS3FileContent("/permissions.pb"), [](const auto& permissions) {
             for (const auto& action : permissions.actions()) {
                 UNIT_ASSERT_C(!action.has_grant(), action.DebugString());

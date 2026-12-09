@@ -38,9 +38,10 @@ namespace NActors {
         return TRcBuf::Uninitialized(size, headroom, tailroom);
     }
 
-    TEventSerializer::TEventSerializer(bool checksumming, bool useExternalDataChannel)
+    TEventSerializer::TEventSerializer(bool checksumming, bool useExternalDataChannel, bool trackXdcSendCredit)
         : Checksumming(checksumming)
         , UseExternalDataChannel(useExternalDataChannel)
+        , TrackXdcSendCredit(trackXdcSendCredit)
     {}
 
     void TEventSerializer::Push(std::unique_ptr<IEventHandle> ev) {
@@ -654,7 +655,7 @@ namespace NActors {
                 }
             }
 
-            if (header && header->GetType() == TChunkHeader::kXdcPush) {
+            if (TrackXdcSendCredit && header && header->GetType() == TChunkHeader::kXdcPush) {
                 Y_ABORT_UNLESS(CumulativeProducedMain);
                 Y_ABORT_UNLESS(CumulativeProducedXdc);
                 Y_ABORT_UNLESS(MainXdcCheckpoints.empty()

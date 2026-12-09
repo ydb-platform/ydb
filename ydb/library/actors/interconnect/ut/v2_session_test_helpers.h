@@ -87,7 +87,7 @@ namespace NActors::NV2SessionTest {
         i64 Size = 0;
 
         bool IsCompress() const {
-            return Operation == "compress-main" || Operation == "compress-xdc";
+            return Operation == "compress-main" || Operation == "compress-xdc" || Operation == "compress-xdc-miss";
         }
     };
 

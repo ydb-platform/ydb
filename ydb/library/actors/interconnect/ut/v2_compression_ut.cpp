@@ -16,14 +16,6 @@
 
 using namespace NActors;
 
-namespace NActors {
-    struct TEventDeserializerTestPeer {
-        static bool ReserveXdc(TEventDeserializer& receiver, ui16 channel, ui16 bytes) {
-            return receiver.ApplyXdcPush(channel, bytes);
-        }
-    };
-}
-
 namespace {
 
     using TChunkHeader = TEventSerializer::TChunkHeader;
@@ -186,7 +178,6 @@ namespace {
         TEventSerializer Serializer;
         TV2CompressedOutput Output;
         TV2Codec Codec;
-        std::vector<TRcBuf> Buffers;
         std::vector<TContiguousSpan> MainLogical;
         std::vector<TContiguousSpan> XdcLogical;
         TString MainWire;
@@ -194,7 +185,7 @@ namespace {
 
         TSender(TV2CompressionMode mode, bool useXdc, TV2CompressionSenderSettings settings = {})
             : UseXdc(useXdc)
-            , Serializer(/*checksumming=*/true, useXdc)
+            , Serializer(/*checksumming=*/true, useXdc, /*trackXdcSendCredit=*/false)
             , Output(mode, settings)
         {}
 
@@ -209,13 +200,11 @@ namespace {
                 const size_t produced = UseXdc
                     ? Serializer.ProduceOutputStream(mainBuffer, &MainLogical, &xdcBuffer, &XdcLogical)
                     : Serializer.ProduceOutputStream(mainBuffer, &MainLogical);
-                Buffers.push_back(std::move(mainBuffer));
-                Buffers.push_back(std::move(xdcBuffer));
                 if (!produced) {
                     break;
                 }
+                // Only the serializer retains the scratch slabs until the writes complete.
             }
-            Serializer.IssueMainBytes(Serializer.GetCumulativeProducedMain());
         }
 
         size_t Write(const std::vector<TContiguousSpan>& spans, size_t limit, bool xdc) {
@@ -276,6 +265,7 @@ namespace {
             UNIT_ASSERT(Output.GetXdcWireSpans().empty());
             UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedMain(), Serializer.GetCumulativeProducedMain());
             UNIT_ASSERT_VALUES_EQUAL(Serializer.GetCumulativeCommittedXdc(), Serializer.GetCumulativeProducedXdc());
+            UNIT_ASSERT_VALUES_EQUAL(Serializer.GetNumBytesInScratchBuffers(), 0u);
             UNIT_ASSERT_VALUES_EQUAL(Output.GetPendingMainWireBytes(Serializer.GetCumulativeProducedMain()), 0u);
         }
     };
@@ -1122,12 +1112,8 @@ Y_UNIT_TEST_SUITE(InterconnectV2Compression) {
 
     Y_UNIT_TEST(XdcPushRequiresDeclaredDestinations) {
         TReceiver receiver(ModeMainXdc);
-        receiver.PushMain(MakeDeclare(1, 64) + MakeDescriptor(128, 32));
-        auto reserve = [&](ui16 bytes) {
-            return TEventDeserializerTestPeer::ReserveXdc(receiver.Deserializer, 1, bytes);
-        };
-        UNIT_ASSERT(!reserve(32));
-        UNIT_ASSERT_EXCEPTION(reserve(64), TExEventFormatError);
+        receiver.PushMain(MakeDeclare(1, 64) + MakeDescriptor(128, 32) + MakePush(1, 32));
+        UNIT_ASSERT_EXCEPTION(receiver.PushMain(MakePush(1, 64)), TExEventFormatError);
     }
 
     Y_UNIT_TEST(MalformedXdcDescriptor) {

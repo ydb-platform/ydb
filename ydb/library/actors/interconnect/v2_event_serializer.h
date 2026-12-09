@@ -107,6 +107,7 @@ namespace NActors {
     private:
         const bool Checksumming;
         const bool UseExternalDataChannel;
+        const bool TrackXdcSendCredit;
 
         struct TPerChannelQuota {
             ui16 Channel; // channel number
@@ -246,7 +247,8 @@ namespace NActors {
         ui64 BytesAliased = 0;
 
     public:
-        TEventSerializer(bool checksumming, bool useExternalDataChannel = false);
+        // The compressed wire stager tracks XDC send credit in wire offsets.
+        TEventSerializer(bool checksumming, bool useExternalDataChannel = false, bool trackXdcSendCredit = true);
 
         void Push(std::unique_ptr<IEventHandle> ev);
 
@@ -328,7 +330,6 @@ namespace NActors {
     };
 
     class TEventDeserializer {
-        friend struct TEventDeserializerTestPeer;
         static constexpr size_t NumDefaultChannels = 16;
 
         using TEventHeader = TEventSerializer::TEventHeader;

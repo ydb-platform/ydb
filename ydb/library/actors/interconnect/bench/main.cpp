@@ -31,6 +31,7 @@
 #include <library/cpp/getopt/small/last_getopt.h>
 #include <library/cpp/histogram/hdr/histogram.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/threading/future/future.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/algorithm.h>
@@ -603,13 +604,14 @@ namespace {
     class TProbeActor : public TActorBootstrapped<TProbeActor> {
     public:
         TProbeActor(const TActorId& sink, ui32 size, TDuration interval, TRcBuf pool, TProbeLatency *latency,
-                std::atomic<ui64> *replies)
+                std::atomic<ui64> *replies, NThreading::TPromise<void> disconnected)
             : Sink(sink)
             , Size(size)
             , Interval(interval)
             , Pool(std::move(pool))
             , Latency(latency)
             , Replies(replies)
+            , Disconnected(std::move(disconnected))
         {}
 
         void Bootstrap() {
@@ -622,8 +624,28 @@ namespace {
             hFunc(TEvTestResponse, Handle)
             cFunc(TEvents::TEvUndelivered::EventType, Retry)
             cFunc(TEvents::TEvWakeup::EventType, SendNext)
-            cFunc(TEvents::TSystem::PoisonPill, PassAway)
+            cFunc(TEvInterconnect::TEvNodeConnected::EventType, HandleConnected)
+            cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleDisconnected)
+            cFunc(TEvents::TSystem::PoisonPill, HandlePoison)
         )
+
+        void HandleConnected() {
+            Connected = true;
+        }
+
+        void HandleDisconnected() {
+            if (Connected) {
+                Disconnected.SetValue();
+                PassAway();
+            }
+        }
+
+        void HandlePoison() {
+            if (Connected) {
+                Send(TActivationContext::ActorSystem()->InterconnectProxy(Sink.NodeId()), new TEvents::TEvUnsubscribe);
+            }
+            PassAway();
+        }
 
         void SendNext() {
             auto ev = MakeHolder<TEvTest>(++Seq);
@@ -632,8 +654,11 @@ namespace {
                 ev->Record.SetPayload(TString(Pool.data() + offset, Size));
             }
             SentAt = TClock::now();
-            Send(Sink, ev.Release(), IEventHandle::MakeFlags(ProbeChannel, 0) | IEventHandle::FlagTrackDelivery,
-                Seq);
+            ui32 flags = IEventHandle::MakeFlags(ProbeChannel, 0) | IEventHandle::FlagTrackDelivery;
+            if (!Connected) {
+                flags |= IEventHandle::FlagSubscribeOnSession;
+            }
+            Send(Sink, ev.Release(), flags, Seq);
         }
 
         void Retry() {
@@ -659,6 +684,8 @@ namespace {
         const TRcBuf Pool;
         TProbeLatency *const Latency;
         std::atomic<ui64> *const Replies;
+        NThreading::TPromise<void> Disconnected;
+        bool Connected = false;
         ui64 Seq = 0;
         TClock::time_point SentAt;
     };
@@ -790,8 +817,17 @@ namespace {
     // session diagnostics
     ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    std::optional<TWireSnapshot> TakeWireSnapshot(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        return ParseWireSnapshot(GetSessionPage(cluster, me, peer));
+    struct TWireSample {
+        std::optional<TWireSnapshot> Snapshot;
+        TClock::time_point RequestedAt;
+        TClock::time_point ReceivedAt;
+    };
+
+    TWireSample TakeWireSample(TTestICCluster& cluster, ui32 me, ui32 peer) {
+        const auto requestedAt = TClock::now();
+        const auto page = GetSessionPage(cluster, me, peer);
+        const auto receivedAt = TClock::now();
+        return {ParseWireSnapshot(page), requestedAt, receivedAt};
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -896,12 +932,17 @@ namespace {
         ReportRoundTrips("bulk:", bulk);
     }
 
-    void ReportWire(TStringBuf direction, const std::optional<TWireSnapshot>& delta) {
-        Cout << Endl << "=== wire, " << direction << " (bulk window) ===" << Endl;
+    void ReportWire(TStringBuf direction, const TWireSample& begin, const TWireSample& end) {
+        Cout << Endl << "=== wire, " << direction << " ===" << Endl;
+        const auto delta = WireDelta(end.Snapshot, begin.Snapshot);
         if (!delta) {
             Line("(not available)", "");
             return;
         }
+        // The engine samples the counters between the request and its reply.
+        const std::chrono::duration<double> minDuration = end.RequestedAt - begin.ReceivedAt;
+        const std::chrono::duration<double> maxDuration = end.ReceivedAt - begin.RequestedAt;
+        Line("sample duration:", Sprintf("%.6f to %.6f s", minDuration.count(), maxDuration.count()));
         auto stream = [](TStringBuf name, ui64 logical, ui64 wire) {
             Line(name, Sprintf("%" PRIu64 " logical, %" PRIu64 " wire, %s saved", logical, wire,
                 logical >= wire ? Percent(logical - wire, logical).c_str() : "none"));
@@ -992,10 +1033,6 @@ namespace {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    bool IsSessionV2(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        return GetSessionPage(cluster, me, peer).Contains("Session (v2)");
-    }
-
     int Run(const TConfig& cfg) {
         if (cfg.UseV2 && !TUringContext::IsAvailable()) {
             Cerr << "io_uring is not available on this machine; session v2 cannot be used. "
@@ -1042,26 +1079,34 @@ namespace {
             TTestICCluster::TCheckerFactory{}, /*deadPeerTimeout=*/TDuration::Seconds(5),
             cfg.Inflight, settingsCustomizer, logBackendFactory, cfg.NumThreads);
 
-        // The probe brings the session up and keeps running through both phases.
+        // The probe subscribes to the session before the first round trip and keeps running through both phases.
+        auto disconnectPromise = NThreading::NewPromise<void>();
+        const auto disconnected = disconnectPromise.GetFuture();
+        const auto wait = [&](TDuration delay) {
+            if (disconnected.Wait(delay)) {
+                ythrow yexception() << "Interconnect session disconnected during the benchmark";
+            }
+        };
         const TActorId probeSink = cluster.RegisterActor(new TSinkActor, ServerNode);
         const TActorId probe = cluster.RegisterActor(new TProbeActor(probeSink, cfg.ProbeSize, cfg.ProbeInterval,
-            pool, &probeLatency, &probeReplies), ClientNode);
+            pool, &probeLatency, &probeReplies, std::move(disconnectPromise)), ClientNode);
         for (TInstant deadline = TInstant::Now() + TDuration::Seconds(30); !probeReplies.load(); ) {
             if (TInstant::Now() >= deadline) {
                 Cerr << "timed out waiting for the session to come up" << Endl;
                 return 1;
             }
-            Sleep(TDuration::MilliSeconds(10));
+            wait(TDuration::MilliSeconds(10));
         }
 
-        const bool v2Negotiated = IsSessionV2(cluster, ClientNode, ServerNode);
+        const TString clientPage = GetSessionPage(cluster, ClientNode, ServerNode);
+        const bool v2Negotiated = clientPage.Contains("Session (v2)");
         if (cfg.UseV2 && !v2Negotiated) {
             Cerr << "session v2 was requested but v1 was negotiated; refusing to report misleading numbers" << Endl;
             return 1;
         }
         std::optional<TString> compression;
         if (v2Negotiated) {
-            compression = GetSessionRowValue(GetSessionPage(cluster, ClientNode, ServerNode), "Compression");
+            compression = GetSessionRowValue(clientPage, "Compression");
             if (compression != CompressionName(cfg.Compression)) {
                 Cerr << "compression " << CompressionName(cfg.Compression) << " was requested but "
                     << (compression ? compression->c_str() : "unknown") << " was negotiated; "
@@ -1069,14 +1114,19 @@ namespace {
                 return 1;
             }
         }
+        const auto clientSession = GetSessionRowValue(clientPage, "SessionID");
+        const auto serverSession = GetSessionRowValue(GetSessionPage(cluster, ServerNode, ClientNode), "SessionID");
+        if (!clientSession || !serverSession) {
+            ythrow yexception() << "could not identify the Interconnect sessions at the start of the benchmark";
+        }
 
         // phase 1: the probe alone
         std::optional<TUringSnapshot> idleUring;
         if (cfg.IdleDuration) {
-            Sleep(TDuration::MilliSeconds(200)); // let the session settle after the handshake
+            wait(TDuration::MilliSeconds(200)); // let the session settle after the handshake
             const TUringSnapshot begin = TakeUringSnapshot(cluster.GetCounters());
             probeLatency.Measure(&probeIdle);
-            Sleep(cfg.IdleDuration);
+            wait(cfg.IdleDuration);
             probeLatency.Measure(nullptr);
             if (v2Negotiated) {
                 idleUring = Subtract(TakeUringSnapshot(cluster.GetCounters()), begin);
@@ -1092,13 +1142,13 @@ namespace {
             loadActors.push_back(cluster.RegisterActor(new TBulkActor(sink, cfg, 1 + i % cfg.NumChannels, pool,
                 &bulkCounters, bulkLatency.back().get(), &bulkMeasuring), ClientNode));
         }
-        Sleep(cfg.Warmup);
+        wait(cfg.Warmup);
 
         const TUringSnapshot uringBegin = TakeUringSnapshot(cluster.GetCounters());
-        const std::optional<TWireSnapshot> wireBeginC2S = v2Negotiated
-            ? TakeWireSnapshot(cluster, ClientNode, ServerNode) : std::nullopt;
-        const std::optional<TWireSnapshot> wireBeginS2C = v2Negotiated
-            ? TakeWireSnapshot(cluster, ServerNode, ClientNode) : std::nullopt;
+        const TWireSample wireBeginC2S = v2Negotiated
+            ? TakeWireSample(cluster, ClientNode, ServerNode) : TWireSample{};
+        const TWireSample wireBeginS2C = v2Negotiated
+            ? TakeWireSample(cluster, ServerNode, ClientNode) : TWireSample{};
         const ui64 bytesBegin = bulkCounters.Bytes.load();
         const ui64 messagesBegin = bulkCounters.Messages.load();
         const ui64 droppedBegin = bulkCounters.Dropped.load();
@@ -1107,7 +1157,7 @@ namespace {
         bulkMeasuring.store(true, std::memory_order_relaxed);
         probeLatency.Measure(&probeBulk);
 
-        Sleep(cfg.Duration - cfg.Warmup);
+        wait(cfg.Duration - cfg.Warmup);
 
         probeLatency.Measure(nullptr);
         bulkMeasuring.store(false, std::memory_order_relaxed);
@@ -1117,15 +1167,14 @@ namespace {
         const ui64 messages = bulkCounters.Messages.load() - messagesBegin;
         const ui64 dropped = bulkCounters.Dropped.load() - droppedBegin;
         const TUringSnapshot uringDelta = Subtract(TakeUringSnapshot(cluster.GetCounters()), uringBegin);
-        const std::optional<TWireSnapshot> wireC2S = v2Negotiated
-            ? WireDelta(TakeWireSnapshot(cluster, ClientNode, ServerNode), wireBeginC2S) : std::nullopt;
-        const std::optional<TWireSnapshot> wireS2C = v2Negotiated
-            ? WireDelta(TakeWireSnapshot(cluster, ServerNode, ClientNode), wireBeginS2C) : std::nullopt;
+        const TWireSample wireEndC2S = v2Negotiated
+            ? TakeWireSample(cluster, ClientNode, ServerNode) : TWireSample{};
+        const TWireSample wireEndS2C = v2Negotiated
+            ? TakeWireSample(cluster, ServerNode, ClientNode) : TWireSample{};
 
         for (const TActorId& actorId : loadActors) {
             cluster.GetNode(actorId.NodeId())->Send(actorId, new TEvents::TEvPoisonPill);
         }
-        cluster.GetNode(ClientNode)->Send(probe, new TEvents::TEvPoisonPill);
         // The bulk actors own their samples until they have stopped.
         for (const auto& log : bulkLatency) {
             for (TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
@@ -1134,9 +1183,17 @@ namespace {
                     Cerr << "timed out waiting for the bulk actors to stop" << Endl;
                     return 1;
                 }
-                Sleep(TDuration::MilliSeconds(1));
+                wait(TDuration::MilliSeconds(1));
             }
         }
+
+        // A proxy can already have replaced its session while the disconnect notification is in flight.
+        if (GetSessionRowValue(GetSessionPage(cluster, ClientNode, ServerNode), "SessionID") != clientSession
+                || GetSessionRowValue(GetSessionPage(cluster, ServerNode, ClientNode), "SessionID") != serverSession
+                || disconnected.IsReady()) {
+            ythrow yexception() << "Interconnect session disconnected during the benchmark";
+        }
+        cluster.GetNode(ClientNode)->Send(probe, new TEvents::TEvPoisonPill);
 
         ReportConfig(cfg, v2Negotiated, compression);
         ReportLatency(cfg, probeIdle, idleUring, probeBulk, CollectBulkLatency(bulkLatency));
@@ -1144,8 +1201,8 @@ namespace {
         ReportCpu(cfg, rusageEnd.Utime - rusageBegin.Utime, rusageEnd.Stime - rusageBegin.Stime, window, bytes,
             messages);
         if (v2Negotiated) {
-            ReportWire("client -> server", wireC2S);
-            ReportWire("server -> client", wireS2C);
+            ReportWire("client -> server", wireBeginC2S, wireEndC2S);
+            ReportWire("server -> client", wireBeginS2C, wireEndS2C);
             ReportUringEngine(uringDelta);
         }
 

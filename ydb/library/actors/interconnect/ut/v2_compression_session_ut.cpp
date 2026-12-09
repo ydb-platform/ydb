@@ -729,26 +729,23 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         }
         const ui32 source = peers[0].size() >= 2 ? 0 : 1;
 
-        // The rope precedes the inline protobuf, so a handoff can happen while only XDC has compressed
-        // payload-sized batches. Observe both streams and keep the source busy until the balancer runs.
+        // Keep the worker busy on compressed XDC blocks until the balancer runs.
         NLWTrace::TManager trace(*Singleton<NLWTrace::TProbeRegistry>(), true);
         NLWTrace::TQuery query;
         query.SetPerThreadLogSize(4096);
-        for (const char *operation : {"compress-main", "compress-xdc"}) {
-            auto *block = query.AddBlocks();
-            block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
-            block->MutableProbeDesc()->SetName("IO");
-            auto *op = block->MutablePredicate()->AddOperators();
-            op->SetType(NLWTrace::OT_EQ);
-            op->AddArgument()->SetParam("operation");
-            op->AddArgument()->SetValue(operation);
-            block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
-            block->AddAction()->MutableSleepAction()->SetNanoSeconds(2'000'000);
-        }
+        auto *block = query.AddBlocks();
+        block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
+        block->MutableProbeDesc()->SetName("IO");
+        auto *op = block->MutablePredicate()->AddOperators();
+        op->SetType(NLWTrace::OT_EQ);
+        op->AddArgument()->SetParam("operation");
+        op->AddArgument()->SetValue("compress-xdc");
+        block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
+        block->AddAction()->MutableSleepAction()->SetNanoSeconds(2'000'000);
         trace.New("compression-load", query);
 
-        // A single request spans many serialization windows, so the two workers must handle the same event.
-        const TRequestShape shape{.InlineSize = 16 * 1024 * 1024, .RopeSize = 4 * 1024 * 1024};
+        // A single rope spans many XDC windows, so both workers must compress parts of the same event.
+        const TRequestShape shape{.RopeSize = 16 * 1024 * 1024};
         for (auto& peer : peers[source]) {
             peer.Load = StartLoad(*cluster, 1, peer.Node, shape, 1, 1, 1);
         }
@@ -758,8 +755,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             for (const auto& peer : peers[source]) {
                 std::optional<TThread::TId> worker;
                 for (const auto& r : records) {
-                    // Only the test request produces payload-sized batches on this connection.
-                    if (r.Session != peer.Handle || r.Size < 1024) {
+                    if (r.Session != peer.Handle) {
                         continue;
                     }
                     if (worker && *worker != r.Tid) {
@@ -770,7 +766,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
                 }
             }
             return false;
-        }, "the same connection ran compression on two workers during one transfer");
+        }, "two workers compressed the same XDC payload across a shard handoff");
         trace.Stop("compression-load");
         const TString page = GetSessionPage(*cluster, 1, moved->Node);
         UNIT_ASSERT_VALUES_EQUAL(GetSessionRowValue(page, "SessionID").value(), moved->SessionId);

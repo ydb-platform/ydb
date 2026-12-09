@@ -214,14 +214,15 @@ namespace NActors {
                     std::function<void(TDisconnectReason)> onDisconnectCallback, IUringEngineClient& client,
                     bool sendPings, std::shared_ptr<std::atomic<int64_t>> clockSkew,
                     std::shared_ptr<std::atomic<uint64_t>> pingRTT,
-                    TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket)
+                    TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket, bool useCompression)
                 : OwnerShard(shardIdx)
                 , Socket(std::move(socket))
                 , XdcSocket(std::move(xdcSocket))
                 , SessionId(sessionId)
                 , OnDisconnectCallback(std::move(onDisconnectCallback))
                 , Client(client)
-                , Serializer(checksumming, /*useExternalDataChannel=*/ bool(XdcSocket))
+                , Serializer(checksumming, /*useExternalDataChannel=*/ bool(XdcSocket),
+                    /*trackXdcSendCredit=*/ !useCompression)
                 , Deserializer(peerScopeId)
                 , SendPings(sendPings)
                 , MigrateTargetShard(shardIdx)
@@ -1517,9 +1518,13 @@ namespace NActors {
                     }
                     progress = true; // also keeps the loop from waiting while the session sits in TouchedSessions
 
-                    AccountCompressionStats(before, compressor.GetStats());
-                    LWPROBE(IO, reinterpret_cast<ui64>(&session), step.Xdc ? "compress-xdc" : "compress-main",
-                        step.Xdc, step.LogicalBytes, step.Xdc ? session.XdcUnsentBytes : session.UnsentBytes);
+                    const auto& after = compressor.GetStats();
+                    AccountCompressionStats(before, after);
+                    LWPROBE(IO, reinterpret_cast<ui64>(&session),
+                        !step.Xdc ? "compress-main" : after.XdcBlocksCompressed > before.XdcBlocksCompressed
+                            ? "compress-xdc" : "compress-xdc-miss",
+                        step.Xdc, step.LogicalBytes,
+                        step.Xdc ? session.XdcUnsentBytes : session.UnsentBytes);
 
                     TouchedSessions.PushBack(&session);
                 }
@@ -2030,10 +2035,6 @@ namespace NActors {
                     *SerializeEventTotalTime += serializeEventTime * Freq;
                     *BytesCopied += session.Serializer.GetBytesCopied();
                     *BytesAliased += session.Serializer.GetBytesAliased();
-                    if (session.Compressor) {
-                        // The wire stager issues XDC credit. Retire the serializer's logical checkpoints.
-                        session.Serializer.IssueMainBytes(session.Serializer.GetCumulativeProducedMain());
-                    }
                 }
             }
 
@@ -2273,7 +2274,7 @@ namespace NActors {
 
             auto session = std::make_unique<TSession>(shardIdx, std::move(socket), sessionActorId,
                 ChecksumEvents, peerScopeId, std::move(onDisconnectCallback), *Client, sendPings,
-                std::move(clockSkew), std::move(pingRTT), std::move(xdcSocket));
+                std::move(clockSkew), std::move(pingRTT), std::move(xdcSocket), compression.Main);
             session->ReadTarget = TReadTarget(v2.MinReadBufferSize, maxReadBufferSize);
             session->MainScratch = TScratchTarget(v2.MinWriteBufferSize, v2.MaxWriteBufferSize);
             session->XdcScratch = TScratchTarget(v2.MinWriteBufferSize, v2.MaxWriteBufferSize);

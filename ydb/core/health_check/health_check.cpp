@@ -12,6 +12,7 @@
 
 #include <util/random/shuffle.h>
 
+#include <ydb/core/base/bootstrapper_tablet_type.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
@@ -134,6 +135,7 @@ public:
         PDiskSpace,
         ComputeState,
         TabletState,
+        BootstrapTabletState,
         SystemTabletState,
         OverloadState,
         NodeClockSkew,
@@ -684,6 +686,7 @@ public:
     THashMap<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveInfo>> HiveInfo;
     ui64 HiveNodeStatsToGo = 0;
     std::optional<TRequestResponse<TEvConsole::TEvListTenantsResponse>> ListTenants;
+    std::shared_ptr<const NKikimrConfig::TAppConfig> BootstrapConfigSnapshot;
     std::optional<TRequestResponse<TEvInterconnect::TEvNodesInfo>> NodesInfo;
     THashMap<TNodeId, const TEvInterconnect::TNodeInfo*> MergedNodeInfo;
     std::vector<std::unordered_set<TNodeId>> PileNumToNodeIds;
@@ -740,6 +743,8 @@ public:
     std::unordered_map<TGroupId, const NKikimrWhiteboard::TBSGroupStateInfo*> MergedBSGroupState;
 
     THashMap<ui64, TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>> NavigateKeySet;
+    std::optional<ui64> FilterDatabaseNavigateCookie;
+    TString SchemeCacheNavigateError;
 
     struct THintOverloadedShard {
         TTabletId TabletId;
@@ -850,7 +855,7 @@ public:
             if (!FilterDatabase) {
                 ListTenants = RequestListTenants();
             } else {
-                RequestSchemeCacheNavigate(FilterDatabase);
+                FilterDatabaseNavigateCookie = RequestSchemeCacheNavigate(FilterDatabase);
             }
         }
 
@@ -872,6 +877,10 @@ public:
         }
 
         if (!IsSpecificDatabaseFilter()) {
+            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+                new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(NKikimrConsole::TConfigItem::BootstrapConfigItem),
+                IEventHandle::FlagTrackDelivery);
+            ++Requests;
             StateStorageInfo = TRequestResponse<TEvStateStorage::TEvListStateStorageResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListStateStorageResult"));
             Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvListStateStorage(), 0/*flags*/, 0/*cookie*/, Span.GetTraceId());
             SchemeBoardInfo = TRequestResponse<TEvStateStorage::TEvListSchemeBoardResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListSchemeBoardResult"));
@@ -1000,6 +1009,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse, Handle);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
             hFunc(TEvConsole::TEvListTenantsResponse, Handle);
             hFunc(TEvHive::TEvResponseHiveNodeStats, Handle);
@@ -1391,6 +1401,10 @@ public:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         ui32 nodeId = ev.Get()->Cookie;
+        if (ev->Get()->SourceType == NConsole::TEvConfigsDispatcher::EvGetConfigRequest) {
+            RequestDone("undelivered bootstrap config request");
+            return;
+        }
         TString error = "Undelivered";
         if (ev->Get()->SourceType == TEvWhiteboard::EvSystemStateRequest) {
             if (NodeSystemState.count(nodeId) && NodeSystemState[nodeId].Error(error)) {
@@ -1557,6 +1571,14 @@ public:
                 break;
             case TimeoutFinal:
                 Span.Event("TimeoutFinal");
+                if (IsSpecificDatabaseFilter() && SchemeCacheNavigateError.empty()) {
+                    for (auto& [cookie, response] : NavigateKeySet) {
+                        if (response.Error("Timeout")) {
+                            SetSchemeCacheNavigateError(cookie, response.GetError());
+                            break;
+                        }
+                    }
+                }
                 ReplyAndPassAway();
                 break;
         }
@@ -1568,6 +1590,24 @@ public:
             return nodeId <= AppData()->DynamicNameserviceConfig->MaxStaticNodeId;
         } else {
             return true;
+        }
+    }
+
+    void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev) {
+        BootstrapConfigSnapshot = ev->Get()->Config;
+        RequestBootstrapNodes();
+        RequestDone("TEvGetConfigResponse");
+    }
+
+    void RequestBootstrapNodes() {
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk()) {
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                for (auto nodeId : tablet.GetNode()) {
+                    if (MergedNodeInfo.contains(nodeId)) {
+                        RequestComputeNode(nodeId);
+                    }
+                }
+            }
         }
     }
 
@@ -1591,6 +1631,7 @@ public:
                 }
             }
         }
+        RequestBootstrapNodes();
         RequestDone("TEvNodesInfo");
     }
 
@@ -1757,8 +1798,16 @@ public:
         }
     }
 
+    void SetSchemeCacheNavigateError(ui64 cookie, const TString& error) {
+        SchemeCacheNavigateError = TStringBuilder()
+            << "SchemeCache could not navigate the "
+            << (FilterDatabaseNavigateCookie == cookie ? "requested database: " : "shared database: ")
+            << error;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[ev->Get()->Request->Cookie];
+        const ui64 cookie = ev->Get()->Request->Cookie;
+        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[cookie];
         if (!response.Set(std::move(ev))) {
             return;
         }
@@ -1812,9 +1861,12 @@ public:
                 }
             }
         } else {
+            const TString error = response.GetError();
             YDB_LOG_DEBUG("TEvNavigateKeySetResult",
-                {"error", response.GetError()});
-            if (response.GetError() == "PathErrorUnknown") {
+                {"error", error});
+            const bool specificDatabase = IsSpecificDatabaseFilter();
+            const bool requestedDatabase = FilterDatabaseNavigateCookie == cookie;
+            if (error == "PathErrorUnknown" && (!specificDatabase || requestedDatabase)) {
                 auto result = MakeHolder<TEvSelfCheckResult>();
                 result->Result.set_self_check_result(Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
                 auto* issue = result->Result.add_issue_log();
@@ -1822,6 +1874,9 @@ public:
                 issue->set_status(Ydb::Monitoring::StatusFlag::GREY);
                 issue->set_message("Database does not exist");
                 return ReplyAndPassAway(std::move(result));
+            }
+            if (specificDatabase) {
+                SetSchemeCacheNavigateError(cookie, error);
             }
         }
         RequestDone("TEvNavigateKeySetResult");
@@ -2375,6 +2430,63 @@ public:
         }
     }
 
+    Ydb::Monitoring::StatusFlag::Status FillBootstrapTablets(TSelfCheckContext context) {
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk() && context.Location.database().name() == DomainPath) {
+            const auto* bridge = GetBridgeInfo();
+            const auto* primary = bridge ? bridge->PrimaryPile : nullptr;
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                TVector<TNodeId> nodes(tablet.GetNode().begin(), tablet.GetNode().end());
+                SortUnique(nodes);
+                size_t reachable = 0;
+                bool primaryReachable = false;
+                for (auto nodeId : nodes) {
+                    const auto it = NodeSystemState.find(nodeId);
+                    if (it != NodeSystemState.end() && it->second.IsOk()) {
+                        ++reachable;
+                        if (primary && bridge->GetPileForNode(nodeId) == primary) {
+                            primaryReachable = true;
+                        }
+                    }
+                }
+                const bool missingPrimary = primary && !primaryReachable;
+                if (nodes.empty() || (reachable == nodes.size() && !missingPrimary)) {
+                    continue;
+                }
+
+                // CheckBootPermitted uses the participating majority, capped at three.
+                // Whiteboard only reports node reachability, so use the configured participant count.
+                const size_t immediateBootQuorum = Min<size_t>(nodes.size() / 2 + 1, 3);
+                auto status = TFlag::BLUE;
+                if (reachable == 0 || missingPrimary) {
+                    status = TFlag::RED;
+                } else if (reachable == 1) {
+                    status = TFlag::ORANGE;
+                } else if (reachable < immediateBootQuorum) {
+                    status = TFlag::YELLOW;
+                }
+                TSelfCheckContext tabletContext(&context, "TABLET");
+                auto* location = tabletContext.Location.mutable_compute()->mutable_tablet();
+                const auto& info = tablet.GetInfo();
+                const auto type = TryBootstrapperTypeToTabletType(tablet.GetType());
+                location->set_type(type == TTabletTypes::TypeInvalid
+                    ? NKikimrConfig::TBootstrap::ETabletType_Name(tablet.GetType())
+                    : TTabletTypes::EType_Name(type));
+                location->set_count(1);
+                location->add_id(ToString(info.GetTabletID()));
+                if (missingPrimary) {
+                    tabletContext.Location.mutable_compute()->mutable_pile()->set_name(primary->Name);
+                    tabletContext.ReportStatus(status, TStringBuilder() << "No reachable bootstrap nodes in the primary pile for tablet "
+                        << info.GetTabletID(), ETags::BootstrapTabletState);
+                    continue;
+                }
+                tabletContext.ReportStatus(status, TStringBuilder() << "Bootstrap nodes reachable for tablet " << info.GetTabletID()
+                    << ": " << reachable << " of " << nodes.size(), ETags::BootstrapTabletState);
+            }
+        }
+        return context.GetOverallStatus();
+    }
+
     void FillCompute(TDatabaseState& databaseState, Ydb::Monitoring::ComputeStatus& computeStatus, TSelfCheckContext context) {
         TVector<TNodeId>* computeNodeIds = &databaseState.ComputeNodeIds;
         if (databaseState.ResourcePathId
@@ -2435,13 +2547,13 @@ public:
             context.ReportStatus(systemStatus, "Compute has issues with system tablets", ETags::ComputeState, {ETags::SystemTabletState});
         }
         FillComputeDatabaseQuota(databaseState, computeStatus, {&context, "COMPUTE_QUOTA"});
-        Ydb::Monitoring::StatusFlag::Status tabletsStatus = Ydb::Monitoring::StatusFlag::GREEN;
+        auto tabletsStatus = MaxStatus(Ydb::Monitoring::StatusFlag::GREEN, FillBootstrapTablets({&context}));
         computeNodeIds->push_back(0); // for tablets without node
         for (TNodeId nodeId : *computeNodeIds) {
             tabletsStatus = MaxStatus(tabletsStatus, FillTablets(databaseState, nodeId, *computeStatus.mutable_tablets(), context));
         }
         if (tabletsStatus != Ydb::Monitoring::StatusFlag::GREEN) {
-            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState});
+            context.ReportStatus(tabletsStatus, "Compute has issues with tablets", ETags::ComputeState, {ETags::TabletState, ETags::BootstrapTabletState});
         }
         if (ReturnHints) {
             auto schemeShardId = databaseState.SchemeShardId;
@@ -3871,10 +3983,13 @@ public:
         } else if (databaseStatus.storage().overall() != Ydb::Monitoring::StatusFlag::GREEN) {
             dbContext.ReportStatus(databaseStatus.storage().overall(), "Database has storage issues", ETags::DBState, {ETags::StorageState});
         }
+        if (!SchemeCacheNavigateError.empty()) {
+            dbContext.ReportStatus(Ydb::Monitoring::StatusFlag::RED, SchemeCacheNavigateError, ETags::DBState);
+        }
         databaseStatus.set_overall(dbContext.GetOverallStatus());
         context.UpdateMaxStatus(dbContext.GetOverallStatus());
         context.AddIssues(dbContext.IssueRecords);
-        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState})) {
+        if (!context.HasDegraded && context.Status != Ydb::Monitoring::StatusFlag::GREEN && dbContext.HasTags({ETags::StorageState, ETags::BootstrapTabletState})) {
             context.HasDegraded = true;
         }
     }

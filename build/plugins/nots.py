@@ -1015,7 +1015,6 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
         if not use_hermetic_node_modules or settings.get("pnpmfile"):
             from lib.nots.package_manager.common_config import common_config_inputs
 
-            # beforePacking hooks also run in the build action, including hermetic builds.
             ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
             # Legacy builders materialize node_modules in the build action and
             # copy pnpm patches from the source tree there. Declare those files
@@ -1162,12 +1161,9 @@ def _NOTS_TOOL_CONFIGURE(unit: ymake.Unit):
     )
     tool_path = "devtools/frontend_build_platform/nots/" + ("bootstrap" if bootstrap else "builder")
 
-    # Build commands use the host resource. Recipes use the bundled archiver
-    # so released yatest can launch them without additional DART fields.
-    unit.onpeerdir(["build/platform/bun", "devtools/frontend_build_platform/nots/bsdtar"])
-    unit.set(["_NOTS_BSDTAR_ENV", "NOTS_BSDTAR_PATH=$BSDTAR_RESOURCE_GLOBAL/bsdtar"])
+    unit.onpeerdir(["build/platform/bun"])
     tool = '${tool:"' + tool_path + '"} ${hide:TS_FAKEID} ${hide;input:T0_SETTINGS_PATH}'
-    tool += ' ${env:_NOTS_BSDTAR_ENV} ${hide;input:"devtools/frontend_build_platform/nots/tier0-settings/src/settings.schema.json"}'
+    tool += ' ${hide;input:"devtools/frontend_build_platform/nots/tier0-settings/src/settings.schema.json"}'
     tool += ' ${hide;input:"devtools/frontend_build_platform/nots/tier0-settings/src/pnpmfile.mjs"}'
     unit.set(["NOTS_TOOL", tool])
     unit.set(["_NOTS_RECIPE_DEPENDS", tool_path])

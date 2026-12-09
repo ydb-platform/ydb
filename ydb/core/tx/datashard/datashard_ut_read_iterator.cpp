@@ -31,6 +31,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 
 #include <util/generic/scope.h>
+#include <util/system/cpu_id.h>
 #include <thread>
 
 #include <algorithm>
@@ -7863,6 +7864,58 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto result = fixture.Helper.SendRead("hnsw-lifecycle", mismatch.release());
         fixture.Check(*result, 1);
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
+    }
+
+    Y_UNIT_TEST(HnswRebuildReclaimsOptionalByteL2AtFixedGrant) {
+        if (!NX86::HaveAVX2()) {
+            return;
+        }
+        THnswIndexFixture fixture;
+        fixture.Metrics[0] = Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        auto original = fixture.Graph(0);
+        const auto floatBytes = original->EstimatedMemoryBytes(false);
+        const ui64 byteL2Bytes = original->EstimatedMemoryBytes() - floatBytes;
+        UNIT_ASSERT_VALUES_EQUAL(byteL2Bytes, 4u);
+
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        // The scan holds both copies of each key and the original embedding.
+        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
+        const ui64 limit = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        const auto cacheActor = runtime.GetLocalServiceId(service);
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cacheActor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+        tracker->SetLimit(limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x40\x40\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("optional byte layout released", [&] {
+            return original->EstimatedMemoryBytes() == floatBytes;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(original->CanRead(TRowVersion::Max()));
+        runtime.WaitFor("graph rebuilt under the same grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        UNIT_ASSERT_LE(tracker->GetUsed(), limit);
+        fixture.Check(*fixture.ReadAt(0), 2);
     }
 
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {

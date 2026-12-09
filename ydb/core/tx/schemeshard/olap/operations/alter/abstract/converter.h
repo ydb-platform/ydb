@@ -1,7 +1,11 @@
 #pragma once
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/protos/type_info.pb.h>
+#include <ydb/core/scheme/scheme_type_info.h>
+#include <ydb/core/scheme_types/scheme_type_registry.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/schemeshard/olap/common/common.h>
 
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
@@ -65,6 +69,30 @@ private:
             alterSchema->AddAddColumnFamily()->CopyFrom(family);
         }
 
+        if (dsDescription.MultiColumnStatisticsSize() || dsDescription.DropMultiColumnStatisticsSize()) {
+            if (dsDescription.HasDetailedMetricsSettings()) {
+                return TConclusionStatus::Fail("Metrics settings are not supported for column tables");
+            }
+            if (dsDescription.GetPartitionConfig().ByteSizeLong() != 0) {
+                return TConclusionStatus::Fail("Row-table partition settings are not supported for column tables");
+            }
+            auto remaining = dsDescription;
+            remaining.ClearName();
+            remaining.ClearPath();
+            remaining.ClearTableSchemaVersion();
+            remaining.ClearColumns();
+            remaining.ClearDropColumns();
+            remaining.ClearPartitionConfig();
+            remaining.ClearTTLSettings();
+            remaining.ClearMultiColumnStatistics();
+            remaining.ClearDropMultiColumnStatistics();
+            if (remaining.ByteSizeLong() != 0) {
+                return TConclusionStatus::Fail("An ALTER TABLE setting is not supported alongside statistics on column tables");
+            }
+            olapDescription.MutableUpsertMultiColumnStatistics()->CopyFrom(dsDescription.GetMultiColumnStatistics());
+            olapDescription.MutableDropMultiColumnStatistics()->CopyFrom(dsDescription.GetDropMultiColumnStatistics());
+        }
+
         return TConclusionStatus::Success();
     }
 
@@ -85,6 +113,23 @@ private:
         }
         if (dsColumn.HasDefaultFromSequence()) {
             return TConclusionStatus::Fail("DefaultFromSequence not supported");
+        }
+        if (dsColumn.HasDefaultFromLiteral()) {
+            const auto& appData = AppDataVerified();
+            if (!appData.FeatureFlags.GetEnableCsDefaultValues()) {
+                return TConclusionStatus::Fail("Default values for column tables are disabled");
+            }
+            NScheme::TTypeInfo typeInfo;
+            TString error;
+            if (!NScheme::GetTypeInfo(appData.TypeRegistry->GetType(dsColumn.GetType()), dsColumn.GetTypeInfo(),
+                    dsColumn.GetType(), dsColumn.GetName(), typeInfo, error)) {
+                return TConclusionStatus::Fail(error);
+            }
+            NKikimr::NOlap::TColumnDefaultScalarValue scalar;
+            if (auto status = scalar.ParseFromTypedValue(dsColumn.GetDefaultFromLiteral(), typeInfo); status.IsFail()) {
+                return status;
+            }
+            *olapColumn.MutableDefaultValue() = scalar.SerializeToProto();
         }
         if (dsColumn.HasFamilyName()) {
             olapColumn.SetColumnFamilyName(dsColumn.GetFamilyName());

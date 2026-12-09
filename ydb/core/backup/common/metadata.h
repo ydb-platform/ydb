@@ -1,5 +1,6 @@
 #pragma once
 #include "encryption.h"
+#include "table_checksum.h"
 
 #include <ydb/core/base/row_version.h>
 
@@ -11,6 +12,9 @@
 namespace NKikimr::NBackup {
 
 using TVirtualTimestamp = TRowVersion;
+
+TString SerializeTableChecksumFile(const TTableChecksum& checksum);
+TTableChecksum ParseTableChecksumFile(const TString& content);
 
 enum class EStorageType {
     YT,
@@ -101,8 +105,14 @@ public:
     bool HasEnablePermissions() const;
     bool GetEnablePermissions() const;
 
+    void SetTableChecksum(const TTableChecksum& checksum);
+    const std::optional<TTableChecksum>& GetTableChecksum() const;
+    void SetTableChecksumEnabled(bool enabled);
+    bool IsTableChecksumEnabled() const;
+
     TString Serialize() const;
-    static TMetadata Deserialize(const TString& metadata);
+    static TMetadata Deserialize(const TString& metadata, bool readTableChecksum = false);
+    static TString WithTableChecksum(const TString& metadata, const TTableChecksum& checksum);
 
 private:
     TString ConsistencyKey;
@@ -138,6 +148,8 @@ private:
     // 0: The export has no permissions
     // 1: The export must have permissions file
     std::optional<bool> EnablePermissions;
+    std::optional<TTableChecksum> TableChecksum;
+    bool TableChecksumEnabled = false;
 };
 
 TString NormalizeItemPath(const TString& path);

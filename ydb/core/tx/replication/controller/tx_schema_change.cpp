@@ -223,10 +223,18 @@ bool TController::AdvanceCollectingSchemaBarrier(
         {"replicationId", key.first},
         {"targetId", key.second},
         {"workers", barrier.ExpectedWorkers.size()});
+
+    NKikimrReplicationController::TSchemaBarrierFlushTxIds snapshot;
+    const auto replication = Find(key.first);
+    if (replication && IsGlobalConsistency(*replication) && !barrier.Schema.HasIndexes()) {
+        const auto& ids = barrier.FreezeWriteTxIdsBeforeSchemaChange(GlobalWriteTxs.GetAssignedTxIds());
+        snapshot.MutableWriteTxIds()->Assign(ids.begin(), ids.end());
+    }
+
     barrier.Phase = ESchemaBarrierPhase::Altering;
     db.Table<Schema::Targets>().Key(key.first, key.second).Update(
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(snapshot.SerializeAsString()));
     return true;
 }
 

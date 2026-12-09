@@ -160,6 +160,26 @@ TEST(MetricExporterTest, MoreYieldsToOtherSources) {
     EXPECT_EQ(order, "ABAA");
 }
 
+TEST(MetricExporterTest, SourceScheduledDuringATurnGoesBeforeTheNextTurn) {
+    auto exporter = MakeExporter();
+    std::string order;
+    auto a = MakeSource(exporter, &order, 'A');
+    auto b = MakeSource(exporter, &order, 'B');
+    // B is idle both times: first it has had no turn in the cycle, then it has had one.
+    a->OnExport = [&b](int pass) {
+        if (pass < 3) {
+            b->RequestExport();
+            return EPass::More;
+        }
+        return EPass::Done;
+    };
+    a->RequestExport();
+    exporter->Start();
+    EXPECT_TRUE(b->Trace->WaitPasses(2));
+    exporter->Stop();
+    EXPECT_EQ(order, "ABAAB");
+}
+
 TEST(MetricExporterTest, CarriedSourcesComeBeforeLaterOnes) {
     auto exporter = MakeExporter();
     std::string order;

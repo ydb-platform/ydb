@@ -8,9 +8,9 @@ on:
         type: string
         default: ""
       workflow:
-        description: "GitHub job metrics: all or a comma-separated workflow file list"
+        description: "GitHub job metrics: empty=default whitelist, all, or comma-separated workflow files"
         type: string
-        default: "all"
+        default: ""
 
 defaults:
   run:
@@ -386,7 +386,8 @@ jobs:
     - name: Export GitHub job metrics
       env:
         GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
-        CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || 'all' }}
+        # Empty → DEFAULT_METRICS_WORKFLOWS. Schedule must not fall back to 'all'.
+        CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || '' }}
       run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours 2
     - name: Export runner capacity
       continue-on-error: true

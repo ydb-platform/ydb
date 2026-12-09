@@ -197,23 +197,22 @@ def already_exported(run_id: Any, run_attempt: Any, exported: set) -> bool:
         return False
 
 
-# Successful attempts already in YDB do not need another jobs list call. Failed /
-# cancelled attempts are still fetched: "Re-run failed jobs" keeps the attempt and
-# allocates new job ids that skip_job_ids must see.
-SKIP_JOB_FETCH_CONCLUSIONS = frozenset({"success"})
-
-
 def should_skip_job_fetch(
     run: Dict[str, Any],
     exported: Optional[set],
     failed: Optional[Dict[tuple, int]] = None,
 ) -> bool:
+    """True when this attempt already has rows in YDB and is not queued for retry.
+
+    Any re-run (including failed jobs) bumps `run_attempt`, so a new attempt is
+    never skipped here. Refs in `failed` are always fetched again.
+    """
     ref = run_ref(run)
     if ref is None or not exported or not already_exported(ref[0], ref[1], exported):
         return False
     if failed and ref in failed:
         return False
-    return str(run.get("conclusion") or "") in SKIP_JOB_FETCH_CONCLUSIONS
+    return True
 
 
 def exported_run_ids(since: datetime, table_path: Optional[str] = None) -> set:
@@ -311,13 +310,10 @@ def upload_rows(rows: List[Dict[str, Any]], table_path: Optional[str] = None) ->
 DEFAULT_ORG = "ydb-platform"
 DEFAULT_REPO = "ydb"
 
-# Default export set for scheduled runs. `all` / CI_METRICS_WORKFLOW=all still
-# means every active workflow. Keep this list aligned with the CI metrics dash.
+# Default export set for scheduled runs. Postcommit jobs live in pr_check.yml.
+# `all` / CI_METRICS_WORKFLOW=all still means every active workflow.
 DEFAULT_METRICS_WORKFLOWS = (
     "pr_check.yml",
-    "postcommit.yml",
-    "postcommit_asan.yml",
-    "postcommit_relwithdebinfo.yml",
     "regression_run.yml",
     "regression_run_large.yml",
     "regression_run_small_medium.yml",
@@ -325,10 +321,13 @@ DEFAULT_METRICS_WORKFLOWS = (
     "regression_run_compatibility.yml",
     "regression_whitelist_run.yml",
     "nightly_build.yml",
+    "nightly_build_check.yml",
     "run_tests.yml",
+    "run_and_debug_tests.yml",
     "prewarm-debug.yaml",
     "gate_postcommits.yml",
     "build_analytics.yml",
+    "pr_like_test_benchmark.yml",
 )
 
 
@@ -575,18 +574,17 @@ def list_repo_runs(
     runs: List[Dict[str, Any]] = []
     seen = set()
     empty_streak = 0
-    last_batch: List[Dict[str, Any]] = []
     for page in range(1, max_pages + 1):
         params = dict(params_base)
         params["page"] = page
-        last_batch = get(url, params=params).get("workflow_runs") or []
-        if not last_batch:
+        batch = get(url, params=params).get("workflow_runs") or []
+        if not batch:
             empty_streak += 1
             if empty_streak >= 2:
                 return runs, False
             continue
         empty_streak = 0
-        for run in last_batch:
+        for run in batch:
             run_id = run.get("id")
             if run_id in seen:
                 continue
@@ -595,6 +593,11 @@ def list_repo_runs(
         if page < max_pages:
             time.sleep(0.05)
     return runs, True
+
+
+def workflow_file_from_run(run: Dict[str, Any]) -> str:
+    path = str(run.get("path") or "")
+    return path.rsplit("/", 1)[-1].strip()
 
 
 def collect_rows(
@@ -613,8 +616,8 @@ def collect_rows(
     retries it by id. Previously it was logged and dropped while the watermark
     moved past it, which lost the run permanently.
 
-    Successful attempts already present in `exported` skip the jobs list call;
-    failed/cancelled attempts still fetch so re-run-failed job ids are seen.
+    Attempts already present in `exported` skip the jobs list call unless they
+    are queued in `failed` for retry.
     """
     rows: List[Dict[str, Any]] = []
     run_count = 0
@@ -692,8 +695,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=None,
         help=(
             "Workflow file (repeatable or comma-separated). "
-            "Default: DEFAULT_METRICS_WORKFLOWS. Pass 'all' or CI_METRICS_WORKFLOW=all "
-            "for every active workflow."
+            "Default: built-in whitelist. Pass 'all' for every active workflow."
         ),
     )
     parser.add_argument("--hours", type=int, default=2, help="Cold-start lookback in hours (default 2)")
@@ -794,7 +796,10 @@ def main(argv=None) -> int:
     started_at = datetime.now(timezone.utc)
     try:
         args = parse_args(argv)
+        wanted = selected_workflows(args.workflow)
+        export_all = wanted == ["all"]
         workflows = workflows_to_export(args.org, args.repo, args.workflow)
+        open_workflows = None if export_all else set(workflows)
         last_export, watermark_ok = load_watermark()
         if not watermark_ok:
             print(
@@ -842,16 +847,29 @@ def main(argv=None) -> int:
                     )
                 except RateLimitExhausted:
                     raise
+                except NotFound:
+                    # Missing whitelist entry must not freeze the watermark.
+                    print(f"Warning: workflow {workflow} not found, skipping")
                 except Exception as exc:  # noqa: BLE001 — keep other workflows
                     list_failed = True
                     print(f"Warning: failed to export workflow {workflow}: {exc}")
             # One repo-wide list per open status instead of N workflow queries.
             for status in ("in_progress", "queued"):
                 try:
-                    open_listed, _truncated = list_repo_runs(
+                    open_listed, truncated = list_repo_runs(
                         args.org, args.repo, status, created_since=open_since
                     )
+                    if truncated:
+                        list_failed = True
+                        print(
+                            f"Warning: {status} run list hit the page cap; "
+                            "keeping the watermark"
+                        )
                     for run in open_listed:
+                        if open_workflows is not None:
+                            name = workflow_file_from_run(run)
+                            if not name or name not in open_workflows:
+                                continue
                         remember_ref(still_open, run_ref(run))
                 except RateLimitExhausted:
                     raise

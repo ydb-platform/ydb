@@ -533,13 +533,9 @@ class HeldRunTest(unittest.TestCase):
 
 
 class SkipJobFetchTest(unittest.TestCase):
-    def test_skips_exported_success(self):
-        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
-        self.assertTrue(should_skip_job_fetch(run, {(10, 1)}, {}))
-
-    def test_fetches_exported_failure(self):
+    def test_skips_exported_attempt(self):
         run = {"id": 10, "run_attempt": 1, "conclusion": "failure"}
-        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {}))
+        self.assertTrue(should_skip_job_fetch(run, {(10, 1)}, {}))
 
     def test_fetches_when_queued_for_retry(self):
         run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
@@ -548,6 +544,10 @@ class SkipJobFetchTest(unittest.TestCase):
     def test_fetches_when_not_exported(self):
         run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
         self.assertFalse(should_skip_job_fetch(run, set(), {}))
+
+    def test_fetches_new_attempt(self):
+        run = {"id": 10, "run_attempt": 2, "conclusion": "success"}
+        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {}))
 
 
 class CollectRowsFailureTest(unittest.TestCase):

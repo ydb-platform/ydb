@@ -227,6 +227,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             || kind == NSchemeCache::TSchemeCacheNavigate::KindExtSubdomain;
     }
 
+    static bool IsDatabaseRoot(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+        return entry.DomainInfo && entry.DomainDescription;
+    }
+
     IEventBase* MakeRequest() override {
         const auto& request = *this->GetProtoRequest();
 
@@ -479,7 +483,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         if (Stage == EStage::ResolvePaths) {
             const auto& root = request->ResultSet.front();
-            UserHasDbManagementAccess = this->UserToken && root.SecurityObject
+            UserHasDbManagementAccess = this->UserToken && IsDatabaseRoot(root) && root.SecurityObject
                 && root.SecurityObject->CheckAccess(NACLib::GenericManage, *this->UserToken);
             // All explicitly specified items must be supported in export
             for (size_t i = 2; i < request->ResultSet.size(); ++i) {

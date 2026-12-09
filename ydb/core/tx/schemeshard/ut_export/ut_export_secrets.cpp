@@ -145,7 +145,9 @@ public:
     }
 
     template <typename TRequest>
-    Ydb::Operations::Operation Call(TRequest request, const TString& sid, const TVector<TString>& groups) {
+    Ydb::Operations::Operation Call(
+        TRequest request, const TString& sid, const TVector<TString>& groups, const TString& database
+    ) {
         using TResponse = std::conditional_t<std::is_same_v<TRequest, Ydb::Export::ExportToFsRequest>,
             Ydb::Export::ExportToFsResponse, Ydb::Export::ExportToS3Response>;
         using TRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<TRequest, TResponse>;
@@ -159,7 +161,7 @@ public:
             ++CreateRequests;
         });
         auto future = NKikimr::NRpcService::DoLocalRpc<TRpc>(
-            std::move(request), "/MyRoot", serializedToken, Runtime.GetActorSystem(0));
+            std::move(request), database, serializedToken, Runtime.GetActorSystem(0));
         Runtime.WaitFor("secret export RPC", [&] { return future.HasValue() || future.HasException(); });
         return future.GetValueSync().operation();
     }
@@ -248,7 +250,7 @@ void CheckBackupContainsSecret(const bool encrypted, const bool inheritPermissio
     UNIT_ASSERT(expected);
 
     auto exportRequest = t.BuildExportRequest<IsFs>(/* noSecrets */ false, encrypted, sourcePath);
-    const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+    const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
     UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
     t.Wait();
 
@@ -268,7 +270,7 @@ void CheckBackupContainsSecret(const bool encrypted, const bool inheritPermissio
 }
 
 void CheckExportUnauthorized(TSecretExportEnv& t, Ydb::Export::ExportToS3Request request) {
-    const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {});
+    const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {}, "/MyRoot");
     UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::UNAUTHORIZED, operation.ShortDebugString());
     UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 0);
 }
@@ -280,7 +282,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
         TSecretExportEnv t;
         t.Runtime.GetAppData().FeatureFlags.SetEnablePermissionsExport(false);
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 1);
     }
@@ -298,7 +300,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
         TestAlterSecret(t.Runtime, ++t.TxId, "/MyRoot", R"(Name: "secret" Value: "")");
         t.Env->TestWaitNotification(t.Runtime, t.TxId);
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
         CheckSecretDescription(t.Files<false>().at("/backup/secret/secret.pb"), "");
@@ -314,7 +316,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
 
             t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
             auto request = t.BuildExportRequest<IsFs>(noSecrets, /* encrypted */ false, "/MyRoot");
-            const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {});
+            const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
             UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
             t.Wait();
             bool found = false;
@@ -329,7 +331,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
         TSecretExportEnv t;
         t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
         auto request = t.BuildExportRequest<IsFs>(SecretsEnabled, /* encrypted */ false, "/MyRoot");
-        const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_VALUES_EQUAL(operation.issues_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), "Nothing to export");
@@ -344,7 +346,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
         t.Runtime.GetAppData().FeatureFlags.SetEnablePermissionsExport(false);
         t.GrantExportAccess(EXPORTER_SID);
         auto request = t.BuildExportRequest<IsFs>(SecretsEnabled, /* encrypted */ false, "/MyRoot");
-        const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
         t.Wait();
         for (const auto& [path, _] : t.Files<IsFs>()) {
@@ -359,7 +361,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
         t.GrantExportAccess(EXPORTER_SID);
         auto request = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot");
         request.mutable_settings()->add_exclude_regexps("secret");
-        const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
         t.Wait();
     }
@@ -379,7 +381,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
         t.Env->TestWaitNotification(t.Runtime, t.TxId);
         t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/source");
-        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
         t.Wait();
         for (const auto& [path, _] : t.Files<false>()) {
@@ -409,7 +411,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         UNIT_ASSERT(!security.CheckAccess(NACLib::GenericManage, owner));
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
     }
 
@@ -419,7 +421,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         t.GrantOnRoot(EXPORTER_SID, NACLib::GenericManage);
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
     }
 
@@ -429,7 +431,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         t.GrantOnRoot("backup-group", NACLib::GenericManage);
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, {"backup-group"}).status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, {"backup-group"}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
     }
 
@@ -466,6 +468,23 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
     }
 
+    Y_UNIT_TEST(DirectoryUsedAsDatabaseDoesNotGrantAccessToSecret) {
+        TSecretExportEnv t;
+        TestMkDir(t.Runtime, ++t.TxId, "/MyRoot", "directory");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        GrantPathAccess(t, "directory", NACLib::GenericFull);
+        TestCreateSecret(t.Runtime, ++t.TxId, "/MyRoot/directory",
+            R"(Name: "secret" Value: "test-value" InheritPermissions: false)");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+
+        auto request = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/directory/secret");
+        const auto operation = t.Call(std::move(request), EXPORTER_SID, /* groups */ {}, "/MyRoot/directory");
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::UNAUTHORIZED, operation.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(operation.issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(operation.issues(0).message(), "requires ownership");
+        UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 0);
+    }
+
     Y_UNIT_TEST(MustOwnEverySelectedSecret) {
         TSecretExportEnv t;
         t.GrantExportAccess(EXPORTER_SID);
@@ -481,7 +500,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
     Y_UNIT_TEST(SecretExportSucceedsWithoutUserToken) {
         TSecretExportEnv t;
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        const auto operation = t.Call(std::move(exportRequest), /* sid */ "", /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), /* sid */ "", /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
         t.Wait();
         CheckSecretDescription(t.Files<false>().at("/backup/secret/secret.pb"), SECRET_VALUE);
@@ -492,7 +511,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAudit) {
     Y_UNIT_TEST(SecretValueIsNotLoggedOrPersisted) {
         TSecretExportEnv t;
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot").status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
         UNIT_ASSERT(!t.LogLines.empty());
         for (const auto& line : t.LogLines) {
@@ -526,7 +545,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAudit) {
             }
         });
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
         UNIT_ASSERT(valueUploadSeen);
@@ -549,7 +568,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAudit) {
             ev.Reset();
         });
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
+        const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
         t.Env->TestWaitNotification(t.Runtime, t.ExportId);
         TestGetExport(t.Runtime, t.ExportId, "/MyRoot", Ydb::StatusIds::CANCELLED);

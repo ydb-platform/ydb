@@ -25,4 +25,19 @@ TString QuoteYqlIdentifier(TStringBuf name) {
     return result;
 }
 
+std::optional<TString> UnquoteYqlIdentifier(TStringBuf quoted) {
+    if (!quoted.SkipPrefix("`") || !quoted.EndsWith('`')) {
+        return std::nullopt;
+    }
+
+    TString name;
+    TStringOutput out(name);
+    size_t consumed = 0;
+    if (NYql::UnescapeArbitraryAtom(quoted, '`', &out, &consumed) != NYql::EUnescapeResult::OK || consumed != quoted.size()) {
+        return std::nullopt;
+    }
+
+    return name;
+}
+
 }   // namespace NKikimr

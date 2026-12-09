@@ -308,6 +308,44 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
 }
 
 Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
+    Y_UNIT_TEST_TWIN(SecretSelectionDependsOnS3ExportFormat, Parquet) {
+        TSecretExportEnv t;
+        TestCreateTable(t.Runtime, ++t.TxId, "/MyRoot", R"(
+            Name: "table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        UpdateRow(t.Runtime, "table", 1, "value");
+
+        auto request = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot");
+        if constexpr (Parquet) {
+            t.Runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+            request.mutable_settings()->mutable_parquet();
+        } else {
+            request.mutable_settings()->mutable_ydb_dump();
+        }
+        const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
+        t.Wait();
+
+        const auto files = t.Files<false>();
+        UNIT_ASSERT(files.contains(Parquet ? "/backup/secret/table/data_00.parquet" : "/backup/secret/table/data_00.csv"));
+        UNIT_ASSERT_VALUES_EQUAL(files.contains("/backup/secret/secret/secret.pb"), !Parquet);
+    }
+
+    Y_UNIT_TEST(SchemeShardRejectsSecretInParquetExport) {
+        TSecretExportEnv t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
+        TestExport(t.Runtime, ++t.TxId, "/MyRoot", R"(
+            ExportToS3Settings {
+                parquet {}
+                items { source_path: "/MyRoot/secret" destination_prefix: "secret" }
+            }
+        )", OWNER_SID, /* peerName */ "", Ydb::StatusIds::BAD_REQUEST);
+    }
+
     Y_UNIT_TEST_QUAD(NoSecretsSelection, SecretsEnabled, IsFs) {
         for (const bool noSecrets : {false, true}) {
             TSecretExportEnv t;

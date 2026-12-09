@@ -260,18 +260,20 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
     Y_UNIT_TEST(LateRetrySuccessRespectsWaiterDeadlines) {
         TRetryTest t;
         auto oldest = t.Start({"/Root/s"});
-        t.Reply(0, NKikimrScheme::StatusNotAvailable);
-        t.Advance(3000);
+        t.Advance(5500); // The first send timed out and its retry is in flight.
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
 
         auto later = t.Start({"/Root/s"});
+        t.Reply(0, NKikimrScheme::StatusNotAvailable); // This stale error must not start the new waiter's budget.
+        t.Advance(3000);
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
-        t.Advance(7500);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
+        t.Advance(8000); // 11s since joining, but only 8s since the current send failed.
         UNIT_ASSERT(oldest.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT(!later.HasValue());
 
-        t.Reply(1, NKikimrScheme::StatusSuccess, "late");
+        t.Reply(2, NKikimrScheme::StatusSuccess, "late");
         t.Advance(1);
         UNIT_ASSERT(later.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(later.GetValue().SecretValues, (std::vector<TString>{"late"}));
@@ -293,7 +295,7 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
         t.Reply(2, NKikimrScheme::StatusNotAvailable);
         t.Reply(3, NKikimrScheme::StatusNotAvailable);
-        t.Advance(8500); // Only the oldest waiter's 10-second budget has expired.
+        t.Advance(10500); // The later waiter has spent over 10s in the queue without a retryable failure.
         UNIT_ASSERT(!oldest.HasValue() && !later.HasValue());
 
         auto publisher = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::NoRetries);
@@ -337,7 +339,9 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(newerRevision.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT(!late.HasValue() && !longPolicy.HasValue());
-        t.Advance(4500);
+        t.Advance(4500); // Over 10s since joining, but under 10s since the shared retry timed out.
+        UNIT_ASSERT(!late.HasValue());
+        t.Advance(1000);
         UNIT_ASSERT(late.HasValue() && !longPolicy.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(late.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
     }

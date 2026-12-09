@@ -105,26 +105,22 @@ private:
         ui64 RequestId;
         TRetryPolicy::IRetryState::TPtr RetryState;
         TMonotonic Deadline = TMonotonic::Max();
-
-        void StartRetries(ERetryPolicy policy, TMonotonic now);
     };
 
     struct TSchemeShardGroup {
         using TPtr = std::shared_ptr<TSchemeShardGroup>;
 
-        enum class EState { FirstRead, Backoff, RetryRead };
-
         TSecretRevision Revision;
         ERetryPolicy Policy;
         TString Database;
         TString Path;
-        // All waiters share the same retry budget duration, so deadlines follow the order of joining.
+        // Deadlines follow FIFO order. New waiters have no deadline until their first retryable failure.
         std::queue<TSchemeShardWaiter> Waiters;
         // Includes the current attempt (also during backoff) and sends still awaiting a reply.
         THashSet<ui64> AttemptIds;
         ui64 CurrentAttemptId = 0;
         TMonotonic ActionAt;
-        EState State = EState::FirstRead;
+        bool AwaitingReply = false;
     };
 
     struct TVersionedSecret {

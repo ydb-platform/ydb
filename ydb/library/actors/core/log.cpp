@@ -849,11 +849,6 @@ namespace NActors {
         return new TCompositeLogBackend(std::move(underlyingBackends));
     }
 
-    namespace {
-        Y_POD_THREAD(ui64) GuardId;
-
-    }
-
     [[noreturn]] void LogVerifyFailed(const char* condition, const TStringBuf& filename, ui64 lineNum,
         const NActors::NStructuredLog::TStructuredMessage& addMessage) {
         NActors::NStructuredLog::TStructuredMessage structuredMessage = NActors::NStructuredLog::TLogStack::GetTop();

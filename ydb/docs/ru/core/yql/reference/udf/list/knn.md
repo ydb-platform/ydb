@@ -110,7 +110,7 @@ Knn::FloatFromBinaryString(String{Flags:AutoMap})->List<Float>?
 
 ### Функция вызова удалённого эмбеддера {#applyremoteembedder}
 
-`ApplyRemoteEmbedder` вызывает удалённую модель для преобразования текста в векторы. Функция принимает один текст или пакет строк. 
+`ApplyRemoteEmbedder` вызывает удалённую модель для преобразования текста в векторы. Функция принимает один текст или пакет строк.
 Сервис должен поддерживать [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
 См. [примеры генерации векторов](#applyremoteembedder-examples).
 

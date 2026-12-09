@@ -57,7 +57,8 @@ TStatus RemoveThrowQuery(const TString& entry, TTableClient& client, const TStri
         auto execSettings = TExecSchemeQuerySettings().UseClientTimeoutForOperation(settings.UseClientTimeoutForOperation_)
             .ClientTimeout(settings.ClientTimeout_).OperationTimeout(settings.OperationTimeout_).CancelAfter(settings.CancelAfter_)
             .Header(settings.Header_).ReportCostInfo(settings.ReportCostInfo_).RequestType(settings.RequestType_).TraceId(settings.TraceId_);
-        return session.ExecuteSchemeQuery("DROP " + entry + " `" + path + "`", execSettings).ExtractValueSync();
+        const auto query = TStringBuilder() << "DROP " << entry << ' ' << NKikimr::QuoteYqlIdentifier(path);
+        return session.ExecuteSchemeQuery(query, execSettings).ExtractValueSync();
     });
 }
 

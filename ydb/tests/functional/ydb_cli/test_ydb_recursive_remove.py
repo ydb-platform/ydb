@@ -83,16 +83,19 @@ class TestRecursiveRemove:
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
 
-    def test_view_with_backtick_in_name(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session):
+    @pytest.mark.parametrize(
+        "create_object", [create_view, create_external_data_source], ids=["view", "external_data_source"],
+    )
+    def test_backtick_in_name(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session, create_object):
         scheme = ydb_client(ydb_database).scheme_client
         with ydb_client_session(ydb_database).checkout() as session:
-            session.execute_scheme("CREATE VIEW `views/quoted``name` WITH security_invoker = TRUE AS SELECT 42;")
-        assert [child.name for child in scheme.list_directory(f"{ydb_database}/views").children] == ["quoted`name"]
+            create_object(session, "objects/quoted``name")
+        assert [child.name for child in scheme.list_directory(f"{ydb_database}/objects").children] == ["quoted`name"]
 
         execute_ydb_cli_command(
-            ydb_cluster.nodes[1], ydb_database, ["scheme", "rmdir", "--recursive", "--force", "views"]
+            ydb_cluster.nodes[1], ydb_database, ["scheme", "rmdir", "--recursive", "--force", "objects"]
         )
-        assert "views" not in [child.name for child in scheme.list_directory(ydb_database).children]
+        assert "objects" not in [child.name for child in scheme.list_directory(ydb_database).children]
 
     @pytest.mark.parametrize(
         "path,volume", [(".", "volume"), ("volumes", "volumes/nested/volume")],

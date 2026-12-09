@@ -400,35 +400,45 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
 }
 
 Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
-    Y_UNIT_TEST(SecretOwnerNeedsNoFullDatabaseAccess) {
+    Y_UNIT_TEST(SecretOwnerNeedsNoDatabaseManagementAccess) {
         TSecretExportEnv t;
         const auto root = DescribePath(t.Runtime, "/MyRoot").GetPathDescription().GetSelf();
         NACLib::TSecurityObject security(root.GetOwner(), true);
         UNIT_ASSERT(security.MutableACL()->ParseFromString(root.GetEffectiveACL()));
         const NACLib::TUserToken owner(OWNER_SID, {});
-        UNIT_ASSERT(!security.CheckAccess(NACLib::GenericFull, owner));
+        UNIT_ASSERT(!security.CheckAccess(NACLib::GenericManage, owner));
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
     }
 
-    Y_UNIT_TEST(FullDatabaseAccessAllowsExport) {
+    Y_UNIT_TEST(DatabaseManagementAccessAllowsExport) {
         TSecretExportEnv t;
-        t.GrantOnRoot(EXPORTER_SID, NACLib::GenericFull);
+        t.GrantExportAccess(EXPORTER_SID);
+        t.GrantOnRoot(EXPORTER_SID, NACLib::GenericManage);
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
     }
 
-    Y_UNIT_TEST(GroupFullDatabaseAccessAllowsExport) {
+    Y_UNIT_TEST(GroupDatabaseManagementAccessAllowsExport) {
         TSecretExportEnv t;
-        t.GrantOnRoot("backup-group", NACLib::GenericFull);
+        t.GrantExportAccess(EXPORTER_SID);
+        t.GrantOnRoot("backup-group", NACLib::GenericManage);
 
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, {"backup-group"}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
+    }
+
+    Y_UNIT_TEST_TWIN(OneDatabaseManagementPermissionDoesNotAllowExport, GrantCreate) {
+        TSecretExportEnv t;
+        t.GrantExportAccess(EXPORTER_SID);
+        t.GrantOnRoot(EXPORTER_SID, GrantCreate ? NACLib::CreateDatabase : NACLib::DropDatabase);
+
+        CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
     }
 
     Y_UNIT_TEST(SelectRowDoesNotAllowExport) {

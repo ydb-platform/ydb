@@ -381,11 +381,11 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 continue;
             }
             if (!this->UserToken || !entry.SecurityObject
-                || (!UserHasFullDbAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
+                || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
             ) {
                 this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
                     TStringBuilder() << "Exporting secret " << CanonizePath(entry.Path)
-                        << " requires ownership or FULL access to the database root");
+                        << " requires ownership or both ydb.database.create and ydb.database.drop on the database root");
                 return false;
             }
         }
@@ -471,8 +471,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         if (Stage == EStage::ResolvePaths) {
             const auto& root = request->ResultSet.front();
-            UserHasFullDbAccess = this->UserToken && root.SecurityObject
-                && root.SecurityObject->CheckAccess(NACLib::GenericFull, *this->UserToken);
+            UserHasDbManagementAccess = this->UserToken && root.SecurityObject
+                && root.SecurityObject->CheckAccess(NACLib::GenericManage, *this->UserToken);
             // All explicitly specified items must be supported in export
             for (size_t i = 2; i < request->ResultSet.size(); ++i) {
                 const NSchemeCache::TSchemeCacheNavigate::TEntry& entry = request->ResultSet[i];
@@ -788,8 +788,7 @@ private:
     THashMap<TString, TExportItemInfo> ExportItems;
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
-    // Secret export requires ownership of each secret or FULL access to the database root.
-    bool UserHasFullDbAccess = false;
+    bool UserHasDbManagementAccess = false;
 }; // TExportRPC
 
 class TExportToYtRPC: public TExportRPC<TExportToYtRPC, TEvExportToYtRequest> {

@@ -114,6 +114,9 @@ ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeA
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/stress test_stress.py.TestStress.test_log[mixed_prestable-27-1-1_and_stable-26-4-1-row]
+ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-column-date64]
+ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-column]
+ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-row]
 ydb/tests/compatibility/topics py3test.[test_topic.py */*] chunk
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]

@@ -972,12 +972,12 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(RunList(),
             "Cluster mode: non-bridged\n"
             "Bridge configuration: present on 2 nodes\n"
-            "Bridge configuration: status unavailable on 1 static nodes\n");
+            "Unreported static nodes: 1\n");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "--detailed"}),
             "Cluster mode: non-bridged\n"
             "Bridge configuration: present on 2 nodes\n"
             "Node IDs with bridge configuration: 3, 5\n"
-            "Bridge configuration: status unavailable on 1 static nodes\n"
+            "Unreported static nodes: 1\n"
             "Unreported static node IDs: 7\n");
 
         NJson::TJsonValue json;
@@ -1011,9 +1011,14 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
     Y_UNIT_TEST_F(OrdinaryPileListShowsIncompleteReport, TBridgeCliFixture) {
         auto& status = PrepareUnbridgedStatus();
         status.add_unreported_static_node_ids(7);
+        status.add_unreported_static_node_ids(9);
         UNIT_ASSERT_VALUES_EQUAL(RunList(),
-            "Cluster mode: non-bridged\n"
-            "Bridge configuration: status unavailable on 1 static nodes\n");
+            "Bridge configuration status incomplete\n"
+            "Unreported static nodes: 2\n");
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "-A"}),
+            "Bridge configuration status incomplete\n"
+            "Unreported static nodes: 2\n"
+            "Unreported static node IDs: 7, 9\n");
 
         status.clear_unreported_static_node_ids();
         UNIT_ASSERT_VALUES_EQUAL(RunList(), "Cluster mode: non-bridged\n");
@@ -1044,12 +1049,17 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 1);
 
+        status.clear_bridge_config_node_ids();
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"piles"}),
+            "Bridge configuration status incomplete\n"
+            "Unreported static nodes: 1\n");
+
         status.Clear();
         status.set_complete(true);
         UNIT_ASSERT_VALUES_EQUAL(RunList({"piles"}), "Cluster mode: non-bridged\n");
-        UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(service.UnbridgedStatusRequests.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(service.UnbridgedStatusRequests.load(), 3);
         UNIT_ASSERT_VALUES_EQUAL(service.Summary.Calls.load(), 0);
     }
 

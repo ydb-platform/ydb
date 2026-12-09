@@ -536,7 +536,11 @@ namespace NYdb::NConsoleClient {
                 return;
             }
 
-            Cout << "Cluster mode: non-bridged" << Endl;
+            if (bridgeNodes.empty() && !unreportedNodes.empty()) {
+                Cout << "Bridge configuration status incomplete" << Endl;
+            } else {
+                Cout << "Cluster mode: non-bridged" << Endl;
+            }
             if (!bridgeNodes.empty()) {
                 Cout << "Bridge configuration: present on " << bridgeNodes.size() << " nodes" << Endl;
                 if (allColumns) {
@@ -544,7 +548,7 @@ namespace NYdb::NConsoleClient {
                 }
             }
             if (!unreportedNodes.empty()) {
-                Cout << "Bridge configuration: status unavailable on " << unreportedNodes.size() << " static nodes" << Endl;
+                Cout << "Unreported static nodes: " << unreportedNodes.size() << Endl;
                 if (allColumns) {
                     Cout << "Unreported static node IDs: " << MakeRangeJoiner(", ", unreportedNodes) << Endl;
                 }

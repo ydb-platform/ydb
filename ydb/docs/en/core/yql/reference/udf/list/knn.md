@@ -116,11 +116,9 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 #### Scalar signature {#applyremoteembedder-scalar}
 
-`Text` is the input text as a `String`.
-
 ```text
 Knn::ApplyRemoteEmbedder(
-    Text: String, Model: String, BaseUrl: String, AuthSecretName: String,
+    Text: String, Model: String, BaseUrl: String, SecretPath: String,
     MaxRetries: Uint32?, Timeout: Uint32?
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
@@ -130,7 +128,7 @@ Knn::ApplyRemoteEmbedder(
 ```text
 Knn::ApplyRemoteEmbedder(
     InputStream: Stream<Struct<Text: String, PassThrough: T>>,
-    Model: String, BaseUrl: String, AuthSecretName: String,
+    Model: String, BaseUrl: String, SecretPath: String,
     BatchSize: Uint32?, MaxTokensPerSecond: Uint32?, MaxRetries: Uint32?, Timeout: Uint32?
 ) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
 ```
@@ -139,9 +137,10 @@ Knn::ApplyRemoteEmbedder(
 
 | Argument | Default | Effect |
 | --- | --- | --- |
+| `Text` | Required | Text the function sends to the model. |
 | `Model` | Required | ID of a model supported by the service. |
 | `BaseUrl` | Required | Absolute HTTPS URL reachable from the database nodes. It can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. |
-| `AuthSecretName` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access). |
+| `SecretPath` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access). |
 | `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
 | `Timeout` | `60` | Timeout in seconds for each HTTP attempt. Must be greater than zero. All attempts and waits for one text or one batch share a limit of `2 × Timeout` seconds. For example, with `Timeout = 30`, one attempt can take up to 30 seconds, and all attempts and waits can take up to 60 seconds in total. |
 
@@ -151,7 +150,6 @@ Each row in `InputStream` must contain exactly two fields.
 
 | Field | Type | Effect |
 | --- | --- | --- |
-| `Text` | `String` | Text the function sends to the model. |
 | `PassThrough` | Any type `T` | Metadata stored alongside the text embedding. It typically includes a key used to join the embedding results with the source text table. |
 
 | Argument | Default | Effect |
@@ -189,7 +187,7 @@ The YQL query fails in the following cases.
 | Cause | Condition |
 | --- | --- |
 | Invalid arguments | For example, `Timeout` is zero. |
-| Unavailable secret | The function cannot retrieve the secret specified by `AuthSecretName`. |
+| Unavailable secret | The function cannot retrieve the secret specified by `SecretPath`. |
 | Text size limit | The input text exceeds 1 MiB in a scalar call. |
 | Row size limit | An input row batch exceeds the size limit in bytes. |
 | Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |

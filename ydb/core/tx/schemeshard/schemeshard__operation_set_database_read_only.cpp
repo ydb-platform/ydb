@@ -5,6 +5,8 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/deque.h>
+#include <util/generic/list.h>
 
 namespace NKikimr::NSchemeShard {
 namespace {
@@ -20,9 +22,62 @@ void PersistMode(TOperationContext& context, const TPathId& pathId) {
 class TReadOnlyState : public TSubOperationState {
     const TOperationId Id;
     bool Initialized = false;
-    size_t ApplyCursor = 0;
     TInstant NextRetry;
-    THashSet<TShardIdx> ApplyRequests;
+    struct TParticipant {
+        size_t ShardPosition;
+        TList<ui64>::iterator PendingPosition;
+    };
+    TList<ui64> PendingShards;
+    THashMap<ui64, TParticipant> Participants;
+    TDeque<ui64> PrepareQueue;
+    THashSet<ui64> StatusRequests;
+
+    void InitializeParticipants(TOperationContext& context) {
+        if (Initialized) {
+            return;
+        }
+        auto& tx = *context.SS->FindTx(Id);
+        Participants.reserve(tx.Shards.size());
+        tx.ClearShardsInProgress();
+        // Rebuild once per stage (also after recovery). Durable shard states
+        // remain authoritative; ACKs and window refills never scan the vector.
+        for (size_t pos = 0; pos < tx.Shards.size(); ++pos) {
+            const auto& shard = tx.Shards[pos];
+            const ui64 tablet = ui64(context.SS->ShardInfos.at(shard.Idx).TabletID);
+            auto pending = PendingShards.end();
+            if (tx.State == TTxState::ConfigureParts ? shard.Operation == TTxState::ConfigureParts
+                                                    : shard.Operation != TTxState::Done) {
+                pending = PendingShards.insert(PendingShards.end(), tablet);
+                if (tx.State == TTxState::ConfigureParts) {
+                    PrepareQueue.push_back(tablet);
+                } else if (tx.State == TTxState::ProposedWaitParts) {
+                    tx.ShardsInProgress.insert(shard.Idx);
+                }
+            }
+            Participants.emplace(tablet, TParticipant{pos, pending});
+        }
+        Initialized = true;
+    }
+
+    void FillStatusWindow(TOperationContext& context) {
+        const auto& tx = *context.SS->FindTx(Id);
+        for (const auto tablet : StatusRequests) {
+            const auto idx = tx.Shards[Participants.at(tablet).ShardPosition].Idx;
+            context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), idx);
+            if (tx.State == TTxState::Aborting) {
+                context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), TPipeMessageId(0, idx.GetLocalId()));
+            }
+        }
+        StatusRequests.clear();
+        // Rotate only live participants. A dead tablet cannot starve the rest,
+        // and completed participants cost nothing on subsequent retries.
+        const auto count = Min(PendingShards.size(), PrepareWindow);
+        for (size_t i = 0; i < count; ++i) {
+            const auto tablet = PendingShards.front();
+            PendingShards.splice(PendingShards.end(), PendingShards, PendingShards.begin());
+            StatusRequests.insert(tablet);
+        }
+    }
 
     void Retry(TOperationContext& context) {
         if (context.Ctx.Now() < NextRetry) {
@@ -41,28 +96,37 @@ class TReadOnlyState : public TSubOperationState {
     }
 
     void Acknowledge(ui64 tablet, TTxState::ETxState next, TOperationContext& context) {
+        InitializeParticipants(context);
+        const auto participant = Participants.find(tablet);
+        if (participant == Participants.end()) {
+            return;
+        }
         auto& tx = *context.SS->FindTx(Id);
-        for (auto& shard : tx.Shards) {
-            if (ui64(context.SS->ShardInfos.at(shard.Idx).TabletID) == tablet) {
-                if (shard.Operation < next) {
-                    shard.Operation = next;
-                    NIceDb::TNiceDb db(context.GetDB());
-                    context.SS->PersistUpdateTxShard(db, Id, shard.Idx, next);
-                }
-                tx.ShardsInProgress.erase(shard.Idx);
-                ApplyRequests.erase(shard.Idx);
-                context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), shard.Idx);
-                if (next != TTxState::Done || tx.State == TTxState::Aborting
-                    || (tx.State == TTxState::ProposedWaitParts && Initialized && tx.ShardsInProgress.empty()))
-                {
-                    context.OnComplete.ActivateTx(Id);
-                } else {
-                    // Applying produces unsolicited ACKs from every tablet.
-                    // Do not refill an entire status window on every ACK.
-                    Retry(context);
-                }
-                return;
-            }
+        auto& shard = tx.Shards[participant->second.ShardPosition];
+        if (shard.Operation >= next) {
+            return; // A duplicate must not refill the window or alter its queue.
+        }
+        shard.Operation = next;
+        NIceDb::TNiceDb db(context.GetDB());
+        context.SS->PersistUpdateTxShard(db, Id, shard.Idx, next);
+        if (participant->second.PendingPosition != PendingShards.end()) {
+            PendingShards.erase(participant->second.PendingPosition);
+            participant->second.PendingPosition = PendingShards.end();
+        }
+        tx.ShardsInProgress.erase(shard.Idx);
+        StatusRequests.erase(tablet);
+        context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), shard.Idx);
+        if (tx.State == TTxState::Aborting) {
+            context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), TPipeMessageId(0, shard.Idx.GetLocalId()));
+        }
+        if (next != TTxState::Done || PendingShards.empty()
+            || (tx.State == TTxState::Aborting && StatusRequests.empty()))
+        {
+            context.OnComplete.ActivateTx(Id);
+        } else {
+            // Applying produces unsolicited ACKs from every tablet.
+            // Do not refill an entire status window on every ACK.
+            Retry(context);
         }
     }
 
@@ -71,15 +135,21 @@ class TReadOnlyState : public TSubOperationState {
         if (tx.State != TTxState::ConfigureParts) {
             return false;
         }
+        InitializeParticipants(context);
+        const auto participant = Participants.find(tablet);
+        if (participant == Participants.end()) {
+            return false;
+        }
+        const auto& shard = tx.Shards[participant->second.ShardPosition];
+        if (shard.Operation != TTxState::ConfigureParts) {
+            return false;
+        }
         auto& mode = context.SS->DatabaseReadOnlyStates.at(tx.TargetPathId);
         mode.SetIssue(TStringBuilder() << "Participant " << tablet << " rejected READ_ONLY prepare: " << issue.substr(0, 2048));
         if (transient) {
-            for (const auto& shard : tx.Shards) {
-                if (ui64(context.SS->ShardInfos.at(shard.Idx).TabletID) == tablet) {
-                    tx.ShardsInProgress.erase(shard.Idx);
-                    context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), shard.Idx);
-                    break;
-                }
+            if (tx.ShardsInProgress.erase(shard.Idx)) {
+                PrepareQueue.push_back(tablet);
+                context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(tablet), shard.Idx);
             }
             Retry(context);
             return false;
@@ -159,15 +229,19 @@ public:
     bool ProgressState(TOperationContext& context) override {
         auto& tx = *context.SS->FindTx(Id);
         auto& mode = context.SS->DatabaseReadOnlyStates.at(tx.TargetPathId);
+        if (tx.State != TTxState::Waiting) {
+            InitializeParticipants(context);
+        }
         if (tx.State != TTxState::WaitReadOnlyDrain) {
             TStringBuilder issue;
             issue << TTxState::StateName(tx.State) << ": " << tx.Shards.size() << " participants";
             size_t shown = 0;
-            for (const auto& shard : tx.Shards) {
-                if (shard.Operation != TTxState::Done && shown++ < 8) {
-                    issue << "; tablet " << context.SS->ShardInfos.at(shard.Idx).TabletID
-                        << " stage " << TTxState::StateName(shard.Operation);
+            for (const auto tablet : PendingShards) {
+                if (shown++ == 8) {
+                    break;
                 }
+                const auto& shard = tx.Shards[Participants.at(tablet).ShardPosition];
+                issue << "; tablet " << tablet << " stage " << TTxState::StateName(shard.Operation);
             }
             if (mode.GetIssue()) {
                 issue << "; " << mode.GetIssue();
@@ -274,17 +348,9 @@ public:
             return Change(TTxState::ConfigureParts, context);
         }
         if (tx.State == TTxState::Aborting) {
-            bool pending = false;
-            size_t sent = 0;
-            for (const auto& shard : tx.Shards) {
-                if (shard.Operation == TTxState::Done) {
-                    continue;
-                }
-                pending = true;
-                if (++sent > PrepareWindow) {
-                    break;
-                }
-                const auto tablet = context.SS->ShardInfos.at(shard.Idx).TabletID;
+            FillStatusWindow(context);
+            for (const auto tablet : StatusRequests) {
+                const auto& shard = tx.Shards[Participants.at(tablet).ShardPosition];
                 auto cancel = MakeHolder<TEvDataShard::TEvCancelTransactionProposal>(ui64(Id.GetTxId()));
                 cancel->Record.SetDatabaseReadOnlyVersion(mode.GetVersion());
                 cancel->Record.SetSchemeShardId(context.SS->TabletID());
@@ -292,38 +358,31 @@ public:
                 cancel->Record.SetDomainLocalPathId(tx.TargetPathId.LocalPathId);
                 cancel->Record.SetDatabasePath(TPath::Init(tx.TargetPathId, context.SS).PathString());
                 const TPipeMessageId cancelCookie(0, shard.Idx.GetLocalId());
-                context.OnComplete.BindMsgToPipe(Id, tablet, cancelCookie, cancel.Release());
+                context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), cancelCookie, cancel.Release());
                 auto attach = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
                 attach->Record.SetTxId(ui64(Id.GetTxId()));
                 attach->Record.SetTabletId(ui64(tablet));
                 attach->Record.SetDatabaseReadOnlyVersion(mode.GetVersion());
-                context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, attach.Release());
-                context.OnComplete.RouteByTablet(Id, tablet);
+                context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), shard.Idx, attach.Release());
+                context.OnComplete.RouteByTablet(Id, TTabletId(tablet));
             }
-            if (!pending) {
+            if (PendingShards.empty()) {
                 return Finish(context, mode.GetStatus(), mode.GetIssue());
             }
             Retry(context);
             return false;
         }
         if (tx.State == TTxState::ConfigureParts) {
-            if (!Initialized) {
-                tx.ClearShardsInProgress();
-                Initialized = true;
-            }
-            bool pending = false;
-            for (const auto& shard : tx.Shards) {
+            while (!PrepareQueue.empty() && tx.ShardsInProgress.size() < PrepareWindow) {
+                const auto tablet = PrepareQueue.front();
+                PrepareQueue.pop_front();
+                const auto& shard = tx.Shards[Participants.at(tablet).ShardPosition];
                 if (shard.Operation != TTxState::ConfigureParts) {
-                    continue;
-                }
-                pending = true;
-                if (tx.ShardsInProgress.size() == PrepareWindow) {
-                    break;
+                    continue; // A late PREPARED can overtake a queued retry.
                 }
                 if (!tx.ShardsInProgress.insert(shard.Idx).second) {
                     continue;
                 }
-                const auto tablet = context.SS->ShardInfos.at(shard.Idx).TabletID;
                 if (shard.TabletType == ETabletType::DataShard) {
                     NKikimrTxDataShard::TFlatSchemeTransaction proposal;
                     const auto seqNo = context.SS->StartRound(tx);
@@ -336,7 +395,7 @@ public:
                     body.SetStage(mode.GetReadOnly() ? NKikimrTxDataShard::TDatabaseReadOnlyState::FENCE_WRITES
                         : NKikimrTxDataShard::TDatabaseReadOnlyState::OPEN);
                     auto event = context.SS->MakeDataShardProposal(tx.TargetPathId, Id, proposal.SerializeAsString(), context.Ctx);
-                    context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, event.Release());
+                    context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), shard.Idx, event.Release());
                 } else {
                     auto event = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
                     event->MutableRecord()->SetTxId(ui64(Id.GetTxId()));
@@ -351,10 +410,10 @@ public:
                     body.SetCdcTopic(parent.IsCdcStream());
                     body.SetAsyncReplication(parent.IsCdcStream()
                         && parent.Base()->UserAttrs->Attrs.contains("__async_replication"));
-                    context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, event.Release());
+                    context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), shard.Idx, event.Release());
                 }
             }
-            return pending ? false : Change(TTxState::Propose, context);
+            return PendingShards.empty() ? Change(TTxState::Propose, context) : false;
         }
         if (tx.State == TTxState::Propose) {
             TSet<TTabletId> tablets;
@@ -369,31 +428,10 @@ public:
             return false;
         }
         if (tx.State == TTxState::ProposedWaitParts) {
-            if (!Initialized) {
-                tx.ClearShardsInProgress();
-                for (const auto& shard : tx.Shards) {
-                    if (shard.Operation != TTxState::Done) {
-                        tx.ShardsInProgress.insert(shard.Idx);
-                    }
-                }
-                Initialized = true;
-            }
-            // Forget unanswered status requests before rotating the window.
-            // A permanently unavailable tablet must not starve other tablets.
-            for (auto idx : ApplyRequests) {
-                context.OnComplete.UnbindMsgFromPipe(Id, context.SS->ShardInfos.at(idx).TabletID, idx);
-            }
-            ApplyRequests.clear();
-            const bool pending = AnyOf(tx.Shards, [](const auto& shard) { return shard.Operation != TTxState::Done; });
-            size_t examined = 0;
-            while (examined++ < tx.Shards.size() && ApplyRequests.size() < PrepareWindow) {
-                const auto& shard = tx.Shards[ApplyCursor++ % tx.Shards.size()];
-                if (shard.Operation == TTxState::Done) {
-                    continue;
-                }
-                ApplyRequests.insert(shard.Idx);
-                const auto tablet = context.SS->ShardInfos.at(shard.Idx).TabletID;
-                context.OnComplete.RouteByTablet(Id, tablet);
+            FillStatusWindow(context);
+            for (const auto tablet : StatusRequests) {
+                const auto& shard = tx.Shards[Participants.at(tablet).ShardPosition];
+                context.OnComplete.RouteByTablet(Id, TTabletId(tablet));
                 if (shard.TabletType == ETabletType::PersQueue) {
                     auto request = MakeHolder<TEvPersQueue::TEvDatabaseReadOnly>();
                     request->Record.SetVersion(mode.GetVersion());
@@ -402,16 +440,16 @@ public:
                     request->Record.SetDomainPathId(tx.TargetPathId.LocalPathId);
                     request->Record.SetDatabasePath(TPath::Init(tx.TargetPathId, context.SS).PathString());
                     request->Record.SetModeTxId(ui64(Id.GetTxId()));
-                    context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, request.Release());
+                    context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), shard.Idx, request.Release());
                 } else {
                     auto attach = MakeHolder<TEvDataShard::TEvProposeTransactionAttach>();
                     attach->Record.SetTxId(ui64(Id.GetTxId()));
                     attach->Record.SetTabletId(ui64(tablet));
                     attach->Record.SetDatabaseReadOnlyVersion(mode.GetVersion());
-                    context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, attach.Release());
+                    context.OnComplete.BindMsgToPipe(Id, TTabletId(tablet), shard.Idx, attach.Release());
                 }
             }
-            if (pending) {
+            if (!PendingShards.empty()) {
                 Retry(context);
                 return false;
             }
@@ -521,12 +559,6 @@ public:
             && result.GetDatabaseReadOnlyCancelledVersion() >= mode.GetVersion())
         {
             Acknowledge(result.GetTabletId(), TTxState::Done, context);
-            for (const auto& shard : tx.Shards) {
-                if (ui64(context.SS->ShardInfos.at(shard.Idx).TabletID) == result.GetTabletId()) {
-                    context.OnComplete.UnbindMsgFromPipe(Id, TTabletId(result.GetTabletId()),
-                        TPipeMessageId(0, shard.Idx.GetLocalId()));
-                }
-            }
         } else {
             Retry(context); // Wait for SchemaChanged or a matching durable mode proof.
         }

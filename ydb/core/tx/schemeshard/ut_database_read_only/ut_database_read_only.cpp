@@ -2395,4 +2395,139 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Write("Table", true, 3);
     }
 
+    Y_UNIT_TEST_TWIN(PrepareQueueHandlesDuplicatesTemporaryRejectionAndRecovery, restart) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        bool rejected = false;
+        auto rejection = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            auto& record = event->Get()->Record;
+            if (!rejected && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                rejected = true;
+                record.SetStatus(NKikimrTxDataShard::TEvProposeTransactionResult::TRY_LATER);
+            }
+        });
+        constexpr ui64 duplicateCookie = 777;
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(env.Runtime, [](const auto& event) {
+            return event->Cookie != duplicateCookie
+                && event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("prepare window refilled after temporary rejection", [&] { return prepared.size() == 32; });
+        UNIT_ASSERT(rejected);
+        THashSet<ui64> acknowledged;
+        for (size_t i = 0; i < 8; ++i) {
+            // Return the newest ACK first, then replay it without consuming
+            // another window slot. The real ACK is unblocked exactly once.
+            std::swap(prepared.front(), prepared.back());
+            const auto& original = prepared.front();
+            auto duplicate = MakeHolder<TEvDataShard::TEvProposeTransactionResult>();
+            duplicate->Record.CopyFrom(original->Get()->Record);
+            const auto recipient = original->GetRecipientRewrite();
+            const auto sender = original->Sender;
+            UNIT_ASSERT(acknowledged.insert(duplicate->Record.GetOrigin()).second);
+            prepared.Unblock(1);
+            env.Runtime.Send(new IEventHandle(recipient, sender, duplicate.Release(), 0, duplicateCookie));
+            env.Runtime.WaitFor("one replacement for a duplicated ACK", [&] { return prepared.size() == 32; });
+            env.Runtime.SimulateSleep(TDuration::MilliSeconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 32);
+        }
+        if (restart) {
+            prepared.clear(); // Old replies address the previous SchemeShard actor.
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+            env.Runtime.WaitFor("pending prepare window restored", [&] { return prepared.size() == 32; });
+            for (const auto& event : prepared) {
+                UNIT_ASSERT_C(!acknowledged.contains(event->Get()->Record.GetOrigin()),
+                    "A durably prepared participant was proposed again after restart");
+            }
+        }
+        prepared.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(StatusWindowRotatesAndSkipsCompletedParticipants) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        const auto shards = env.Shards();
+        THashSet<ui64> polled;
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttach>([&](auto& event) {
+            if (event->Get()->Record.GetDatabaseReadOnlyVersion() == 1) {
+                polled.insert(event->Get()->Record.GetTabletId());
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> applied(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime);
+        env.CheckPending();
+        env.Runtime.WaitFor("mode applied on every participant", [&] { return applied.size() == shards.size(); });
+        env.Runtime.WaitFor("status window reaches participants beyond the unanswered first window", [&] {
+            return polled.size() == shards.size();
+        });
+        auto last = std::move(applied.back());
+        applied.pop_back();
+        const auto lastTablet = last->Get()->Record.GetOrigin();
+        applied.Stop().Unblock();
+        const auto schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+        auto* schemeShard = dynamic_cast<TSchemeShard*>(env.Runtime.FindActor(schemeShardActor));
+        UNIT_ASSERT(schemeShard);
+        env.Runtime.WaitFor("all but one participant acknowledged", [&] {
+            const auto* tx = schemeShard->FindTx(TOperationId(TTxId(env.ModeTxIds.at(1)), 0));
+            return tx && tx->ShardsInProgress.size() == 1;
+        });
+        polled.clear();
+        env.Runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(polled.size(), 1);
+        UNIT_ASSERT(polled.contains(lastTablet));
+        const auto pending = env.Request(1, true);
+        UNIT_ASSERT(!pending.GetReady());
+        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), ToString(lastTablet));
+        const auto diagnostic = pending.GetIssue();
+        const auto first = diagnostic.find("; tablet ");
+        UNIT_ASSERT(first != TString::npos);
+        UNIT_ASSERT_VALUES_EQUAL(diagnostic.find("; tablet ", first + 1), TString::npos);
+        proofs.Stop().Unblock();
+        env.Runtime.Send(last.Release());
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(CancellationWindowRotatesPastUnansweredParticipants) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        bool rejected = false;
+        auto rejection = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            auto& record = event->Get()->Record;
+            if (!rejected && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                rejected = true;
+                record.SetStatus(NKikimrTxDataShard::TEvProposeTransactionResult::ERROR);
+            }
+        });
+        THashSet<ui64> firstWindow;
+        THashSet<ui64> polled;
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttach>([&](auto& event) {
+            if (event->Get()->Record.GetDatabaseReadOnlyVersion() == 1) {
+                const auto tablet = event->Get()->Record.GetTabletId();
+                if (polled.size() < 32) {
+                    firstWindow.insert(tablet);
+                }
+                polled.insert(tablet);
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime, [&](const auto& event) {
+            return firstWindow.contains(event->Get()->Record.GetTabletId());
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("cancellation reaches participants beyond the blocked window", [&] {
+            return polled.size() == 40;
+        });
+        UNIT_ASSERT(rejected);
+        UNIT_ASSERT_VALUES_EQUAL(firstWindow.size(), 32);
+        UNIT_ASSERT(!env.Request(1, true).GetReady());
+        proofs.Stop().Unblock();
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        env.CheckSchemaAvailable();
+        rejection.Remove();
+        env.Wait(2, true);
+        env.Wait(3, false);
+    }
+
 }

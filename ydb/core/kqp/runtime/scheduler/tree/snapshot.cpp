@@ -523,7 +523,7 @@ TQueriesToResume TRoot::Update(const TRootPtr& previous) {
     UpdateBottomUp(TotalCpuLimit, period);
 
     // Only a finite effective limit tells us how much idle CPU is available.
-    CpuFairShare = GetCpuLimit() == Infinity() ? CpuMaxDemand.load() : GetCpuLimit();
+    CpuFairShare = GetCpuLimit() == Infinity() ? ui64(CpuMaxDemand) : GetCpuLimit();
 
     // Default pools use the node budget but do not compete for a named pool's share.
     const ui64 memoryLimit = Min<ui64>(GetMemoryLimit(), TotalMemoryLimit);

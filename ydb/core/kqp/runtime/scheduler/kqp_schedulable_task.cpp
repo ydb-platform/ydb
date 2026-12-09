@@ -59,7 +59,7 @@ bool TSchedulableTask::TryIncreaseUsage() {
         poolOrQuery = Query.get();
     }
 
-    ui64 newUsage = poolOrQuery->CpuUsage.load();
+    ui64 newUsage = poolOrQuery->CpuUsage;
 
     while (!increased && newUsage < fairShare) {
         increased = poolOrQuery->CpuUsage.compare_exchange_weak(newUsage, newUsage + 1);

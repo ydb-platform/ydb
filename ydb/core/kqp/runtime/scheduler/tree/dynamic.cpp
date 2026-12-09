@@ -60,18 +60,18 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     }
 
     // Update previous burst values and pass difference to new snapshot - to calculate adjusted satisfaction and actual demand
-    const auto burstUsage = CpuBurstUsage.load() + CpuBurstUsageResume.load() + ReadBurstUsage.load();
-    const auto burstThrottle = CpuBurstThrottle.load();
+    const ui64 burstUsage = CpuBurstUsage + CpuBurstUsageResume + ReadBurstUsage;
+    const ui64 burstThrottle = CpuBurstThrottle;
     newQuery->CpuBurstUsage = burstUsage - PrevCpuBurstUsage;
     newQuery->CpuBurstThrottle = burstThrottle - PrevCpuBurstThrottle;
     PrevCpuBurstUsage = burstUsage;
     PrevCpuBurstThrottle = burstThrottle;
 
-    newQuery->CpuUsage = CpuUsage.load();
-    newQuery->CpuThrottle = CpuThrottle.load();
+    newQuery->CpuUsage = CpuUsage;
+    newQuery->CpuThrottle = CpuThrottle;
 
-    newQuery->MemoryUsage = MemoryUsage.load();
-    newQuery->MemoryDemand = MemoryDemand.load();
+    newQuery->MemoryUsage = MemoryUsage;
+    newQuery->MemoryDemand = MemoryDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }
@@ -130,7 +130,7 @@ ui64 TQuery::GetCpuLimit() const {
 }
 
 ui64 TQuery::TakeCpuMaxDemand() {
-    const ui64 demand = CpuMaxDemand.load();
+    const ui64 demand = CpuMaxDemand;
     if (std::exchange(InitializeCpuDemand, false) && demand == 0) {
         const ui64 limit = GetCpuLimit();
         // An entirely unbounded policy has no finite headroom estimate; retain a one-slot start.
@@ -149,7 +149,7 @@ ui32 TQuery::ResumeTasks(ui32 count) {
         return 0;
     }
     const auto snapshot = GetSnapshot();
-    const auto usage = CpuUsage.load();
+    const ui64 usage = CpuUsage;
     if (!snapshot || usage >= snapshot->CpuFairShare) {
         return 0;
     }
@@ -264,8 +264,8 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         }
     }
 
-    newPool->MemoryUsage = MemoryUsage.load();
-    newPool->LocalMemoryDemand = MemoryDemand.load();
+    newPool->MemoryUsage = MemoryUsage;
+    newPool->LocalMemoryDemand = MemoryDemand;
 
     if (Counters) {
         const auto& attrs = newPool->GetConfiguredAttributes();
@@ -278,7 +278,7 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         Counters->Read->Set(ReadBurstUsage);
         Counters->Throttle->Set(CpuBurstThrottle);
         Counters->MemoryLimit->Set(attrs.GetMemoryLimit());
-        Counters->MemoryUsage->Set(MemoryUsage.load());
+        Counters->MemoryUsage->Set(MemoryUsage);
     }
 
     if (IsLeaf()) {
@@ -328,8 +328,8 @@ TDatabase::TDatabase(const TDatabaseId& id)
 NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
     const auto staticPool = GetStaticPool();
     auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
-    newDatabase->MemoryUsage = MemoryUsage.load();
-    newDatabase->LocalMemoryDemand = MemoryDemand.load();
+    newDatabase->MemoryUsage = MemoryUsage;
+    newDatabase->LocalMemoryDemand = MemoryDemand;
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -367,8 +367,8 @@ NSnapshot::TRoot* TRoot::TakeSnapshot() {
     // The scheduler holds its tree lock until all children have captured the same static version.
     const auto tree = GetStaticTree();
     auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
-    newRoot->MemoryUsage = MemoryUsage.load();
-    newRoot->LocalMemoryDemand = MemoryDemand.load();
+    newRoot->MemoryUsage = MemoryUsage;
+    newRoot->LocalMemoryDemand = MemoryDemand;
     const ui64 totalCpuLimit = tree->TotalCpuLimit;
     const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 

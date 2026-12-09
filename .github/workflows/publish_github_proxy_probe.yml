@@ -7,6 +7,12 @@ on:
       - .github/scripts/github_proxy_probe.py
       - .github/workflows/publish_github_proxy_probe.yml
   workflow_dispatch:
+    inputs:
+      channel:
+        description: Probe source (prod from main, test from dev/ci-github-proxy-probe-test)
+        type: choice
+        default: prod
+        options: [prod, test]
 
 permissions:
   contents: read
@@ -19,7 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.channel == 'test' && 'refs/heads/dev/ci-github-proxy-probe-test' || github.sha }}
           persist-credentials: false
+          sparse-checkout: .github/scripts/github_proxy_probe.py
+          sparse-checkout-cone-mode: false
       - name: Publish and verify the immutable object
         shell: bash
         env:
@@ -28,6 +37,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_KEY_VALUE }}
           AWS_DEFAULT_REGION: ru-central1
+          CHANNEL_VAR: ${{ inputs.channel == 'test' && 'GH_PROXY_PROBE_TEST_SHA256' || 'GH_PROXY_PROBE_PROD_SHA256' }}
           # Yandex Object Storage uses the S3-compatible API.
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
         run: |
@@ -38,7 +48,11 @@ jobs:
           : "${AWS_SECRET_ACCESS_KEY:?Set AWS_KEY_VALUE}"
           endpoint="${AWS_ENDPOINT%/}"
           script=.github/scripts/github_proxy_probe.py
-          python3 -m py_compile "$script"
+          if [ ! -f "$script" ] || [ -L "$script" ]; then
+            echo "::error::Probe source must be a regular file"
+            exit 1
+          fi
+          python3 -I -m py_compile "$script"
           sha=$(sha256sum "$script")
           sha=${sha%% *}
           key="ci-tools/github-proxy-probe/${sha}/probe.py"
@@ -58,4 +72,5 @@ jobs:
             echo "::error::Public probe does not match the published SHA-256"
             exit 1
           fi
-          printf 'Published probe: %s\n\nSHA-256: `%s`\n' "$url" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Published probe: %s\n\nTo activate: set repository variable `%s` to `%s`.\n' \
+            "$url" "$CHANNEL_VAR" "$sha" >> "$GITHUB_STEP_SUMMARY"

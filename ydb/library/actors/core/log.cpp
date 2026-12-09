@@ -851,7 +851,6 @@ namespace NActors {
 
     namespace {
         Y_POD_THREAD(ui64) GuardId;
-        Y_THREAD(TLogContext) TlsLogContext;
 
     }
 

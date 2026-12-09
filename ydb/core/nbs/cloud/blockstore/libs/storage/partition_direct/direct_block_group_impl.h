@@ -230,6 +230,12 @@ private:
     void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
+    // Records one disk of an indirect write in the host health stats.
+    void UpdateIndirectWriteHostHealth(
+        THostIndex hostIndex,
+        bool isCoordinator,
+        TDuration executionTime,
+        const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,

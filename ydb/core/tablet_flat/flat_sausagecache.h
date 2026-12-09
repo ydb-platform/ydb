@@ -5,6 +5,7 @@
 #include "shared_handle.h"
 #include "shared_cache_events.h"
 #include <ydb/core/util/page_map.h>
+#include <util/system/compiler.h>
 
 #include <variant>
 
@@ -138,15 +139,13 @@ public:
         };
 
     public:
-        TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
+        Y_FORCE_INLINE TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
             if (Addressing == EPageAddressing::PageIndex) {
                 const auto pageId = offset.AsPageIndex();
                 const auto& pages = PageMap.ByIndex;
                 return pageId < pages.size() ? pages[pageId].Get() : nullptr;
             }
-            const auto& pages = PageMap.ByOffset;
-            const auto it = pages.find(offset);
-            return it != pages.end() ? it->Get() : nullptr;
+            return FindPageByOffset(offset);
         }
 
         EPage GetPageType(TPageId pageId) const noexcept {
@@ -220,13 +219,16 @@ public:
         ~TPageCollection() override;
 
     private:
+        TPage* FindPageByOffset(TPageOffset offset) const noexcept;
+
+        const EPageAddressing Addressing: 1;
+        ECacheMode CacheMode: 2 = ECacheMode::Regular;
+
         // Addressing selects the active member, which owns pages with unused shared bodies.
         TPageStorage PageMap;
 
         // storing sticky pages used refs guarantees that they won't be offload from Shared Cache
         THashMap<TPageOffset, TSharedPageRef> StickyPages;
-        const EPageAddressing Addressing: 1;
-        ECacheMode CacheMode: 2 = ECacheMode::Regular;
     };
 
 public:

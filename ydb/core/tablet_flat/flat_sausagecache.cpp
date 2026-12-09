@@ -58,6 +58,14 @@ TPrivatePageCache::TPageCollection::~TPageCollection() {
     }
 }
 
+TPrivatePageCache::TPage* TPrivatePageCache::TPageCollection::FindPageByOffset(
+    TPageOffset offset) const noexcept
+{
+    const auto& pages = PageMap.ByOffset;
+    const auto it = pages.find(offset);
+    return it != pages.end() ? it->Get() : nullptr;
+}
+
 bool TPrivatePageCache::TPageCollection::DropPage(TPageOffset offset, ui64* size) {
     if (Addressing == EPageAddressing::PageIndex) {
         const auto pageId = offset.AsPageIndex();

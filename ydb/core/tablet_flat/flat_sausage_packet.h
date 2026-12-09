@@ -138,11 +138,7 @@ namespace NPageCollection {
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override
         {
-            auto info = Meta.Page(pageId);
-            return NTable::NPage::TPageLocation::FromPageIndex(
-                pageId, info.Size,
-                static_cast<NTable::NPage::EPage>(info.Type),
-                Meta.GetPageChecksum(pageId));
+            return Meta.GetPageIndexLocation(pageId);
         }
     };
 }

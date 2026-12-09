@@ -50,6 +50,7 @@ namespace NPageCollection {
 
         TBorder Bounds(const NTable::NPage::TPageLocation& location) const;
         TPageLocation GetLocation(ui32 pageId) const;
+        TPageLocation GetPageIndexLocation(ui32 pageId) const;
 
     public:
         const TSharedData Raw;  /* Page collection serialized meta blob */

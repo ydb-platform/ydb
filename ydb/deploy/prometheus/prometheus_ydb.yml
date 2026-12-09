@@ -628,6 +628,31 @@ scrape_configs:
     file_sd_configs:
       - files:
         - ydbd-storage.yml
+  # Opt-in: detailed VDisk counters no longer belong to the ydb/vdisks job.
+  # Uncomment to collect them separately.
+  # - job_name: ydb/vdisks_extended
+  #   scrape_interval: 120s
+  #   scheme: https
+  #   tls_config:
+  #     insecure_skip_verify: true
+  #   metrics_path: /counters/counters=vdisks_extended/prometheus
+  #   metric_relabel_configs:
+  #     - source_labels: ["__name__"]
+  #       target_label: "__name__"
+  #       replacement: "vdisks_extended_$1"
+  #   relabel_configs:
+  #     - regex: ([^:]+)(:[0-9]+)?
+  #       replacement: ${1}
+  #       source_labels:
+  #       - __address__
+  #       target_label: instance
+  #     - source_labels:
+  #       - __address__
+  #       target_label: counter
+  #       replacement: vdisks_extended
+  #   file_sd_configs:
+  #     - files:
+  #       - ydbd-storage.yml
   - job_name: ydb/healthcheck
     scheme: https
     tls_config:

@@ -402,6 +402,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TInterfaceGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TInterfaceGroup)
             {
                 COUNTER_INIT_EXTENDED(GroupCounters, PutTotalBytes, true);
@@ -417,6 +418,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogIFaceGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TSyncLogIFaceGroup)
             {
                 COUNTER_INIT_EXTENDED(GroupCounters, SyncPutMsgs, true);
@@ -444,6 +446,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogCountersGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TSyncLogCountersGroup)
             {
                 COUNTER_INIT_EXTENDED(GroupCounters, VDiskCheckFailed, true);
@@ -724,6 +727,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TDefragGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TDefragGroup)
             {
                 COUNTER_INIT_EXTENDED(GroupCounters, DefragBytesRewritten, true);

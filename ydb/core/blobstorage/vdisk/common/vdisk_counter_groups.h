@@ -4,6 +4,8 @@
 
 namespace NKikimr::NMonGroup {
 
+    // Two roots instead of PDisk's visibility-only gating: this lets operators scrape the detailed
+    // VDisk counters on demand while the regular service keeps its aggregates.
     struct TCounterGroups {
         NMonitoring::TDynamicCounterPtr Regular;
         NMonitoring::TDynamicCounterPtr Extended;

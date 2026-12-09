@@ -541,4 +541,7 @@ message TFeatureFlags {
     // Check cluster/account write policy through cluster tracker during federated write-session init.
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
     optional bool EnableFdwTempTableCache = 422 [default = false];
+    // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
+    // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
+    optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
 }

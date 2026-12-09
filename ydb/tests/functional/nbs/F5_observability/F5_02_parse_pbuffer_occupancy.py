@@ -19,7 +19,7 @@ class TestF5_02ParsePbufferOccupancy(NbsCase):
             # Background cleanup can erase LSNs between probes.
             self.write_blocks(disk, 0, payload)
             tablets = self.fetch_pbuffer_tablets(pb_ids, disk.tablet_id)
-            assert any(row['tabletId'] == disk.tablet_id and int(row['lsnsCount']) > 0 for row in tablets), (
+            assert any(row['tabletId'] == str(disk.tablet_id) and int(row['lsnsCount']) > 0 for row in tablets), (
                 f'expected tablet {disk.tablet_id} LSNs on PBuffers; tablets={tablets}'
             )
             return True

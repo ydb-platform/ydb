@@ -92,9 +92,14 @@ Checked reads keep their original transaction and never retry it. Both groups
 exercise rollback, commit and session deletion before checking registry release.
 The shared writer helper propagates failures and stops and joins its thread
 before final fresh reads. Only the fault-mode writer may retry an uncertain
-acknowledgement of its idempotent generation replacement. Any `BadRequest` fails
-the workload. All profiles use the same snapshot-retention flags and checked read
-policy.
+acknowledgement of its idempotent generation replacement.
+
+The split/merge load profile explicitly disables
+`EnableDataShardUncommittedWriteSeqNum`. Older servers supplied through
+`YDB_DRIVER_BINARY_PREBUILT` can default to enabling it and reject rerouted
+writes with `Ancestor shard ... not found in lock`. The normal and restart
+profiles use the server default. Any `BadRequest` fails the workload. All
+profiles use the same snapshot-retention flags and checked read policy.
 
 Compatibility tests exercise default flags through mixed clusters, restart to
 another binary, and rolling upgrade/downgrade. Mixed clusters additionally split

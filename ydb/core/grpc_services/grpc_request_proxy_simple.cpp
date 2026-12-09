@@ -104,16 +104,12 @@ private:
         request->SendResult(*result, Ydb::StatusIds::SUCCESS);
     }
 
-<<<<<<< HEAD
-    void Handle(TEvRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
-=======
     void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
         // This proxy always answers ListEndpoints immediately.
         Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
     }
 
     void Handle(TEvHttpRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
->>>>>>> 293142fd6fb (Add node-local DatabaseManagement.TriggerRediscovery (#62127))
         ev->Get()->ReplyWithYdbStatus(Ydb::StatusIds::SUCCESS);
     }
 

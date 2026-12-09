@@ -835,11 +835,18 @@ namespace NKikimr {
                 << Info->GroupID);
         }
 
-        // sanity check for correct VDisk generation ??? possible race
-        Y_VERIFY_S(status == NKikimrProto::RACE || vdiskId.GroupGeneration <= Info->GroupGeneration ||
-            type == TEvBlobStorage::EvVStatusResult || type == TEvBlobStorage::EvVAssimilateResult,
-            "status# " << NKikimrProto::EReplyStatus_Name(status) << " vdiskId.GroupGeneration# " << vdiskId.GroupGeneration
-            << " Info->GroupGeneration# " << Info->GroupGeneration << " Response# " << SingleLineProto(record));
+        if (vdiskId.GroupGeneration > Info->GroupGeneration && status != NKikimrProto::RACE
+                && type != TEvBlobStorage::EvVStatusResult && type != TEvBlobStorage::EvVAssimilateResult) {
+            DSP_LOG_WARN_S("DSP100", "Got reply from newer group generation, VDiskId# " << vdiskId
+                << " Info->GroupGeneration# " << Info->GroupGeneration
+                << " Status# " << NKikimrProto::EReplyStatus_Name(status));
+            const TActorId& nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
+            const bool recentGroupOk = group
+                && group->GetGroupID() == Info->GroupID.GetRawId()
+                && group->GetGroupGeneration() == vdiskId.GroupGeneration;
+            Send(nodeWardenId, new TEvBlobStorage::TEvUpdateGroupInfo(vdiskId.GroupID, vdiskId.GroupGeneration,
+                recentGroupOk ? optional(*group) : nullopt));
+        }
 
         if (status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE) {
             return false; // these statuses are non-terminal

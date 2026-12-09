@@ -3967,6 +3967,43 @@ Y_UNIT_TEST(HoppingWindowAfterTimestampCastOptionalProjection) {
     CheckConstraint<TStreamingConstraintNode>(exprRoot, "MultiHoppingCore", "Streaming(group0)");
 }
 
+Y_UNIT_TEST(StreamingEventTimeThroughIf) {
+    struct TTestCase {
+        TStringBuf Body;
+        TStringBuf Constraint;
+    };
+    for (const auto& [body, constraint] : std::vector<TTestCase>{
+             {"(If predicate item (EmptyFrom item))", "Streaming(time)"},
+             {"(If predicate (EmptyFrom item) item)", "Streaming(time)"},
+             {"(If predicate item (Nothing (TypeOf item)))", "Streaming(time)"},
+             {"(If predicate item item)", "Streaming(time)"},
+             {"(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", "Streaming"},
+         }) {
+        const TString program = TStringBuilder() << R"((
+            (let data (AsList (AsStruct
+                '('actor (Just (AsStruct '('user (Just (AsStruct '('name (Just (String 'alice)))))))))
+                '('time (String '2024-01-01T00:00:01Z))
+            )))
+            (let streaming (AssumeConstraints data '"{\"Streaming\" = #}"))
+            (let watermarked (WatermarkGenerator streaming
+                (lambda '(row) (SafeCast (Member row 'time) (OptionalType (DataType 'Timestamp)))) '()))
+            (let projected (FlatMap watermarked (lambda '(row) (block '(
+                (let name (Member (Member (Member row 'actor) 'user) 'name))
+                (let predicate (Exists name))
+                (let item (Just (AsStruct '('actor (Member row 'actor)) '('time (Member row 'time)) '('username name))))
+                (return )" << body << R"()
+            )))))
+            (let res (DataSink 'result))
+            (let world (Write! world res (Key) projected '()))
+            (return (Commit! world res))
+        ))";
+
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TStreamingConstraintNode>(root, "FlatMap", constraint);
+    }
+}
+
 Y_UNIT_TEST(EmptyHoppingWindow) {
     const TStringBuf s = R"((
 (let list (List

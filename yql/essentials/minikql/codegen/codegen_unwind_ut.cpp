@@ -23,7 +23,7 @@ int ThrowFromGeneratedCode() {
 }
 
 Function* CreateThrowingFunction(Module& module, LLVMContext& context) {
-    const auto type = FunctionType::get(Type::getInt32Ty(context), false);
+    const auto type = FunctionType::get(Type::getInt32Ty(context), /*isVarArg=*/false);
     auto* function = Function::Create(type, GlobalValue::ExternalLinkage, "throwing_function", module);
     function->setUWTableKind(UWTableKind::Default);
     auto* block = BasicBlock::Create(context, "entry", function);
@@ -48,13 +48,15 @@ struct TFrames {
 void CheckDynamicUdfUnwind(size_t jitDepth) {
     const auto path = BinaryPath("yql/essentials/minikql/codegen/ut/udf/libunwind_test_udf.so");
     TDynamicLibrary library(path.c_str());
+    // Match production UDF loading: keep the library and its exception runtime alive.
+    library.SetUnloadable(false);
     using TGetCallback = TUnwindFrameCallback (*)() noexcept;
     const auto getCallback = reinterpret_cast<TGetCallback>(library.Sym("GetUnwindFrameCallback"));
     void* target = library.Sym("ThrowFromUdf");
     TVector<ICodegen::TPtr> codegens;
     for (size_t index = 0; index < jitDepth; ++index) {
         auto codegen = ICodegen::Make(ETarget::Native);
-        codegen->AddUnwindFrameCallback(getCallback(), nullptr);
+        codegen->AddUnwindFrameCallback(getCallback(), /*context=*/nullptr);
         auto* function = CreateThrowingFunction(codegen->GetModule(), codegen->GetContext());
         codegen->AddGlobalMapping("throwing_callback", target);
         codegen->Verify();
@@ -84,13 +86,14 @@ Y_UNIT_TEST(ExceptionThroughGeneratedFrame) {
 }
 
 Y_UNIT_TEST(ExternalUnwindFrameLifetime) {
-    TFrames frames, otherFrames;
+    TFrames frames;
+    TFrames otherFrames;
     const auto callback = &TFrames::Callback;
     {
         auto codegen = ICodegen::Make(ETarget::Native);
         codegen->AddUnwindFrameCallback(callback, &frames);
         codegen->AddUnwindFrameCallback(callback, &otherFrames);
-        codegen->AddUnwindFrameCallback(GetLibunwindFrameCallback(), nullptr);
+        codegen->AddUnwindFrameCallback(GetLibunwindFrameCallback(), /*context=*/nullptr);
         UNIT_ASSERT(frames.Active.empty());
         auto* function = CreateThrowingFunction(codegen->GetModule(), codegen->GetContext());
         codegen->AddGlobalMapping("throwing_callback", reinterpret_cast<const void*>(&ThrowFromGeneratedCode));

@@ -97,6 +97,7 @@ struct TRequestOptions {
     TString UserSID;
     TString Database;
     TDuration Timeout;
+    size_t QueryIndex = 0;
     size_t QueryId = 0;
     TString QueryLabel;
     std::unordered_map<TString, Ydb::TypedValue> Params;

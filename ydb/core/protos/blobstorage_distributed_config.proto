@@ -43,9 +43,17 @@ message TStorageConfig { // contents of storage metadata
     TDataCenterStates DataCenterStates = 19;
 }
 
+message TConfigBallot {
+    uint64 Round = 1;
+    NActorsProto.TActorId RootId = 2;
+}
+
 message TPDiskMetadataRecord {
     TStorageConfig CommittedStorageConfig = 1; // currently active storage config
     TStorageConfig ProposedStorageConfig = 2; // proposed storage config
+    bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
+    TConfigBallot PromisedBallot = 4;
+    TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
 }
 
 message TCacheUpdate {
@@ -98,6 +106,7 @@ message TEvNodeConfigScatter {
 
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
+        bool Commit = 2;
     }
 
     message TDemandRetroTrace {
@@ -135,6 +144,7 @@ message TEvNodeConfigGather {
         message TPersistentConfig {
             repeated TDiskIdentifier Disks = 1; // disks with the same config
             TStorageConfig Config = 2;
+            bool CommitPending = 3; // a reported disk durably committed the matching proposal
         }
         repeated TNode Nodes = 1;
         repeated TPersistentConfig CommittedConfigs = 2;
@@ -164,6 +174,7 @@ message TEvNodeConfigGather {
             }
             reserved 4;
             repeated TDrive SuccessfulDrives = 5;
+            bool Commit = 6;
         }
         repeated TStatus Status = 1;
     }

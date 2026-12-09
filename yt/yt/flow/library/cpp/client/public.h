@@ -45,6 +45,8 @@ YT_DEFINE_ERROR_ENUM(
     ((PersistedStateSnapshotOutdated)   (3309))
     ((NotAFlowPipeline)                (3310))
     ((UnsupportedFlowPipelineFormat)   (3311))
+    ((CompanionBatchTooLarge)           (3312))
+    ((ThrottlerConfigurationMismatch)   (3313))
 );
 
 YT_DEFINE_STRONG_TYPEDEF(TVersion, i64);

@@ -4,9 +4,224 @@
 
 #include <ydb/core/protos/bridge.pb.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
+
 namespace NKikimr::NStorage {
 
     using TInvokeRequestHandlerActor = TDistributedConfigKeeper::TInvokeRequestHandlerActor;
+
+    namespace {
+
+        bool IsBridgeSwitchApplied(NKikimrBridge::TClusterState target, const NKikimrBridge::TClusterState& current) {
+            UpdateClusterStateGuid(&target);
+            return NBridge::IsSameClusterState(target, current);
+        }
+
+        class TStartupBridgeFailoverActor : public TActorBootstrapped<TStartupBridgeFailoverActor> {
+            const TBridgeFailoverOnStartup Options;
+            std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> Request;
+            TActorId Keeper;
+            TStorageConfigPtr CommittedConfig;
+            std::optional<ui64> LocalGeneration;
+            TString LastError;
+            bool CheckingOutcome = false;
+
+            static constexpr ui64 TimeoutCookie = 1;
+
+        public:
+            explicit TStartupBridgeFailoverActor(TBridgeFailoverOnStartup options)
+                : Options(std::move(options))
+            {}
+
+            void Bootstrap(TActorId keeper) {
+                Keeper = keeper;
+                Become(&TThis::StateFunc);
+                YDB_LOG_NOTICE("Startup bridge failover requested",
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"expectedGeneration", Options.ExpectedGeneration});
+                TActivationContext::Schedule(TDuration::Minutes(2),
+                    new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
+            }
+
+        private:
+            void Handle(TEvNodeWardenStorageConfig::TPtr& ev) {
+                const auto& msg = *ev->Get();
+                CommittedConfig = msg.CommittedConfig;
+                if (Request) {
+                    if (CheckingOutcome) {
+                        CheckOutcome();
+                    }
+                    return;
+                }
+
+                if (!msg.Config || !msg.Config->GetGeneration() || !msg.Config->HasClusterState() || !msg.BridgeInfo) {
+                    return;
+                }
+                const auto& current = msg.Config->GetClusterState();
+                LocalGeneration = current.GetGeneration();
+                if (*LocalGeneration < Options.ExpectedGeneration) {
+                    return;
+                }
+
+                const auto* primary = msg.BridgeInfo->PrimaryPile;
+                const auto* target = msg.BridgeInfo->GetPileForNode(SelfId().NodeId());
+                if (*LocalGeneration > Options.ExpectedGeneration) {
+                    const auto* failed = msg.BridgeInfo->ResolvePile(Options.FailedPile);
+                    if (*LocalGeneration == Options.ExpectedGeneration + 1 && target && target == primary &&
+                            target->Name == Options.NewPrimary && !msg.BridgeInfo->BeingPromotedPile && failed &&
+                            failed->State == NKikimrBridge::TClusterState::DISCONNECTED) {
+                        if (CommittedConfig && CommittedConfig->HasClusterState() &&
+                                NBridge::IsSameClusterState(current, CommittedConfig->GetClusterState())) {
+                            FinishSuccess("Startup bridge failover already applied");
+                        }
+                        return;
+                    }
+                    return Reject(TStringBuilder() << "Local bridge cluster state generation is " << *LocalGeneration);
+                }
+                if (primary->Name != Options.FailedPile) {
+                    return Reject("The failed pile must be the current primary");
+                } else if (!target || target == primary || target->Name != Options.NewPrimary ||
+                        target->State != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+                    return Reject("The new primary must be the local synchronized pile");
+                }
+
+                auto* command = Request.emplace().MutableSwitchBridgeClusterState();
+                command->SetExpectedGeneration(Options.ExpectedGeneration);
+                auto* next = command->MutableNewClusterState();
+                next->CopyFrom(current);
+                next->SetGeneration(Options.ExpectedGeneration + 1);
+                next->SetPerPileState(primary->BridgePileId.GetPileIndex(), NKikimrBridge::TClusterState::DISCONNECTED);
+                target->BridgePileId.CopyToProto(next, &NKikimrBridge::TClusterState::SetPrimaryPile);
+                target->BridgePileId.CopyToProto(next, &NKikimrBridge::TClusterState::SetPromotedPile);
+                SendRequest();
+            }
+
+            void SendRequest() {
+                auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+                request->Record.CopyFrom(*Request);
+                Send(Keeper, request.release());
+            }
+
+            bool HasAppliedTarget() const {
+                return CommittedConfig && CommittedConfig->HasClusterState() &&
+                    IsBridgeSwitchApplied(Request->GetSwitchBridgeClusterState().GetNewClusterState(),
+                        CommittedConfig->GetClusterState());
+            }
+
+            bool CheckOutcome() {
+                if (!CommittedConfig || !CommittedConfig->HasClusterState() ||
+                        CommittedConfig->GetClusterState().GetGeneration() <= Options.ExpectedGeneration) {
+                    return false;
+                }
+                if (HasAppliedTarget()) {
+                    FinishSuccess("Startup bridge failover already applied");
+                } else {
+                    ReportUnknown(LastError);
+                }
+                return true;
+            }
+
+            void Handle(TEvNodeConfigInvokeOnRootResult::TPtr& ev) {
+                using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+                const auto& result = ev->Get()->Record;
+                switch (result.GetStatus()) {
+                    case TResult::OK:
+                        return FinishSuccess("Startup bridge failover succeeded");
+
+                    case TResult::GENERATION_MISMATCH:
+                        // The root may be behind the starting node. Retry the original request until a later commit is known.
+                        CheckingOutcome = true;
+                        [[fallthrough]];
+                    case TResult::NO_QUORUM:
+                    case TResult::RACE:
+                        LastError = result.GetErrorReason();
+                        if (!CheckingOutcome || !CheckOutcome()) {
+                            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                        }
+                        return;
+
+                    default:
+                        if (HasAppliedTarget()) {
+                            return FinishSuccess("Startup bridge failover already applied");
+                        }
+                        return ReportUnknown(result.GetErrorReason());
+                }
+            }
+
+            void HandleWakeup(STFUNC_SIG) {
+                if (ev->Cookie == TimeoutCookie) {
+                    if (!Request) {
+                        return Reject(TStringBuilder() << "Timed out waiting for the requested bridge cluster state. Local generation: "
+                            << LocalGeneration);
+                    }
+                    if (HasAppliedTarget()) {
+                        return FinishSuccess("Startup bridge failover already applied");
+                    }
+                    ReportUnknown(TStringBuilder() << "Timed out waiting for confirmation. A submitted request may still complete. "
+                        << LastError);
+                } else {
+                    SendRequest();
+                }
+            }
+
+            void FinishSuccess(TStringBuf message) {
+                YDB_LOG_NOTICE(message,
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"generation", Options.ExpectedGeneration + 1});
+                PassAway();
+            }
+
+            void Reject(TStringBuf error) {
+                FinishWithError("Startup bridge failover rejected", error);
+            }
+
+            void ReportUnknown(TStringBuf error) {
+                FinishWithError("Startup bridge failover outcome unknown", error);
+            }
+
+            void FinishWithError(TStringBuf message, TStringBuf error) {
+                YDB_LOG_ERROR(TStringBuilder() << message << ". " << error,
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"expectedGeneration", Options.ExpectedGeneration});
+                PassAway();
+            }
+
+            void PassAway() override {
+                Send(Keeper, new TEvents::TEvGone);
+                TActorBootstrapped::PassAway();
+            }
+
+            STRICT_STFUNC(StateFunc,
+                hFunc(TEvNodeWardenStorageConfig, Handle);
+                hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
+                fFunc(TEvents::TSystem::Wakeup, HandleWakeup);
+                cFunc(TEvents::TSystem::Poison, PassAway);
+            )
+        };
+
+    } // anonymous namespace
+
+    void TDistributedConfigKeeper::StartBridgeFailoverOnStartup() {
+        const auto& options = *Cfg->BridgeFailoverOnStartup;
+        const auto reject = [&](TStringBuf error) {
+            YDB_LOG_ERROR("Startup bridge failover rejected",
+                {"nodeId", SelfId().NodeId()},
+                {"failedPile", options.FailedPile},
+                {"newPrimary", options.NewPrimary},
+                {"expectedGeneration", options.ExpectedGeneration},
+                {"error", error});
+        };
+        if (!IsSelfStatic) {
+            return reject("Startup failover requires an existing static node");
+        }
+        StartupBridgeFailoverActor = Register(new TStartupBridgeFailoverActor(options));
+    }
 
     void TInvokeRequestHandlerActor::NeedBridgeMode() {
         if (!Self->Cfg->BridgeConfig) {
@@ -129,12 +344,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
         RunCommonChecks(/*requireScepter=*/ false);
-        if (BridgeFailover && !cmd.HasExpectedGeneration()) {
-            auto target = cmd.GetNewClusterState();
-            UpdateClusterStateGuid(&target);
-            if (NBridge::IsSameClusterState(target, Self->StorageConfig->GetClusterState())) {
-                return StartCommitConfirmation(Self->StorageConfig.get());
-            }
+        if (BridgeFailover && !cmd.HasExpectedGeneration() &&
+                IsBridgeSwitchApplied(cmd.GetNewClusterState(), Self->StorageConfig->GetClusterState())) {
+            return StartCommitConfirmation(Self->StorageConfig.get());
         }
         BridgeFailover = ValidateBridgeSwitch(cmd);
         const auto& newClusterState = cmd.GetNewClusterState();

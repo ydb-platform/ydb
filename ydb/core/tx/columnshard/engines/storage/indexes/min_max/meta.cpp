@@ -53,6 +53,10 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
         TChunkAddress(GetIndexId(), 0), recordsCount, serializedIndex.size(), serializedIndex) };
 }
 
+TString TIndexMeta::DoBuildAbsentColumnIndexData(const ui32 columnId, const TIndexInfo& indexInfo) const {
+    return NArrow::NAccessor::TMinMax::MakeNull(indexInfo.GetColumnFieldVerified(columnId)->type()).ToBinaryString();
+}
+
 bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
     YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
     YDB_LOG_VERIFY(proto.HasMinMaxIndex());

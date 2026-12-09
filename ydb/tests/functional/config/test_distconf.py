@@ -645,6 +645,20 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
+    def test_replace_toggles_commit_barrier(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        barrier = 'enable_distconf_commit_barrier'
+        policy = current['config']['self_management_config']
+        assert not policy.get(barrier, False)
+
+        for field, value in ((barrier, True), (barrier, False), ('automatic_state_storage_management', False)):
+            policy[field] = value
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
     def test_dry_run_valid_config_not_applied(self):
         fetched_config = fetch_config(self.cluster.config_client)
         dumped_config = yaml.safe_load(fetched_config)
@@ -742,6 +756,12 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert_that(fetched_after_dry_run_parsed['metadata']['version'] == original_version)
         assert fetched_after_dry_run_parsed.get('config', {}).get('self_management_config', {}).get('enabled', False) is True, \
             "Distconf should still be enabled after dry_run"
+
+
+class TestKiKiMRDistConfBlock82(DistConfKiKiMRTest):
+    erasure = Erasure.BLOCK_8_2
+    nodes_count = 12
+    test_cluster_is_operational_with_distconf = TestKiKiMRDistConfBasic.test_cluster_is_operational_with_distconf
 
 
 class TestDistConfBootstrapValidation:

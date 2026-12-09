@@ -197,8 +197,6 @@ class TestResultSetValue(RestartToAnotherVersionFixture):
         query,
         schema_inclusion_mode=None,
         concurrent_result_sets=False,
-        parameters=None,
-        idempotent=False,
     ):
         with ydb.QuerySessionPool(self.driver) as pool:
             try:
@@ -208,12 +206,11 @@ class TestResultSetValue(RestartToAnotherVersionFixture):
                     # hides the per-part schema behaviour this test validates.
                     return list(session.execute(
                         query,
-                        parameters=parameters,
                         result_set_format=ydb.QueryResultSetFormat.VALUE,
                         schema_inclusion_mode=schema_inclusion_mode,
                         concurrent_result_sets=concurrent_result_sets,
                     ))
-                return pool.retry_operation_sync(callee, retry_settings=ydb.RetrySettings(idempotent=idempotent))
+                return pool.retry_operation_sync(callee)
             except Exception as e:
                 assert False, f"Failed query `{query}`, error: {e}"
 
@@ -237,13 +234,12 @@ class TestResultSetValue(RestartToAnotherVersionFixture):
         pk_type = ydb.PrimitiveType.Uint64
         if store_type == "ROW":
             pk_type = ydb.OptionalType(pk_type)
-        row_type = ydb.StructType().add_member("pk_Uint64", pk_type)
+        column_types = ydb.BulkUpsertColumns().add_column("pk_Uint64", pk_type)
         for type_name in self.all_types:
-            row_type.add_member(
+            column_types.add_column(
                 f"col_{cleanup_type_name(type_name)}",
                 ydb.OptionalType(string_to_ydb_type[type_name]),
             )
-        rows_type = ydb.ListType(row_type)
 
         values = []
         for i in range(rows_count):
@@ -263,11 +259,17 @@ class TestResultSetValue(RestartToAnotherVersionFixture):
 
         assert len(values) != 0
         assert batch_size > 0
-        # Keep the query independent of batch values to limit compilation work under ASAN.
-        query = f"DECLARE $rows AS {rows_type};\nUPSERT INTO {table_name} SELECT * FROM AS_TABLE($rows);"
+        # Load the fixture rows without compiling a SQL query.
+        table_path = f"{self.database_path}/{table_name}"
+        retry_settings = ydb.RetrySettings(idempotent=True)
         for batch_start in range(0, rows_count, batch_size):
-            parameters = {"$rows": (values[batch_start:batch_start + batch_size], rows_type)}
-            self._try_execute(query, parameters=parameters, idempotent=True)
+            ydb.retry_operation_sync(
+                self.driver.table_client.bulk_upsert,
+                retry_settings,
+                table_path,
+                values[batch_start:batch_start + batch_size],
+                column_types,
+            )
 
     def _read_table(
         self,

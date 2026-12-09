@@ -1,9 +1,12 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/common_helper.h>
+#include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
+#include <util/string/join.h>
 
 
 namespace NKikimr {
@@ -1758,6 +1761,349 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
                 NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(it.GetStatus(), EStatus::SUCCESS, it.GetIssues().ToString());
             CompareYson(R"([[42;[1];[10]];[42;[2];[20]]])", StreamResultToYson(it));
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(PartialUpsertWithDefaultInIndexCover, StreamIndex, StreamWrite) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(StreamIndex);
+        tableService.SetEnableStreamWrite(StreamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+
+        // The index key is a prefix of the primary key, so the stream write can skip the lookup.
+        AssertSuccessResult(client.ExecuteQuery(R"(
+            CREATE TABLE T (
+                k1 Int64,
+                k2 Int64,
+                d Int64 DEFAULT 42,
+                p Int64,
+                PRIMARY KEY (k1, k2),
+                INDEX ix GLOBAL SYNC ON (k1) COVER (d, p)
+            );
+        )", TTxControl::NoTx()).ExtractValueSync());
+        AssertSuccessResult(client.ExecuteQuery(
+            "INSERT INTO T (k1, k2, d, p) VALUES (1, 1, 7, 10);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+        AssertSuccessResult(client.ExecuteQuery(
+            "UPSERT INTO T (k1, k2, p) VALUES (1, 1, 20), (1, 2, 30);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+
+        auto result = client.ExecuteQuery(R"(
+            SELECT k1, k2, d, p FROM T ORDER BY k1, k2;
+            SELECT k1, k2, d, p FROM `/Root/T/ix/indexImplTable` ORDER BY k1, k2;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(result);
+        const TString expected = R"([[[1];[1];[7];[20]];[[1];[2];[42];[30]]])";
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), "main table");
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(1)), "index implementation table");
+    }
+
+    void CheckDuplicateUpsertsWithSequence(bool streamWrite, TStringBuf primaryKey, TStringBuf index,
+            bool returning = false) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(true);
+        tableService.SetEnableStreamWrite(streamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto sessionResult = client.GetSession().ExtractValueSync();
+        AssertSuccessResult(sessionResult);
+        auto session = sessionResult.GetSession();
+
+        for (const auto* table : {"BatchRows", "SingleRows"}) {
+            AssertSuccessResult(session.ExecuteQuery(TStringBuilder()
+                << "CREATE TABLE " << table << " (k1 Int64, k2 Int64, d Serial, p Int64, PRIMARY KEY ("
+                << primaryKey << "), INDEX ix GLOBAL SYNC ON " << index << ");", TTxControl::NoTx()).ExtractValueSync());
+            AssertSuccessResult(session.ExecuteQuery(TStringBuilder()
+                << "INSERT INTO " << table << " (k1,k2,d,p) VALUES (1,1,77,5);",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+        }
+
+        auto upsert = [&](TStringBuf table, TStringBuf columns, const TVector<TString>& values) {
+            auto begin = session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync();
+            AssertSuccessResult(begin);
+            auto tx = begin.GetTransaction();
+            TVector<TString> returned;
+            for (const auto& valueList : values) {
+                auto result = session.ExecuteQuery(TStringBuilder()
+                    << "UPSERT INTO " << table << " (" << columns << ") VALUES " << valueList
+                    << (returning ? " RETURNING d, p;" : ";"), TTxControl::Tx(tx)).ExtractValueSync();
+                AssertSuccessResult(result);
+                if (returning) {
+                    auto parser = result.GetResultSetParser(0);
+                    while (parser.TryNextRow()) {
+                        returned.push_back(TStringBuilder() << FormatValueYson(parser.GetValue(0))
+                            << "," << FormatValueYson(parser.GetValue(1)));
+                    }
+                }
+            }
+            AssertSuccessResult(tx.Commit().ExtractValueSync());
+            Sort(returned); // RETURNING does not guarantee row order.
+            return returned;
+        };
+        auto read = [&](TStringBuf path) {
+            auto result = session.ExecuteQuery(TStringBuilder() << "SELECT k1,k2,d,p FROM `/Root/" << path
+                << "` ORDER BY k1,k2,d,p;", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            AssertSuccessResult(result);
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        auto compareUpserts = [&](TStringBuf columns, const TVector<TString>& values) {
+            const auto reference = upsert("SingleRows", columns, values);
+            const auto actual = upsert("BatchRows", columns, {JoinSeq(", ", values)});
+            UNIT_ASSERT_VALUES_EQUAL(reference.size(), returning ? values.size() : 0);
+            UNIT_ASSERT_VALUES_EQUAL(actual, reference);
+            const TString expected = read("SingleRows");
+            CompareYson(expected, read("SingleRows/ix/indexImplTable"), "index after single-row UPSERTs");
+            CompareYson(expected, read("BatchRows"), "main table after multi-row UPSERT");
+            CompareYson(expected, read("BatchRows/ix/indexImplTable"), "index after multi-row UPSERT");
+        };
+
+        // Omitting a Serial PK generates distinct full keys. Supplying it explicitly below
+        // also exercises real repeated keys for those schemas.
+        compareUpserts("k1,k2,p", {"(1,2,10)", "(1,1,11)", "(1,3,12)", "(1,2,20)", "(1,1,21)"});
+        compareUpserts("k1,k2,d,p", {"(1,1,77,31)", "(1,2,50,32)", "(1,2,60,33)", "(1,1,77,34)"});
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertSequenceInCover, StreamWrite) {
+        CheckDuplicateUpsertsWithSequence(StreamWrite, "k1,k2", "(k1) COVER (d,p)");
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertSequenceInSecondaryKey, StreamWrite) {
+        CheckDuplicateUpsertsWithSequence(StreamWrite, "k1,k2", "(d) COVER (p)");
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertSequenceInPrimaryKey, StreamWrite) {
+        CheckDuplicateUpsertsWithSequence(StreamWrite, "k1,k2,d", "(k1) COVER (p)");
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertSequenceInBothKeys, StreamWrite) {
+        CheckDuplicateUpsertsWithSequence(StreamWrite, "k1,k2,d", "(d,k1) COVER (p)");
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertSequenceInCoverWithReturning, StreamWrite) {
+        CheckDuplicateUpsertsWithSequence(StreamWrite, "k1,k2", "(p) COVER (d)", true);
+    }
+
+    void CheckFourDuplicateUpsertsReturning(bool streamWrite, TStringBuf index, bool serialInPrimaryKey = false) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(true);
+        tableService.SetEnableStreamWrite(streamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        AssertSuccessResult(client.ExecuteQuery(TStringBuilder()
+            << "CREATE TABLE T (k Int32 NOT NULL, d Serial, p Int32 NOT NULL, PRIMARY KEY ("
+            << (serialInPrimaryKey ? "k,d" : "k") << "), INDEX ix " << index << ");",
+            TTxControl::NoTx()).ExtractValueSync());
+
+        // Explicit d leaves the sequence at 1. Its second candidate, 2, already belongs to another PK.
+        AssertSuccessResult(client.ExecuteQuery("INSERT INTO T (k,d,p) VALUES (99,2,90);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+
+        // Omitting a Serial PK would generate four distinct keys instead of four updates to the same row.
+        const TStringBuf input = serialInPrimaryKey
+            ? "(k,d,p) VALUES (7,1,10),(7,1,40),(7,1,30),(7,1,20)"
+            : "(k,p) VALUES (7,10),(7,40),(7,30),(7,20)";
+        auto upsert = client.ExecuteQuery(TStringBuilder() << "UPSERT INTO T " << input << " RETURNING k,d,p;",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(upsert);
+        CompareYsonUnordered("[[7;1;10];[7;1;40];[7;1;30];[7;1;20]]", FormatResultSetYson(upsert.GetResultSet(0)));
+
+        auto stored = client.ExecuteQuery(R"(
+            SELECT k,d,p FROM T ORDER BY k;
+            SELECT k,d,p FROM `/Root/T/ix/indexImplTable` ORDER BY k;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(stored);
+        const TString expected = "[[7;1;20];[99;2;90]]";
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(0)), "main table");
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(1)), "index implementation table");
+    }
+
+    Y_UNIT_TEST_TWIN(FourDuplicateUpsertsReturningSerialInPrimaryKey, StreamWrite) {
+        CheckFourDuplicateUpsertsReturning(StreamWrite, "GLOBAL SYNC ON (k) COVER (p)", /* serialInPrimaryKey */ true);
+    }
+
+    Y_UNIT_TEST_TWIN(FourDuplicateUpsertsReturningSerialInSecondaryKey, StreamWrite) {
+        CheckFourDuplicateUpsertsReturning(StreamWrite, "GLOBAL SYNC ON (d) COVER (p)");
+    }
+
+    Y_UNIT_TEST_TWIN(FourDuplicateUpsertsReturningSerialInBothKeys, StreamWrite) {
+        CheckFourDuplicateUpsertsReturning(StreamWrite, "GLOBAL SYNC ON (d) COVER (p)", /* serialInPrimaryKey */ true);
+    }
+
+    Y_UNIT_TEST_TWIN(FourDuplicateUpsertsReturningSerialInCover, StreamWrite) {
+        CheckFourDuplicateUpsertsReturning(StreamWrite, "GLOBAL SYNC ON (p) COVER (d)");
+    }
+
+    Y_UNIT_TEST_TWIN(FourDuplicateUpsertsReturningSerialInUniqueKey, StreamWrite) {
+        CheckFourDuplicateUpsertsReturning(StreamWrite, "GLOBAL UNIQUE SYNC ON (d) COVER (p)");
+    }
+
+    void CheckDuplicateUpsertReturningTwoSequences(bool streamWrite, bool withIndexes) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(true);
+        tableService.SetEnableStreamWrite(streamWrite);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        for (const auto* path : {"/Root/BatchRows", "/Root/SingleRows"}) {
+            NYdb::NTable::TSequenceDescription a;
+            NYdb::NTable::TSequenceDescription b;
+            a.StartValue = 10;
+            b.StartValue = 1000;
+            auto builder = db.GetTableBuilder();
+            builder.AddNonNullableColumn("k", EPrimitiveType::Int32)
+                .AddNonNullableColumn("k2", EPrimitiveType::Int32)
+                .AddSerialColumn("a", EPrimitiveType::Int32, a)
+                .AddSerialColumn("b", EPrimitiveType::Int32, b)
+                .AddNonNullableColumn("p", EPrimitiveType::Int32)
+                .SetPrimaryKeyColumns({"k", "k2"});
+            if (withIndexes) {
+                builder.AddSyncSecondaryIndex("ix_a", {"k"}, {"a", "p"});
+                builder.AddSyncSecondaryIndex("ix_b", {"k2"}, {"b", "p"});
+            }
+            AssertSuccessResult(session.CreateTable(path, builder.Build()).GetValueSync());
+        }
+
+        auto client = kikimr.GetQueryClient();
+        auto query = [&](const TString& sql) {
+            auto result = client.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            AssertSuccessResult(result);
+            return result.GetResultSet(0);
+        };
+        auto upsert = [&](TStringBuf table, TStringBuf values) {
+            return query(TStringBuilder() << "UPSERT INTO " << table << " (k,k2,p) VALUES " << values
+                << (withIndexes ? " RETURNING k,p;" : " RETURNING a,b,p;"));
+        };
+        const auto first = upsert("SingleRows", "(1,7,10)");
+        const auto second = upsert("SingleRows", "(1,7,20)");
+        const auto batch = upsert("BatchRows", "(1,7,10),(1,7,20)");
+        if (withIndexes) {
+            // Both indexes need the stored sequences even though RETURNING only projects explicit columns.
+            CompareYsonUnordered("[[1;10];[1;20]]", FormatResultSetYson(batch));
+            CompareYson("[[1;10]]", FormatResultSetYson(first));
+            CompareYson("[[1;20]]", FormatResultSetYson(second));
+            for (const auto* column : {"a", "b"}) {
+                auto readIndex = [&](TStringBuf table) {
+                    return FormatResultSetYson(query(TStringBuilder() << "SELECT " << column << ",p FROM `/Root/"
+                        << table << "/ix_" << column << "/indexImplTable`;"));
+                };
+                CompareYson(readIndex("SingleRows"), readIndex("BatchRows"));
+            }
+        } else {
+            CompareYsonUnordered("[[10;1000;10];[10;1000;20]]", FormatResultSetYson(batch));
+            CompareYson("[[10;1000;10]]", FormatResultSetYson(first));
+            CompareYson("[[10;1000;20]]", FormatResultSetYson(second));
+        }
+        const auto expected = FormatResultSetYson(query("SELECT a,b,p FROM SingleRows;"));
+        CompareYson("[[10;1000;20]]", expected);
+        CompareYson(expected, FormatResultSetYson(query("SELECT a,b,p FROM BatchRows;")));
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertReturningTwoSequencesWithoutIndex, StreamWrite) {
+        CheckDuplicateUpsertReturningTwoSequences(StreamWrite, false);
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertReturningExplicitColumnsWithTwoIndexes, StreamWrite) {
+        CheckDuplicateUpsertReturningTwoSequences(StreamWrite, true);
+    }
+
+    Y_UNIT_TEST_TWIN(DuplicateUpsertReturningExplicitAndOmittedSerial, StreamWrite) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(true);
+        tableService.SetEnableStreamWrite(StreamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        AssertSuccessResult(client.ExecuteQuery(R"(
+            CREATE TABLE T (
+                k Int32 NOT NULL, a Serial, b Serial, PRIMARY KEY (k),
+                INDEX ix GLOBAL SYNC ON (a) COVER (b)
+            );
+        )", TTxControl::NoTx()).ExtractValueSync());
+
+        auto upsert = client.ExecuteQuery("UPSERT INTO T (k,a) VALUES (7,10),(7,20) RETURNING a,b;",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(upsert);
+        // Only the omitted b inherits the first row's generated value.
+        CompareYsonUnordered("[[10;1];[20;1]]", FormatResultSetYson(upsert.GetResultSet(0)));
+
+        auto stored = client.ExecuteQuery(R"(
+            SELECT k,a,b FROM T;
+            SELECT k,a,b FROM `/Root/T/ix/indexImplTable`;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(stored);
+        const TString expected = "[[7;20;1]]";
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(0)), "main table");
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(1)), "index implementation table");
+    }
+
+    Y_UNIT_TEST_QUAD(DuplicateUpsertLooksUpOmittedSerial, WithIndex, StreamWrite) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(true);
+        tableService.SetEnableStreamWrite(StreamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto execute = [&](const TString& sql, const TTxControl& tx) {
+            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, tx).ExtractValueSync(); });
+            AssertSuccessResult(result);
+            return result;
+        };
+        execute(TStringBuilder() << "CREATE TABLE T (k Int32 NOT NULL, k2 Serial, d Serial, "
+            << "v Int32 NOT NULL DEFAULT 42, p Int32 NOT NULL, PRIMARY KEY (k,k2)"
+            << (WithIndex ? ", INDEX ix GLOBAL SYNC ON (k) COVER (v,p)" : "") << ");", TTxControl::NoTx());
+        execute("INSERT INTO T (k,k2,d,v,p) VALUES (9,5,77,17,0);", TTxControl::BeginTx().CommitTx());
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto description = DescribeTable(&server, runtime.AllocateEdgeActor(), "/Root/T").GetPathDescription();
+        THashSet<ui32> readColumns;
+        THashMap<i32, size_t> mainKeyReads;
+        const auto observer = runtime.AddObserver<TEvDataShard::TEvRead>([&](TEvDataShard::TEvRead::TPtr& ev) {
+            const auto& read = ev->Get()->Record;
+            if (read.GetTableId().GetTableId() == description.GetSelf().GetPathId()
+                    && read.GetTableId().GetOwnerId() == description.GetSelf().GetSchemeshardId()) {
+                readColumns.insert(read.GetColumns().begin(), read.GetColumns().end());
+                for (const auto& key : ev->Get()->Keys) {
+                    ++mainKeyReads[key.GetCells().front().AsValue<i32>()];
+                }
+            }
+        });
+
+        // The index key alone needs no lookup, and neither the index nor RETURNING mentions d.
+        const TStringBuf returning = WithIndex ? "" : " RETURNING p";
+        const auto result = execute(TStringBuilder() << "UPSERT INTO T (k,k2,p) VALUES "
+            << "(7,5,10),(9,5,11),(7,5,20)" << returning << ";", TTxControl::BeginTx().CommitTx());
+        const auto& columns = description.GetTable().GetColumns();
+        const auto* serial = FindIfPtr(columns, [](const auto& column) { return column.GetName() == "d"; });
+        UNIT_ASSERT(serial);
+        UNIT_ASSERT_C(readColumns.contains(serial->GetId()), "Main-table lookup must read the omitted d");
+        UNIT_ASSERT_VALUES_EQUAL(mainKeyReads.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(mainKeyReads.at(7), 1);
+        UNIT_ASSERT_VALUES_EQUAL(mainKeyReads.at(9), 1);
+        if (!WithIndex) {
+            CompareYsonUnordered("[[10];[11];[20]]", FormatResultSetYson(result.GetResultSet(0)));
+        }
+        const auto stored = execute("SELECT k,d,v,p FROM T ORDER BY k;", TTxControl::BeginTx().CommitTx());
+        CompareYson("[[7;1;42;20];[9;77;17;11]]", FormatResultSetYson(stored.GetResultSet(0)));
+        if (WithIndex) {
+            const auto index = execute("SELECT k,v,p FROM `/Root/T/ix/indexImplTable` ORDER BY k;", TTxControl::BeginTx().CommitTx());
+            CompareYson("[[7;42;20];[9;17;11]]", FormatResultSetYson(index.GetResultSet(0)));
+        }
+
+        // Only the PK sequence and a literal DEFAULT are omitted.
+        readColumns.clear();
+        execute(TStringBuilder() << "UPSERT INTO T (k,d,p) VALUES (8,88,30)" << returning << ";",
+            TTxControl::BeginTx().CommitTx());
+        UNIT_ASSERT_C(readColumns.empty(), "A generated primary key alone must not force a lookup");
+        if (!WithIndex) {
+            // A plain UPSERT can leave the omitted non-key Serial to DataShard.
+            execute("UPSERT INTO T (k,k2,p) VALUES (9,5,40);", TTxControl::BeginTx().CommitTx());
+            UNIT_ASSERT_C(readColumns.empty(), "A plain UPSERT must not force a lookup for d");
         }
     }
 

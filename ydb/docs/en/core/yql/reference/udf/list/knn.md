@@ -253,7 +253,7 @@ Error: Failed to find UDF function: Knn.CosineDistance, reason: Error: Module: K
 CREATE TABLE Facts (
     id Uint64,        -- Id of fact
     user Utf8,        -- User name
-    fact Utf8,        -- Human-readable description of a user fact
+    fact Utf8 NULL,   -- Human-readable description of a user fact
     embedding String, -- Binary representation of embedding vector (result of Knn::ToBinaryStringFloat)
     PRIMARY KEY (id)
 );
@@ -484,7 +484,7 @@ SELECT Knn::ApplyRemoteEmbedder(
 
 ### Compute vectors in batches
 
-The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+The `fact` column in the [`Facts` table](#exact-vector-search-examples-create) allows `NULL` values. The query filters out rows where `fact` is `NULL`. `CAST(fact AS String)` yields `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
 
 `PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, qualify the function name with the `Knn` module.
 

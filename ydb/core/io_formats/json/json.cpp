@@ -1,7 +1,10 @@
 #include "json.h"
+#include "json_number_tokens.h"
 
 #include <contrib/libs/rapidjson/include/rapidjson/reader.h>
 #include <library/cpp/json/rapidjson_helpers.h>
+
+#include <util/stream/str.h>
 
 #include <limits>
 
@@ -82,7 +85,67 @@ private:
     NJson::TJsonCallbacks& Callbacks;
 };
 
+class TNumberTokenCallbacks : public TRapidJsonCallbacks {
+public:
+    TNumberTokenCallbacks(NJson::TJsonCallbacks& callbacks, TVector<TString>& tokens)
+        : TRapidJsonCallbacks(callbacks)
+        , Tokens(tokens)
+    {}
+
+    bool RawNumber(const char* token, rapidjson::SizeType size, bool) {
+        Tokens.emplace_back(token, size);
+        return Int64(Tokens.size() - 1);
+    }
+
+private:
+    TVector<TString>& Tokens;
+};
+
 } // namespace
+
+bool TJsonNumberTokens::Parse(TStringBuf body) {
+    Tree.SetType(NJson::JSON_UNDEFINED);
+    Tokens.clear();
+    NJson::TStringBufStreamWrapper input(body);
+    NJson::TParserCallbacks parser(Tree);
+    TNumberTokenCallbacks callbacks(parser, Tokens);
+    rapidjson::Reader reader;
+    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
+    return reader.Parse<flags>(input, callbacks) && parser.OnEnd();
+}
+
+void TJsonNumberTokens::Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node) const {
+    switch (node.GetType()) {
+    case NJson::JSON_INTEGER:
+        writer.UnsafeWrite(Tokens.at(node.GetInteger()));
+        break;
+    case NJson::JSON_MAP:
+        writer.OpenMap();
+        for (const auto& [key, value] : node.GetMap()) {
+            writer.WriteKey(key);
+            Write(writer, value);
+        }
+        writer.CloseMap();
+        break;
+    case NJson::JSON_ARRAY:
+        writer.OpenArray();
+        for (const auto& value : node.GetArray()) {
+            Write(writer, value);
+        }
+        writer.CloseArray();
+        break;
+    default:
+        writer.Write(node);
+    }
+}
+
+TString TJsonNumberTokens::Serialize(const NJson::TJsonValue& node) const {
+    TStringStream out;
+    NJson::TJsonWriter writer(&out, DefaultJsonWriterConfig(), true);
+    Write(writer, node);
+    writer.Flush();
+    return out.Str();
+}
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser) {
     NJson::TStringBufStreamWrapper input(body);

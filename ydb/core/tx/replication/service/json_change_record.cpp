@@ -2,6 +2,7 @@
 
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/io_formats/json/json.h>
+#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
@@ -236,11 +237,13 @@ static bool TransformKey(T& to,
 
 static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
         const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
+        TStringBuf body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     tags.reserve(value.size());
     cells.reserve(value.size());
 
+    TMaybe<NFormats::TJsonNumberTokens> jsonTokens;
     for (const auto& [column, value] : value) {
         auto it = schema->ValueColumns.find(column);
         Y_ABORT_UNLESS(it != schema->ValueColumns.end());
@@ -254,6 +257,18 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
             continue;
         }
 
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
+            if (!jsonTokens && !jsonTokens.ConstructInPlace().Parse(body)) {
+                error = "Cannot parse JSON number tokens in change record";
+                return false;
+            }
+            const auto& node = jsonTokens->Root()[section][column];
+            const TString text = jsonTokens->Serialize(node);
+            const auto bytes = pool.AppendString(TStringBuf(text));
+            cells.emplace_back(bytes.data(), bytes.size());
+            continue;
+        }
+
         if (!NFormats::MakeCell(cells.emplace_back(), value, it->second.Type, pool, error)) {
             return false;
         }
@@ -264,11 +279,12 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
 
 static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
         const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
+        TStringBuf body, TStringBuf section,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     TVector<NTable::TTag> tags;
     TVector<TCell> cells;
-    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
+    if (!ParseValue(tags, cells, from, ysonValues, body, section, schema, pool, error)) {
         return false;
     }
 
@@ -295,10 +311,10 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
     }
 
     if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], GetBody(), "update", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], GetBody(), "reset", Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("erase")) {
         record.MutableErase();

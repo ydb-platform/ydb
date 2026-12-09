@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             .StreamFormat = Debezium ? NKikimrSchemeOp::ECdcStreamFormatDebeziumJson : NKikimrSchemeOp::ECdcStreamFormatJson,
             .StreamMode = Debezium ? NKikimrSchemeOp::ECdcStreamModeNewAndOldImages : NKikimrSchemeOp::ECdcStreamModeUpdate,
         }));
-        const TString nested = R"({"array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567,true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"})";
+        const TString nested = R"({"array":[-0.0,{"negative":-0.0},0,0.0,-1,1.2345678901234567, 1.00000000000000025 ,1e+002,"1e+002",true,null,18446744073709551615,-9223372036854775808],"escaped\"key":"-0\n\"\\"})";
         const TString text = "-0\n\"\\строка";
         const auto writeScalar = [](const NJson::TJsonValue& value) {
             TStringStream out;
@@ -228,6 +228,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(json["payload"]["before"]), NJson::WriteJson(update));
             }
             UNIT_ASSERT_VALUES_EQUAL(update["text"].GetString(), text);
+            UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"(,1.00000000000000025,1e+002,"1e+002",)");
             const auto& array = update["json"]["array"];
             for (const auto* zero : {&array[0], &array[1]["negative"]}) {
                 UNIT_ASSERT_VALUES_EQUAL(zero->GetType(), NJson::JSON_DOUBLE);
@@ -515,6 +516,26 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             const TSerializedCellVec values(updates.GetData());
             UNIT_ASSERT_VALUES_EQUAL(values.GetCells().size(), 1);
             UNIT_ASSERT_VALUES_EQUAL_C(values.GetCells()[0].AsValue<double>(), 93.829127966695111, operation);
+        }
+    }
+
+    Y_UNIT_TEST(DataChangeJsonNumberTokens) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint64);
+        schema->ValueColumns["value"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+        for (const auto* op : {"update", "reset"}) {
+            auto record = TChangeRecordBuilder()
+                .WithBody(TStringBuilder() << R"({"key":[1],")" << op
+                    << R"(":{"value": { "x": 0, "x": [ -0, 1.00000000000000025, 1e+002, "1e+002" ] } }})")
+                .WithSchema(schema)
+                .Build();
+
+            TMemoryPool pool(256);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+            record->Serialize(change, pool);
+            const auto& updates = change.HasUpsert() ? change.GetUpsert() : change.GetReset();
+            const TSerializedCellVec values(updates.GetData());
+            UNIT_ASSERT_VALUES_EQUAL(values.GetCells()[0].AsBuf(), R"({"x":[-0,1.00000000000000025,1e+002,"1e+002"]})");
         }
     }
 

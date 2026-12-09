@@ -135,9 +135,12 @@ namespace NKikimr {
                 const TVDiskID sourceVDisk = VDiskIDFromVDiskID(record.GetSourceVDiskID());
                 const TVDiskID targetVDisk = VDiskIDFromVDiskID(record.GetTargetVDiskID());
 
-                // check that the disk is from this group
+                // check that the disk is from this group and is a known neighbour;
+                // an out-of-topology source would make NeighborsPtr->IsLocked() throw
                 if (!SelfVDiskId.SameGroupAndGeneration(sourceVDisk) ||
-                    !SelfVDiskId.SameDisk(targetVDisk)) {
+                    !SelfVDiskId.SameDisk(targetVDisk) ||
+                    sourceVDisk == SelfVDiskId ||
+                    !SlCtx->VCtx->Top->IsValidId(sourceVDisk)) {
                     YDB_LOG_WARN_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogRead): check vdisk id failed; " "SelfVDiskId# %s sourceVDisk# %s targetVDisk# %s", SelfVDiskId.ToString().data(), sourceVDisk.ToString().data(), targetVDisk.ToString().data()));
 
                     auto result = std::make_unique<TEvBlobStorage::TEvVSyncResult>(NKikimrProto::RACE, SelfVDiskId,

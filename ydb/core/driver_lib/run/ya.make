@@ -172,6 +172,7 @@ PEERDIR(
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery

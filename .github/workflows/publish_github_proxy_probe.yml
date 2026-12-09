@@ -70,5 +70,10 @@ jobs:
             echo "::error::Public probe does not match the published SHA-256"
             exit 1
           fi
-          printf 'Published probe: %s\n\nTo activate: set `GH_PROXY_PROBE_PROD_SHA256` to `%s`.\n' \
-            "$url" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          source_commit=$(git rev-parse HEAD)
+          {
+            printf 'Source commit: [`%s`](%s/%s/commit/%s)\n\n' \
+              "$source_commit" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$source_commit"
+            printf 'Published probe: %s\n\n' "$url"
+            printf 'File SHA-256 (set `GH_PROXY_PROBE_PROD_SHA256` to this value to activate): `%s`\n' "$sha"
+          } >> "$GITHUB_STEP_SUMMARY"

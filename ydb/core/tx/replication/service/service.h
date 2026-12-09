@@ -162,6 +162,8 @@ struct TEvService {
 
 namespace NService {
 
+constexpr size_t MaxCachedTxIdsPerSession = 1000;
+
 inline TString MakeDiscoveryPath(const TString& tenant) {
     return "rs+" + tenant;
 }

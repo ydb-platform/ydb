@@ -306,10 +306,10 @@ private:
         if (record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
             Request_->SetRuHeader(record.GetConsumedRu());
 
-            Ydb::Table::ExecuteScanQueryPartialResponse response;
-            TString out;
+            auto& response = PendingResult_;
             auto& kqpResponse = record.GetResponse();
             response.set_status(Ydb::StatusIds::SUCCESS);
+            response.mutable_issues()->CopyFrom(issueMessage);
 
             bool reportStats = NeedReportStats(*Request_->GetProtoRequest());
             bool reportPlan = reportStats && NeedReportPlan(*Request_->GetProtoRequest());
@@ -334,17 +334,6 @@ private:
                 if (collectDiagnostics) {
                     response.mutable_result()->mutable_query_stats()->set_query_meta(kqpResponse.GetQueryDiagnostics());
                 }
-            }
-
-            if (!issueMessage.empty() && !response.result().has_query_stats()) {
-                // A successful scan part must contain a result set or statistics.
-                // With no statistics, carry final warnings on a zero-row part of the same result set.
-                response.mutable_result()->mutable_result_set()->mutable_columns()->Swap(&ResultColumns_);
-            }
-            if (response.has_result()) {
-                response.mutable_issues()->CopyFrom(issueMessage);
-                Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-                Request_->SendSerializedResult(std::move(out), record.GetYdbStatus());
             }
         }
         ReplyFinishStream(record.GetYdbStatus(), issueMessage);
@@ -371,33 +360,24 @@ private:
 
         auto& evRecord = ev->Get()->Record;
 
-        Ydb::Table::ExecuteScanQueryPartialResponse response;
-
-        {
-            response.set_status(StatusIds::SUCCESS);
-            auto result = response.mutable_result();
-            if (!LastSeqNo_) {
-                ResultColumns_.CopyFrom(evRecord.GetResultSet().columns());
-            }
-            result->mutable_result_set()->Swap(evRecord.MutableResultSet());
-
-            if (evRecord.HasVirtualTimestamp()) {
-                auto snap = result->mutable_snapshot();
-                auto ts = evRecord.GetVirtualTimestamp();
-                snap->set_plan_step(ts.GetStep());
-                snap->set_tx_id(ts.GetTxId());
-            }
+        FlushPendingResult();
+        PendingResult_.set_status(StatusIds::SUCCESS);
+        auto* result = PendingResult_.mutable_result();
+        result->mutable_result_set()->Swap(evRecord.MutableResultSet());
+        if (evRecord.HasVirtualTimestamp()) {
+            auto* snap = result->mutable_snapshot();
+            snap->set_plan_step(evRecord.GetVirtualTimestamp().GetStep());
+            snap->set_tx_id(evRecord.GetVirtualTimestamp().GetTxId());
         }
 
-        TString out;
-        Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-
-        FlowControl_.PushResponse(out.size());
+        // Without a stats part, only a channel's final batch can carry the final issues.
+        // Another channel may still produce data, in which case we flush this one first.
+        if (!evRecord.GetFinished() || NeedReportStats(*Request_->GetProtoRequest())) {
+            FlushPendingResult();
+        }
         const i64 freeSpaceBytes = FlowControl_.FreeSpaceBytes();
         LastSeqNo_ = evRecord.GetSeqNo();
         AckedFreeSpaceBytes_ = freeSpaceBytes;
-
-        Request_->SendSerializedResult(std::move(out), StatusIds::SUCCESS);
 
         YDB_LOG_DEBUG_CTX(ctx, "Send stream data ack",
             {"selfId", this->SelfId()},
@@ -413,6 +393,16 @@ private:
     }
 
 private:
+    void FlushPendingResult() {
+        if (PendingResult_.has_result()) {
+            TString out;
+            Y_PROTOBUF_SUPPRESS_NODISCARD PendingResult_.SerializeToString(&out);
+            FlowControl_.PushResponse(out.size());
+            Request_->SendSerializedResult(std::move(out), StatusIds::SUCCESS);
+            PendingResult_.Clear();
+        }
+    }
+
     void SetTimeoutTimer(TDuration timeout, const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Set stream timeout timer",
             {"selfId", this->SelfId()},
@@ -489,6 +479,7 @@ private:
         YDB_LOG_INFO("Finish grpc stream",
             {"status", Ydb::StatusIds::StatusCode_Name(status)});
 
+        FlushPendingResult();
         if (status != Ydb::StatusIds::SUCCESS) {
             TString out;
             Ydb::Table::ExecuteScanQueryPartialResponse response;
@@ -505,7 +496,7 @@ private:
 private:
     std::shared_ptr<TEvStreamExecuteScanQueryRequest> Request_;
     TRpcFlowControlState FlowControl_;
-    google::protobuf::RepeatedPtrField<Ydb::Column> ResultColumns_;
+    Ydb::Table::ExecuteScanQueryPartialResponse PendingResult_;
     TMaybe<ui64> LastSeqNo_;
     i64 AckedFreeSpaceBytes_ = 0;
 

@@ -11,6 +11,9 @@
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -65,8 +68,14 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
         );
     }
 
-    void PrepareSchemeQuery() {
+    void PrepareSchemeQuery(bool waitForProxy = true) {
         if (!Send(MakeKqpCompileServiceID(SelfId().NodeId()), BuildCompileRequest().release())) {
+            // The local KQP proxy registers its compile service during bootstrap.
+            if (waitForProxy && Send(MakeKqpProxyID(SelfId().NodeId()), new TEvKqp::TEvProxyPingRequest(),
+                    IEventHandle::FlagTrackDelivery)) {
+                Become(&TThis::StateWaitForProxy);
+                return;
+            }
             return Finish(Ydb::StatusIds::INTERNAL_ERROR, "cannot send query request");
         }
         Become(&TThis::StateExecute);
@@ -105,6 +114,12 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
                 if (create.GetCreateResourcePool().GetName() == name) {
                     create.SetFailOnExist(true);
                     create.SetWorkingDir(WorkloadPath.substr(0, WorkloadPath.rfind('/')));
+                    if (EnsurePoolDirectory) {
+                        PoolCreation = std::move(create);
+                        Become(&TThis::StateEnsurePoolDirectory);
+                        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+                        return;
+                    }
                     return Finish(result->Status, std::move(create));
                 }
             }
@@ -139,12 +154,62 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
         return Finish(Ydb::StatusIds::GENERIC_ERROR, "no supported create operation");
     }
 
+    void CreatePoolDirectory(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        auto& record = request->Record;
+        record.SetTxId(ev->Get()->TxId);
+        record.SetOwner(BUILTIN_ACL_METADATA);
+        record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
+        auto& mkdir = *record.AddTransaction();
+        mkdir.SetWorkingDir(Database);
+        mkdir.SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
+        mkdir.SetInternal(true);
+        mkdir.SetFailOnExist(false);
+        mkdir.MutableMkDir()->SetName(TStringBuilder() << NBackup::WorkloadDatabaseRoot << "pools");
+        Send(ReplyTo, std::move(request));
+    }
+
+    void HandlePoolDirectory(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        switch (record.GetStatus()) {
+            case NKikimrScheme::StatusAccepted:
+                Send(ReplyTo, new TEvSchemeShard::TEvNotifyTxCompletion(record.GetTxId()));
+                return;
+            case NKikimrScheme::StatusAlreadyExists:
+            case NKikimrScheme::StatusSuccess:
+                return Finish(Ydb::StatusIds::SUCCESS, std::move(*PoolCreation));
+            case NKikimrScheme::StatusMultipleModifications:
+                if (record.GetPathCreateTxId()) {
+                    Send(ReplyTo, new TEvSchemeShard::TEvNotifyTxCompletion(record.GetPathCreateTxId()));
+                    return;
+                }
+                break;
+            default:
+                break;
+        }
+        Finish(Ydb::StatusIds::SCHEME_ERROR, TStringBuilder() << "Cannot create pools directory: "
+            << NKikimrScheme::EStatus_Name(record.GetStatus()) << " " << record.GetReason());
+    }
+
+    STATEFN(StateEnsurePoolDirectory) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, CreatePoolDirectory);
+            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, HandlePoolDirectory);
+            IgnoreFunc(TEvSchemeShard::TEvNotifyTxCompletionRegistered);
+            case TEvSchemeShard::TEvNotifyTxCompletionResult::EventType:
+                return Finish(Ydb::StatusIds::SUCCESS, std::move(*PoolCreation));
+            default:
+                return StateBase(ev);
+        }
+    }
+
     void ExecuteClassifier() {
         auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
         auto& query = *request->Record.MutableRequest();
         query.SetDatabase(Database);
         query.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
         query.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        query.SetIsInternalCall(true);
         query.SetQuery(SchemeQuery);
         query.SetTimeoutMs(60000);
         if (Identity) {
@@ -192,7 +257,7 @@ public:
         ui64 importId,
         ui32 itemIdx,
         const TString& schemeQuery,
-        const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity
+        const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity, bool ensurePoolDirectory
     )
         : ReplyTo(replyTo)
         , ImportId(importId)
@@ -202,6 +267,7 @@ public:
         , WorkloadKind(workloadKind)
         , WorkloadPath(workloadPath)
         , Identity(identity)
+        , EnsurePoolDirectory(ensurePoolDirectory)
     {
     }
 
@@ -218,6 +284,17 @@ public:
     STATEFN(StateBase) {
         switch (ev->GetTypeRewrite()) {
             sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateWaitForProxy) {
+        switch (ev->GetTypeRewrite()) {
+            case TEvKqp::TEvProxyPingResponse::EventType:
+                return PrepareSchemeQuery(false);
+            case TEvents::TEvUndelivered::EventType:
+                return Finish(Ydb::StatusIds::UNAVAILABLE, "KQP proxy is unavailable");
+            default:
+                return StateBase(ev);
         }
     }
 
@@ -247,6 +324,8 @@ private:
     NBackup::EWorkloadObject WorkloadKind;
     TString WorkloadPath;
     TString Identity;
+    const bool EnsurePoolDirectory;
+    std::optional<NKikimrSchemeOp::TModifyScheme> PoolCreation;
 
     // The following pointer-type event arguments are necessary for constructing the compile request.
     // These pointers must remain valid until the compilation response is received.
@@ -257,8 +336,8 @@ private:
 
 }; // TSchemeQueryExecutor
 
-IActor* CreateSchemeQueryExecutor(NActors::TActorId replyTo, ui64 importId, ui32 itemIdx, const TString& schemeQuery, const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity) {
-    return new TSchemeQueryExecutor(replyTo, importId, itemIdx, schemeQuery, database, workloadKind, workloadPath, identity);
+IActor* CreateSchemeQueryExecutor(NActors::TActorId replyTo, ui64 importId, ui32 itemIdx, const TString& schemeQuery, const TString& database, NBackup::EWorkloadObject workloadKind, const TString& workloadPath, const TString& identity, bool ensurePoolDirectory) {
+    return new TSchemeQueryExecutor(replyTo, importId, itemIdx, schemeQuery, database, workloadKind, workloadPath, identity, ensurePoolDirectory);
 }
 
 } // NKikimr::NSchemeShard

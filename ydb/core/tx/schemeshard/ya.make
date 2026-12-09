@@ -381,6 +381,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/kqp/common/events
     ydb/core/backup/common
+    ydb/services/workload_manager/common
     ydb/core/backup/regexp
     ydb/core/blob_depot
     ydb/core/blobstorage/base

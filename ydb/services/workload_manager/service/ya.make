@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    get_version.cpp
     service.cpp
 )
 
@@ -13,6 +14,10 @@ PEERDIR(
     ydb/core/mind
     ydb/core/protos
     ydb/core/resource_pools
+    ydb/core/tx/scheme_cache
+    ydb/library/query_actor
+    ydb/library/sql_identifier
+    ydb/services/metadata
     ydb/library/actors/core
     ydb/library/actors/interconnect
     ydb/services/workload_manager

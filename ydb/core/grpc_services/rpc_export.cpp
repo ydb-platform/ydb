@@ -9,6 +9,8 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/services/workload_manager/common/service_id.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/core/backup/regexp/regexp.h>
@@ -288,6 +290,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         *createExport.MutableOperationParams() = request.operation_params();
 
         createExport.SetWorkloadBackupEnabled(WorkloadBackupEnabled);
+        if (WorkloadVersion) {
+            createExport.SetWorkloadVersion(WorkloadVersion);
+        }
         for (const auto& name : ClassifierNames) {
             createExport.AddClassifierNames(name);
         }
@@ -443,6 +448,15 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 return this->Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Nothing to export");
             }
 
+            if constexpr (IsS3Export || IsFsExport) {
+                if (this->GetProtoRequest()->settings().has_encryption_settings() && !WorkloadVersion &&
+                    (!ClassifierNames.empty() || AnyOf(ExportItems, [](const auto& item) { return item.second.IsResourcePool; }))) {
+                    this->Become(&TDerived::StateGetVersion);
+                    this->Send(NWorkloadManager::MakeServiceId(this->SelfId().NodeId()),
+                        new NWorkloadManager::TEvGetVersion(CanonizePath(this->GetDatabaseName())), IEventHandle::FlagTrackDelivery);
+                    return;
+                }
+            }
             this->AllocateTxId();
             this->Become(&TDerived::StateWait);
             return;
@@ -835,6 +849,28 @@ public:
         NextStage();
     }
 
+    void Handle(NWorkloadManager::TEvGetVersionResponse::TPtr& ev) {
+        const auto& result = *ev->Get();
+        if (result.Status != StatusIds::SUCCESS) {
+            google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage> issues;
+            NYql::IssuesToMessage(result.Issues, &issues);
+            return this->Reply(result.Status, issues);
+        }
+        if (result.Version.empty()) {
+            return this->Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::DEFAULT_ERROR, "Missing workload version");
+        }
+        WorkloadVersion = result.Version;
+        NextStage();
+    }
+
+    STATEFN(StateGetVersion) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NWorkloadManager::TEvGetVersionResponse, Handle);
+            case TEvents::TEvUndelivered::EventType:
+                return this->Reply(StatusIds::UNAVAILABLE, TIssuesIds::DEFAULT_ERROR, "Workload service is unavailable");
+        }
+    }
+
     STATEFN(StateReadWorkload) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWorkloadNames, Handle);
@@ -856,6 +892,7 @@ public:
     }
 
 private:
+    TString WorkloadVersion;
     bool WorkloadBackupEnabled = false;
     bool ReadWorkload = false;
     TVector<TString> ClassifierNames;

@@ -2777,6 +2777,7 @@ message TExportMetadata {
         optional uint32 MappingIndex = 2;
     }
     repeated TClassifierItem Classifiers = 5;
+    optional string WorkloadVersion = 6;
 
     repeated TSchemaMappingItem SchemaMapping = 1;
 

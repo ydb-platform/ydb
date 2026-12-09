@@ -8,6 +8,8 @@
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 
+#include <ydb/services/workload_manager/common/service_id.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/core/backup/common/checksum.h>
@@ -201,6 +203,37 @@ protected:
         }
     }
 
+    void CheckWorkloadVersion(const TWorkloadVersion& workloadVersion, void (TDerived::*onMatch)()) {
+        if (workloadVersion.Version.empty()) {
+            return Fail("Missing workload version in encrypted export");
+        }
+        ExpectedVersion = workloadVersion.Version;
+        OnVersionMatch = onMatch;
+        this->Become(&TExportFilesUploader::WaitForVersion);
+        this->Send(NWorkloadManager::MakeServiceId(this->SelfId().NodeId()), new NWorkloadManager::TEvGetVersion(workloadVersion.Database),
+            IEventHandle::FlagTrackDelivery);
+    }
+
+    STATEFN(WaitForVersion) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NWorkloadManager::TEvGetVersionResponse, HandleVersion);
+            case TEvents::TEvUndelivered::EventType:
+                return Fail("Workload service is unavailable");
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    void HandleVersion(NWorkloadManager::TEvGetVersionResponse::TPtr& ev) {
+        const auto& result = *ev->Get();
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            return Fail(result.Issues.ToOneLineString());
+        }
+        if (ExpectedVersion != result.Version) {
+            return Fail("Workload version changed during encrypted export");
+        }
+        (static_cast<TDerived*>(this)->*OnVersionMatch)();
+    }
+
     void Success() {
         OnFilesUploaded(true, {});
     }
@@ -222,6 +255,8 @@ public:
     }
 
 private:
+    TString ExpectedVersion;
+    void (TDerived::*OnVersionMatch)() = nullptr;
     const ui32 NumberOfRetries;
     TString DestinationPrefix;
     TString EncryptionAlgorithm;
@@ -554,6 +589,8 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
 
             ResourcesDescriber = this->Register(new TKesusResourcesDescriber(this->SelfId(), KesusTabletId));
             this->Become(&TThis::StateWaitResources);
+        } else if (IV && PathType == NKikimrSchemeOp::EPathTypeResourcePool) {
+            this->CheckWorkloadVersion(WorkloadVersion, &TThis::StartUploadFiles);
         } else {
             StartUploadFiles();
         }
@@ -709,7 +746,7 @@ public:
         NBackup::TMetadata metadata,
         bool enablePermissions,
         bool enableChecksums,
-        const TMaybe<NBackup::TEncryptionIV>& iv
+        const TMaybe<NBackup::TEncryptionIV>& iv, TWorkloadVersion workloadVersion
     )
         : TExportFilesUploader<TSchemeUploader, TSettings>(settings, GetSchemeDestinationPrefix(settings, itemIdx))
         , SchemeShard(schemeShard)
@@ -717,6 +754,7 @@ public:
         , ItemIdx(itemIdx)
         , SourcePathId(sourcePathId)
         , IV(iv)
+        , WorkloadVersion(std::move(workloadVersion))
         , DatabaseRoot(databaseRoot)
         , EnablePermissions(enablePermissions)
         , EnableChecksums(enableChecksums)
@@ -761,6 +799,7 @@ private:
 
     TMaybe<NBackup::TEncryptionIV> IV;
 
+    const TWorkloadVersion WorkloadVersion;
     TString DatabaseRoot;
     TString Scheme;
     const bool EnablePermissions;
@@ -848,7 +887,7 @@ public:
             names.push_back(classifier.GetName());
         }
         if (names.empty()) {
-            StartUpload({});
+            StartUpload();
         } else {
             this->Become(&TExportMetadataUploader::WaitForClassifiers);
             this->Register(new TReadExportClassifiers(Database, std::move(names)));
@@ -867,11 +906,16 @@ private:
         if (ev->Get()->Error) {
             return this->Fail(ev->Get()->Error);
         }
-        StartUpload(ev->Get()->Queries);
+        Queries = std::move(ev->Get()->Queries);
+        if (IV) {
+            this->CheckWorkloadVersion({Database, ExportMetadata.GetWorkloadVersion()}, &TExportMetadataUploader::StartUpload);
+        } else {
+            StartUpload();
+        }
     }
 
-    void StartUpload(const THashMap<TString, TString>& queries) {
-        if (!AddClassifierFiles(queries) || !AddBackupMetadata() || !AddSchemaMappingMetadata() || !AddSchemaMappingJson()) {
+    void StartUpload() {
+        if (!AddClassifierFiles(Queries) || !AddBackupMetadata() || !AddSchemaMappingMetadata() || !AddSchemaMappingJson()) {
             return;
         }
         this->UploadFiles();
@@ -988,6 +1032,7 @@ private:
     ui64 ExportId;
     bool EnableChecksums = false;
 
+    THashMap<TString, TString> Queries;
     NKikimrSchemeOp::TExportMetadata ExportMetadata;
     TString Database;
 
@@ -997,10 +1042,10 @@ private:
 template <typename TSettings>
 IActor* CreateSchemeUploader(TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
     const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
-    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
+    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv, TWorkloadVersion workloadVersion
 ) {
     return new TSchemeUploader(schemeShard, exportId, itemIdx, sourcePathId, settings, databaseRoot,
-        std::move(metadata), enablePermissions, enableChecksums, iv);
+        std::move(metadata), enablePermissions, enableChecksums, iv, std::move(workloadVersion));
 }
 
 template <typename TSettings>
@@ -1014,13 +1059,13 @@ NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui6
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToS3Settings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
     const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
-    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
+    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv, TWorkloadVersion workloadVersion
 );
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
     const Ydb::Export::ExportToFsSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
-    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
+    bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv, TWorkloadVersion workloadVersion
 );
 
 template NActors::IActor* CreateExportMetadataUploader<Ydb::Export::ExportToS3Settings>(

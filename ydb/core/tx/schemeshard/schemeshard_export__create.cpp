@@ -289,6 +289,9 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 exportInfo->EnableChecksums = AppData()->FeatureFlags.GetEnableChecksumsExport();
                 exportInfo->EnablePermissions = AppData()->FeatureFlags.GetEnablePermissionsExport();
             }
+            if (createExportRequest.HasWorkloadVersion()) {
+                exportInfo->ExportMetadata.SetWorkloadVersion(createExportRequest.GetWorkloadVersion());
+            }
             for (const auto& name : createExportRequest.GetClassifierNames()) {
                 exportInfo->ExportMetadata.AddClassifiers()->SetName(name);
             }
@@ -353,7 +356,7 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
 
         NIceDb::TNiceDb db(txc.DB);
         Self->PersistCreateExport(db, *exportInfo);
-        if (exportInfo->ExportMetadata.ClassifiersSize()) {
+        if (exportInfo->ExportMetadata.ClassifiersSize() || exportInfo->ExportMetadata.HasWorkloadVersion()) {
             Self->PersistExportMetadata(db, *exportInfo);
             const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
             if (txc.DB.GetCommitRedoBytes() >= limitBytes) {
@@ -696,11 +699,15 @@ private:
             iv = NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
         }
 
+        TWorkloadVersion workloadVersion;
+        if (iv && item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool) {
+            workloadVersion = {TPath::Init(exportInfo.DomainPathId, Self).PathString(), exportInfo.ExportMetadata.GetWorkloadVersion()};
+        }
         item.SchemeUploader = ctx.Register(CreateSchemeUploader(
             Self->SelfId(), exportInfo.Id, itemIdx, item.SourcePathId,
             exportSettings, databaseRoot, std::move(metadata),
             exportInfo.EnablePermissions, exportInfo.EnableChecksums,
-            iv
+            iv, std::move(workloadVersion)
         ));
         Self->RunningExportSchemeUploaders.emplace(item.SchemeUploader);
     }

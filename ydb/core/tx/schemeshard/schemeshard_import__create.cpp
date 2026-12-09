@@ -683,18 +683,38 @@ private:
         }
     }
 
-    bool HasUnfinishedPool(const TImportInfo& importInfo) const {
-        return AnyOf(importInfo.Items, [](const auto& item) {
-            return item.WorkloadKind == NBackup::EWorkloadObject::Pool && item.State != EState::Done;
-        });
+    void StartWorkloadCreation(TImportInfo& importInfo, ui32 itemIdx, const TActorContext& ctx) {
+        auto& item = importInfo.Items.at(itemIdx);
+        if (item.WorkloadKind == NBackup::EWorkloadObject::Classifier) {
+            StartNextClassifier(importInfo, ctx);
+        } else {
+            LaunchWorkloadExecutor(importInfo, itemIdx, ctx);
+        }
     }
 
-    void StartWorkloadCreation(TImportInfo& importInfo, ui32 itemIdx, const TActorContext& ctx, bool poolsFinished = false) {
+    void StartNextClassifier(TImportInfo& importInfo, const TActorContext& ctx) {
+        TMaybe<ui32> next;
+        for (ui32 i : xrange(importInfo.Items.size())) {
+            const auto& item = importInfo.Items[i];
+            if (item.State == EState::Done) {
+                continue;
+            }
+            if (item.WorkloadKind == NBackup::EWorkloadObject::Pool) {
+                return;
+            }
+            // Only the first unfinished classifier may run, including after a restart.
+            if (!next && item.WorkloadKind == NBackup::EWorkloadObject::Classifier) {
+                next = i;
+            }
+        }
+        if (next) {
+            LaunchWorkloadExecutor(importInfo, *next, ctx);
+        }
+    }
+
+    void LaunchWorkloadExecutor(TImportInfo& importInfo, ui32 itemIdx, const TActorContext& ctx) {
         auto& item = importInfo.Items.at(itemIdx);
         if (importInfo.State != EState::Waiting || item.SchemeQueryExecutor || item.PreparedCreationQuery || item.State != EState::CreateSchemeObject) {
-            return;
-        }
-        if (item.WorkloadKind == NBackup::EWorkloadObject::Classifier && !poolsFinished && HasUnfinishedPool(importInfo)) {
             return;
         }
         const auto database = TPath::Init(importInfo.DomainPathId, Self).PathString();
@@ -702,18 +722,14 @@ private:
         if (identity.empty() && importInfo.UserSID) {
             identity = NACLib::TUserToken(*importInfo.UserSID, TVector<NACLib::TSID>{}).SerializeAsString();
         }
-        item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(Self->SelfId(), importInfo.Id, itemIdx,
-            item.CreationQuery, database, item.WorkloadKind, item.DstPathName, identity));
-        Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
-    }
-
-    void StartReadyClassifiers(TImportInfo& importInfo, const TActorContext& ctx) {
-        for (ui32 i : xrange(importInfo.Items.size())) {
-            const auto& item = importInfo.Items[i];
-            if (item.WorkloadKind == NBackup::EWorkloadObject::Classifier) {
-                StartWorkloadCreation(importInfo, i, ctx, /*poolsFinished=*/true);
-            }
+        bool ensurePoolDirectory = false;
+        if (item.WorkloadKind == NBackup::EWorkloadObject::Pool) {
+            const auto directory = TPath::Resolve(item.DstPathName, Self).Parent();
+            ensurePoolDirectory = !directory.IsResolved() || directory.IsDeleted() || !directory.Base()->IsCreateFinished();
         }
+        item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(Self->SelfId(), importInfo.Id, itemIdx,
+            item.CreationQuery, database, item.WorkloadKind, item.DstPathName, identity, ensurePoolDirectory));
+        Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
     }
 
     void FinishWorkloadItem(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, ui32 itemIdx,
@@ -725,9 +741,7 @@ private:
             item.Issue = TStringBuilder() << item.SrcPath << ": " << error;
         }
         Self->PersistImportItemState(db, *importInfo, itemIdx);
-        if (item.WorkloadKind == NBackup::EWorkloadObject::Pool && !HasUnfinishedPool(*importInfo)) {
-            StartReadyClassifiers(*importInfo, ctx);
-        }
+        StartNextClassifier(*importInfo, ctx);
         CheckImportCompletion(db, importInfo, ctx);
     }
 
@@ -2221,7 +2235,7 @@ private:
     void OnSchemeQueryPreparation(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeQueryResult);
         const auto& message = *SchemeQueryResult.Get()->Get();
-        const TString error = std::holds_alternative<TString>(message.Result) ? std::get<TString>(message.Result) : "";
+        TString error = std::holds_alternative<TString>(message.Result) ? std::get<TString>(message.Result) : "";
 
         YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeQueryPreparation",
             {"id", message.ImportId},
@@ -2267,6 +2281,9 @@ private:
 
         if (item.WorkloadKind != NBackup::EWorkloadObject::None && (message.Status != Ydb::StatusIds::SUCCESS ||
             item.WorkloadKind == NBackup::EWorkloadObject::Classifier)) {
+            if (error.empty() && message.Status != Ydb::StatusIds::SUCCESS) {
+                error = TStringBuilder() << "KQP returned " << Ydb::StatusIds::StatusCode_Name(message.Status);
+            }
             return FinishWorkloadItem(db, importInfo, message.ItemIdx, error, ctx);
         }
 

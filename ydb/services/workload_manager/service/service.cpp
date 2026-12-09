@@ -1,4 +1,5 @@
 #include "service.h"
+#include "get_version.h"
 #include "workload_service_impl.h"
 
 #include <ydb/core/base/appdata_fwd.h>
@@ -171,6 +172,10 @@ public:
         }
     }
 
+    void Handle(TEvGetVersion::TPtr& ev) {
+        Register(CreateGetVersionActor(std::move(ev)));
+    }
+
     void Handle(TEvSubscribeOnPoolChanges::TPtr& ev) {
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
@@ -257,6 +262,7 @@ public:
         hFunc(TEvTenantNodeEnumerator::TEvLookupResult, Handle);
         hFunc(TEvents::TEvUndelivered, Handle);
 
+        hFunc(TEvGetVersion, Handle);
         hFunc(TEvSubscribeOnPoolChanges, Handle);
         hFunc(TEvPlaceRequestIntoPool, Handle);
         hFunc(TEvCleanupRequest, Handle);

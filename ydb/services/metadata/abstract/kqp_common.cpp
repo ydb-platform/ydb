@@ -35,6 +35,17 @@ TString IClassBehaviour::GetStorageHistoryTablePath() const {
     return GetStoragePrefix() + "/" + internalTablePath;
 }
 
+TString IClassBehaviour::GetStorageHistoryTablePathForDatabase(const TString& database) const {
+    const TString internalTablePath = GetInternalStorageHistoryTablePath();
+    if (!internalTablePath) {
+        return "";
+    }
+
+    const TString path = NProvider::TServiceOperator::GetPath();
+    Y_ABORT_UNLESS(path);
+    return CanonizePath(database + "/" + path + "/" + internalTablePath);
+}
+
 NInitializer::IInitializationBehaviour::TPtr IClassBehaviour::GetInitializer() const {
     if (!Initializer) {
         Initializer = ConstructInitializer();

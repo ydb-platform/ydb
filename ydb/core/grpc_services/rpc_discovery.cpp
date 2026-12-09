@@ -75,21 +75,9 @@ public:
                 HostnamePrefix = "new-";
             }
         }
-<<<<<<< HEAD
         // Request-specific hostnames need raw entries instead of the shared serialized response.
         const bool unfiltered = Request->GetEndpointId().empty()
-            && Request->GetProtoRequest()->Getservice().empty() && !PrefixHostnames;
-=======
-        // Request-specific hostnames need raw entries and cannot use the shared snapshot hash.
-        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && HostnamePrefix.empty();
-        NDiscovery::TDiscoveryPoll poll;
-        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
-            poll = {request.snapshot_hash(), Request->SslServer()};
-            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
-                system->Send(self, new TEvents::TEvPoisonPill);
-            });
-        }
->>>>>>> 49cf0710c60 (add second type of balancers)
+            && Request->GetProtoRequest()->Getservice().empty() && HostnamePrefix.empty();
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             database, unfiltered, SelfId(), CacheId));
 
@@ -188,11 +176,7 @@ public:
                 for (auto& [actorId, info] : LookupResponse->InfoEntries) {
                     NKikimrStateStorage::TEndpointBoardEntry entry;
                     if (entry.ParseFromString(info.Payload)) {
-<<<<<<< HEAD
-                        entry.SetAddress(TStringBuilder() << "new-" << entry.GetAddress());
-=======
                         entry.SetAddress(TStringBuilder() << HostnamePrefix << entry.GetAddress());
->>>>>>> 49cf0710c60 (add second type of balancers)
                         info.Payload = entry.SerializeAsString();
                     }
                 }

@@ -8,6 +8,7 @@
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
+#include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
@@ -2019,6 +2020,94 @@ Y_UNIT_TEST_SUITE(EvWrite) {
             AFL_VERIFY(writer.Write(batch, columnIds, lockId) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
             AFL_VERIFY(writer.Abort() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         }
+    }
+}
+
+Y_UNIT_TEST_SUITE(WritingBuffer) {
+    const std::vector<NArrow::NTest::TTestColumn> Schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)),
+        NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
+    const std::vector<ui32> ColumnIds = { 1, 2 };
+    constexpr ui64 TableId = 1;
+
+    std::shared_ptr<arrow::RecordBatch> MakeBatch(const ui64 startKey) {
+        using namespace NArrow;
+        NConstruction::IArrayBuilder::TPtr keyColumn =
+            std::make_shared<NConstruction::TSimpleArrayConstructor<NConstruction::TIntSeqFiller<arrow::UInt64Type>>>("key", startKey);
+        NConstruction::IArrayBuilder::TPtr column = std::make_shared<NConstruction::TSimpleArrayConstructor<NConstruction::TStringPoolFiller>>(
+            "field", NConstruction::TStringPoolFiller(8, 100));
+        return NConstruction::TRecordBatchConstructor({ keyColumn, column }).BuildBatch(128);
+    }
+
+    void Setup(TTestBasicRuntime & runtime, const bool bufferNonBulkWrites) {
+        TTester::Setup(runtime);
+        auto& config = runtime.GetAppData().ColumnShardConfig;
+        config.SetWritingBufferDurationMs(100);
+        config.SetOnlyBulkUpsertWritingBuffer(!bufferNonBulkWrites);
+        Y_UNUSED(PrepareTablet(runtime, TableId, Schema));
+    }
+
+    Y_UNIT_TEST(IdleShardDoesNotFlush) {
+        TTestBasicRuntime runtime;
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        ui32 flushes = 0;
+        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
+            ++flushes;
+        });
+        Setup(runtime, /*bufferNonBulkWrites=*/false);
+
+        runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(flushes, 0);
+    }
+
+    Y_UNIT_TEST(ImmediateWritesDoNotScheduleFlush) {
+        TTestBasicRuntime runtime;
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        ui32 flushes = 0;
+        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
+            ++flushes;
+        });
+        Setup(runtime, /*bufferNonBulkWrites=*/false);
+
+        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
+        for (ui64 i = 0; i < 3; ++i) {
+            YDB_LOG_VERIFY(writer.Write(MakeBatch(i * 1000), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
+        runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(flushes, 0);
+    }
+
+    Y_UNIT_TEST(BufferedWriteFlushesOnce) {
+        TTestBasicRuntime runtime;
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        ui32 flushes = 0;
+        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
+            ++flushes;
+        });
+        Setup(runtime, /*bufferNonBulkWrites=*/true);
+
+        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
+        YDB_LOG_VERIFY(writer.Write(MakeBatch(0), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(flushes, 1);
+
+        runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(flushes, 1);
+
+        YDB_LOG_VERIFY(writer.Write(MakeBatch(1000), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(flushes, 2);
+    }
+
+    Y_UNIT_TEST(WriteAfterAbortedImmediateWrite) {
+        TTestBasicRuntime runtime;
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        Setup(runtime, /*bufferNonBulkWrites=*/false);
+
+        {
+            NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
+            YDB_LOG_VERIFY(writer.Write(MakeBatch(0), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            YDB_LOG_VERIFY(writer.Abort() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
+        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 333);
+        UNIT_ASSERT_VALUES_EQUAL(writer.Write(MakeBatch(1000), ColumnIds, 112), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
 }
 

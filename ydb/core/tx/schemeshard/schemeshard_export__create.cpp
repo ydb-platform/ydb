@@ -586,9 +586,9 @@ private:
                 auto& item = exportInfo.Items.at(itemIdx);
                 item.SubState = ESubState::Proposed;
 
-                YDB_LOG_INFO("TExport::TTxProgress: UploadScheme",
-                    {"info", exportInfo.ToString()},
-                    {"item", item.ToString(itemIdx)},
+                LOG_I("TExport::TTxProgress: UploadScheme"
+                    << ": info# " << exportInfo.ToString()
+                    << ", item# " << item.ToString(itemIdx)
                 );
 
                 Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
@@ -621,22 +621,6 @@ private:
             iv = NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
         }
 
-<<<<<<< HEAD
-    template <>
-    void UploadScheme<Ydb::Export::ExportToYtSettings>(TExportInfo& exportInfo, ui32 itemIdx, const TActorContext& ctx) {
-        Y_UNUSED(ctx);
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
-        auto& item = exportInfo.Items[itemIdx];
-
-        item.SubState = ESubState::Proposed;
-
-        LOG_I("TExport::TTxProgress: UploadScheme"
-            << ": info# " << exportInfo.ToString()
-            << ", item# " << item.ToString(itemIdx)
-        );
-
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-=======
         item.SchemeUploader = ctx.Register(CreateSchemeUploader(
             Self->SelfId(), exportInfo.Id, itemIdx, item.SourcePathId,
             exportSettings, databaseRoot, std::move(metadata),
@@ -644,7 +628,6 @@ private:
             iv
         ));
         Self->RunningExportSchemeUploaders.emplace(item.SchemeUploader);
->>>>>>> 30bef1cb51c (Avoid quadratic allocations when exporting schema objects (#62161))
     }
 
     template <typename TSettings>

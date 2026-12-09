@@ -90,7 +90,7 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
             UNIT_ASSERT_LT(poolCounters.TotalBytesAllocatedCntr->Val(), static_cast<i64>(large.size()));
         }
 
-        worker.Program.Reset();
+        worker.Program.reset();
         UNIT_ASSERT_VALUES_EQUAL(poolCounters.TotalBytesAllocatedCntr->Val(), 0);
     }
 

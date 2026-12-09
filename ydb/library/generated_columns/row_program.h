@@ -5,8 +5,9 @@
 
 #include <yql/essentials/public/issue/yql_issue.h>
 
-#include <util/generic/ptr.h>
 #include <util/generic/string.h>
+
+#include <memory>
 
 namespace NKikimr {
 struct TAlignedPagePoolCounters;
@@ -40,7 +41,7 @@ public:
 };
 
 struct TRowProgramResult {
-    THolder<IRowProgram> Program;
+    std::unique_ptr<IRowProgram> Program;
     NYql::TIssues Issues;
 };
 

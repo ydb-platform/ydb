@@ -17,6 +17,7 @@
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/ptr.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 
@@ -173,7 +174,7 @@ TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColum
     TRowProgramResult result;
     try {
         Y_ENSURE(memoryLimit != 0, "Generated column memory limit must be positive");
-        result.Program = MakeHolder<TRowProgram>(program, input, output, registry, memoryLimit, counters);
+        result.Program = std::make_unique<TRowProgram>(program, input, output, registry, memoryLimit, counters);
     } catch (const TMemoryLimitExceededException&) {
         result.Issues.AddIssue(NYql::TIssue("Generated column program preparation exceeded its memory limit"));
     } catch (...) {

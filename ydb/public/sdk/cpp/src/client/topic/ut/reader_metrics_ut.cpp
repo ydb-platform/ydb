@@ -381,10 +381,12 @@ NMetrics::TLabels UnitHistogramLabels(const std::string& codec) {
     return {{"topic", UnitTopic}, {"codec", codec}, {"outcome", "ok"}};
 }
 
-// One decompression task frame: a successful codec call that prepares `messages` records.
-void RunTask(TReaderMetrics::TTopic& topic, ECodec codec, size_t messages) {
+// One decompression task frame: a successful codec call that prepares `messages` records received at `receivedAt`.
+void RunTask(TReaderMetrics::TTopic& topic, ECodec codec, size_t messages,
+    std::chrono::steady_clock::time_point receivedAt = std::chrono::steady_clock::now())
+{
     using TTimings = TReaderDecompressionMetrics;
-    std::optional<TTimings::TTask> task(std::in_place, topic.Durations, TTimings::TClock::now());
+    std::optional<TTimings::TTask> task(std::in_place, topic.Durations, receivedAt);
     {
         auto timer = TTimings::TTask::TimeCodec(task, static_cast<int>(codec));
     }
@@ -1240,6 +1242,30 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(processing->RecordManyCalls() >= 49);
     }
 
+    Y_UNIT_TEST(SinglePairsOfASeriesShareOneRecordMany) {
+        TReaderState state;
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        const auto now = std::chrono::steady_clock::now();
+        for (int hours = 3; hours > 0; --hours) { // each task hands over a processing pair, then a compression pair
+            RunTask(*topic, ECodec::GZIP, 1, now - std::chrono::hours(hours));
+        }
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        const auto labels = UnitHistogramLabels("gzip");
+        const auto compression = state.Registry->GetHistogram(CompressionDurationMetric, labels);
+        const auto processing = state.Registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(compression && processing);
+        UNIT_ASSERT_VALUES_EQUAL(compression->RecordManyCalls(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(compression->Count(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(processing->RecordManyCalls(), 1u);
+        const auto values = processing->GetValues(); // three, two, then one hour old: the hand-over order
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), 3u);
+        UNIT_ASSERT(values[0] >= 3 * 3'600 && values[0] < 4 * 3'600);
+        UNIT_ASSERT(values[1] >= 2 * 3'600 && values[1] < 3 * 3'600);
+        UNIT_ASSERT(values[2] >= 3'600 && values[2] < 2 * 3'600);
+    }
+
     Y_UNIT_TEST(PendingPairsAreBoundedNotTheirWeight) {
         TReaderState state;
         auto topic = state.Metrics->GetTopic(UnitTopic);
@@ -1474,22 +1500,27 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(FailedRecordManyDefersTheBacklogToTheNextCycle) {
-        std::vector<size_t> chunks; // export thread; read after the exporter stopped
-        auto failed = NThreading::NewPromise();
+        std::vector<size_t> chunks; // export thread; read after the node's visit and after the exporter stopped
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        OnProcessingRecord(*registry, [&chunks, failed](const NMetrics::TLabels&, size_t values) mutable {
+        OnProcessingRecord(*registry, [&chunks](const NMetrics::TLabels&, size_t values) {
             chunks.push_back(values);
-            failed.TrySetValue();
             throw std::runtime_error("update failed before recording");
         });
         TReaderState state(registry, std::chrono::hours(1));
+        auto& node = state.AddNode();
+        node.MarkDirty();
+        // A processing pair, then a compression pair; marked after the node, so the first cycle visits them first.
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
         state.Exporter->Start();
 
-        UNIT_ASSERT(failed.GetFuture().Wait(TDuration::Seconds(30)));
-        state.Exporter->Stop(); // the cycle in flight ends first
+        UNIT_ASSERT(node.WaitVisits(1)); // the first cycle is past the durations; the next one is an hour away
+        const auto labels = UnitHistogramLabels("kafka_batch");
+        UNIT_ASSERT_VALUES_EQUAL(chunks.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 0u);
+        state.Exporter->Stop(); // the last pass goes on after each failed chunk
 
-        UNIT_ASSERT_VALUES_EQUAL(chunks.size(), 2u); // one in the first cycle, one in the last pass
+        UNIT_ASSERT_VALUES_EQUAL(std::accumulate(chunks.begin(), chunks.end(), size_t{0}), 4'096u);
+        UNIT_ASSERT_VALUES_EQUAL(HistogramCount(*registry, CompressionDurationMetric, labels), 1u);
     }
 
     Y_UNIT_TEST(RefusedHistogramIsNotRequestedAgain) {

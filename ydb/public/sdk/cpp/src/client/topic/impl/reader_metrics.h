@@ -195,7 +195,7 @@ public:
         }
 
     private:
-        static constexpr size_t MaxPendingSamples = 16'384; // stored pairs per topic, whatever their weight
+        static constexpr size_t MaxPendingSamples = 16'384; // pairs per receive buffer (Pending, Spare, Backlog), whatever their weight
         static constexpr size_t MaxRecordManyValues = 1'024;
 
         struct TSample {
@@ -222,7 +222,7 @@ public:
         // Export thread only.
         std::vector<TSample> Backlog;
         std::vector<TSample> Spare; // TakePending() swaps it with Pending; non-empty only after its merge threw
-        size_t Next = 0; // first pair of Backlog not visited yet
+        size_t Next = 0; // first pair of Backlog not visited yet; a chunk also takes later pairs of its series
         std::vector<double> Values; // RecordMany argument, at most MaxRecordManyValues
         std::unique_ptr<std::array<std::shared_ptr<NMetrics::IHistogram>, SeriesCount>> Instruments;
         std::bitset<SeriesCount> Refused; // null from Histogram(), or a throw in a final pass: never asked again

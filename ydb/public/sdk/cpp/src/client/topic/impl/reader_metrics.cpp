@@ -142,10 +142,14 @@ bool TReaderMetrics::TDurations::TakePending() {
 
 bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
     while (Next < Backlog.size()) {
+        auto& sample = Backlog[Next];
+        if (!sample.Count) {
+            ++Next; // offered with an earlier pair of its series
+            continue;
+        }
         if (!budget) {
             return false;
         }
-        auto& sample = Backlog[Next];
         NMetrics::IHistogram* const histogram = (final || !Failed[sample.Series]) ? Instrument(sample.Series, budget) : nullptr;
         if (!histogram) {
             if (final || Refused[sample.Series]) {
@@ -160,18 +164,26 @@ bool TReaderMetrics::TDurations::Drain(size_t& budget, bool final) {
         if (!budget) {
             return false; // the registration took the last unit
         }
-        const auto chunk = static_cast<size_t>(std::min<std::uint64_t>(sample.Count, std::min(budget, MaxRecordManyValues)));
-        Values.assign(chunk, sample.Elapsed);
-        budget -= chunk;
-        sample.Count -= chunk; // before the call: a chunk is offered once
-        if (!sample.Count) {
-            ++Next;
+        // One chunk takes the later pairs of the series too, in hand-over order.
+        const auto limit = std::min(budget, MaxRecordManyValues);
+        Values.clear();
+        for (size_t i = Next; i < Backlog.size() && Values.size() < limit; ++i) {
+            auto& pair = Backlog[i];
+            if (pair.Series == sample.Series) {
+                const auto chunk = static_cast<size_t>(std::min<std::uint64_t>(pair.Count, limit - Values.size()));
+                Values.insert(Values.end(), chunk, pair.Elapsed);
+                pair.Count -= chunk; // before the call: a chunk is offered once
+            }
         }
+        budget -= Values.size();
         try {
             histogram->RecordMany(Values);
         } catch (...) {
-            MarkDirty(); // the chunk may be partly applied, so it is not sent again; the rest waits for the next cycle
-            return false;
+            // The chunk may be partly applied, so it is not sent again. A final pass has no next cycle: it goes on.
+            if (!final) {
+                MarkDirty(); // the rest waits for the next cycle
+                return false;
+            }
         }
     }
     return true;

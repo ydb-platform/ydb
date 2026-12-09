@@ -195,7 +195,9 @@ void TMetricExporter::Run() noexcept {
 }
 
 void TMetricExporter::RunCycle() noexcept {
+    ++Cycle;
     while (TSource* const source = Pop(Ready)) {
+        source->LastCycle = Cycle;
         source->State.store(TSource::EState::Running);
         auto pass = EPass::Done;
         bool failed = false;
@@ -223,6 +225,18 @@ void TMetricExporter::RunCycle() noexcept {
         }
         // Recorded during the pass, out of budget, or failed: the source stays queued.
         source->State.store(TSource::EState::Queued);
+        if (pass == EPass::More) {
+            // Sources scheduled during the turn go first. One that had its turn in this cycle waits for
+            // the next, so a source that does not return More gets one turn per cycle.
+            TQueue incoming;
+            {
+                std::lock_guard guard(Mutex);
+                Append(incoming, Incoming);
+            }
+            while (TSource* const next = Pop(incoming)) {
+                Push(next->LastCycle == Cycle ? Carry : Ready, *next);
+            }
+        }
         Push(pass == EPass::More ? Ready : Carry, *source);
     }
 }

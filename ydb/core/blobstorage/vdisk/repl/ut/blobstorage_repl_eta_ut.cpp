@@ -143,6 +143,19 @@ namespace NKikimr::NRepl {
                 MakeFailedDisks(*info, {0, 1, 3, 6, 7, 8})), 0);
         }
 
+        Y_UNIT_TEST(ReplTokenPriorityIsBoundedForWideMirror3dcGroups) {
+            const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 20, 3);
+            const auto& topology = info.GetTopology();
+            const ui32 first = topology.FailRealms[0].FailDomains[0].VDisks[0].OrderNumber;
+            const ui32 second = topology.FailRealms[1].FailDomains[0].VDisks[0].OrderNumber;
+
+            // A valid geometry may contain far more than the standard nine fail domains. Priority calculation must
+            // depend on the active policy's bounded per-realm counts instead of enumerating every possible subset.
+            UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {})), 3);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {first})), 2);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {first, second})), 1);
+        }
+
         Y_UNIT_TEST(ReplTokenPriorityMatchesFailureModelForEveryFailureSet) {
             CheckReplTokenPriorityForEveryFailureSet(
                 TBlobStorageGroupInfo(TBlobStorageGroupType::Erasure4Plus2Block));

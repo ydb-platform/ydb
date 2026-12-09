@@ -601,38 +601,86 @@ ui32 TBlobStorageGroupInfo::GetReplTokenPriority(const TGroupVDisks& failedDisks
         return numFailedDomains <= failureTolerance ? failureTolerance + 1 - numFailedDomains : 0;
     }
 
-    // Mirror-3-dc changes its failure model together with the group generation. Enumerate the remaining fail domains
-    // against the active policy instead of applying the NORMAL topology rule to excluded or recovering realms.
+    // State-aware Mirror-3-dc policies are defined for exactly three realms. Wider legacy topologies use the
+    // topology-only failure model.
+    if (Topology->FailRealms.size() != 3) {
+        ui32 numRealmsWithFailure = 0;
+        ui32 numRealmsWithTwoFailures = 0;
+        TVector<ui32> costsToTwoFailures;
+        costsToTwoFailures.reserve(Topology->FailRealms.size());
+        for (const TFailRealm& realm : Topology->FailRealms) {
+            ui32 numFailedDomains = 0;
+            for (const TFailDomain& domain : realm.FailDomains) {
+                numFailedDomains += failedDomains[domain.FailDomainOrderNumber];
+            }
+            numRealmsWithFailure += numFailedDomains >= 1;
+            numRealmsWithTwoFailures += numFailedDomains >= 2;
+            if (numFailedDomains < 2 && realm.FailDomains.size() >= 2) {
+                costsToTwoFailures.push_back(2 - numFailedDomains);
+            }
+        }
+        if (!CheckGeometryFailModelForGroupDomains(failedDomains)) {
+            return 0;
+        }
+
+        ui32 tokenPriority = 3 - numRealmsWithFailure;
+        const ui32 realmsNeededWithTwoFailures = 2 - numRealmsWithTwoFailures;
+        if (costsToTwoFailures.size() >= realmsNeededWithTwoFailures) {
+            std::sort(costsToTwoFailures.begin(), costsToTwoFailures.end());
+            ui32 failuresToTwoRealmsWithTwoFailures = 0;
+            for (ui32 i = 0; i < realmsNeededWithTwoFailures; ++i) {
+                failuresToTwoRealmsWithTwoFailures += costsToTwoFailures[i];
+            }
+            tokenPriority = Min(tokenPriority, failuresToTwoRealmsWithTwoFailures);
+        }
+        return tokenPriority;
+    }
+
+    // Mirror-3-dc changes its failure model together with the group generation. Check the remaining fail domains
+    // against the active policy instead of applying the NORMAL rule to excluded or recovering realms.
     if (!CheckFailureModelForGroup(failedDisks)) {
         return 0;
     }
 
-    TVector<ui32> healthyDomainRepresentatives;
-    for (const TFailRealm& realm : Topology->FailRealms) {
+    std::array<TVector<ui32>, 3> healthyDomainRepresentatives;
+    std::array<ui32, 3> maxAdditionalFailures{};
+    for (ui32 realmIdx = 0; realmIdx != Topology->FailRealms.size(); ++realmIdx) {
+        const TFailRealm& realm = Topology->FailRealms[realmIdx];
+        ui32 numFailedDomains = 0;
         for (const TFailDomain& domain : realm.FailDomains) {
-            if (!failedDomains[domain.FailDomainOrderNumber]) {
+            if (failedDomains[domain.FailDomainOrderNumber]) {
+                ++numFailedDomains;
+            } else {
                 Y_ABORT_UNLESS(!domain.VDisks.empty());
-                healthyDomainRepresentatives.push_back(domain.VDisks.front().OrderNumber);
+                healthyDomainRepresentatives[realmIdx].push_back(domain.VDisks.front().OrderNumber);
             }
         }
+        // The active checker clamps failed-domain counts at three, so larger additions are indistinguishable and
+        // never need to be enumerated. This keeps the calculation bounded even for wide group geometries.
+        maxAdditionalFailures[realmIdx] = Min<ui32>(3 - Min<ui32>(3, numFailedDomains),
+            healthyDomainRepresentatives[realmIdx].size());
     }
 
-    Y_ABORT_UNLESS(healthyDomainRepresentatives.size() < 64);
-    const ui64 endMask = ui64{1} << healthyDomainRepresentatives.size();
     ui32 tokenPriority = Max<ui32>();
-    for (ui64 mask = 1; mask != endMask; ++mask) {
-        const ui32 numAdditionalFailures = std::popcount(mask);
-        if (numAdditionalFailures >= tokenPriority) {
-            continue;
-        }
-        TGroupVDisks candidate = failedDisks;
-        for (ui32 i = 0; i != healthyDomainRepresentatives.size(); ++i) {
-            if (mask >> i & 1) {
-                candidate += TGroupVDisks(Topology.get(), GetVDiskId(healthyDomainRepresentatives[i]));
+    for (ui32 first = 0; first <= maxAdditionalFailures[0]; ++first) {
+        for (ui32 second = 0; second <= maxAdditionalFailures[1]; ++second) {
+            for (ui32 third = 0; third <= maxAdditionalFailures[2]; ++third) {
+                const std::array additions{first, second, third};
+                const ui32 numAdditionalFailures = first + second + third;
+                if (!numAdditionalFailures || numAdditionalFailures >= tokenPriority) {
+                    continue;
+                }
+                TGroupVDisks candidate = failedDisks;
+                for (ui32 realmIdx = 0; realmIdx != additions.size(); ++realmIdx) {
+                    for (ui32 i = 0; i != additions[realmIdx]; ++i) {
+                        candidate += TGroupVDisks(Topology.get(),
+                            GetVDiskId(healthyDomainRepresentatives[realmIdx][i]));
+                    }
+                }
+                if (!CheckFailureModelForGroup(candidate)) {
+                    tokenPriority = numAdditionalFailures;
+                }
             }
-        }
-        if (!CheckFailureModelForGroup(candidate)) {
-            tokenPriority = numAdditionalFailures;
         }
     }
     return tokenPriority;

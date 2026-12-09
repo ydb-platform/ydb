@@ -4,6 +4,7 @@
 #include "blobstorage_hullrepljob.h"
 #include "query_donor.h"
 #include <ydb/library/actors/interconnect/watchdog_timer.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -453,6 +454,7 @@ namespace NKikimr {
                 Donors.emplace_back(vdiskId, TDonorQueueActors(asyncReadQueueActorId, fastReadQueueActorId));
             }
             DonorQueue.emplace_back(std::nullopt); // disks from group
+            Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("BS_REPL_SCHEDULER"));
 
             if (ReplCtx->PausedAtStart) {
                 Become(&TThis::StateRelax);
@@ -519,6 +521,35 @@ namespace NKikimr {
             }
             TokenPriority.reset();
             ReplCtx->MonGroup.ReplTokenPriority() = DefaultReplTokenPriority;
+        }
+
+        void Handle(TEvFeatureFlags::TEvChanged::TPtr&) {
+            const bool enabled = AppData()->FeatureFlags.GetEnableReplTokenPriority();
+            if (std::exchange(EnableReplTokenPriority, enabled) == enabled) {
+                return;
+            }
+
+            if (State == Relaxation || State == Finished) {
+                return;
+            }
+
+            if (enabled) {
+                StartGroupStatusTracking();
+            } else {
+                // The broker update below cancels an advisory yield that has not reached a safe boundary. Clear the
+                // matching local state too, including when TEvYieldReplToken arrived before this flag notification.
+                YieldRequested = false;
+                StopGroupStatusTracking();
+            }
+
+            if (RequestedReplicationToken || HoldingReplicationToken) {
+                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplTokenPriority(
+                    DefaultReplTokenPriority, enabled));
+            }
+
+            if (!enabled && State == AwaitGroupStatus) {
+                RequestReplicationToken();
+            }
         }
 
         void Handle(TEvReplTokenPriority::TPtr ev) {
@@ -1022,9 +1053,11 @@ namespace NKikimr {
             hFunc(TEvMinHugeBlobSizeUpdate, Handle)
             hFunc(TEvReplTokenPriority, Handle)
             hFunc(TEvYieldReplToken, Handle)
+            hFunc(TEvFeatureFlags::TEvChanged, Handle)
         )
 
         void PassAway() override {
+            Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe);
             StopGroupStatusTracking();
             // forward poison pills to queue actors
             for (const auto& kv : *QueueActorMapPtr) {
@@ -1082,6 +1115,7 @@ namespace NKikimr {
             hFunc(TEvMinHugeBlobSizeUpdate, Handle)
             hFunc(TEvReplTokenPriority, Handle)
             hFunc(TEvYieldReplToken, Handle)
+            hFunc(TEvFeatureFlags::TEvChanged, Handle)
         )
 
     public:

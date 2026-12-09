@@ -18,7 +18,7 @@ namespace NKikimr {
 
         struct TRequestInfo {
             const ui32 PDiskId;
-            const bool SupportsYield;
+            bool SupportsYield;
             TReplTokenPriority Priority;
             bool HoldingToken = false;
         };
@@ -165,13 +165,23 @@ namespace NKikimr {
             Y_ABORT_UNLESS(requestIt != Requests.end());
             auto& request = requestIt->second;
             const TReplTokenPriority priority = ev->Get()->Priority;
-            if (request.Priority == priority) {
+            const std::optional<bool> supportsYield = ev->Get()->SupportsYield;
+            if (request.Priority == priority && (!supportsYield || request.SupportsYield == *supportsYield)) {
                 return;
             }
 
             auto queueIt = VDiskQ.find(request.PDiskId);
             Y_ABORT_UNLESS(queueIt != VDiskQ.end());
             auto& queue = queueIt->second;
+            if (supportsYield) {
+                request.SupportsYield = *supportsYield;
+                if (request.HoldingToken && !request.SupportsYield) {
+                    // A runtime feature-flag rollback cancels an advisory request that has not reached its safe
+                    // boundary yet. The already sent event may still arrive, but the holder also observes the flag
+                    // update and ignores it.
+                    queue.YieldRequested = false;
+                }
+            }
             if (request.HoldingToken) {
                 Y_ABORT_UNLESS(queue.Holder == ev->Sender);
                 request.Priority = priority;

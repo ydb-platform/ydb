@@ -48,7 +48,7 @@ flowchart LR
         SPD[Source PDisk]
         SRQ[Node response quoter]
         SQ --> SVD --> SPDQ --> SPD
-         VD --> SRQ
+        SVD --> SRQ
     end
 
     subgraph DestinationNode[Destination node]
@@ -206,9 +206,11 @@ VDisk must recover.
 
 While a scheduler is actively replicating, its `TGroupStatusTracker` sends
 `TEvVStatus` to every other VDisk in the group. A peer counts as healthy only when
-the response is `OK`, the VDisk has joined the group, and it reports replication
-complete. The destination itself, nonresponding peers, and unhealthy peers are
-treated as failed for this calculation.
+the response is `OK`, the VDisk has joined the group, and it reports both replication
+and durability replication complete. For compatibility, a missing
+`DurabilityReplicated` field from an older peer retains the legacy healthy status;
+an explicitly false value makes the peer unhealthy. The destination itself,
+nonresponding peers, and unhealthy peers are treated as failed for this calculation.
 
 The group quorum checker returns the number of additional worst-placed fail-domain
 failures required to violate the active failure model. This number is the token
@@ -237,9 +239,18 @@ current quantum, while a scheduler waiting for peer queues can yield immediately
 `TEvYieldReplToken` is a one-way request from the broker. At a safe boundary the holder
 releases the token, then registers a fresh request with its latest priority. If the
 holder's priority becomes more urgent while a yield is pending, the waiter selected by
-the earlier decision may receive one stale quantum before the fresh request preempts it.
-This temporary priority inversion does not duplicate or leak the token: every request
-still has one terminal release, and strict ordering applies again after re-registration.
+the earlier decision may receive the token before the fresh request is registered. A
+yield-capable replication waiter is then preempted at its next quantum boundary; a
+holder without cooperative yield keeps the token until its normal release. This
+temporary priority inversion has no strict latency bound, but it does not duplicate or
+leak the token: every request still has one terminal release, and current priorities
+apply again after re-registration.
+
+The scheduler subscribes to runtime feature-flag notifications. Disabling
+`EnableReplTokenPriority` stops the active tracker, resets an outstanding request to
+the default priority, disables its yield capability, and cancels a pending advisory
+yield. Enabling it starts tracking for the active pass and updates an outstanding
+request before the first current health score arrives.
 
 A priority result is tagged with the BlobStorage group generation for which it was
 calculated. On a generation change the scheduler invalidates its cached score and

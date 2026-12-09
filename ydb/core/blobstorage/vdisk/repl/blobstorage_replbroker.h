@@ -4,6 +4,8 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 
+#include <optional>
+
 namespace NKikimr {
 
     // Smaller values mean that fewer additional VDisk failures are needed to violate the group's failure model, and
@@ -39,9 +41,12 @@ namespace NKikimr {
     struct TEvUpdateReplTokenPriority : public TEventLocal<TEvUpdateReplTokenPriority,
             TEvBlobStorage::EvUpdateReplTokenPriority> {
         TReplTokenPriority Priority;
+        std::optional<bool> SupportsYield;
 
-        explicit TEvUpdateReplTokenPriority(TReplTokenPriority priority)
+        explicit TEvUpdateReplTokenPriority(TReplTokenPriority priority,
+                std::optional<bool> supportsYield = std::nullopt)
             : Priority(priority)
+            , SupportsYield(supportsYield)
         {}
     };
 

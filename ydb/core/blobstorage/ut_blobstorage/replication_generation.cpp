@@ -1,5 +1,6 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
@@ -619,7 +620,8 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
     UNIT_ASSERT_VALUES_EQUAL(urgentPriority->Val(), DefaultReplTokenPriority);
 }
 
-void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = false) {
+void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = false,
+        bool disablePriorityWhileYieldPending = false) {
     constexpr ui32 nodeCount = 9;
     using TRuntimeFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
     TRuntimeFilter runtimeFilter;
@@ -665,6 +667,7 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
     ui32 schedulerGrants = 0;
     bool schedulerResumed = false;
     bool yieldReceived = false;
+    bool priorityDisabled = false;
     bool schedulerReleased = false;
     bool waiterGranted = false;
     runtimeFilter = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -697,6 +700,10 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
             return false;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvYieldReplToken && ev->Recipient == scheduler) {
             yieldReceived = true;
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvUpdateReplTokenPriority
+                && ev->Sender == scheduler) {
+            const auto* msg = ev->Get<TEvUpdateReplTokenPriority>();
+            priorityDisabled |= msg->SupportsYield && !*msg->SupportsYield;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReleaseReplToken && ev->Sender == scheduler) {
             schedulerReleased = true;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplToken && waiter
@@ -742,6 +749,42 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
     env.Runtime->Send(new IEventHandle(scheduler, duplicateYieldSender, new TEvYieldReplToken), targetNode);
     env.Sim(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(tokenPreemptions->Val(), 1);
+
+    if (disablePriorityWhileYieldPending) {
+        env.Runtime->GetNode(targetNode)->AppData->FeatureFlags.SetEnableReplTokenPriority(false);
+        const TActorId flagSender = env.Runtime->AllocateEdgeActor(targetNode);
+        env.Runtime->Send(new IEventHandle(scheduler, flagSender, new TEvFeatureFlags::TEvChanged), targetNode);
+        waitUntil([&] { return priorityDisabled; },
+            "Disabling the runtime flag must update the active broker request");
+        UNIT_ASSERT_VALUES_EQUAL(tokenPriority->Val(), DefaultReplTokenPriority);
+
+        // The edge waiter represents another scheduler observing the same global flag update.
+        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
+            new TEvUpdateReplTokenPriority(DefaultReplTokenPriority, false)), targetNode);
+
+        detainNextQuantumStarted = true;
+        detainQuantumFinished = false;
+        env.Runtime->Send(quantumFinished.release(), targetNode);
+        waitUntil([&] { return nextQuantumStarted != nullptr; },
+            "The disabled scheduler must continue into its next quantum without yielding");
+        UNIT_ASSERT_C(!schedulerReleased,
+            "A canceled pending yield must not release the active token at the quantum boundary");
+        UNIT_ASSERT_C(!waiterGranted, "The FIFO waiter must remain queued while the current holder is active");
+
+        detainNextQuantumStarted = false;
+        env.Runtime->Send(nextQuantumStarted.release(), targetNode);
+        waitUntil([&] { return waiterGranted; },
+            "The current holder must eventually release the token after finishing its replication pass");
+        UNIT_ASSERT(waiterToken);
+        waiterToken.reset();
+        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
+            new TEvReleaseReplToken), targetNode);
+        runtimeFilter = {};
+        for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
+            env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
+        }
+        return;
+    }
 
     detainNextQuantumStarted = shutdownAfterYieldRelease;
     detainQuantumFinished = false;
@@ -824,6 +867,10 @@ Y_UNIT_TEST_SUITE(ReplicationGeneration) {
 
     Y_UNIT_TEST(ShutdownAfterYieldReleaseDoesNotBlockWaiter) {
         CheckYieldWaitsForActiveQuantumBoundary(true);
+    }
+
+    Y_UNIT_TEST(RuntimeFlagDisableCancelsPendingYield) {
+        CheckYieldWaitsForActiveQuantumBoundary(false, true);
     }
 
     Y_UNIT_TEST(DurabilityUnreplicatedPeerRaisesTokenPriority) {

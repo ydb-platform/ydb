@@ -4,6 +4,7 @@ from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionP
 import time
 import random
 import logging
+from typing import Iterable
 
 from .streamlookup import StreamLookupWorkload
 
@@ -18,8 +19,8 @@ class Workload:
         duration: int,
         partitions_count: int,
         prefix: str,
-        monitoring_endpoints=(),
-        seed=0,
+        monitoring_endpoints: Iterable[str] = (),
+        seed: int = 0,
     ):
         self.database = database
         self.endpoint = endpoint

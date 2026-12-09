@@ -4,18 +4,49 @@ The small named matrix is deliberate: every query has a Python result oracle and
 its own sensor group. MultiGet is outside the scope of this workload.
 """
 
+from __future__ import annotations
+
 from collections import Counter
 from dataclasses import dataclass
 import json
 import logging
 import random
 import time
+from typing import TYPE_CHECKING, Iterable, Mapping, TypedDict
 from urllib.request import urlopen
+
+if TYPE_CHECKING:
+    from ydb.topic import TopicReader, TopicWriter
+
+    from . import Workload
 
 logger = logging.getLogger(__name__)
 TABLE_ROWS = 128
 TTL = 1
 PROBE_TIMEOUT = 120
+TableRow = tuple[int, int, str | None]
+Rows = dict[int, TableRow]
+
+
+class Event(TypedDict):
+    key: int | None
+    tenant: int
+
+
+class InputEvent(Event):
+    seq: int
+    batch: int
+
+
+class Match(TypedDict):
+    right_id: int | None
+    payload: str | None
+
+
+class Result(Match):
+    seq: int
+    batch: int
+    scenario: str
 
 
 @dataclass(frozen=True)
@@ -49,11 +80,11 @@ SCENARIOS = (
 )
 
 
-def table_rows():
+def table_rows() -> Rows:
     return {i: (i % 2, i // 2, None if i % 7 == 0 else f"payload-{i}") for i in range(TABLE_ROWS)}
 
 
-def expected_rows(scenario, event, rows):
+def expected_rows(scenario: Scenario, event: Event, rows: Mapping[int, TableRow]) -> set[tuple[int | None, str | None]]:
     """Return (right id, payload) pairs, including LEFT JOIN's unmatched row."""
     key = event["key"]
     if key is None:
@@ -66,7 +97,9 @@ def expected_rows(scenario, event, rows):
     return matches or {(None, None)}
 
 
-def validate_result(scenario, event, result, rows):
+def validate_result(
+    scenario: Scenario, event: Event, result: Match, rows: Mapping[int, TableRow]
+) -> tuple[int | None, str | None]:
     actual = (result["right_id"], result["payload"])
     expected = expected_rows(scenario, event, rows)
     if actual not in expected:
@@ -75,7 +108,7 @@ def validate_result(scenario, event, result, rows):
 
 
 class StreamLookupWorkload:
-    def __init__(self, workload, monitoring_endpoints=(), seed=0):
+    def __init__(self, workload: Workload, monitoring_endpoints: Iterable[str] = (), seed: int = 0):
         self.workload = workload
         self.pool = workload.pool
         self.driver = workload.driver
@@ -89,18 +122,18 @@ class StreamLookupWorkload:
         self.rows = table_rows()
         self.sequence = 0
         self.batch = 0
-        self.batch_history = {}
-        self.reader = None
-        self.writers = []
+        self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...]]] = {}
+        self.reader: TopicReader | None = None
+        self.writers: list[TopicWriter] = []
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
 
-    def query_path(self, scenario):
+    def query_path(self, scenario: Scenario) -> str:
         return f"{self.database}/{self.prefix}/slj_{scenario.name}"
 
-    def table_path(self, scenario):
+    def table_path(self, scenario: Scenario) -> str:
         return f"{self.prefix}/slj_{'error' if scenario.error_table else scenario.store}_table"
 
-    def create_table(self, scenario):
+    def create_table(self, scenario: Scenario) -> None:
         store = " WITH (STORE=COLUMN)" if scenario.store == "column" else ""
         self.pool.execute_with_retries(f"""
             CREATE TABLE `{self.table_path(scenario)}` (
@@ -110,10 +143,10 @@ class StreamLookupWorkload:
         """)
         self.upsert_rows(scenario, self.rows)
 
-    def table_scenarios(self):
+    def table_scenarios(self) -> tuple[Scenario, ...]:
         return tuple({self.table_path(s): s for s in SCENARIOS}.values())
 
-    def upsert_rows(self, scenario, rows):
+    def upsert_rows(self, scenario: Scenario, rows: Mapping[int, TableRow]) -> None:
         values = []
         for key, (tenant, group, payload) in rows.items():
             value = "NULL" if payload is None else json.dumps(payload)
@@ -124,7 +157,7 @@ class StreamLookupWorkload:
                 VALUES {', '.join(values)};
             """)
 
-    def setup(self):
+    def setup(self) -> None:
         self.pool.execute_with_retries(f"""
             CREATE TOPIC `{self.input_topic}` WITH (
                 min_active_partitions = {self.workload.partitions_count});
@@ -157,20 +190,20 @@ class StreamLookupWorkload:
         ]
         self.probe()
 
-    def send_batch(self):
+    def send_batch(self) -> dict[int, InputEvent]:
         # Hot/repeated keys, a cold sweep exceeding the tiny caches, misses,
         # null keys, wrong composite-key components, and null payloads.
         keys = [0, 1, 1, 1, 7, None, TABLE_ROWS, TABLE_ROWS + 1]
         keys += list(range(16))
         keys += self.random.sample(range(TABLE_ROWS), 16)
-        events = {}
+        events: dict[int, InputEvent] = {}
         for key in keys:
             self.sequence += 1
-            event = dict(seq=self.sequence, batch=self.batch, key=key, tenant=(key or 0) % 2)
+            event: InputEvent = dict(seq=self.sequence, batch=self.batch, key=key, tenant=(key or 0) % 2)
             events[self.sequence] = event
         self.sequence += 1
         events[self.sequence] = dict(seq=self.sequence, batch=self.batch, key=1, tenant=0)
-        messages = [[] for _ in self.writers]
+        messages: list[list[str]] = [[] for _ in self.writers]
         for event in events.values():
             messages[event["seq"] % len(messages)].append(json.dumps(event))
         for writer, batch in zip(self.writers, messages):
@@ -179,13 +212,13 @@ class StreamLookupWorkload:
                 writer.flush(timeout=PROBE_TIMEOUT)
         return events
 
-    def read_result(self):
+    def read_result(self) -> Result:
         message = self.reader.receive_message(timeout=1)
         result = json.loads(message.data)
         self.reader.commit(message)
         return result
 
-    def receive_batch(self, events):
+    def receive_batch(self, events: Mapping[int, Event]) -> None:
         self.remember_batch(events, (self.rows,))
         scenarios = {s.name: s for s in SCENARIOS}
         remaining = {
@@ -218,15 +251,15 @@ class StreamLookupWorkload:
         assert not remaining, f"SLJ stalled/missing results in batch {self.batch}: {list(remaining.items())[:20]}"
         self.batch += 1
 
-    def probe(self):
+    def probe(self) -> None:
         self.receive_batch(self.send_batch())
 
-    def remember_batch(self, events, versions):
+    def remember_batch(self, events: Mapping[int, Event], versions: tuple[Rows, ...]) -> None:
         # Keep compact inputs and shared table snapshots, rather than a result
         # set per scenario. Recovery may replay any previously completed batch.
         self.batch_history[self.batch] = (events, versions)
 
-    def validate_late_result(self, result):
+    def validate_late_result(self, result: Result) -> None:
         assert result["batch"] in self.batch_history, result
         events, versions = self.batch_history[result["batch"]]
         seq, name = result["seq"], result["scenario"]
@@ -238,7 +271,7 @@ class StreamLookupWorkload:
         actual = (result["right_id"], result["payload"])
         assert actual in allowed, (name, events[seq], allowed, actual)
 
-    def mutate(self):
+    def mutate(self) -> None:
         # Mutate payloads only after draining the previous probes. Readers may
         # legitimately keep old positive/negative cache entries until expiry.
         # Poll through that interval, then validate a fresh batch strictly.
@@ -253,7 +286,7 @@ class StreamLookupWorkload:
         self.wait_for_refresh()
         self.probe()
 
-    def wait_for_refresh(self):
+    def wait_for_refresh(self) -> None:
         # Each round accepts either old or new values while requiring an entire
         # fresh batch to match the new model before declaring convergence.
         old_rows = table_rows()
@@ -307,7 +340,7 @@ class StreamLookupWorkload:
             time.sleep(TTL)
         raise AssertionError("SLJ table updates did not converge before deadline")
 
-    def check_lookup_error(self):
+    def check_lookup_error(self) -> None:
         scenario = next(s for s in SCENARIOS if s.error_table)
         path = self.query_path(scenario)
 
@@ -340,7 +373,7 @@ class StreamLookupWorkload:
         self.probe()
         logger.info("SLJ lookup error and recovery verified")
 
-    def check_sensors(self):
+    def check_sensors(self) -> None:
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
@@ -365,7 +398,7 @@ class StreamLookupWorkload:
                 # Includes incomplete fullscans at/below the table cardinality.
                 assert counters["LookupSrc"]["Fullscans"] > 0, (scenario.name, counters)
 
-    def close(self):
+    def close(self) -> None:
         for writer in self.writers:
             writer.close(flush=False, timeout=10)
         if self.reader is not None:

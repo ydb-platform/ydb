@@ -1,5 +1,7 @@
+import io
 import json
 from types import SimpleNamespace
+from typing import Iterable
 
 import pytest
 
@@ -23,16 +25,16 @@ def test_oracle_nonprimary_matches():
 
 
 @pytest.mark.parametrize("right_id,payload", [(1, "wrong"), (2, "payload-2"), (None, None)])
-def test_validator_rejects_incorrect_results(right_id, payload):
+def test_validator_rejects_incorrect_results(right_id: int | None, payload: str | None):
     with pytest.raises(AssertionError, match="SLJ pk"):
         slj.validate_result(
             slj.Scenario("pk"), {"key": 1, "tenant": 1}, {"right_id": right_id, "payload": payload}, slj.table_rows()
         )
 
 
-def make_workload(results):
+def make_workload(results: Iterable[slj.Result]) -> slj.StreamLookupWorkload:
     workload = object.__new__(slj.StreamLookupWorkload)
-    workload.rows = slj.table_rows()
+    workload.rows: slj.Rows = slj.table_rows()
     workload.batch = 0
     workload.batch_history = {}
     messages = iter(SimpleNamespace(data=json.dumps(result)) for result in results)
@@ -40,11 +42,11 @@ def make_workload(results):
     return workload
 
 
-def result(name, right_id, payload):
+def result(name: str, right_id: int | None, payload: str | None) -> slj.Result:
     return dict(seq=1, batch=0, scenario=name, right_id=right_id, payload=payload)
 
 
-def test_batch_checks_all_matches_and_accepts_any_member(monkeypatch):
+def test_batch_checks_all_matches_and_accepts_any_member(monkeypatch: pytest.MonkeyPatch):
     scenarios = (slj.Scenario("many", multi_match=True), slj.Scenario("any", multi_match=True, any_match=True))
     monkeypatch.setattr(slj, "SCENARIOS", scenarios)
     workload = make_workload(
@@ -59,7 +61,7 @@ def test_batch_checks_all_matches_and_accepts_any_member(monkeypatch):
     assert workload.batch == 1
 
 
-def test_batch_rejects_missing_matches(monkeypatch):
+def test_batch_rejects_missing_matches(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("many", multi_match=True),))
     workload = make_workload([result("many", 1, "payload-1")])
     calls = iter([0, 0, slj.PROBE_TIMEOUT + 1])
@@ -68,7 +70,7 @@ def test_batch_rejects_missing_matches(monkeypatch):
         workload.receive_batch({1: {"key": 0, "tenant": 0}})
 
 
-def test_refresh_requires_new_values(monkeypatch):
+def test_refresh_requires_new_values(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
     monkeypatch.setattr(slj.time, "sleep", lambda _: None)
     workload = make_workload([])
@@ -76,7 +78,7 @@ def test_refresh_requires_new_values(monkeypatch):
     calls = []
     monkeypatch.setattr(slj.time, "monotonic", lambda: len(calls) * 2 * slj.TTL)
 
-    def send():
+    def send() -> dict[int, slj.Event]:
         payload = "payload-1" if not calls else "updated"
         calls.append(payload)
         output = result("pk", 1, payload)
@@ -92,7 +94,7 @@ def test_refresh_requires_new_values(monkeypatch):
 
 
 @pytest.mark.parametrize("payload,passes", [("payload-1", True), ("updated", True), ("impossible", False)])
-def test_late_batch_results_are_validated_across_mutation(monkeypatch, payload, passes):
+def test_late_batch_results_are_validated_across_mutation(monkeypatch: pytest.MonkeyPatch, payload: str, passes: bool):
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
     workload = make_workload([result("pk", 1, "payload-1")])
     workload.receive_batch({1: {"key": 1, "tenant": 1}})
@@ -107,7 +109,7 @@ def test_late_batch_results_are_validated_across_mutation(monkeypatch, payload, 
             workload.receive_batch({2: {"key": 1, "tenant": 1}})
 
 
-def test_refresh_waits_for_slow_batch_and_validates_late_output(monkeypatch):
+def test_refresh_waits_for_slow_batch_and_validates_late_output(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
     workload = make_workload([result("pk", 1, "payload-1")])
     workload.receive_batch({1: {"key": 1, "tenant": 1}})
@@ -117,11 +119,11 @@ def test_refresh_waits_for_slow_batch_and_validates_late_output(monkeypatch):
     monkeypatch.setattr(slj.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
     sent = []
 
-    def send():
+    def send() -> dict[int, slj.Event]:
         sent.append(workload.batch)
         outputs = iter([result("pk", 1, "payload-1"), dict(result("pk", 1, "updated"), batch=workload.batch)])
 
-        def read():
+        def read() -> slj.Result:
             now[0] += 11  # Valid results arrive after the former per-round timeout.
             return next(outputs)
 
@@ -133,7 +135,7 @@ def test_refresh_waits_for_slow_batch_and_validates_late_output(monkeypatch):
     assert sent == [1, 2]
 
 
-def test_refresh_rejects_impossible_late_output(monkeypatch):
+def test_refresh_rejects_impossible_late_output(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("pk"),))
     workload = make_workload([result("pk", 1, "payload-1")])
     workload.receive_batch({1: {"key": 1, "tenant": 1}})
@@ -144,9 +146,7 @@ def test_refresh_rejects_impossible_late_output(monkeypatch):
 
 
 @pytest.mark.parametrize("fullscans,passes", [(0, True), (1, False)])
-def test_sensors_check_disabled_fullscan_on_all_nodes(monkeypatch, fullscans, passes):
-    import io
-
+def test_sensors_check_disabled_fullscan_on_all_nodes(monkeypatch: pytest.MonkeyPatch, fullscans: int, passes: bool):
     scenario = slj.Scenario("cache0", options="FullscanLimit 0 MaxCachedRows 0")
     monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
     workload = make_workload([])
@@ -155,7 +155,7 @@ def test_sensors_check_disabled_fullscan_on_all_nodes(monkeypatch, fullscans, pa
     workload.monitoring_endpoints = ["http://node1", "http://node2"]
     calls = []
 
-    def metrics(endpoint, **kwargs):
+    def metrics(endpoint: str, **kwargs) -> io.BytesIO:
         calls.append(endpoint)
         sensors = []
         for component, sensor, value in [

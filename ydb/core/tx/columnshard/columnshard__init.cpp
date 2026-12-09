@@ -52,9 +52,8 @@ void TTxInit::SetDefaults() {
     Self->LastSchemaSeqNo = {};
     Self->LastSchemaSeqNoByPath.clear();
     Self->ProcessingParams.reset();
-    Self->LastPlannedStep = 0;
-    Self->LastPlannedTxId = 0;
-    Self->LastCompletedTx = NOlap::TSnapshot::Zero();
+    Self->SnapshotOrdering.SetLastPlannedSnapshot(NOlap::TSnapshot::Zero());
+    Self->SnapshotOrdering.SetLastCompletedTx(NOlap::TSnapshot::Zero());
     Self->OwnerPath.clear();
 }
 

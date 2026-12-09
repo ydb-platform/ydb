@@ -133,7 +133,7 @@ Y_UNIT_TEST_SUITE(WriteSessionConnect) {
         UNIT_ASSERT(token.Wait(timeout));
         auto initSeqNo = session->GetInitSeqNo();
         UNIT_ASSERT(!initSeqNo.IsReady());
-        auto flushed = initSeqNo.Apply([session, token](const auto& init) mutable {
+        auto flushed = initSeqNo.Apply([session, token, timeout](const auto& init) mutable {
             session->Write(token.ExtractValue(), "payload", init.GetValue() + 1);
             auto flush = session->Flush();
             return flush.Wait(timeout) && flush.GetValue();

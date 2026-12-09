@@ -207,6 +207,15 @@ bool TController::EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb&
     return AdvanceCollectingSchemaBarrier(key, it->second, db, ctx);
 }
 
+const TVector<ui64>& TController::TSchemaBarrier::FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds) {
+    if (WriteTxIdsBeforeSchemaChange.empty()) {
+        for (const auto& [_, writeTxId] : assignedTxIds) {
+            WriteTxIdsBeforeSchemaChange.push_back(writeTxId);
+        }
+    }
+    return WriteTxIdsBeforeSchemaChange;
+}
+
 bool TController::AdvanceCollectingSchemaBarrier(
         const std::pair<ui64, ui64>& key,
         TSchemaBarrier& barrier,

@@ -84,14 +84,7 @@ private:
         ui64 DstAlterTxId = 0;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
-        const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds) {
-            if (WriteTxIdsBeforeSchemaChange.empty()) {
-                for (const auto& [_, writeTxId] : assignedTxIds) {
-                    WriteTxIdsBeforeSchemaChange.push_back(writeTxId);
-                }
-            }
-            return WriteTxIdsBeforeSchemaChange;
-        }
+        const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;

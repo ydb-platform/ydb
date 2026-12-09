@@ -477,17 +477,6 @@ SELECT $foo;
 
 ## YDB
 
-<<<<<<< HEAD
-=======
-### `ydb.CostBasedOptimization` {#costbasedoptimization}
-
-|  Значение | Поведение оптимизатора |
-| ------- | ---------------------- |
-| on | Cтоимостный оптимизатор выключен для текущего запроса |
-| off | Cтоимостный оптимизатор выключен для текущего запроса |
-| auto | Cтоимостный оптимизатор работает в соответствии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
-
->>>>>>> 20c4ed9dbd9 ([docs] typos and broken links (#60931))
 ### `ydb.CostBasedOptimizationLevel` {#costbasedoptimizationlevel}
 
 | Уровень | Поведение оптимизатора |

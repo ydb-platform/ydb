@@ -16,6 +16,8 @@
 
 #include <library/cpp/blockcodecs/codecs.h>
 
+#include <util/system/unaligned_mem.h>
+
 namespace NKikimr::NPDiskTool {
 
 namespace {
@@ -44,31 +46,35 @@ struct TMeta {
     TString Body;
 };
 
-// NPageCollection::TMeta trusts its input: it reads the blob and page tables at offsets taken from the
-// header without checking that they are inside the blob. A meta blob that came back damaged would make
-// it walk off the end, so the layout is checked here first.
+// Check the bounds of the serialized tables before passing recovered metadata to TMeta.
 bool PlausibleMeta(TStringBuf raw) {
     if (raw.size() < sizeof(NPageCollection::THeader)) {
         return false;
     }
-    const auto* header = reinterpret_cast<const NPageCollection::THeader*>(raw.data());
-    if (header->Magic != NPageCollection::Magic) {
+    const auto header = ReadUnaligned<NPageCollection::THeader>(raw.data());
+    const bool hasDataGroup = header.Magic == NPageCollection::MagicWithDataGroup;
+    if (!hasDataGroup && header.Magic != NPageCollection::Magic) {
         return false;
     }
-    if (!header->Pages) {
-        return true; // an empty page collection stops right after the header
+    if (!hasDataGroup && !header.Pages) {
+        return true; // Legacy empty collections may consist of just the header.
     }
-    const ui64 tables = sizeof(NPageCollection::THeader)
-        + ui64(header->Blobs) * sizeof(NPageCollection::TBlobId)
-        + ui64(header->Pages) * (sizeof(NPageCollection::TEntry) + sizeof(NPageCollection::TExtra));
-    if (raw.size() < tables) {
+    const ui64 indexOffset = sizeof(NPageCollection::THeader)
+        + ui64(header.Blobs) * sizeof(NPageCollection::TBlobId);
+    const ui64 tablesEnd = indexOffset
+        + ui64(header.Pages) * (sizeof(NPageCollection::TEntry) + sizeof(NPageCollection::TExtra));
+    if (raw.size() < tablesEnd) {
         return false;
     }
-    const auto* index = reinterpret_cast<const NPageCollection::TEntry*>(raw.data()
-        + sizeof(NPageCollection::THeader)
-        + ui64(header->Blobs) * sizeof(NPageCollection::TBlobId));
-    // The inplace bodies follow the tables and are addressed by end offset.
-    return index[header->Pages - 1].Inplace <= raw.size() - tables;
+    const auto* index = reinterpret_cast<const NPageCollection::TEntry*>(raw.data() + indexOffset);
+    const ui64 inplaceBytes = header.Pages ? index[header.Pages - 1].Inplace : 0;
+    const ui64 remaining = raw.size() - tablesEnd;
+    if (hasDataGroup) {
+        constexpr size_t trailerSize = 2 * sizeof(ui32); // data group followed by CRC
+        return remaining >= trailerSize && inplaceBytes == remaining - trailerSize
+            && ReadUnaligned<ui32>(raw.end() - trailerSize) != NPageCollection::TLargeGlobId::InvalidGroup;
+    }
+    return inplaceBytes <= remaining;
 }
 
 // Pages read straight out of the blob store. This backs both NTable::TLoader while the parts are being

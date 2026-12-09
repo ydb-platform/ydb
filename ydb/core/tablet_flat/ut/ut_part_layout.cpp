@@ -416,12 +416,8 @@ namespace {
     };
 
     TBundlePart WriteBundlePart(const TPartLayout& layout, EIndex index,
-<<<<<<< HEAD
-            std::function<void(NProto::TRoot&)> patchRoot = { }, std::optional<ui32> virtualGroup = {}) {
-=======
             std::function<void(NProto::TRoot&)> patchRoot = { }, bool withOuter = true,
-            std::function<void(NPage::TConf&)> configure = { }) {
->>>>>>> 6b5ae50f06cfa63b66a5cfdb4255ad96baee4dcc
+            std::function<void(NPage::TConf&)> configure = { }, std::optional<ui32> virtualGroup = {}) {
         const auto& lay = HistoryLayout();
 
         NPage::TConf conf;
@@ -710,7 +706,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         const ui32 hotGroup = 11;
         const ui32 coldGroup = TGroupID(EGroupConfigurationType::Virtual, 1, 12).GetRaw();
         for (const auto& layout : SeparateLayouts) {
-            const auto part = WriteBundlePart(layout, EIndex::Flat, {}, coldGroup);
+            const auto part = WriteBundlePart(layout, EIndex::Flat, {}, true, {}, coldGroup);
             TLoadStats stats;
             auto view = LoadBundlePart(part, true, false, stats);
             CheckLoadedPart(part, view, layout, Describe(layout));

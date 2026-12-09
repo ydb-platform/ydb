@@ -54,7 +54,7 @@ bool TSchedulableTask::TryIncreaseUsage() {
                 fairShare = Query->GetAllowMinFairShare();
             }
         }
-    } else { // The pool of the query is not in the snapshot yet - see TQuery::InitSnapshot().
+    } else { // The pool of the query is not in the snapshot yet - see TQuery::CreateSnapshot().
         fairShare = Query->GetAllowMinFairShare();
         poolOrQuery = Query.get();
     }

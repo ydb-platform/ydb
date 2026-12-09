@@ -71,7 +71,7 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuThrottle = CpuThrottle;
 
     newQuery->MemoryUsage = MemoryUsage;
-    newQuery->MemoryDemand = MemoryDemand;
+    newQuery->MemoryDemand = Max<ui64>(MemoryDemand, InitialMemoryDemand);
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }
@@ -79,7 +79,7 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     return newQuery;
 }
 
-void TQuery::InitSnapshot(const NSnapshot::TPool& pool) {
+void TQuery::CreateSnapshot(const NSnapshot::TPool& pool) {
     auto snapshot = std::make_shared<NSnapshot::TQuery>(shared_from_this());
 
     snapshot->CpuMaxDemand = TakeCpuMaxDemand();
@@ -87,8 +87,9 @@ void TQuery::InitSnapshot(const NSnapshot::TPool& pool) {
     if (ReadOnly) {
         snapshot->MemoryLimit = 0;
     } else {
-        snapshot->MemoryFairShare = pool.MemoryFairShare;
-        snapshot->MemoryPoolFairShare = pool.MemoryFairShare;
+        const ui64 share = pool.MemoryFairShare > 0 ? pool.MemoryFairShare : pool.MemoryStartShare;
+        snapshot->MemoryFairShare = share;
+        snapshot->MemoryPoolFairShare = share;
     }
 
     SetSnapshot(snapshot);

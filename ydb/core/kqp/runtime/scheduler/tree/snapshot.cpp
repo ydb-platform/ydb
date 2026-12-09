@@ -278,6 +278,7 @@ void TTreeElement::DistributeMemoryFairShare() {
     if (MemoryFairShare == Infinity()) {
         for (auto* child : children) {
             child->MemoryFairShare = child->GetMemoryLimit();
+            child->MemoryStartShare = child->MemoryFairShare;
         }
         return;
     }
@@ -307,6 +308,36 @@ void TTreeElement::DistributeMemoryFairShare() {
             unsatisfiedDemand[i] = Min(child->GetMemoryLimit() - child->MemoryFairShare, left);
         }
         FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
+    }
+
+    // Precompute a weighted cold-start share for children left with MemoryFairShare == 0
+    // (idle or out-demanded) so newly arriving queries can start before the next snapshot
+    // while still respecting weights and configured MemoryLimit.
+    const ui64 startBudget = MemoryFairShare > 0 ? MemoryFairShare : MemoryStartShare;
+    double activeWeightSum = 0;
+    for (const auto* child : children) {
+        if (child->MemoryFairShare > 0) {
+            activeWeightSum += child->GetWeight();
+        }
+    }
+    for (auto* child : children) {
+        if (child->MemoryFairShare > 0) {
+            child->MemoryStartShare = child->MemoryFairShare;
+            continue;
+        }
+        const ui64 limit = child->GetMemoryLimit();
+        if (limit == 0 || startBudget == 0) {
+            child->MemoryStartShare = 0;
+            continue;
+        }
+        if (startBudget == Infinity()) {
+            child->MemoryStartShare = limit;
+            continue;
+        }
+        const double weight = child->GetWeight();
+        const long double raw = static_cast<long double>(startBudget) * weight / (activeWeightSum + weight);
+        const ui64 share = raw >= static_cast<long double>(limit) ? limit : static_cast<ui64>(raw);
+        child->MemoryStartShare = Max<ui64>(share, 1);
     }
 }
 
@@ -532,12 +563,14 @@ TQueriesToResume TRoot::Update(const TRootPtr& previous) {
         database->ForEachChild<TPool>([&](TPool* pool, size_t) {
             if (dynamic_cast<TDefaultPool*>(pool)) {
                 pool->MemoryFairShare = memoryLimit;
+                pool->MemoryStartShare = memoryLimit;
                 defaultPoolsUsage += Min(pool->MemoryUsage, Infinity() - defaultPoolsUsage);
             }
         });
     });
 
     MemoryFairShare = memoryLimit == Infinity() ? Infinity() : memoryLimit - Min(memoryLimit, defaultPoolsUsage);
+    MemoryStartShare = MemoryFairShare;
     auto queriesToResume = UpdateTopDown();
 
     if (period) {

@@ -123,7 +123,8 @@ public:
             const auto elasticPercent = FromString<double>(arg(3));
             Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
                 "Elastic percent must be between 0 and 100");
-            auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid);
+            const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
+            auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
             Memories[qid] = std::make_shared<TSchedulableMemory>(query, elasticPercent);
             Queries[qid] = query;
             reply << "ok";

@@ -2,11 +2,7 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/olap_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
-#include <ydb/core/tx/scheme_board/events_schemeshard.h>
->>>>>>> 5992361f499 (notify tx completion has been fixed for read only copy table (#62327))
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>

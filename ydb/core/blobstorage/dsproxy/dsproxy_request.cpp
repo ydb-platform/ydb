@@ -39,6 +39,7 @@ namespace NKikimr {
 
         if (Mon) {
             Mon->CountDormancyTransition(IsDormant);
+            Mon->ResetThroughput();
         }
         if (MonActor) {
             Send(MonActor, new TEvSetProxyDormant(IsDormant));
@@ -260,7 +261,7 @@ namespace NKikimr {
         }
         BatchedPutRequestCount++;
 
-        Send(MonActor, new TEvThroughputAddRequest(ev->Get()->HandleClass, bytes));
+        Mon->CountThroughput(ev->Get()->HandleClass, bytes);
         EnableWilsonTracing(ev, Mon->PutSamplePPM);
 
         Y_DEBUG_ABORT_UNLESS(MinHugeBlobInBytes);

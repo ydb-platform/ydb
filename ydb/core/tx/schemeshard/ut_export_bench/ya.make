@@ -9,7 +9,7 @@ IF (OS_LINUX AND NOT ARCH_TYPE_32)
     CFLAGS(-DCOUNT_EXPORT_ITEM_ALLOCATIONS)
 ENDIF()
 
-SRCS(b_export_topics.cpp)
+SRCS(b_export_scheme_objects.cpp)
 
 PEERDIR(
     library/cpp/testing/common

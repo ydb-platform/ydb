@@ -1576,13 +1576,14 @@ TNodeInfo* THive::SelectNode<NKikimrConfig::THiveConfig::HIVE_NODE_SELECT_STRATE
 
 TVector<THive::TSelectedNode> THive::SelectMaxPriorityNodes(TVector<TSelectedNode> selectedNodes, const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const
 {
+    const TInstant now = TActivationContext::Now();
     i32 priority = std::numeric_limits<i32>::min();
     for (const TSelectedNode& selectedNode : selectedNodes) {
-        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority));
+        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now));
     }
 
     auto it = std::partition(selectedNodes.begin(), selectedNodes.end(), [&] (const TSelectedNode& selectedNode) {
-        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority) == priority;
+        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now) == priority;
     });
 
     selectedNodes.erase(it, selectedNodes.end());

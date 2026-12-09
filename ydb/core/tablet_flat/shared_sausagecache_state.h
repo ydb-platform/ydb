@@ -8,7 +8,15 @@
 
 namespace NKikimr::NSharedCache {
 
-struct TRequest : public TSimpleRefCount<TRequest>, public TIntrusiveListItem<TRequest> {
+struct TCollection;
+
+struct TCollectionRequestTag {};
+
+struct TRequest : public TSimpleRefCount<TRequest>, public TIntrusiveListItem<TRequest>,
+                  public TIntrusiveListItem<TRequest, TCollectionRequestTag> {
+    ~TRequest();
+    void ReleaseCollection();
+    void RetireQueuedWalk();
     bool IsResponded() const {
         return !Sender;
     }
@@ -21,6 +29,7 @@ struct TRequest : public TSimpleRefCount<TRequest>, public TIntrusiveListItem<TR
     TActorId Sender;
     NTabletFlatExecutor::NBlockIO::EPriority Priority;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+    TCollection* CollectionOwner = nullptr;
     ui64 EventCookie = 0;
     ui64 RequestCookie = 0;
     ui64 PendingBlocks = 0;
@@ -28,7 +37,7 @@ struct TRequest : public TSimpleRefCount<TRequest>, public TIntrusiveListItem<TR
     TDeque<TPageOffset> QueuePagesToRequest; // FIXME: store first pending page
     TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
     NWilson::TTraceId TraceId;
-    TLogoBlobID WalkCollectionId;
+    TLogoBlobID DataCollectionId;
 };
 
 // pending request, index in ready blocks for page
@@ -80,16 +89,38 @@ public:
 };
 
 struct TCollection {
+    TCollection() = default;
+    ~TCollection();
+    TCollection(const TCollection&) = delete;
+    TCollection& operator=(const TCollection&) = delete;
+    TCollection(TCollection&&) = delete;
+    TCollection& operator=(TCollection&&) = delete;
+
     TLogoBlobID Id;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+    // Keep the source registered while its Globs are represented by a metadata collection
+    TCollection* GlobsMetadata = nullptr;
+    size_t InFlightFetches = 0;
+    // Allows queued walk retirement and safe request teardown when the cache actor stops
+    TIntrusiveList<TRequest, TCollectionRequestTag> Requests;
     TSet<TActorId> InMemoryOwners;
     TSet<TActorId> Owners;
     TPageSet PageSet;
     ui64 TotalSize;
     ui64 AliveBytes; // Include sizes of all pages presented in the PageSet (Active + Passive + InFly)
     ui64 TotalPages = 0;
+    bool SkipV1IndexPreload = false;
     THashMap<TPageOffset, TPendingRequests> PendingRequests;
     TDeque<TPageOffset> DroppedPages;
+
+    void AddRequest(TRequest& request);
+    void RemoveRequest(TRequest& request);
+
+    Y_FORCE_INLINE bool CanPreload(EPage type) const {
+        return type != EPage::Skip
+            && type != EPage::Globs
+            && (!SkipV1IndexPreload || type != EPage::BTreeIndex);
+    }
 
     ECacheMode GetCacheMode() {
         return InMemoryOwners ? ECacheMode::TryKeepInMemory : ECacheMode::Regular;

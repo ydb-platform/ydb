@@ -119,9 +119,13 @@ public:
         TVector<TPageLocation> pages(Reserve(supersededByV2Tree ? 8 : total));
         for (ui32 i = 0; i < total; ++i) {
             auto type = pageCollection.Page(i).Type;
-            if (type == ui32(EPage::Skip) ||
-                (supersededByV2Tree && (type == ui32(EPage::BTreeIndex) || type == ui32(EPage::BTreeIndexV2) ||
-                               type == ui32(EPage::DataPage)))) {
+            if (type == ui32(EPage::Skip)
+                || type == ui32(EPage::Globs)
+                || (supersededByV2Tree
+                    && (type == ui32(EPage::BTreeIndex)
+                        || type == ui32(EPage::BTreeIndexV2)
+                        || type == ui32(EPage::DataPage))))
+            {
                 continue;
             }
             pages.push_back(pageCollection.GetLocation(i));

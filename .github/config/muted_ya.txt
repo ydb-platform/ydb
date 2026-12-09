@@ -26,6 +26,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.TrashNotEmpt
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.ValueChainChangeNeedsAnotherPass
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
+ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogMemOverflowSwapsDoNotFragmentDiskIndex
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogPassesRecordInFlightToKeeper
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogRecordMissingFromSyncLogAfterRestart
@@ -143,6 +144,7 @@ ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snap
 ydb/tests/functional/hive py3test.[*/*] chunk
 ydb/tests/functional/hive test_create_tablets.py.TestHive.test_when_create_tablets_then_can_lookup_them
 ydb/tests/functional/hive test_create_tablets.py.TestHiveBlock82.test_when_create_tablets_then_can_lookup_them
+ydb/tests/functional/hive test_drain.py.TestHive.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_tablets
 ydb/tests/functional/nbs/F5_observability F5_02_parse_pbuffer_occupancy.py.TestF5_02ParsePbufferOccupancy.test_parse_pbuffer_occupancy

@@ -16,6 +16,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/system/mutex.h>
 
 namespace NKikimr {
@@ -69,6 +70,114 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         });
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         CompareYson("[[64u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST(SelectAffectedShardsExcludesBufferedUpsertReturning) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(false);
+        config->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto execute = [&](const std::string& sql, const TTxControl& tx, const TExecuteQuerySettings& options = {}) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteQuery(sql, tx, options).ExtractValueSync(); });
+            AssertSuccessResult(result);
+            return result;
+        };
+        execute(R"(
+            CREATE TABLE A (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k));
+            CREATE TABLE B (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k));
+        )", TTxControl::NoTx());
+        execute("UPSERT INTO B (k, v) VALUES (1, 20)", TTxControl::BeginTx().CommitTx());
+
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto tableA = DescribeTable(&server, runtime.AllocateEdgeActor(), "/Root/A").GetPathDescription().GetSelf();
+        bool wroteToA = false;
+        auto observer = runtime.AddObserver<NEvents::TDataEvents::TEvWrite>([&](auto& ev) {
+            for (const auto& op : ev->Get()->Record.GetOperations()) {
+                const auto& id = op.GetTableId();
+                if (id.GetOwnerId() == tableA.GetSchemeshardId() && id.GetTableId() == tableA.GetPathId()) {
+                    wroteToA = true;
+                }
+            }
+        });
+
+        auto write = execute("UPSERT INTO A (k, v) VALUES (1, 10) RETURNING v",
+            TTxControl::BeginTx(TTxSettings::SerializableRW()));
+        CompareYson("[[10]]", FormatResultSetYson(write.GetResultSet(0)));
+        auto tx = write.GetTransaction();
+        UNIT_ASSERT(tx && tx->IsActive());
+        auto read = execute("SELECT v FROM B WHERE k = 1", TTxControl::Tx(*tx),
+            TExecuteQuerySettings().StatsMode(EStatsMode::Full));
+        CompareYson("[[20]]", FormatResultSetYson(read.GetResultSet(0)));
+
+        // A participates in the transaction, but its DataShard receives the write only at commit.
+        UNIT_ASSERT(!wroteToA);
+        AssertSuccessResult(kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); }));
+        UNIT_ASSERT(wroteToA);
+
+        UNIT_ASSERT(read.GetStats());
+        const auto phases = read.GetStats()->GetQueryPhases();
+        const auto* readPhase = FindIfPtr(phases, [](const auto& phase) { return !phase.GetTableAccess().empty(); });
+        UNIT_ASSERT(readPhase);
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetTableAccess().size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetTableAccess().front().GetName(), "/Root/B");
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetAffectedShards(), 1u);
+    }
+
+    Y_UNIT_TEST(ColumnShardSelectWithoutNewLockReportsAffectedShard) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto execute = [&](const std::string& sql, const TTxControl& tx, const TExecuteQuerySettings& options = {}) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteQuery(sql, tx, options).ExtractValueSync(); });
+            AssertSuccessResult(result);
+            return result;
+        };
+        execute(R"(
+            CREATE TABLE C (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k))
+            PARTITION BY HASH(k) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )", TTxControl::NoTx());
+        execute("UPSERT INTO C (k, v) VALUES (1, 10)", TTxControl::BeginTx().CommitTx());
+
+        auto read = [&](const TTxControl& tx, bool expectLock) {
+            size_t scans = 0;
+            size_t scansWithLock = 0;
+            auto observer = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvDataShard::TEvKqpScan>([&](auto& ev) {
+                const auto& request = ev->Get()->Record;
+                if (request.GetTablePath() == "/Root/C") {
+                    ++scans;
+                    scansWithLock += request.HasLockTxId();
+                }
+            });
+            auto result = execute("SELECT v FROM C WHERE k = 1", tx, TExecuteQuerySettings().StatsMode(EStatsMode::Full));
+            UNIT_ASSERT(scans > 0);
+            UNIT_ASSERT_VALUES_EQUAL(scansWithLock, expectLock ? scans : 0u);
+            CompareYson("[[10]]", FormatResultSetYson(result.GetResultSet(0)));
+            return result;
+        };
+
+        auto first = read(TTxControl::BeginTx(TTxSettings::SerializableRW()), /* expectLock */ true);
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx && tx->IsActive());
+        execute("UPSERT INTO C (k, v) VALUES (1, 20)", TTxControl::BeginTx().CommitTx());
+
+        // The second scan discovers the broken lock. The third uses the same snapshot without requesting a lock.
+        read(TTxControl::Tx(*tx), /* expectLock */ true);
+        auto third = read(TTxControl::Tx(*tx), /* expectLock */ false);
+        UNIT_ASSERT(third.GetStats());
+        const auto phases = third.GetStats()->GetQueryPhases();
+        const auto* readPhase = FindIfPtr(phases, [](const auto& phase) { return !phase.GetTableAccess().empty(); });
+        UNIT_ASSERT(readPhase);
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetTableAccess().size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetTableAccess().front().GetName(), "/Root/C");
+        UNIT_ASSERT_VALUES_EQUAL(readPhase->GetAffectedShards(), 1u);
+        AssertSuccessResult(kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); }));
     }
 
     class TDeferredEffects : public TTableDataModificationTester {

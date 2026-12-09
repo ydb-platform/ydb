@@ -4,6 +4,7 @@ option cc_enable_arenas = true;
 package NKqpProto;
 option java_package = "ru.yandex.kikimr.proto";
 
+import "ydb/core/protos/cs_scan_stats.proto";
 import "ydb/library/yql/dq/actors/protos/dq_stats.proto";
 
 message TKqpStatsCompile {
@@ -34,8 +35,13 @@ message TKqpTableExtraStats {
     TKqpReadActorTableAggrExtraStats ReadActorTableAggrExtraStats = 1;
 }
 
+message TColumnShardScanStats {
+    map<uint64, NKikimr.NColumnShard.TScanStats> ByTablet = 1;
+}
+
 // extra for NYql.NDqProto.TDqComputeActorStats
 message TKqpComputeActorExtraStats {
+    TColumnShardScanStats CsScanStats = 1;
 }
 
 // extra for NYql.NDqProto.TDqStageStats

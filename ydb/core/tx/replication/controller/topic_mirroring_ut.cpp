@@ -1006,7 +1006,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
     Y_UNIT_TEST(MirroringAndReplicationOffsetCommitsContinueWithBothDatabasesReadOnly) {
         TMirrorReaderFactory mirrorReader;
-        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        TTopicMirroringFixture test("localhost", false, &mirrorReader);
         test.ReplicateFirstMessage();
         const TVector<TString> backlog{"second", "third", "fourth"};
         mirrorReader.Pause();

@@ -5871,7 +5871,7 @@ Y_UNIT_TEST(ReadOnlyModeTransactionRecoversWithoutPartitionSubtransactions) {
         const auto restored = CollectTransactions({range});
         UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(restored.at(123).GetDatabaseReadOnly().GetVersion(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(restored.at(123).GetState(), state == NKikimrPQ::TTransaction::CALCULATED
+        UNIT_ASSERT_EQUAL(restored.at(123).GetState(), state == NKikimrPQ::TTransaction::CALCULATED
             ? NKikimrPQ::TTransaction::PLANNED : state);
     }
 }
@@ -5896,7 +5896,7 @@ Y_UNIT_TEST_TWIN(ReadOnlyModeRestoresPlanOnlyFromMatchingDurableMode, readOnly) 
     durable.SetModeTxId(123);
     durable.SetModeStep(789);
     const auto recovered = CollectTransactions({range}, durable);
-    UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetState(), NKikimrPQ::TTransaction::PLANNED);
+    UNIT_ASSERT_EQUAL(recovered.at(123).GetState(), NKikimrPQ::TTransaction::PLANNED);
     UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetStep(), 789);
     UNIT_ASSERT_VALUES_EQUAL(recovered.at(123).GetDatabaseReadOnly().GetReadOnly(), readOnly);
     // A previous transition or a record without a committed plan must not
@@ -5915,7 +5915,7 @@ Y_UNIT_TEST_TWIN(ReadOnlyModeRestoresPlanOnlyFromMatchingDurableMode, readOnly) 
         case 8: other.SetModeStep(0); break;
         }
         const auto unchanged = CollectTransactions({range}, other);
-        UNIT_ASSERT_VALUES_EQUAL_C(unchanged.at(123).GetState(), NKikimrPQ::TTransaction::PREPARED, mismatch);
+        UNIT_ASSERT_EQUAL_C(unchanged.at(123).GetState(), NKikimrPQ::TTransaction::PREPARED, mismatch);
         UNIT_ASSERT_C(!unchanged.at(123).HasStep(), mismatch);
     }
 }

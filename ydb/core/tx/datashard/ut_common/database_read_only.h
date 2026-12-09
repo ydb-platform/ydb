@@ -5,6 +5,17 @@
 
 namespace NKikimr::NDataShard::NTest {
 
+inline THolder<TEvTxProcessing::TEvPlanStep> MakeReadOnlyTestPlanStep(
+        TTestActorRuntime& runtime, ui64 shard, ui64 step)
+{
+    const auto actor = ResolveTablet(runtime, shard);
+    auto* tablet = dynamic_cast<TDataShard*>(runtime.FindActor(actor));
+    UNIT_ASSERT(tablet);
+    const auto* params = tablet->GetProcessingParams();
+    const ui64 mediator = params && params->MediatorsSize() ? params->GetMediators(0) : 0;
+    return MakeHolder<TEvTxProcessing::TEvPlanStep>(step, mediator, shard);
+}
+
 inline NKikimrTxDataShard::TEvDatabaseReadOnlyResult SendDatabaseReadOnly(
         TTestActorRuntime& runtime, ui64 shard, ui64 schemeShard, const TPathId& domain,
         ui64 version, NKikimrTxDataShard::TDatabaseReadOnlyState::EStage stage)
@@ -36,7 +47,7 @@ inline NKikimrTxDataShard::TEvDatabaseReadOnlyResult SendDatabaseReadOnly(
         runtime.SendToPipe(shard, sender, proposal.Release(), 0, GetPipeConfigWithRetries());
         auto prepared = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
         if (prepared->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
-            auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(prepared->Get()->Record.GetMinStep(), 0, shard);
+            auto plan = MakeReadOnlyTestPlanStep(runtime, shard, prepared->Get()->Record.GetMinStep());
             auto* planned = plan->Record.AddTransactions();
             planned->SetTxId(txId);
             ActorIdToProto(sender, planned->MutableAckTo());

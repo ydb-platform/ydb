@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
@@ -33,9 +34,9 @@ THolder<TEvPersQueue::TEvProposeTransaction> MakeModeProposal(ui64 txId, ui64 ve
     const TActorId& source)
 {
     auto proposal = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-    proposal->Record.SetTxId(txId);
-    ActorIdToProto(source, proposal->Record.MutableSourceActor());
-    auto& mode = *proposal->Record.MutableDatabaseReadOnly();
+    proposal->MutableRecord()->SetTxId(txId);
+    ActorIdToProto(source, proposal->MutableRecord()->MutableSourceActor());
+    auto& mode = *proposal->MutableRecord()->MutableDatabaseReadOnly();
     mode.SetVersion(version);
     mode.SetReadOnly(readOnly);
     mode.SetSchemeShardId(100);
@@ -44,10 +45,15 @@ THolder<TEvPersQueue::TEvProposeTransaction> MakeModeProposal(ui64 txId, ui64 ve
     return proposal;
 }
 
+NKikimrPQ::TEvProposeTransactionResult WaitForModeResult(TTestContext& context, ui64 txId) {
+    return context.Runtime->GrabEdgeEventIf<TEvPersQueue::TEvProposeTransactionResult>(context.Edge,
+        [=](const auto& event) { return event->Get()->Record.GetTxId() == txId; })->Get()->Record;
+}
+
 NKikimrPQ::TEvProposeTransactionResult PrepareMode(TTestContext& context, ui64 txId, ui64 version, bool readOnly) {
     auto proposal = MakeModeProposal(txId, version, readOnly, context.Edge);
     context.Runtime->SendToPipe(context.TabletId, context.Edge, proposal.Release(), 0, GetPipeConfigWithRetries());
-    return context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+    return WaitForModeResult(context, txId);
 }
 
 void CancelMode(TTestContext& context, ui64 txId, ui64 version) {
@@ -136,7 +142,7 @@ NKikimrPQ::TTransaction ReadModeTransaction(TTestContext& context, ui64 txId) {
     UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK);
     UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.ReadResultSize(), 1);
     const auto& read = response->Get()->Record.GetReadResult(0);
-    UNIT_ASSERT_VALUES_EQUAL(read.GetStatus(), NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(read.GetStatus(), ui32(NKikimrProto::OK));
     NKikimrPQ::TTransaction transaction;
     UNIT_ASSERT(transaction.ParseFromString(read.GetValue()));
     return transaction;
@@ -162,9 +168,9 @@ NKikimrPQ::TDatabaseReadOnlyResult SetReadOnly(TTestContext& context, ui64 versi
     }
     const ui64 txId = 1000000 + version;
     auto proposal = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-    proposal->Record.SetTxId(txId);
-    ActorIdToProto(context.Edge, proposal->Record.MutableSourceActor());
-    auto& mode = *proposal->Record.MutableDatabaseReadOnly();
+    proposal->MutableRecord()->SetTxId(txId);
+    ActorIdToProto(context.Edge, proposal->MutableRecord()->MutableSourceActor());
+    auto& mode = *proposal->MutableRecord()->MutableDatabaseReadOnly();
     mode.SetVersion(version);
     mode.SetReadOnly(readOnly);
     mode.SetSchemeShardId(100);
@@ -173,7 +179,7 @@ NKikimrPQ::TDatabaseReadOnlyResult SetReadOnly(TTestContext& context, ui64 versi
     mode.SetCdcTopic(cdc);
     mode.SetAsyncReplication(asyncReplication);
     context.Runtime->SendToPipe(context.TabletId, context.Edge, proposal.Release(), 0, GetPipeConfigWithRetries());
-    const auto prepared = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+    const auto prepared = WaitForModeResult(context, txId);
     UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED, prepared.ShortDebugString());
     auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>();
     plan->Record.SetStep(prepared.GetMinStep());
@@ -181,7 +187,7 @@ NKikimrPQ::TDatabaseReadOnlyResult SetReadOnly(TTestContext& context, ui64 versi
     planned->SetTxId(txId);
     ActorIdToProto(context.Edge, planned->MutableAckTo());
     context.Runtime->SendToPipe(context.TabletId, context.Edge, plan.Release(), 0, GetPipeConfigWithRetries());
-    const auto complete = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+    const auto complete = WaitForModeResult(context, txId);
     UNIT_ASSERT_VALUES_EQUAL_C(complete.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE, complete.ShortDebugString());
     return SetReadOnly(context, version, readOnly, cdc, asyncReplication, database);
 }
@@ -274,15 +280,15 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "before"}}, context);
         WaitReadOnly(context, 1, true);
         for (ui32 partition : {0u, 1u}) {
-            UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, partition).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+            UNIT_ASSERT_EQUAL(WriteRejected(context, partition).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         }
         // A trusted-writer marker alone cannot bypass a fence on an ordinary topic.
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0, true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0, true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         PQTabletRestart(context);
         WaitReadOnly(context, 1, true);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         PrepareTopic({.deleteTime = 10000, .partitions = 2}, {}, context);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         WaitReadOnly(context, 2, false);
         UNIT_ASSERT_VALUES_EQUAL(SetReadOnly(context, 1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
         CmdWrite(0, "source", {{2, "after"}}, context);
@@ -480,7 +486,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         UNIT_ASSERT(!GetModeStatus(context, txId, version, readOnly).GetModeApplied());
         UNIT_ASSERT(completed.empty());
         const auto ownership = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(owner);
-        UNIT_ASSERT_VALUES_EQUAL_C(ownership->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OK,
+        UNIT_ASSERT_EQUAL_C(ownership->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OK,
             ownership->Get()->Record.ShortDebugString());
         if (RemoveBeforeAck) {
             // Removing a supportive partition must remove its ACK obligation
@@ -524,10 +530,10 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "data"}}, context);
         WaitReadOnly(context, 1, true, true, asyncReplication);
         const auto ordinary = Commit(context, "reader");
-        UNIT_ASSERT_VALUES_EQUAL_C(ordinary.GetErrorCode(), asyncReplication
+        UNIT_ASSERT_EQUAL_C(ordinary.GetErrorCode(), asyncReplication
             ? NPersQueue::NErrorCode::OK : NPersQueue::NErrorCode::PRECONDITION_FAILED, ordinary.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(Commit(context, "replicator").GetErrorCode(), NPersQueue::NErrorCode::OK);
-        UNIT_ASSERT_VALUES_EQUAL(Commit(context, "replicator", true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(Commit(context, "replicator").GetErrorCode(), NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_EQUAL(Commit(context, "replicator", true).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         // CDC delivery continues after PQ has fenced its client API.
         auto markCdc = context.Runtime->AddObserver<TEvPersQueue::TEvRequest>([](auto& ev) {
             if (ev->Get()->Record.GetPartitionRequest().CmdWriteSize()) {
@@ -555,7 +561,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         PlanMode(context, txId, prepared.GetMinStep());
         context.Runtime->WaitFor("all partition applications", [&] { return applied.size() == 2; });
         UNIT_ASSERT(completed.empty());
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         applied.Unblock(1);
         context.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT(completed.empty());
@@ -575,9 +581,9 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "before mode"}}, context);
         constexpr ui64 dataTxId = 940010;
         auto proposal = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-        proposal->Record.SetTxId(dataTxId);
-        ActorIdToProto(context.Edge, proposal->Record.MutableSourceActor());
-        auto& data = *proposal->Record.MutableData();
+        proposal->MutableRecord()->SetTxId(dataTxId);
+        ActorIdToProto(context.Edge, proposal->MutableRecord()->MutableSourceActor());
+        auto& data = *proposal->MutableRecord()->MutableData();
         data.SetOp(NKikimrPQ::TDataTransaction::Commit);
         auto& operation = *data.AddOperations();
         operation.SetPartitionId(0);
@@ -586,7 +592,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         read.SetCommitOffsetsBegin(0);
         read.SetCommitOffsetsEnd(1);
         context.Runtime->SendToPipe(context.TabletId, context.Edge, proposal.Release(), 0, GetPipeConfigWithRetries());
-        const auto prepared = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+        const auto prepared = WaitForModeResult(context, dataTxId);
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED);
         NActors::TBlockEvents<TEvPQ::TEvTxCalcPredicateResult> predicates(*context.Runtime, [=](const auto& event) {
             return event->Get()->TxId == dataTxId;
@@ -610,7 +616,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         context.Runtime->WaitFor("mode after earlier transaction", [&] { return !completed.empty(); });
         completed.Stop().Unblock();
         WaitModeApplied(context, modeTxId, 1, true);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         WaitReadOnly(context, 2, false);
         CmdWrite(0, "source", {{2, "after mode"}}, context);
     }
@@ -638,7 +644,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         context.Runtime->WaitFor("mode persisted and sent to both partitions", [&] { return applied.size() >= 2; });
         UNIT_ASSERT(completed.empty());
         const auto stored = ReadModeTransaction(context, txId);
-        UNIT_ASSERT_VALUES_EQUAL(stored.GetState(), NKikimrPQ::TTransaction::PREPARED);
+        UNIT_ASSERT_EQUAL_C(stored.GetState(), NKikimrPQ::TTransaction::PREPARED, stored.ShortDebugString());
         UNIT_ASSERT(!stored.HasStep());
         // Drop replies addressed to the old tablet. After reboot, retain the
         // fresh application ACKs as well: restoring the plan is not completion.
@@ -705,7 +711,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
             return completeLost && planAcknowledged && !deletion.empty();
         });
         const auto stored = ReadModeTransaction(context, txId);
-        UNIT_ASSERT_VALUES_EQUAL(stored.GetState(), NKikimrPQ::TTransaction::PREPARED);
+        UNIT_ASSERT_EQUAL_C(stored.GetState(), NKikimrPQ::TTransaction::PREPARED, stored.ShortDebugString());
         UNIT_ASSERT(!stored.HasStep());
         // The deletion never reached KV. Discard its old actor's request and
         // recover exclusively from durable state, without replaying the plan.
@@ -715,7 +721,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         WaitModeApplied(context, txId, version, readOnly);
         UNIT_ASSERT(!GetTabletKeys(context).contains(GetTxKey(txId)));
         if (readOnly) {
-            UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+            UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         } else {
             CmdWrite(0, "source", {{1, "OPEN recovered"}}, context);
         }
@@ -773,9 +779,9 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         WaitReadOnly(context, 1, true);
         auto propose = [&](ui64 txId, const TString& consumer, bool force, bool mixed) {
             auto request = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-            request->Record.SetTxId(txId);
-            ActorIdToProto(context.Edge, request->Record.MutableSourceActor());
-            auto& data = *request->Record.MutableData();
+            request->MutableRecord()->SetTxId(txId);
+            ActorIdToProto(context.Edge, request->MutableRecord()->MutableSourceActor());
+            auto& data = *request->MutableRecord()->MutableData();
             data.SetOp(NKikimrPQ::TDataTransaction::Commit);
             auto& operation = *data.AddOperations();
             operation.SetPartitionId(0);
@@ -790,7 +796,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
                 ordinary->MutableRead()->MutableTopic()->SetForceCommit(false);
             }
             context.Runtime->SendToPipe(context.TabletId, context.Edge, request.Release(), 0, GetPipeConfigWithRetries());
-            return context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+            return WaitForModeResult(context, txId);
         };
         for (const auto& test : {std::make_tuple("reader", true, false), std::make_tuple("replicator", false, false),
                 std::make_tuple("replicator", true, true)})
@@ -803,7 +809,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         const auto accepted = propose(acceptedTxId, "replicator", true, false);
         UNIT_ASSERT_VALUES_EQUAL_C(accepted.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED, accepted.ShortDebugString());
         PlanMode(context, acceptedTxId, accepted.GetMinStep() + 1);
-        const auto complete = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+        const auto complete = WaitForModeResult(context, acceptedTxId);
         UNIT_ASSERT_VALUES_EQUAL(complete.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE);
     }
 
@@ -818,7 +824,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         request->Record.MutablePartitionRequest()->MutableCmdEmitHeartbeat();
         context.Runtime->SendToPipe(context.TabletId, context.Edge, request.Release(), 0, GetPipeConfigWithRetries());
         const auto response = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(context.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(response->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
     }
 
     Y_UNIT_TEST(LegacyTopicOwnerRequiresTrustedSchemeCacheMembership) {
@@ -826,44 +832,36 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         TFinalizer finalizer(context);
         context.Prepare();
         PrepareTopic({.deleteTime = 10000, .partitions = 1}, {}, context, false);
-        bool correctMembership = false;
-        size_t navigations = 0;
-        auto metadata = context.Runtime->AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& event) {
-            ++navigations;
+        const auto cache = context.Runtime->AllocateEdgeActor();
+        context.Runtime->RegisterService(MakeSchemeCacheID(), cache);
+        auto replyNavigation = [&](bool correctMembership) {
+            auto event = context.Runtime->GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySet>(cache);
             auto request = std::move(event->Get()->Request);
             auto& entry = request->ResultSet.front();
             entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
             entry.DomainInfo = new NSchemeCache::TDomainInfo(TPathId(100, 1), TPathId(100, 1));
-            // PQGroupInfo is immutable on the navigate entry. Construct the
-            // description before handing ownership to the entry.
             auto group = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo>();
             group->Description.AddPartitions()->SetTabletId(correctMembership ? context.TabletId : context.TabletId + 1);
             entry.PQGroupInfo = std::move(group);
-            context.Runtime->Send(new IEventHandle(event->Sender, event->Recipient,
+            context.Runtime->Send(new IEventHandle(event->Sender, cache,
                 new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release())), 0, true);
-            event.Reset();
-        });
+        };
         const auto unverified = PrepareMode(context, 930000, 1, true);
         UNIT_ASSERT_VALUES_EQUAL(unverified.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::OVERLOADED);
-        context.Runtime->WaitFor("trusted navigation", [&] { return navigations > 0; });
+        replyNavigation(false);
         CmdWrite(0, "source", {{1, "still writable"}}, context);
-        correctMembership = true;
-        bool prepared = false;
-        for (size_t attempt = 0; attempt < 300; ++attempt) {
-            const auto response = PrepareMode(context, 930001, 1, true);
-            if (response.GetStatus() == NKikimrPQ::TEvProposeTransactionResult::PREPARED) {
-                prepared = true;
-                PlanMode(context, 930001, response.GetMinStep());
-                const auto complete = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge);
-                UNIT_ASSERT_VALUES_EQUAL(complete->Get()->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE);
-                break;
-            }
-            UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::OVERLOADED);
-            context.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
-        }
-        UNIT_ASSERT(prepared);
+        context.Runtime->SimulateSleep(TDuration::Seconds(1)); // Identity lookup retry interval.
+        const auto unresolved = PrepareMode(context, 930001, 1, true);
+        UNIT_ASSERT_VALUES_EQUAL(unresolved.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::OVERLOADED);
+        replyNavigation(true);
+        const auto prepared = PrepareMode(context, 930001, 1, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED,
+            prepared.ShortDebugString());
+        PlanMode(context, 930001, prepared.GetMinStep());
+        const auto complete = WaitForModeResult(context, 930001);
+        UNIT_ASSERT_VALUES_EQUAL(complete.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE);
         WaitReadOnly(context, 1, true);
-        UNIT_ASSERT_VALUES_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
         PQTabletRestart(context);
         WaitReadOnly(context, 1, true);
     }
@@ -878,8 +876,8 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         const auto source = context.Runtime->AllocateEdgeActor();
         bool retryReceived = false;
         auto requests = context.Runtime->AddObserver<TEvPersQueue::TEvProposeTransaction>([&](auto& event) {
-            if (event->GetRecipientRewrite() == tablet && event->Get()->Record.GetTxId() == txId
-                && ActorIdFromProto(event->Get()->Record.GetSourceActor()) == source)
+            if (event->GetRecipientRewrite() == tablet && event->Get()->GetRecord().GetTxId() == txId
+                && ActorIdFromProto(event->Get()->GetRecord().GetSourceActor()) == source)
             {
                 retryReceived = true;
             }
@@ -930,8 +928,8 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         const auto retrySource = context.Runtime->AllocateEdgeActor();
         bool retryReceived = false;
         auto requests = context.Runtime->AddObserver<TEvPersQueue::TEvProposeTransaction>([&](auto& event) {
-            if (event->GetRecipientRewrite() == tablet && event->Get()->Record.GetTxId() == txId
-                && ActorIdFromProto(event->Get()->Record.GetSourceActor()) == retrySource)
+            if (event->GetRecipientRewrite() == tablet && event->Get()->GetRecord().GetTxId() == txId
+                && ActorIdFromProto(event->Get()->GetRecord().GetSourceActor()) == retrySource)
             {
                 retryReceived = true;
             }
@@ -1001,7 +999,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         const auto source = context.Runtime->AllocateEdgeActor();
         for (const auto* field : {"version", "read_only", "domain", "cdc", "replication", "missing_read_only"}) {
             auto proposal = MakeModeProposal(txId, 1, true, source);
-            auto& mode = *proposal->Record.MutableDatabaseReadOnly();
+            auto& mode = *proposal->MutableRecord()->MutableDatabaseReadOnly();
             if (TStringBuf(field) == "version") {
                 mode.SetVersion(2);
             } else if (TStringBuf(field) == "read_only") {
@@ -1042,9 +1040,9 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         CmdWrite(0, "source", {{1, "before data transaction"}}, context);
         constexpr ui64 txId = 970005;
         auto data = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-        data->Record.SetTxId(txId);
-        ActorIdToProto(context.Edge, data->Record.MutableSourceActor());
-        auto& body = *data->Record.MutableData();
+        data->MutableRecord()->SetTxId(txId);
+        ActorIdToProto(context.Edge, data->MutableRecord()->MutableSourceActor());
+        auto& body = *data->MutableRecord()->MutableData();
         body.SetOp(NKikimrPQ::TDataTransaction::Commit);
         auto& operation = *body.AddOperations();
         operation.SetPartitionId(0);
@@ -1053,7 +1051,7 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         read.SetCommitOffsetsBegin(0);
         read.SetCommitOffsetsEnd(1);
         context.Runtime->SendToPipe(context.TabletId, context.Edge, data.Release(), 0, GetPipeConfigWithRetries());
-        const auto prepared = context.Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(context.Edge)->Get()->Record;
+        const auto prepared = WaitForModeResult(context, txId);
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED);
         const auto source = context.Runtime->AllocateEdgeActor();
         auto mode = MakeModeProposal(txId, 1, true, source);

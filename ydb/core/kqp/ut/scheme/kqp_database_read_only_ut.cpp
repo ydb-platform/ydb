@@ -1,9 +1,8 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/change_exchange/change_exchange.h>
-#include <atomic>
+#include <ydb/core/tx/datashard/change_exchange.h>
 #include <ydb/core/persqueue/writer/writer.h>
-#include <util/system/mutex.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -15,7 +14,6 @@ TKikimrSettings ReadOnlySettings() {
     TKikimrSettings settings;
     settings.SetWithSampleTables(false);
     settings.FeatureFlags.SetEnableAlterDatabase(true);
-    settings.FeatureFlags.SetEnableProtoSourceIdInfo(true);
     settings.PQConfig.SetEnabled(true);
     settings.PQConfig.SetEnableProtoSourceIdInfo(true);
     settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
@@ -152,63 +150,45 @@ Y_UNIT_TEST_SUITE(DatabaseDataReadOnly) {
 
 
     Y_UNIT_TEST_TWIN(SqlWaitsForPqAndCdcAcknowledgements, cdc) {
-        TKikimrRunner kikimr(ReadOnlySettings());
+        TKikimrRunner kikimr(ReadOnlySettings().SetUseRealThreads(false));
         auto query = kikimr.GetQueryClient();
         auto tables = kikimr.GetTableClient();
-        auto session = tables.CreateSession().GetValueSync().GetSession();
+        auto session = kikimr.RunCall([&] { return tables.CreateSession().GetValueSync().GetSession(); });
         if (cdc) {
-            CheckSuccess(session.ExecuteSchemeQuery("CREATE TABLE `/Root/Test` (Key Uint64, PRIMARY KEY(Key))").GetValueSync());
-            CheckSuccess(session.AlterTable("/Root/Test", NYdb::NTable::TAlterTableSettings()
-                .AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription("feed",
-                    NYdb::NTable::EChangefeedMode::KeysOnly, NYdb::NTable::EChangefeedFormat::Json)
-                    .WithResolvedTimestamps(TDuration::Hours(1)))).GetValueSync());
-            CheckSuccess(query.ExecuteQuery("UPSERT INTO `/Root/Test` (Key) VALUES (1u)",
-                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync());
+            CheckSuccess(kikimr.RunCall([&] {
+                return session.ExecuteSchemeQuery("CREATE TABLE `/Root/Test` (Key Uint64, PRIMARY KEY(Key))").GetValueSync();
+            }));
+            CheckSuccess(kikimr.RunCall([&] {
+                return session.AlterTable("/Root/Test", NYdb::NTable::TAlterTableSettings()
+                    .AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription("feed",
+                        NYdb::NTable::EChangefeedMode::KeysOnly, NYdb::NTable::EChangefeedFormat::Json)
+                        .WithResolvedTimestamps(TDuration::Hours(1)))).GetValueSync();
+            }));
+            CheckSuccess(kikimr.RunCall([&] {
+                return query.ExecuteQuery("UPSERT INTO `/Root/Test` (Key) VALUES (1u)",
+                    NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            }));
         } else {
             NYdb::NTopic::TTopicClient topics(kikimr.GetDriver());
-            CheckSuccess(topics.CreateTopic("/Root/Topic").GetValueSync());
+            CheckSuccess(kikimr.RunCall([&] { return topics.CreateTopic("/Root/Topic").GetValueSync(); }));
         }
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        TMutex mutex;
-        bool blocked = true;
-        TVector<TAutoPtr<IEventHandle>> acknowledgements;
-        auto pqObserver = runtime.AddObserver<TEvPersQueue::TEvDatabaseReadOnlyResult>([&](auto& ev) {
-            TGuard<TMutex> guard(mutex);
-            if (!cdc && blocked && ev->Get()->Record.GetReadOnly() && ev->Get()->Record.GetReady()) {
-                acknowledgements.emplace_back(ev.Release());
-            }
+        TBlockEvents<TEvPersQueue::TEvDatabaseReadOnlyResult> pqAcks(runtime, [&](const auto& event) {
+            return !cdc && event->Get()->Record.GetReadOnly() && event->Get()->Record.GetReady();
         });
-        auto cdcObserver = runtime.AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
-            TGuard<TMutex> guard(mutex);
-            if (cdc && blocked) {
-                acknowledgements.emplace_back(ev.Release());
-            }
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> cdcAcks(runtime, [&](const auto&) {
+            return cdc;
         });
-        auto pending = AlterReadOnly(query, "/Root", true);
-        const auto deadline = TInstant::Now() + TDuration::Seconds(20);
-        bool received = false;
-        while (!received && TInstant::Now() < deadline) {
-            {
-                TGuard<TMutex> guard(mutex);
-                received = !acknowledgements.empty();
-            }
-            if (!received) {
-                Sleep(TDuration::MilliSeconds(10));
-            }
-        }
-        UNIT_ASSERT_C(received, "No acknowledgement reached the drain boundary");
-        UNIT_ASSERT_C(!pending.Wait(TDuration::MilliSeconds(100)), "SQL returned before the storage acknowledgement");
-        TVector<TAutoPtr<IEventHandle>> release;
-        {
-            TGuard<TMutex> guard(mutex);
-            blocked = false;
-            release.swap(acknowledgements);
-        }
-        for (auto& event : release) {
-            runtime.GetActorSystem(0)->Send(event.Release());
-        }
-        CheckSuccess(pending.GetValueSync());
-        CheckSuccess(AlterReadOnly(query, "/Root", false).GetValueSync());
+        auto pending = kikimr.RunInThreadPool([&] { return AlterReadOnly(query, "/Root", true).GetValueSync(); });
+        runtime.WaitFor("storage acknowledgement reached the drain boundary", [&] {
+            return !pqAcks.empty() || !cdcAcks.empty();
+        });
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(!pending.HasValue(), "SQL returned before the storage acknowledgement");
+        pqAcks.Stop().Unblock();
+        cdcAcks.Stop().Unblock();
+        CheckSuccess(runtime.WaitFuture(pending));
+        CheckSuccess(kikimr.RunCall([&] { return AlterReadOnly(query, "/Root", false).GetValueSync(); }));
     }
 
     Y_UNIT_TEST(ServerlessSettingIsIsolatedOnSharedResources) {
@@ -280,42 +260,40 @@ Y_UNIT_TEST_SUITE(DatabaseDataReadOnly) {
     }
 
     Y_UNIT_TEST(CdcCompletesWithUndeliveredAsyncIndexBacklog) {
-        TKikimrRunner kikimr(ReadOnlySettings());
+        TKikimrRunner kikimr(ReadOnlySettings().SetUseRealThreads(false));
         auto query = kikimr.GetQueryClient();
-        CheckSuccess(query.ExecuteQuery("CREATE TABLE `/Root/Test` (Key Uint64, Value Utf8, "
-            "INDEX ByValue GLOBAL ASYNC ON (Value), PRIMARY KEY(Key))",
-            NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
-        CheckSuccess(query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD CHANGEFEED Stream "
-            "WITH (FORMAT = 'JSON', MODE = 'UPDATES', RESOLVED_TIMESTAMPS = Interval('PT1S'))",
-            NYdb::NQuery::TTxControl::NoTx()).GetValueSync());
-        std::atomic<bool> block{true};
-        std::atomic<size_t> seen{0};
+        CheckSuccess(kikimr.RunCall([&] {
+            return query.ExecuteQuery("CREATE TABLE `/Root/Test` (Key Uint64, Value Utf8, "
+                "INDEX ByValue GLOBAL ASYNC ON (Value), PRIMARY KEY(Key))",
+                NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        }));
+        CheckSuccess(kikimr.RunCall([&] {
+            return query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD CHANGEFEED Stream "
+                "WITH (FORMAT = 'JSON', MODE = 'UPDATES', RESOLVED_TIMESTAMPS = Interval('PT1S'))",
+                NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        }));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        auto delayed = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvApplyRecords>([&](auto& event) {
-            if (block.load()) {
-                ++seen;
-                event.Reset(); // Sender retains the record and retries it.
-            }
-        });
-        CheckSuccess(query.ExecuteQuery("UPSERT INTO `/Root/Test` (Key, Value) VALUES (1u, 'one')",
-            NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync());
-        for (size_t attempt = 0; attempt < 300 && !seen.load(); ++attempt) {
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_ASSERT_GT(seen.load(), 0);
-        CheckSuccess(AlterReadOnly(query, "/Root", true).GetValueSync());
-        CheckSuccess(AlterReadOnly(query, "/Root", false).GetValueSync());
-        block.store(false);
+        TBlockEvents<NDataShard::TEvChangeExchange::TEvApplyRecords> indexWrites(runtime);
+        CheckSuccess(kikimr.RunCall([&] {
+            return query.ExecuteQuery("UPSERT INTO `/Root/Test` (Key, Value) VALUES (1u, 'one')",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        }));
+        runtime.WaitFor("async index delivery blocked", [&] { return !indexWrites.empty(); });
+        CheckSuccess(kikimr.RunCall([&] { return AlterReadOnly(query, "/Root", true).GetValueSync(); }));
+        CheckSuccess(kikimr.RunCall([&] { return AlterReadOnly(query, "/Root", false).GetValueSync(); }));
+        indexWrites.Stop().Unblock();
         bool delivered = false;
         for (size_t attempt = 0; attempt < 300; ++attempt) {
-            const auto result = query.ExecuteQuery("SELECT Key FROM `/Root/Test` VIEW ByValue WHERE Value = 'one'",
-                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto result = kikimr.RunCall([&] {
+                return query.ExecuteQuery("SELECT Key FROM `/Root/Test` VIEW ByValue WHERE Value = 'one'",
+                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx()).GetValueSync();
+            });
             CheckSuccess(result);
             if (result.GetResultSet(0).RowsCount() == 1) {
                 delivered = true;
                 break;
             }
-            Sleep(TDuration::MilliSeconds(100));
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(delivered, "Async index backlog was lost or failed to resume after OPEN");
     }

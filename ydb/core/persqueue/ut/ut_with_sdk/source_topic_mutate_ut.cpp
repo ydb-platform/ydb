@@ -361,10 +361,10 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
                 UNIT_ASSERT_C(reader->WaitEvent().Wait(deadline - TInstant::Now()), "Timed out reading in transaction");
                 auto event = reader->GetEvent(TReadSessionGetEventSettings().Tx(tx));
                 UNIT_ASSERT(event);
-                if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
                     UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), 0);
                     start->Confirm();
-                } else if (auto* received = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                } else if (auto* received = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
                     messages += received->GetMessages().size();
                 } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
                     UNIT_FAIL(closed->DebugString());

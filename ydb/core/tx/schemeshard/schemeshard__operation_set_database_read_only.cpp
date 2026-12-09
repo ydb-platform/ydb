@@ -137,7 +137,7 @@ class TReadOnlyState : public TSubOperationState {
             ss->DatabaseReadOnlyResults[txId] = result;
             for (const auto oldTxId : removed) {
                 ss->DatabaseReadOnlyResults.erase(oldTxId);
-                ss->DatabaseReadOnlyHistory.erase({key.first, oldTxId});
+                ss->DatabaseReadOnlyHistory.erase(std::make_pair(key.first, oldTxId));
             }
             ss->DatabaseReadOnlyProgress.erase(key.first);
             if (!ss->DatabaseReadOnlyStates.at(key.first).GetReadOnly()) {
@@ -337,9 +337,9 @@ public:
                     context.OnComplete.BindMsgToPipe(Id, tablet, shard.Idx, event.Release());
                 } else {
                     auto event = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
-                    event->Record.SetTxId(ui64(Id.GetTxId()));
-                    ActorIdToProto(context.SS->SelfId(), event->Record.MutableSourceActor());
-                    auto& body = *event->Record.MutableDatabaseReadOnly();
+                    event->MutableRecord()->SetTxId(ui64(Id.GetTxId()));
+                    ActorIdToProto(context.SS->SelfId(), event->MutableRecord()->MutableSourceActor());
+                    auto& body = *event->MutableRecord()->MutableDatabaseReadOnly();
                     body.SetVersion(mode.GetVersion());
                     body.SetReadOnly(mode.GetReadOnly());
                     body.SetSchemeShardId(context.SS->TabletID());
@@ -359,7 +359,11 @@ public:
             for (const auto& shard : tx.Shards) {
                 tablets.insert(context.SS->ShardInfos.at(shard.Idx).TabletID);
             }
-            context.OnComplete.ProposeToCoordinator(Id, tx.TargetPathId, tx.MinStep, tablets);
+            // SelectCoordinator uses the parent domain for a database path.
+            // Its contents must instead be planned by the participants' domain.
+            const auto processingPath = tx.Shards.empty() ? tx.TargetPathId
+                : context.SS->ShardInfos.at(tx.Shards.front().Idx).PathId;
+            context.OnComplete.ProposeToCoordinator(Id, processingPath, tx.MinStep, tablets);
             return false;
         }
         if (tx.State == TTxState::ProposedWaitParts) {
@@ -601,9 +605,8 @@ public:
         context.MemChanges.GrabNewTxState(context.SS, OperationId);
         auto& tx = context.SS->CreateTx(OperationId, TTxState::TxSetDatabaseReadOnly, pathId);
         tx.State = TTxState::Waiting;
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistTxState(db, OperationId);
-        PersistMode(context, pathId);
+        context.DbChanges.PersistTxState(OperationId);
+        context.DbChanges.PersistDatabaseReadOnlyState(pathId);
         SetState(TTxState::Waiting);
         context.OnComplete.ActivateTx(OperationId);
         return response;

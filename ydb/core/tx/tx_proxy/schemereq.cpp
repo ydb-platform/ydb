@@ -1591,7 +1591,9 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
                 allowACLBypass = isAdmin;
             } else if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterExtSubDomain
                 || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly) {
-                if (IsDB(entry) && !IsClusterAdministrator) {
+                if (!IsClusterAdministrator && (IsDB(entry)
+                    || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly))
+                {
                     const auto errString = MakeAccessDeniedError(ctx, entry.Path, TStringBuilder()
                         << "only cluster admins can alter databases"
                     );

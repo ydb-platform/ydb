@@ -6764,8 +6764,27 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         UNIT_ASSERT_C(readonly.IsSuccess(), readonly.GetIssues().ToString());
         std::vector<TString> paths{topic};
         TString protocol = "roundrobin";
-        auto joined = client.JoinAndSyncGroupAndWaitPartitions(paths, group, 1, protocol);
-        const auto heartbeat = client.Heartbeat(joined.MemberId, joined.GenerationId, group);
+        auto joined = [&] {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            for (;;) {
+                auto result = client.JoinGroup(paths, group, protocol, 60000);
+                if (result->ErrorCode != EKafkaErrors::COORDINATOR_NOT_AVAILABLE || TInstant::Now() >= deadline) {
+                    return result;
+                }
+                // Per-database metadata initialization is asynchronous and starts
+                // on the first JoinGroup, after READ_ONLY has already completed.
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        }();
+        UNIT_ASSERT_VALUES_EQUAL(joined->ErrorCode, EKafkaErrors::NONE_ERROR);
+        auto memberId = joined->MemberId.value();
+        const auto synced = client.SyncGroup(memberId, joined->GenerationId, group,
+            client.MakeRangeAssignment(joined, 1), protocol);
+        UNIT_ASSERT_VALUES_EQUAL(synced->ErrorCode, EKafkaErrors::NONE_ERROR);
+        const auto assignments = client.GetAssignments(synced->Assignment).AssignedPartitions;
+        UNIT_ASSERT_VALUES_EQUAL(assignments.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignments.front().Partitions.size(), 1);
+        const auto heartbeat = client.Heartbeat(memberId, joined->GenerationId, group);
         UNIT_ASSERT_VALUES_EQUAL(heartbeat->ErrorCode, EKafkaErrors::NONE_ERROR);
         const auto fetched = client.Fetch({{topic, {0}}});
         UNIT_ASSERT_VALUES_EQUAL(fetched->Responses[0].Partitions[0].ErrorCode, EKafkaErrors::NONE_ERROR);
@@ -6835,8 +6854,8 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         }
         std::vector<TString> subscription{topic};
         TString protocol = "range";
-        const auto membership = client.JoinAndSyncGroupAndWaitPartitions(subscription, consumer, 2, protocol, 2);
-        const auto transactionTimeout = server.KikimrServer->GetRuntime()->GetAppData().KafkaProxyConfig.GetTransactionTimeoutMs();
+        const auto membership = client.JoinAndSyncGroupAndWaitPartitions(subscription, consumer, 2, protocol, 2, 60000);
+        const auto transactionTimeout = server.KikimrServer->GetRuntime()->GetAppData().KafkaProxyConfig.GetTransactionTimeoutMs() / 2;
         auto initialize = [&](const TString& transaction) {
             const auto result = client.InitProducerId(transaction, transactionTimeout);
             UNIT_ASSERT_VALUES_EQUAL(result->ErrorCode, EKafkaErrors::NONE_ERROR);

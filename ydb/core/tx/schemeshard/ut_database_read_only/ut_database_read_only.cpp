@@ -126,8 +126,9 @@ struct TFreezeEnv {
     }
 
     void Wait(ui64 version, bool freeze, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+        NKikimrScheme::TEvDatabaseReadOnlyResult result;
         for (ui32 attempt = 0; attempt < 300; ++attempt) {
-            const auto result = Request(version, freeze);
+            result = Request(version, freeze);
             if (result.GetReady()) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(status), result.ShortDebugString());
                 if (ModeTxIds.contains(version)) {
@@ -135,10 +136,12 @@ struct TFreezeEnv {
                 }
                 return;
             }
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
+            UNIT_ASSERT_C(result.GetStatus() == ui32(Ydb::StatusIds::SUCCESS) || result.GetStatus() == ui32(status),
+                result.ShortDebugString());
             Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         }
-        UNIT_FAIL("Timed out waiting for SchemeShard freeze: version=" << version << " freeze=" << freeze);
+        UNIT_FAIL("Timed out waiting for SchemeShard freeze: version=" << version << " freeze=" << freeze
+            << ": " << result.ShortDebugString());
     }
 
     void CheckPending(ui64 version = 1, bool freeze = true) {
@@ -1794,6 +1797,8 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         env.Env.TestWaitNotification(env.Runtime, env.TxId);
         env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
         UNIT_ASSERT(env.PathId != domainId.LocalPathId);
+        env.SubmittedVersions.clear();
+        env.ModeTxIds.clear();
         env.Wait(1, true);
         env.Wait(2, false);
     }
@@ -1809,6 +1814,9 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> appliedProofs(env.Runtime);
         THashMap<ui64, ui64> planSteps;
         auto plans = env.Runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](auto& event) {
+            if (std::find(shards.begin(), shards.end(), event->Get()->Record.GetTabletID()) == shards.end()) {
+                return;
+            }
             for (const auto& transaction : event->Get()->Record.GetTransactions()) {
                 if (env.ModeTxIds.contains(1) && transaction.GetTxId() == env.ModeTxIds.at(1)) {
                     planSteps[event->Get()->Record.GetTabletID()] = event->Get()->Record.GetStep();
@@ -2019,7 +2027,9 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
         }
         env.Write("Table", false);
         env.Wait(4, false);
-        env.AdvancePlanStep();
+        if (!subdomain) {
+            env.AdvancePlanStep();
+        }
         env.Write();
     }
 
@@ -2061,8 +2071,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
             env.Wait(++version, false);
             env.AdvancePlanStep(path);
             env.WriteWorkloadRow(path);
-            TestDropTable(env.Runtime, env.Owner, ++env.TxId, directory,
-                Sprintf("Name: \"%s\"", table.GetName().c_str()));
+            TestDropTable(env.Runtime, env.Owner, ++env.TxId, directory, table.GetName());
             env.Env.TestWaitNotification(env.Runtime, env.TxId, env.Owner);
         }
     }

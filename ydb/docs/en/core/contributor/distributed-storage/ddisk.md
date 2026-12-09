@@ -113,6 +113,8 @@ Every source request receives a fresh cookie identifying the owning Sync and exp
 
 The reply contains one result per original segment in input order. A piece failure skips the rest of that segment, preserves completed writes, drains accepted local branches, and continues later segments while the actor remains healthy. Data, metadata, and session outcomes retain their error precedence, including metadata corruption overriding a session mismatch for the failed piece. Broken or Stopping abandons pending source replies, prevents new destination work, and drains accepted local work. An already accepted native piece may succeed during Stopping after both branches retire and its mapping is committed. Before replying, Sync also waits for the final mapping-commit gate, including an error behind an unrelated allocation already in progress.
 
+A destination DDisk in the Broken state rejects new Sync requests with top-level `BROKEN` until it enters Stopping. In Stopping, it rejects new Sync requests with `SESSION_MISMATCH`. A Sync already in progress returns top-level `BROKEN` if the destination is Broken when the operation completes, including during shutdown. A failure confined to the source reports `BROKEN` in the affected segment result when the source returns that status.
+
 The operation reports `TEvSyncResult` after processing its destination work. It does not erase source PB records. The client decides when enough replicas have been flushed, whether repair is required, and when [PB erase](persistent-buffer.md#erase) is safe. A PB source can be remote even when it occupies the same logical DBG index as the destination DDisk.
 
 ## Failure and Recovery
@@ -224,7 +226,7 @@ parked operations and stale timers do nothing. Exhaustion returns `ERROR` with
 attempt count and last errno; ordinary-I/O error mapping is unchanged.
 
 PB restore consumes payloads only after successful reads. The first failed read
-enters Broken and fails queued requests with `ERROR`; late completions only
+enters Broken and fails queued requests with `BROKEN`; late completions only
 retire accounting and cannot parse data, resume recovery or publish readiness.
 The restore set continues to mean chunks already scheduled.
 

@@ -250,6 +250,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             checkNotRegistered(txId);
         }
 
+        auto pg = MakeStoredGeneratedIncrementRequest(runtime, ++txId);
+        pg->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)
+            ->mutable_default_from_literal()->mutable_type()->mutable_pg_type()->set_type_name("pgint4");
+        const auto rejectedPg = SendStoredGeneratedBuildRequest(runtime, sender, std::move(pg), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(rejectedPg.DebugString(), "PostgreSQL types are not supported for STORED GENERATED columns");
+        checkNotRegistered(txId);
+
         const auto missingProgramBuildId = ++txId;
         auto missingProgram = MakeStoredGeneratedIncrementRequest(runtime, missingProgramBuildId);
         missingProgram->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)->ClearGeneratedProgram();

@@ -470,6 +470,9 @@ private:
             return TYdbConclusionStatus::Fail(TStringBuilder() << "Invalid type for STORED GENERATED column '"
                 << column.GetColumnName() << "': " << error);
         }
+        if (typeInfo.GetTypeId() == NScheme::NTypeIds::Pg) {
+            return TYdbConclusionStatus::Fail("PostgreSQL types are not supported for STORED GENERATED columns");
+        }
 
         const auto table = Self->Tables.at(tablePathId);
         for (const auto& dependency : expression.GetDependencyColumnNames()) {

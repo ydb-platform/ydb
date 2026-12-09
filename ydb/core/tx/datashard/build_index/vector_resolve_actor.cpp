@@ -18,6 +18,8 @@
 #include <util/generic/ylimits.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
 namespace NKikimr::NDataShard::NBuildIndex {
@@ -52,6 +54,9 @@ class TVectorResolveActor : public NActors::TActorBootstrapped<TVectorResolveAct
         TVector<TNewPrefix> NewPrefixes;
 
         // Tree traversal state.
+        bool FoundTie = false;
+        bool PreferLastOnTie = false;
+        TVector<bool> AmbiguousParents;
         TVector<TClusterList> PrevClusters;
         TVector<TClusterList> NextClusters;
         TMap<TClusterId, TVector<size_t>> LevelClusters;
@@ -203,8 +208,8 @@ private:
 
         THashMap<TString, ui32> prefixIndex;
         for (size_t row = 0; row < request.Prefixes.size(); ++row) {
-            if (request.Vectors[row].empty()) {
-                // Empty vectors are omitted from the index
+            if (!request.NoNewPrefixes && request.Vectors[row].empty()) {
+                // Empty vectors alone do not allocate a prefix.
                 continue;
             }
             const TString& key = request.Prefixes[row].GetBuffer();
@@ -385,6 +390,7 @@ private:
             }
         }
 
+        request.AmbiguousParents.assign(request.Vectors.size(), false);
         request.PrevClusters.clear();
         request.NextClusters.clear();
         request.LevelClusters.clear();
@@ -427,7 +433,8 @@ private:
                 for (size_t row : rows) {
                     const TStringBuf embedding(request.Vectors[row]);
                     TmpClusters.clear();
-                    Clusters->FindClusters(request.CurCentroids, embedding, TmpClusters, OverlapClusters, OverlapRatio);
+                    Clusters->FindClusters(request.CurCentroids, embedding, TmpClusters, OverlapClusters, OverlapRatio,
+                        request.PreferLastOnTie, Settings.IncludeLegacyTies && !request.PreferLastOnTie ? &request.FoundTie : nullptr);
                     for (const auto& [pos, distance] : TmpClusters) {
                         request.NextClusters[row].push_back(std::make_pair(request.CurClusterIds[pos], distance));
                     }
@@ -437,8 +444,14 @@ private:
             }
 
             if (OverlapClusters > 1) {
-                for (auto& rowClusters : request.NextClusters) {
-                    NKMeans::FilterOverlapRows(rowClusters, OverlapClusters, OverlapRatio);
+                for (size_t row = 0; row < request.NextClusters.size(); ++row) {
+                    if (!request.AmbiguousParents[row]) {
+                        // Build and SQL writes can order equally distant children
+                        // differently. Once parent selection is ambiguous, children
+                        // of alternative parents cannot prune one another.
+                        request.AmbiguousParents[row] = NKMeans::FilterOverlapRows(
+                            request.NextClusters[row], OverlapClusters, OverlapRatio, Settings.IncludeLegacyTies);
+                    }
                 }
             }
 
@@ -508,10 +521,6 @@ private:
 
         if (request.ResolvedLevel == 0) {
             for (size_t row = 0; row < request.Vectors.size(); ++row) {
-                if (request.Vectors[row].empty()) {
-                    // Empty vectors are omitted from the index
-                    continue;
-                }
                 if (IsPrefixed) {
                     const TClusterId root = request.Roots[row];
                     if (!root && request.NoNewPrefixes) {
@@ -521,10 +530,10 @@ private:
                     if (NTableIndex::NKMeans::HasPostingParentFlag(root)) {
                         // The prefix has a single cluster, it is the posting parent directly.
                         request.NextClusters[row].push_back(std::make_pair(root, 0.0));
-                    } else {
+                    } else if (!request.Vectors[row].empty()) {
                         request.LevelClusters[root].push_back(row);
                     }
-                } else {
+                } else if (!request.Vectors[row].empty()) {
                     request.LevelClusters[0].push_back(row);
                 }
             }
@@ -650,25 +659,34 @@ private:
     }
 
     void FinishCurrent() {
+        for (size_t row = 0; row < Current->PrevClusters.size(); ++row) {
+            for (const auto& cluster : Current->PrevClusters[row]) {
+                Current->Result[row].push_back(cluster.first);
+            }
+        }
+
+        if (Current->FoundTie && !Current->PreferLastOnTie) {
+            // Run the historic descent independently. Applying a shared overlap
+            // cutoff would discard descendants of one of the tied parents.
+            Current->PreferLastOnTie = true;
+            StartDescent();
+            return;
+        }
+
         auto request = std::move(Current);
         Current.reset();
 
-        if (request->PrevClusters.size() != request->Vectors.size()) {
-            request->PrevClusters = std::move(request->NextClusters);
-            request->PrevClusters.resize(request->Vectors.size());
+        if (request->PreferLastOnTie) {
+            for (auto& clusters : request->Result) {
+                std::sort(clusters.begin(), clusters.end());
+                clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
+            }
         }
 
         auto response = MakeHolder<TEvVectorResolveResponse>(request->RequestId);
         response->Success = true;
         response->NewPrefixes = std::move(request->NewPrefixes);
-        response->Clusters.resize(request->Vectors.size());
-        for (size_t row = 0; row < request->Vectors.size(); ++row) {
-            auto& clusters = response->Clusters[row];
-            clusters.reserve(request->PrevClusters[row].size());
-            for (const auto& cluster : request->PrevClusters[row]) {
-                clusters.push_back(cluster.first);
-            }
-        }
+        response->Clusters = std::move(request->Result);
 
         YDB_LOG_DEBUG("VectorResolveActor: request finished",
             {"logPrefix", LogPrefix},

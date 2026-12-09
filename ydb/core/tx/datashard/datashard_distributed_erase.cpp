@@ -1397,7 +1397,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             }
 
             state.Clusters.resize(state.MainKeys.size());
-            if (!hasVectors) {
+            if (!hasVectors && index.PrefixColumnNames.empty()) {
                 continue;
             }
 
@@ -1409,6 +1409,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             settings.IndexSettings = index.Settings;
             settings.OverlapClusters = index.OverlapClusters;
             settings.OverlapRatio = index.OverlapRatio;
+            settings.IncludeLegacyTies = true;
             // TTL conditional erase has no snapshot: the main table is scanned
             // at the current state and the erase is re-validated by the main
             // transaction. Snapshot in the resolver only applies to level table

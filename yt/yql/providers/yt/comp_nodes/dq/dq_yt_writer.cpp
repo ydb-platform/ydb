@@ -12,6 +12,8 @@
 #include <yql/essentials/public/udf/udf_log.h>
 #include <yql/essentials/public/udf/udf_terminator.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_rpc_writer.h>
 
 #include <util/generic/yexception.h>
 
@@ -23,6 +25,8 @@ namespace {
 
 using namespace NKikimr::NMiniKQL;
 using namespace NYT;
+
+constexpr size_t CodecBlockSize = 4_MB;
 
 class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqWideWriteWrapper> {
     using TBaseComputation = TStatefulFlowCodegeneratorNode<TYtDqWideWriteWrapper>;
@@ -36,6 +40,7 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
             THolder<TMkqlIOSpecs>&& specs,
             TRawTableWriterPtr&& outStream,
             THolder<TMkqlWriterImpl>&& writer,
+            bool useRpcWriter,
             size_t width,
             IComputationWideFlowNode* flow,
             NUdf::TLoggerPtr logger,
@@ -47,6 +52,7 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
             , Specs_(std::move(specs))
             , OutStream_(std::move(outStream))
             , Writer_(std::move(writer))
+            , UseRpcWriter_(useRpcWriter)
             , Values_(width)
             , Fields_(GetPointers(Values_))
             , Flow_(flow)
@@ -56,7 +62,7 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
 
         ~TWriterState() override {
             try {
-                Finish();
+                Finish(/*withAbort=*/UseRpcWriter_);
             } catch (...) {
                 LogDestructorException();
             }
@@ -71,7 +77,7 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
                 case EFetchResult::Yield:
                     return EFetchResult::Yield;
                 case EFetchResult::Finish:
-                    Finish();
+                    Finish(/*withAbort=*/false);
                     return EFetchResult::Finish;
                 }
             } catch (const TErrorResponse& error) {
@@ -86,14 +92,21 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
             try {
                 if (Logger_) {
                     Logger_->Log(LogComponent_, NUdf::ELogLevel::Error, TStringBuilder()
-                        << "Failed to finish YT DQ writer in destructor: " << CurrentExceptionMessage());
+                        << "Failed to " << (UseRpcWriter_ ? "abort" : "finish")
+                        << " YT DQ writer in destructor: " << CurrentExceptionMessage());
                 }
             } catch (...) {
             }
         }
 
-        void Finish() {
-            if (!Finished_) {
+        void Finish(bool withAbort) {
+            if (Finished_) {
+                return;
+            }
+            if (withAbort) {
+                OutStream_->Abort();
+                Writer_->Abort();
+            } else {
                 Writer_->Finish();
                 OutStream_->Finish();
                 Values_.clear();
@@ -108,6 +121,7 @@ class TYtDqWideWriteWrapper final : public TStatefulFlowCodegeneratorNode<TYtDqW
         const THolder<TMkqlIOSpecs> Specs_;
         const TRawTableWriterPtr OutStream_;
         const THolder<TMkqlWriterImpl> Writer_;
+        const bool UseRpcWriter_;
         std::vector<NUdf::TUnboxedValue> Values_;
         std::vector<NUdf::TUnboxedValue*> Fields_;
         IComputationWideFlowNode* Flow_;
@@ -119,24 +133,26 @@ public:
     TYtDqWideWriteWrapper(TComputationMutables& mutables,
         IComputationWideFlowNode* flow,
         std::vector<EValueRepresentation>&& representations,
-        const std::string_view& clusterName,
+        const std::string_view& clusterUrl,
         const std::string_view& token,
         const TRichYPath& path,
         const NYT::TNode& outSpec,
         const NYT::TNode& writerOptions,
         const std::string_view& optLLVM,
+        bool rpcRequested,
         THolder<NCommon::TCodecContext>&& codecCtx,
         IStatsRegistry* jobStats
     )
         : TBaseComputation(mutables, flow, EValueRepresentation::Embedded, EValueRepresentation::Boxed)
         , Flow(flow)
         , Representations(std::move(representations))
-        , ClusterName(clusterName)
+        , ClusterUrl(clusterUrl)
         , Token(token)
         , Path(path)
         , OutSpec(outSpec)
         , WriterOptions(writerOptions)
         , OptLLVM(optLLVM)
+        , RpcRequested(rpcRequested)
         , CodecCtx(std::move(codecCtx))
         , JobStats(jobStats)
         , Logger(mutables)
@@ -259,27 +275,40 @@ private:
     void MakeState(TComputationContext& ctx, NUdf::TUnboxedValue& state) const {
         try {
             TString token;
-            if (NUdf::TStringRef tokenRef(Token); ctx.Builder->GetSecureParam(tokenRef, tokenRef)) {
+            if (NUdf::TStringRef tokenRef(Token); Token && ctx.Builder->GetSecureParam(tokenRef, tokenRef)) {
                 token = tokenRef;
             }
 
-            NYT::TCreateClientOptions createOpts;
-            if (token) {
-                createOpts.Token(token);
+            const bool useRpcWriter = ShouldUseRpcWriter(RpcRequested);
+            NYT::IClientPtr client;
+            NYT::ITransactionPtr transaction;
+            if (!useRpcWriter) {
+                NYT::TCreateClientOptions createOpts;
+                if (token) {
+                    createOpts.Token(token);
+                }
+                client = NYT::CreateClient(ClusterUrl, createOpts);
+                transaction = client->AttachTransaction(Path.TransactionId_.GetRef());
             }
 
-            auto client = NYT::CreateClient(ClusterName, createOpts);
-            auto transaction = client->AttachTransaction(Path.TransactionId_.GetRef());
             auto specs = MakeHolder<TMkqlIOSpecs>();
             specs->SetUseSkiff(OptLLVM);
             specs->Init(*CodecCtx, OutSpec, JobStats);
-            auto path = Path;
-            path.TransactionId_.Clear();
-            NYT::TTableWriterOptions options;
-            options.Config(WriterOptions);
-            auto outStream = transaction->CreateRawWriter(path, specs->MakeOutputFormat(), options);
 
-            auto writer = MakeHolder<TMkqlWriterImpl>(outStream, 4_MB);
+            NYT::TRawTableWriterPtr outStream;
+            if (useRpcWriter) {
+                outStream = CreateRpcTableWriter(
+                    ClusterUrl, token, Path, specs->MakeOutputFormat(), WriterOptions);
+            } else {
+                auto path = Path;
+                path.TransactionId_.Clear();
+                NYT::TTableWriterOptions options;
+                options.Config(WriterOptions);
+                outStream = transaction->CreateRawWriter(path, specs->MakeOutputFormat(), options);
+            }
+
+            auto writer = MakeHolder<TMkqlWriterImpl>(outStream, CodecBlockSize,
+                useRpcWriter ? TMkqlWriterImpl::ERawWriterMode::RpcSkiff : TMkqlWriterImpl::ERawWriterMode::Default);
             writer->SetSpecs(*specs);
 
             state = ctx.HolderFactory.Create<TWriterState>(
@@ -288,6 +317,7 @@ private:
                 std::move(specs),
                 std::move(outStream),
                 std::move(writer),
+                useRpcWriter,
                 Representations.size(),
                 Flow,
                 GetLogger(ctx),
@@ -313,12 +343,13 @@ private:
     IComputationWideFlowNode* const Flow;
     const std::vector<EValueRepresentation> Representations;
 
-    const TString ClusterName;
+    const TString ClusterUrl;
     const TString Token;
     const TRichYPath Path;
     const NYT::TNode OutSpec;
     const NYT::TNode WriterOptions;
     const TString OptLLVM;
+    const bool RpcRequested;
     const THolder<NCommon::TCodecContext> CodecCtx;
     IStatsRegistry* const JobStats;
     const TMutableDataOnContext<NUdf::TLoggerPtr> Logger;
@@ -331,9 +362,10 @@ private:
 }
 
 IComputationNode* WrapYtDqRowsWideWrite(TCallable& callable, IStatsRegistry* jobStats, const TComputationNodeFactoryContext& ctx) {
-    YQL_ENSURE(callable.GetInputsCount() == 7, "Expected seven args.");
+    YQL_ENSURE(callable.GetInputsCount() == 8, "Expected eight args.");
 
-    const auto& clusterName = AS_VALUE(TDataLiteral, callable.GetInput(1))->AsValue().AsStringRef();
+    const bool rpcRequested = ParseDqWriterOptions(AS_VALUE(TDataLiteral, callable.GetInput(7))->AsValue().AsStringRef());
+    const auto& clusterUrl = AS_VALUE(TDataLiteral, callable.GetInput(1))->AsValue().AsStringRef();
     const auto& token = AS_VALUE(TDataLiteral, callable.GetInput(2))->AsValue().AsStringRef();
 
     TRichYPath richYPath;
@@ -352,7 +384,7 @@ IComputationNode* WrapYtDqRowsWideWrite(TCallable& callable, IStatsRegistry* job
     }
 
     auto codecCtx = MakeHolder<NCommon::TCodecContext>(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory);
-    return new TYtDqWideWriteWrapper(ctx.Mutables, static_cast<IComputationWideFlowNode*>(node), std::move(representations), clusterName, token, richYPath, outSpec, writerOptions, optLLVM, std::move(codecCtx), jobStats);
+    return new TYtDqWideWriteWrapper(ctx.Mutables, static_cast<IComputationWideFlowNode*>(node), std::move(representations), clusterUrl, token, richYPath, outSpec, writerOptions, optLLVM, rpcRequested, std::move(codecCtx), jobStats);
 }
 
 } // NYql

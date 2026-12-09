@@ -95,7 +95,7 @@ public:
 
                 TProgramBuilder pgmBuilder(env, FunctionRegistry);
 
-                YQL_ENSURE(callable.GetInputsCount() == 7, "Expected 7 arguments.");
+                YQL_ENSURE(callable.GetInputsCount() == 8, "Expected 8 arguments.");
 
                 TCallableBuilder callableBuilder(env, callable.GetType()->GetName(), callable.GetType()->GetReturnType(), false);
                 callableBuilder.Add(callable.GetInput(0));

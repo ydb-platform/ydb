@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 # lfalloc crashes on Windows.
 NO_BUILD_IF(OS_WINDOWS)
 
@@ -22,5 +20,7 @@ SRCS(
     pack.cpp
     pack_num_bench.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

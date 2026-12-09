@@ -12,7 +12,6 @@ namespace NPageCollection {
     class TMeta {
     public:
         TMeta(TSharedData blob, ui32 group);
-        ~TMeta();
 
         ui32 TotalPages() const noexcept { return Header->Pages; }
 

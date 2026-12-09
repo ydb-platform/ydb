@@ -38,6 +38,10 @@ NOlap::ISnapshotSchema::TPtr MakeSchemaWithIndexesOnValue() {
     *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(1);
+    // DeserializeOptionsFromProto reads AppData when the schema has no planner. This test has no runtime.
+    proto.MutableOptions()->MutableCompactionPlannerConstructor()->SetClassName("l-buckets");
+    *proto.MutableOptions()->MutableCompactionPlannerConstructor()->MutableLBuckets() =
+        NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TLOptimizer();
 
     *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
         std::make_shared<NIndexes::NMinMax::TIndexMeta>(MinMaxIndexId, "minmax_value", IStoragesManager::LocalMetadataStorageId, false,

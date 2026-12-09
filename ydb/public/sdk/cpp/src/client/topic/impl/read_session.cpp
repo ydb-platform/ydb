@@ -28,6 +28,8 @@ TReadSession::TReadSession(const TReadSessionSettings& settings,
     , Client(std::move(client))
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
+    , ReaderMetrics(TReaderMetrics::Create(
+        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings))
 {
     if (!Settings.RetryPolicy_) {
         Settings.RetryPolicy_ = IRetryPolicy::GetDefaultPolicy();
@@ -110,7 +112,8 @@ void TReadSession::CreateClusterSessionsImpl(TDeferredActions<false>& deferred) 
         [this](TDuration delay, std::function<void(bool)> cb, NYdbGrpc::IQueueClientContextPtr) {
             Connections->ScheduleCallback(delay, cb);
         },
-        Client->CreateDirectReadSessionConnectionProcessorFactory()
+        Client->CreateDirectReadSessionConnectionProcessorFactory(),
+        ReaderMetrics
     );
 
     deferred.DeferStartSession(CbContext);

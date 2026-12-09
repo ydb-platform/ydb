@@ -14,6 +14,8 @@
 
 * Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
 
+* Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published for readers with `TReadSessionSettings::ReaderName` set when the driver has a registry from `TDriverConfig::SetMetricRegistry`.
+
 ## v3.28.0
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.

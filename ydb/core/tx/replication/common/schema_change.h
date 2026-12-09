@@ -1,9 +1,11 @@
 #pragma once
 
-#include <util/generic/strbuf.h>
+#include <util/generic/hash_set.h>
+#include <util/generic/string.h>
 
 namespace NKikimrReplication {
     class TSchemaChange;
+    class TSchemaChange_TIndex;
 }
 
 namespace NKikimr::NReplication {
@@ -11,6 +13,7 @@ namespace NKikimr::NReplication {
 bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     const NKikimrReplication::TSchemaChange& rhs);
 
-bool IsSecondaryIndexType(TStringBuf type);
+bool IsValidIndexColumns(const NKikimrReplication::TSchemaChange_TIndex& index,
+    const THashSet<TString>& tableColumns);
 
 }

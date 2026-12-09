@@ -615,25 +615,12 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
                 return false;
             }
 
-            THashSet<TString> indexColumns;
-            for (const auto& column : definition["indexColumns"].GetArray()) {
-                if (!column.IsString() || !columns.contains(column.GetString())
-                    || !indexColumns.insert(column.GetString()).second)
-                {
-                    error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
-                    return false;
-                }
-            }
-
-            const bool isSecondaryIndex = IsSecondaryIndexType(definition["type"].GetString());
-            THashSet<TString> dataColumns;
-            for (const auto& column : definition["dataColumns"].GetArray()) {
-                if (!column.IsString() || !columns.contains(column.GetString())
-                    || !dataColumns.insert(column.GetString()).second
-                    || (isSecondaryIndex && indexColumns.contains(column.GetString())))
-                {
-                    error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
-                    return false;
+            for (const auto field : {"indexColumns", "dataColumns"}) {
+                for (const auto& column : definition[field].GetArray()) {
+                    if (!column.IsString()) {
+                        error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
+                        return false;
+                    }
                 }
             }
             names.push_back(name);
@@ -650,6 +637,10 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
             }
             for (const auto& column : definition["dataColumns"].GetArray()) {
                 index->AddDataColumns(column.GetString());
+            }
+            if (!IsValidIndexColumns(*index, columns)) {
+                error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
+                return false;
             }
         }
     }

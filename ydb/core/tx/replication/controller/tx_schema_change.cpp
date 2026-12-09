@@ -84,21 +84,8 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
             return false;
         }
 
-        THashSet<TString> indexColumns;
-        for (const auto& name : index.GetIndexColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
-        }
-
-        const bool isSecondaryIndex = IsSecondaryIndexType(index.GetType());
-        THashSet<TString> dataColumns;
-        for (const auto& name : index.GetDataColumns()) {
-            if (!columns.contains(name) || !dataColumns.insert(name).second
-                || (isSecondaryIndex && indexColumns.contains(name)))
-            {
-                return false;
-            }
+        if (!IsValidIndexColumns(index, columns)) {
+            return false;
         }
     }
 

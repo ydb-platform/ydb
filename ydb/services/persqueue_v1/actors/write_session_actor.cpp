@@ -745,12 +745,8 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
     }
 }
 
-<<<<<<< HEAD
 template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
-=======
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+void TWriteSessionActor<UseMigrationProtocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
     if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
             || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
         DiscoverPartition(ctx);
@@ -760,8 +756,8 @@ void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& 
         new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
 }
 
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::Handle(
+template<bool UseMigrationProtocol>
+void TWriteSessionActor<UseMigrationProtocol>::Handle(
         NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
     const auto& list = ev->Get()->ClustersList;
     if (!ev->Get()->Success || !list || !list->LocalCluster) {
@@ -785,9 +781,8 @@ void TWriteSessionActor<Protocol>::Handle(
     DiscoverPartition(ctx);
 }
 
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
+template<bool UseMigrationProtocol>
+void TWriteSessionActor<UseMigrationProtocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
     if (const auto error = GetWriteModeError(InitialPQTabletConfig)) {
         CloseSession(error->Reason, ConvertOldCode(error->Code), ctx);
         return;
@@ -1788,17 +1783,8 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
     PrepareRequest(THolder<TEvWrite>(ev->Release()), ctx);
 }
 
-<<<<<<< HEAD
 template<bool UseMigrationProtocol>
 void TWriteSessionActor<UseMigrationProtocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
-    CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
-}
-
-template<bool UseMigrationProtocol>
-void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
-=======
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
     if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
             && ev->Get()->ClustersList) {
         // Check the account at init once the topic schema is resolved.
@@ -1818,7 +1804,7 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
         }
     }
 
-    if constexpr (Protocol == EProtocol::PQv1) {
+    if constexpr (UseMigrationProtocol) {
         if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
             // Wait for the resolved account; the service retries rebalancing on the next poll.
             if (!FullConverter) {
@@ -1842,8 +1828,8 @@ void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr&
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
 }
 
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+template<bool UseMigrationProtocol>
+void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
     if (!FullConverter) {
         return;
     }
@@ -1854,9 +1840,8 @@ void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::T
     }
 }
 
-template <EProtocol Protocol>
-void TWriteSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
+template<bool UseMigrationProtocol>
+void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
     TString topic_path = [this]() {
         if constexpr (UseMigrationProtocol) {
             return InitRequest.topic();

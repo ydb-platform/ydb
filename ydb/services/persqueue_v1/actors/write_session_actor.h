@@ -12,12 +12,8 @@
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
 #include <ydb/core/jaeger_tracing/request_discriminator.h>
-<<<<<<< HEAD
 #include <ydb/core/kqp/common/kqp.h>
-=======
-#include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/pq_rl_helpers.h>
 #include <ydb/core/persqueue/writer/partition_chooser.h>

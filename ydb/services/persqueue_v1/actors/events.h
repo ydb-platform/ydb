@@ -16,11 +16,8 @@
 #include <ydb/services/lib/actors/type_definitions.h>
 
 #include <util/generic/guid.h>
-<<<<<<< HEAD
-=======
 #include <util/generic/hash.h>
 #include <util/generic/maybe.h>
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -86,11 +83,7 @@ struct TEvPQProxy {
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
-<<<<<<< HEAD
-=======
-        EvReadWindowExhausted,
         EvDieIfAccountDisabled,
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
         EvEnd,
     };
 

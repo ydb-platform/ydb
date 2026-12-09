@@ -19,6 +19,7 @@ from github_actions import export_github_job_metrics
 from github_actions import state
 from github_actions.github_api import NotFound, RateLimitExhausted
 from github_actions.export_github_job_metrics import (
+    DEFAULT_METRICS_WORKFLOWS,
     already_exported,
     attach_pull_requests,
     completed_since,
@@ -26,6 +27,7 @@ from github_actions.export_github_job_metrics import (
     open_runs_to_save,
     pull_requests_have_target,
     selected_workflows,
+    should_skip_job_fetch,
 )
 
 
@@ -37,12 +39,16 @@ class WorkflowNamesTest(unittest.TestCase):
         )
         self.assertEqual(selected_workflows(["run_tests.yml"]), ["run_tests.yml"])
 
-    def test_default_is_all(self):
+    def test_default_is_whitelist(self):
         old = os.environ.get("CI_METRICS_WORKFLOW")
         try:
             os.environ.pop("CI_METRICS_WORKFLOW", None)
-            self.assertEqual(selected_workflows(None), ["all"])
+            self.assertEqual(selected_workflows(None), list(DEFAULT_METRICS_WORKFLOWS))
             self.assertEqual(selected_workflows(["ALL"]), ["all"])
+            os.environ["CI_METRICS_WORKFLOW"] = "all"
+            self.assertEqual(selected_workflows(None), ["all"])
+            os.environ["CI_METRICS_WORKFLOW"] = "  "
+            self.assertEqual(selected_workflows(None), list(DEFAULT_METRICS_WORKFLOWS))
         finally:
             if old is None:
                 os.environ.pop("CI_METRICS_WORKFLOW", None)
@@ -526,6 +532,24 @@ class HeldRunTest(unittest.TestCase):
         self.assertEqual(failed, {})
 
 
+class SkipJobFetchTest(unittest.TestCase):
+    def test_skips_exported_success(self):
+        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
+        self.assertTrue(should_skip_job_fetch(run, {(10, 1)}, {}))
+
+    def test_fetches_exported_failure(self):
+        run = {"id": 10, "run_attempt": 1, "conclusion": "failure"}
+        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {}))
+
+    def test_fetches_when_queued_for_retry(self):
+        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
+        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {(10, 1): 1}))
+
+    def test_fetches_when_not_exported(self):
+        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
+        self.assertFalse(should_skip_job_fetch(run, set(), {}))
+
+
 class CollectRowsFailureTest(unittest.TestCase):
     def test_unlistable_run_is_queued_instead_of_dropped(self):
         failed = {}
@@ -541,6 +565,28 @@ class CollectRowsFailureTest(unittest.TestCase):
             )
         self.assertEqual(rows, [])
         self.assertEqual(failed, {(5, 1): 1})
+
+    def test_skips_list_run_jobs_for_exported_success(self):
+        failed = {}
+        with patch.object(
+            export_github_job_metrics,
+            "iter_workflow_runs",
+            return_value=[{"id": 5, "run_attempt": 1, "conclusion": "success"}],
+        ), patch.object(
+            export_github_job_metrics, "list_run_jobs"
+        ) as list_jobs:
+            rows = export_github_job_metrics.collect_rows(
+                "ydb-platform",
+                "ydb",
+                "pr_check.yml",
+                datetime.now(timezone.utc),
+                set(),
+                failed,
+                exported={(5, 1)},
+            )
+        self.assertEqual(rows, [])
+        self.assertEqual(failed, {})
+        list_jobs.assert_not_called()
 
 
 class WatermarkDisciplineTest(unittest.TestCase):
@@ -578,8 +624,9 @@ class WatermarkDisciplineTest(unittest.TestCase):
             exported_job_ids=lambda *a, **k: set(),
             load_failed_runs=lambda *a, **k: ({}, True),
             load_open_runs=lambda *a, **k: ([], True),
-            iter_workflow_runs=lambda *a, **k: [],
+            list_repo_runs=lambda *a, **k: ([], False),
             collect_rows=collect,
+            export_held_runs=lambda *a, **k: ([], []),
             upload_rows=lambda *a, **k: uploaded,
             save_open_runs=lambda *a, **k: True,
             save_failed_runs=lambda *a, **k: True,

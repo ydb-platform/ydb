@@ -30,8 +30,11 @@ if str(_ANALYTICS_ROOT) not in sys.path:
 from collector.flush import has_send_credentials
 from collector.schema import TTL_MINUTES, _open_ydb_wrapper, build_column_types, resolve_table_path
 from collector.values import parse_datetime
-from github_actions.export_github_job_metrics import attach_pull_requests, list_run_jobs
-from github_actions.github_api import github_get
+from github_actions.export_github_job_metrics import (
+    attach_pull_requests,
+    list_repo_runs,
+    list_run_jobs,
+)
 
 DEFAULT_TABLE_PATH = "analytics/ci_capacity"
 TABLE_CONFIG_KEY = "ci_capacity"
@@ -56,6 +59,7 @@ GHRUN_NAME_PREFIXES = ("ghrun-", "static-", "tiny-worker-", "analytic-node-")
 PR_EVENTS = ("pull_request", "pull_request_target")
 RUN_PAGE_SIZE = 100
 RUN_MAX_PAGES = 30
+GITHUB_JOB_LIST_ATTEMPTS = 2
 QUOTA_URL = "https://quota-manager.api.cloud.yandex.net/quota-manager/v1/quotaLimits"
 FOLDERS_URL = "https://resource-manager.api.cloud.yandex.net/resource-manager/v1/folders"
 INSTANCES_URL = "https://compute.api.cloud.yandex.net/compute/v1/instances"
@@ -732,25 +736,15 @@ def ensure_github_token() -> bool:
 
 
 def list_workflow_runs(org, repo, status, per_page=RUN_PAGE_SIZE, max_pages=RUN_MAX_PAGES, fetcher=None):
-    get = fetcher or github_get
-    url = "https://api.github.com/repos/%s/%s/actions/runs" % (org, repo)
-    runs, seen, last_batch, empty_streak = [], set(), [], 0
-    for page in range(1, max_pages + 1):
-        last_batch = (get(url, params={"status": status, "per_page": per_page, "page": page}).get("workflow_runs") or [])
-        if not last_batch:
-            empty_streak += 1
-            if empty_streak >= 2:
-                return runs
-            continue
-        empty_streak = 0
-        for run in last_batch:
-            if run.get("id") not in seen:
-                seen.add(run.get("id"))
-                runs.append(run)
-    raise IncompleteGitHubJobs(
-        "workflow runs for status=%s hit max_pages=%s after %s runs (last page %s)"
-        % (status, max_pages, len(runs), len(last_batch))
+    runs, truncated = list_repo_runs(
+        org, repo, status, per_page=per_page, max_pages=max_pages, fetcher=fetcher
     )
+    if truncated:
+        raise IncompleteGitHubJobs(
+            "workflow runs for status=%s hit max_pages=%s after %s runs"
+            % (status, max_pages, len(runs))
+        )
+    return runs
 
 
 def enrich_run_pull(org: str, repo: str, run: Dict[str, Any]) -> Dict[str, Any]:
@@ -765,12 +759,15 @@ def enrich_run_pull(org: str, repo: str, run: Dict[str, Any]) -> Dict[str, Any]:
 
 def collect_open_jobs(org: str, repo: str) -> List[tuple]:
     pairs = []
+    seen_runs = set()
     for status in ("in_progress", "queued"):
         for run in list_workflow_runs(org, repo, status):
-            if run.get("id") is None:
+            run_id = run.get("id")
+            if run_id is None or run_id in seen_runs:
                 continue
+            seen_runs.add(run_id)
             run = enrich_run_pull(org, repo, run)
-            pairs.extend((run, job) for job in list_run_jobs(org, repo, int(run["id"])))
+            pairs.extend((run, job) for job in list_run_jobs(org, repo, int(run_id)))
     return pairs
 
 
@@ -817,7 +814,7 @@ def main(argv=None) -> int:
             if isinstance(instance, dict) and instance.get("status") in (None, "RUNNING") and is_ghrun(instance)
         )
         last_incomplete = None
-        for attempt in range(1, 4):
+        for attempt in range(1, GITHUB_JOB_LIST_ATTEMPTS + 1):
             pairs = collect_open_jobs(args.org, args.repo)
             busy_n, queued_n = count_assigned_and_queued(pairs)
             if not github_jobs_incomplete(ghrun_n, busy_n, queued_n):
@@ -826,7 +823,10 @@ def main(argv=None) -> int:
             last_incomplete = IncompleteGitHubJobs(
                 "in_progress jobs cover %s/%s runners while %s jobs are queued" % (busy_n, ghrun_n, queued_n)
             )
-            print("Warning: GitHub job list attempt %s/3: %s" % (attempt, last_incomplete))
+            print(
+                "Warning: GitHub job list attempt %s/%s: %s"
+                % (attempt, GITHUB_JOB_LIST_ATTEMPTS, last_incomplete)
+            )
         if last_incomplete:
             raise last_incomplete
     except Exception as exc:  # noqa: BLE001 — quota snapshot is still worth storing

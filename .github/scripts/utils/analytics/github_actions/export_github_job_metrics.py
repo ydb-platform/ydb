@@ -197,6 +197,25 @@ def already_exported(run_id: Any, run_attempt: Any, exported: set) -> bool:
         return False
 
 
+# Successful attempts already in YDB do not need another jobs list call. Failed /
+# cancelled attempts are still fetched: "Re-run failed jobs" keeps the attempt and
+# allocates new job ids that skip_job_ids must see.
+SKIP_JOB_FETCH_CONCLUSIONS = frozenset({"success"})
+
+
+def should_skip_job_fetch(
+    run: Dict[str, Any],
+    exported: Optional[set],
+    failed: Optional[Dict[tuple, int]] = None,
+) -> bool:
+    ref = run_ref(run)
+    if ref is None or not exported or not already_exported(ref[0], ref[1], exported):
+        return False
+    if failed and ref in failed:
+        return False
+    return str(run.get("conclusion") or "") in SKIP_JOB_FETCH_CONCLUSIONS
+
+
 def exported_run_ids(since: datetime, table_path: Optional[str] = None) -> set:
     """(run_id, run_attempt) pairs that already have a github_job row in this window.
 
@@ -292,12 +311,34 @@ def upload_rows(rows: List[Dict[str, Any]], table_path: Optional[str] = None) ->
 DEFAULT_ORG = "ydb-platform"
 DEFAULT_REPO = "ydb"
 
+# Default export set for scheduled runs. `all` / CI_METRICS_WORKFLOW=all still
+# means every active workflow. Keep this list aligned with the CI metrics dash.
+DEFAULT_METRICS_WORKFLOWS = (
+    "pr_check.yml",
+    "postcommit.yml",
+    "postcommit_asan.yml",
+    "postcommit_relwithdebinfo.yml",
+    "regression_run.yml",
+    "regression_run_large.yml",
+    "regression_run_small_medium.yml",
+    "regression_run_stress.yml",
+    "regression_run_compatibility.yml",
+    "regression_whitelist_run.yml",
+    "nightly_build.yml",
+    "run_tests.yml",
+    "prewarm-debug.yaml",
+    "gate_postcommits.yml",
+    "build_analytics.yml",
+)
+
 
 def selected_workflows(explicit: Optional[List[str]] = None) -> List[str]:
     raw: List[Any] = list(explicit or [])
     if not raw:
         env_value = os.environ.get("CI_METRICS_WORKFLOW")
-        raw = [env_value] if env_value else ["all"]
+        if env_value is None or str(env_value).strip() == "":
+            return list(DEFAULT_METRICS_WORKFLOWS)
+        raw = [env_value]
     names: List[str] = []
     for item in raw:
         for part in str(item).split(","):
@@ -308,10 +349,12 @@ def selected_workflows(explicit: Optional[List[str]] = None) -> List[str]:
                 return ["all"]
             if name not in names:
                 names.append(name)
-    return names or ["all"]
+    return names or list(DEFAULT_METRICS_WORKFLOWS)
 
 
 MAX_WORKFLOW_PAGES = 10
+REPO_RUN_PAGE_SIZE = 100
+REPO_RUN_MAX_PAGES = 30
 
 
 def active_workflow_files(org: str, repo: str) -> List[str]:
@@ -508,6 +551,52 @@ def attach_pull_requests(
     return enriched
 
 
+def list_repo_runs(
+    org: str,
+    repo: str,
+    status: str,
+    *,
+    created_since: Optional[datetime] = None,
+    per_page: int = REPO_RUN_PAGE_SIZE,
+    max_pages: int = REPO_RUN_MAX_PAGES,
+    fetcher=None,
+) -> tuple:
+    """Repo-wide workflow runs for one status.
+
+    Returns `(runs, truncated)`. `truncated` is True when pagination stopped at
+    `max_pages` without seeing two empty pages (GitHub sometimes returns a short
+    mid-list page).
+    """
+    get = fetcher or github_get
+    url = f"https://api.github.com/repos/{org}/{repo}/actions/runs"
+    params_base: Dict[str, Any] = {"status": status, "per_page": per_page}
+    if created_since is not None:
+        params_base["created"] = f">={created_since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    runs: List[Dict[str, Any]] = []
+    seen = set()
+    empty_streak = 0
+    last_batch: List[Dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        params = dict(params_base)
+        params["page"] = page
+        last_batch = get(url, params=params).get("workflow_runs") or []
+        if not last_batch:
+            empty_streak += 1
+            if empty_streak >= 2:
+                return runs, False
+            continue
+        empty_streak = 0
+        for run in last_batch:
+            run_id = run.get("id")
+            if run_id in seen:
+                continue
+            seen.add(run_id)
+            runs.append(run)
+        if page < max_pages:
+            time.sleep(0.05)
+    return runs, True
+
+
 def collect_rows(
     org: str,
     repo: str,
@@ -516,21 +605,29 @@ def collect_rows(
     skip_job_ids: Optional[set] = None,
     failed: Optional[Dict[tuple, int]] = None,
     created_until: Optional[datetime] = None,
+    exported: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Rows for completed runs in the window.
 
     A run whose jobs cannot be listed is recorded in `failed` so the next export
     retries it by id. Previously it was logged and dropped while the watermark
     moved past it, which lost the run permanently.
+
+    Successful attempts already present in `exported` skip the jobs list call;
+    failed/cancelled attempts still fetch so re-run-failed job ids are seen.
     """
     rows: List[Dict[str, Any]] = []
     run_count = 0
+    skipped = 0
     skip_job_ids = skip_job_ids or set()
     for run in iter_workflow_runs(
         org, repo, workflow, created_since, created_until=created_until
     ):
         ref = run_ref(run)
         if ref is None:
+            continue
+        if should_skip_job_fetch(run, exported, failed):
+            skipped += 1
             continue
         run_id, attempt = ref
         try:
@@ -558,7 +655,10 @@ def collect_rows(
         if run_count % 20 == 0:
             print(f"Collected {len(rows)} metric rows from {run_count} runs...")
         time.sleep(0.05)
-    print(f"Collected {len(rows)} metric rows from {run_count} workflow runs")
+    print(
+        f"Collected {len(rows)} metric rows from {run_count} workflow runs"
+        + (f" (skipped {skipped} already-exported)" if skipped else "")
+    )
     return rows
 
 
@@ -590,7 +690,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--workflow",
         action="append",
         default=None,
-        help="Workflow file (repeatable or comma-separated). Default: all active workflows.",
+        help=(
+            "Workflow file (repeatable or comma-separated). "
+            "Default: DEFAULT_METRICS_WORKFLOWS. Pass 'all' or CI_METRICS_WORKFLOW=all "
+            "for every active workflow."
+        ),
     )
     parser.add_argument("--hours", type=int, default=2, help="Cold-start lookback in hours (default 2)")
     parser.add_argument("--table-path", default=None)
@@ -628,6 +732,7 @@ def export_held_runs(
     still_open: List[tuple],
     known_jobs: set,
     failed: Dict[tuple, int],
+    exported: Optional[set] = None,
 ) -> tuple:
     """Read runs that were open last time and have finished since.
 
@@ -657,6 +762,9 @@ def export_held_runs(
             continue
         if run.get("status") != "completed":
             remember_ref(still_open, run_ref(run) or ref)
+            continue
+        if should_skip_job_fetch(run, exported, failed):
+            failed.pop(ref, None)
             continue
         try:
             jobs = list_run_jobs(org, repo, run_id, attempt=attempt)
@@ -708,7 +816,8 @@ def main(argv=None) -> int:
             return 1
         print(
             f"Exporting {args.org}/{args.repo} workflows={workflows} "
-            f"since {since.isoformat()} skip_jobs={len(known_jobs)} retry={len(failed)}"
+            f"since {since.isoformat()} skip_jobs={len(known_jobs)} "
+            f"exported_runs={len(exported)} retry={len(failed)}"
         )
         rows: List[Dict[str, Any]] = []
         still_open: List[tuple] = []
@@ -721,26 +830,36 @@ def main(argv=None) -> int:
             for workflow in workflows:
                 try:
                     rows.extend(
-                        collect_rows(args.org, args.repo, workflow, since, known_jobs, failed)
+                        collect_rows(
+                            args.org,
+                            args.repo,
+                            workflow,
+                            since,
+                            known_jobs,
+                            failed,
+                            exported=exported,
+                        )
                     )
                 except RateLimitExhausted:
                     raise
                 except Exception as exc:  # noqa: BLE001 — keep other workflows
                     list_failed = True
                     print(f"Warning: failed to export workflow {workflow}: {exc}")
-                for status in ("in_progress", "queued"):
-                    try:
-                        for run in iter_workflow_runs(
-                            args.org, args.repo, workflow, open_since, status=status
-                        ):
-                            remember_ref(still_open, run_ref(run))
-                    except RateLimitExhausted:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        list_failed = True
-                        print(f"Warning: failed to list {status} runs for {workflow}: {exc}")
+            # One repo-wide list per open status instead of N workflow queries.
+            for status in ("in_progress", "queued"):
+                try:
+                    open_listed, _truncated = list_repo_runs(
+                        args.org, args.repo, status, created_since=open_since
+                    )
+                    for run in open_listed:
+                        remember_ref(still_open, run_ref(run))
+                except RateLimitExhausted:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    list_failed = True
+                    print(f"Warning: failed to list {status} runs: {exc}")
             held_rows, held = export_held_runs(
-                args.org, args.repo, previous, still_open, known_jobs, failed
+                args.org, args.repo, previous, still_open, known_jobs, failed, exported=exported
             )
             rows.extend(held_rows)
         except RateLimitExhausted as exc:

@@ -493,9 +493,14 @@ namespace NKikimr {
         void RequestReplicationToken() {
             Y_VERIFY_S(State == Plan || State == AwaitGroupStatus,
                 ReplCtx->VCtx->VDiskLogPrefix << " State# " << StateToStr(State));
-            Y_VERIFY_S(!EnableReplTokenPriority || TokenPriority, ReplCtx->VCtx->VDiskLogPrefix);
-            State = AwaitToken;
             Y_VERIFY_S(!RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
+            if (EnableReplTokenPriority && !TokenPriority) {
+                // An outstanding holder can also yield while a fresh group status poll is still running.
+                State = AwaitGroupStatus;
+                return;
+            }
+
+            State = AwaitToken;
             RequestedReplicationToken = true;
             ReplCtx->MonGroup.ReplIsWaitingForToken() = true;
             if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(
@@ -621,11 +626,7 @@ namespace NKikimr {
             switch (State) {
                 case Plan:
                     // this is a first quantum of replication, so we have to register it in the broker
-                    if (!EnableReplTokenPriority || TokenPriority) {
-                        RequestReplicationToken();
-                    } else {
-                        Transition(Plan, AwaitGroupStatus);
-                    }
+                    RequestReplicationToken();
                     break;
 
                 case Replication:

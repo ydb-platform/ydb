@@ -108,14 +108,25 @@ void CheckDurabilityReplicatedAffectsTokenPriority(EDurabilityReplicatedField fi
     UNIT_ASSERT_VALUES_EQUAL(*observedPriority, expectedPriority);
 }
 
+enum class EReplTokenPriorityMode {
+    // Use default-priority tokens throughout the test.
+    Disabled,
+    // Enable priority at startup so the first token request uses a group health score.
+    Enabled,
+    // Enable priority while the token holder waits for source queues so it can yield before the first score.
+    EnableWhileWaitingForQueues,
+};
+
 // Hold a real replication plan while its queues connect, optionally replace a
 // different group member, then disconnect all sources before granting the plan
 // its token. Disks on the disconnected nodes retain their contents.
-void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmission, bool yieldToken = false,
+void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmission,
+        EReplTokenPriorityMode priorityMode = EReplTokenPriorityMode::Disabled,
         bool verifyPriorityGeneration = false) {
     constexpr ui32 nodeCount = 9;
+    bool priorityEnabled = priorityMode == EReplTokenPriorityMode::Enabled;
     TFeatureFlags featureFlags;
-    featureFlags.SetEnableReplTokenPriority(yieldToken);
+    featureFlags.SetEnableReplTokenPriority(priorityEnabled);
     TEnvironmentSetup env(TEnvironmentSetup::TSettings{
         .NodeCount = nodeCount,
         .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -125,7 +136,8 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     env.Sim(TDuration::Minutes(1));
     const ui32 groupId = env.GetGroups().front();
     auto info = env.GetGroupInfo(groupId);
-    const ui32 recoveringNode = info->GetActorId(0).NodeId();
+    const auto [recoveringNode, recoveringPDisk, recoveringVSlot] = DecomposeVDiskServiceId(info->GetActorId(0));
+    Y_UNUSED(recoveringVSlot);
     const TString data(128 * 1024, 'R');
     const TLogoBlobID blob(1, 1, 1, 0, data.size(), 0);
     env.PutBlob(groupId, blob, data);
@@ -154,6 +166,8 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     bool isolated = false;
     ui32 tokenQueries = 0;
     ui32 tokensReceived = 0;
+    TActorId waiter;
+    bool waiterGranted = false;
     bool holdCurrentGenerationStatuses = false;
     TVector<std::unique_ptr<IEventHandle>> currentGenerationStatuses;
     env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -178,13 +192,16 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             holdCurrentGenerationStatuses = verifyPriorityGeneration;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvQueryReplToken && ev->Sender == replActor) {
             const auto* msg = ev->Get<TEvQueryReplToken>();
-            UNIT_ASSERT_VALUES_EQUAL(msg->SupportsYield, yieldToken);
-            if (!yieldToken) {
+            UNIT_ASSERT_VALUES_EQUAL(msg->SupportsYield, priorityEnabled);
+            if (!priorityEnabled) {
                 UNIT_ASSERT_VALUES_EQUAL(msg->Priority, DefaultReplTokenPriority);
             }
             ++tokenQueries;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplToken && ev->Recipient == replActor) {
             ++tokensReceived;
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplToken && waiter && ev->Recipient == waiter) {
+            waiterGranted = true;
+            return false;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplResume && ev->Sender == replActor) {
             ++resumes;
         } else if (isolated && ev->GetTypeRewrite() == TEvBlobStorage::EvReplDone
@@ -286,7 +303,26 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     env.Runtime->Send(started.release(), recoveringNode);
     waitUntil([&] { return tokensReceived; }, "The broker must grant the held replication plan its token");
     UNIT_ASSERT_VALUES_EQUAL(tokenQueries, 1);
-    if (yieldToken) {
+    if (priorityMode == EReplTokenPriorityMode::EnableWhileWaitingForQueues) {
+        UNIT_ASSERT_VALUES_EQUAL(resumes, 0);
+        waiter = env.Runtime->AllocateEdgeActor(recoveringNode);
+        const TActorId broker = MakeBlobStorageReplBrokerID();
+        env.Runtime->Send(new IEventHandle(broker, waiter,
+            new TEvQueryReplToken(recoveringPDisk, 0, false)), recoveringNode);
+
+        priorityEnabled = true;
+        env.Runtime->GetNode(recoveringNode)->AppData->FeatureFlags.SetEnableReplTokenPriority(true);
+        env.Runtime->Send(new IEventHandle(replActor, waiter, new TEvFeatureFlags::TEvChanged), recoveringNode);
+        // The broker can request a yield before the new status poll times out because all peers are offline.
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_C(waiterGranted, "The scheduler must yield before the first priority result");
+        UNIT_ASSERT_VALUES_EQUAL_C(tokenQueries, 1, "Reacquisition must wait for a priority result");
+
+        env.Runtime->Send(new IEventHandle(broker, waiter, new TEvReleaseReplToken), recoveringNode);
+        waitUntil([&] { return tokensReceived == 2; },
+            "The scheduler must reacquire the token after calculating its priority");
+        UNIT_ASSERT_VALUES_EQUAL(tokenQueries, 2);
+    } else if (priorityEnabled) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(recoveringNode);
         env.Runtime->Send(new IEventHandle(replActor, sender, new TEvYieldReplToken), recoveringNode);
         waitUntil([&] { return tokensReceived >= 2; },
@@ -850,11 +886,15 @@ Y_UNIT_TEST_SUITE(ReplicationGeneration) {
     }
 
     Y_UNIT_TEST(YieldedTokenIsReacquiredWhileWaitingForSources) {
-        CheckReplicationAfterGenerationChange(false, true, true);
+        CheckReplicationAfterGenerationChange(false, true, EReplTokenPriorityMode::Enabled);
+    }
+
+    Y_UNIT_TEST(YieldedTokenWaitsForPriorityAfterRuntimeEnable) {
+        CheckReplicationAfterGenerationChange(false, true, EReplTokenPriorityMode::EnableWhileWaitingForQueues);
     }
 
     Y_UNIT_TEST(TokenPriorityWaitsForCurrentGroupGeneration) {
-        CheckReplicationAfterGenerationChange(true, true, true, true);
+        CheckReplicationAfterGenerationChange(true, true, EReplTokenPriorityMode::Enabled, true);
     }
 
     Y_UNIT_TEST(HigherPriorityReplicationPreemptsSamePDiskHolder) {

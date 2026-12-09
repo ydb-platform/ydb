@@ -147,13 +147,11 @@ namespace NKikimr {
             // after issuing the QueryToken message
             auto it = Requests.find(ev->Sender);
             Y_ABORT_UNLESS(it != Requests.end());
-            const TRequestInfo request = it->second;
+            const auto& request = it->second;
             const ui32 pdiskId = request.PDiskId;
             auto qIt = VDiskQ.find(pdiskId);
             Y_ABORT_UNLESS(qIt != VDiskQ.end());
             auto& q = qIt->second;
-            Requests.erase(it);
-
             if (request.HoldingToken) {
                 Y_ABORT_UNLESS(q.Holder == ev->Sender);
                 q.Holder = {};
@@ -163,6 +161,7 @@ namespace NKikimr {
                 RemoveWaitingRequest(q, request.Priority, ev->Sender, request.WaitingIt);
             }
 
+            Requests.erase(it);
             ProcessQueue(pdiskId, q);
             if (!q.Holder && q.Waiting.empty()) {
                 VDiskQ.erase(qIt);
@@ -195,7 +194,7 @@ namespace NKikimr {
                 Y_ABORT_UNLESS(queue.Holder == ev->Sender);
                 request.Priority = priority;
                 queue.HolderPriority = priority;
-            } else {
+            } else if (request.Priority != priority) {
                 RemoveWaitingRequest(queue, request.Priority, ev->Sender, request.WaitingIt);
                 request.Priority = priority;
                 auto& waiting = queue.Waiting[priority];

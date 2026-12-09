@@ -27,7 +27,7 @@ MIB = 1 << 20
 VALUE_SIZE = 512 << 10
 VALUES_PER_REQUEST = 8
 PARTITIONS = 8
-DATA_PER_PARTITION = 512 * MIB
+DATA_PER_PARTITION = 768 * MIB
 REPLICATION_RATE = 8 * MIB
 REPLICATION_QUANTUM = 384 * MIB
 
@@ -395,9 +395,9 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
         regular_source, urgent_source, urgent_only_node_id = choose_sources_and_urgent_only_node(
             groups, target_pdisk[0]
         )
-        # Yield is cooperative at the 384 MiB production quantum boundary. More work than one quantum is required to
-        # distinguish preemption from the regular VDisk simply finishing and releasing its token.
-        assert regular_source.allocated_size >= REPLICATION_QUANTUM + 16 * MIB
+        # Yield is cooperative at the 384 MiB production quantum boundary. Leave room for PDisk chunk overhead so
+        # the regular VDisk has another quantum to run after the handoff.
+        assert regular_source.allocated_size >= REPLICATION_QUANTUM + 128 * MIB
         assert urgent_source.allocated_size >= 32 * MIB
 
         target_node = cluster.nodes[target_pdisk[0]]
@@ -438,6 +438,7 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                 ),
                 "regular token ownership and urgent broker queue registration",
             )
+            regular_grants_before = regular_counters.get("ReplTokenGrants", 0)
             regular_preemptions_before = regular_counters.get("ReplTokenPreemptions", 0)
             urgent_grants_before = urgent_counters.get("ReplTokenGrants", 0)
 
@@ -453,7 +454,7 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                     regular.get("ReplTokenPreemptions", 0) > regular_preemptions_before
                     and urgent.get("ReplTokenGrants", 0) > urgent_grants_before
                 ),
-                "recorded preemption and urgent token grant",
+                "regular yield request and urgent token grant",
             )
             wait_for_target_states(
                 target_node,
@@ -462,13 +463,14 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                 lambda regular, urgent: urgent.get("Replicated", False),
                 "urgent replication complete",
             )
-            wait_for_target_states(
+            # A yield request can arrive during the final quantum, which then releases the token on completion.
+            # A second grant confirms the regular VDisk still had work and reacquired the token.
+            wait_for_token_state(
                 target_node,
                 regular_source,
                 urgent_source,
-                lambda regular, urgent: replication_status(regular) == "InProgress"
-                or regular.get("Replicated", False),
-                "regular replication resumed after urgent replication",
+                lambda regular, urgent: regular.get("ReplTokenGrants", 0) > regular_grants_before,
+                "regular replication reacquired the token after the urgent grant",
             )
         finally:
             if urgent_only_stopped:

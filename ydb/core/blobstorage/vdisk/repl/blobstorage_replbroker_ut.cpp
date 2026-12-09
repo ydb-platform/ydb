@@ -189,6 +189,26 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         runtime.GrabEdgeEventRethrow<TEvReplToken>(second);
     }
 
+    Y_UNIT_TEST(YieldCapabilityUpdatePreservesFifo) {
+        TTestActorRuntime runtime;
+        const TActorId brokerId = StartReplBroker(runtime);
+        const TActorId holder = runtime.AllocateEdgeActor();
+        const TActorId first = runtime.AllocateEdgeActor();
+        const TActorId second = runtime.AllocateEdgeActor();
+
+        Query(runtime, brokerId, holder, 1, DefaultReplTokenPriority, false);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
+        Query(runtime, brokerId, first, 1, DefaultReplTokenPriority, false);
+        Query(runtime, brokerId, second, 1, DefaultReplTokenPriority, false);
+        runtime.Send(brokerId, first, new TEvUpdateReplTokenPriority(DefaultReplTokenPriority, true));
+
+        Release(runtime, brokerId, holder);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(first, TDuration::Seconds(5));
+        Release(runtime, brokerId, first);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(second, TDuration::Seconds(5));
+        Release(runtime, brokerId, second);
+    }
+
     Y_UNIT_TEST(ArbitraryWaitingRequestsCanBeRemovedWithoutBreakingFifo) {
         TTestActorRuntime runtime;
         const TActorId brokerId = StartReplBroker(runtime);

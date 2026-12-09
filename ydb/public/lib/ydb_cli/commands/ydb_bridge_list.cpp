@@ -117,7 +117,7 @@ namespace NYdb::NConsoleClient {
         }
 
         TString DatabaseSyncRatioToString(const NBridge::TDatabaseSyncCounts& databases) {
-            return ToString(databases.Synced) + "/" + ToString(databases.Total);
+            return ToString(databases.Synced) + "/" + ToString(databases.Total - databases.NotRequired);
         }
 
         TString OptionalName(const std::optional<std::string>& name, bool csv) {
@@ -695,6 +695,7 @@ namespace NYdb::NConsoleClient {
             for (const auto* view : {"piles", "databases", "groups"}) {
                 columnHelp << "\n  " << view << ": " << JoinSeq(", ", ColumnNames(*ColumnsForView(view)));
             }
+            columnHelp << "\n  DatabasesSync counts synced databases out of those requiring synchronization on this pile (0/0 if none).";
         } else {
             columnHelp << " See -hh for column names.";
         }

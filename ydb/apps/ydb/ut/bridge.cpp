@@ -308,13 +308,14 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         auto& summary = PrepareSummary();
         auto* primary = summary.add_piles();
         primary->set_pile_name("primary");
-        primary->mutable_databases()->set_total(2);
+        primary->mutable_databases()->set_total(3);
         primary->mutable_databases()->set_synced(2);
+        primary->mutable_databases()->set_not_required(1);
         auto* secondary = summary.add_piles();
         secondary->set_pile_name("secondary");
-        secondary->mutable_databases()->set_total(2);
-        secondary->mutable_databases()->set_synced(1);
-        secondary->mutable_databases()->set_pending(1);
+        secondary->mutable_databases()->set_total(3);
+        secondary->mutable_databases()->set_synced(2);
+        secondary->mutable_databases()->set_unknown(1);
 
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--format", "json"}), &json));
@@ -322,10 +323,13 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(json["piles"].GetArray().size(), 2);
         const auto& jsonSummary = json["synchronization_summary"];
         UNIT_ASSERT_VALUES_EQUAL(jsonSummary["cluster_state_generation"].GetUInteger(), 42);
-        UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][1]["databases"]["synced"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][0]["databases"]["total"].GetUInteger(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][0]["databases"]["not_applicable"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][1]["databases"]["synced"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(jsonSummary["piles"][1]["databases"]["status_unavailable"].GetUInteger(), 1);
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--format", "csv"}),
             "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n"
-            "primary,PRIMARY,REGULAR,2/2,,,42\nsecondary,SYNCHRONIZED,REGULAR,1/2,,,42\n");
+            "primary,PRIMARY,REGULAR,2/2,,,42\nsecondary,SYNCHRONIZED,REGULAR,2/3,,,42\n");
         const auto filtered = RunList({"--pile", "secondary", "--columns", "Pile,PileState"});
         UNIT_ASSERT_STRING_CONTAINS(filtered, "secondary");
         UNIT_ASSERT_STRING_CONTAINS(filtered, "SYNCHRONIZED");
@@ -334,7 +338,7 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         service.ClusterResult.mutable_pile_states(1)->set_pile_name("");
         secondary->set_pile_name("");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "--pile", "", "--format", "csv"}),
-            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n,SYNCHRONIZED,REGULAR,1/2,,,42\n");
+            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\n,SYNCHRONIZED,REGULAR,2/3,,,42\n");
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 4);
         UNIT_ASSERT_VALUES_EQUAL(service.UnbridgedStatusRequests.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(service.Summary.Calls.load(), 3);
@@ -422,8 +426,10 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
                 for (const auto* item : {"piles: Pile, PileState", "databases: Database, Mode", "groups: GroupId, Pool"}) {
                     UNIT_ASSERT_STRING_CONTAINS(help, item);
                 }
+                UNIT_ASSERT_STRING_CONTAINS(help, "0/0");
             } else {
                 UNIT_ASSERT(!help.Contains("GroupId, Pool"));
+                UNIT_ASSERT(!help.Contains("0/0"));
             }
         }
     }
@@ -460,6 +466,10 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
     Y_UNIT_TEST_F(DetailedPileViewMergesSynchronizationSummary, TBridgeCliFixture) {
         auto& summary = PrepareSummary();
         summary.set_unattributed_storage_pools(2);
+        auto* primary = summary.add_piles();
+        primary->set_pile_name("primary");
+        primary->mutable_databases()->set_total(3);
+        primary->mutable_databases()->set_not_required(3);
         auto* pile = summary.add_piles();
         pile->set_pile_name("secondary");
         pile->mutable_databases()->set_total(3);
@@ -470,7 +480,7 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         unplaced->mutable_databases()->set_total(1);
         unplaced->mutable_databases()->set_not_required(1);
         const auto output = RunList({"--detailed", "--pile", "secondary"});
-        UNIT_ASSERT_STRING_CONTAINS(output, "1/3");
+        UNIT_ASSERT_STRING_CONTAINS(output, "1/2");
         UNIT_ASSERT(!output.Contains("Databases in cluster:"));
         UNIT_ASSERT_STRING_CONTAINS(output, "Database counts exclude storage pools without database attribution: 2");
         for (const auto* header : {"DatabasesSync", "DatabasesSyncing", "DatabasesPending",
@@ -495,7 +505,8 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_STRING_CONTAINS(csv, "DatabasesNotApplicable");
         UNIT_ASSERT(!csv.Contains("false"));
         const auto all = RunList({"-A", "--format", "csv"});
-        UNIT_ASSERT_STRING_CONTAINS(all, "\n,,,0/1,0,0,0,1,0,,,false,2,42\n");
+        UNIT_ASSERT_STRING_CONTAINS(all, "\nprimary,PRIMARY,REGULAR,0/0,0,0,0,3,");
+        UNIT_ASSERT_STRING_CONTAINS(all, "\n,,,0/0,0,0,0,1,0,,,false,2,42\n");
         UNIT_ASSERT_VALUES_EQUAL(RunList({"--detailed", "--format", "csv"}), all);
         UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().Summary.Calls.load(), 5);
         UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().ClusterCalls.load(), 5);

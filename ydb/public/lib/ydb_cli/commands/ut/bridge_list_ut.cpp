@@ -224,7 +224,7 @@ Y_UNIT_TEST_SUITE(BridgeList) {
                                  "dc2,SYNCHRONIZED,REGULAR,1/3,1,1,0,0,0,,,true,2,118\n");
         const auto allPiles = RunList(service, {"piles", "-A", "--format", "csv"});
         UNIT_ASSERT_VALUES_EQUAL(allPiles.Code, EXIT_SUCCESS);
-        UNIT_ASSERT_STRING_CONTAINS(allPiles.Text, "\n,,,0/1,0,0,0,1,0,,,false,2,118\n");
+        UNIT_ASSERT_STRING_CONTAINS(allPiles.Text, "\n,,,0/0,0,0,0,1,0,,,false,2,118\n");
     }
 
     Y_UNIT_TEST(PileOperationAndErrorStayInRow) {
@@ -286,6 +286,7 @@ Y_UNIT_TEST_SUITE(BridgeList) {
         UNIT_ASSERT_VALUES_EQUAL(pretty.Code, EXIT_FAILURE);
         UNIT_ASSERT_STRING_CONTAINS(pretty.Text, "NOT_PROVISIONED");
         UNIT_ASSERT(!pretty.Text.Contains("1/3"));
+        UNIT_ASSERT(!pretty.Text.Contains("0/0"));
         UNIT_ASSERT_VALUES_EQUAL(service.SummaryCalls.load(), 3);
 
         const auto stateOnly = RunList(service, {"piles", "--columns", "Pile,PileState"});

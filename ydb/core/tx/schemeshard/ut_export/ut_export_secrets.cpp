@@ -278,6 +278,18 @@ void CheckExportUnauthorized(TSecretExportEnv& t, Ydb::Export::ExportToS3Request
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
+    Y_UNIT_TEST_TWIN(SchemeShardChecksLocalSecretsExportFlag, IsFs) {
+        TSecretExportEnv t;
+        auto observer = t.Runtime.AddObserver<TEvExport::TEvCreateExportRequest>([&](auto&) {
+            t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
+        });
+
+        auto request = t.BuildExportRequest<IsFs>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
+        const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::BAD_REQUEST, operation.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 1);
+    }
+
     Y_UNIT_TEST(SecretRequiresPermissionsExportEnabled) {
         TSecretExportEnv t;
         t.Runtime.GetAppData().FeatureFlags.SetEnablePermissionsExport(false);

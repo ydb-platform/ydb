@@ -318,9 +318,6 @@ namespace NKikimr::NStorage {
                 if (Cfg->PBufferConfig->HasListPersistentBufferRetryPeriodMilliseconds()) {
                     pbufferFormat.ListPersistentBufferRetryPeriodMilliseconds = Cfg->PBufferConfig->GetListPersistentBufferRetryPeriodMilliseconds();
                 }
-                if (Cfg->PBufferConfig->HasEnableChecksums()) {
-                    pbufferFormat.EnableChecksums = Cfg->PBufferConfig->GetEnableChecksums();
-                }
                 if (Cfg->PBufferConfig->HasRegistrationTimeoutMilliseconds()) {
                     pbufferFormat.RegistrationTimeoutMilliseconds = Cfg->PBufferConfig->GetRegistrationTimeoutMilliseconds();
                 }

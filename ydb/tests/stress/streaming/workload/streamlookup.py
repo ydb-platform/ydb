@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from threading import Event as StopEvent
 import json
 import logging
 import random
@@ -117,7 +118,9 @@ class StreamLookupWorkload:
         self.input_topic = f"{self.prefix}/slj_input"
         self.output_topic = f"{self.prefix}/slj_output"
         self.consumer = "slj_validator"
-        self.monitoring_endpoints = monitoring_endpoints
+        self.monitoring_endpoints = tuple(monitoring_endpoints)
+        if not self.monitoring_endpoints:
+            raise ValueError("SLJ validation requires --monitoring-endpoint for all execution nodes")
         self.random = random.Random(seed)
         self.rows = table_rows()
         self.sequence = 0
@@ -125,6 +128,10 @@ class StreamLookupWorkload:
         self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...], str | None]] = {}
         self.reader: TopicReader | None = None
         self.writers: list[TopicWriter] = []
+        self.created: dict[str, list[str]] = {"STREAMING QUERY": [], "TOPIC": [], "TABLE": []}
+        self.offsets: dict[int, int] = {}
+        self.counted_batch: int | None = None
+        self.result_counts: Counter[tuple[str, int]] = Counter()
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
 
     def query_path(self, scenario: Scenario) -> str:
@@ -141,6 +148,9 @@ class StreamLookupWorkload:
                 grp Uint32, payload Utf8, PRIMARY KEY (tenant, id)
             ){store};
         """)
+        path = self.table_path(scenario)
+        if path not in self.created["TABLE"]:
+            self.created["TABLE"].append(path)
         self.upsert_rows(scenario, self.rows)
 
     def table_scenarios(self) -> tuple[Scenario, ...]:
@@ -158,11 +168,12 @@ class StreamLookupWorkload:
             """)
 
     def setup(self) -> None:
-        self.pool.execute_with_retries(f"""
-            CREATE TOPIC `{self.input_topic}` WITH (
-                min_active_partitions = {self.workload.partitions_count});
-            CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer});
-        """)
+        for path, options in (
+            (self.input_topic, f"WITH (min_active_partitions = {self.workload.partitions_count})"),
+            (self.output_topic, f"(CONSUMER {self.consumer})"),
+        ):
+            self.pool.execute_with_retries(f"CREATE TOPIC `{path}` {options};")
+            self.created["TOPIC"].append(path)
         for scenario in self.table_scenarios():
             self.create_table(scenario)
         for scenario in SCENARIOS:
@@ -183,11 +194,10 @@ class StreamLookupWorkload:
                     SELECT Unwrap(Yson::SerializeJson(Yson::From(TableRow()))) FROM $joined;
                 END DO;
             """)
+            self.created["STREAMING QUERY"].append(f"{self.prefix}/slj_{scenario.name}")
         self.reader = self.driver.topic_client.reader(self.output_topic, self.consumer)
-        self.writers = [
-            self.driver.topic_client.writer(self.input_topic, partition_id=i)
-            for i in range(self.workload.partitions_count)
-        ]
+        for i in range(self.workload.partitions_count):
+            self.writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
         self.probe()
 
     def send_batch(self) -> dict[int, InputEvent]:
@@ -216,6 +226,9 @@ class StreamLookupWorkload:
         message = self.reader.receive_message(timeout=1)
         result = json.loads(message.data)
         self.reader.commit(message)
+        self.offsets[message.partition_id] = message.offset + 1
+        if result["batch"] == self.counted_batch:
+            self.result_counts[result["scenario"], result["seq"]] += 1
         return result
 
     def receive_batch(self, events: Mapping[int, Event], restoring: Scenario | None = None) -> None:
@@ -261,6 +274,17 @@ class StreamLookupWorkload:
 
     def probe(self) -> None:
         self.receive_batch(self.send_batch())
+
+    def run(self, stop: StopEvent, deadline: float) -> None:
+        mutate_at = (time.monotonic() + deadline) / 2
+        mutated = False
+        while not stop.is_set() and time.monotonic() < deadline:
+            if not mutated and time.monotonic() >= mutate_at:
+                self.mutate()
+                mutated = True
+            else:
+                self.probe()
+            stop.wait(min(1, max(0, deadline - time.monotonic())))
 
     def remember_batch(
         self, events: Mapping[int, Event], versions: tuple[Rows, ...], restoring: Scenario | None = None
@@ -385,6 +409,90 @@ class StreamLookupWorkload:
         self.probe()
         logger.info("SLJ lookup error and recovery verified")
 
+    def completed_checkpoints(self) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        paths = {self.query_path(s): s.name for s in SCENARIOS}
+        for endpoint in self.monitoring_endpoints:
+            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
+                data = json.load(response)
+            for metric in data.get("metrics", data.get("sensors", [])):
+                labels = metric["labels"]
+                name = paths.get(labels.get("path"))
+                if (
+                    name
+                    and labels.get("subsystem") == "checkpoint_coordinator"
+                    and labels.get("sensor") == "CompletedCheckpoints"
+                ):
+                    counts[name] += metric.get("value", 0)
+        return counts
+
+    def retry_counts(self) -> dict[str, int]:
+        rows = self.pool.execute_with_retries(
+            f"SELECT Path, RetryCount FROM `.sys/streaming_queries` "
+            f"WHERE Path LIKE '{self.database}/{self.prefix}/slj_%'"
+        )[0].rows
+        return {row.Path: row.RetryCount for row in rows}
+
+    def finish(self) -> None:
+        # No more input or table mutations. Two barriers after receiving the
+        # probe carry its whole output through the sink's checkpoint commit.
+        for attempt in range(3):
+            before = self.retry_counts()
+            assert len(before) == len(SCENARIOS), before
+            self.counted_batch = self.batch
+            self.result_counts.clear()
+            events = self.send_batch()
+            self.receive_batch(events)
+            initial = self.completed_checkpoints()
+            deadline = time.monotonic() + PROBE_TIMEOUT
+            restarted = False
+            while True:
+                current = self.completed_checkpoints()
+                # Recovery can replace the coordinator and reset its counters.
+                # Abandon this attempt before waiting for an obsolete target.
+                if self.retry_counts() != before or any(current[name] < count for name, count in initial.items()):
+                    restarted = True
+                    break
+                if all(current[s.name] >= initial[s.name] + 2 for s in SCENARIOS):
+                    break
+                assert time.monotonic() < deadline, ("SLJ final checkpoints stalled", initial, current)
+                try:
+                    self.validate_late_result(self.read_result())
+                except TimeoutError:
+                    pass
+            if restarted:
+                logger.info("SLJ final probe %s overlapped coordinator recovery; retrying", attempt)
+                continue
+            # The topic's offsets bound the drain, including extra results
+            # beyond the last expected match and SDK-prefetched messages.
+            topic = self.driver.topic_client.describe_topic(self.output_topic, include_stats=True)
+            ends = {}
+            for partition in topic.partitions:
+                assert partition.partition_stats is not None, partition
+                ends[partition.partition_id] = partition.partition_stats.partition_end
+            while any(self.offsets.get(partition, 0) < end for partition, end in ends.items()):
+                assert time.monotonic() < deadline, ("SLJ final drain stalled", self.offsets, ends)
+                try:
+                    self.validate_late_result(self.read_result())
+                except TimeoutError:
+                    pass
+            if self.retry_counts() != before:
+                logger.info("SLJ final probe %s overlapped recovery; retrying cardinality check", attempt)
+                continue
+            for scenario in SCENARIOS:
+                if scenario.any_match:
+                    for seq in events:
+                        assert self.result_counts[scenario.name, seq] == 1, (
+                            "SLJ ANY cardinality",
+                            scenario.name,
+                            seq,
+                            self.result_counts[scenario.name, seq],
+                        )
+            self.counted_batch = None
+            logger.info("SLJ final output drained and ANY cardinality verified")
+            return
+        raise AssertionError("SLJ could not complete a final probe without a query restart")
+
     def check_sensors(self) -> None:
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}
         paths = {self.query_path(s): s.name for s in SCENARIOS}
@@ -396,7 +504,13 @@ class StreamLookupWorkload:
                 name = paths.get(labels.get("tx_id"))
                 component = labels.get("component")
                 if labels.get("subsystem") == "DqLookup" and name and component in totals[name]:
-                    totals[name][component][labels["sensor"]] += metric.get("value", 0)
+                    value = metric.get("value", 0)
+                    totals[name][component][labels["sensor"]] += value
+                    if component == "Lookup" and labels["sensor"] == "Size" and name in ("cache0", "cache1"):
+                        limit = 0 if name == "cache0" else 1
+                        # This is a per-task/input gauge. Key distribution is
+                        # unpredictable, so neither sums nor lower bounds apply.
+                        assert 0 <= value <= limit, (labels, value, limit)
         for scenario in SCENARIOS:
             counters = totals[scenario.name]
             logger.info("SLJ sensors %s: %s", scenario.name, counters)
@@ -411,7 +525,20 @@ class StreamLookupWorkload:
                 assert counters["LookupSrc"]["Fullscans"] > 0, (scenario.name, counters)
 
     def close(self) -> None:
-        for writer in self.writers:
-            writer.close(flush=False, timeout=10)
-        if self.reader is not None:
-            self.reader.close(flush=False, timeout=10)
+        errors: list[Exception] = []
+        handles = [*self.writers, *([self.reader] if self.reader is not None else [])]
+        for handle in handles:
+            try:
+                handle.close(flush=False, timeout=10)
+            except Exception as error:
+                logger.exception("SLJ handle cleanup failed")
+                errors.append(error)
+        for kind, paths in self.created.items():
+            for path in reversed(paths):
+                try:
+                    self.pool.execute_with_retries(f"DROP {kind} `{path}`;")
+                except Exception as error:
+                    logger.exception("SLJ cleanup failed for %s %s", kind, path)
+                    errors.append(error)
+        if errors:
+            raise errors[0]

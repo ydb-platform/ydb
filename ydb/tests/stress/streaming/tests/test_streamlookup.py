@@ -37,7 +37,10 @@ def make_workload(results: Iterable[slj.Result]) -> slj.StreamLookupWorkload:
     workload.rows: slj.Rows = slj.table_rows()
     workload.batch = 0
     workload.batch_history = {}
-    messages = iter(SimpleNamespace(data=json.dumps(result)) for result in results)
+    workload.offsets = {}
+    workload.counted_batch = None
+    workload.result_counts = slj.Counter()
+    messages = iter(SimpleNamespace(data=json.dumps(result), partition_id=0, offset=0) for result in results)
     workload.reader = SimpleNamespace(receive_message=lambda **kwargs: next(messages), commit=lambda _: None)
     return workload
 
@@ -84,7 +87,8 @@ def test_refresh_requires_new_values(monkeypatch: pytest.MonkeyPatch):
         output = result("pk", 1, payload)
         output["batch"] = workload.batch
         workload.reader = SimpleNamespace(
-            receive_message=lambda **kwargs: SimpleNamespace(data=json.dumps(output)), commit=lambda _: None
+            receive_message=lambda **kwargs: SimpleNamespace(data=json.dumps(output), partition_id=0, offset=0),
+            commit=lambda _: None,
         )
         return {1: {"key": 1, "tenant": 1}}
 
@@ -213,3 +217,109 @@ def test_sensors_check_disabled_fullscan_on_all_nodes(monkeypatch: pytest.Monkey
         with pytest.raises(AssertionError):
             workload.check_sensors()
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("limit,size,passes", [(0, 0, True), (0, 1, False), (1, 1, True), (1, 2, False)])
+def test_cache_size_is_bounded_per_task(monkeypatch: pytest.MonkeyPatch, limit: int, size: int, passes: bool):
+    scenario = slj.Scenario(f"cache{limit}", options=f"FullscanLimit 0 MaxCachedRows {limit}")
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
+    workload = make_workload([])
+    workload.database, workload.prefix = "/Root", "stress"
+    workload.monitoring_endpoints = ["http://node"]
+    metrics = []
+    for component, sensor, value, task in [
+        ("Lookup", "Miss", 10, "1"),
+        ("LookupSrc", "Reqs", 2, "1"),
+        ("Lookup", "Size", size, "1"),
+        ("Lookup", "Size", size, "2"),
+    ]:
+        labels = dict(
+            subsystem="DqLookup",
+            tx_id=workload.query_path(scenario),
+            component=component,
+            sensor=sensor,
+            task_id=task,
+            input="0",
+        )
+        metrics.append(dict(labels=labels, value=value))
+    monkeypatch.setattr(slj, "urlopen", lambda *args, **kwargs: io.BytesIO(json.dumps(dict(metrics=metrics)).encode()))
+    if passes:
+        workload.check_sensors()
+    else:
+        with pytest.raises(AssertionError):
+            workload.check_sensors()
+
+
+def final_workload(monkeypatch: pytest.MonkeyPatch, tail: list[slj.Result]) -> slj.StreamLookupWorkload:
+    monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("any", multi_match=True, any_match=True),))
+    workload = make_workload([result("any", 1, "payload-1"), *tail])
+    workload.send_batch = lambda: {1: {"key": 0, "tenant": 0}}
+    workload.retry_counts = lambda: {"any": 0}
+    checkpoints = iter([slj.Counter(any=1), slj.Counter(any=3)])
+    workload.completed_checkpoints = lambda: next(checkpoints)
+    # Every fake message advances offset by one.
+    messages = iter(enumerate([result("any", 1, "payload-1"), *tail]))
+    workload.reader.receive_message = lambda **kwargs: (
+        lambda offset, output: SimpleNamespace(data=json.dumps(output), partition_id=0, offset=offset)
+    )(*next(messages))
+    workload.output_topic = "output"
+    workload.driver = SimpleNamespace(
+        topic_client=SimpleNamespace(
+            describe_topic=lambda *args, **kwargs: SimpleNamespace(
+                partitions=[
+                    SimpleNamespace(partition_id=0, partition_stats=SimpleNamespace(partition_end=1 + len(tail)))
+                ]
+            )
+        )
+    )
+    return workload
+
+
+def test_final_probe_drains_extra_any_match(monkeypatch: pytest.MonkeyPatch):
+    workload = final_workload(monkeypatch, [result("any", 0, None)])
+    with pytest.raises(AssertionError, match="ANY cardinality"):
+        workload.finish()
+
+
+def test_final_probe_rejects_malformed_tail(monkeypatch: pytest.MonkeyPatch):
+    workload = final_workload(monkeypatch, [result("any", 9, "wrong")])
+    with pytest.raises(AssertionError, match="wrong"):
+        workload.finish()
+
+
+def test_final_probe_accepts_one_any_match(monkeypatch: pytest.MonkeyPatch):
+    final_workload(monkeypatch, []).finish()
+
+
+def test_partial_setup_cleanup_continues_after_drop_failure():
+    workload = make_workload([])
+    workload.writers = []
+    workload.reader = None
+    workload.created = {"STREAMING QUERY": ["query"], "TOPIC": ["topic"], "TABLE": ["table"]}
+    dropped = []
+
+    def drop(sql: str) -> None:
+        dropped.append(sql)
+        if "QUERY" in sql:
+            raise RuntimeError("drop failed")
+
+    workload.pool = SimpleNamespace(execute_with_retries=drop)
+    with pytest.raises(RuntimeError, match="drop failed"):
+        workload.close()
+    assert dropped == ["DROP STREAMING QUERY `query`;", "DROP TOPIC `topic`;", "DROP TABLE `table`;"]
+
+
+def test_final_probe_retries_after_coordinator_counter_reset(monkeypatch: pytest.MonkeyPatch):
+    workload = final_workload(monkeypatch, [])
+    checkpoints = iter([slj.Counter(any=3), slj.Counter(any=1), slj.Counter(any=1), slj.Counter(any=3)])
+    workload.completed_checkpoints = lambda: next(checkpoints)
+    messages = iter(
+        SimpleNamespace(data=json.dumps(dict(result("any", 1, "payload-1"), batch=batch)), partition_id=0, offset=batch)
+        for batch in range(2)
+    )
+    workload.reader.receive_message = lambda **kwargs: next(messages)
+    workload.driver.topic_client.describe_topic = lambda *args, **kwargs: SimpleNamespace(
+        partitions=[SimpleNamespace(partition_id=0, partition_stats=SimpleNamespace(partition_end=2))]
+    )
+    workload.finish()
+    assert workload.batch == 2

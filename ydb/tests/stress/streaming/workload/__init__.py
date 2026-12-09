@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+
 import ydb
 from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
 import time
@@ -21,6 +24,7 @@ class Workload:
         prefix: str,
         monitoring_endpoints: Iterable[str] = (),
         seed: int = 0,
+        streamlookup: bool = False,
     ):
         self.database = database
         self.endpoint = endpoint
@@ -34,7 +38,7 @@ class Workload:
         self.consumer_name = 'consumer_name'
         self.partitions_count = partitions_count
         self.receive_message_timeout_sec = 1
-        self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed)
+        self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
 
     def create_topics(self):
@@ -166,61 +170,68 @@ class Workload:
             if status != 'RUNNING':
                 raise Exception(f"Unexpected query status: expected 'RUNNING', got '{status}'")
 
-    def write_to_input_topic(self):
+    def write_to_input_topic(self) -> None:
+        deadline = time.monotonic() + self.duration
+        if self.slj is None:
+            self.produce_input(deadline)
+            return
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            lookup = executor.submit(self.slj.run, stop, deadline)
+            try:
+                self.produce_input(deadline, lookup)
+            except BaseException:
+                stop.set()
+                try:
+                    lookup.result()
+                except Exception:
+                    logger.exception("SLJ worker also failed")
+                raise
+            finally:
+                stop.set()
+            lookup.result()
+
+    def produce_input(self, deadline: float, lookup: Future[None] | None = None) -> None:
         logger.info("Workload::write_to_input_topic")
 
         writers = []
         for i in range(self.partitions_count):
             writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
 
-        finished_at = time.monotonic() + self.duration
-        mutate_at = time.monotonic() + self.duration / 2
-        mutated = False
-        last_probe = 0
-        while time.monotonic() < finished_at:
-            # Lookup validation must not consume the windowed producer's time
-            # budget: its output checks still expect self.duration of traffic.
-            paused_at = time.monotonic()
-            if time.monotonic() - last_probe >= 1:
-                self.slj.probe()
-                last_probe = time.monotonic()
-            paused_for = time.monotonic() - paused_at
-            finished_at += paused_for
-            mutate_at += paused_for
-            if not mutated and time.monotonic() >= mutate_at:
-                paused_at = time.monotonic()
-                self.slj.mutate()
-                finished_at += time.monotonic() - paused_at
-                mutated = True
-            for writer in writers:
-                messages = []
-                for i in range(100):
-                    level = "error" if random.choice([True, False]) else "warn"
-                    messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
+        try:
+            while time.monotonic() < deadline:
+                if lookup is not None and lookup.done():
+                    lookup.result()
+                for writer in writers:
+                    messages = []
+                    for i in range(100):
+                        level = "error" if random.choice([True, False]) else "warn"
+                        messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
+                    try:
+                        writer.write(messages, timeout=0.5)
+                        writer.flush()
+                    except Exception:
+                        pass
+
+                direct_level = "error" if random.choice([True, False]) else "warn"
+                direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
                 try:
-                    writer.write(messages, timeout=0.5)
-                    writer.flush()
-                except Exception:
-                    pass
+                    self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
+                except Exception as e:
+                    logger.error(f"Failed to write into local topic: {e}")
 
-            direct_level = "error" if random.choice([True, False]) else "warn"
-            direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
-            try:
-                self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
-            except Exception as e:
-                logger.error(f"Failed to write into local topic: {e}")
+                external_level = "error" if random.choice([True, False]) else "warn"
+                external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
+                try:
+                    self.pool.execute_with_retries(
+                        f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to write into external topic: {e}")
 
-            external_level = "error" if random.choice([True, False]) else "warn"
-            external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
-            try:
-                self.pool.execute_with_retries(
-                    f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
-                )
-            except Exception as e:
-                logger.error(f"Failed to write into external topic: {e}")
-
-        for writer in writers:
-            writer.close(flush=False)
+        finally:
+            for writer in writers:
+                writer.close(flush=False)
 
         logger.info("Workload::write_to_input_topic end")
 
@@ -258,10 +269,13 @@ class Workload:
         self.create_streaming_query(external=True)
         self.create_streaming_query(external=False)
         self.check_status()
-        self.slj.setup()
+        if self.slj is not None:
+            self.slj.setup()
         self.write_to_input_topic()
-        self.slj.check_lookup_error()
-        self.slj.check_sensors()
+        if self.slj is not None:
+            self.slj.check_lookup_error()
+            self.slj.finish()
+            self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
         self.drop_topics()
@@ -270,6 +284,16 @@ class Workload:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.slj.close()
-        self.pool.stop()
-        self.driver.stop()
+        try:
+            if self.slj is not None:
+                try:
+                    self.slj.close()
+                except Exception:
+                    if exc_type is None:
+                        raise
+                    logger.exception("SLJ cleanup failed while handling workload failure")
+        finally:
+            try:
+                self.pool.stop()
+            finally:
+                self.driver.stop()

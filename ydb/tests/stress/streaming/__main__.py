@@ -24,6 +24,10 @@ if __name__ == '__main__':
         default=[],
         help='Node monitoring URL (repeat for all execution nodes)',
     )
+    parser.add_argument(
+        '--streamlookup', action='store_true',
+        help='Enable local SLJ probes (requires SLJ feature flags and monitoring URLs for all execution nodes)',
+    )
     parser.add_argument('--seed', default=0, type=int, help='SLJ probe random seed')
     args = parser.parse_args()
 
@@ -35,5 +39,6 @@ if __name__ == '__main__':
         args.prefix,
         monitoring_endpoints=args.monitoring_endpoint,
         seed=args.seed,
+        streamlookup=args.streamlookup,
     ) as workload:
         workload.loop()

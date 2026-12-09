@@ -2460,7 +2460,9 @@ private:
         if (mode == "upsert" && (!affectedIndexes.Affected.empty() || !settings.ReturningColumns().Empty())) {
             // Insert-only defaults exclude PK columns. Read the stored Serial even if RETURNING only names explicit columns.
             for (const auto& name : localDefaultColumns.Names) {
-                if (tableMeta->Columns.at(name).IsDefaultFromSequence()) {
+                const auto* columnMeta = tableMeta->Columns.FindPtr(name);
+                AFL_ENSURE(columnMeta);
+                if (columnMeta->IsDefaultFromSequence()) {
                     sequenceColumnsToRead.insert(name);
                 }
             }

@@ -17,6 +17,8 @@
 #include <util/stream/buffer.h>
 #include <util/generic/guid.h>
 
+#include <thread>
+
 template <>
 void Out<NYdb::NTopic::TTransactionId>(IOutputStream& s, const NYdb::NTopic::TTransactionId& v)
 {
@@ -1188,34 +1190,50 @@ void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&&
 }
 
 void TWriteSessionImpl::ReadFromProcessor(
-    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation)
+    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation,
+    std::function<void()> completeInitSeqNo)
 {
     IProcessor::TPtr prc;
     std::shared_ptr<TServerMessage> serverMessage;
     if (auto self = cbContext->LockShared()) {
         std::lock_guard guard(self->Lock);
-        if (self->Aborting || generation != self->ConnectionGeneration) {
-            return;
+        if (!self->Aborting && generation == self->ConnectionGeneration) {
+            prc = self->Processor;
+            serverMessage = self->ServerMessage;
         }
-        prc = self->Processor;
-        serverMessage = self->ServerMessage;
-    } else {
+    }
+    if (!prc) {
+        if (completeInitSeqNo) {
+            completeInitSeqNo();
+        }
         return;
     }
 
-    // A finished processor can call back inline.
-    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+    // Arm the read before running init subscribers that may wait for an ACK.
+    // If Read completes inline, finish init first, as on the original close path.
+    auto init = completeInitSeqNo ? std::make_shared<std::function<void()>>(std::move(completeInitSeqNo)) : nullptr;
+    auto publishInit = [init, readerThread = std::this_thread::get_id()] {
+        if (init && std::this_thread::get_id() == readerThread) {
+            if (auto complete = std::exchange(*init, nullptr)) {
+                complete();
+            }
+        }
+    };
+    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage, publishInit](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+        publishInit();
         std::optional<TCloseNotification> notification;
         bool doRead = false;
+        std::function<void()> completeInitSeqNo;
         if (auto self = cbContext->LockShared()) {
-            notification = self->OnReadDone(std::move(grpcStatus), generation, doRead);
+            notification = self->OnReadDone(std::move(grpcStatus), generation, doRead, completeInitSeqNo);
         }
         if (notification) {
             notification->Deliver(/*notifyFirst=*/true);
         } else if (doRead) {
-            ReadFromProcessor(cbContext, generation);
+            ReadFromProcessor(cbContext, generation, std::move(completeInitSeqNo));
         }
     });
+    publishInit();
 }
 
 void TWriteSessionImpl::OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration) {
@@ -1258,7 +1276,8 @@ bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
 }
 
 std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDone(
-    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration, bool& doRead) {
+    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
+    bool& doRead, std::function<void()>& completeInitSeqNo) {
     TPlainStatus errorStatus;
     TProcessSrvMessageResult processResult;
     bool needSetValue = false;
@@ -1296,8 +1315,14 @@ std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDo
     }
 
     if (needSetValue) {
-        InitSeqNoPromise.SetValue(*processResult.InitSeqNo);
-        processResult.HandleResult.DoSetSeqNo = false; // Redundant. Just in case.
+        if (doRead && !processResult.HandleResult.DoRestart) {
+            completeInitSeqNo = [promise = InitSeqNoPromise, seqNo = *processResult.InitSeqNo]() mutable {
+                promise.SetValue(seqNo);
+            };
+        } else {
+            InitSeqNoPromise.SetValue(*processResult.InitSeqNo);
+        }
+        processResult.HandleResult.DoSetSeqNo = false;
     }
     ProcessHandleResult(processResult.HandleResult);
     return std::nullopt;

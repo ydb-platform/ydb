@@ -112,6 +112,36 @@ Y_UNIT_TEST_SUITE(WriteSessionConnect) {
         UNIT_ASSERT_VALUES_EQUAL(session->GetInitSeqNo().GetValue(TDuration::Seconds(15)), 0u);
     }
 
+    Y_UNIT_TEST(FlushCompletesInInitSeqNoSubscriber) {
+        constexpr auto timeout = TDuration::Seconds(15);
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig().SetNetworkThreadsNum(2));
+        TTopicClient client(driver);
+        auto ready = NThreading::NewPromise<TContinuationToken>();
+        auto subscribed = NThreading::NewPromise<void>();
+        TWriteSessionSettings settings;
+        settings.Path(setup.GetTopicPath()).MessageGroupId(TEST_MESSAGE_GROUP_ID).DirectWriteToPartition(false)
+            .Codec(ECodec::RAW);
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+        settings.EventHandlers_.ReadyToAcceptHandler([=](auto& event) mutable {
+            if (ready.TrySetValue(std::move(event.ContinuationToken))) {
+                subscribed.GetFuture().Wait(timeout);
+            }
+        });
+        auto session = client.CreateWriteSession(settings);
+        auto token = ready.GetFuture();
+        UNIT_ASSERT(token.Wait(timeout));
+        auto initSeqNo = session->GetInitSeqNo();
+        UNIT_ASSERT(!initSeqNo.IsReady());
+        auto flushed = initSeqNo.Apply([session, token](const auto& init) mutable {
+            session->Write(token.ExtractValue(), "payload", init.GetValue() + 1);
+            auto flush = session->Flush();
+            return flush.Wait(timeout) && flush.GetValue();
+        });
+        subscribed.SetValue();
+        UNIT_ASSERT_C(flushed.GetValue(timeout * 2), "Flush did not receive an ACK in the init sequence number subscriber");
+    }
+
     Y_UNIT_TEST(ReleasesSessionDuringInlineReadCompletion) {
         constexpr auto timeout = TDuration::Seconds(15);
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
@@ -133,9 +163,11 @@ Y_UNIT_TEST_SUITE(WriteSessionConnect) {
 
         auto closing = NThreading::NewPromise<void>();
         auto released = NThreading::NewPromise<void>();
+        auto initSeqNo = session->GetInitSeqNo();
         auto teardown = session->WaitEvent().Apply([=](const auto&) mutable {
+            const bool initWasReady = initSeqNo.HasValue();
             closing.SetValue();
-            return released.GetFuture().Wait(timeout);
+            return std::pair{initWasReady, released.GetFuture().Wait(timeout)};
         });
         auto processor = TWriteSessionConnectTestHelper::GetProcessor(*session);
         processor->AddFinishedCallback([finished](NYdbGrpc::TGrpcStatus&&) mutable { finished.SetValue(); });
@@ -144,7 +176,9 @@ Y_UNIT_TEST_SUITE(WriteSessionConnect) {
         session.reset();
         released.SetValue();
         UNIT_ASSERT_C(finishedBeforeRead.GetFuture().GetValueSync(), "Stream did not finish before the next Read");
-        UNIT_ASSERT_C(teardown.GetValueSync(), "Inline close notification held the session borrow");
+        const auto [initWasReady, releasedInTime] = teardown.GetValueSync();
+        UNIT_ASSERT_C(initWasReady, "Inline close notification preceded the init sequence number");
+        UNIT_ASSERT_C(releasedInTime, "Inline close notification held the session borrow");
     }
 
     Y_UNIT_TEST(CallsSessionClosedHandlerBeforeWaitEventOnStreamError) {

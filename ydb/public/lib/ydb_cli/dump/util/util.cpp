@@ -17,7 +17,9 @@ using namespace NTable;
 using namespace NCms;
 
 bool HasParentPathComponent(TStringBuf path) {
-    return AnyOf(StringSplitter(path).Split('/'), [](TStringBuf part) { return part == ".."; });
+    return AnyOf(StringSplitter(path).Split('/'), [](TStringBuf part) {
+        return part == "..";
+    });
 }
 
 TStatus DescribeTable(TTableClient& tableClient, const TString& path, TMaybe<TTableDescription>& out) {

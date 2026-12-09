@@ -12144,13 +12144,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->PendingEvents, 8);
     }
 
-    // Helper: create a DDisk instance that simulates a restart where the PB chunks from a
-    // previous instance are passed via StartingPoints. The caller controls the unique ID and
-    // the on-disk format option, allowing migration between checksum and index formats.
-    //
-    // `preExistingChunkIds` – chunk IDs that were owned by the previous PB instance.
-    // `oldUniqueId`         – the UniqueId that was used by the previous instance.
-    // `chunkData`           – maps chunkId -> raw bytes (ChunkSize) to return during restore reads.
+    // Bootstrap a new DDisk with the previous PB instance's chunk IDs and unique ID in StartingPoints.
     TDiskHandle BootstrapDDiskToPendingRestore(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
             NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}

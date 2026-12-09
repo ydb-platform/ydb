@@ -1099,8 +1099,7 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
         brokenHostIndex = pbufferHostIndex;
     }
 
-    if (hasAllSegments && (HasSuccess(response) || sourceBroken))
-    {
+    if (hasAllSegments && (HasSuccess(response) || sourceBroken)) {
         for (size_t i = 0; i < segmentCount; ++i) {
             const auto& segmentResult = response.GetSegmentResults(i);
             result.Errors.push_back(TranslateError(

@@ -13,10 +13,7 @@
 #include <ydb/core/blobstorage/crypto/secured_block.h>
 #include <ydb/library/schlab/schine/job_kind.h>
 
-#include <util/generic/hash_set.h>
 #include <util/system/unaligned_mem.h>
-
-#include <vector>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_PDISK
 
@@ -1790,17 +1787,13 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
         }
     }
 
-    auto& chunks = evChunkForget.ForgetChunks;
-    if (chunks.size() > 1) {
-        THashSet<TChunkIdx> seen(chunks.size());
-        std::erase_if(chunks, [&seen](TChunkIdx chunkIdx) { return !seen.insert(chunkIdx).second; });
-    }
+    evChunkForget.DeduplicateChunks();
 
     THolder<NPDisk::TEvChunkForgetResult> result;
 
     bool isOk = true;
 
-    for (ui32 chunkIdx : chunks) {
+    for (ui32 chunkIdx : evChunkForget.ForgetChunks) {
         if (!ValidateForgetChunk(chunkIdx, evChunkForget.Owner, evChunkForget.IsDDisk, errorReason)) {
             result = MakeHolder<NPDisk::TEvChunkForgetResult>(NKikimrProto::ERROR,
                     NotEnoughDiskSpaceStatusFlags(evChunkForget.Owner, evChunkForget.OwnerGroupType),
@@ -1811,7 +1804,7 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
     }
     bool isDirtyMarked = false;
     if (isOk) {
-        for (ui32 chunkIdx : chunks) {
+        for (ui32 chunkIdx : evChunkForget.ForgetChunks) {
             TChunkState& state = ChunkState[chunkIdx];
             // The chunk goes back to the free pool, so from now on it must be treated as
             // holding someone else's data. Decommitted chunks were already marked when the

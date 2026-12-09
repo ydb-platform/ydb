@@ -387,7 +387,17 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
     }
 
-    Y_UNIT_TEST(ChunkForgetDeduplicatesBeforeValidatingBatch) {
+    Y_UNIT_TEST(ChunkForgetDeduplicatesInRequestOrder) {
+        const NPDisk::TEvChunkForget ev(1, 1, {5, 3, 5, 4, 3});
+        NPDisk::TChunkForget request(ev, {}, 0);
+
+        request.DeduplicateChunks();
+
+        const TVector<TChunkIdx> expected{5, 3, 4};
+        UNIT_ASSERT_VALUES_EQUAL(request.ForgetChunks, expected);
+    }
+
+    Y_UNIT_TEST(ChunkForgetRejectsOutOfRangeChunkWithoutReleasingReservation) {
         TActorTestContext testCtx(FewChunksSettings());
         TVDiskMock vdisk(&testCtx);
         vdisk.InitFull();
@@ -396,21 +406,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const auto owner = vdisk.PDiskParams->Owner;
         const auto round = vdisk.PDiskParams->OwnerRound;
 
-        testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* p) {
-            const TChunkIdx invalidChunk = p->ChunkState.size();
-            // An invalid ID rejects the batch before any chunk can be freed.
-            NPDisk::TEvChunkForget ev(owner, round, {chunk, invalidChunk + 1, chunk, invalidChunk});
-            THolder<NPDisk::TChunkForget> request(
-                p->ReqCreator.CreateFromEv<NPDisk::TChunkForget>(ev, testCtx.Sender));
-            p->ChunkForget(*request);
-            const TVector<TChunkIdx> expected{chunk, invalidChunk + 1, invalidChunk};
-            UNIT_ASSERT_VALUES_EQUAL(request->ForgetChunks, expected);
-        });
-        auto reply = testCtx.GetRuntime()->GrabEdgeEventRethrow<NPDisk::TEvChunkForgetResult>(
-            testCtx.Sender, TDuration::Seconds(10));
-        UNIT_ASSERT(reply);
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::ERROR);
-        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->ErrorReason, "BPD89");
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk, Max<TChunkIdx>()}), NKikimrProto::ERROR);
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
             new NPDisk::TEvChunkForget(owner, round, {chunk}), NKikimrProto::OK);
     }

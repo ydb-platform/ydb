@@ -1,6 +1,7 @@
 #include "interactive.h"
 #include "recursive_remove.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
@@ -45,7 +46,7 @@ TStatus DropSchemeObject(const TString& objectType, NQuery::TQueryClient& client
             .RequestType(settings.RequestType_)
             .Header(settings.Header_)
             .ClientTimeout(settings.ClientTimeout_);
-        const auto query = TStringBuilder() << "DROP " << objectType << " `" << path << "`";
+        const auto query = TStringBuilder() << "DROP " << objectType << ' ' << NKikimr::QuoteYqlIdentifier(path);
         return session.ExecuteQuery(query, NQuery::TTxControl::NoTx(), executionSettings).ExtractValueSync();
     });
 }

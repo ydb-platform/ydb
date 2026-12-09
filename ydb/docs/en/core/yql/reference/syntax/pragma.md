@@ -447,12 +447,7 @@ SELECT $foo;
 | ----- | ------------------------ |
 | 0     | Cost-based optimizer is disabled. |
 | 1     | Cost-based optimizer is disabled, but estimates are computed and available. |
-<<<<<<< HEAD
-| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../../concepts/glossary.md#column-oriented-table). |
-=======
-| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../../../concepts/glossary.md#column-oriented-table). |
->>>>>>> 20c4ed9dbd9 ([docs] typos and broken links (#60931))
-| 3     | Cost-based optimizer is enabled for all queries, but `LookupJoin` is preferred for row-oriented tables. |
+| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../../../concepts/glossary.md#column-oriented-table). |`n| 3     | Cost-based optimizer is enabled for all queries, but `LookupJoin` is preferred for row-oriented tables. |
 | 4     | Cost-based optimizer is enabled for all queries. |
 
 {% note info %}

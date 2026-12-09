@@ -1639,12 +1639,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT_VALUES_EQUAL(3, writeResponse.Responses.size());
         for (const auto& hostResponse: writeResponse.Responses) {
             if (hostResponse.HostIndex == coordinatorHost) {
-                UNIT_ASSERT_C(
-                    IsUndeliveryError(hostResponse.Error),
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    E_FAIL,
+                    hostResponse.Error.GetCode(),
                     FormatError(hostResponse.Error));
             } else {
                 UNIT_ASSERT_C(
-                    IsNotForwardedError(hostResponse.Error),
+                    IsCoordinatorFailedError(hostResponse.Error),
                     FormatError(hostResponse.Error));
             }
         }

@@ -686,13 +686,11 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffersUndelivery(
         auto& request = *requestInfo.Request;
 
         // Undelivery completes every pending indirect target.
-        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> remaining(
-            requestInfo.WaitingReplies.begin(),
-            requestInfo.WaitingReplies.end());
-        auto response = MakeWritePersistentBuffersResult(
+        auto response = MakeFailedIndirectWriteResult(
             NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
             UndeliveryErrorMessage,
-            remaining);
+            request.PersistentBufferIds[0],
+            requestInfo.WaitingReplies);
         request.Reply(response->Record);
         WriteToManyPBuffersRequests.erase(requestId);
     } else {
@@ -1609,13 +1607,11 @@ void TICStorageTransportActor::RejectAllSessionRequestsForNode(
             continue;
         }
 
-        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> remaining(
-            requestInfo.WaitingReplies.begin(),
-            requestInfo.WaitingReplies.end());
-        auto response = MakeWritePersistentBuffersResult(
+        auto response = MakeFailedIndirectWriteResult(
             NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED,
             SessionBrokenErrorMessage,
-            remaining);
+            requestInfo.Request->PersistentBufferIds[0],
+            requestInfo.WaitingReplies);
         requestInfo.Request->Reply(response->Record);
         WriteToManyPBuffersRequests.erase(it++);
     }

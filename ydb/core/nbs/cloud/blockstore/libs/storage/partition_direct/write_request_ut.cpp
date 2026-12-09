@@ -686,8 +686,8 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         for (auto host: desired) {
             manyResponse.Responses.push_back(
                 {.HostIndex = host,
-                 .Error = host == coordinator ? MakeUndeliveryError()
-                                              : MakeNotForwardedError()});
+                 .Error = host == coordinator ? MakeError(E_FAIL)
+                                              : MakeCoordinatorFailedError()});
         }
         ManyPBufferCallback(std::move(manyResponse));
 

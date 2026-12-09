@@ -206,8 +206,7 @@ bool IsCanNotAcquireDataError(const NProto::TError& e);
 bool IsConnectionError(const NProto::TError& e);
 bool IsSessionBlockedError(const NProto::TError& e);
 bool IsDeviceBrokenError(const NProto::TError& e);
-bool IsUndeliveryError(const NProto::TError& e);
-bool IsNotForwardedError(const NProto::TError& e);
+bool IsCoordinatorFailedError(const NProto::TError& e);
 bool IsNeverRetriableError(const NProto::TError& e);
 
 EErrorKind GetErrorKind(const NProto::TError& e);
@@ -521,9 +520,7 @@ NProto::TError MakeTabletIsDeadError(
 
 NProto::TError MakeCanNotAcquireDataError();
 
-NProto::TError MakeUndeliveryError();
-
-NProto::TError MakeNotForwardedError();
+NProto::TError MakeCoordinatorFailedError();
 
 }   // namespace NYdb::NBS
 

@@ -1,5 +1,7 @@
 #include "storage_transport_mock.h"
 
+#include "ddisk_helpers.h"
+
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
@@ -235,24 +237,25 @@ void TStorageTransportMock::WriteToManyPBuffers(
 
     TEvWriteToManyPersistentBuffersResult result;
     auto addResult = [&](const NKikimrBlobStorage::NDDisk::TDDiskId& ddiskId,
-                         TReplyStatusE status,
-                         TStringBuf reason)
+                         TReplyStatusE status)
     {
         auto& r = *result.AddResult();
         r.MutableResult()->SetStatus(status);
-        if (reason) {
-            r.MutableResult()->SetErrorReason(TString(reason));
-        }
         r.MutablePersistentBufferId()->SetNodeId(ddiskId.GetNodeId());
         r.MutablePersistentBufferId()->SetPDiskId(ddiskId.GetPDiskId());
         r.MutablePersistentBufferId()->SetDDiskSlotId(ddiskId.GetDDiskSlotId());
     };
 
-    for (const auto& ddiskId: persistentBufferIds) {
-        if (WriteToManyPBuffersUndelivered) {
-            addResult(ddiskId, TReplyStatus::ERROR, UndeliveryErrorMessage);
-        } else {
-            addResult(ddiskId, WriteToManyPBufferStatus, {});
+    if (WriteToManyPBuffersUndelivered) {
+        result = MakeFailedIndirectWriteResult(
+                     TReplyStatus::ERROR,
+                     UndeliveryErrorMessage,
+                     persistentBufferIds.front(),
+                     {persistentBufferIds.begin(), persistentBufferIds.end()})
+                     ->Record;
+    } else {
+        for (const auto& ddiskId: persistentBufferIds) {
+            addResult(ddiskId, WriteToManyPBufferStatus);
         }
     }
 

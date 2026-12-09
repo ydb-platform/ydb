@@ -925,8 +925,8 @@ void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
         return;
     }
 
-    // The disk never got the request, so it says nothing about its health.
-    if (IsNotForwardedError(error)) {
+    // The coordinator failed, so this says nothing about the disk's health.
+    if (IsCoordinatorFailedError(error)) {
         return;
     }
 
@@ -972,11 +972,6 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         const bool isCoordinator = coordinatorHostIndex == *hostIndex;
         coordinatorFound = coordinatorFound || isCoordinator;
 
-        // A request the coordinator did not receive never reached the others.
-        if (!isCoordinator && IsUndeliveryError(error)) {
-            error = MakeNotForwardedError();
-        }
-
         // Health counts only what the disk itself did.
         UpdateIndirectWriteHostHealth(
             *hostIndex,
@@ -984,7 +979,7 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
             executionTime,
             error);
 
-        // The write needs an answer for every disk, not forwarded ones too.
+        // The write needs an answer for every disk, whoever failed.
         dbgResponse.Responses.push_back(
             {.HostIndex = *hostIndex, .Error = std::move(error)});
     }

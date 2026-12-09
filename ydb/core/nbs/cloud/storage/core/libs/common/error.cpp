@@ -207,15 +207,10 @@ bool IsDeviceBrokenError(const NProto::TError& e)
            e.GetMessage() == DeviceBrokenErrorMessage;
 }
 
-bool IsUndeliveryError(const NProto::TError& e)
-{
-    return e.GetCode() == E_FAIL && e.GetMessage() == UndeliveryErrorMessage;
-}
-
-bool IsNotForwardedError(const NProto::TError& e)
+bool IsCoordinatorFailedError(const NProto::TError& e)
 {
     return e.GetCode() == E_REJECTED &&
-           e.GetMessage() == NotForwardedErrorMessage;
+           e.GetMessage() == CoordinatorFailedErrorMessage;
 }
 
 bool IsNeverRetriableError(const NProto::TError& e)
@@ -335,14 +330,9 @@ NProto::TError MakeCanNotAcquireDataError()
     return MakeError(E_REJECTED, TString(CantAcquireDataErrorMessage));
 }
 
-NProto::TError MakeUndeliveryError()
+NProto::TError MakeCoordinatorFailedError()
 {
-    return MakeError(E_FAIL, TString(UndeliveryErrorMessage));
-}
-
-NProto::TError MakeNotForwardedError()
-{
-    return MakeError(E_REJECTED, TString(NotForwardedErrorMessage));
+    return MakeError(E_REJECTED, TString(CoordinatorFailedErrorMessage));
 }
 
 }   // namespace NYdb::NBS

@@ -12,8 +12,8 @@ constexpr TStringBuf DestroyErrorMessage =
     "TICStorageTransportActor is destroyed";
 constexpr TStringBuf CantAcquireDataErrorMessage = "can't acquire data";
 constexpr TStringBuf UndeliveryErrorMessage = "Undelivered";
-constexpr TStringBuf NotForwardedErrorMessage =
-    "Not forwarded by the coordinator";
+constexpr TStringBuf CoordinatorFailedErrorMessage =
+    "Indirect write coordinator failed";
 constexpr TStringBuf SessionBrokenErrorMessage = "Session broken";
 constexpr TStringBuf TabletGenerationBlockedErrorMessage =
     "Tablet generation blocked";

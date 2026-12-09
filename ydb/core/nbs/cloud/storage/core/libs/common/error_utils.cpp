@@ -17,9 +17,9 @@ NProto::TError TranslateError(
         return MakeCanNotAcquireDataError();
     }
     if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR &&
-        errorReason == UndeliveryErrorMessage)
+        errorReason == CoordinatorFailedErrorMessage)
     {
-        return MakeUndeliveryError();
+        return MakeCoordinatorFailedError();
     }
     if (errorResponse == NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED) {
         return MakeError(

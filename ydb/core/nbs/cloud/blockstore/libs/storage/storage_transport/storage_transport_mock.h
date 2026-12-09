@@ -46,7 +46,7 @@ public:
     TReplyStatusE SyncWithPBufferStatus = TReplyStatus::OK;
     TReplyStatusE DeleteTabletChunksStatus = TReplyStatus::OK;
 
-    // When set, WriteToManyPBuffers replies Undelivered for every DDisk.
+    // When set, WriteToManyPBuffers replies as an undelivered request.
     bool WriteToManyPBuffersUndelivered = false;
 
     // Every barrier erase sent: (pbuffer node id, barrier lsn).

@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(TProjectSettingsTest) {
 
 Y_UNIT_TEST(ConversionsPreserveSettings) {
     auto settings = ProjectSettingsFromJson(R"({
-        "DefaultCluster":"cluster", "LangVer":"2025.01",
+        "DefaultCluster":"cluster",
         "Attributes":{"text":"\"\\\n", "nested":{"key":42}, "list":[true,null]}
     })");
     settings.AddPragma("Repeated", TVector<TString>{});
@@ -49,7 +49,6 @@ Y_UNIT_TEST(ConversionsPreserveSettings) {
     const auto expected = ProjectSettingsToYson(settings);
     NProto::TProjectSettings proto;
     proto.SetDefaultCluster("cluster");
-    proto.SetLangVer("2025.01");
     proto.SetAttributes(NYT::NodeToYsonString(settings.Attributes));
     proto.AddPragmas()->SetName("Repeated");
     auto* repeated = proto.AddPragmas();
@@ -188,9 +187,6 @@ Y_UNIT_TEST(ProjectFilesInFolders) {
 
 Y_UNIT_TEST(InvalidProtoSettings) {
     NProto::TProjectSettings proto;
-    proto.SetLangVer("invalid");
-    UNIT_ASSERT_EXCEPTION(ProjectSettingsFromProto(proto), yexception);
-    proto.ClearLangVer();
     proto.SetAttributes("[]");
     UNIT_ASSERT_EXCEPTION(ProjectSettingsFromProto(proto), yexception);
     proto.SetAttributes("{broken");
@@ -238,21 +234,18 @@ Y_UNIT_TEST(ExtendedSettingsRoundTrip) {
         "Attributes":{"label":"project", "nested":{"key":42}, "list":[true, null]}
     })");
     UNIT_ASSERT_VALUES_EQUAL(settings.DefaultCluster, "project_cluster");
-    UNIT_ASSERT_VALUES_EQUAL(settings.LangVer, MinLangVersion);
+    UNIT_ASSERT(!ProjectSettingsToYson(settings).HasKey("LangVer"));
     const auto restored = ProjectSettingsFromYson(ProjectSettingsToYson(settings));
     UNIT_ASSERT_VALUES_EQUAL(restored.DefaultCluster, settings.DefaultCluster);
-    UNIT_ASSERT_VALUES_EQUAL(restored.LangVer, settings.LangVer);
     UNIT_ASSERT(restored.Attributes == settings.Attributes);
     const auto empty = ProjectSettingsFromYson(ProjectSettingsToYson({}));
     UNIT_ASSERT(empty.DefaultCluster.empty());
-    UNIT_ASSERT(!empty.LangVer);
     UNIT_ASSERT(empty.Attributes.AsMap().empty());
 }
 
 Y_UNIT_TEST(InvalidExtendedSettings) {
     for (const TStringBuf json : {
-             R"({"DefaultCluster":[]})", R"({"LangVer":"invalid"})",
-             R"({"LangVer":202501})", R"({"Attributes":[]})"}) {
+             R"({"DefaultCluster":[]})", R"({"Attributes":[]})"}) {
         UNIT_ASSERT_EXCEPTION(ProjectSettingsFromJson(json), yexception);
     }
 }
@@ -261,7 +254,6 @@ Y_UNIT_TEST(ConversionErrorsIncludeContext) {
     const TVector<std::pair<TStringBuf, TStringBuf>> cases = {
         {"[]", "root"},
         {R"({"DefaultCluster":[]})", "DefaultCluster"},
-        {R"({"LangVer":42})", "LangVer"},
         {R"({"Attributes":[]})", "Attributes"},
         {R"({"Pragmas":{}})", "Pragmas"},
         {R"({"Pragmas":[{}]})", "Pragmas.Value"},
@@ -317,51 +309,6 @@ Y_UNIT_TEST(UnknownDefaultClusterReportsIssue) {
     }
 }
 
-Y_UNIT_TEST(StrictValidationChecksProjectLanguageVersion) {
-    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
-    factory.SetLanguageVersion(MinLangVersion);
-    factory.SetMaxLanguageVersion(MinLangVersion);
-    for (auto version : {MinLangVersion, GetMaxLangVersion()}) {
-        TProjectSettings settings;
-        settings.LangVer = version;
-        factory.SetProjectSettings(settings);
-        for (bool strict : {false, true}) {
-            auto program = factory.Create("test", "SELECT 1", "strict-version");
-            program->SetStrictConfigValidation(strict);
-            const bool accepted = !strict || version == MinLangVersion;
-            UNIT_ASSERT_VALUES_EQUAL(program->ParseSql(), accepted);
-            if (!accepted) {
-                UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Invalid project LangVer:");
-            }
-            program = factory.Create("test", "SELECT 1", "raised-version-limit");
-            program->SetStrictConfigValidation(strict);
-            program->SetMaxLanguageVersion(GetMaxLangVersion());
-            UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
-        }
-    }
-}
-
-Y_UNIT_TEST(LanguageVersionValidationPreservesBothIssues) {
-    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
-    factory.SetLanguageVersion(GetMaxLangVersion());
-    factory.SetMaxLanguageVersion(MinLangVersion);
-    TProjectSettings settings;
-    settings.LangVer = GetMaxLangVersion();
-    factory.SetProjectSettings(settings);
-    auto program = factory.Create("test", "SELECT 1", "both-invalid-versions");
-    program->SetStrictConfigValidation(true);
-    UNIT_ASSERT(!program->ParseSql());
-    const auto& issues = program->Issues();
-    UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 2);
-    auto issue = issues.begin();
-    UNIT_ASSERT_STRING_CONTAINS(issue->GetMessage(), "maximum version is");
-    UNIT_ASSERT(!issue->GetMessage().Contains("Invalid project LangVer"));
-    ++issue;
-    UNIT_ASSERT_STRING_CONTAINS(issue->GetMessage(), "Invalid project LangVer:");
-}
-
 Y_UNIT_TEST(OperationAttributesAndLanguageVersion) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
     TLangVersion actualVersion = UnknownLangVersion;
@@ -375,7 +322,7 @@ Y_UNIT_TEST(OperationAttributesAndLanguageVersion) {
     }};
     TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
     TProjectSettings settings;
-    settings.LangVer = MinLangVersion;
+    factory.SetLanguageVersion(MinLangVersion);
     settings.Attributes = NYT::TNode()("shared", "project")("project_only", 1)("nested", NYT::TNode()("project", 1));
     factory.SetProjectSettings(settings);
     auto program = factory.Create("test", "SELECT 1", "project");

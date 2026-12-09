@@ -11,22 +11,6 @@
 #include <utility>
 
 namespace NYql {
-namespace {
-
-TLangVersion ParseProjectLangVersion(TStringBuf value) {
-    TLangVersion version;
-    YQL_ENSURE(ParseLangVersion(value, version), "Invalid project LangVer");
-    return version;
-}
-
-TString FormatProjectLangVersion(TLangVersion version) {
-    const auto result = FormatLangVersion(version);
-    YQL_ENSURE(result, "Invalid project LangVer");
-    return *result;
-}
-
-} // namespace
-
 TProjectSettings ProjectSettingsFromJson(TStringBuf json) {
     NYT::TNode node;
     try {
@@ -39,9 +23,6 @@ TProjectSettings ProjectSettingsFromJson(TStringBuf json) {
 
 TProjectSettings ProjectSettingsFromProto(const NProto::TProjectSettings& proto) {
     auto node = NYT::TNode()("DefaultCluster", proto.GetDefaultCluster());
-    if (proto.HasLangVer()) {
-        node["LangVer"] = proto.GetLangVer();
-    }
     if (proto.HasAttributes()) {
         try {
             node["Attributes"] = NYT::NodeFromYsonString(proto.GetAttributes());
@@ -73,10 +54,6 @@ TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
         field = "DefaultCluster";
         if (settings.HasKey("DefaultCluster")) {
             projectSettings.DefaultCluster = settings["DefaultCluster"].AsString();
-        }
-        field = "LangVer";
-        if (settings.HasKey("LangVer")) {
-            projectSettings.LangVer = ParseProjectLangVersion(settings["LangVer"].AsString());
         }
         field = "Attributes";
         if (settings.HasKey("Attributes")) {
@@ -128,9 +105,6 @@ NYT::TNode ProjectSettingsToYson(const TProjectSettings& settings) {
             files.Add(NYT::TNode()("Name", file.Name)("Content", file.Content));
         }
         node["Files"] = std::move(files);
-    }
-    if (settings.LangVer) {
-        node["LangVer"] = FormatProjectLangVersion(*settings.LangVer);
     }
     return node;
 }

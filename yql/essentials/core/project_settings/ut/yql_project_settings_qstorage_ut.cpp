@@ -40,7 +40,6 @@ TProjectSettings CreateProgramSettings(const TProjectSettings& settings, const T
 
 void AssertProjectPragmasEqual(const TProjectSettings& actual, const TProjectSettings& expected) {
     UNIT_ASSERT_VALUES_EQUAL(actual.DefaultCluster, expected.DefaultCluster);
-    UNIT_ASSERT_VALUES_EQUAL(actual.LangVer, expected.LangVer);
     UNIT_ASSERT(actual.Attributes == expected.Attributes);
     UNIT_ASSERT_VALUES_EQUAL(actual.Files.size(), expected.Files.size());
     for (size_t index = 0; index < expected.Files.size(); ++index) {
@@ -122,7 +121,6 @@ Y_UNIT_TEST(CaptureAndReplay) {
     for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
         TProjectSettings settings;
         settings.DefaultCluster = "project_cluster";
-        settings.LangVer = MinLangVersion;
         settings.Attributes = NYT::TNode()("project_attr", "value");
         settings.Files.push_back({.Name = "attachment", .Content = TString("binary\0data", 11)});
         settings.AddPragma("config.flags", TVector<TString>{"NodesAllocationLimit", "0"});

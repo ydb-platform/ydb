@@ -1,10 +1,7 @@
 #pragma once
 
-#include <yql/essentials/public/langver/yql_langver.h>
-
 #include <library/cpp/yson/node/node.h>
 
-#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -22,7 +19,6 @@ struct TProjectSettings {
 
     TVector<TPragma> Pragmas;
     TString DefaultCluster;
-    TMaybe<TLangVersion> LangVer;
     NYT::TNode Attributes = NYT::TNode::CreateMap();
     TVector<TFile> Files;
 

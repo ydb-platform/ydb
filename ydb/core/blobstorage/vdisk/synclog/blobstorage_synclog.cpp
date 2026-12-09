@@ -279,9 +279,6 @@ namespace NKikimr {
             void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
                 Y_UNUSED(ctx);
                 auto *msg = ev->Get();
-                if (msg->NewVDiskId.GroupGeneration <= SelfVDiskId.GroupGeneration) {
-                    return;
-                }
                 GenerationStartLsn = msg->GenerationStartLsn;
                 GInfo = msg->NewInfo;
                 Y_VERIFY_S(msg->NewVDiskId == msg->NewInfo->GetVDiskId(SlCtx->VCtx->ShortSelfVDisk),

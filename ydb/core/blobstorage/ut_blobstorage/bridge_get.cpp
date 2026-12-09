@@ -43,14 +43,7 @@ namespace {
     // one blob is in pile 0 only, as the node knowing pile 1 is disconnected writes it, while the reading node takes both
     // piles for synchronized ones; pile 1 answers first, and its lack of the blob must not be the answer
     void CheckAbsenceNeedsAllPiles(EAbsenceRead read) {
-        TEnvironmentSetup env{{
-            .NodeCount = 16,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-            .LocationGenerator = GetBridgedLocation,
-            .SelfManagementConfig = true,
-            .NumPiles = 2,
-            .AutomaticBootstrap = true,
-        }};
+        TEnvironmentSetup env{MakeLocalPileFirstSettings(false)};
         env.CreatePool();
         env.Sim(TDuration::Seconds(30));
         const ui32 groupId = env.GetGroups().front();

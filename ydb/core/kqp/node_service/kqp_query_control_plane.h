@@ -59,13 +59,13 @@ public:
     const std::shared_ptr<TQueryMemoryAccounting> MemoryAccounting;
 
     // The execution units and the external memory (M) of the tasks of a start request. The task and channel quota
-    // managers use their part of the external memory as their initial limit. The elastic memory (E) is what the tasks
+    // managers use their part of the external memory as their initial limit. The extended memory (X) is what the tasks
     // are expected to grow by - it's only the demand. What FreeTasks() does not return is returned when the query quota
     // manager dies
-    virtual NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory = 0) = 0;
-    // A part of what AllocateTasks() took, e.g. the execution unit, the initial memory limit and the elastic memory of
+    virtual NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 extendedMemory = 0) = 0;
+    // A part of what AllocateTasks() took, e.g. the execution unit, the initial memory limit and the extended memory of
     // a task whose compute actor terminated
-    virtual void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory = 0) = 0;
+    virtual void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 extendedMemory = 0) = 0;
     virtual const TIntrusivePtr<NRm::TTxState>& GetTx() const = 0;
 
     // Extra channel quota beyond the memory included in AllocateTasks().

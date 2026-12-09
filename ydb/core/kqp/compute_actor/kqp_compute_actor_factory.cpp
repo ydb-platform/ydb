@@ -66,7 +66,7 @@ public:
 
         MkqlLightProgramMemoryLimit.store(config.GetMkqlLightProgramMemoryLimit());
         MkqlHeavyProgramMemoryLimit.store(config.GetMkqlHeavyProgramMemoryLimit());
-        ElasticMemoryPercent.store(config.GetSpillingPercent());
+        ExtendedMemoryPercent.store(config.GetSpillingPercent());
         MinChannelBufferSize.store(config.GetMinChannelBufferSize());
         ChannelChunkSizeLimit.store(config.GetChannelChunkSizeLimit());
         MinMemAllocSize.store(config.GetMinMemAllocSize());
@@ -145,7 +145,7 @@ public:
         }
 
         runtimeSettings.TerminateHandler = [state=args.State, query=args.QueryQuotaManager, initialMemoryLimit=args.InitialMemoryLimit,
-                elasticMemory=args.ElasticMemory,
+                extendedMemory=args.ExtendedMemory,
                 txId=args.TxId, executerId=args.ExecuterId, taskId=args.Task->GetId()]
             (bool success, const NYql::TIssues& issues) {
                 YDB_LOG_DEBUG("Compute actor terminated",
@@ -156,7 +156,7 @@ public:
                     {"message", issues.ToOneLineString()});
                 if (query) {
                     // the task memory is freed by now, the task quota manager returns what it grew by when it dies
-                    query->FreeTasks(1, initialMemoryLimit, elasticMemory);
+                    query->FreeTasks(1, initialMemoryLimit, extendedMemory);
                 }
                 if (state) {
                     state->OnTaskFinished(txId, executerId, taskId, success);

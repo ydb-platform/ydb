@@ -163,8 +163,8 @@ public:
         }
     }
 
-    // the elastic memory is the demand for the compute scheduler, the resource manager has no use for it
-    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */) override {
+    // the extended memory is the demand for the compute scheduler, the resource manager has no use for it
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* extendedMemory */) override {
         auto result = Tx->ResourceManager->AllocateResources(*Tx, 0,
             NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits, .ExternalMemory = externalMemory});
         if (result) {
@@ -175,7 +175,7 @@ public:
         return result;
     }
 
-    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* elasticMemory */) override {
+    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 /* extendedMemory */) override {
         // uncounted before the release: never more than the tx holds
         const ui64 prevUnits = ExecutionUnits.fetch_sub(executionUnits);
         const ui64 prevExternal = ExternalMemory.fetch_sub(externalMemory);
@@ -278,12 +278,12 @@ public:
         if (allocatedMemory > externalMemory) {
             FreeQuota(allocatedMemory - externalMemory);
         }
-        FreeTasks(ExecutionUnits.load(), externalMemory, ElasticMemory.load());
+        FreeTasks(ExecutionUnits.load(), externalMemory, ExtendedMemory.load());
 
         delete MaxAllocationBacktrace.load();
     }
 
-    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory) override {
+    NRm::TKqpRMAllocateResult AllocateTasks(ui64 executionUnits, ui64 externalMemory, ui64 extendedMemory) override {
         // the execution units first, then the memory
         auto result = Tx->ResourceManager->AllocateResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
         if (!result) {
@@ -302,24 +302,24 @@ public:
 
         ExecutionUnits.fetch_add(executionUnits);
         ExternalMemory.fetch_add(externalMemory);
-        ElasticMemory.fetch_add(elasticMemory);
+        ExtendedMemory.fetch_add(extendedMemory);
         Allocated(externalMemory);
         PublishDemand();
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
     }
 
-    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory) override {
+    void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 extendedMemory) override {
         // uncounted before the release: never more than the tx holds
         const ui64 prevUnits = ExecutionUnits.fetch_sub(executionUnits);
         const ui64 prevExternal = ExternalMemory.fetch_sub(externalMemory);
-        const ui64 prevElastic = ElasticMemory.fetch_sub(elasticMemory);
+        const ui64 prevExtended = ExtendedMemory.fetch_sub(extendedMemory);
         const ui64 prevAllocated = AllocatedMemory.fetch_sub(externalMemory);
-        Y_DEBUG_ABORT_UNLESS(prevUnits >= executionUnits && prevExternal >= externalMemory && prevElastic >= elasticMemory
+        Y_DEBUG_ABORT_UNLESS(prevUnits >= executionUnits && prevExternal >= externalMemory && prevExtended >= extendedMemory
             && prevAllocated >= externalMemory,
             "TxId: %" PRIu64 ", freeing %" PRIu64 " execution units of %" PRIu64 ", %" PRIu64 " bytes of external memory of %" PRIu64
-            ", %" PRIu64 " bytes of elastic memory of %" PRIu64,
-            Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
+            ", %" PRIu64 " bytes of extended memory of %" PRIu64,
+            Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, extendedMemory, prevExtended);
 
         DecreaseUsage(externalMemory);
         PublishDemand();
@@ -413,7 +413,7 @@ public:
         const ui64 externalMemory = ExternalMemory.load();
         const ui64 allocatedMemory = AllocatedMemory.load();
         res << ", tx initially granted memory: " << HumanReadableSize(externalMemory, SF_BYTES)
-            << ", tx expected elastic memory: " << HumanReadableSize(ElasticMemory.load(), SF_BYTES)
+            << ", tx expected extended memory: " << HumanReadableSize(ExtendedMemory.load(), SF_BYTES)
             << ", tx total memory allocations: " << HumanReadableSize(allocatedMemory > externalMemory ? allocatedMemory - externalMemory : 0, SF_BYTES)
             << ", tx largest successful memory allocation: " << HumanReadableSize(MaxAllocationSize.load(), SF_BYTES)
             << ", tx last failed memory allocation: " << HumanReadableSize(FailedAllocationSize.load(), SF_BYTES)
@@ -442,7 +442,7 @@ private:
         if (Memory) {
             // Serialize read + publish: a delayed publisher must not overwrite a newer value.
             std::lock_guard lock(PublishDemandMutex);
-            const ui64 expected = ExternalMemory.load() + ElasticMemory.load() + ExtraDemand.load();
+            const ui64 expected = ExternalMemory.load() + ExtendedMemory.load() + ExtraDemand.load();
             Memory->SetDemand(Max(AllocatedMemory.load(), expected));
         }
     }
@@ -509,7 +509,7 @@ private:
     // not returned yet
     std::atomic<ui64> ExecutionUnits = 0;
     std::atomic<ui64> ExternalMemory = 0;
-    std::atomic<ui64> ElasticMemory = 0;
+    std::atomic<ui64> ExtendedMemory = 0;
     std::atomic<ui64> ExtraDemand = 0;
     std::mutex PublishDemandMutex;
     // Memory + ExternalMemory
@@ -841,25 +841,25 @@ public:
         const ui64 heavyLimit = CaFactory_ ? CaFactory_->MkqlHeavyProgramMemoryLimit.load() : 0;
         const ui32 tasksCount = msg.GetTasks().size();
 
-        // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by
+        // The initial memory (M) of a task is the limit it's started with, the extended one (X) - what it's expected to grow by
         struct TTaskMemory {
             ui64 Initial = 0;
-            ui64 Elastic = 0;
+            ui64 Extended = 0;
         };
         auto taskMemoryOf = [this, lightLimit, heavyLimit](const NYql::NDqProto::TDqTask& dqTask) {
             const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
             return TTaskMemory{
                 .Initial = initialLimit,
-                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
+                .Extended = EstimateTaskExtendedMemory(dqTask, initialLimit, lightLimit, heavyLimit),
             };
         };
 
         ui64 externalMemory = 0;
-        ui64 elasticMemory = 0;
+        ui64 extendedMemory = 0;
         for (const auto& dqTask: msg.GetTasks()) {
             const auto taskMemory = taskMemoryOf(dqTask);
             externalMemory += taskMemory.Initial;
-            elasticMemory += taskMemory.Elastic;
+            extendedMemory += taskMemory.Extended;
         }
         const ui64 initialChannelMemory = (!QueryQuotaManager && EnableChannelMemoryTracking) ? tasksCount * lightLimit : 0;
 
@@ -871,7 +871,7 @@ public:
             addQueryEvent->DatabaseId = databaseId;
             addQueryEvent->PoolId = poolId;
             addQueryEvent->QueryId = txId;
-            addQueryEvent->InitialMemoryDemand = externalMemory + elasticMemory + initialChannelMemory;
+            addQueryEvent->InitialMemoryDemand = externalMemory + extendedMemory + initialChannelMemory;
             Send(schedulerServiceId, addQueryEvent.Release(), 0, txId);
 
             query = (co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(txId))->Get()->Query;
@@ -938,7 +938,7 @@ public:
                 // the pool limits the memory in the scheduler, not in the resource manager
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, /* memoryPoolPercent */ 100.0, msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()),
-                    NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ElasticMemoryPercent),
+                    NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ExtendedMemoryPercent),
                     CaFactory_->EnableTaskAwareMemoryAvailability.load());
             } else {
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
@@ -949,7 +949,7 @@ public:
 
         // the tasks and the channels start with their part of it; a task returns its part when its compute actor
         // terminates, the rest is returned when the query quota manager dies
-        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, elasticMemory);
+        auto rmResult = QueryQuotaManager->AllocateTasks(tasksCount, externalMemory, extendedMemory);
 
         if (!rmResult) {
             ReplyError(msg, rmResult.GetStatus(), ev->Cookie, rmResult.GetFailReason());
@@ -1018,7 +1018,7 @@ public:
                 .State = State_, // pass state to later inform when task is finished
                 .QueryQuotaManager = QueryQuotaManager,
                 .InitialMemoryLimit = initialMemoryLimit,
-                .ElasticMemory = taskMemory.Elastic,
+                .ExtendedMemory = taskMemory.Extended,
                 .Database = msg.GetDatabase(),
                 .Query = query,
                 .UseBatchPool = msg.GetUseBatchPool(),

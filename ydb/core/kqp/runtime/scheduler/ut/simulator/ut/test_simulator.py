@@ -189,7 +189,7 @@ class TestSimulator(unittest.TestCase):
             ("avail 1", "96"), ("avail 2", "204"),
             ("state", r"ok p0:\d+:745:500 p1:\d+:255:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
             # When p1 demands 600, active pools split 500 / 500 while idle p2..p4 stay at 0
-            # (query 2 availability is capped by root elastic budget: 800 - 500 = 300)
+            # (query 2 availability is capped by root extended budget: 800 - 500 = 300)
             ("demand 2 600", "ok"), ("update", "ok"),
             ("avail 1", "-100"), ("avail 2", "300"),
             ("state", r"ok p0:\d+:500:500 p1:\d+:500:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
@@ -253,7 +253,7 @@ class TestSimulator(unittest.TestCase):
                 ("pool second 400", "ok"),
                 ("query 1 first invalid", "error .*"),
                 ("query 1 second 100", "ok"),
-                ("query 2 second 101", "error .*Elastic percent must be between 0 and 100.*"),
+                ("query 2 second 101", "error .*Extended percent must be between 0 and 100.*"),
                 ("query 2 first 100", "ok"),
                 ("at -1", "error .*Timestamp must be nonnegative.*"),
                 ("at 10", "ok"),

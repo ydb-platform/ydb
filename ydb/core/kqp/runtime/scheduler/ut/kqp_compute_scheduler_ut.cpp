@@ -3465,20 +3465,20 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
     }
 
-    Y_UNIT_TEST(OptionalMemoryStopsAtElasticPart) {
+    Y_UNIT_TEST(OptionalMemoryStopsAtExtendedPart) {
         /*
             Scenario:
-            - The elastic part is 80% of the pool fair-share and of the total limit
+            - The extended part is 80% of the pool fair-share and of the total limit
             - The optional memory is refused past it, the mandatory one is not
-            - The availability is the rest of the nearest elastic part, negative past it
+            - The availability is the rest of the nearest extended part, negative past it
         */
         auto scheduler = MakeScheduler(1'000);
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 500});
         auto query = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
         scheduler->UpdateFairShare();
 
-        TSchedulableMemory poolMemory(query, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""), /* elasticMemoryPercent */ 80);
+        TSchedulableMemory poolMemory(query, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""), /* extendedMemoryPercent */ 80);
 
         UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->MemoryFairShare, 500);
 
@@ -3804,7 +3804,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             UNIT_ASSERT(scheduler->GetReadQuery("db1", poolId));
         }
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1, /* extendedMemoryPercent */ 80);
         memory1.SetDemand(10);
         scheduler->UpdateFairShare();
 
@@ -3891,7 +3891,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->GetReadQuery("db2", "p_db2"));
 
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1, /* extendedMemoryPercent */ 80);
         memory1.SetDemand(10);
         scheduler->UpdateFairShare();
 

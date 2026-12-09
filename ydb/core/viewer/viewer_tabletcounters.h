@@ -11,6 +11,23 @@ namespace NKikimr::NViewer {
 
 using namespace NActors;
 
+inline THolder<TEvTablet::TEvGetCountersResponse> AggregateTabletCounters(
+        TMap<TTabletId, THolder<TEvTablet::TEvGetCountersResponse>>& responses) {
+    auto result = AggregateWhiteboardResponses(responses);
+    bool allKnown = !responses.empty();
+    bool hasWrites = false;
+    for (const auto& [_, response] : responses) {
+        allKnown &= response->Record.HasHasImmediateWrites();
+        hasWrites |= response->Record.GetHasImmediateWrites();
+    }
+    // True dominates unknown; false requires an explicit false from every tablet.
+    result->Record.ClearHasImmediateWrites();
+    if (hasWrites || allKnown) {
+        result->Record.SetHasImmediateWrites(hasWrites);
+    }
+    return result;
+}
+
 class TJsonTabletCounters : public TActorBootstrapped<TJsonTabletCounters> {
     static const bool WithRetry = false;
     using TBase = TActorBootstrapped<TJsonTabletCounters>;
@@ -69,7 +86,9 @@ public:
             if (tabletId != 0) {
                 Tablets.emplace_back(tabletId);
                 TActorId PipeClient = ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, tabletId, GetPipeClientConfig()));
-                NTabletPipe::SendData(ctx, PipeClient, new TEvTablet::TEvGetCounters(), tabletId);
+                auto request = MakeHolder<TEvTablet::TEvGetCounters>();
+                request->Record.SetIncludeImmediateWrites(true);
+                NTabletPipe::SendData(ctx, PipeClient, request.Release(), tabletId);
                 PipeClients.emplace_back(PipeClient);
                 Become(&TThis::StateRequestedGetCounters, ctx, TDuration::MilliSeconds(Timeout), new TEvents::TEvWakeup());
             }
@@ -126,7 +145,9 @@ public:
         }
         for (auto tabletId : Tablets) {
             TActorId PipeClient = ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, tabletId, GetPipeClientConfig()));
-            NTabletPipe::SendData(ctx, PipeClient, new TEvTablet::TEvGetCounters(), tabletId);
+            auto request = MakeHolder<TEvTablet::TEvGetCounters>();
+            request->Record.SetIncludeImmediateWrites(true);
+            NTabletPipe::SendData(ctx, PipeClient, request.Release(), tabletId);
             PipeClients.emplace_back(PipeClient);
         }
         if (Tablets.empty()) {
@@ -146,7 +167,7 @@ public:
         TStringStream json;
         if (!Results.empty()) {
             if (Aggregate) {
-                THolder<TEvTablet::TEvGetCountersResponse> response = AggregateWhiteboardResponses(Results);
+                THolder<TEvTablet::TEvGetCountersResponse> response = AggregateTabletCounters(Results);
                 TProtoToJson::ProtoToJson(json, response->Record, JsonSettings);
             } else {
                 json << '{';
@@ -176,7 +197,10 @@ public:
             .Method = "get",
             .Tag = "viewer",
             .Summary = "Tablet counters info",
-            .Description = "Returns information about tablet counters",
+            .Description = "Returns tablet counters and on-demand DataShard HasImmediateWrites status. "
+                "With aggregation, true means at least one tablet reports an active immediate write; "
+                "false requires an explicit false from every tablet. Otherwise the field is omitted. "
+                "This status does not confirm write fencing, commit completion or CDC delivery.",
         });
         yaml.AddParameter({
             .Name = "path",

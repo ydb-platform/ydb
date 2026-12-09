@@ -350,16 +350,26 @@ public:
     }
 
     void FindClustersImpl(ui32 clusterCount, std::function<TStringBuf(ui32)> getCentroid,
-        const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) {
+        const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio,
+        bool preferLastOnTie = true, bool* foundTie = nullptr)
+    {
         clusters.clear();
         if (!IsExpectedFormat(embedding)) {
             return;
         }
         for (ui32 i = 0; i < clusterCount; i++) {
             auto cl = std::make_pair(i, (double)TMetric::Distance(getCentroid(i), embedding));
-            auto it = std::lower_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
+            const auto less = [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
-            });
+            };
+            // Stable-26-3-1 prefers the last cluster on ties. TTL also
+            // follows the first-on-tie assignments made by newer releases.
+            const auto it = preferLastOnTie
+                ? std::lower_bound(clusters.begin(), clusters.end(), cl, less)
+                : std::upper_bound(clusters.begin(), clusters.end(), cl, less);
+            if (foundTie && !*foundTie && it != clusters.begin() && !less(*(it - 1), cl)) {
+                *foundTie = true;
+            }
             if (clusters.size() < n) {
                 clusters.insert(it, cl);
             } else if (it != clusters.end()) {
@@ -386,8 +396,11 @@ public:
         FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n); }, embedding, clusters, n, skipRatio);
     }
 
-    void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
-        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n).AsBuf(); }, embedding, clusters, n, skipRatio);
+    void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters,
+        size_t n, double skipRatio, bool preferLastOnTie, bool* foundTie) override
+    {
+        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n).AsBuf(); },
+            embedding, clusters, n, skipRatio, preferLastOnTie, foundTie);
     }
 
     std::optional<ui32> FindCluster(const TStringBuf embedding) override {
@@ -1187,27 +1200,35 @@ void FilterOverlapRows(TVector<TSerializedCellVec>& rows, size_t distancePos, ui
     }
 }
 
-void FilterOverlapRows(TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>& rowClusters, ui32 overlapClusters, double overlapRatio) {
+bool FilterOverlapRows(TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>& rowClusters, ui32 overlapClusters, double overlapRatio,
+    bool keepTies)
+{
     if (rowClusters.size() <= 1) {
-        return;
+        return false;
     }
     std::sort(rowClusters.begin(), rowClusters.end(),
         [&](const std::pair<NTableIndex::NKMeans::TClusterId, double>& a,
             const std::pair<NTableIndex::NKMeans::TClusterId, double>& b) {
             return a.second < b.second;
         });
-    if (rowClusters.size() > overlapClusters) {
-        rowClusters.resize(overlapClusters);
-    }
+    size_t limit = std::min<size_t>(rowClusters.size(), overlapClusters);
     if (overlapRatio > 0) {
         double thresh = (rowClusters[0].second < 0 ? rowClusters[0].second/overlapRatio : rowClusters[0].second*overlapRatio);
-        for (size_t i = 1; i < rowClusters.size(); i++) {
+        for (size_t i = 1; i < limit; i++) {
             if (rowClusters[i].second > thresh) {
-                rowClusters.resize(i);
+                limit = i;
                 break;
             }
         }
     }
+    size_t keep = limit;
+    if (keepTies && limit) {
+        while (keep < rowClusters.size() && rowClusters[keep].second == rowClusters[limit - 1].second) {
+            ++keep;
+        }
+    }
+    rowClusters.resize(keep);
+    return keep != limit;
 }
 
 }

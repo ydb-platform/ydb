@@ -49,6 +49,9 @@ struct TVectorResolveSettings {
     ui32 OverlapClusters = 1;
     double OverlapRatio = 0;
 
+    // TTL needs the posting parents selected by both current and legacy tie rules.
+    bool IncludeLegacyTies = false;
+
     // Optional snapshot for level table reads. The prefix table is always read
     // from its latest version, so newly inserted prefixes become visible
     // immediately.
@@ -61,8 +64,8 @@ struct TVectorResolveSettings {
 
 // A batch of vectors to resolve. Vectors[i] corresponds to Prefixes[i]; for a
 // non-prefixed index Prefixes may be empty. An empty vector (or a NULL one,
-// which the caller should pass as an empty string) produces an empty cluster
-// list in the response.
+// which the caller should pass as an empty string) has no centroid assignment.
+// With NoNewPrefixes it can still resolve to an existing direct posting parent.
 struct TEvVectorResolveRequest : public NActors::TEventLocal<TEvVectorResolveRequest, EvVectorResolveRequest> {
     ui64 RequestId = 0;
 

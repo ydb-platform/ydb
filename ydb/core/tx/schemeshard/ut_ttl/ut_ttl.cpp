@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/fulltext.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
@@ -866,10 +867,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
         UNIT_ASSERT(CountRows(runtime, levelPath) > 0);
     }
 
-    // A row with a NULL embedding is omitted from the vector index.
-    // A distributed erase transaction has 0 dependencies and 0 dependents in that case.
-    // Check that this case works correctly on datashard.
-    Y_UNIT_TEST(ConditionalEraseRemovesRowWithNullEmbedding) {
+    void RunConditionalEraseWithEmptyEmbeddings(bool prefixed) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableVectorIndexTtl(true)
@@ -884,6 +882,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
             Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "embedding" Type: "String" }
             Columns { Name: "modified_at" Type: "Timestamp" }
+            Columns { Name: "prefix" Type: "Uint32" }
             KeyColumnNames: ["key"]
             TTLSettings {
               Enabled {
@@ -900,25 +899,52 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
         const auto tablePathId = GetTablePathId(runtime, "/MyRoot/vectors");
         WaitForCondEraseBatch(runtime, tablePathId, TDuration::Minutes(1));
 
-        TVector<TCell> cells;
-        cells.push_back(TCell::Make(0u));
-        cells.emplace_back(); // NULL embedding
-        cells.push_back(TCell::Make((now - TDuration::Hours(2)).MicroSeconds()));
+        constexpr ui32 prefix = 7;
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+        const ui32 rowCount = prefixed ? 2 : 1;
+        TVector<TCell> cells{TCell::Make(0u), TCell(), TCell::Make(expiredAt), TCell::Make(prefix)};
+        if (prefixed) {
+            cells.insert(cells.end(), {TCell::Make(1u), TCell("", 0), TCell::Make(expiredAt), TCell::Make(prefix)});
+        }
         WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
             NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
-            {1, 2, 3}, TSerializedCellMatrix(cells, 1, 3), true);
+            {1, 2, 3, 4}, TSerializedCellMatrix(cells, rowCount, 4), true);
 
         const TString postingPath = "/MyRoot/vectors/idx/indexImplPostingTable";
-        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", "idx", {"embedding"});
+        const auto indexColumns = prefixed ? TVector<TString>{"prefix", "embedding"} : TVector<TString>{"embedding"};
+        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", "idx", indexColumns);
         env.TestWaitNotification(runtime, txId);
 
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), rowCount);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+
+        if (prefixed) {
+            // SQL writes can use an existing direct posting parent for either embedding.
+            const auto parent = NTableIndex::NKMeans::SetPostingParentFlag(42);
+            const TVector<TCell> prefixCells{TCell::Make(prefix), TCell::Make(parent)};
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors/idx/indexImplPrefixTable", 0,
+                NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                {1, 2}, TSerializedCellMatrix(prefixCells, 1, 2), true);
+
+            const TVector<TCell> postingCells{TCell::Make(parent), TCell::Make(0u), TCell::Make(parent), TCell::Make(1u)};
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, postingPath, 0,
+                NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                {1, 2}, TSerializedCellMatrix(postingCells, rowCount, 2), true);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rowCount);
+        }
 
         WaitForCondEraseBatch(runtime, tablePathId, TDuration::Minutes(16));
 
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 0);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesRowWithNullEmbedding) {
+        RunConditionalEraseWithEmptyEmbeddings(false);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesDirectPrefixPostingsWithEmptyEmbeddings) {
+        RunConditionalEraseWithEmptyEmbeddings(true);
     }
 
     Y_UNIT_TEST(ConditionalEraseRemovesPrefixedVectorIndexPostings) {

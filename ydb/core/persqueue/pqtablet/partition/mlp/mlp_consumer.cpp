@@ -233,20 +233,12 @@ TString TConsumerActor::BuildLogPrefix() const {
 }
 
 void TConsumerActor::Queue(TEvPQ::TEvMLPReadRequest::TPtr& ev) {
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Queue TEvPQ::TEvMLPReadRequest",
         {"logPrefix", NPQ_LOG_PREFIX},
         {"ev", ev->Get()->Record.ShortDebugString()});
-    ReadRequestsQueue.push_back(std::move(ev));
-=======
-    LOG_D(
-        "Queue TEvPQ::TEvMLPReadRequest",
-        {"ev", ev->Get()->Record.ShortDebugString()}
-    );
     ReadRequestsQueue.push_back({
         .Ev = std::move(ev),
     });
->>>>>>> 44074852609 (track ReceiveMessage WaitDuration (#62363))
 }
 
 void TConsumerActor::Queue(TEvPQ::TEvMLPCommitRequest::TPtr& ev) {
@@ -873,17 +865,10 @@ void TConsumerActor::ProcessEventQueue() {
             YDB_LOG_DEBUG("Reply empty result",
                 {"logPrefix", NPQ_LOG_PREFIX},
                 {"sender", ev->Sender},
-<<<<<<< HEAD
                 {"cookie", ev->Cookie});
-            Send(ev->Sender, new TEvPQ::TEvMLPReadResponse(), 0, ev->Cookie);
-=======
-                            {"cookie",
-                ev->Cookie}
-            );
             auto response = std::make_unique<TEvPQ::TEvMLPReadResponse>();
             response->Record.SetWaitDurationMs(waitDuration.MilliSeconds());
             Send(ev->Sender, response.release(), 0, ev->Cookie);
->>>>>>> 44074852609 (track ReceiveMessage WaitDuration (#62363))
             continue;
         } else if (messages.empty()) {
             request.WaitForMessagesStartedAt = Min(request.WaitForMessagesStartedAt, now);

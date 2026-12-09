@@ -1,115 +1,77 @@
-name: Run and debug tests
-
 on:
   workflow_dispatch:
-    inputs:
-      test_targets:
-        description: 'Paths to tests (e.g., "ydb/tests/olap/" or "ydb/tests/olap/, ydb/tests/functional/")'
-        required: false
-        type: string
-        default: 'ydb/tests/olap/'
-      build_preset:
-        description: 'Build preset types (comma-separated: "relwithdebinfo, release-asan" or single: "relwithdebinfo")'
-        required: false
-        type: string
-        default: 'relwithdebinfo, release-asan'
-      branches:
-        description: 'Branches to test (comma-separated: "main, stable-25-3" or JSON array: ["main", "stable-25-3"], empty = use branches_config_path)'
-        required: false
-        type: string
-        default: ''
-      use_branches_config:
-        description: 'If true, use branches from .github/config/stable_tests_branches.json'
-        required: false
-        type: boolean
-        default: false
-
+name: Analytics checkout retry smoke (temporary)
+permissions:
+  contents: read
 jobs:
-  prepare:
+  smoke:
     runs-on: ubuntu-latest
-    outputs:
-      branches_json: ${{ steps.format-branches.outputs.branches_json }}
-      build_preset_array: ${{ steps.format-build-preset.outputs.build_preset_array }}
-    steps:
-      - name: Format branches
-        id: format-branches
-        run: |
-          if [ -z "${{ inputs.branches }}" ]; then
-            # Empty - will use branches_config_path or default
-            echo "branches_json=" >> $GITHUB_OUTPUT
-          elif [[ "${{ inputs.branches }}" == \[* ]]; then
-            # Already JSON array
-            echo "branches_json=${{ inputs.branches }}" >> $GITHUB_OUTPUT
-          else
-            # Comma-separated format: "main, stable-25-3" -> ["main", "stable-25-3"]
-            IFS=',' read -ra BRANCHES <<< "${{ inputs.branches }}"
-            JSON_BRANCHES="["
-            FIRST=true
-            for branch in "${BRANCHES[@]}"; do
-              branch=$(echo "$branch" | xargs)  # trim whitespace
-              if [ -n "$branch" ]; then
-                if [ "$FIRST" = true ]; then
-                  FIRST=false
-                else
-                  JSON_BRANCHES+=", "
-                fi
-                JSON_BRANCHES+="\"$branch\""
-              fi
-            done
-            JSON_BRANCHES+="]"
-            echo "branches_json=$JSON_BRANCHES" >> $GITHUB_OUTPUT
-            echo "Converted '${{ inputs.branches }}' to $JSON_BRANCHES"
-          fi
-
-      - name: Format build presets
-        id: format-build-preset
-        run: |
-          BUILD_PRESET_INPUT="${{ inputs.build_preset }}"
-          if [ -z "$BUILD_PRESET_INPUT" ]; then
-            BUILD_PRESET_INPUT="relwithdebinfo"
-          fi
-          
-          # Check if already JSON array
-          if [[ "$BUILD_PRESET_INPUT" == \[* ]]; then
-            echo "build_preset_array=$BUILD_PRESET_INPUT" >> $GITHUB_OUTPUT
-          else
-            # Comma-separated format: "relwithdebinfo, release-asan" -> ["relwithdebinfo", "release-asan"]
-            IFS=',' read -ra PRESETS <<< "$BUILD_PRESET_INPUT"
-            JSON_PRESETS="["
-            FIRST=true
-            for preset in "${PRESETS[@]}"; do
-              preset=$(echo "$preset" | xargs)  # trim whitespace
-              if [ -n "$preset" ]; then
-                if [ "$FIRST" = true ]; then
-                  FIRST=false
-                else
-                  JSON_PRESETS+=", "
-                fi
-                JSON_PRESETS+="\"$preset\""
-              fi
-            done
-            JSON_PRESETS+="]"
-            echo "build_preset_array=$JSON_PRESETS" >> $GITHUB_OUTPUT
-            echo "Converted '$BUILD_PRESET_INPUT' to $JSON_PRESETS"
-          fi
-
-  main:
-    name: Run and debug tests
-    needs: prepare
-    uses: ./.github/workflows/run_tests.yml
-    secrets: inherit
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
-        build_preset: ${{ fromJson(needs.prepare.outputs.build_preset_array) }}
-    with:
-      test_targets: ${{ inputs.test_targets }}
-      test_size: small,medium
-      build_preset: ${{ matrix.build_preset }}
-      branches: ${{ needs.prepare.outputs.branches_json || '' }}
-      branches_config_path: ${{ inputs.use_branches_config && '.github/config/stable_tests_branches.json' || '' }}
-
-  collect_combined_summary:
-    needs: main
-    if: always()
-    uses: ./.github/workflows/collect_combined_summary.yml
+        case:
+        - success
+        - error
+        - timeout
+    env:
+      GH_PROXY_USED: 'true'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: url.http://127.0.0.1:1/.insteadOf
+      GIT_CONFIG_VALUE_0: https://github.com/
+    steps:
+    - name: Checkout
+      id: checkout
+      continue-on-error: "${{ vars.GH_PROXY_URL != '' }}"
+      timeout-minutes: 1
+      run: |-
+        case "$CASE" in
+          success) exit 0 ;;
+          error) exit 1 ;;
+          timeout) sleep 120 ;;
+        esac
+      env:
+        CASE: "${{ matrix.case }}"
+    - name: Switch checkout route
+      id: switch_checkout_route
+      if: "${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL
+        != '' }}"
+      env:
+        GH_PROXY_URL: "${{ vars.GH_PROXY_URL }}"
+      run: |
+        if [[ "${GH_PROXY_USED:-}" == true ]]; then
+          echo "Retrying checkout directly from GitHub"
+          echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
+        else
+          echo "Retrying checkout through the GitHub proxy"
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+            echo "GIT_CONFIG_VALUE_0=https://github.com/"
+          } >> "$GITHUB_ENV"
+        fi
+    - name: Retry checkout
+      if: steps.switch_checkout_route.outcome == 'success'
+      timeout-minutes: 5
+      uses: actions/checkout@v5
+      env:
+        GIT_TRACE: '1'
+      with:
+        ref: 95832e7ab7c7aa21be4677c27b02dd2eb6e33d6e
+        sparse-checkout: ".github"
+        persist-credentials: false
+      id: fallback
+    - name: Verify checkout outcome
+      env:
+        CASE: "${{ matrix.case }}"
+        FIRST: "${{ steps.checkout.outcome }}"
+        FALLBACK: "${{ steps.fallback.outcome }}"
+        EXPECTED_SHA: 95832e7ab7c7aa21be4677c27b02dd2eb6e33d6e
+      run: |-
+        if [[ "$CASE" == success ]]; then
+          test "$FIRST/$FALLBACK" = success/skipped
+        else
+          test "$FIRST/$FALLBACK" = failure/success
+          test "$GIT_CONFIG_COUNT" = 0
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        fi

@@ -8,6 +8,7 @@
 #include "viewer_tabletinfo.h"
 #include "wb_aggregate.h"
 #include "wb_merge.h"
+#include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/memory_stats.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
@@ -509,7 +510,8 @@ public:
         auto& result(NavigateKeySetResult[path]);
         if (result.Set(std::move(ev))) {
             if (result.IsOk()) {
-                auto domainInfo = result.Get()->Request->ResultSet.begin()->DomainInfo;
+                const auto& entry = result.Get()->Request->ResultSet.front();
+                const auto& domainInfo = entry.DomainInfo;
                 TTabletId hiveId = domainInfo->Params.GetHive();
                 // a subdomain without its own schemeshard is described by the schemeshard that owns its path
                 TTabletId schemeShardId = domainInfo->ExtractSchemeShard();
@@ -544,6 +546,11 @@ public:
                 if (id == RootId) {
                     tenant.SetState(Ydb::Cms::GetDatabaseStatusResult::RUNNING);
                     tenant.SetType(NKikimrViewer::Domain);
+                    if (!GroupsResponse && NeedRootStaticGroupMode(entry)) {
+                        auto request = std::make_unique<NSysView::TEvSysView::TEvGetGroupsRequest>();
+                        request->Record.MutableTo()->SetGroupId(TGroupID(EGroupConfigurationType::Dynamic, 0, 0).GetRaw());
+                        GroupsResponse = MakeRequestToTablet<NSysView::TEvSysView::TEvGetGroupsResponse>(GetBSControllerId(), request.release());
+                    }
                 } else {
                     TenantStatusResponses[path] = MakeRequestConsoleGetTenantStatus(path);
                     if (tenant.GetType() == NKikimrViewer::UnknownTenantType) {
@@ -826,6 +833,33 @@ public:
         }
     }
 
+    bool NeedRootStaticGroupMode(const NSchemeCache::TSchemeCacheNavigate::TEntry& root) const {
+        return AppData()->BridgeModeEnabled && root.DomainDescription && root.DomainDescription->Description.GetStoragePools().empty();
+    }
+
+    std::optional<bool> GetStaticGroupBridgeMode() const {
+        if (!GroupsResponse || !GroupsResponse->IsOk()) {
+            return std::nullopt;
+        }
+        THashMap<TGroupId, bool> logicalGroups;
+        for (const auto& entry : GroupsResponse->Get()->Record.GetEntries()) {
+            const auto groupId = entry.GetKey().GetGroupId();
+            if (TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Static) {
+                const auto& info = entry.GetInfo();
+                auto& bridged = logicalGroups[info.HasProxyGroupId() ? info.GetProxyGroupId() : groupId];
+                bridged = bridged || info.HasBridgePileId() || info.HasProxyGroupId();
+            }
+        }
+        std::optional<bool> mode;
+        for (const auto& [_, bridged] : logicalGroups) {
+            if (mode && *mode != bridged) {
+                return std::nullopt;
+            }
+            mode = bridged;
+        }
+        return mode;
+    }
+
     THashMap<TPathId, TBridgeDatabaseStats> GetBridgeDatabaseStats() const {
         THashMap<TPathId, TBridgeDatabaseStats> stats;
         if (!BridgeStorageResponse || !BridgeStorageResponse->IsOk()) {
@@ -1045,9 +1079,10 @@ public:
                     if (stats.Mode != NKikimrBridge::ORDINARY) {
                         FillBridgeSync(stats.Groups, *tenant.MutableBridgeSync());
                     }
-                } else if (id == RootId && AppData()->BridgeModeEnabled && entry.DomainDescription &&
-                        entry.DomainDescription->Description.GetStoragePools().empty()) {
-                    tenant.SetBridgeMode(true);
+                } else if (id == RootId && NeedRootStaticGroupMode(entry)) {
+                    if (const auto mode = GetStaticGroupBridgeMode()) {
+                        tenant.SetBridgeMode(*mode);
+                    }
                 }
                 tenant.SetCreateTime(TInstant::MicroSeconds(entry.CreateStep).MilliSeconds());
                 if (entry.SecurityObject) {

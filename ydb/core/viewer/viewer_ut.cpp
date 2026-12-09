@@ -1766,6 +1766,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         ui32 bridgeRequests = 0;
         ui32 groupResponses = 0;
         ui32 poolResponses = 0;
+        NKikimrSysView::TEvGetGroupsResponse rootGroups;
         bool sharedPoolBridged = true;
         auto mode = testCase == EBridgeStorageScopeCase::SharedMixed ? NKikimrBridge::MIXED : NKikimrBridge::BRIDGED;
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -1826,6 +1827,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetGroupsResponse &&
                     (actors.contains(ev->GetRecipientRewrite()) || isViewerReply(ev))) {
                 ++groupResponses;
+                if (testCase == EBridgeStorageScopeCase::EmptyPools) {
+                    ev->Get<NSysView::TEvSysView::TEvGetGroupsResponse>()->Record.CopyFrom(rootGroups);
+                }
             }
             if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetStoragePoolsResponse &&
                     (actors.contains(ev->GetRecipientRewrite()) || isViewerReply(ev))) {
@@ -2081,12 +2085,40 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
         }
         if (testCase == EBridgeStorageScopeCase::EmptyPools) {
-            for (bool general : {false, true}) {
-                const auto rootTenant = getTenant(general, "/Root");
-                UNIT_ASSERT(rootTenant["BridgeMode"].GetBoolean());
-                UNIT_ASSERT(!rootTenant.Has("BridgeSyncStatus"));
-                UNIT_ASSERT(!rootTenant.Has("BridgeSync"));
-            }
+            const auto checkRootMode = [&](std::optional<bool> expected) {
+                for (bool general : {false, true}) {
+                    const auto rootTenant = getTenant(general, "/Root");
+                    UNIT_ASSERT_VALUES_EQUAL(rootTenant.Has("BridgeMode"), expected.has_value());
+                    if (expected) {
+                        UNIT_ASSERT_VALUES_EQUAL(rootTenant["BridgeMode"].GetBoolean(), *expected);
+                    }
+                    UNIT_ASSERT(!rootTenant.Has("BridgeSyncStatus"));
+                    UNIT_ASSERT(!rootTenant.Has("BridgeSync"));
+                }
+            };
+            const auto addGroup = [&](ui32 id) {
+                auto* group = rootGroups.AddEntries();
+                group->MutableKey()->SetGroupId(id);
+                return group->MutableInfo();
+            };
+            checkRootMode(std::nullopt);
+            auto* rootGroup = addGroup(0);
+            checkRootMode(false);
+            NBridge::GetInlinePileId().CopyToProto(rootGroup, &NKikimrSysView::TGroupInfo::SetBridgePileId);
+            checkRootMode(true);
+            rootGroup->ClearBridgePileId();
+            checkRootMode(false);
+
+            auto* part = addGroup(1);
+            part->SetProxyGroupId(0);
+            TBridgePileId::FromPileIndex(1).CopyToProto(part, &NKikimrSysView::TGroupInfo::SetBridgePileId);
+            checkRootMode(true);
+            addGroup(2);
+            checkRootMode(std::nullopt);
+            rootGroups.MutableEntries()->RemoveLast();
+            addGroup(TGroupID(EGroupConfigurationType::Dynamic, 1, 0).GetRaw());
+            const auto withStorage = getJson("/viewer/tenantinfo?database=/Root&storage=true&direct=true&use_cache=false");
+            UNIT_ASSERT(withStorage["TenantInfo"][0]["BridgeMode"].GetBoolean());
         }
         if (shared && !unavailable) {
             const auto general = getTenant(true);

@@ -264,15 +264,6 @@ public:
             return true;
         };
 
-        auto cancelIfRefused = [&]() {
-            if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
-                return;
-            }
-
-            operationInfo.MarkAsCancelled(TString(record.GetReason()));
-            Self->PersistSetColumnConstraintCancellation(db, operationInfo);
-        };
-
         switch (operationInfo.OperationState) {
             case TSetColumnConstraintOperationInfo::EOperationState::Locking: {
                 Y_ENSURE(txId == operationInfo.LockTxId);
@@ -287,10 +278,14 @@ public:
                     operationInfo.LockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else {
+                } else if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                     operationInfo.LockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintLockNullWritesTxStatus(db, operationInfo);
-                    cancelIfRefused();
+                } else {
+                    Self->TxIdToSetColumnConstraintOperations.erase(txId);
+                    operationInfo.MarkAsCancelled(TString(record.GetReason()));
+                    Self->PersistSetColumnConstraintCancellation(db, operationInfo);
+                    ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Unlocking);
                 }
 
                 break;

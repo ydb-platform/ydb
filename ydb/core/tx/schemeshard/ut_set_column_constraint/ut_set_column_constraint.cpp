@@ -3104,15 +3104,26 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             }
         )");
         env.TestWaitNotification(runtime, txId);
+        const auto schemaVersion = DescribePath(runtime, "/MyRoot/Table")
+            .GetPathDescription().GetTable().GetTableSchemaVersion();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlock(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
 
         // when
         const ui64 setConstraintTxId = ++txId;
         const auto createResponse = TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
             "/MyRoot", "/MyRoot/Table", {"value"});
-        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+        runtime.WaitFor("release table lock proposed", [&] { return !unlock.empty(); });
 
         // then
         UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
+        const auto whileUnlocking = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(whileUnlocking.GetSetColumnConstraint().GetState(),
+            Ydb::Table::SetNotNullState::STATE_APPLYING);
+        unlock.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
         const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(
             static_cast<int>(response.GetSetColumnConstraint().GetState()),
@@ -3121,11 +3132,15 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(),
             "Cannot alter column defaults or NOT NULL on replicated table");
+        UNIT_ASSERT_VALUES_EQUAL(response.GetSetColumnConstraint().IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetSetColumnConstraint().GetIssues(0).message(), response.GetIssues(0).message());
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
 
         {
             const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
-            const auto& columns = describeResult.GetPathDescription().GetTable().GetColumns();
+            const auto& table = describeResult.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.GetTableSchemaVersion(), schemaVersion);
+            const auto& columns = table.GetColumns();
             for (const auto& column : columns) {
                 if (column.GetName() == "value") {
                     UNIT_ASSERT_VALUES_EQUAL(column.GetSetNotNullInProgress(), false);

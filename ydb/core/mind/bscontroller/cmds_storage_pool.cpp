@@ -491,6 +491,15 @@ namespace NKikimr::NBsController {
             return; // the pool has this mode already
         }
 
+        if (cmd.GetBridgeMode()) {
+            ForEachStoragePoolGroup(id, [](const TGroupInfo& group) {
+                if (group.IsBridgeConversionCandidate() && group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                    throw TExError() << "GroupId# " << group.ID
+                        << " must return to NORMAL with all realms included before it can be made bridged";
+                }
+            });
+        }
+
         // new groups and parts of the pool are placed by its new mode
         auto& pool = StoragePools.Unshare().at(id);
         pool.BridgeMode = cmd.GetBridgeMode();

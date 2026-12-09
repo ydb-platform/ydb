@@ -1043,6 +1043,14 @@ public:
                 !BridgeProxyGroupId && !BridgePileId;
         }
 
+        bool NeedsMirror3dcRecoveryBeforeBridgeConversion() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            const auto config = GetMirror3dcConfiguration();
+            return ErasureSpecies == TErasureType::ErasureMirror3dc && (config.State != TGroupState::NORMAL ||
+                std::ranges::any_of(config.Realms, [](auto state) { return state != TDataCenterState::INCLUDED; }));
+        }
+
         // the bridged group being made ordinary one (its pool is not bridged anymore) keeps its authority part only,
         // the part in the pile is going away then
         bool IsBridgePartDropped(TBridgePileId bridgePileId, bool poolBridgeMode) const {

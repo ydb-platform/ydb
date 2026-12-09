@@ -113,8 +113,9 @@ public:
     std::uint64_t NewGeneration() noexcept {
         return ++LastGeneration;
     }
-    // Before a write of `generation` to a series. False when a newer generation has written the series; otherwise
-    // the series is the writer's from now on, so an older source does not write over a successor's values.
+    // Before a write of `generation` to a series. False when a newer generation has written the series and has not
+    // released it; otherwise the series is the writer's from now on. So an older source does not write over the values
+    // of a successor while that successor lives: after its ReleaseSeries an older source may claim the series again.
     bool ClaimSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation);
     // Forgets the series unless a newer generation has written it.
     void ReleaseSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
@@ -157,7 +158,7 @@ private:
 
     std::atomic<std::uint64_t> LastGeneration = 0;
     std::mutex SeriesLock; // leaf
-    // Under SeriesLock: the newest generation that wrote each series, by name and labels.
+    // Under SeriesLock: the newest generation that wrote each series and has not released it, by name and labels.
     std::map<std::string, std::map<NMetrics::TLabels, std::uint64_t>, std::less<>> SeriesWriters;
 };
 

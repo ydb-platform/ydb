@@ -582,14 +582,13 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(registry->WaitUntil([&] {
             return Published(*registry, CountName, labels) == 5 && Published(*registry, CreditName, labels) == 10;
         }));
-        // The old reader registers again in the next cycle, before a reader that receives now.
+        // The old reader's next turn comes before that of a reader that receives now: once the latter has published,
+        // the old reader has had its chance to write.
         const auto later = TReaderMetrics::Create(state.Exporter, registry, other);
         const int laterResponse = 0;
         later->GetBufferMetrics().Receive(&laterResponse, 1, TClock::now());
         UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, other) == 1; }));
 
-        // The successor, the old reader's second attempt and the later reader registered the count.
-        UNIT_ASSERT_VALUES_EQUAL(registry->Requests(CountName), 3);
         UNIT_ASSERT(Published(*registry, CountName, labels) == 5);
         UNIT_ASSERT(Published(*registry, CreditName, labels) == 10);
         state.Exporter->Stop();

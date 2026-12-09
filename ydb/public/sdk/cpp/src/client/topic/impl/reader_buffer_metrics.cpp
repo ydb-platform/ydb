@@ -234,8 +234,10 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
     if (!budget) {
         return false;
     }
-    // Once a reader created later with the same labels has written this series, what is left here would only write
-    // over its values. Claimed by a write, not before: a successor that never writes it leaves it to this zero.
+    // While a reader created later with the same labels lives and has written this series, what is left here would only
+    // write over its values. Claimed by a write, not before: a successor that never writes it leaves it to this zero.
+    // Once that successor is destroyed this reader may write again; its session was closed, which cleared its buffer
+    // and credit, so it writes a zero.
     if (!Owner.GetExporter().ClaimSeries(name, Owner.Labels, SeriesGeneration)) {
         return true;
     }

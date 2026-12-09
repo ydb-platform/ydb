@@ -1804,7 +1804,7 @@ private:
     THashMap<TStringBuf, ui32> CreateColumnToOrder(
             const TVector<TStringBuf>& columns,
             const TKikimrTableMetadataPtr& tableMeta,
-            const THashSet<TStringBuf>& localDefaultColumnsIds,
+            const THashSet<TStringBuf>& localDefaultColumns,
             bool keysFirst) {
         THashSet<TStringBuf> usedColumns;
         for (const auto& columnName : columns) {
@@ -1826,10 +1826,12 @@ private:
                 || defaultKind == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL;
         };
 
-        // Not DEFAULT columns
+        // Index impl tables have no DEFAULT definitions. The plan still marks the
+        // omitted columns that DataShard must receive at the end of the write.
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
+                    && !localDefaultColumns.contains(columnName)
                     && !isDefaultColumn(columnName)) {
                 columnToOrder[columnName] = number++;
             }
@@ -1839,8 +1841,13 @@ private:
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
+<<<<<<< HEAD
                     && !localDefaultColumnsIds.contains(columnName)) {
                 AFL_ENSURE(isDefaultColumn(columnName));
+=======
+                    && !localDefaultColumns.contains(columnName)) {
+                YDB_LOG_ENSURE(isDefaultColumn(columnName));
+>>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
                 columnToOrder[columnName] = number++;
             }
         }
@@ -1848,8 +1855,12 @@ private:
         // Default columns with local processing
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName) && !columnToOrder.contains(columnName)) {
+<<<<<<< HEAD
                 AFL_ENSURE(isDefaultColumn(columnName));
                 AFL_ENSURE(localDefaultColumnsIds.contains(columnName));
+=======
+                YDB_LOG_ENSURE(localDefaultColumns.contains(columnName));
+>>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
                 columnToOrder[columnName] = number++;
             }
         }
@@ -2095,10 +2106,15 @@ private:
     TVector<TStringBuf> FillLookupColumns(const TKqpTableSinkSettings& settings, NKikimrKqp::TKqpTableSinkSettings& settingsProto,
             const TKikimrTableMetadataPtr& tableMeta, const TSinkInputShape& shape,
             const THashSet<TStringBuf>& columnsSet, const THashSet<TStringBuf>& mainKeyColumnsSet, THashSet<TStringBuf>& localDefaultColumns,
+<<<<<<< HEAD
             const bool streamIndexWrite) {
         AFL_ENSURE(settings.Mode().StringValue() != "insert");
+=======
+            const THashSet<TStringBuf>& sequenceColumnsToRead, const bool streamIndexWrite) {
+        YDB_LOG_ENSURE(settings.Mode().StringValue() != "insert");
+>>>>>>> 5ec607b9332 (Stream Index Fixes (#62371))
 
-        THashSet<TStringBuf> lookupColumnsSet;
+        THashSet<TStringBuf> lookupColumnsSet = sequenceColumnsToRead;
         if (streamIndexWrite) {
             for (const auto& columnName : settings.ReturningColumns()) {
                 if (!columnsSet.contains(columnName) || localDefaultColumns.contains(columnName)) {
@@ -2455,7 +2471,17 @@ private:
 
         const auto affectedIndexes = ComputeAffectedIndexes(settings, tableMeta, columnsSet, mainKeyColumnsSet, streamIndexWrite);
 
-        const bool needOldValues = shape.IsStructOfNewAndOldValues
+        THashSet<TStringBuf> sequenceColumnsToRead;
+        if (mode == "upsert" && (!affectedIndexes.Affected.empty() || !settings.ReturningColumns().Empty())) {
+            // Insert-only defaults exclude PK columns. Read the stored Serial even if RETURNING only names explicit columns.
+            for (const auto& name : localDefaultColumns.Names) {
+                if (tableMeta->Columns.at(name).IsDefaultFromSequence()) {
+                    sequenceColumnsToRead.insert(name);
+                }
+            }
+        }
+
+        const bool needOldValues = !sequenceColumnsToRead.empty() || shape.IsStructOfNewAndOldValues
             || ComputeNeedOldValues(settings, tableMeta, affectedIndexes.Affected, columnsSet, mainKeyColumnsSet, localDefaultColumns.Names, streamIndexWrite);
         const bool needLookup = needOldValues && !shape.IsStructOfNewAndOldValues;
         settingsProto.SetNeedLookup(needLookup);
@@ -2463,7 +2489,7 @@ private:
         TVector<TStringBuf> lookupColumns;
         if (needOldValues) {
             lookupColumns = FillLookupColumns(settings, settingsProto, tableMeta, shape, columnsSet, mainKeyColumnsSet,
-                localDefaultColumns.Names, streamIndexWrite);
+                localDefaultColumns.Names, sequenceColumnsToRead, streamIndexWrite);
         }
 
         FillIndexesSettings(settings, settingsProto, tablesMap, tableMeta, shape, affectedIndexes, lookupColumns, localDefaultColumns.Names, mainKeyColumnsSet);
@@ -2513,6 +2539,10 @@ private:
 
             auto columnProto = settingsProto.AddColumns();
             FillColumnProto(columnName, columnMeta, columnProto);
+            // On a lookup miss, later rows with this PK must reuse the first row's generated sequence values.
+            if (columnMeta->IsDefaultKindDefined()) {
+                columnProto->SetDefaultKind(columnMeta->DefaultKind);
+            }
         }
 
         AFL_ENSURE(tableMeta->Kind == EKikimrTableKind::Datashard || tableMeta->Kind == EKikimrTableKind::Olap);

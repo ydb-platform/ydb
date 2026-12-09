@@ -183,6 +183,10 @@ def read_counter(node, sensor_name):
     url = "http://{}:{}/counters/counters=vdisks_extended/json".format(node.host, node.mon_port)
     with urlopen(url, timeout=30) as response:
         if response.status == 204:
+            logger.warning(
+                "no sensors on the vdisks_extended service of %s; "
+                "is ExtendedVDiskCounters enabled and the node restarted since?",
+                node.host)
             return 0
         counters = json.load(response)
     return sum(

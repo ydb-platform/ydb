@@ -544,4 +544,6 @@ message TFeatureFlags {
     // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
     // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
     optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    // Enable only after all nodes support the Fresh LogoBlob B+ tree and downgrade to older binaries is blocked.
+    optional bool EnableVDiskFreshLogoBlobBTree = 424 [default = false, (RequireRestart) = true];
 }

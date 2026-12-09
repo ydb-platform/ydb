@@ -1011,13 +1011,16 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
             TBuildConfig cfg;
             cfg.ColumnScanThreadsPerNode = 1;
-            const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
-            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
-            AssertNoCrossNodeCopyChannels(dist);
+            for (const bool useV2 : {false, true}) {
+                cfg.UseKqpTasksGraphV2 = useV2;
+                const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(new NKikimrKqp::TPreparedQuery(*prepared), nullptr), cfg);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
+                AssertNoCrossNodeCopyChannels(dist);
+            }
         }
     }
 

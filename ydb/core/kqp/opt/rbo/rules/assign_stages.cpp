@@ -260,7 +260,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             bool alignRightScan = false;
             // Defer the shuffle for two scans or for a scan that might match a layout
             // already carried through a chain of maps.
-            if (ctx.KqpCtx.Config->GetUseKqpTasksGraphV2() && (leftShuffleEliminated || rightShuffleEliminated) &&
+            if ((leftShuffleEliminated || rightShuffleEliminated) &&
                 (IsColumnScan(*join->GetLeftInput()) || IsColumnScan(*join->GetRightInput()))) {
                 const auto leftKeys = GetMapRepartitionKeys(*join->GetLeftInput());
                 const auto rightKeys = GetMapRepartitionKeys(*join->GetRightInput());

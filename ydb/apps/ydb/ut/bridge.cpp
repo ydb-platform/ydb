@@ -426,12 +426,8 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
                 for (const auto* item : {"piles: Pile, PileState", "databases: Database, Mode", "groups: GroupId, Pool"}) {
                     UNIT_ASSERT_STRING_CONTAINS(help, item);
                 }
-                UNIT_ASSERT_STRING_CONTAINS(help, "0/0");
-                UNIT_ASSERT_STRING_CONTAINS(help, "Pile,PileState,Generation");
             } else {
                 UNIT_ASSERT(!help.Contains("GroupId, Pool"));
-                UNIT_ASSERT(!help.Contains("0/0"));
-                UNIT_ASSERT(!help.Contains("Pile,PileState,Generation"));
             }
         }
     }

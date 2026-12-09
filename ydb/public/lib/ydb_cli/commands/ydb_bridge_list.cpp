@@ -695,11 +695,6 @@ namespace NYdb::NConsoleClient {
             for (const auto* view : {"piles", "databases", "groups"}) {
                 columnHelp << "\n  " << view << ": " << JoinSeq(", ", ColumnNames(*ColumnsForView(view)));
             }
-            columnHelp << "\n  DatabasesSync counts synced databases out of those requiring synchronization on this pile (0/0 if none).";
-            columnHelp << "\n  Reading the database synchronization summary requires administrator privileges."
-                          " On a bridged cluster, --columns Pile,PileState,Generation works with regular read access."
-                          "\n  On servers without the summary RPC, the default piles view succeeds with a warning."
-                          " Explicit summary columns and --all require that RPC.";
         } else {
             columnHelp << " See -hh for column names.";
         }

@@ -644,7 +644,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .LockMode = TasksGraph.GetMeta().LockMode,
             .Task = taskDesc,
             .TxInfo = QueryQuotaManager->GetTx(),
-            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, initialMemoryLimit),
+            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),

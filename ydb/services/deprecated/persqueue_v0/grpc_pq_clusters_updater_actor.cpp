@@ -45,6 +45,13 @@ void TClustersUpdater::Handle(NPQ::NClusterTracker::TEvClusterTracker::TEvCluste
             }
         }
     }
+
+    for (const auto& [accountName, accountClusters] : list->Accounts) {
+        const auto writeOverride = accountClusters.ClusterClientWriteOverrides.find(LocalCluster);
+        if (writeOverride != accountClusters.ClusterClientWriteOverrides.end() && !writeOverride->second) {
+            Callback->CheckAccountChange(accountName, false);
+        }
+    }
     Callback->ClustersListUpdated(list);
 }
 

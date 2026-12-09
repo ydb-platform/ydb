@@ -915,7 +915,7 @@ void KqpRm::ConcurrentTasks() {
 
 namespace {
 
-void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query) {
+void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAware = true) {
     auto check = [&](ui64 channel, std::initializer_list<TQueryMemoryDetails::TTask> tasks) {
         const auto details = query->GetMemoryDetails();
         UNIT_ASSERT_VALUES_EQUAL(details.ChannelReservedMemory, channel);
@@ -940,13 +940,25 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query) {
     UNIT_ASSERT(query->AllocateTasks(2, 60));
     check(0, {});
     auto first = CreateTaskQuotaManager(query, 11, 20, 16);
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 20);
+    {
+        auto peer = CreateTaskQuotaManager(query, 22, 20, 16);
+        UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 20);
+    }
     auto second = CreateTaskQuotaManager(query, 22, 30, 16);
     check(0, {{11, {20, 0}}, {22, {30, 0}}});
     auto channels = CreateChannelQuotaManager(query, 10, 16);
+    const i64 beforeChannelGrowth = query->GetMemoryAvailability();
     UNIT_ASSERT(channels->AllocateQuota(11, false));
+    UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), beforeChannelGrowth - 16);
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + (taskAware ? 10 : 0) + 20);
     UNIT_ASSERT(first->AllocateQuota(10, true));
     UNIT_ASSERT(second->AllocateQuota(33, true));
     check(26, {{11, {20, 10}}, {22, {46, 33}}});
+
+    // The reservations differ by 26 bytes. The local prepaid leftovers are 10 and 13 bytes.
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + (taskAware ? 26 : 0) + 10);
+    UNIT_ASSERT_VALUES_EQUAL(second->GetMemoryAvailability(), query->GetMemoryAvailability() - (taskAware ? 26 : 0) + 13);
 
     first->UpdateMemInfo(first.get(), 99, 0);
     first->UpdateMemInfo(first.get(), 4, 0);
@@ -959,6 +971,7 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query) {
 
     second.reset();
     check(26, {{11, {20, 0}}});
+    UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 10);
     channels->FreeQuota(11);
     channels.reset();
     check(0, {{11, {20, 0}}});
@@ -973,6 +986,7 @@ void KqpRm::QueryMemoryAccounting() {
     NKikimr::TActorSystemStub stub;
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(1, rm)));
+    CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(2, rm), false), false);
 }
 
 void KqpRm::SchedulerQueryMemoryAccounting() {
@@ -985,6 +999,7 @@ void KqpRm::SchedulerQueryMemoryAccounting() {
     scheduler->UpdateFairShare();
     auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(1, rm, POOL_ID, 100, DATABASE_ID), memory, 10));
+    CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(2, rm, POOL_ID, 100, DATABASE_ID), memory, 10, false), false);
 }
 
 void KqpRm::ConcurrentChannels() {
@@ -3637,8 +3652,8 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(usage(), 498);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), -98);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), memory->GetAvailability());
-        // a negative value dominates the leftover of the task
-        UNIT_ASSERT_VALUES_EQUAL(t1->GetMemoryAvailability(), -98);
+        // The larger task projects 2 * 164 bytes against 264 reserved. A negative result dominates its leftover.
+        UNIT_ASSERT_VALUES_EQUAL(t1->GetMemoryAvailability(), -162);
 
         // and not past it: a failure
         UNIT_ASSERT(!query->AllocateQuota(10, /* isOptional = */ false));
@@ -3774,6 +3789,12 @@ void KqpRm::SchedulerQueryQuotaManagerWithoutMemory() {
         UNIT_ASSERT(query->AllocateQuota(1'000'000, /* isOptional = */ false));
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 2'100'000);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), std::numeric_limits<i64>::max());
+        {
+            auto first = CreateTaskQuotaManager(query, 1, 60'000);
+            auto second = CreateTaskQuotaManager(query, 2, 40'000);
+            UNIT_ASSERT(first->AllocateQuota(60'000, false));
+            UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), std::numeric_limits<i64>::max());
+        }
         UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/OptionalMemoryRefused"), 0);
         UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/NotEnoughMemory"), 0);
         AssertSchedulerTxStats(rm, 2'000'000, 98);

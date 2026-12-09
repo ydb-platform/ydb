@@ -18,6 +18,7 @@ NActors::IActor* CreateKqpQueryManager(TIntrusivePtr<TKqpCounters>& counters, st
     bool enableSmallComputeMemoryAllocations, bool enableChannelMemoryTracking);
 
 class TQueryMemoryAccounting;
+struct TQueryMemoryTaskSlot;
 
 struct TQueryMemoryTotals {
     ui64 ReservedMemory;
@@ -46,7 +47,11 @@ struct TQueryMemoryDetails {
 // and at most post events.
 class IQueryQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 public:
-    IQueryQuotaManager();
+    explicit IQueryQuotaManager(bool enableTaskAwareMemoryAvailability);
+
+    using NYql::NDq::IMemoryQuotaManager::GetMemoryAvailability;
+    // Estimate availability if every registered task on this node reserved as much memory as the caller.
+    i64 GetMemoryAvailability(const TQueryMemoryTaskSlot& caller) const;
 
     // Independent atomic counters. Concurrent reads can observe values from different updates.
     TQueryMemoryTotals GetMemoryTotals() const;
@@ -62,19 +67,22 @@ public:
     // a task whose compute actor terminated
     virtual void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory = 0) = 0;
     virtual const TIntrusivePtr<NRm::TTxState>& GetTx() const = 0;
+
+private:
+    const bool EnableTaskAwareMemoryAvailability;
 };
 
 using TQueryQuotaManagerPtr = std::shared_ptr<IQueryQuotaManager>;
 
 // The memory is taken from the resource manager, see FeatureFlags.EnableComputeSchedulerMemory
-TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx);
+TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, bool enableTaskAwareMemoryAvailability = true);
 
 // The memory is taken from the compute scheduler. Without the memory (no compute scheduler) the memory is only
 // accounted in the statistics, but not limited.
 // TODO: taskMemory is a stub - the footprint of a compute actor outside of its MKQL quota isn't measured, so a fixed
 //       amount of memory is charged for every execution unit instead.
 TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
-    ui64 taskMemory);
+    ui64 taskMemory, bool enableTaskAwareMemoryAvailability = true);
 
 // initialMemoryLimit is the part of the external memory of the query quota manager the task starts with
 NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(TQueryQuotaManagerPtr queryQuotaManager, ui64 taskId,

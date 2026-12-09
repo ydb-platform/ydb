@@ -5906,12 +5906,7 @@ state: STATE_ENABLED
         Runtime().GetAppData().FeatureFlags.SetEnableExportFiltering(true);
         const auto service = Runtime().AllocateEdgeActor();
         Runtime().RegisterService(NWorkloadManager::MakeServiceId(Runtime().GetNodeId()), service);
-        const auto replyVersion = [&](const TString& version) {
-            const auto request = Runtime().template GrabEdgeEventRethrow<NWorkloadManager::TEvGetVersion>(service, TDuration::Seconds(30));
-            UNIT_ASSERT(request);
-            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Database, "/MyRoot");
-            Runtime().Send(request->Sender, service, new NWorkloadManager::TEvGetVersionResponse(Ydb::StatusIds::SUCCESS, version));
-        };
+        TBlockEvents<NWorkloadManager::TEvGetVersion> versionRequests(Runtime());
 
         TestMkDir(Runtime(), 98, "/MyRoot", ".metadata/workload_manager/pools");
         Env().TestWaitNotification(Runtime(), 98);
@@ -5919,6 +5914,9 @@ state: STATE_ENABLED
             Name: "analytics" Properties { Properties { key: "concurrent_query_limit" value: "9" } }
         )", {NKikimrScheme::StatusAccepted});
         Env().TestWaitNotification(Runtime(), 99);
+        TestCreateResourcePool(Runtime(), 100, "/MyRoot/.metadata/workload_manager/pools", R"(Name: "reporting")",
+            {NKikimrScheme::StatusAccepted});
+        Env().TestWaitNotification(Runtime(), 100);
         TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvExportSchemeUploadResult> uploaded(Runtime());
         TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
             WorkloadVersion: "initial"
@@ -5926,10 +5924,11 @@ state: STATE_ENABLED
               endpoint: "localhost:%d" scheme: HTTP destination_prefix: "backup"
               encryption_settings { encryption_algorithm: "AES-128-GCM" symmetric_key { key: "0123456789012345" } }
               items { source_path: "/MyRoot/.metadata/workload_manager/pools/analytics" }
+              items { source_path: "/MyRoot/.metadata/workload_manager/pools/reporting" }
             }
         )", S3Port()));
-        replyVersion("initial");
-        Runtime().WaitFor("pool uploaded", [&] { return !uploaded.empty(); });
+        Runtime().WaitFor("both pools uploaded", [&] { return uploaded.size() == 2; });
+        UNIT_ASSERT(versionRequests.empty()); // Initial version is supplied by the RPC layer.
         const TString file = "/backup/001/create_resource_pool.sql.enc";
         const TString ciphertext = GetS3FileContent(file);
         UNIT_ASSERT(!ciphertext.empty());
@@ -5941,13 +5940,19 @@ state: STATE_ENABLED
         }
         uploaded.Stop();
         RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
-        replyVersion(AlterPool ? "changed" : "initial");
+        Runtime().WaitFor("resume version request", [&] { return !versionRequests.empty(); });
+        const auto& request = versionRequests.front();
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Database, "/MyRoot");
+        Runtime().Send(new IEventHandle(request->Sender, service,
+            new NWorkloadManager::TEvGetVersionResponse(Ydb::StatusIds::SUCCESS, AlterPool ? "changed" : "initial"),
+            0, request->Cookie));
         Env().TestWaitNotification(Runtime(), 101);
         const auto result = TestGetExport(Runtime(), 101, "/MyRoot", AlterPool ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
         if (AlterPool) {
             UNIT_ASSERT_STRING_CONTAINS(result.ShortDebugString(), "Workload version changed");
         }
         UNIT_ASSERT_VALUES_EQUAL(GetS3FileContent(file), ciphertext);
+        UNIT_ASSERT_VALUES_EQUAL(versionRequests.size(), 1u);
         uploaded.Unblock();
     }
 

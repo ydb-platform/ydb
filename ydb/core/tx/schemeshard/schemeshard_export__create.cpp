@@ -306,6 +306,12 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
                     || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>)
             {
+                if (settings.has_encryption_settings() && exportInfo->ExportMetadata.GetWorkloadVersion().empty()
+                    && (exportInfo->ExportMetadata.ClassifiersSize() || AnyOf(exportInfo->Items, [](const auto& item) {
+                        return item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool;
+                    }))) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, "Missing workload version in encrypted export");
+                }
                 for (const auto& item : exportInfo->Items) {
                     const auto table = Self->Tables.find(item.SourcePathId);
                     if (table != Self->Tables.end()
@@ -517,6 +523,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     static constexpr ui32 IssuesSizeLimit = 2 * 1024;
 
     ui64 Id;
+    TMaybe<TString> ResumeVersionError;
     TEvTxAllocatorClient::TEvAllocateResult::TPtr AllocateResult = nullptr;
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult = nullptr;
     TEvPrivate::TEvExportSchemeUploadResult::TPtr SchemeUploadResult = nullptr;
@@ -524,9 +531,10 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     TEvPrivate::TEvExportCompletionUploadResult::TPtr CompletionUploadResult = nullptr;
     TTxId CompletedTxId = InvalidTxId;
 
-    explicit TTxProgress(TSelf* self, ui64 id)
+    explicit TTxProgress(TSelf* self, ui64 id, TMaybe<TString> resumeVersionError)
         : TXxport::TTxBase(self)
         , Id(id)
+        , ResumeVersionError(std::move(resumeVersionError))
     {
     }
 
@@ -699,15 +707,11 @@ private:
             iv = NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
         }
 
-        TWorkloadVersion workloadVersion;
-        if (iv && item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool) {
-            workloadVersion = {TPath::Init(exportInfo.DomainPathId, Self).PathString(), exportInfo.ExportMetadata.GetWorkloadVersion()};
-        }
         item.SchemeUploader = ctx.Register(CreateSchemeUploader(
             Self->SelfId(), exportInfo.Id, itemIdx, item.SourcePathId,
             exportSettings, databaseRoot, std::move(metadata),
             exportInfo.EnablePermissions, exportInfo.EnableChecksums,
-            iv, std::move(workloadVersion)
+            iv
         ));
         Self->RunningExportSchemeUploaders.emplace(item.SchemeUploader);
     }
@@ -1232,8 +1236,20 @@ private:
     }
 
     void Resume(TTransactionContext& txc, const TActorContext& ctx) {
-        Y_ABORT_UNLESS(Self->Exports.contains(Id));
-        TExportInfo::TPtr exportInfo = Self->Exports.at(Id);
+        auto exportInfo = Self->Exports.Value(Id, nullptr);
+        if (!exportInfo) {
+            return;
+        }
+        if (ResumeVersionError) {
+            // Cancellation or forgetting can win the race with the version response.
+            if (!exportInfo->IsPreparing() && !exportInfo->IsWorking()) {
+                return;
+            }
+            if (*ResumeVersionError) {
+                exportInfo->Issue = *ResumeVersionError;
+                exportInfo->State = EState::Cancellation;
+            }
+        }
 
         YDB_LOG_DEBUG("TExport::TTxProgress: Resume",
             {"id", Id},
@@ -1949,8 +1965,8 @@ ITransaction* TSchemeShard::CreateTxCreateExport(TEvExport::TEvCreateExportReque
     return new TExport::TTxCreate(this, ev);
 }
 
-ITransaction* TSchemeShard::CreateTxProgressExport(ui64 id) {
-    return new TExport::TTxProgress(this, id);
+ITransaction* TSchemeShard::CreateTxProgressExport(ui64 id, TMaybe<TString> resumeVersionError) {
+    return new TExport::TTxProgress(this, id, std::move(resumeVersionError));
 }
 
 ITransaction* TSchemeShard::CreateTxProgressExport(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev) {

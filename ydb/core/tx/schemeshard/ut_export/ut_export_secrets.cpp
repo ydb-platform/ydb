@@ -376,6 +376,28 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
         UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 0);
     }
 
+    Y_UNIT_TEST_QUAD(ExplicitSecretSelectionWithDisabledFlag, NoSecrets, IsFs) {
+        TSecretExportEnv t;
+        TestCreateView(t.Runtime, ++t.TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
+
+        auto request = t.BuildExportRequest<IsFs>(NoSecrets, /* encrypted */ false, "/MyRoot/view");
+        auto* secret = request.mutable_settings()->add_items();
+        secret->set_source_path("/MyRoot/secret");
+        const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
+        if constexpr (NoSecrets) {
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
+            t.Wait();
+            for (const auto& [path, _] : t.Files<IsFs>()) {
+                UNIT_ASSERT_C(!path.EndsWith("/secret.pb"), path);
+            }
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::UNSUPPORTED, operation.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 0);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(ExcludedSecretsNeedNoAdditionalChecks, SecretsEnabled, IsFs) {
         TSecretExportEnv t;
         TestCreateView(t.Runtime, ++t.TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");

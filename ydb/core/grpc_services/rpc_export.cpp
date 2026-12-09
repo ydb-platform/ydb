@@ -513,11 +513,11 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     ExportItems.erase(it);
                     continue;
                 }
-                if (DoesExportTypeSupportSecrets()
-                    && kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && !ShouldExportSecrets())
-                {
-                    ExportItems.erase(it);
-                    continue;
+                if constexpr (DoesExportTypeSupportSecrets()) {
+                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().no_secrets()) {
+                        ExportItems.erase(it);
+                        continue;
+                    }
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown

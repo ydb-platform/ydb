@@ -154,8 +154,6 @@ def parse_args():
         ),
     )
 
-    parser.add_argument('--local-process-config', metavar='PATH',
-                        help='Explicit process inventory/restart recipes for one local host (run only).')
     return parser.parse_args()
 
 
@@ -257,11 +255,6 @@ def run_liveness_checks(settings: Settings):
 
 def main():
     args = parse_args()
-    if args.local_process_config:
-        if args.command != "run":
-            raise ValueError("--local-process-config is a host-local run setting")
-        os.environ["LOCAL_PROCESS_CONFIG"] = args.local_process_config
-
     # Build kwargs from argv (only include non-None values)
     argv_kwargs = {}
     if args.cluster_endpoint:
@@ -285,8 +278,7 @@ def main():
 
     settings = get_orchestrator_settings(**argv_kwargs)
 
-    if (args.command == "run" and settings.cluster_endpoint and not settings.local_process_config
-            and args.app_host is None and not os.getenv("APP_HOST")):
+    if (args.command == "run" and settings.cluster_endpoint and args.app_host is None and not os.getenv("APP_HOST")):
         settings.app_host = "127.0.0.1"
 
     # Check for command-line arguments

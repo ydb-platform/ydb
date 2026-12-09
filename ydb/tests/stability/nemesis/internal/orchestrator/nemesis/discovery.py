@@ -1,5 +1,5 @@
 """Cluster-owned topology and endpoint discovery from a bootstrap viewer URL."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import logging
 import threading
 import time
@@ -41,6 +41,8 @@ class ClusterDiscovery:
         parsed = urlsplit(bootstrap)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("cluster_endpoint must be an HTTP(S) viewer URL")
+        if parsed.hostname not in _LOOPBACK:
+            raise ValueError("Local process discovery needs a loopback viewer")
         self.http = (bootstrap.rstrip("/"),)
         self.grpc = ()
         self.node_piles = {}
@@ -59,32 +61,28 @@ class ClusterDiscovery:
         self.missing = frozenset()
         self._signature = None
 
-    def _json(self, base, path, *, local=False):
-        response = self._get(base + path, timeout=10, allow_redirects=not local)
-        if local and response.is_redirect:
+    def _json(self, base, path):
+        response = self._get(base + path, timeout=10, allow_redirects=False)
+        if response.is_redirect:
             raise ValueError("Unexpected redirect from cluster viewer")
         response.raise_for_status()
         return response.json()
 
-    def fetch(self, specs):
+    def fetch(self):
         errors = []
         for base in self.http:
             try:
-                pids = None
-                if specs is None:
-                    if urlsplit(base).hostname not in _LOOPBACK:
-                        raise ValueError("Automatic local process discovery needs a loopback viewer")
-                    # NodeId and PID are fields 9 and 45 of TSystemStateInfo.
-                    states = self._json(base, "/viewer/json/sysinfo?fields_required=9,45", local=True)["SystemStateInfo"]
-                    pids = {int(row["NodeId"]): int(row["PID"]) for row in states if row.get("PID")}
-                config = self._json(base, "/viewer/config", local=specs is None)
-                view = self._json(base, "/viewer/json/nodes?fields_required=SystemState", local=specs is None)
-                return self._parse(config, view, specs or (), base, pids=pids)
+                # NodeId and PID are fields 9 and 45 of TSystemStateInfo.
+                states = self._json(base, "/viewer/json/sysinfo?fields_required=9,45")["SystemStateInfo"]
+                pids = {int(row["NodeId"]): int(row["PID"]) for row in states if row.get("PID")}
+                config = self._json(base, "/viewer/config")
+                view = self._json(base, "/viewer/json/nodes?fields_required=SystemState")
+                return self._parse(config, view, base, pids)
             except (requests.RequestException, ValueError, KeyError, TypeError) as error:
                 errors.append(f"{base}: {error}")
         raise ValueError("Discovery failed: " + "; ".join(errors))
 
-    def _parse(self, config, view, specs, base, *, pids=None):
+    def _parse(self, config, view, base, pids):
         static = {int(n["NodeId"]): n for n in config["NameserviceConfig"]["Node"]}
         names = [p["Name"] for p in config.get("BridgeConfig", {}).get("Piles", [])]
         if len(names) != len(set(names)):
@@ -107,7 +105,6 @@ class ClusterDiscovery:
         records = dict(self._known)
         http, grpc, membership = [], [], {}
         observed = set()
-        by_port = {s.ic_port: s for s in specs}
         updated_specs = {}
         known_ids = {s.node_id for s in self._known.values()}
         known_slots = {(s.host, s.ic_port): s for s in self._known.values() if isinstance(s, SlotInfo)}
@@ -116,24 +113,17 @@ class ClusterDiscovery:
             state = row.get("SystemState", {})
             advertised = {e["Name"]: e["Address"] for e in state.get("Endpoints", [])}
             info = static.get(nid, {})
-            # Static nameservice addresses are authoritative; localhost processes
-            # must not become remote agent destinations through SystemState.Host.
-            host = info.get("Host") or state.get("Host")
             location = state.get("Location") or info.get("Location", {})
-            if not host or "ic" not in advertised:
+            if "ic" not in advertised:
                 if nid in known_ids:
                     continue
                 raise ValueError(f"Missing endpoint identity for node {nid}")
-            if pids is not None:
-                host = "localhost"
-                for name in ("ic", "http-mon", "grpc"):
-                    address = endpoint(host, advertised[name], "tcp")
-                    if urlsplit(address).hostname not in _LOOPBACK:
-                        raise ValueError(f"Node {nid} advertised a non-local {name} endpoint")
+            host = "localhost"
+            for name in ("ic", "http-mon", "grpc"):
+                address = endpoint(host, advertised[name], "tcp")
+                if urlsplit(address).hostname not in _LOOPBACK:
+                    raise ValueError(f"Node {nid} advertised a non-local {name} endpoint")
             port = urlsplit(endpoint(host, advertised["ic"], "tcp")).port
-            spec = by_port.get(port)
-            if spec is not None:
-                host = spec.host
             pile = piles.get(location.get("BridgePileName"))
             if piles and pile is None:
                 raise ValueError(f"Missing pile for node {nid}")
@@ -141,7 +131,7 @@ class ClusterDiscovery:
             if rack is None:
                 raise ValueError(f"Missing rack for node {nid}")
             kind = "node" if nid in static else "slot"
-            viewer = endpoint(host, advertised["http-mon"], urlsplit(base).scheme) if "http-mon" in advertised else None
+            viewer = endpoint(host, advertised["http-mon"], urlsplit(base).scheme)
             record = (NodeInfo(nid, host, port, str(rack), dc, pile, viewer) if kind == "node" else
                       SlotInfo(port, host, port, nid, str(rack), dc, pile))
             # Runtime IDs may be reused while another slot is still missing.
@@ -151,32 +141,22 @@ class ClusterDiscovery:
                 raise ValueError(f"Node {nid} changed pile; drain and restart Nemesis")
             records[key] = record
             observed.add(key)
-            placement = dict(kind=kind, node_id=nid, slot_idx=port if kind == "slot" else None,
-                             rack=str(rack), datacenter=dc, bridge_pile_id=pile)
-            if pids is not None:
-                if port in updated_specs:
-                    raise ValueError(f"Ambiguous local IC port {port}")
-                updated_specs[port] = ProcessSpec.from_viewer(pids[nid], port, urlsplit(viewer).port, **placement)
-            elif spec is not None:
-                updated_specs[port] = replace(spec, **placement)
+            if port in updated_specs:
+                raise ValueError(f"Ambiguous local IC port {port}")
+            updated_specs[port] = ProcessSpec.from_viewer(pids[nid], port, urlsplit(viewer).port, kind=kind, node_id=nid)
             if pile is not None:
                 membership[nid] = pile
-            if viewer:
-                http.append(viewer)
-            if "grpc" in advertised:
-                grpc.append(endpoint(host, advertised["grpc"], "grpc"))
+            http.append(viewer)
+            grpc.append(endpoint(host, advertised["grpc"], "grpc"))
         if not set(static).issubset(n.node_id for n in records.values() if isinstance(n, NodeInfo)) or not http or not grpc:
             raise ValueError("Missing static nodes or service endpoints")
-        if pids is not None:
-            bootstrap = urlsplit(base)
-            viewer_port = bootstrap.port or (443 if bootstrap.scheme == "https" else 80)
-            if viewer_port not in {urlsplit(url).port for url in http}:
-                raise ValueError("Bootstrap viewer is not in the discovered cluster")
-            specs = [updated_specs[p] for p in sorted(updated_specs)]
-            if self._local_processes and self._local_processes.isdisjoint(s.process_identity for s in specs):
-                raise ValueError("All local processes changed; restart Nemesis to select this cluster")
-        else:
-            specs = [updated_specs.get(s.ic_port, s) for s in specs]
+        bootstrap = urlsplit(base)
+        viewer_port = bootstrap.port or (443 if bootstrap.scheme == "https" else 80)
+        if viewer_port not in {urlsplit(url).port for url in http}:
+            raise ValueError("Bootstrap viewer is not in the discovered cluster")
+        specs = [updated_specs[p] for p in sorted(updated_specs)]
+        if self._local_processes and self._local_processes.isdisjoint(s.process_identity for s in specs):
+            raise ValueError("All local processes changed; restart Nemesis to select this cluster")
         hosts = {}
         for record in records.values():
             hosts.setdefault(record.host, {"name": record.host, "location": {
@@ -187,9 +167,7 @@ class ClusterDiscovery:
         if piles:
             document["bridge_config"] = {"piles": [{"name": name} for name in piles]}
         topology = ClusterTopologyModel(document=document)
-        inventory = ClusterInventory(topology, agent_hosts=hosts, process_specs=[])
-        inventory.nodes = {n.node_id: n for n in records.values() if isinstance(n, NodeInfo)}
-        inventory.slots = {n.slot_idx: n for n in records.values() if isinstance(n, SlotInfo)}
+        inventory = ClusterInventory(topology, agent_hosts=hosts, resources=records.values())
         return DiscoverySnapshot(topology, inventory, tuple(specs),
                                  tuple(dict.fromkeys(http)), tuple(dict.fromkeys(grpc)), membership,
                                  frozenset(records[key].node_id for key in records.keys() - observed))
@@ -219,7 +197,7 @@ class ClusterDiscovery:
         if signature != self._signature:
             self.generation += 1
         self._signature = signature
-        self._local_processes = {s.process_identity for s in snapshot.specs if s.process_identity is not None}
+        self._local_processes = {s.process_identity for s in snapshot.specs}
         self._pile_names = tuple(snapshot.topology.pile_names.values())
         self._known = {self.resource_key(n): n
                        for n in [*snapshot.inventory.nodes.values(), *snapshot.inventory.slots.values()]}
@@ -247,11 +225,11 @@ class ClusterDiscovery:
             return {}
         return dict(self.node_piles)
 
-    def start(self, *, engine, controller, service, interval, specs_source=None):
+    def start(self, *, engine, controller, service, interval):
         def refresh():
             while not self._stop.wait(interval):
                 try:
-                    snapshot = self.fetch(specs_source() if specs_source else None)
+                    snapshot = self.fetch()
                     engine.refresh_topology(self, snapshot, controller=controller, service=service)
                 except Exception as error:
                     self.node_piles = {}

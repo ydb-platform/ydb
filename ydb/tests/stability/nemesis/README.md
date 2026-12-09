@@ -494,91 +494,6 @@ Local process discovery/control and service shutdown are implemented below.
 No live cluster fault is required by these tests.
 
 
-### Local ydbd process control (no harness)
-
-Set `LOCAL_PROCESS_CONFIG` to an absolute path on the Nemesis host, or pass
-`nemesis run --local-process-config /path/processes.yaml`. The existing cluster
-YAML still defines erasure and bridge pile names. The process file replaces
-harness inventory for local execution and gives each node/slot its own placement:
-
-```yaml
-processes:
-  - host: localhost
-    kind: node
-    node_id: 1
-    ic_port: 19001
-    executable: /opt/ydb/bin/ydbd
-    uid: 1000
-    rack: rack-a
-    datacenter: dc-a
-    bridge_pile_id: 0
-    restart:
-      argv: [/opt/ydb/bin/ydbd, server, --node, "1", --ic-port, "19001", --yaml-config, /srv/ydb/config.yaml]
-      cwd: /srv/ydb
-      environment: {}
-  - host: localhost
-    kind: slot
-    slot_idx: 0
-    node_id: 1001  # optional runtime ID for a dynamic slot
-    ic_port: 19002
-    executable: /opt/ydb/bin/ydbd
-    uid: 1000
-    rack: rack-b
-    datacenter: dc-b
-    bridge_pile_id: 1
-    restart:
-      unit: ydb-slot-0.service
-```
-
-Use the complete argv, cwd, UID and environment required by the actual deployment;
-these values are operator configuration, not data accepted from HTTP callers.
-For non-bridge clusters omit `bridge_pile_id`. All entries describe one physical
-agent host; node IDs, slot indices and interconnect ports must be unique in their
-respective namespaces. Set `YAML_CONFIG_LOCATION` to the existing cluster YAML
-and `MON_PORT` to its monitoring port as usual. Example foreground invocation:
-
-```sh
-YAML_CONFIG_LOCATION=/srv/ydb/cluster.yaml \
-LOCAL_PROCESS_CONFIG=/srv/ydb/nemesis-processes.yaml \
-NEMESIS_INSTALL_ROOT=/srv/nemesis \
-nemesis run
-```
-
-For a service, put the same environment settings in its systemd configuration.
-The local process file is host-specific: `install` does not distribute it.
-The execution service needs permissions to signal these processes and manage the
-configured systemd units (generated Nemesis units run as root).
-
-The controller scans `/proc`, matching the executable's device/inode, UID and an
-exact `--ic-port PORT` or `--ic-port=PORT` argument. It rejects missing/ambiguous
-matches and already-stopped processes. Before each signal it verifies process
-start time and uses Linux `pidfd_send_signal`, so PID reuse cannot redirect the
-signal to an unrelated process. Processes whose port is specified only inside a
-config file need an explicit ic-port argument for this discovery mechanism.
-
-Supported local types are `KillNodeNemesis`, `KillNodeDaemonNemesis`,
-`KillSlotDaemonNemesis`, `StopStartNodeNemesis` and `SuspendNodeNemesis`.
-In this mode the daemon-named kill types operate on the configured ydbd process;
-they do not search for or kill its launcher. Kill restarts the process immediately;
-stop and suspend retain recovery ownership until extract/shutdown. Suspend uses
-SIGSTOP/SIGCONT. Stop uses SIGTERM for unmanaged processes, or stops the explicitly
-configured unit after checking its MainPID. Restore is idempotent.
-
-For an existing supervisor use `restart.unit`; its MainPID must be the configured
-ydbd, not a wrapper or shared supervisor. An argv recipe is for an unmanaged
-process: restoration uses a new `systemd-run --service-type=exec` service with the
-specified UID/cwd/environment. This puts the replacement outside the Nemesis
-cgroup, so stopping Nemesis does not kill it. If a matching replacement is already
-observed, it is adopted instead of launching another one. Linux pidfds and systemd
-are required for this backend. Process existence after restart is distinct from
-YDB readiness; the FaultEngine still waits for healthcheck recovery.
-
-Local mode constructs only its supported planners. Host/network/time-skew, disks
-and topology-group faults are rejected in this mode, including manual requests;
-they cannot silently turn a process fault into an action on the entire host.
-Existing liveness/safety checks retain their interfaces and cluster configuration;
-this stage replaces process inventory/control, not every monitoring adapter.
-
 ### Service shutdown and restoration
 
 `nemesis run` handles SIGTERM and SIGINT explicitly. The signal handler only wakes
@@ -617,12 +532,6 @@ Nemesis exit status. Successful cleanup means restore actions completed, not tha
 YDB has already rebuilt redundancy. SIGKILL/power loss is outside this graceful
 shutdown contract; the in-memory action ledger is not a crash-recovery journal.
 
-Tests cover real isolated child processes, precise targeting, PID-generation
-checks, kill/stop/restart, suspend/resume, full local app wiring without harness,
-SIGTERM during an accepted injection, duplicate restore, timeout and failure
-reporting. They do not deploy a real YDB cluster or stop an installed systemd unit.
-
-
 ### Local cluster discovery
 
 For ydbd processes on the orchestrator host, start with one reachable viewer URL:
@@ -639,12 +548,9 @@ against the local process and its IC and monitoring ports. It can suspend a
 static node, resume that same process and run the supported tablet faults. If all
 local processes have been replaced, restart Nemesis to select the cluster again.
 
-To enable process termination and restart, pass `--local-process-config /path/processes.yaml`.
-The file supplies the executable, UID, kind, IC port and explicit restart recipe. Node ID, slot ID,
-rack, datacenter and pile may be omitted in discovery mode; they come from the
-cluster. Host defaults to localhost. The file is reread on refresh so new process recipes can
-be added without restarting Nemesis. Tablet kill actions use discovered gRPC
-endpoints. Other host/network/disk actions remain disabled in local process mode.
+Local process faults require Linux pidfd support. Nemesis keeps the descriptor
+until restore so a replacement process cannot receive the resume signal.
+Tablet faults use the discovered gRPC endpoints.
 
 `TOPOLOGY_REFRESH_SEC` defaults to 15 and `TOPOLOGY_MAX_AGE_SEC` to 90. Inspect
 `GET /api/discovery` for endpoints, generation, age, errors and deferred updates.

@@ -36,9 +36,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from ydb.tests.stability.nemesis.internal.shutdown import ShutdownCoordinator
-from ydb.tests.stability.nemesis.internal.agent.nemesis.local_process import (
-    load_process_specs, ProcessController, local_definitions,
-)
+from ydb.tests.stability.nemesis.internal.agent.nemesis.local_process import LocalProcessRunner, ProcessController
 import atexit
 import logging
 import sys
@@ -107,22 +105,16 @@ def initialize_app():
 def _initialize_app_body():
     settings = get_settings()
 
-    process_specs = (load_process_specs(settings.local_process_config, discovery=bool(getattr(settings, "cluster_endpoint", "")))
-                     if settings.local_process_config else None)
-    discovery = None
-    snapshot = None
+    discovery = snapshot = controller = None
+    definitions = NEMESIS_TYPES
     if getattr(settings, "cluster_endpoint", ""):
-        from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.discovery import ClusterDiscovery
-        discovery = ClusterDiscovery(settings.cluster_endpoint, max_age=settings.topology_max_age_sec)
-        snapshot = discovery.fetch(process_specs)
-        process_specs = snapshot.specs
-        discovery.publish(snapshot)
-    controller = ProcessController(process_specs) if process_specs is not None else None
-    definitions = (local_definitions(NEMESIS_TYPES, controller)
-                   if process_specs is not None else NEMESIS_TYPES)
-    if discovery is not None:
-        from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.discovery import DiscoveredTabletRunner
+        from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.discovery import ClusterDiscovery, DiscoveredTabletRunner
         from ydb.tests.stability.nemesis.internal.nemesis.cluster_entries import _KILL_TABLET_SPECS
+        discovery = ClusterDiscovery(settings.cluster_endpoint, max_age=settings.topology_max_age_sec)
+        snapshot = discovery.fetch()
+        discovery.publish(snapshot)
+        controller = ProcessController(snapshot.specs)
+        definitions = {"SuspendNodeNemesis": {**NEMESIS_TYPES["SuspendNodeNemesis"], "runner": LocalProcessRunner(controller)}}
         for name, actor, _ in _KILL_TABLET_SPECS:
             definitions[name] = {**NEMESIS_TYPES[name], "runner": DiscoveredTabletRunner(discovery, actor._tablet_type)}
     global _cluster_discovery
@@ -140,8 +132,7 @@ def _initialize_app_body():
     )
 
     if settings.nemesis_type != "agent":
-        loaded_hosts = ([process_specs[0].host] if process_specs is not None
-                        else get_hosts_from_yaml(settings.yaml_config_location))
+        loaded_hosts = snapshot.inventory.hosts if snapshot else get_hosts_from_yaml(settings.yaml_config_location)
         print(f"Loaded hosts: {loaded_hosts}")
 
         orchestrator_router.mon_port = settings.mon_port
@@ -164,7 +155,7 @@ def _initialize_app_body():
         if topology is None:
             topology = ClusterTopologyModel(cluster_yaml_path())
             current_app.config["NEMESIS_TOPOLOGY"] = topology
-        inventory = snapshot.inventory if snapshot else ClusterInventory(topology, agent_hosts=loaded_hosts, process_specs=process_specs)
+        inventory = snapshot.inventory if snapshot else ClusterInventory(topology, agent_hosts=loaded_hosts)
         metrics = NemesisMetrics()
         failure_guard = FailureModelGuard(
             topology, total_slots=len(inventory.slots), inventory=inventory, metrics=metrics
@@ -258,7 +249,7 @@ def _initialize_app_body():
             bridge_ready=lambda: bridge_ready(
                 inventory, topology.pile_names,
                 lambda h: f"http://{orchestrator_router.agent_http_host(h)}:{orchestrator_router.mon_port}"),
-            admission=LocalAdmission() if process_specs is not None else None,
+            admission=LocalAdmission() if discovery else None,
             plan_inject=orchestrator_router.chaos_store.plan_inject_target,
             plan_extract=orchestrator_router.chaos_store.plan_extract_target,
             dispatch=lambda cmd: dispatcher.dispatch(cmd, track_history=True),
@@ -269,13 +260,11 @@ def _initialize_app_body():
         if discovery is not None:
             engine.check_topology = discovery.check
             discovery.start(engine=engine, controller=controller, service=execution_service,
-                            interval=settings.topology_refresh_sec,
-                            specs_source=(lambda: load_process_specs(settings.local_process_config, discovery=True))
-                            if settings.local_process_config else None)
+                            interval=settings.topology_refresh_sec)
         # Boundary scheduler, started on demand via /api/scheduler/start.
         orchestrator_router.nemesis_scheduler = BoundaryNemesisScheduler(
             engine=engine,
-            enabled_types=list(definitions) if process_specs is not None else None,
+            enabled_types=list(definitions) if discovery else None,
             guard=failure_guard,
             inventory=inventory,
             recovery_probe=probe,

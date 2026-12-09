@@ -44,7 +44,7 @@ CREATE EXTERNAL DATA SOURCE TestDataSource WITH (
 )
 ```
 
-Чтобы сменить секрет, повторите параметры текущего подключения и задайте новый путь в поле `PASSWORD_SECRET_PATH`. Следующий запрос изменяет секрет внешнего источника данных `TestDataSource` с `test_secret` на `new_test_secret`.
+Чтобы сменить секрет, повторите параметры текущего подключения и задайте новый путь в поле `PASSWORD_SECRET_PATH`. Следующий запрос изменяет секрет внешнего источника данных `TestDataSource` на `new_test_secret`.
 
 ```yql
 CREATE OR REPLACE EXTERNAL DATA SOURCE TestDataSource WITH (

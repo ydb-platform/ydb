@@ -74,7 +74,7 @@ private:
             .AddFamily(TableId, 1, 0)
             .AddColumnToFamily(TableId, Marker, 1)
             .SetRoom(TableId, ColdTier, ColdChannel, {ColdChannel}, ColdChannel)
-            .AddFamily(TableId, ColdTier, ColdTier)
+            .AddFamily(TableId, ColdTier, ColdTier, /* isNamedTier */ true)
             .SetFamilyBlobs(TableId, 0, 64, 512)
             .SetFamilyBlobs(TableId, ColdTier, 64, 512)
             .SetFamilyIndexPlacement(TableId, ColdTier, KeyIndexInDescriptor, GroupIndexesInDescriptor)

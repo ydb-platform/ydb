@@ -1,6 +1,7 @@
 #include "kqp_scan_data.h"
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
@@ -15,6 +16,10 @@
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
+
+#include <algorithm>
+#include <functional>
+#include <utility>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -649,6 +654,192 @@ TBytesStatistics TKqpScanComputeContext::TScanData::TBlockBatchReader::AddData(c
 {
     Y_ABORT_UNLESS(false, "Batch of TOwnedCellVec should never be called for BlockBatchReader!");
     return TBytesStatistics();
+}
+
+namespace {
+
+template <class T, class TEqual = std::equal_to<>>
+void AppendUnique(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source, TEqual equal = {}) {
+    for (const auto& item : source) {
+        if (std::none_of(target.begin(), target.end(), [&](const T& current) {
+                return equal(current, item);
+            })) {
+            *target.Add() = item;
+        }
+    }
+}
+
+void MergeColumns(google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& target, const google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& source) {
+    AppendUnique(target, source, [](const NColumnShard::TColumn& lhs, const NColumnShard::TColumn& rhs) {
+        return lhs.GetId() == rhs.GetId() && lhs.GetName() == rhs.GetName();
+    });
+}
+
+void MergeReserveMemory(NColumnShard::TReserveMemoryDetails& target, const NColumnShard::TReserveMemoryDetails& source) {
+    auto& stages = *target.MutableStages();
+    for (const auto& stage : source.GetStages()) {
+        const auto it = std::find_if(stages.begin(), stages.end(), [&stage](const auto& current) {
+            return stage.GetStage() == current.GetStage();
+        });
+        auto& current = it == stages.end() ? *stages.Add() : *it;
+        current.SetStage(stage.GetStage());
+        AppendUnique(*current.MutableMemoryTypes(), stage.GetMemoryTypes());
+    }
+    if (source.HasRequestedBytes()) {
+        target.SetRequestedBytes(target.GetRequestedBytes() + source.GetRequestedBytes());
+    }
+}
+
+void MergeBuildResult(NColumnShard::TBuildResultDetails& target, const NColumnShard::TBuildResultDetails& source) {
+    if (source.HasPageBounds()) {
+        const auto& bounds = source.GetPageBounds();
+        if (target.HasPageBounds()) {
+            auto& current = *target.MutablePageBounds();
+            current.SetMinStartIndex(std::min(current.GetMinStartIndex(), bounds.GetMinStartIndex()));
+            current.SetMaxStartIndex(std::max(current.GetMaxStartIndex(), bounds.GetMaxStartIndex()));
+            current.SetMinRecordsCount(std::min(current.GetMinRecordsCount(), bounds.GetMinRecordsCount()));
+            current.SetMaxRecordsCount(std::max(current.GetMaxRecordsCount(), bounds.GetMaxRecordsCount()));
+        } else {
+            *target.MutablePageBounds() = bounds;
+        }
+    }
+}
+
+void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
+    switch (source.GetDetailsCase()) {
+        case NColumnShard::TStep::kReserveMemory:
+            MergeReserveMemory(*target.MutableReserveMemory(), source.GetReserveMemory());
+            break;
+        case NColumnShard::TStep::kFetchColumns:
+            MergeColumns(*target.MutableFetchColumns()->MutableColumns(), source.GetFetchColumns().GetColumns());
+            break;
+        case NColumnShard::TStep::kAssemble:
+            MergeColumns(*target.MutableAssemble()->MutableColumns(), source.GetAssemble().GetColumns());
+            break;
+        case NColumnShard::TStep::kPKFilter:
+            MergeColumns(*target.MutablePKFilter()->MutableColumns(), source.GetPKFilter().GetColumns());
+            AppendUnique(*target.MutablePKFilter()->MutablePredicates(), source.GetPKFilter().GetPredicates());
+            break;
+        case NColumnShard::TStep::kShardingFilter:
+            MergeColumns(*target.MutableShardingFilter()->MutableColumns(), source.GetShardingFilter().GetColumns());
+            break;
+        case NColumnShard::TStep::kDeletionFilter:
+            MergeColumns(*target.MutableDeletionFilter()->MutableColumns(), source.GetDeletionFilter().GetColumns());
+            break;
+        case NColumnShard::TStep::kPrepareResult: {
+            auto& flags = *target.MutablePrepareResult()->MutableStartResultBuildingInplace();
+            for (const bool flag : source.GetPrepareResult().GetStartResultBuildingInplace()) {
+                if (std::find(flags.begin(), flags.end(), flag) == flags.end()) {
+                    flags.Add(flag);
+                }
+            }
+            break;
+        }
+        case NColumnShard::TStep::kBuildResult:
+            MergeBuildResult(*target.MutableBuildResult(), source.GetBuildResult());
+            break;
+        case NColumnShard::TStep::DETAILS_NOT_SET:
+            break;
+    }
+}
+
+void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source) {
+    target.SetSum(target.GetSum() + source.GetSum());
+    target.SetCount(target.GetCount() + source.GetCount());
+}
+
+void MergeStep(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
+    target.SetCalls(target.GetCalls() + source.GetCalls());
+    target.SetActiveTimeUs(
+        (TDuration::MicroSeconds(target.GetActiveTimeUs()) + TDuration::MicroSeconds(source.GetActiveTimeUs())).MicroSeconds());
+    target.SetWaitTimeUs(
+        (TDuration::MicroSeconds(target.GetWaitTimeUs()) + TDuration::MicroSeconds(source.GetWaitTimeUs())).MicroSeconds());
+    if (source.HasInputRows()) {
+        MergeMeasurement(*target.MutableInputRows(), source.GetInputRows());
+    }
+    if (source.HasOutputRows()) {
+        MergeMeasurement(*target.MutableOutputRows(), source.GetOutputRows());
+    }
+    if (source.HasInputBytes()) {
+        MergeMeasurement(*target.MutableInputBytes(), source.GetInputBytes());
+    }
+    if (source.HasOutputBytes()) {
+        MergeMeasurement(*target.MutableOutputBytes(), source.GetOutputBytes());
+    }
+    if (source.HasReadBytes()) {
+        MergeMeasurement(*target.MutableReadBytes(), source.GetReadBytes());
+    }
+    if (target.GetDetailsCase() == NColumnShard::TStep::DETAILS_NOT_SET || target.GetDetailsCase() == source.GetDetailsCase()) {
+        MergeStepDetails(target, source);
+    }
+}
+
+template <class T>
+void InsertAt(google::protobuf::RepeatedPtrField<T>& values, int index, T&& value) {
+    *values.Add() = std::move(value);
+    for (int i = values.size() - 1; i > index; --i) {
+        values.SwapElements(i, i - 1);
+    }
+}
+
+void MergeMetastep(NColumnShard::TMetastep& target, NColumnShard::TMetastep& source) {
+    auto& steps = *target.MutableSteps();
+    auto& incomingSteps = *source.MutableSteps();
+    // Insert missing steps before the next shared step, preserving script order where possible.
+    int insertBefore = steps.size();
+    for (auto it = incomingSteps.rbegin(); it != incomingSteps.rend(); ++it) {
+        const auto existing = std::find_if(steps.begin(), steps.end(), [&](const NColumnShard::TStep& step) {
+            return step.GetName() == it->GetName();
+        });
+        if (existing != steps.end()) {
+            insertBefore = std::min(insertBefore, static_cast<int>(existing - steps.begin()));
+            MergeStep(*existing, *it);
+        } else {
+            InsertAt(steps, insertBefore, std::move(*it));
+        }
+    }
+}
+
+void MergeScanStats(NColumnShard::TScanStats& target, NColumnShard::TScanStats&& source) {
+    auto& metasteps = *target.MutableMetasteps();
+    for (auto& incoming : *source.MutableMetasteps()) {
+        const auto kind = incoming.GetKind();
+        const auto existing = std::find_if(metasteps.begin(), metasteps.end(), [kind](const NColumnShard::TMetastep& metastep) {
+            return metastep.GetKind() == kind;
+        });
+        if (existing != metasteps.end()) {
+            MergeMetastep(*existing, incoming);
+        } else {
+            const auto next = std::find_if(metasteps.begin(), metasteps.end(), [kind](const NColumnShard::TMetastep& metastep) {
+                return metastep.GetKind() > kind;
+            });
+            InsertAt(metasteps, next - metasteps.begin(), std::move(incoming));
+        }
+    }
+}
+
+} // namespace
+
+void TKqpScanComputeContext::TScanData::AddCsScanStats(NColumnShard::TScanStats&& stats, ui64 tabletId) {
+    if (!ProfileStats) {
+        return;
+    }
+    auto [it, inserted] = ProfileStats->CsScanStats.try_emplace(tabletId, std::move(stats));
+    if (!inserted) {
+        MergeScanStats(it->second, std::move(stats));
+    }
+}
+
+void TKqpScanComputeContext::TScanData::FillCsScanStats(NYql::NDqProto::TDqComputeActorStats& dst) const {
+    if (!ProfileStats || ProfileStats->CsScanStats.empty()) {
+        return;
+    }
+    NKqpProto::TKqpComputeActorExtraStats extra;
+    auto& byTablet = *extra.MutableCsScanStats()->MutableByTablet();
+    for (const auto& [tabletId, stats] : ProfileStats->CsScanStats) {
+        byTablet[tabletId] = stats;
+    }
+    dst.MutableExtra()->PackFrom(extra);
 }
 
 void TKqpScanComputeContext::TScanData::UpdateStats(size_t rows, size_t bytes, TMaybe<ui64> shardId, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished) {

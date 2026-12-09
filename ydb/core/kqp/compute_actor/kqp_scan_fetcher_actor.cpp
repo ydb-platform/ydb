@@ -639,7 +639,7 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
     if (msg.CsScanStats) {
-        CsScanStats.push_back(std::move(*msg.CsScanStats));
+        CsScanStats.push_back({ state->TabletId, std::move(*msg.CsScanStats) });
     }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;

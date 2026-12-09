@@ -154,6 +154,8 @@ void TKqpScanComputeActor::FillExtraStats(NDqProto::TDqComputeActorStats* dst, b
             //                auto scanTaskExtraStats = taskExtraStats.MutableScanTaskExtraStats();
             //                scanTaskExtraStats->SetRetriesCount(TotalRetries);
             taskStats->MutableExtra()->PackFrom(taskExtraStats);
+
+            ScanData->FillCsScanStats(*dst);
         }
     }
 }
@@ -242,7 +244,9 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
     YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "Received TEvFetcherFinished",
         {"sender", ev->Sender});
     Y_ABORT_UNLESS(Fetchers.erase(ev->Sender) == 1);
-    // TODO: Aggregate and store ev->Get()->CsScanStats for task statistics.
+    for (auto& entry : ev->Get()->CsScanStats) {
+        ScanData->AddCsScanStats(std::move(entry.Stats), entry.TabletId);
+    }
     if (Fetchers.size() == 0) {
         ScanData->Finish();
         DoExecute();

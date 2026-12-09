@@ -19,14 +19,17 @@ const comparison = (name, before, after) => ({
   head_report_totals: { lines: 10001, coverage: after },
 });
 
-function mockCodecov(args, uploads, flags) {
+function mockCodecov(args, uploads, flags, totals = {}) {
   const calls = [];
   args.fetchImpl = async (input, options) => {
     const url = new URL(input);
     calls.push({ url, signal: options?.signal });
-    const body = url.pathname.endsWith('/uploads/') ? { results: uploads } : flags;
+    let body;
+    if (url.pathname.endsWith('/uploads/')) body = { results: uploads };
+    else if (url.pathname.endsWith('/totals/')) body = totals[url.searchParams.get('flag')];
+    else body = flags;
     if (body instanceof Error) throw body;
-    return { ok: true, json: async () => body };
+    return { ok: body !== undefined, json: async () => body };
   };
   return calls;
 }
@@ -68,7 +71,7 @@ async function fixture(t) {
     },
     context: { repo: { owner, repo }, payload: { pull_request: { number: 123, head: { sha: head }, base: { sha: base } } },
       serverUrl: 'https://github.com', runId: 456 },
-    core: { info() {}, warning() {} }, suites, head, base, resultDir,
+    core: { info() {}, warning() {} }, suites, head, base, resultDir, attempt: 1,
     fetchImpl: async () => { throw new Error('Tests must not access the network'); },
   };
   const write = (suite, conclusion, description, upload_name) => fs.writeFile(path.join(resultDir, suite + '.json'),
@@ -87,9 +90,9 @@ test('one short non-blocking status per selected component, preserving its own v
   await publish(args);
   assert.deepEqual(writes, [
     { owner, repo, sha: head, context: statusName('cli'), state: 'failure',
-      description: 'patch 75% (target 80%)', target_url: runUrl + '456' },
+      description: 'patch 75% (target 80%)', target_url: runUrl + '456/attempts/1' },
     { owner, repo, sha: head, context: statusName('sdk'), state: 'success',
-      description: 'patch 100% (target 80%)', target_url: runUrl + '456' },
+      description: 'patch 100% (target 80%)', target_url: runUrl + '456/attempts/1' },
   ]);
 });
 
@@ -118,7 +121,7 @@ test('real patch verdicts retain their color and use an optional per-component t
   assert.equal(calls[0].signal, calls[1].signal);
 });
 
-test('never substitutes other uploads, unmerged uploads, or a flag without comparable totals', async t => {
+test('only exact merged uploads can show totals and only an exact base can show a delta', async t => {
   const { args, writes, write } = await fixture(t);
   await Promise.all(suites.map(suite => write(suite, 'success', 'patch 100% (target 80%)', `${suite}-456-1`)));
   const calls = mockCodecov(args, [
@@ -130,10 +133,12 @@ test('never substitutes other uploads, unmerged uploads, or a flag without compa
   ]);
   await publish(args);
   assert.equal(calls.length, 2);
-  assert.ok(writes.every(s => s.description === 'patch 100% (target 80%)'));
+  assert.deepEqual(writes.map(({ description }) => description), [
+    'patch 100% (target 80%) · total 20.00%', 'patch 100% (target 80%)', 'patch 100% (target 80%)',
+  ]);
 });
 
-test('ambiguous and unavailable comparisons omit the total without retries or result changes', async t => {
+test('no total or verdict change when both the comparison and pinned head total are unavailable', async t => {
   const { args, writes, write } = await fixture(t);
   args.suites = ['cli'];
   await write('cli', 'failure', 'patch 75% (target 80%)', 'cli-456-1');
@@ -141,7 +146,7 @@ test('ambiguous and unavailable comparisons omit the total without retries or re
   for (const flags of [[dupe, dupe], new Error('Codecov unavailable')]) {
     const calls = mockCodecov(args, [upload('cli')], flags);
     await publish(args);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
   }
   assert.equal(writes.length, 2);
   assert.ok(writes.every(s => s.state === 'failure' && s.description === 'patch 75% (target 80%)'));
@@ -163,10 +168,31 @@ test('a rerun uses the same component context so it supersedes the earlier red r
   await write('cli', 'failure', 'patch 75% (target 80%)');
   await publish(args);
   await write('cli', 'success', 'patch 92% (target 80%)');
+  args.attempt = 2;
   await publish(args);
-  assert.deepEqual(writes.map(({ context, state }) => [context, state]), [
-    [statusName('cli'), 'failure'], [statusName('cli'), 'success'],
+  assert.deepEqual(writes.map(({ context, state, target_url }) => [context, state, target_url]), [
+    [statusName('cli'), 'failure', runUrl + '456/attempts/1'],
+    [statusName('cli'), 'success', runUrl + '456/attempts/2'],
   ]);
+});
+
+test('does not replace a newer pending retry status of the same run', async t => {
+  const { args, statuses, writes, write } = await fixture(t);
+  args.suites = ['cli'];
+  statuses.push({
+    context: statusName('cli'), target_url: runUrl + '456/attempts/3',
+    state: 'pending', creator: { login: 'github-actions[bot]' },
+  });
+  await write('cli', 'failure', 'patch 75% (target 80%)');
+  args.attempt = 2;
+  await publish(args);
+  assert.equal(writes.length, 0);
+
+  args.attempt = 3;
+  await publish(args);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].target_url, runUrl + '456/attempts/3');
+  assert.equal(writes[0].state, 'failure');
 });
 
 test('a newer status from this workflow is not overwritten by an older run', async t => {
@@ -206,6 +232,42 @@ test('an unmeasured patch is not marked red or shown as a made-up percentage', a
     [[statusName('workload'), 'patch n/a (no measured lines)', 'success']]);
 });
 
+test('an unmeasured patch can still show the total and delta from the exact uploads', async t => {
+  const { args, writes, write } = await fixture(t);
+  args.suites = ['cli', 'cpp_sdk'];
+  await Promise.all([
+    write('cli', 'neutral', 'patch n/a (no measured lines)', 'cli-456-2'),
+    write('cpp_sdk', 'failure', 'patch 75% (target 80%)', 'cpp_sdk-456-1'),
+  ]);
+  args.attempt = 2;
+  const calls = mockCodecov(args, [upload('cli', 'merged', 'cli-456-2'), upload('cpp_sdk')], [
+    comparison('cli', 64.25, 71.62),
+    { ...comparison('cpp_sdk', 54.00, 54.38), base_report_totals: null },
+  ]);
+  await publish(args);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(writes.map(({ context, description, state }) => [context, description, state]), [
+    [statusName('cli'), 'patch n/a (no measured lines) · total 71.62% (+7.37%)', 'success'],
+    [statusName('sdk'), 'patch 75% (target 80%) · total 54.38%', 'failure'],
+  ]);
+});
+
+test('a test-only PR can show the pinned head total when main has no report', async t => {
+  const { args, writes, write } = await fixture(t);
+  args.suites = ['cli'];
+  await write('cli', 'neutral', 'patch n/a (no measured lines)', 'cli-456-1');
+  const calls = mockCodecov(args, [upload('cli')], undefined, {
+    cli: { totals: { lines: 34363, coverage: 71.62 } },
+  });
+  await publish(args);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url.origin + calls[2].url.pathname, codecovUrl + '/totals/');
+  assert.deepEqual(Object.fromEntries(calls[2].url.searchParams), { sha: head, flag: 'cli' });
+  assert.ok(calls.every(({ signal }) => signal === calls[0].signal));
+  assert.equal(writes[0].description, 'patch n/a (no measured lines) · total 71.62%');
+  assert.equal(writes[0].state, 'success');
+});
+
 test('does not publish for a stale SHA, closed or retargeted PR', async t => {
   const { args, writes, pr } = await fixture(t);
   for (const change of [{ state: 'closed' }, { state: 'open', base: { ref: 'release' } },
@@ -232,7 +294,8 @@ test('a measurement error shows no fabricated percentage and does not hide other
   await write('cli_workload', 'success', 'patch 100% (target 80%)');
   await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli, cpp_sdk/);
   assert.deepEqual(writes.map(({ state, description }) => [state, description]), [
-    ['error', 'Patch coverage could not be measured'], ['error', 'Patch coverage could not be measured'],
+    ['error', 'Patch coverage could not be measured (attempt 1)'],
+    ['error', 'Patch coverage could not be measured (attempt 1)'],
     ['success', 'patch 100% (target 80%)'],
   ]);
 });
@@ -240,6 +303,7 @@ test('a measurement error shows no fabricated percentage and does not hide other
 test('rejects unknown suites and surfaces GitHub API errors', async t => {
   const { args, writes, write } = await fixture(t);
   await assert.rejects(publish({ ...args, suites: ['../outside'] }), /Invalid patch coverage components/);
+  await assert.rejects(publish({ ...args, attempt: '2' }), /Invalid pinned PR base, head or workflow attempt/);
   await write('cli', 'success', 'patch 100% (target 80%)');
   args.github.rest.repos.createCommitStatus = async () => { throw new Error('Missing statuses: write'); };
   await assert.rejects(publish(args), /Missing statuses: write/);

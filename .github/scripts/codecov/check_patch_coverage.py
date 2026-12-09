@@ -83,7 +83,7 @@ class PatchPolicy:
 def load_patch_policy(path: Path, flag: str) -> PatchPolicy:
     """Read the trusted Codecov YAML's JSON form, never a second threshold.
 
-    The workflow uses Ruby's safe YAML loader (already used by helper CI) so
+    The workflow uses Ruby's safe YAML loader to pass config as JSON, so
     this offline checker needs no additional Python packages. Missing, auto or
     ambiguous patch targets are errors, not a fallback to a hardcoded value.
     """

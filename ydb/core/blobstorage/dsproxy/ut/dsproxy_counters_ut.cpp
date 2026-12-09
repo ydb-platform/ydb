@@ -37,6 +37,8 @@ Y_UNIT_TEST(CountThroughputWithLimitedMonitoring) {
 
     mon->CountThroughput(NKikimrBlobStorage::TabletLog, 256);
     UNIT_ASSERT(!counters->FindSubgroup("subsystem", "throughput"));
+}
+
 Y_UNIT_TEST(BatchedLatencyMatchesIndividualUpdates) {
     constexpr auto kind = TGroupStat::EKind::GET_FAST;
     const auto start = TInstant::Seconds(1);

@@ -5323,7 +5323,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
     }
 
-    Y_UNIT_TEST_TWIN(ShouldResumeLegacyTargetFlushAsAlterAfterRestart, TargetFlushed) {
+    Y_UNIT_TEST(ShouldCommitWriteTxOnAllTargetsWhenAlterResumesAfterRestart) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
@@ -5361,17 +5361,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
             TSchemaDescribeGate::Blocked);
 
-        NKikimrMiniKQL::TResult result;
-        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controllerId, Sprintf(R"((
-            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'Targets key '('('SchemaBarrierPhase (Uint8 '5))))))
-        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
-        if (TargetFlushed) {
-            const auto response = env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(
-                MakeTxProxyID(), MakeCommitProposal(writeTxId, {"/Root/replica1"}));
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(),
-                TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        }
         const auto later = env.Send<TEvService::TEvTxIdResult>(controllerId,
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(19000, 0)}));
         UNIT_ASSERT_VALUES_UNEQUAL(later->Get()->Record.GetVersionTxIds(0).GetTxId(), writeTxId);

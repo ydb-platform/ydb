@@ -165,12 +165,12 @@ jobs:
       run: python3 .github/scripts/analytics/data_mart_executor.py --query_path .github/scripts/analytics/data_mart_queries/pr_check_stats.sql --table_path analytics/pr_check_stats --store_type column --partition_keys date --primary_keys date
     - name: Export GitHub issues
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       continue-on-error: true
       run: python3 .github/scripts/analytics/export_issues_to_ydb.py
     - name: Export GitHub pull_requests
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       continue-on-error: true
       run: python3 .github/scripts/analytics/export_pull_requests_to_ydb.py
     - name: Upload GitHub issue mapping table
@@ -383,11 +383,11 @@ jobs:
       run: python3 .github/scripts/utils/analytics/github_actions/provision_tables.py
     - name: Export GitHub job metrics
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
         CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || 'all' }}
       run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours 2
     - name: Export runner capacity
       continue-on-error: true
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       run: python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py

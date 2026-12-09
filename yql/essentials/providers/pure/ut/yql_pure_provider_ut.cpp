@@ -69,7 +69,7 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
     if (settings.EnablePeephole) {
         pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
                          bool hasNonDeterministicFunctions = false;
-                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, nullptr,
+                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, /*typeAnnotator=*/nullptr,
                                                      hasNonDeterministicFunctions, {.WithFinalStageRules = false});
                      }), "Peephole");
     }
@@ -461,7 +461,7 @@ Y_UNIT_TEST(PartitionsByKeysHandlerRepeatedAccess) {
                 (return (Commit! world sink))
             ))";
             const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
-            const auto expected = empty ? "[[\"0\";[]]]" : "[[\"2\";[\"1\";\"2\"]]]";
+            const auto expected = empty ? R"([["0";[]]])" : R"([["2";["1";"2"]]])";
             UNIT_ASSERT(result == NYT::NodeFromYsonString(expected));
         }
     }

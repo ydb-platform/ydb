@@ -82,7 +82,7 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
         pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
                          bool hasNonDeterministicFunctions = false;
                          // The final stage deliberately removes AssumeUnique and AssumeDistinct.
-                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, nullptr,
+                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, /*typeAnnotator=*/nullptr,
                                                      hasNonDeterministicFunctions, {.WithFinalStageRules = false});
                      }), "Peephole");
     }

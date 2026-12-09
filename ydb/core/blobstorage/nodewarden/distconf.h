@@ -160,14 +160,16 @@ namespace NKikimr::NStorage {
 
             struct TEvConfigProposed : TEventLocal<TEvConfigProposed, EvConfigProposed> {
                 std::optional<TString> ErrorReason;
+                bool NoQuorum = false;
                 std::optional<TStorageConfigMeta> ProposedConfig;
 
                 explicit TEvConfigProposed(const NKikimrBlobStorage::TStorageConfig& config)
                     : ProposedConfig(std::in_place, config)
                 {}
 
-                explicit TEvConfigProposed(TString errorReason)
+                TEvConfigProposed(TString errorReason, bool noQuorum)
                     : ErrorReason(std::move(errorReason))
+                    , NoQuorum(noQuorum)
                 {}
             };
         };
@@ -414,6 +416,8 @@ namespace NKikimr::NStorage {
         void StartStateStorageSelfHealRefresh();
         void CancelStateStorageSelfHealRefresh();
 
+        TActorId StartupBridgeFailoverActor;
+
         // root node operation
         enum class ERootState {
             INITIAL,       // possible binding, no scepter, no operation in progress
@@ -513,6 +517,7 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
+        void StartBridgeFailoverOnStartup();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // PDisk configuration retrieval and storing

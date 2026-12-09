@@ -1,15 +1,19 @@
 #include "json_change_record.h"
 
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
+#include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 
+<<<<<<< HEAD
 #include <contrib/libs/rapidjson/include/rapidjson/reader.h>
+=======
+#include <contrib/libs/zstd/include/zstd.h>
+>>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 
 #include <library/cpp/json/json_writer.h>
-#include <library/cpp/json/rapidjson_helpers.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <util/generic/algorithm.h>
@@ -20,6 +24,7 @@ namespace NKikimr::NReplication::NService {
 
 namespace {
 
+<<<<<<< HEAD
 // NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
 // callback adapter is private to the JSON library. This local bridge lets
 // replication parse CDC doubles exactly while retaining the existing schema
@@ -93,6 +98,14 @@ public:
 private:
     NJson::TJsonCallbacks& Callbacks;
 };
+=======
+bool IsSupportedSetting(TStringBuf setting) {
+    return setting == "data"
+        || setting == "compression"
+        || setting == "compressionLevel"
+        || setting == "cacheMode";
+}
+>>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 
 class TSchemaKeyParser: public NJson::TParserCallbacks {
 public:
@@ -186,13 +199,8 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
 }
 
 bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-    NJson::TStringBufStreamWrapper input(body);
     TSchemaKeyParser parser(json);
-    TRapidJsonCallbacks callbacks(parser);
-    rapidjson::Reader reader;
-    // CDC emits enough digits to recover the original double exactly.
-    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
-    if (reader.Parse<flags>(input, callbacks) && parser.OnEnd()) {
+    if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
         return ValidateYsonMetadata(json, error);
     }
 

@@ -1,3 +1,5 @@
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
@@ -924,36 +926,65 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
 
     Y_UNIT_TEST_TWIN(FdwHitSkipsStageProgramBuild, NewRbo) {
         auto settings = ExternalTracingSettings();
-        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
-        tableService.SetEnableNewRBO(NewRbo);
-        NKqp::DisableRowTableDmlFallbacks(tableService);
+        settings.SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        NKqp::DisableRowTableDmlFallbacks(*config);
+        config->SetCompileMaxActiveRequests(2);
         NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
         auto client = kikimr.GetQueryClient();
-        const auto dir = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        const auto dir = runtime.WaitFuture(kikimr.GetSchemeClient().MakeDirectory("/Root/_temp"));
         UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
         const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
-        auto read = [&](ui32 table, const TString& traceparent, bool reuse) {
-            const TString path = TStringBuilder() << "`/Root/_temp/_pool_" << table << "`";
-            auto create = client.ExecuteQuery("CREATE TABLE " + path + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
-                NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/_pool_" << table << "`"; };
+        for (ui32 table : {17, 93}) {
+            const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(table) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
+                NYdb::NQuery::TTxControl::NoTx()));
             UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
-            const auto write = client.ExecuteQuery(TStringBuilder() << "UPSERT INTO " << path << " (id) VALUES (" << table << "u)", tx).GetValueSync();
+            const auto write = runtime.WaitFuture(client.ExecuteQuery(TStringBuilder() << "UPSERT INTO " << path(table) << " (id) VALUES (" << table << "u)", tx));
             UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-            const auto result = client.ExecuteQuery("SELECT id FROM " + path, tx,
-                NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent)).GetValueSync();
+        }
+        const TString firstTrace = "00-17171717171717171717171717171717-1717171717171717-01";
+        const TString secondTrace = "00-93939393939393939393939393939393-9393939393939393-01";
+        auto read = [&](ui32 table, const TString& traceparent) {
+            return client.ExecuteQuery("SELECT id FROM " + path(table), tx,
+                NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent));
+        };
+
+        // Hold the first plan before publication until the second request has looked it up.
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvCompileResponse> blocked(runtime, [](const auto& ev) {
+            return bool(ev->Get()->CapturedGenericPlan);
+        });
+        auto first = read(17, firstTrace);
+        runtime.WaitFor("captured FDW plan", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        const auto secondParent = NWilson::TTraceId::FromTraceparentHeader(secondTrace);
+        const TString secondId(static_cast<const char*>(secondParent.GetTraceIdPtr()), secondParent.GetTraceIdSize());
+        bool lookedUp = false;
+        const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](auto& ev) {
+            const auto& span = ev->Get()->Span;
+            lookedUp |= span.trace_id() == secondId && span.name() == "Lookup FDW plan";
+        });
+        auto second = read(93, secondTrace);
+        runtime.WaitFor("concurrent FDW lookup", [&] { return lookedUp; }, TDuration::Seconds(30));
+        blocked.Stop().Unblock();
+
+        auto check = [&](auto future, ui32 table, const TString& traceparent, bool reuse) {
+            const auto result = runtime.WaitFuture(future);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             auto rows = result.GetResultSetParser(0);
             UNIT_ASSERT(rows.TryNextRow());
             UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);
-            const auto trace = WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
+            const auto trace = kikimr.RunCall([&] {
+                return WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
+            });
             const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.fdw_temp_table_plan_hit");
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Build MiniKQL stage program") != nullptr, !reuse, trace.PrintTraces());
         };
-        read(17, "00-17171717171717171717171717171717-1717171717171717-01", false);
-        read(93, "00-93939393939393939393939393939393-9393939393939393-01", true);
+        check(first, 17, firstTrace, false);
+        check(second, 93, secondTrace, true);
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {

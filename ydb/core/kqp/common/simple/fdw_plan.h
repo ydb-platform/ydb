@@ -1,5 +1,7 @@
 #pragma once
 
+#include <library/cpp/threading/future/fwd.h>
+
 #include <util/digest/multi.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -86,9 +88,12 @@ struct TFdwGenericPlan {
     }
 };
 
+using TFdwPlanPtr = std::shared_ptr<const TFdwGenericPlan>;
+using TFdwPlanFuture = NThreading::TFuture<TFdwPlanPtr>;
+
 // One instance belongs to a compilation attempt and its retry.
 struct TFdwPlanRequest {
-    std::function<std::shared_ptr<const TFdwGenericPlan>(const TFdwGenericPlanKey&, const TVector<TFdwTableSize>&)> Lookup;
+    std::function<TFdwPlanFuture(const TFdwGenericPlanKey&, const TVector<TFdwTableSize>&)> Lookup;
     std::function<void(const TFdwGenericPlan&)> Reject;
     TString QueryContext;
     bool DisablePgCompatibility = false;

@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <yql/essentials/ast/serialize/yql_expr_serialize.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
@@ -269,6 +270,54 @@ bool BindPhysicalTables(google::protobuf::Message& message, const TTableBindings
     return true;
 }
 
+class TFdwPlanLookupTransformer final : public TGraphTransformerBase {
+public:
+    using TLookup = std::function<TFdwPlanFuture(const TExprNode::TPtr&, TExprContext&)>;
+
+    TFdwPlanLookupTransformer(std::shared_ptr<TFdwPlanRequest> request, TLookup lookup)
+        : Request(std::move(request))
+        , Lookup(std::move(lookup))
+    {}
+
+    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        output = input;
+        if (LookedUp) {
+            return TStatus::Ok;
+        }
+        LookedUp = true;
+        Pending = Lookup(input, ctx);
+        if (!Pending.Initialized()) {
+            return TStatus::Ok;
+        }
+        if (!Pending.IsReady()) {
+            return TStatus::Async;
+        }
+        return DoApplyAsyncChanges(input, output, ctx);
+    }
+
+    NThreading::TFuture<void> DoGetAsyncFuture(const TExprNode&) override {
+        return Pending.IgnoreResult();
+    }
+
+    TStatus DoApplyAsyncChanges(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext&) override {
+        output = input;
+        Request->Candidate = Pending.GetValue();
+        Pending = {};
+        return TStatus::Ok;
+    }
+
+    void Rewind() override {
+        LookedUp = false;
+        Pending = {};
+    }
+
+private:
+    std::shared_ptr<TFdwPlanRequest> Request;
+    TLookup Lookup;
+    TFdwPlanFuture Pending;
+    bool LookedUp = false;
+};
+
 } // namespace
 
 bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
@@ -348,7 +397,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         std::optional<TFdwGenericPlanKey> Key;
     };
     auto state = std::make_shared<TSlotState>();
-    auto choose = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) {
+    auto lookup = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) -> TFdwPlanFuture {
         request->Candidate.reset();
         request->Captured.reset();
         request->Reused = false;
@@ -358,28 +407,30 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         state->Key.reset();
         if (!DescribeSlots(*request, *session, cluster, state->Tables, schemas, state->Sizes, types)) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported table metadata";
-            return false;
+            return {};
         }
         // Earlier passes may have folded input expressions. Reuse only the same optimizer input.
         auto normalized = NormalizeTables(input, state->Tables, ctx);
         if (!normalized) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: optimizer input has an unrecognized table reference";
-            return false;
+            return {};
         }
         const auto inputGraph = SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions);
         if (inputGraph.empty() || inputGraph.size() + schemas.size() > MaxFdwGenericPlanBytes) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported or oversized optimizer input";
-            return false;
+            return {};
         }
         TString key;
         TStringOutput out(key);
         ::SaveMany(&out, newRbo, request->Key, inputGraph, schemas);
         state->Key.emplace(request->QueryContext, request->DisablePgCompatibility, request->ConfigGeneration, std::move(key));
         if (!request->Lookup) {
-            return false;
+            return {};
         }
-        request->Candidate = request->Lookup(*state->Key, state->Sizes);
-        return request->Candidate != nullptr;
+        TCompileTraceScope trace(session->Query().CompileTrace.Get(), TCompileTraceLevels::Step, "Lookup FDW plan");
+        auto result = request->Lookup(*state->Key, state->Sizes);
+        trace.SetSuccess(true);
+        return result;
     };
     auto bind = CreateSinglePassFunctorTransformer([request, state, session, cluster, &transform, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         request->Reused = true;
@@ -458,7 +509,9 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         }
         return IGraphTransformer::TStatus::Ok;
     });
-    return CreateChoiceGraphTransformer(choose,
+    auto reuseOrPrepare = CreateChoiceGraphTransformer([request](const TExprNode::TPtr&, TExprContext&) {
+        return request->Candidate != nullptr;
+    },
         TTransformStage(CreateCompositeGraphTransformer({
             TTransformStage(bind.Release(), "BindFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR),
             TTransformStage(annotateBoundPlan, "AnnotateFdwExplainGraphs", TIssuesIds::DEFAULT_ERROR),
@@ -468,6 +521,10 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
             TTransformStage(prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR),
             TTransformStage(capture.Release(), "CaptureFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR)
         }, false), "PrepareAndCapture", TIssuesIds::DEFAULT_ERROR));
+    return CreateCompositeGraphTransformer({
+        TTransformStage(new TFdwPlanLookupTransformer(request, std::move(lookup)), "LookupFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR),
+        TTransformStage(reuseOrPrepare, "ReuseOrPrepareFdwPlan", TIssuesIds::DEFAULT_ERROR)
+    }, false);
 }
 
 } // namespace NKikimr::NKqp

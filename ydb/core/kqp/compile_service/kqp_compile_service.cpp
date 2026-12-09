@@ -25,7 +25,11 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <library/cpp/cache/cache.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/string/escape.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
@@ -53,6 +57,22 @@ struct TKqpCompileSettings {
     TInstant Deadline;
     ECompileActorAction Action;
     bool IsWarmupCompilation = false;
+};
+
+// Shared by the compile actor doing the lookup and the service publishing its result.
+class TFdwPlanBuild {
+public:
+    ~TFdwPlanBuild() {
+        Finish({});
+    }
+
+    void Finish(TFdwPlanPtr plan) {
+        if (auto notify = std::exchange(OnFinish, {})) {
+            notify(std::move(plan));
+        }
+    }
+
+    std::function<void(TFdwPlanPtr)> OnFinish;
 };
 
 struct TKqpCompileRequest {
@@ -95,6 +115,7 @@ struct TKqpCompileRequest {
     TGUCSettings::TPtr GUCSettings;
     TMaybe<TString> ApplicationName;
     TActorId CompileActor;
+    std::shared_ptr<TFdwPlanBuild> FdwBuild;
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NLWTrace::TOrbit Orbit;
@@ -761,6 +782,12 @@ private:
         Y_ABORT_UNLESS(compileResult->Query);
 
         auto compileRequest = RequestsQueue.FinishActiveRequest(*compileResult->Query);
+        // Wake waiters even when this compilation timed out, split, or produced an uncacheable result.
+        Y_DEFER {
+            if (compileRequest.FdwBuild) {
+                compileRequest.FdwBuild->Finish({});
+            }
+        };
         Y_ABORT_UNLESS(compileRequest.CompileActor == compileActorId);
         Y_ABORT_UNLESS(compileRequest.Uid == compileResult->Uid);
         LinkDependsOn(compileRequest.WaitSpan, ev->TraceId);
@@ -797,8 +824,11 @@ private:
                     } else if (compileRequest.RevalidatePgCompatibility) {
                         canJoinPrepare = QueryCache->Replace(compileResult);
                     } else {
-                        if (keepInCache && ev->Get()->CapturedGenericPlan && QueryCache->Insert(ev->Get()->CapturedGenericPlan)) {
-                            Counters->CompileQueryCacheEvicted->Inc();
+                        if (keepInCache && ev->Get()->CapturedGenericPlan) {
+                            if (QueryCache->Insert(ev->Get()->CapturedGenericPlan)) {
+                                Counters->CompileQueryCacheEvicted->Inc();
+                            }
+                            compileRequest.FdwBuild->Finish(ev->Get()->CapturedGenericPlan);
                         }
                         UpdateQueryCache(ctx, compileResult, keepInCache, compileRequest.CompileSettings.IsQueryActionPrepare, compileRequest.CompileSettings.IsWarmupCompilation);
                     }
@@ -1008,8 +1038,9 @@ private:
             fdwPlan->QueryContext = request.Query.CompilationContextKey();
             fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
             fdwPlan->ConfigGeneration = ConfigGeneration;
-            fdwPlan->Lookup = [cache = QueryCache](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
-                return cache->Find(key, sizes);
+            request.FdwBuild = std::make_shared<TFdwPlanBuild>();
+            fdwPlan->Lookup = [cache = QueryCache, build = request.FdwBuild](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
+                return cache->FindOrStartFdwBuild(key, sizes, *build);
             };
             fdwPlan->Reject = [cache = QueryCache](const TFdwGenericPlan& candidate) {
                 cache->EraseIfCurrent(candidate);
@@ -1552,28 +1583,45 @@ bool TKqpQueryCache::Insert(const std::shared_ptr<const TFdwGenericPlan>& plan) 
     return AddToLru(const_cast<TItem&>(*it));
 }
 
-std::shared_ptr<const TFdwGenericPlan> TKqpQueryCache::Find(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
+TFdwPlanFuture TKqpQueryCache::FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) {
+    // A restarted compilation can reach lookup again with different optimizer inputs.
+    build.Finish({});
+    const auto compatible = [&](const TVector<TFdwTableSize>& other) {
+        return std::ranges::equal(sizes, other, &TFdwTableSize::Fits);
+    };
     const TItem lookup(key);
     TGuard<TAdaptiveLock> guard(Lock);
-    const auto it = Index.find(lookup);
-    if (it == Index.end()) {
-        return {};
-    }
-    auto& item = const_cast<TItem&>(*it);
-    const auto& plan = item.Value.GenericPlan;
-    if (plan->Sizes.size() != sizes.size()) {
-        return {};
-    }
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        if (!sizes[i].Fits(plan->Sizes[i])) {
-            guard.Release();
-            YDB_LOG_DEBUG("FDW generic plan miss: table statistics changed", {"tableIndex", i});
-            return {};
+    if (const auto it = Index.find(lookup); it != Index.end()) {
+        auto& item = const_cast<TItem&>(*it);
+        const auto& plan = item.Value.GenericPlan;
+        if (compatible(plan->Sizes)) {
+            item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
+            List.Promote(&item);
+            return NThreading::MakeFuture(plan);
         }
     }
-    item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
-    List.Promote(&item);
-    return plan;
+
+    auto& builds = PendingFdwPlans[key];
+    for (const auto& pending : builds) {
+        if (compatible(pending->Sizes)) {
+            return pending->Result.GetFuture();
+        }
+    }
+    auto pending = std::make_shared<TPendingFdwPlan>(TPendingFdwPlan{sizes, NThreading::NewPromise<TFdwPlanPtr>()});
+    build.OnFinish = [cache = TIntrusivePtr<TKqpQueryCache>(this), key, pending](TFdwPlanPtr plan) {
+        {
+            TGuard<TAdaptiveLock> guard(cache->Lock);
+            auto it = cache->PendingFdwPlans.find(key);
+            Erase(it->second, pending);
+            if (it->second.empty()) {
+                cache->PendingFdwPlans.erase(it);
+            }
+        }
+        // Subscribers can enter the compiler again. Notify them outside the cache lock.
+        pending->Result.SetValue(std::move(plan));
+    };
+    builds.push_back(std::move(pending));
+    return {}; // This request owns the build.
 }
 
 void TKqpQueryCache::EraseIfCurrent(const TFdwGenericPlan& candidate) {

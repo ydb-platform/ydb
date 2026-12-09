@@ -5647,41 +5647,52 @@ CREATE TABLE TestTable (
         )", "Generated columns are not supported in column tables");
     }
 
-    Y_UNIT_TEST(StoredTypesPgDecimalStringUtf8) {
+    Y_UNIT_TEST(CreateStoredRejectsPostgreSQLType) {
+        TTestFixture fixture("CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));",
+            "", GeneratedColumnsPgAppConfig());
+
+        fixture.Rejects(R"(
+            CREATE TABLE StoredPg (
+                k Int32 NOT NULL,
+                payload PgText,
+                g PgText GENERATED ALWAYS AS (payload) STORED,
+                PRIMARY KEY (k)
+            );
+        )", "PostgreSQL types are not supported for STORED GENERATED columns");
+    }
+
+    Y_UNIT_TEST(StoredTypesDecimalStringUtf8) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                pg_value PgText NOT NULL,
                 decimal_value Decimal(22, 9) NOT NULL,
                 string_value String NOT NULL,
                 utf8_value Utf8 NOT NULL,
-                g_pg PgText NOT NULL GENERATED ALWAYS AS (pg_value) STORED,
                 g_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) STORED,
                 g_string String NOT NULL GENERATED ALWAYS AS (string_value) STORED,
                 g_utf8 Utf8 NOT NULL GENERATED ALWAYS AS (utf8_value) STORED,
                 PRIMARY KEY (k)
             );
-        )", "", GeneratedColumnsPgAppConfig());
+        )");
 
         fixture.Exec(R"(
-            INSERT INTO TestTable (k, pg_value, decimal_value, string_value, utf8_value)
-            VALUES (1, 'pg-one'pt, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
+            INSERT INTO TestTable (k, decimal_value, string_value, utf8_value)
+            VALUES (1, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-one";"12.34";"bytes-one";"Utf8-One"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["12.34";"bytes-one";"Utf8-One"]])");
 
         fixture.Exec(R"(
             UPDATE TestTable SET
-                pg_value = 'pg-two'pt,
                 decimal_value = Decimal("98.765", 22, 9),
                 string_value = "bytes-two",
                 utf8_value = Utf8("Utf8-Two")
             WHERE k = 1;
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-two";"98.765";"bytes-two";"Utf8-Two"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["98.765";"bytes-two";"Utf8-Two"]])");
     }
 
     Y_UNIT_TEST(StoredTypesTemporal) {

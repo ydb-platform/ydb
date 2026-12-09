@@ -115,6 +115,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(keyColumn && !keyColumn->HasDefaultFromExpression());
     }
 
+    Y_UNIT_TEST(CreateTableRejectsStoredGeneratedPostgreSQLType) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true));
+        EnableGeneratedColumns(runtime);
+        runtime.GetAppData().FeatureFlags.SetDisablePgCompatibility(false);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "pgint4" }
+            Columns { Name: "g" Type: "pgint4"
+                DefaultFromExpression { ExprText: "value" Stored: true DependencyColumnNames: ["value"] } }
+            KeyColumnNames: ["key"]
+        )", {{NKikimrScheme::StatusSchemeError, "PostgreSQL types are not supported for STORED GENERATED columns"}});
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(CreateTableWithVirtualGeneratedColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

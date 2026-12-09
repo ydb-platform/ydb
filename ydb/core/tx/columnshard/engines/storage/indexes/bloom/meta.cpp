@@ -1,7 +1,9 @@
 #include "meta.h"
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
+#include <ydb/core/local_indexes/bloom/sizing.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/array_power2.h>
 #include <ydb/core/tx/program/program.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
@@ -9,6 +11,9 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <library/cpp/deprecated/atomic/atomic.h>
+
+#include <bit>
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -32,24 +37,28 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
     }
     TDynBitMap filterBits;
     filterBits.Reserve(hashesCount * std::max<ui32>(indexHitsCount, 10) / std::log(2));
-    const ui64 bitsCount = filterBits.Size();
+    const ui32 bitsCount = filterBits.Size();
+    const ui32 pow2BitsCount = std::bit_floor(bitsCount - 1);
+    std::unique_ptr<TArrayPower2BitsStorage> pow2Bits;
+    if (pow2BitsCount >= TArrayPower2BitsStorage::MinBitSize) {
+        pow2Bits = std::make_unique<TArrayPower2BitsStorage>(pow2BitsCount);
+    }
 
-    const auto predNoBase = [&](const ui64 hash, const ui32 /*idx*/) {
+    const auto setHash = [&](const ui64 hash) {
         filterBits.Set(hash % bitsCount);
+        if (pow2Bits) {
+            (*pow2Bits)(hash);
+        }
     };
     while (dataOwners.size()) {
         GetDataExtractor()->VisitAll(
             dataOwners.front(),
             [&](const std::shared_ptr<arrow::Array>& arr, const ui64 hashBase) {
+                const auto pred = [&](const ui64 hash, const ui32 /*idx*/) {
+                    setHash(hashBase ? CombineHashes(hashBase, hash) : hash);
+                };
                 for (ui64 i = 0; i < hashesCount; ++i) {
-                    if (hashBase) {
-                        const auto predWithBase = [&](const ui64 hash, const ui32 /*idx*/) {
-                            filterBits.Set(CombineHashes(hashBase, hash) % bitsCount);
-                        };
-                        NArrow::NHash::TXX64::CalcForAll(arr, i, predWithBase);
-                    } else {
-                        NArrow::NHash::TXX64::CalcForAll(arr, i, predNoBase);
-                    }
+                    NArrow::NHash::TXX64::CalcForAll(arr, i, pred);
                 }
             },
             [&](const NArrow::NAccessor::TJsonValueView& data, const ui64 hashBase) {
@@ -59,17 +68,29 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBui
                 }
                 for (ui64 i = 0; i < hashesCount; ++i) {
                     const ui64 hash = NArrow::NHash::TXX64::CalcSimple(view.value(), i);
-                    if (hashBase) {
-                        filterBits[CombineHashes(hashBase, hash) % bitsCount] = true;
-                    } else {
-                        filterBits[hash % bitsCount] = true;
-                    }
+                    setHash(hashBase ? CombineHashes(hashBase, hash) : hash);
                 }
             });
         dataOwners.pop_front();
     }
 
-    const TString indexData = GetBitsStorageConstructor()->SerializeToString(std::move(filterBits));
+    TString indexData;
+    const double falsePositiveProbability = Request.ResolvedFalsePositiveProbability();
+    if (pow2Bits) {
+        if (const auto distinctCount = NLocalIndex::NBloom::EstimateDistinctCount(filterBits.Count(), bitsCount, hashesCount)) {
+            const ui64 estimatedBitsCount =
+                NLocalIndex::NBloom::CalculateBitCountForFalsePositiveProbability(*distinctCount, hashesCount, falsePositiveProbability);
+            const ui64 requestedBits = std::max<ui64>(TArrayPower2BitsStorage::MinBitSize, estimatedBitsCount);
+            if (requestedBits <= pow2BitsCount && pow2Bits->EstimateFalsePositiveProbability(hashesCount) <= falsePositiveProbability) {
+                auto trimmed =
+                    TrimBloomBitsStorageForFalsePositiveProbability(std::move(*pow2Bits), requestedBits, hashesCount, falsePositiveProbability);
+                indexData = GetBitsStorageConstructor()->SerializeToString(trimmed);
+            }
+        }
+    }
+    if (indexData.empty()) {
+        indexData = GetBitsStorageConstructor()->SerializeToString(std::move(filterBits));
+    }
     return { std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) };
 }
 

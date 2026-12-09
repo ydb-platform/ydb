@@ -17,26 +17,6 @@
 
 namespace NKikimr::NColumnShard {
 
-namespace {
-
-bool WaitsForCompaction(const EOverloadStatus status) {
-    switch (status) {
-        case EOverloadStatus::OverloadCompaction:
-        case EOverloadStatus::SmallBlobsQuota:
-        case EOverloadStatus::OverloadMetadata:
-            return true;
-        case EOverloadStatus::Disk:
-        case EOverloadStatus::ShardTxInFly:
-        case EOverloadStatus::ShardWritesInFly:
-        case EOverloadStatus::ShardWritesSizeInFly:
-        case EOverloadStatus::RejectProbability:
-        case EOverloadStatus::None:
-            return false;
-    }
-}
-
-}   // namespace
-
 TWriteGate::~TWriteGate() {
     Counters.GetCSCounters().WritingCounters->QueueWaitSize->Sub(WriteQueue.size());
 }
@@ -159,44 +139,55 @@ TWriteGate::TDrainedWrites TWriteGate::DrainWriteQueue(const TActorContext& ctx,
     }
     TDrainedWrites drained;
     const ui64 queuedBefore = WriteQueue.size();
-    bool compactionWait = false;
+    const bool mediatorTimeReady = MediatorTime.Ready();
     const TMonotonic now = ctx.Monotonic();
-    std::set<TInternalPathId> overloaded;
+    std::set<TInternalPathId> overloadedTables;
     for (auto it = WriteQueue.begin(); it != WriteQueue.end();) {
         const auto task = it++;
         const TInternalPathId pathId = task->GetInternalPathId();
         if (!IsTableWritable(pathId)) {
             drained.TableDropped.push_back(std::move(WriteQueue.extract(task).value()));
-        } else if (IsLockAborted(task->GetLockId())) {
+            continue;
+        }
+        if (IsLockAborted(task->GetLockId())) {
             drained.LockAborted.push_back(std::move(WriteQueue.extract(task).value()));
-        } else if (task->IsDeprecated(now)) {
+            continue;
+        }
+        if (task->IsDeprecated(now)) {
             // Waiting timed out: reply OVERLOADED with the concrete reason (SmallBlobs/Compaction/...) for graphs.
-            const EOverloadStatus overload = CheckCompactionBacklog(pathId);
+            const EOverloadStatus overload = mediatorTimeReady ? CheckCompactionBacklog(pathId) : EOverloadStatus::None;
             drained.TimedOut.emplace_back(std::move(WriteQueue.extract(task).value()), overload);
             Counters.GetCSCounters().WritingCounters->TimeoutRate->Inc();
-        } else if (!overloaded.contains(pathId)) {
-            if (const EOverloadStatus overload = CheckCompactionBacklog(pathId); overload != EOverloadStatus::None) {
-                overloaded.emplace(pathId);
-                Counters.GetCSCounters().OnWaitingOverload(overload);
-                compactionWait |= WaitsForCompaction(overload);
-                YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                    {"event", "wait_overload"},
-                    {"status", overload},
-                    {"pathId", pathId});
-            } else {
-                drained.ToStart.push_back(std::move(WriteQueue.extract(task).value()));
-            }
+            continue;
         }
+        if (!mediatorTimeReady) {
+            continue;
+        }
+        if (overloadedTables.contains(pathId)) {
+            continue;
+        }
+        if (const EOverloadStatus overload = CheckCompactionBacklog(pathId); overload != EOverloadStatus::None) {
+            overloadedTables.emplace(pathId);
+            Counters.GetCSCounters().OnWaitingOverload(overload);
+            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+                {"event", "wait_overload"},
+                {"status", overload},
+                {"pathId", pathId});
+            continue;
+        }
+        drained.ToStart.push_back(std::move(WriteQueue.extract(task).value()));
     }
 
-    ReportCompactionOverload(compactionWait);
-    if (!overloaded.empty() && !RetryScheduled) {
-        YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
-            {"event", "queue_on_write"},
-            {"size", overloaded.size()});
-    }
+    const bool needsOverloadRetry = !overloadedTables.empty();
+    ReportCompactionOverload(needsOverloadRetry);
     DrainWaitingForLoadedPortions(now, drained);
-    if (!overloaded.empty() || HasWaitingDeadline()) {
+    if (needsOverloadRetry && !RetryScheduled) {
+        YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+            {"event", "write_queue_overload_retry_scheduled"},
+            {"queuedWrites", WriteQueue.size()},
+            {"overloadedTables", overloadedTables.size()});
+    }
+    if (needsOverloadRetry || HasWaitingDeadline()) {
         ScheduleRetry(ctx);
     }
     // the counter is shared by all shards of the node, so each shard changes it only by its own delta
@@ -222,6 +213,11 @@ void TWriteGate::ScheduleRetry(const TActorContext& ctx) {
 }
 
 bool TWriteGate::HasWaitingDeadline() const {
+    if (std::any_of(WriteQueue.begin(), WriteQueue.end(), [](const TWriteTask& task) {
+            return task.GetDeadline().has_value();
+        })) {
+        return true;
+    }
     return std::any_of(WaitingForLoadedPortions.begin(), WaitingForLoadedPortions.end(), [](const TWaitingForLoadedPortions& waiting) {
         return waiting.Deadline.has_value();
     });
@@ -275,10 +271,10 @@ TWriteGate::TWritesOfLock TWriteGate::ExtractWritesOfLock(const ui64 lockId) {
     for (auto it = WriteQueue.begin(); it != WriteQueue.end();) {
         const auto task = it++;
         if (task->GetLockId() == lockId) {
-            extracted.WaitingForCompaction.push_back(std::move(WriteQueue.extract(task).value()));
+            extracted.QueuedWrites.push_back(std::move(WriteQueue.extract(task).value()));
         }
     }
-    Counters.GetCSCounters().WritingCounters->QueueWaitSize->Sub(extracted.WaitingForCompaction.size());
+    Counters.GetCSCounters().WritingCounters->QueueWaitSize->Sub(extracted.QueuedWrites.size());
 
     const auto firstOfLock =
         std::stable_partition(WaitingForLoadedPortions.begin(), WaitingForLoadedPortions.end(), [&](const TWaitingForLoadedPortions& waiting) {

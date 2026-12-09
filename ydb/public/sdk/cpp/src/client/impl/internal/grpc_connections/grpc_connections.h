@@ -38,7 +38,6 @@ namespace NTrace {
 
 constexpr TDeadline::Duration GRPC_KEEP_ALIVE_TIMEOUT_FOR_DISCOVERY = std::chrono::seconds(10);
 constexpr TDeadline::Duration INITIAL_DEFERRED_CALL_DELAY = std::chrono::milliseconds(10); // The delay before first deferred service call
-constexpr TDeadline::Duration GET_ENDPOINTS_TIMEOUT = std::chrono::seconds(10); // Time wait for ListEndpoints request, after this time we pass error to client
 
 using NYdbGrpc::TCallMeta;
 using NYdbGrpc::IQueueClientContextPtr;
@@ -367,7 +366,7 @@ public:
                     dbState->StatCollector.IncGRpcInFlightByHost(endpoint.GetEndpoint());
 
                     NYdbGrpc::TAdvancedResponseCallback<TResponse> responseCbLow =
-                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll]
+                        [this, context, userResponseCb = std::move(userResponseCb), endpoint, dbState, longPoll = requestSettings.DiscoveryLongPoll, internalDiscovery = requestSettings.InternalDiscovery]
                         (const grpc::ClientContext& ctx, TGrpcStatus&& grpcStatus, TResponse&& response) mutable -> void {
                             dbState->StatCollector.DecGRpcInFlight();
                             dbState->StatCollector.DecGRpcInFlightByHost(endpoint.GetEndpoint());
@@ -395,7 +394,7 @@ public:
                                     endpoint.GetEndpoint(),
                                     std::move(metadata));
 
-                                EnqueueResponse(resp);
+                                EnqueueResponse(resp, internalDiscovery);
                             } else {
                                 const bool pollEnded = longPoll && !grpcStatus.InternalError &&
                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
@@ -413,7 +412,7 @@ public:
                                     std::move(context),
                                     endpoint.GetEndpoint());
 
-                                EnqueueResponse(resp);
+                                EnqueueResponse(resp, internalDiscovery);
                             }
                         };
 
@@ -437,7 +436,7 @@ public:
             return;
         }
 
-        auto responseCb = [this, userResponseCb = std::move(userResponseCb), dbState, delay, deadline = requestSettings.Deadline, poll, context]
+        auto responseCb = [this, userResponseCb = std::move(userResponseCb), dbState, delay, deadline = requestSettings.Deadline, poll, context, internalDiscovery = requestSettings.InternalDiscovery, longPoll = requestSettings.DiscoveryLongPoll]
             (TResponse* response, TPlainStatus status) mutable
         {
             if (response) {
@@ -452,7 +451,9 @@ public:
                         delay,
                         deadline,
                         dbState,
-                        status.Endpoint);
+                        status.Endpoint,
+                        internalDiscovery,
+                        longPoll);
 
                     action->Start();
                 } else {
@@ -758,8 +759,11 @@ public:
             }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
     }
 
-    TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState) override;
-    TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbDriverState);
+    TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState, const std::string& hash,
+        TDeadline deadline, IQueueClientContextPtr context) override;
+    void CompleteDiscovery(NThreading::TPromise<TPlainStatus> completed,
+        TPlainStatus status, NThreading::TPromise<void> ready) override;
+    TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbDriverState) override;
 
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     void DeleteChannels(const std::vector<std::string>& endpoints) override {
@@ -860,30 +864,20 @@ private:
                     newVal = val + 1;
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
-                // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
-                if (!asyncResult.first.Initialized()) {
+                auto refresh = dbState->RequestDiscovery();
+                if (!refresh.Initialized()) {
                     --QueuedRequests_;
                     dbState->StatCollector.IncReqFailNoEndpoint();
-                    ResponseQueue_->Post([callback = std::move(callback), scope = DriverScope_]() mutable {
-                        RunServiceConnectionCallback<TService>(callback, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"), {}, {}, scope);
-                    });
+                    RunServiceConnectionCallback<TService>(callback, {EStatus::UNAVAILABLE, "Endpoint list is empty"}, {}, {}, DriverScope_);
                     return;
                 }
-                const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
-                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
-                    (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
-                    --QueuedRequests_;
+                refresh.Subscribe([this, callback = std::move(callback), dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
+                    (const NThreading::TFuture<TPlainStatus>& future) mutable {
                     driverScope->RunGuarded(
                         [&] {
-                            const auto& updateResult = future.GetValue();
-                            if (needUpdateChannels) {
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                                DeleteChannels(updateResult.Removed);
-#endif
-                            }
-                            auto discoveryStatus = updateResult.DiscoveryStatus;
+                            --QueuedRequests_;
+                            auto discoveryStatus = future.GetValue();
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
                             } else {
@@ -907,7 +901,7 @@ private:
             DriverScope_);
     }
 
-    void EnqueueResponse(IObjectInQueue* action);
+    void EnqueueResponse(IObjectInQueue* action, bool internalDiscovery = false);
     void StopResponseQueue();
 
 private:
@@ -925,7 +919,6 @@ private:
     const TSslCredentials SslCredentials_;
     const std::string DefaultDatabase_;
     std::shared_ptr<ICredentialsProviderFactory> DefaultCredentialsProviderFactory_;
-    const TDuration DiscoveryLongPollTimeout_;
     TDbDriverStateTracker StateTracker_;
     const EDiscoveryMode DefaultDiscoveryMode_;
     const std::int64_t MaxQueuedRequests_;

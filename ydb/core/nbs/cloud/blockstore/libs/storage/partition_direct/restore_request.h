@@ -17,7 +17,8 @@ using IDirectBlockGroupPtr = std::shared_ptr<IDirectBlockGroup>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Collects PBuffer metadata from a fixed set of non-removed DBG slots.
+// Lists PBuffer metadata on a fixed set of non-removed DBG slots once. The
+// owner asks the failed hosts again.
 class TRestoreRequestExecutor
     : public std::enable_shared_from_this<TRestoreRequestExecutor>
 {
@@ -37,7 +38,7 @@ public:
 private:
     void DoListPBuffers(THostIndex hostIndex);
     void OnResponse(THostIndex hostIndex, TListPBufferResponse response);
-    void Reply(NProto::TError error);
+    void Reply();
 
     NActors::TActorSystem const* ActorSystem;
     const IDirectBlockGroupPtr DirectBlockGroup;

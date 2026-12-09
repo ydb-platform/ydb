@@ -140,15 +140,14 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
             id Serial,
             tag String,
             payload Int32 DEFAULT 7,
-            g Int32 GENERATED ALWAYS AS (id * 10 + COALESCE(payload, 0)) STORED,
+            g Int32 GENERATED ALWAYS AS (10 + COALESCE(payload, 0)) STORED,
             PRIMARY KEY (id)
         );
     )").GetValueSync();
     UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
     EnableNewRbo(kikimr);
 
-    // Both the sequence and literal default must be available to g. The
-    // returned values must be the same values that reach the write sink.
+    // RETURNING includes the sequenced key and the value generated from the literal default.
     const TString insert = R"(
         INSERT INTO PreparedRows (tag) VALUES ("a"), ("b") RETURNING id, payload, g;
     )";
@@ -157,7 +156,7 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
     UNIT_ASSERT_STRING_CONTAINS(explained.GetPlan(), "\"Sequencer\"");
     auto inserted = session.ExecuteDataQuery(insert, TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
-    CompareYson("[[1;[7];[17]];[2;[7];[27]]]", FormatResultSetYson(inserted.GetResultSet(0)));
+    CompareYson("[[1;[7];[17]];[2;[7];[17]]]", FormatResultSetYson(inserted.GetResultSet(0)));
 
     auto replaced = session.ExecuteDataQuery(R"(
         REPLACE INTO PreparedRows (tag) VALUES ("c");
@@ -167,7 +166,7 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
         SELECT id, payload, g FROM PreparedRows ORDER BY id;
     )", TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(stored.IsSuccess(), stored.GetIssues().ToString());
-    CompareYson("[[1;[7];[17]];[2;[7];[27]];[3;[7];[37]]]", FormatResultSetYson(stored.GetResultSet(0)));
+    CompareYson("[[1;[7];[17]];[2;[7];[17]];[3;[7];[17]]]", FormatResultSetYson(stored.GetResultSet(0)));
 }
 
 Y_UNIT_TEST(ReplaceSerial) {

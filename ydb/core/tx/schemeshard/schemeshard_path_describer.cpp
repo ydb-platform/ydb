@@ -1349,10 +1349,14 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
 
     // Quotas of an external subdomain are enforced by its tenant schemeshard,
     // the parent schemeshard only keeps a stub without the actual usage and state.
+    // The stub is recognized by its path type too: until the tenant schemeshard is allocated,
+    // the stub has no SchemeShard in its processing params.
+    const bool isExternalSubDomainStub = pathEl->IsExternalSubDomainRoot() && !Self->IsRootPathId(pathEl->PathId);
     const auto tenantSchemeShardId = subDomainInfo->GetTenantSchemeShardID();
-    if (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()) {
+    if (!isExternalSubDomainStub
+        && (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()))
+    {
         subDomainInfo->FillDiskSpaceQuotaUsage(*entry->MutableDiskSpaceQuotaUsage());
-        entry->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
     }
 
     if (const auto& auditSettings = subDomainInfo->GetAuditSettings()) {
@@ -1692,6 +1696,10 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
     BuildEffectiveACL(descr, path);
     auto base = path.Base();
     DescribeDomain(base);
+    const bool isDatabaseRoot = base->PathId == Self->RootPathId();
+    if (isDatabaseRoot) {
+        Result->Record.MutablePathDescription()->MutableDomainDescription()->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
+    }
     DescribeUserAttributes(base);
     DescribePathVersion(path);
 

@@ -115,7 +115,9 @@ namespace NKikimr {
             ~TTracker() {
                 size_t capacity = Base.GetCapacity();
                 ssize_t delta = capacity - InitialCapacity;
-                Base.Consumer.Delta(delta);
+                if (delta) {
+                    Base.Consumer.Delta(delta);
+                }
 #ifndef NDEBUG
                 Base.LastCapacity = capacity;
 #endif

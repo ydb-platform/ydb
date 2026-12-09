@@ -14,7 +14,7 @@ namespace NKikimr {
             TIntrusivePtr<THullCtx> hullCtx,
             const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
             const TActorId &parentId,
-            THullDsSnap &&fullSnap,
+            TLogoBlobsSnapshot &&logoBlobsSnap,
             TEvBlobStorage::TEvVDbStat::TPtr &ev,
             std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result);
 

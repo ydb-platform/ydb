@@ -115,6 +115,7 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvTabletStateResponse>> TabletStateResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvNodeStateResponse>> PeersStateResponse;
     std::unordered_map<TNodeId, std::unordered_set<TNodeId>> SystemViewerRequest;
+    std::unordered_set<TNodeId> OffloadedTimedOutNodes;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> SystemViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> VDiskViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> PDiskViewerResponse;
@@ -145,6 +146,7 @@ class TJsonNodes : public TViewerPipeClient {
     bool RestrictToDatabaseNodes = false; // the filter by RestrictedNodeIds is required, even if the set is empty
     std::unordered_set<TNodeId> FilterNodeIds;
     bool FilterByNodeIds = false; // the filter by FilterNodeIds is required, even if the set is empty
+    bool StorageFilterNotApplied = false; // the filter by database pools, storage pools or groups was dropped
     std::unordered_set<ui32> FilterGroupIds;
     std::optional<std::size_t> Offset;
     std::optional<std::size_t> Limit;
@@ -232,6 +234,8 @@ class TJsonNodes : public TViewerPipeClient {
         bool Problems = false;
         NKikimrWhiteboard::TNodeStateInfo NetworkStateInfo;
         bool Disconnected = false;
+        bool ResponseTimeout = false;
+        bool HasSystemStateData = false;
         bool HasDisks = false;
         bool HasPDiskWhiteboardResponse = false;
         bool GotDatabaseFromDatabaseBoardInfo = false;
@@ -819,6 +823,8 @@ class TJsonNodes : public TViewerPipeClient {
             SystemState.MergeFrom(systemState);
             // we received valid data, so the node should not be considered disconnected
             Disconnected = false;
+            ResponseTimeout = false;
+            HasSystemStateData = true;
             Problems = false;
             Cleanup();
             CalcDatabase();
@@ -951,6 +957,7 @@ class TJsonNodes : public TViewerPipeClient {
     bool NoDC = false;
     std::vector<TString> Problems;
     TString InvalidParamError;
+    static inline const TString TimeoutError = "Timeout";
 
     void AddProblem(const TString& problem) {
         for (const auto& p : Problems) {
@@ -1534,6 +1541,19 @@ public:
                 node->RemapDisks(IncludeDDisks);
             }
         }
+    }
+
+    void SetNodeResponseTimeout(TNodeId nodeId) {
+        if (TNode* node = FindNode(nodeId)) {
+            if (!node->HasSystemStateData) {
+                node->ResponseTimeout = true;
+            }
+        }
+    }
+
+    template<typename TResponse>
+    static bool IsTimeoutError(const TResponse& response) {
+        return response.IsError() && response.GetError() == TimeoutError;
     }
 
     bool HasPendingFilters() const {
@@ -2541,7 +2561,7 @@ public:
             if (databaseResolved) {
                 // The nodes are not limited to the database, and nothing else in the response tells it.
                 // A database that was not resolved has a problem of its own and an empty list.
-                AddProblem("filter-not-applied");
+                StorageFilterNotApplied = true;
             }
             FilterStorageStage = GetStorageStageWithoutPools();
         }
@@ -2560,6 +2580,9 @@ public:
                 FilterStorageStage = EFilterStorageStage::Groups;
             } else {
                 AddProblem("bsc-storage-pools-no-data");
+                if (!FilterStoragePools.empty()) {
+                    StorageFilterNotApplied = true;
+                }
                 FilterStorageStage = GetStorageStageWithoutPools();
             }
             StoragePoolsResponse.reset();
@@ -2577,6 +2600,7 @@ public:
                 FilterStorageStage = EFilterStorageStage::VSlots;
             } else {
                 AddProblem("bsc-storage-groups-no-data");
+                StorageFilterNotApplied = true;
                 FilterStorageStage = GetStorageStageWithoutPools();
             }
         }
@@ -2612,6 +2636,9 @@ public:
                 FieldsAvailable.set(+ENodeFields::HasDisks);
             } else {
                 AddProblem("bsc-storage-slots-no-data");
+                if (!FilterGroupIds.empty()) {
+                    StorageFilterNotApplied = true;
+                }
             }
             FilterStorageStage = EFilterStorageStage::None;
             ApplyEverything();
@@ -2948,6 +2975,8 @@ public:
             TInstant now = TInstant::Now();
             bool hasMemoryDetailed = false;
             std::unordered_set<TNodeId> removeNodes;
+            // marked after all responses are merged: the data of a node can arrive through another response
+            std::unordered_set<TNodeId> timedOutNodes;
             for (const auto& [responseNodeId, response] : SystemViewerResponse) {
                 if (response.IsOk()) {
                     const auto& systemResponse(response.Get()->Record.GetSystemResponse());
@@ -2972,8 +3001,20 @@ public:
                     for (auto nodeId : nodesWithoutData) {
                         SetNodeDisconnected(nodeId);
                     }
+                    for (TNodeId nodeId : response.Get()->Record.GetLocationTimedOut().GetNodeId()) {
+                        if (nodesWithoutData.count(nodeId) > 0) {
+                            timedOutNodes.insert(nodeId);
+                        }
+                    }
                 } else {
                     SetNodeDisconnected(responseNodeId);
+                    if (IsTimeoutError(response)) {
+                        timedOutNodes.insert(responseNodeId);
+                        auto itRequest = SystemViewerRequest.find(responseNodeId);
+                        if (itRequest != SystemViewerRequest.end()) {
+                            timedOutNodes.insert(itRequest->second.begin(), itRequest->second.end());
+                        }
+                    }
                 }
             }
             for (const auto& [nodeId, response] : SystemStateResponse) {
@@ -2996,7 +3037,14 @@ public:
                     }
                 } else {
                     SetNodeDisconnected(nodeId);
+                    if (IsTimeoutError(response)) {
+                        timedOutNodes.insert(nodeId);
+                    }
                 }
+            }
+            timedOutNodes.insert(OffloadedTimedOutNodes.begin(), OffloadedTimedOutNodes.end());
+            for (TNodeId nodeId : timedOutNodes) {
+                SetNodeResponseTimeout(nodeId);
             }
             if (!removeNodes.empty()) {
                 NodeView.erase(std::remove_if(NodeView.begin(), NodeView.end(), [&removeNodes](const TNode* node) { return removeNodes.count(node->GetNodeId()) > 0; }), NodeView.end());
@@ -3322,67 +3370,34 @@ public:
             default:
                 break;
         }
+        if (ev->Get()->Record.GetAnsweredRequest() == static_cast<ui32>(NKikimrViewer::TEvViewerRequest::kSystemRequest)) {
+            for (TNodeId timedOutNodeId : ev->Get()->Record.GetLocationTimedOut().GetNodeId()) {
+                OffloadedTimedOutNodes.insert(timedOutNodeId);
+            }
+        }
         TString error("WrongResponse");
-        {
-            auto itSystemViewerResponse = SystemViewerResponse.find(nodeId);
-            if (itSystemViewerResponse != SystemViewerResponse.end()) {
-                if (itSystemViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
+        if (NodeBatches.count(nodeId) == 0) {
+            switch (ev->Get()->Record.GetAnsweredRequest()) {
+                case NKikimrViewer::TEvViewerRequest::kSystemRequest:
+                    FailViewerRequest(SystemViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kTabletRequest:
+                    FailViewerRequest(TabletViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kPDiskRequest:
+                    FailViewerRequest(PDiskViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kVDiskRequest:
+                    FailViewerRequest(VDiskViewerResponse, nodeId, error);
+                    return;
+                case NKikimrViewer::TEvViewerRequest::kNodeRequest:
+                    FailViewerRequest(PeersViewerResponse, nodeId, error);
+                    return;
+                default:
+                    break;
             }
         }
-        {
-            auto itTabletViewerResponse = TabletViewerResponse.find(nodeId);
-            if (itTabletViewerResponse != TabletViewerResponse.end()) {
-                if (itTabletViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPDiskViewerResponse = PDiskViewerResponse.find(nodeId);
-            if (itPDiskViewerResponse != PDiskViewerResponse.end()) {
-                if (itPDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itVDiskViewerResponse = VDiskViewerResponse.find(nodeId);
-            if (itVDiskViewerResponse != VDiskViewerResponse.end()) {
-                if (itVDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPeersViewerResponse = PeersViewerResponse.find(nodeId);
-            if (itPeersViewerResponse != PeersViewerResponse.end()) {
-                if (itPeersViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
+        FailViewerRequestsForNode(nodeId, error);
     }
 
     void Handle(NSysView::TEvSysView::TEvGetStoragePoolsResponse::TPtr& ev) {
@@ -3413,67 +3428,27 @@ public:
         }
     }
 
+    using TViewerResponses = std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>>;
+
+    void FailViewerRequest(TViewerResponses& responses, TNodeId nodeId, const TString& error) {
+        auto itResponse = responses.find(nodeId);
+        if (itResponse != responses.end()) {
+            if (itResponse->second.Error(error)) {
+                if (NodeBatches.count(nodeId)) {
+                    SendWhiteboardRequest(NodeBatches[nodeId]);
+                    NodeBatches.erase(nodeId);
+                }
+                WhiteboardRequestDone();
+            }
+        }
+    }
+
     void FailViewerRequestsForNode(TNodeId nodeId, const TString& error) {
-        {
-            auto itSystemViewerResponse = SystemViewerResponse.find(nodeId);
-            if (itSystemViewerResponse != SystemViewerResponse.end()) {
-                if (itSystemViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itTabletViewerResponse = TabletViewerResponse.find(nodeId);
-            if (itTabletViewerResponse != TabletViewerResponse.end()) {
-                if (itTabletViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPDiskViewerResponse = PDiskViewerResponse.find(nodeId);
-            if (itPDiskViewerResponse != PDiskViewerResponse.end()) {
-                if (itPDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itVDiskViewerResponse = VDiskViewerResponse.find(nodeId);
-            if (itVDiskViewerResponse != VDiskViewerResponse.end()) {
-                if (itVDiskViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
-        {
-            auto itPeersViewerResponse = PeersViewerResponse.find(nodeId);
-            if (itPeersViewerResponse != PeersViewerResponse.end()) {
-                if (itPeersViewerResponse->second.Error(error)) {
-                    if (NodeBatches.count(nodeId)) {
-                        SendWhiteboardRequest(NodeBatches[nodeId]);
-                        NodeBatches.erase(nodeId);
-                    }
-                    WhiteboardRequestDone();
-                }
-            }
-        }
+        FailViewerRequest(SystemViewerResponse, nodeId, error);
+        FailViewerRequest(TabletViewerResponse, nodeId, error);
+        FailViewerRequest(PDiskViewerResponse, nodeId, error);
+        FailViewerRequest(VDiskViewerResponse, nodeId, error);
+        FailViewerRequest(PeersViewerResponse, nodeId, error);
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -3523,28 +3498,20 @@ public:
         FailViewerRequestsForNode(nodeId, error);
     }
 
-    bool OnBscError(const TString& error) {
+    bool OnBscError(const TString& error, const TString& problem) {
         bool result = false;
-        if (StoragePoolsResponse && StoragePoolsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (GroupsResponse && GroupsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (VSlotsResponse && VSlotsResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
-        if (PDisksResponse && PDisksResponse->Error(error)) {
-            ProcessResponses();
-            RequestDone();
-            result = true;
-        }
+        auto fail = [&](auto& response) {
+            if (response && response->Error(error)) {
+                AddProblem(problem); // before ProcessResponses(): the reply can be sent from inside it
+                ProcessResponses();
+                RequestDone();
+                result = true;
+            }
+        };
+        fail(StoragePoolsResponse);
+        fail(GroupsResponse);
+        fail(VSlotsResponse);
+        fail(PDisksResponse);
         return result;
     }
 
@@ -3561,9 +3528,7 @@ public:
                 }
             }
             if (ev->Get()->TabletId == GetBSControllerId()) {
-                if (OnBscError(error)) {
-                    AddProblem("bsc-error");
-                }
+                OnBscError(error, "bsc-error");
             }
             FailPipeConnect(ev->Get()->TabletId);
         }
@@ -3571,7 +3536,7 @@ public:
 
     void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
         CurrentTimeoutState = static_cast<ETimeoutTag>(ev->Get()->Tag);
-        TString error = "Timeout";
+        TString error = TimeoutError;
         if (ev->Get()->Tag == TimeoutTablets) {
             if (NodesInfoResponse && NodesInfoResponse->Error(error)) {
                 ProcessResponses();
@@ -3593,8 +3558,7 @@ public:
                 ProcessResponses();
                 RequestDone();
             }
-            if (OnBscError(error)) {
-                AddProblem("bsc-timeout");
+            if (OnBscError(error, "bsc-timeout")) {
                 FailPipeConnect(GetBSControllerId());
             }
             for (auto& [hiveId, response] : HiveNodeStats) {
@@ -3712,6 +3676,17 @@ public:
     void ReplyAndPassAway() override {
         AddEvent("ReplyAndPassAway");
         ApplyEverything();
+        if (FoundNodes != 0) {
+            if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None || StorageFilterNotApplied) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TNodesInfo json;
         for (const auto& batch : OriginalNodeBatches) {
@@ -3780,6 +3755,9 @@ public:
                 }
                 if (node->Disconnected) {
                     jsonNode.SetDisconnected(node->Disconnected);
+                }
+                if (node->ResponseTimeout) {
+                    jsonNode.SetResponseTimeout(true);
                 }
                 if (node->CpuUsage && FieldsRequested.test(+ENodeFields::CPU)) {
                     jsonNode.SetCpuUsage(node->CpuUsage);

@@ -492,7 +492,9 @@ protected:
                 {"logPrefix", GetLogPrefix()},
                 {"tablet", tablet->ToString()});
             CountTablet(tablet, &TTabletCounters::TabletsExamined, ETabletCounter::TabletsExamined);
-            THive::TBestNodeResult result = Hive->FindBestNode(*tablet, 0, Settings.TargetNodeFilter ? &*Settings.TargetNodeFilter : nullptr);
+            THive::TBestNodeResult result = Hive->FindBestNode(*tablet, {
+                .TargetNodeFilter = Settings.TargetNodeFilter ? &*Settings.TargetNodeFilter : nullptr,
+            });
             if (std::holds_alternative<THive::TNotEnoughResources>(result)) {
                 CountTablet(tablet, &TTabletCounters::RejectedNotEnoughResources, ETabletCounter::RejectedNotEnoughResources);
             } else if (std::holds_alternative<THive::TTooManyTabletsStarting>(result)) {

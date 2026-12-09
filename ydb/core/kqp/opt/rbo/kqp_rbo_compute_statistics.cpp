@@ -935,48 +935,66 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         }
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
+    Props.Metadata->ShuffledByColumns = GetOutputShuffleKeys(ctx.ExprCtx, outputs);
+}
 
-    NKqp::EJoinAlgoType algo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-    if (algo == NKqp::EJoinAlgoType::MapJoin) {
+TOrderedIUs<> TOpJoin::GetOutputShuffleKeys(TExprContext& ctx, const TUnorderedIUs& outputs) const {
+    if (JoinKind == "Full" || JoinKind == "Exclusion") {
+        // Either input can contribute unmatched rows, with nulls for the other input's keys.
+        return {};
+    }
+    const bool rightSided = JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly";
+    if (Props.JoinAlgo == EJoinAlgoType::MapJoin) {
         // Build side is always right (broadcast), so left-family output keeps the left distribution.
-        // For right-family joins be conservative: output rows are right-side rows, so left-side
-        // shuffling is not a valid distribution claim for the result.
-        const bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
-        if (!rightSided) {
-            Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
-        }
-    } else if (algo == NKqp::EJoinAlgoType::GraceJoin) {
-        // Both sides will be partitioned by their respective join keys,
-        // but the columns by which they are shuffled may not survive after the join.
+        return rightSided ? TOrderedIUs<>{} : GetLeftInput()->Props.Metadata->ShuffledByColumns;
+    }
+    if (Props.JoinAlgo != EJoinAlgoType::GraceJoin) {
+        return {};
+    }
 
-        // For example, if you do a right semi join, the columns from the right
-        // table won't be available.
-
-        // For consistency, we'll take join keys from the right table for the "right"
-        // family of joins (including ones like a simple right join in which
-        // we can probably take either) and columns from the left keys otherwise.
-
-        // TODO: Later down the line, we should store ordering id instead of a column
-        // list. This will allow us to not discard compatible joins, when one of
-        // the equal columns is dropped by a projection later.
-
-        bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
-        // Describe the shuffle stage assignment performs: CBO's key order when it
-        // chose one (join key pairs have no order), the input's own distribution
-        // when that side's shuffle was eliminated.
-        const auto& shuffleBy = rightSided ? Props.RightShuffleBy : Props.LeftShuffleBy;
-        if (shuffleBy && shuffleBy->Items().empty()) {
-            Props.Metadata->ShuffledByColumns = (rightSided ? (*GetRightInput()) : (*GetLeftInput())).Props.Metadata->ShuffledByColumns;
-        } else if (shuffleBy) {
-            Props.Metadata->ShuffledByColumns = *shuffleBy;
-        } else {
-            for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-                Props.Metadata->ShuffledByColumns.Append(rightSided ? rightKey : leftKey);
-            }
+    // Use the physical shuffle's key order, or the input's order when it is mapped.
+    const auto& shuffleBy = rightSided ? Props.RightShuffleBy : Props.LeftShuffleBy;
+    TOrderedIUs<> keys;
+    if (shuffleBy && shuffleBy->Items().empty()) {
+        keys = (rightSided ? GetRightInput() : GetLeftInput())->Props.Metadata->ShuffledByColumns;
+    } else if (shuffleBy) {
+        keys = *shuffleBy;
+    } else {
+        for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
+            keys.Append(rightSided ? rightKey : leftKey);
         }
     }
-    // Currently there are no other algos.
-    // If any other are added, leave ShuffledByColumns empty (unknown distribution) - the safest default.
+
+    if (keys.Unordered().IsSubsetOf(outputs)) {
+        return keys;
+    }
+    if (JoinKind != "Inner" || !GetLeftInput()->GetTypeAnn() || !GetRightInput()->GetTypeAnn()) {
+        return {};
+    }
+
+    // An inner join can describe its layout using the equal key from the other
+    // input when the original key is dropped. Keep the order and hash key types.
+    const auto& pairs = JoinKeys.Items();
+    TOrderedIUs<> liveKeys;
+    for (const auto key : keys.Items()) {
+        if (outputs.Contains(key)) {
+            liveKeys.Append(key);
+            continue;
+        }
+        const auto* keyType = GetLeftInput()->GetIUType(key, ctx);
+        const auto match = std::ranges::find_if(pairs, [&](const auto& pair) {
+            if (pair.first != key || !outputs.Contains(pair.second)) {
+                return false;
+            }
+            const auto* otherType = GetRightInput()->GetIUType(pair.second, ctx);
+            return keyType && otherType && IsSameAnnotation(*keyType, *otherType);
+        });
+        if (match == pairs.end()) {
+            return {};
+        }
+        liveKeys.Append(match->second);
+    }
+    return liveKeys;
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {

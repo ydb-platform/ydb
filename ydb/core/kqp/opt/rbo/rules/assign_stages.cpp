@@ -62,12 +62,73 @@ TOrderedIUs<> GetMapRepartitionKeys(IOperator& input) {
     return {};
 }
 
-bool IsColumnScan(const IOperator& input) {
-    const IOperator* op = &input;
-    while (op->Kind == EOperator::Map || op->Kind == EOperator::Filter) {
-        op = op->GetChild(0).Get();
+const IOperator& SkipMapAndFilter(const IOperator& input) {
+    const IOperator* producer = &input;
+    while (producer->Kind == EOperator::Map || producer->Kind == EOperator::Filter) {
+        producer = producer->GetChild(0).Get();
     }
-    return op->Kind == EOperator::Source && CastOperator<TOpRead>(*op).StorageType == NYql::EStorageType::ColumnStorage;
+    return *producer;
+}
+
+bool IsColumnScan(const IOperator& input) {
+    const auto& producer = SkipMapAndFilter(input);
+    return producer.Kind == EOperator::Source && CastOperator<TOpRead>(producer).StorageType == NYql::EStorageType::ColumnStorage;
+}
+
+TOrderedIUs<> GetMatchingJoinShuffleKeys(TOpJoin& join, bool reuseLeft, TExprContext& ctx) {
+    auto& input = *(reuseLeft ? join.GetLeftInput() : join.GetRightInput());
+    auto& other = *(reuseLeft ? join.GetRightInput() : join.GetLeftInput());
+    const auto& producer = SkipMapAndFilter(input);
+    if (producer.Kind != EOperator::Join && !IsColumnScan(producer)) {
+        return {};
+    }
+
+    const auto keys = GetMapRepartitionKeys(input);
+    const auto& pairs = join.JoinKeys.Items();
+    // Match the whole equality key and shuffle the other input in the same order.
+    if (keys.Items().empty() || keys.Items().size() != pairs.size() || keys.Unordered().Size() != pairs.size() ||
+        !keys.Unordered().IsSubsetOf(GetLiveOut(&input))) {
+        return {};
+    }
+
+    TOrderedIUs<> otherKeys;
+    for (const auto key : keys.Items()) {
+        const auto match = std::ranges::find_if(pairs, [&](const auto& pair) {
+            return (reuseLeft ? pair.first : pair.second) == key;
+        });
+        if (match == pairs.end()) {
+            return {};
+        }
+        const auto otherKey = reuseLeft ? match->second : match->first;
+        const auto* keyType = input.GetIUType(key, ctx);
+        const auto* otherType = other.GetIUType(otherKey, ctx);
+        if (!keyType || !otherType || !IsSameAnnotation(*keyType, *otherType)) {
+            return {};
+        }
+        otherKeys.Append(otherKey);
+    }
+    return otherKeys;
+}
+
+void ReuseJoinInputShuffle(TOpJoin& join, const TRBOContext& ctx) {
+    const auto& config = *ctx.KqpCtx.Config;
+    if (join.Props.JoinAlgo != EJoinAlgoType::GraceJoin || join.Props.LeftShuffleBy || join.Props.RightShuffleBy ||
+        !config.OptShuffleElimination.Get().GetOrElse(config.GetDefaultEnableShuffleElimination())) {
+        return;
+    }
+
+    auto rightKeys = GetMatchingJoinShuffleKeys(join, /*reuseLeft=*/true, ctx.ExprCtx);
+    if (!rightKeys.Items().empty()) {
+        join.Props.LeftShuffleBy.emplace();
+        join.Props.RightShuffleBy = std::move(rightKeys);
+        return;
+    }
+
+    auto leftKeys = GetMatchingJoinShuffleKeys(join, /*reuseLeft=*/false, ctx.ExprCtx);
+    if (!leftKeys.Items().empty()) {
+        join.Props.LeftShuffleBy = std::move(leftKeys);
+        join.Props.RightShuffleBy.emplace();
+    }
 }
 
 // A shared Read feeds its consumer through UnionAll. Other shared producers use Map.
@@ -149,6 +210,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
         }
         else {
+            ReuseJoinInputShuffle(*join, ctx);
             TOrderedIUs<> leftShuffleKeys;
             TOrderedIUs<> rightShuffleKeys;
             for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
@@ -225,10 +287,17 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
                 props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, std::move(shuffleConnection)));
             }
         }
+        if (join->Props.Metadata) {
+            // Physical conversion drops dead join outputs even when they are in the logical schema.
+            join->Props.Metadata->ShuffledByColumns = join->GetOutputShuffleKeys(ctx.ExprCtx, GetLiveOut(input));
+        }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto childOp = CastOperator<IUnaryOperator>(input)->GetInput().Get();
         const auto prevStageId = *(childOp->Props.StageId);
+        if (input->Props.Metadata && childOp->Props.Metadata) {
+            input->Props.Metadata->ShuffledByColumns = childOp->Props.Metadata->ShuffledByColumns;
+        }
 
         if (childOp->Kind == EOperator::Replicate) {
             auto& newStage = props.StageGraph.AddStage();

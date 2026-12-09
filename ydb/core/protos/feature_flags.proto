@@ -544,4 +544,7 @@ message TFeatureFlags {
     // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
     // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
     optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    // Preserve Json column text in native YDB JSON changefeeds. Disable on sources
+    // that still send changes to replication targets requiring the legacy encoding.
+    optional bool EnableCdcPreserveJsonText = 424 [default = true];
 }

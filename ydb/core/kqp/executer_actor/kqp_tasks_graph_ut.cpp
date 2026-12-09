@@ -104,6 +104,7 @@ struct TTaskDistribution {
     // Stages with at least one HashShuffle input (their task count is chosen by GetMaxTasksAggregation) -> total
     // number of tasks of the stages feeding them through HashShuffle.
     THashMap<TStageId, ui32> HashShuffleInputTasks;
+    THashMap<TStageId, THashMap<ui32, EHashShuffleFuncType>> OutputHashKinds;
 
     TStageId Key(ui32 txIdx, ui32 stageIdx) const {
         return TStageId(txIdx, StageIdBases.at(txIdx) + stageIdx);
@@ -429,6 +430,11 @@ public:
             }
             for (ui64 taskId : stageInfo.Tasks) {
                 const auto& task = Graph->GetTask(taskId);
+                for (ui32 output = 0; output < task.Outputs.size(); ++output) {
+                    if (const auto kind = task.Outputs[output].HashKind) {
+                        reply->Result.OutputHashKinds[stageId].emplace(output, *kind);
+                    }
+                }
                 if (task.Meta.ExpectedNodeId) {
                     reply->Result.TasksPerStageNode[stageId][*task.Meta.ExpectedNodeId]++;
                 } else {
@@ -1025,6 +1031,59 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
                 }
                 AssertNoCrossNodeCopyChannels(result);
             }
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveGatherAndOverrideThenPropagateHash, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool merge : {false, true}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            tx.SetEnableShuffleElimination(true);
+            for (ui32 stage = 0; stage < 8; ++stage) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(3);
+            const auto connect = [&](ui32 source, ui32 target, ui32 output = 0) -> NKqpProto::TKqpPhyConnection& {
+                auto& stage = *tx.MutableStages(target);
+                auto& edge = *stage.AddInputs();
+                edge.SetStageIndex(source);
+                edge.SetOutputIndex(output);
+                edge.SetInputIndex(stage.InputsSize() - 1);
+                return edge;
+            };
+            tx.MutableStages(1)->SetTaskCount(3);
+            tx.MutableStages(2)->SetTaskCount(5);
+            connect(0, 1, 0).MutableHashShuffle()->MutableHashV1();
+            connect(0, 2, 1).MutableHashShuffle()->MutableHashV1();
+            auto& gather = connect(0, 3, 2);
+            if (merge) {
+                gather.MutableMerge();
+            } else {
+                gather.MutableUnionAll();
+            }
+            for (const ui32 source : {1, 2, 3}) {
+                auto& map = *connect(source, 4).MutableMap();
+                map.AddRepartitionKeyColumns("Key");
+                map.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+            }
+            connect(4, 5).MutableMap();
+            connect(5, 7).MutableMap();
+            auto& sibling = *connect(6, 7).MutableHashShuffle();
+            sibling.AddKeyColumns("Key");
+            sibling.MutableColumnShardHashV1()->AddKeyColumnTypes(NScheme::NTypeIds::Uint64);
+
+            TBuildConfig cfg;
+            cfg.ExtraNodeCount = 1;
+            const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            const TVector<ui32> expected{1, 3, 5, 1, 5, 5, 1, 5};
+            for (ui32 stage = 0; stage < expected.size(); ++stage) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+            }
+            for (const ui32 source : {1, 3, 6}) {
+                UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, source)).at(0) == EHashShuffleFuncType::HashV1);
+            }
+            AssertNoCrossNodeCopyChannels(result);
         }
     }
 

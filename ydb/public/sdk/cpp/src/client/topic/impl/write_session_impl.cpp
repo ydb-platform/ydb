@@ -17,8 +17,6 @@
 #include <util/stream/buffer.h>
 #include <util/generic/guid.h>
 
-#include <thread>
-
 template <>
 void Out<NYdb::NTopic::TTransactionId>(IOutputStream& s, const NYdb::NTopic::TTransactionId& v)
 {
@@ -1190,37 +1188,22 @@ void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&&
 }
 
 void TWriteSessionImpl::ReadFromProcessor(
-    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation,
-    std::function<void()> completeInitSeqNo)
+    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation)
 {
     IProcessor::TPtr prc;
     std::shared_ptr<TServerMessage> serverMessage;
     if (auto self = cbContext->LockShared()) {
         std::lock_guard guard(self->Lock);
-        if (!self->Aborting && generation == self->ConnectionGeneration) {
-            prc = self->Processor;
-            serverMessage = self->ServerMessage;
+        if (self->Aborting || generation != self->ConnectionGeneration) {
+            return;
         }
-    }
-    if (!prc) {
-        if (completeInitSeqNo) {
-            completeInitSeqNo();
-        }
+        prc = self->Processor;
+        serverMessage = self->ServerMessage;
+    } else {
         return;
     }
 
-    // Arm the read before running init subscribers that may wait for an ACK.
-    // If Read completes inline, finish init first, as on the original close path.
-    auto init = completeInitSeqNo ? std::make_shared<std::function<void()>>(std::move(completeInitSeqNo)) : nullptr;
-    auto publishInit = [init, readerThread = std::this_thread::get_id()] {
-        if (init && std::this_thread::get_id() == readerThread) {
-            if (auto complete = std::exchange(*init, nullptr)) {
-                complete();
-            }
-        }
-    };
-    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage, publishInit](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-        publishInit();
+    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage](NYdbGrpc::TGrpcStatus&& grpcStatus) {
         std::optional<TCloseNotification> notification;
         bool doRead = false;
         std::function<void()> completeInitSeqNo;
@@ -1230,10 +1213,14 @@ void TWriteSessionImpl::ReadFromProcessor(
         if (notification) {
             notification->Deliver(/*notifyFirst=*/true);
         } else if (doRead) {
-            ReadFromProcessor(cbContext, generation, std::move(completeInitSeqNo));
+            ReadFromProcessor(cbContext, generation);
+        }
+        // Init subscribers may wait for Flush: arm the read or handle its
+        // inline failure (including cancellation) before calling them.
+        if (completeInitSeqNo) {
+            completeInitSeqNo();
         }
     });
-    publishInit();
 }
 
 void TWriteSessionImpl::OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration) {

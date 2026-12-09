@@ -316,17 +316,16 @@ private:
             return;
         }
 
-        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Worker ready / starting load",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Worker ready",
             {"tag", Tag},
             {"effectiveDbgCount", EffectiveDbgCount},
             {"VChunkSizeBytes", VChunkSizeBytes},
             {"targetNumVChunks", TargetNumVChunks},
             {"ioSizeBytes", IoSizeBytes},
-            {"worker", WorkerIndex},
+            {"workerIndex", WorkerIndex},
             {"numWorkers", NumWorkers},
             {"unitRangeStart", UnitRangeStart},
-            {"unitRangeStartPlusCount", UnitRangeStart + UnitRangeCount},
-            {"unitRange", "—"});
+            {"unitRangeStartPlusCount", UnitRangeStart + UnitRangeCount});
 
         InitCounters();
         WritePayload = BuildWritePayload(IoSizeBytes, Rng);

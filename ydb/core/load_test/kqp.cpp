@@ -357,7 +357,7 @@ public:
         }
 
         YDB_LOG_INFO_CTX(ctx, "Schedule PoisonPill",
-            {"Tag", Tag});
+            {"tag", Tag});
         EarlyStop = false;
         ctx.Schedule(TDuration::Seconds(DurationSeconds + 10), new TEvents::TEvPoisonPill);
 

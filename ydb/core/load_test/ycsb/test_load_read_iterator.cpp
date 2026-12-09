@@ -342,8 +342,8 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_NOTICE_CTX(ctx, "With Bootstrap",
-            {"readIteratorLoadScenario", SelfId()},
-            {"id", Id},
+            {"actorId", SelfId()},
+            {"readIteratorLoadScenario", Id},
             {"called", ConfingString});
 
         Become(&TReadIteratorLoadScenario::StateFunc);

@@ -1472,7 +1472,7 @@ public:
                 }
             } else {
                 errorMsg = "bad protobuf";
-                YDB_LOG_ERROR("",
+                YDB_LOG_ERROR("Failed to parse load configuration",
                     {"errorMsg", errorMsg});
             }
 
@@ -1675,22 +1675,22 @@ public:
         if (response->Result == kTableCreatedResult) {
             if (response->ErrorMessage.Defined()) {
                 YDB_LOG_ERROR("Failed to create test results",
-                    {"table", response->ErrorMessage.GetRef()});
+                    {"error", response->ErrorMessage.GetRef()});
             } else {
                 YDB_LOG_NOTICE("Created test results table");
                 StoreResults();
             }
         } else if (response->Result == kRecordsInsertedResult) {
             if (response->ErrorMessage.Defined()) {
-                YDB_LOG_ERROR("Failed to save test results into",
-                    {"table", response->ErrorMessage.GetRef()});
+                YDB_LOG_ERROR("Failed to save test results into table",
+                    {"error", response->ErrorMessage.GetRef()});
             } else {
                 YDB_LOG_NOTICE("Inserted records with test results");
             }
         } else if (response->Result == kRecordsSelectedResult) {
             if (response->ErrorMessage.Defined()) {
-                YDB_LOG_ERROR("Failed to select test results",
-                    {"table", response->ErrorMessage.GetRef()});
+                YDB_LOG_ERROR("Failed to select test results from table",
+                    {"error", response->ErrorMessage.GetRef()});
             } else {
                 YDB_LOG_NOTICE("Selected records from table");
                 Y_ENSURE(response->Response.Defined());

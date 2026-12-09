@@ -227,7 +227,7 @@ private:
                 RequestType,
                 Target.GetTableName());
 
-            YDB_LOG_TRACE_CTX(ctx, "Sends with",
+            YDB_LOG_TRACE_CTX(ctx, "Sends",
                 {"actorId", Id},
                 {"currentRow", CurrentRow},
                 {"batchSize", batchSize},

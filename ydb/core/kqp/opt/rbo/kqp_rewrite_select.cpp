@@ -1151,11 +1151,11 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
         auto exprLambda = Build<TCoLambda>(ctx, pos)
             .Args({exprLambdaArg})
             .Body(newBody)
-        .Done().Ptr();
+        .Done();
         // clang-format on
 
         auto colName = TInfoUnit(resultColName);
-        expressionsMapPostAgg.push_back({colName, exprLambda, false});
+        expressionsMapPostAgg.push_back({colName, ReplaceGroupRefs(exprLambda, groupByKeysExpressionsMap, ctx).Ptr(), false});
 
         // Case for distinct after aggregation.
         if (distinctAll) {
@@ -2467,13 +2467,12 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             auto lambda = TCoLambda(ctx.DeepCopyLambda(*(itemLambda)));
 
             auto body = lambda.Body().Ptr();
-            auto aggregation = GetCallable(body, "YqlAgg");
-            auto groupRef = GetCallable(body, "YqlGroupRef");
+            // The post-aggregation or post-window map already computed the entire SELECT item.
+            const bool materialized = !CollectAggregations(body).empty() || !CollectWindowCalls(body).empty();
+            auto groupRef = materialized ? nullptr : GetCallable(body, "YqlGroupRef");
             const bool isDirectGroupRef = groupRef && groupRef.Get() == body.Get();
-            const bool hasWindowCall = !CollectWindowCalls(body).empty();
-            // Aggregations are materialized earlier. Keep any expression around a nested group reference.
             auto aggColName = columnName;
-            if (aggregation || distinctAll || hasWindowCall || isDirectGroupRef) {
+            if (materialized || distinctAll || isDirectGroupRef) {
                 if (groupRef) {
                     aggColName = GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap);
                 }

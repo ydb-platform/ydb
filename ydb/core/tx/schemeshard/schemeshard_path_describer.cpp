@@ -664,6 +664,27 @@ void TPathDescriber::DescribeColumnTable(TPathId pathId, TPathElement::TPtr path
     DescribeChildren(TPath::Init(pathId, Self));
 }
 
+void TPathDescriber::DescribeSoleTopicReplication(TPathId topicId) {
+    TPathId soleReplication;
+    for (const auto& [id, info] : Self->Replications) {
+        // CREATE stores the immutable target mappings in AlterData until it commits.
+        const auto& description = info->AlterData ? info->AlterData->Description : info->Description;
+        for (const auto& target : description.GetConfig().GetSpecific().GetTargets()) {
+            const auto dst = TPath::Resolve(target.GetDstPath(), Self);
+            if (dst.IsResolved() && dst.Base()->PathId == topicId) {
+                if (soleReplication) {
+                    return;
+                }
+                soleReplication = id;
+            }
+        }
+    }
+
+    if (soleReplication) {
+        soleReplication.ToProto(Result->Record.MutablePathDescription()->MutableSoleTopicReplication());
+    }
+}
+
 void TPathDescriber::DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr pathEl) {
     auto it = Self->Topics.FindPtr(pathId);
     Y_ABORT_UNLESS(it, "PersQueueGroup is not found");
@@ -1386,6 +1407,9 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
             break;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
             DescribePersQueueGroup(base->PathId, base);
+            if (Params.GetOptions().GetReturnSoleTopicReplication() && !path.Parent().IsCdcStream()) {
+                DescribeSoleTopicReplication(base->PathId);
+            }
             break;
         case NKikimrSchemeOp::EPathTypeRtmrVolume:
             DescribeRtmrVolume(base->PathId, base);

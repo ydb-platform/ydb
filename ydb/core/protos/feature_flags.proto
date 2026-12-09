@@ -376,5 +376,6 @@ message TFeatureFlags {
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
+    optional bool EnableDiscoveryLongPolling = 408 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
 }

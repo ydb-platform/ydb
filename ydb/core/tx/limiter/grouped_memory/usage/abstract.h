@@ -35,7 +35,8 @@ private:
     YDB_READONLY(ui64, ProcessId, 0);
 
 public:
-    TProcessGuard(const NActors::TActorId& actorId, const ui64 processId, const std::vector<std::shared_ptr<TStageFeatures>>& stages);
+    TProcessGuard(const NActors::TActorId& actorId, const ui64 processId, const std::vector<std::shared_ptr<TStageFeatures>>& stages,
+        const bool background = false);
 
     std::shared_ptr<TScopeGuard> BuildScopeGuard(const ui32 scopeId) const {
         return std::make_shared<TScopeGuard>(ActorId, ProcessId, scopeId);

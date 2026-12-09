@@ -944,7 +944,7 @@ Y_UNIT_TEST_SUITE(KqpOlapOptimizer) {
             WriteTestData(kikimr, "/Root/olapStore/olapTable", 0, freshBaseTs + i * 10'000'000ULL, 2000);
         }
 
-        UNIT_ASSERT_VALUES_EQUAL(SelectPortionCount(tableClient, "/Root/olapStore/olapTable"), 12);
+        UNIT_ASSERT_VALUES_EQUAL(SelectPortionCount(tableClient, "/Root/olapStore/olapTable"), 6);
 
         csController->WaitCompactions(TDuration::Seconds(10));
         csController->WaitActualization(TDuration::Seconds(10));

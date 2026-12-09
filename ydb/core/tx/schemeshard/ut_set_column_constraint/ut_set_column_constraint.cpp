@@ -3120,8 +3120,8 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         // then
         UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
         const auto whileUnlocking = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
-        UNIT_ASSERT_VALUES_EQUAL(whileUnlocking.GetSetColumnConstraint().GetState(),
-            Ydb::Table::SetNotNullState::STATE_APPLYING);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(whileUnlocking.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_APPLYING));
         unlock.Stop().Unblock();
         env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
         const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");

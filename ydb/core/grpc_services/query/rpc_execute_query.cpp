@@ -298,8 +298,11 @@ private:
             : NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY;
 
 
-        auto cachePolicy = google::protobuf::Arena::CreateMessage<Ydb::Table::QueryCachePolicy>(Request_->GetArena());
-        cachePolicy->set_keep_in_cache(true);
+        static const Ydb::Table::QueryCachePolicy cachePolicy = [] {
+            Ydb::Table::QueryCachePolicy policy;
+            policy.set_keep_in_cache(true);
+            return policy;
+        }();
 
         auto settings = NKqp::NPrivateEvents::TQueryRequestSettings()
             .SetKeepSession(false)
@@ -321,7 +324,7 @@ private:
             txControl,
             &req->parameters(),
             GetCollectStatsMode(req->stats_mode()),
-            cachePolicy,
+            &cachePolicy,
             nullptr, // operationParams
             settings,
             req->pool_id(),

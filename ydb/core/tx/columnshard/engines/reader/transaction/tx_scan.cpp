@@ -21,6 +21,7 @@ void TTxScan::SendError(const TString& problem, const TString& details, const TA
     SendScanError(Self->TabletID(), Ev->Sender, request.GetGeneration(), request.GetTablePath(), problem, details, ctx);
 }
 
+<<<<<<< HEAD
 TSnapshot TTxScan::GetSnapshot(const NColumnShard::TSchemeShardLocalPathId& ssPathId) const {
     const auto& request = Ev->Get()->Record;
     TSnapshot snapshot(request.GetSnapshot().GetStep(), request.GetSnapshot().GetTxId());
@@ -28,6 +29,45 @@ TSnapshot TTxScan::GetSnapshot(const NColumnShard::TSchemeShardLocalPathId& ssPa
         snapshot = Self->GetLastTxSnapshot();
     }
     return Self->TablesManager.ResolveReadSnapshot(ssPathId, snapshot);
+=======
+namespace {
+
+const TVersionedPresetSchemas& GetPresetSchemas(NColumnShard::TColumnShard& shard) {
+    static TVersionedPresetSchemas defaultSchemas(
+        0, shard.GetStoragesManager(), shard.GetTablesManager().GetSchemaObjectsCache().GetObjectPtrVerified());
+    return shard.GetIndexOptional() ? shard.GetIndexAs<TColumnEngineForLogs>().GetVersionedSchemas() : defaultSchemas;
+}
+
+TConclusion<std::shared_ptr<TPKRangesFilter>> MakeRanges(
+    NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const ITableMetadataAccessor& tableMetadataAccessor) {
+    if (!request.RangesSize()) {
+        return std::make_shared<TPKRangesFilter>(TPKRangesFilter::BuildEmpty());
+    }
+    const TVersionedPresetSchemas& schemas = GetPresetSchemas(shard);
+    auto filterConclusion = TPKRangesFilter::BuildFromProto(
+        request, tableMetadataAccessor.GetPrimaryKeyInfo(schemas), tableMetadataAccessor.GetPrimaryKeyScheme(schemas));
+    if (filterConclusion.IsFail()) {
+        return TConclusionStatus::Fail(filterConclusion.GetErrorMessage());
+    }
+    return std::make_shared<TPKRangesFilter>(filterConclusion.DetachResult());
+}
+
+}   // namespace
+
+TConclusion<TScanTarget> BuildScanTarget(
+    NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const TSnapshot& snapshot) {
+    const NColumnShard::TSchemeShardLocalPathId ssPathId = NColumnShard::TSchemeShardLocalPathId::FromProto(request);
+    auto accessor =
+        shard.GetTablesManager().BuildTableMetadataAccessor(request.GetTablePath() ? request.GetTablePath() : "undefined", ssPathId, snapshot);
+    if (accessor.IsFail()) {
+        return TConclusionStatus::Fail("cannot build table metadata accessor for request: " + accessor.GetErrorMessage());
+    }
+    auto ranges = MakeRanges(shard, request, *accessor.GetResult());
+    if (ranges.IsFail()) {
+        return TConclusionStatus::Fail("cannot build ranges filter: " + ranges.GetErrorMessage());
+    }
+    return TScanTarget{ snapshot, accessor.DetachResult(), ranges.DetachResult() };
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
 }
 
 ERequestSorting TTxScan::GetRequestSorting() const {

@@ -90,15 +90,23 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , TabletCountersHolder(new TProtobufTabletCounters<ESimpleCounters_descriptor, ECumulativeCounters_descriptor,
           EPercentileCounters_descriptor, ETxTypes_descriptor>())
     , Counters(*TabletCountersHolder)
+<<<<<<< HEAD
     , WriteTasksQueue(std::make_unique<TWriteTasksQueue>(this))
+=======
+    , StartupTimeline(TabletID(), Counters.GetCSCounters().Initialization)
+    , MediatorTime(info->TabletID)
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
     , ProgressTxController(std::make_unique<TTxController>(*this))
     , StoragesManager(std::make_shared<NOlap::TStoragesManager>(*this))
     , DataLocksManager(std::make_shared<NOlap::NDataLocks::TManager>())
 <<<<<<< HEAD
 =======
     , DataStats(std::make_shared<TShardDataStats>(StoragesManager, info->TabletID))
+<<<<<<< HEAD
     , MediatorTime(info->TabletID)
 >>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
+=======
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
     , PeriodicWakeupActivationPeriod(NYDBTest::TControllers::GetColumnShardController()->GetPeriodicWakeupActivationPeriod())
     , StatsReportInterval(NYDBTest::TControllers::GetColumnShardController()->GetStatsReportInterval())
     , InFlightReadsTracker(StoragesManager, Counters.GetRequestsTracingCounters())
@@ -128,6 +136,7 @@ void TColumnShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActor
 }
 
 void TColumnShard::RescheduleWaitingReads() {
+<<<<<<< HEAD
     ui64 minWaitingStep = Max<ui64>();
     NOlap::TSnapshot maxReadVersion = GetMaxReadVersion();
     for (auto it = WaitingScans.begin(); it != WaitingScans.end();) {
@@ -140,37 +149,11 @@ void TColumnShard::RescheduleWaitingReads() {
     }
     if (minWaitingStep != Max<ui64>()) {
         WaitPlanStep(minWaitingStep);
+=======
+    if (const std::optional<ui64> step = ScanGate.ReleaseReadableSnapshot(SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+        WaitPlanStep(*step);
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
     }
-}
-
-NOlap::TSnapshot TColumnShard::GetMaxReadVersion() const {
-    auto plannedTx = ProgressTxController->GetPlannedTx();
-    if (plannedTx) {
-        // We may only read just before the first transaction in the queue
-        auto firstPlannedSnapshot = NOlap::TSnapshot(plannedTx->Step, plannedTx->TxId);
-        return firstPlannedSnapshot.GetPreviousSnapshot();
-    } else {
-        // the same snapshot is used by bulk upsert and aborts
-        // aborts are fine, but be careful with bulk upsert,
-        // it must correctly break conflicting serializable txs
-        return GetOutdatedSnapshot();
-    }
-}
-
-NOlap::TSnapshot TColumnShard::GetMaxReadVersionForSchema(const ui64 schemaVersion) const {
-    const NOlap::TSnapshot maxReadVersion = GetMaxReadVersion();
-    const auto* index = GetIndexOptional();
-    if (!index) {
-        return maxReadVersion;
-    }
-    const auto nextSchemaChange = index->GetVersionedIndex().GetNextSchemaSnapshot(schemaVersion);
-    if (!nextSchemaChange) {
-        // The write's schema is the latest known one, so reading at the freshest snapshot is correct.
-        return maxReadVersion;
-    }
-    // A newer schema already exists. The scan must resolve exactly the schema the
-    // write was built against, so pin the read to the last snapshot where that schema is still active.
-    return std::min(maxReadVersion, nextSchemaChange->GetPreviousSnapshot());
 }
 
 void TColumnShard::PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const {
@@ -178,26 +161,29 @@ void TColumnShard::PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard
     // If SnapshotRegistry is not ready yet, we wanna publish 0 instead of (now - 0) - too big value, breaks charts
     ui64 maxNewScanAgeSeconds = 0;
     if (minNewScanStep != 0) {
-        ui64 nowStep = GetOutdatedStep();
+        ui64 nowStep = SnapshotOrdering.GetMaxObservedStep();
         maxNewScanAgeSeconds = nowStep > minNewScanStep ? (nowStep - minNewScanStep) / 1000 : 0;
     }
     Counters.GetRequestsTracingCounters()->OnMaxNewScanAgeSeconds(maxNewScanAgeSeconds);
 }
 
 NOlap::TSnapshot TColumnShard::GetMinSnapshotForNewReads() const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->GetMinSnapshotForNewReads();
 }
 
 bool TColumnShard::MayStartScanAt(const NOlap::TSnapshot& snapshot, const NColumnShard::TSchemeShardLocalPathId& schemeShardLocalPathId) const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->MayStartScanAt(snapshot, schemeShardLocalPathId);
 }
 
 std::unique_ptr<NOlap::ISnapshotHolders> TColumnShard::GetSnapshotHolders() const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->BuildSnapshotHolders();
 }
@@ -696,7 +682,7 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-            GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {
@@ -774,7 +760,7 @@ void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllo
         auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
         NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
             std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-                GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
     }
 }
 
@@ -910,11 +896,12 @@ bool TColumnShard::SetupTtl() {
         if (i->NeedConstruction()) {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    GetLastCompletedTx(), TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         } else {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, false), env,
+                NConveyorComposite::ESpecialTaskCategory::Compaction);
         }
     }
     return true;
@@ -957,7 +944,7 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), changes, actualIndexInfo, Counters.GetIndexationCounters(),
-            GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
 }
 
 void TColumnShard::SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHolders) {

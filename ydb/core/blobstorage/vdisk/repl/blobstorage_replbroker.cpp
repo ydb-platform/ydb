@@ -3,17 +3,21 @@
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/queue.h>
+#include <list>
 #include <map>
 
 namespace NKikimr {
 
     class TReplBroker : public TActor<TReplBroker> {
+        using TWaitingRequests = std::list<TActorId>;
+
         struct TPDiskQueue {
             TActorId Holder;
             // Cached priority of Holder; a waiter with a smaller value may request cooperative token yield.
             TReplTokenPriority HolderPriority = DefaultReplTokenPriority;
             bool YieldRequested = false;
-            std::map<TReplTokenPriority, TDeque<TActorId>> Waiting;
+            // A stable iterator stored in TRequestInfo makes cancellation and priority changes O(1) within a bucket.
+            std::map<TReplTokenPriority, TWaitingRequests> Waiting;
         };
 
         struct TRequestInfo {
@@ -21,6 +25,7 @@ namespace NKikimr {
             bool SupportsYield;
             TReplTokenPriority Priority;
             bool HoldingToken = false;
+            TWaitingRequests::iterator WaitingIt;
         };
 
         // Map pdiskId -> replication queue for this pdisk
@@ -54,13 +59,14 @@ namespace NKikimr {
         THashMap<TReplMemTokenId, TMemToken> MemTokens;
         TReplMemTokenId NextMemToken = 1;
 
-        static void RemoveWaitingRequest(TPDiskQueue& queue, TReplTokenPriority priority, const TActorId& sender) {
+        static void RemoveWaitingRequest(TPDiskQueue& queue, TReplTokenPriority priority, const TActorId& sender,
+                TWaitingRequests::iterator waitingIt) {
             auto priorityIt = queue.Waiting.find(priority);
             Y_ABORT_UNLESS(priorityIt != queue.Waiting.end());
             auto& requests = priorityIt->second;
-            const auto requestIt = std::find(requests.begin(), requests.end(), sender);
-            Y_ABORT_UNLESS(requestIt != requests.end());
-            requests.erase(requestIt);
+            Y_ABORT_UNLESS(waitingIt != requests.end());
+            Y_ABORT_UNLESS(*waitingIt == sender);
+            requests.erase(waitingIt);
             if (requests.empty()) {
                 queue.Waiting.erase(priorityIt);
             }
@@ -122,14 +128,17 @@ namespace NKikimr {
         void Handle(TEvQueryReplToken::TPtr& ev) {
             const auto* msg = ev->Get();
             const ui32 pdiskId = msg->PDiskId;
+            Y_ABORT_UNLESS(!Requests.contains(ev->Sender), "duplicate request for the replication token");
+            auto& q = VDiskQ[pdiskId];
+            auto& waiting = q.Waiting[msg->Priority];
+            const auto waitingIt = waiting.insert(waiting.end(), ev->Sender);
             const auto i = Requests.emplace(ev->Sender,
                 TRequestInfo{
                     .PDiskId = pdiskId,
                     .SupportsYield = msg->SupportsYield,
-                    .Priority = msg->Priority});
+                    .Priority = msg->Priority,
+                    .WaitingIt = waitingIt});
             Y_ABORT_UNLESS(i.second, "duplicate request for the replication token");
-            auto& q = VDiskQ[pdiskId];
-            q.Waiting[msg->Priority].push_back(ev->Sender);
             ProcessQueue(pdiskId, q);
         }
 
@@ -151,7 +160,7 @@ namespace NKikimr {
                 q.HolderPriority = DefaultReplTokenPriority;
                 q.YieldRequested = false;
             } else {
-                RemoveWaitingRequest(q, request.Priority, ev->Sender);
+                RemoveWaitingRequest(q, request.Priority, ev->Sender, request.WaitingIt);
             }
 
             ProcessQueue(pdiskId, q);
@@ -187,9 +196,10 @@ namespace NKikimr {
                 request.Priority = priority;
                 queue.HolderPriority = priority;
             } else {
-                RemoveWaitingRequest(queue, request.Priority, ev->Sender);
+                RemoveWaitingRequest(queue, request.Priority, ev->Sender, request.WaitingIt);
                 request.Priority = priority;
-                queue.Waiting[priority].push_back(ev->Sender);
+                auto& waiting = queue.Waiting[priority];
+                request.WaitingIt = waiting.insert(waiting.end(), ev->Sender);
             }
             ProcessQueue(request.PDiskId, queue);
         }

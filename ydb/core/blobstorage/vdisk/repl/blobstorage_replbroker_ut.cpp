@@ -4,6 +4,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr {
 namespace {
@@ -186,6 +187,34 @@ Y_UNIT_TEST_SUITE(TReplBrokerPriority) {
         runtime.GrabEdgeEventRethrow<TEvReplToken>(first);
         Release(runtime, brokerId, first);
         runtime.GrabEdgeEventRethrow<TEvReplToken>(second);
+    }
+
+    Y_UNIT_TEST(ArbitraryWaitingRequestsCanBeRemovedWithoutBreakingFifo) {
+        TTestActorRuntime runtime;
+        const TActorId brokerId = StartReplBroker(runtime);
+        const TActorId holder = runtime.AllocateEdgeActor();
+        TVector<TActorId> waiters;
+        constexpr ui32 NumWaiters = 256;
+
+        Query(runtime, brokerId, holder, 1, 1, false);
+        runtime.GrabEdgeEventRethrow<TEvReplToken>(holder);
+        for (ui32 i = 0; i != NumWaiters; ++i) {
+            waiters.push_back(runtime.AllocateEdgeActor());
+            Query(runtime, brokerId, waiters.back(), 1, 1, false);
+        }
+
+        // A runtime flag update can withdraw requests in any order. Each removal must affect exactly that waiter and
+        // must not disturb FIFO order among the remaining requests. This also exercises the per-request queue position
+        // used to avoid a linear scan of the priority bucket for every cancellation.
+        for (ui32 i = 1; i < NumWaiters; i += 2) {
+            Release(runtime, brokerId, waiters[i]);
+        }
+
+        Release(runtime, brokerId, holder);
+        for (ui32 i = 0; i < NumWaiters; i += 2) {
+            runtime.GrabEdgeEventRethrow<TEvReplToken>(waiters[i]);
+            Release(runtime, brokerId, waiters[i]);
+        }
     }
 
     Y_UNIT_TEST(QueuesForDifferentPDisksAreIndependent) {

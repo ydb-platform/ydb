@@ -382,6 +382,7 @@ namespace NKikimr {
         bool HoldingReplicationToken = false;
         bool YieldRequested = false;
         bool EnableReplTokenPriority = false;
+        bool SubscribedToFeatureFlags = false;
         bool CanDropDonor = false;
 
         TActorId GroupStatusTrackerId;
@@ -454,7 +455,6 @@ namespace NKikimr {
                 Donors.emplace_back(vdiskId, TDonorQueueActors(asyncReadQueueActorId, fastReadQueueActorId));
             }
             DonorQueue.emplace_back(std::nullopt); // disks from group
-            Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("BS_REPL_SCHEDULER"));
 
             if (ReplCtx->PausedAtStart) {
                 Become(&TThis::StateRelax);
@@ -521,6 +521,18 @@ namespace NKikimr {
             }
             TokenPriority.reset();
             ReplCtx->MonGroup.ReplTokenPriority() = DefaultReplTokenPriority;
+        }
+
+        void SubscribeToFeatureFlags() {
+            if (!std::exchange(SubscribedToFeatureFlags, true)) {
+                Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("BS_REPL_SCHEDULER"));
+            }
+        }
+
+        void UnsubscribeFromFeatureFlags() {
+            if (std::exchange(SubscribedToFeatureFlags, false)) {
+                Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe);
+            }
         }
 
         void Handle(TEvFeatureFlags::TEvChanged::TPtr&) {
@@ -593,6 +605,7 @@ namespace NKikimr {
             // switch to planning state
             Transition(Relaxation, Plan);
 
+            SubscribeToFeatureFlags();
             EnableReplTokenPriority = AppData()->FeatureFlags.GetEnableReplTokenPriority();
             if (EnableReplTokenPriority) {
                 StartGroupStatusTracking();
@@ -812,6 +825,7 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplIsHoldingToken() = false;
                 }
                 ResetReplProgressTimer(true);
+                UnsubscribeFromFeatureFlags();
                 StopGroupStatusTracking();
 
                 Become(&TThis::StateRelax);
@@ -1057,7 +1071,7 @@ namespace NKikimr {
         )
 
         void PassAway() override {
-            Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe);
+            UnsubscribeFromFeatureFlags();
             StopGroupStatusTracking();
             // forward poison pills to queue actors
             for (const auto& kv : *QueueActorMapPtr) {

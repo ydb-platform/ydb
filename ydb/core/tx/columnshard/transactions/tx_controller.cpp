@@ -3,7 +3,6 @@
 #include "transactions/tx_finish_async.h"
 
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
-#include <ydb/core/tx/columnshard/subscriber/events/tx_completed/event.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -247,7 +246,6 @@ TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompletin
 
 void TTxController::OnTxCompleted(const ui64 txId) {
     AFL_VERIFY(CompletingOperators.erase(txId))("tx_id", txId);
-    Owner.Subscribers->OnEvent(std::make_shared<NColumnShard::NSubscriber::TEventTxCompleted>(txId));
 }
 
 void TTxController::WriteTxOperatorInfo(NTabletFlatExecutor::TTransactionContext& txc, const ui64 txId, const TString& data) {

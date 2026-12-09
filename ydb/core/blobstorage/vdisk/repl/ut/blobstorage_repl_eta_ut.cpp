@@ -21,7 +21,10 @@ namespace NKikimr::NRepl {
                 const TBlobStorageGroupInfo& info,
                 const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) {
             const auto& topology = info.GetTopology();
-            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks)) {
+            const auto checkFailModel = [&](const auto& failures) {
+                return info.CheckFailureModelForGroup(failures);
+            };
+            if (!checkFailModel(failedDisks)) {
                 return 0;
             }
 
@@ -35,7 +38,7 @@ namespace NKikimr::NRepl {
             for (ui64 additional = healthyMask; additional; additional = (additional - 1) & healthyMask) {
                 const auto failures = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(
                     &topology, failedMask | additional);
-                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failures)) {
+                if (!checkFailModel(failures)) {
                     tokenPriority = Min(tokenPriority, static_cast<ui32>(std::popcount(additional)));
                 }
             }
@@ -50,6 +53,16 @@ namespace NKikimr::NRepl {
                 UNIT_ASSERT_VALUES_EQUAL_C(info.GetReplTokenPriority(failedDisks),
                     CalculateReplTokenPriorityByEnumeration(info, failedDisks), "mask# " << mask);
             }
+        }
+
+        std::unique_ptr<TBlobStorageGroupInfo> MakeMirror3dcInfo(EMirror3dcGroupState state,
+                TMirror3dcFailRealmStates realms) {
+            TBlobStorageGroupInfo base(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+            TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), 2);
+            dynamic.ServiceIdForOrderNumber.resize(base.GetTotalVDisksNum());
+            dynamic.Mirror3dcState = {state, realms};
+            return std::make_unique<TBlobStorageGroupInfo>(base.PickTopology(), std::move(dynamic), "test", Nothing(),
+                NPDisk::DEVICE_TYPE_UNKNOWN);
         }
     }
 
@@ -101,7 +114,6 @@ namespace NKikimr::NRepl {
 
         Y_UNIT_TEST(ReplTokenPriorityForBlock42) {
             const TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block);
-
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {})), 3);
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {0})), 2);
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {0, 1})), 1);
@@ -110,11 +122,25 @@ namespace NKikimr::NRepl {
 
         Y_UNIT_TEST(ReplTokenPriorityAccountsForFailureDomains) {
             const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
-
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {})), 3);
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {0})), 2);
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {0, 3})), 1);
             UNIT_ASSERT_VALUES_EQUAL(info.GetReplTokenPriority(MakeFailedDisks(info, {0, 1})), 2);
+        }
+
+        Y_UNIT_TEST(ReplTokenPriorityUsesActiveMirror3dcPolicy) {
+            auto info = MakeMirror3dcInfo(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2,
+                {NKikimrBlobStorage::TDataCenterState::INCLUDED,
+                 NKikimrBlobStorage::TDataCenterState::INCLUDED,
+                 NKikimrBlobStorage::TDataCenterState::EXCLUDED});
+
+            // One failed domain in each included realm leaves two copies in both realms. The excluded realm is wholly
+            // unavailable, but it does not participate in the active 2+2 layout. One more included-domain failure
+            // violates that layout, so this group is urgent but not yet outside its active failure model.
+            UNIT_ASSERT_VALUES_EQUAL(info->GetReplTokenPriority(
+                MakeFailedDisks(*info, {0, 3, 6, 7, 8})), 1);
+            UNIT_ASSERT_VALUES_EQUAL(info->GetReplTokenPriority(
+                MakeFailedDisks(*info, {0, 1, 3, 6, 7, 8})), 0);
         }
 
         Y_UNIT_TEST(ReplTokenPriorityMatchesFailureModelForEveryFailureSet) {

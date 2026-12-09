@@ -255,6 +255,46 @@ def allocated_size(vdisk):
     return int(vdisk.get("AllocatedSize", 0))
 
 
+def read_repl_token_counters(node, vdisk):
+    url = "http://{}:{}/counters/json".format(node.host, node.mon_port)
+    with urlopen(url, timeout=30) as response:
+        counters = json.load(response)
+    result = {}
+    group_id = str(vdisk.id.group_id)
+    for sensor in counters.get("sensors", []):
+        labels = sensor.get("labels", {})
+        name = labels.get("sensor")
+        if (
+            labels.get("group") == group_id
+            and labels.get("subsystem") == "repl"
+            and name in {
+                "ReplIsHoldingToken",
+                "ReplIsWaitingForToken",
+                "ReplTokenGrants",
+                "ReplTokenPreemptions",
+            }
+        ):
+            result[name] = int(sensor.get("value", 0))
+    return result
+
+
+def wait_for_token_state(node, regular_vdisk, urgent_vdisk, predicate, description, timeout=300):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            regular = read_repl_token_counters(node, regular_vdisk)
+            urgent = read_repl_token_counters(node, urgent_vdisk)
+            last = regular, urgent
+            if predicate(regular, urgent):
+                logger.info("Reached %s: regular=%s urgent=%s", description, regular, urgent)
+                return regular, urgent
+        except (OSError, TimeoutError, ConnectionError):
+            pass
+        time.sleep(0.25)
+    raise TimeoutError("Did not reach %s within %s seconds; last counters: %s" % (description, timeout, last))
+
+
 def wait_for_target_states(node, regular_vdisk, urgent_vdisk, predicate, description, timeout=300):
     deadline = time.monotonic() + timeout
     last = None
@@ -388,34 +428,32 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
                 ),
                 "regular replication holding the token while equally urgent replication waits",
             )
+            regular_counters, urgent_counters = wait_for_token_state(
+                target_node,
+                regular_source,
+                urgent_source,
+                lambda regular, urgent: (
+                    regular.get("ReplIsHoldingToken") == 1
+                    and urgent.get("ReplIsWaitingForToken") == 1
+                ),
+                "regular token ownership and urgent broker queue registration",
+            )
+            regular_preemptions_before = regular_counters.get("ReplTokenPreemptions", 0)
+            urgent_grants_before = urgent_counters.get("ReplTokenGrants", 0)
 
             # Only after observing the regular holder and urgent waiter do we introduce the second failure. Therefore
             # the following handoff cannot be explained by the urgent scheduler receiving an initially free token.
             urgent_only_node.stop()
             urgent_only_stopped = True
-            _, urgent_waiting = wait_for_target_states(
+            wait_for_token_state(
                 target_node,
                 regular_source,
                 urgent_source,
                 lambda regular, urgent: (
-                    not regular.get("Replicated", False)
-                    and replication_status(regular) == "WaitingForToken"
-                    and not urgent.get("Replicated", False)
+                    regular.get("ReplTokenPreemptions", 0) > regular_preemptions_before
+                    and urgent.get("ReplTokenGrants", 0) > urgent_grants_before
                 ),
-                "regular replication yielding the token while it still has work",
-            )
-            urgent_size_before_handoff = allocated_size(urgent_waiting)
-            wait_for_target_states(
-                target_node,
-                regular_source,
-                urgent_source,
-                lambda regular, urgent: (
-                    not regular.get("Replicated", False)
-                    and replication_status(regular) == "WaitingForToken"
-                    and not urgent.get("Replicated", False)
-                    and allocated_size(urgent) >= urgent_size_before_handoff + MIB
-                ),
-                "urgent replication making progress while regular replication waits",
+                "recorded preemption and urgent token grant",
             )
             wait_for_target_states(
                 target_node,

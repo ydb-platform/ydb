@@ -45,9 +45,8 @@ namespace NKikimr {
         {}
     };
 
-    // This event forms a bidirectional cooperative-yield handshake. The broker sends it to the current token holder to
-    // request a yield; after reaching a safe quantum boundary, the holder sends the same event back to the broker to
-    // commit the yield. The broker then atomically chooses the next holder from the yielding request and current waiters.
+    // The broker sends this cooperative-yield request to the current token holder. An active replication job finishes
+    // its current quantum before releasing the token and registering a new request with its latest priority.
     struct TEvYieldReplToken : public TEventLocal<TEvYieldReplToken, TEvBlobStorage::EvYieldReplToken>
     {};
 

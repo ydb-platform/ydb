@@ -110,7 +110,8 @@ void CheckDurabilityReplicatedAffectsTokenPriority(EDurabilityReplicatedField fi
 // Hold a real replication plan while its queues connect, optionally replace a
 // different group member, then disconnect all sources before granting the plan
 // its token. Disks on the disconnected nodes retain their contents.
-void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmission, bool yieldToken = false) {
+void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmission, bool yieldToken = false,
+        bool verifyPriorityGeneration = false) {
     constexpr ui32 nodeCount = 9;
     TFeatureFlags featureFlags;
     featureFlags.SetEnableReplTokenPriority(yieldToken);
@@ -152,6 +153,8 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     bool isolated = false;
     ui32 tokenQueries = 0;
     ui32 tokensReceived = 0;
+    bool holdCurrentGenerationStatuses = false;
+    TVector<std::unique_ptr<IEventHandle>> currentGenerationStatuses;
     env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
         if (nodeId != recoveringNode) {
             return true;
@@ -162,11 +165,16 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             started = std::move(ev);
             return false;
         }
+        if (holdCurrentGenerationStatuses && ev->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult) {
+            currentGenerationStatuses.push_back(std::move(ev));
+            return false;
+        }
         if (ev->GetTypeRewrite() == TEvProxyQueueState::EventType) {
             const auto* msg = ev->Get<TEvProxyQueueState>();
             queues[ev->Recipient][ev->Sender] = {msg->VDiskId, msg->IsConnected};
         } else if (ev->GetTypeRewrite() == TEvVGenerationChange::EventType && ev->Recipient == replActor) {
             generationSeen = ev->Get<TEvVGenerationChange>()->NewInfo->GroupGeneration;
+            holdCurrentGenerationStatuses = verifyPriorityGeneration;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvQueryReplToken && ev->Sender == replActor) {
             const auto* msg = ev->Get<TEvQueryReplToken>();
             UNIT_ASSERT_VALUES_EQUAL(msg->SupportsYield, yieldToken);
@@ -240,6 +248,28 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
         waitUntil([&] { return generationSeen > info->GroupGeneration; },
             "The existing replication actor must receive the new generation");
         info = env.GetGroupInfo(groupId);
+        if (verifyPriorityGeneration) {
+            holdPlan = false;
+            env.Runtime->Send(started.release(), recoveringNode);
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL_C(tokenQueries, 0,
+                "A plan must not request a token with priority cached for the previous group generation");
+            UNIT_ASSERT_C(!currentGenerationStatuses.empty(),
+                "The current-generation priority poll must be held by the test");
+
+            holdCurrentGenerationStatuses = false;
+            for (auto& status : currentGenerationStatuses) {
+                env.Runtime->Send(status.release(), recoveringNode);
+            }
+            waitUntil([&] { return tokenQueries == 1; },
+                "The first priority result of the current generation must admit the replication plan");
+
+            env.Runtime->FilterFunction = {};
+            for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
+                env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
+            }
+            return;
+        }
         waitUntil([&] { return connected() >= info->Type.DataParts(); },
             "Source queues must reconnect after reassignment");
     }
@@ -450,9 +480,9 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvYieldReplToken
                 && ev->Recipient == regularScheduler) {
             handoffEvents.emplace_back("yield request");
-        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvYieldReplToken
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReleaseReplToken
                 && ev->Sender == regularScheduler) {
-            handoffEvents.emplace_back("yield commit");
+            handoffEvents.emplace_back("regular release");
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplToken
                 && ev->Recipient == urgentScheduler) {
             handoffEvents.emplace_back("urgent grant");
@@ -540,7 +570,7 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
     waitUntil([&] { return handoffEvents.size() >= 3; },
         "The regular scheduler must yield the shared-PDisk token to the urgent scheduler");
     UNIT_ASSERT_VALUES_EQUAL(handoffEvents[0], "yield request");
-    UNIT_ASSERT_VALUES_EQUAL(handoffEvents[1], "yield commit");
+    UNIT_ASSERT_VALUES_EQUAL(handoffEvents[1], "regular release");
     UNIT_ASSERT_VALUES_EQUAL(handoffEvents[2], "urgent grant");
     UNIT_ASSERT_VALUES_EQUAL(regularPreemptions->Val(), 1);
     UNIT_ASSERT_VALUES_EQUAL(urgentPreemptions->Val(), 0);
@@ -589,7 +619,7 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
     UNIT_ASSERT_VALUES_EQUAL(urgentPriority->Val(), DefaultReplTokenPriority);
 }
 
-void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = false) {
+void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = false) {
     constexpr ui32 nodeCount = 9;
     using TRuntimeFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
     TRuntimeFilter runtimeFilter;
@@ -635,7 +665,6 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = fa
     ui32 schedulerGrants = 0;
     bool schedulerResumed = false;
     bool yieldReceived = false;
-    bool yieldCommitted = false;
     bool schedulerReleased = false;
     bool waiterGranted = false;
     runtimeFilter = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -668,8 +697,6 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = fa
             return false;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvYieldReplToken && ev->Recipient == scheduler) {
             yieldReceived = true;
-        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvYieldReplToken && ev->Sender == scheduler) {
-            yieldCommitted = true;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReleaseReplToken && ev->Sender == scheduler) {
             schedulerReleased = true;
         } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplToken && waiter
@@ -705,7 +732,7 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = fa
     waitUntil([&] { return yieldReceived; }, "A higher-priority waiter must request cooperative yield");
 
     env.Sim(TDuration::Seconds(1));
-    UNIT_ASSERT_C(!yieldCommitted,
+    UNIT_ASSERT_C(!schedulerReleased,
         "An active replication scheduler must retain its token until the current quantum finishes");
     UNIT_ASSERT_C(!waiterGranted, "The broker must not grant a token that is still held by the scheduler");
     UNIT_ASSERT_VALUES_EQUAL(tokenPreemptions->Val(), 1);
@@ -716,19 +743,18 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = fa
     env.Sim(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(tokenPreemptions->Val(), 1);
 
-    detainNextQuantumStarted = shutdownBeforeYieldCommit;
+    detainNextQuantumStarted = shutdownAfterYieldRelease;
     detainQuantumFinished = false;
     env.Runtime->Send(quantumFinished.release(), targetNode);
-    if (shutdownBeforeYieldCommit) {
+    if (shutdownAfterYieldRelease) {
         waitUntil([&] { return nextQuantumStarted != nullptr; },
-            "The next replication job must start before the pending yield is committed");
-        UNIT_ASSERT_C(!yieldCommitted, "The scheduler must not commit a yield before TEvReplStarted");
-        UNIT_ASSERT_C(!waiterGranted, "The waiter must remain blocked while the scheduler still holds the token");
+            "The next replication job must start after the previous quantum releases the token");
+        waitUntil([&] { return schedulerReleased && waiterGranted; },
+            "The urgent waiter must own the token before the next replication plan is admitted");
 
         const TActorId poisonSender = env.Runtime->AllocateEdgeActor(targetNode);
         env.Runtime->Send(new IEventHandle(scheduler, poisonSender, new TEvents::TEvPoison), targetNode);
-        waitUntil([&] { return schedulerReleased && waiterGranted; },
-            "Shutdown between quanta must release the held token and unblock the waiter");
+        env.Sim(TDuration::MilliSeconds(100));
         UNIT_ASSERT(waiterToken);
         waiterToken.reset();
         env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
@@ -737,8 +763,8 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownBeforeYieldCommit = fa
         return;
     }
 
-    waitUntil([&] { return yieldCommitted && waiterGranted; },
-        "The scheduler must commit the yield at the quantum boundary and unblock the higher-priority waiter");
+    waitUntil([&] { return schedulerReleased && waiterGranted; },
+        "The scheduler must release the token at the quantum boundary and unblock the higher-priority waiter");
     UNIT_ASSERT(waiterToken);
     waiterToken.reset();
     env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
@@ -784,6 +810,10 @@ Y_UNIT_TEST_SUITE(ReplicationGeneration) {
         CheckReplicationAfterGenerationChange(false, true, true);
     }
 
+    Y_UNIT_TEST(TokenPriorityWaitsForCurrentGroupGeneration) {
+        CheckReplicationAfterGenerationChange(true, true, true, true);
+    }
+
     Y_UNIT_TEST(HigherPriorityReplicationPreemptsSamePDiskHolder) {
         CheckHigherPriorityReplicationPreemptsSamePDiskHolder();
     }
@@ -792,7 +822,7 @@ Y_UNIT_TEST_SUITE(ReplicationGeneration) {
         CheckYieldWaitsForActiveQuantumBoundary();
     }
 
-    Y_UNIT_TEST(ShutdownBeforePendingYieldCommitReleasesToken) {
+    Y_UNIT_TEST(ShutdownAfterYieldReleaseDoesNotBlockWaiter) {
         CheckYieldWaitsForActiveQuantumBoundary(true);
     }
 

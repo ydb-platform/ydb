@@ -210,11 +210,13 @@ the response is `OK`, the VDisk has joined the group, and it reports replication
 complete. The destination itself, nonresponding peers, and unhealthy peers are
 treated as failed for this calculation.
 
-The group quorum checker returns the number of additional worst-placed VDisk
-failures required to violate the failure model. This number is the token priority:
-a smaller value means greater urgency. The calculation accounts for the erasure
-scheme and failure-domain/failure-realm layout, not only the raw number of failed
-VDisks.
+The group quorum checker returns the number of additional worst-placed fail-domain
+failures required to violate the active failure model. This number is the token
+priority: a smaller value means greater urgency. The calculation accounts for the
+erasure scheme and failure-domain/failure-realm layout, not only the raw number of
+failed VDisks. Mirror-3-dc additionally uses the generation-specific group state,
+realm roles, and active layout, so an excluded realm is not evaluated as though the
+group were still in its normal three-realm policy.
 
 Priority ordering is strict and has no aging or bounded-wait guarantee. Priority 0
 means that the group is already outside its failure model and it continues to take
@@ -232,9 +234,19 @@ scheduler. The broker stores an arbitrary number of priority levels and uses FIF
 within each level. If a higher-priority request appears, a holder that declared
 yield support receives `TEvYieldReplToken`; active replication yields after its
 current quantum, while a scheduler waiting for peer queues can yield immediately.
-`TEvYieldReplToken` is a bidirectional handshake: the broker sends the yield request,
-and the holder sends the same event back after reaching a safe boundary. The broker
-then atomically requeues the holder and selects the next request using current priorities.
+`TEvYieldReplToken` is a one-way request from the broker. At a safe boundary the holder
+releases the token, then registers a fresh request with its latest priority. If the
+holder's priority becomes more urgent while a yield is pending, the waiter selected by
+the earlier decision may receive one stale quantum before the fresh request preempts it.
+This temporary priority inversion does not duplicate or leak the token: every request
+still has one terminal release, and strict ordering applies again after re-registration.
+
+A priority result is tagged with the BlobStorage group generation for which it was
+calculated. On a generation change the scheduler invalidates its cached score and
+downgrades any registered broker request to the default priority until the first poll
+of the new generation completes. Results from older generations are ignored. The
+tracker emits the first result of every generation even when its numeric value equals
+the previous generation's score.
 
 The tracker is bound to a destination scheduler, not shared by the group. If two
 VDisks of the same group replicate concurrently, both poll the group and compute
@@ -250,6 +262,9 @@ from one group duplicates these requests. Poll traffic scales with the number of
 active destination schedulers and the group width. Rollout should therefore monitor
 token priority, token preemptions, token waiting/holding state, replication start
 latency, and VStatus traffic, especially in clusters with unavailable peers.
+`ReplIsWaitingForToken` distinguishes an actual registered broker request from the
+earlier planning phase, while cumulative `ReplTokenGrants` records short handoffs that
+may complete between monitoring samples.
 
 ## Rate and resource controls
 

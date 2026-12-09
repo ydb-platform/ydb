@@ -159,10 +159,12 @@ namespace NKikimr {
     struct TEvResumeForce : TEventLocal<TEvResumeForce, EvResumeForce> {};
 
     struct TEvReplTokenPriority : TEventLocal<TEvReplTokenPriority, EvReplTokenPriority> {
+        ui32 GroupGeneration;
         TReplTokenPriority TokenPriority;
 
-        explicit TEvReplTokenPriority(TReplTokenPriority tokenPriority)
-            : TokenPriority(tokenPriority)
+        TEvReplTokenPriority(ui32 groupGeneration, TReplTokenPriority tokenPriority)
+            : GroupGeneration(groupGeneration)
+            , TokenPriority(tokenPriority)
         {}
     };
 
@@ -194,13 +196,14 @@ namespace NKikimr {
         const TActorId ParentId;
         const TVDiskIdShort SelfVDiskId;
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
-        ui64 Generation = 0;
+        ui64 PollGeneration = 0;
         std::set<TVDiskIdShort> PendingPeerStatuses;
         std::set<TVDiskIdShort> HealthyPeerDisks;
+        std::optional<ui32> LastGroupGeneration;
         std::optional<TReplTokenPriority> LastTokenPriority;
 
         void StartPoll() {
-            ++Generation;
+            ++PollGeneration;
             PendingPeerStatuses.clear();
             HealthyPeerDisks.clear();
 
@@ -209,7 +212,7 @@ namespace NKikimr {
                 const TVDiskIdShort shortId(vdiskId);
                 if (shortId != SelfVDiskId) {
                     PendingPeerStatuses.insert(shortId);
-                    Send(GInfo->GetActorId(i), new TEvBlobStorage::TEvVStatus(vdiskId), 0, Generation);
+                    Send(GInfo->GetActorId(i), new TEvBlobStorage::TEvVStatus(vdiskId), 0, PollGeneration);
                 }
             }
 
@@ -217,7 +220,7 @@ namespace NKikimr {
             if (PendingPeerStatuses.empty()) {
                 CompletePoll();
             } else {
-                Schedule(TDuration::Seconds(3), new TEvTimeout(Generation));
+                Schedule(TDuration::Seconds(3), new TEvTimeout(PollGeneration));
             }
         }
 
@@ -231,18 +234,21 @@ namespace NKikimr {
                 }
             }
 
+            const ui32 groupGeneration = GInfo->GroupGeneration;
             const TReplTokenPriority tokenPriority = GInfo->GetReplTokenPriority(failedDisks);
-            if (!LastTokenPriority || *LastTokenPriority != tokenPriority) {
+            if (!LastGroupGeneration || *LastGroupGeneration != groupGeneration
+                    || !LastTokenPriority || *LastTokenPriority != tokenPriority) {
+                LastGroupGeneration = groupGeneration;
                 LastTokenPriority = tokenPriority;
-                Send(ParentId, new TEvReplTokenPriority(tokenPriority));
+                Send(ParentId, new TEvReplTokenPriority(groupGeneration, tokenPriority));
             }
 
             Become(&TThis::StateWaitingRefresh);
-            Schedule(TDuration::Seconds(5), new TEvRefresh(Generation));
+            Schedule(TDuration::Seconds(5), new TEvRefresh(PollGeneration));
         }
 
         void Handle(TEvBlobStorage::TEvVStatusResult::TPtr ev) {
-            if (ev->Cookie != Generation) {
+            if (ev->Cookie != PollGeneration) {
                 return;
             }
 
@@ -266,19 +272,22 @@ namespace NKikimr {
         }
 
         void Handle(TEvTimeout::TPtr ev) {
-            if (ev->Get()->Generation == Generation) {
+            if (ev->Get()->Generation == PollGeneration) {
                 CompletePoll();
             }
         }
 
         void Handle(TEvRefresh::TPtr ev) {
-            if (ev->Get()->Generation == Generation) {
+            if (ev->Get()->Generation == PollGeneration) {
                 StartPoll();
             }
         }
 
         void Handle(TEvUpdateGroupInfo::TPtr ev) {
             GInfo = std::move(ev->Get()->GInfo);
+            // The first score of every group generation must be delivered even when its numeric value is unchanged.
+            LastGroupGeneration.reset();
+            LastTokenPriority.reset();
             StartPoll();
         }
 
@@ -486,28 +495,13 @@ namespace NKikimr {
             State = AwaitToken;
             Y_VERIFY_S(!RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
             RequestedReplicationToken = true;
+            ReplCtx->MonGroup.ReplIsWaitingForToken() = true;
             if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(
                     ReplCtx->VDiskCfg->BaseInfo.PDiskId,
                     EnableReplTokenPriority ? *TokenPriority : DefaultReplTokenPriority,
                     EnableReplTokenPriority))) {
                 HandleReplToken();
             }
-        }
-
-        void CommitReplicationTokenYield() {
-            Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
-            Y_VERIFY_S(!RequestedReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
-            Y_VERIFY_S(YieldRequested, ReplCtx->VCtx->VDiskLogPrefix);
-
-            // TEvYieldReplToken travels in both directions: this is the holder's acknowledgement that it has reached a
-            // safe boundary. The broker atomically requeues this request and chooses the next holder using current
-            // priorities, then acknowledges the result with the usual TEvReplToken grant.
-            Send(MakeBlobStorageReplBrokerID(), new TEvYieldReplToken);
-            HoldingReplicationToken = false;
-            RequestedReplicationToken = true;
-            YieldRequested = false;
-            ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-            State = AwaitToken;
         }
 
         void StartGroupStatusTracking() {
@@ -528,7 +522,8 @@ namespace NKikimr {
         }
 
         void Handle(TEvReplTokenPriority::TPtr ev) {
-            if (ev->Sender != GroupStatusTrackerId) {
+            if (ev->Sender != GroupStatusTrackerId
+                    || ev->Get()->GroupGeneration != ReplCtx->GInfo->GroupGeneration) {
                 return;
             }
 
@@ -591,11 +586,7 @@ namespace NKikimr {
 
                 case Replication:
                     // this is successive quantum, so we just continue as we have the token
-                    if (YieldRequested) {
-                        CommitReplicationTokenYield();
-                    } else {
-                        Send(ev->Sender, new TEvReplResume);
-                    }
+                    Send(ev->Sender, new TEvReplResume);
                     break;
 
                 default:
@@ -608,7 +599,9 @@ namespace NKikimr {
             RequestedReplicationToken = false;
             HoldingReplicationToken = true;
             YieldRequested = false;
+            ReplCtx->MonGroup.ReplIsWaitingForToken() = false;
             ReplCtx->MonGroup.ReplIsHoldingToken() = true;
+            ++ReplCtx->MonGroup.ReplTokenGrants();
 
             // switch to replication state
             Transition(AwaitToken, Replication);
@@ -648,8 +641,11 @@ namespace NKikimr {
             if (State == WaitQueues) {
                 ++ReplCtx->MonGroup.ReplTokenPreemptions();
                 ResumeForceToken = nullptr;
-                YieldRequested = true;
-                CommitReplicationTokenYield();
+                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                HoldingReplicationToken = false;
+                ReplCtx->MonGroup.ReplIsHoldingToken() = false;
+                State = Plan;
+                RequestReplicationToken();
             } else if (State == Replication) {
                 // Count one logical preemption even if the broker repeats the yield request before this quantum ends.
                 if (!std::exchange(YieldRequested, true)) {
@@ -816,9 +812,16 @@ namespace NKikimr {
             } else {
                 YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "QUANTUM START"),
                     {"marker", "BSVR18"});
-                // Keep the Replication state while the token is still held. The next TEvReplStarted commits a pending
-                // yield, so shutdown before that event follows the normal holder-release path.
-                Y_VERIFY_S(!YieldRequested || HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
+                if (std::exchange(YieldRequested, false)) {
+                    // Yield is deliberately a release followed by a fresh request at the next TEvReplStarted. A
+                    // priority change while the yield is pending may therefore cause one stale handoff, but this keeps
+                    // the token protocol simple: every request still has exactly one terminal release.
+                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                    Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
+                    HoldingReplicationToken = false;
+                    ReplCtx->MonGroup.ReplIsHoldingToken() = false;
+                    State = Plan;
+                }
                 RunRepl(info->KeyPos);
                 timeRemaining = EstimateTimeOfArrival();
             }
@@ -968,6 +971,14 @@ namespace NKikimr {
             }
             ReplCtx->GInfo = msg->NewInfo;
             if (GroupStatusTrackerId) {
+                TokenPriority.reset();
+                ReplCtx->MonGroup.ReplTokenPriority() = DefaultReplTokenPriority;
+                if (RequestedReplicationToken || HoldingReplicationToken) {
+                    // A score belongs to one group generation. Until the new poll completes, keep an existing broker
+                    // request at the default priority instead of retaining urgency calculated for the old layout.
+                    Send(MakeBlobStorageReplBrokerID(),
+                        new TEvUpdateReplTokenPriority(DefaultReplTokenPriority));
+                }
                 Send(GroupStatusTrackerId, new TEvUpdateGroupInfo(ReplCtx->GInfo));
             }
         }
@@ -1035,6 +1046,7 @@ namespace NKikimr {
                 if (RequestedReplicationToken || HoldingReplicationToken) {
                     Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
                 }
+                ReplCtx->MonGroup.ReplIsWaitingForToken() = false;
             } else {
                 Y_DEBUG_ABORT_UNLESS(!RequestedReplicationToken && !HoldingReplicationToken);
                 if (RequestedReplicationToken || HoldingReplicationToken) {

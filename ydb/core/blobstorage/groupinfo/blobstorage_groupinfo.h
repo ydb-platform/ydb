@@ -381,7 +381,8 @@ public:
     static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
-    // Number of additional worst-placed fail-domain failures needed to violate the group failure model.
+    // Number of additional worst-placed fail-domain failures needed to violate the active group failure model.
+    // Mirror-3-dc uses the generation-specific realm roles and layout; other erasures use the topology-only model.
     ui32 GetReplTokenPriority(const TGroupVDisks& failedDisks) const;
     static EBlobState GetGeometryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 

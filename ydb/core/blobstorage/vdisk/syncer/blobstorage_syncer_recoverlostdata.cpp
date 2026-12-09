@@ -80,7 +80,7 @@ namespace NKikimr {
         }
 
         bool HasQuorum(const TBlobStorageGroupInfo::TGroupVDisks& disks) const {
-            return GInfo->GetQuorumChecker().CheckQuorumForFullSync(*GInfo, disks);
+            return GInfo->CheckQuorumForFullSync(disks);
         }
 
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {

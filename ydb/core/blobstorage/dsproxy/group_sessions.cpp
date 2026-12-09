@@ -117,7 +117,7 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     if (waitForAllVDisks) {
         return connected.GetNumSetItems() == topology.GetTotalVDisksNum();
     }
-    return topology.GetQuorumChecker().CheckQuorumForFullSync(info, connected);
+    return info.CheckQuorumForFullSync(connected);
 }
 
 void TGroupSessions::EnablePerPoolHugeBlobSize() {

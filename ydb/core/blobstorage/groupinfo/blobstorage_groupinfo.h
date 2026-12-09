@@ -171,13 +171,7 @@ public:
         virtual ~IQuorumChecker() = default;
         virtual bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedSubgroupDisks) const = 0;
         virtual bool CheckFailModelForGroup(const TGroupVDisks& failedGroupDisks) const = 0;
-        // A shared topology can serve generations with different startup and read guarantees.
-        virtual bool CheckStartupFailModelForGroup(const TBlobStorageGroupInfo&, const TGroupVDisks& failedGroupDisks) const {
-            return CheckFailModelForGroup(failedGroupDisks);
-        }
-        virtual bool CheckQuorumForFullSync(const TBlobStorageGroupInfo&, const TGroupVDisks& syncedDisks) const {
-            return CheckQuorumForGroup(syncedDisks);
-        }
+        // The topology can be shared by several generations with different read guarantees.
         virtual bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo&, const TGroupVDisks& failedGroupDisks) const {
             return CheckFailModelForGroup(failedGroupDisks);
         }
@@ -376,6 +370,8 @@ public:
     };
 
     const IQuorumChecker& GetQuorumChecker() const;
+    bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
+    bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
     // Maps the current generation's realm roles into this blob's subgroup order.
     std::optional<TMirror3dcWriteQuorumChecker> GetMirror3dcQuorumChecker(ui32 blobHash) const;
     const TTopology &GetTopology() const { return *Topology; }

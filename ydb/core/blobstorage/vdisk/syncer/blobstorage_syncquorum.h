@@ -60,7 +60,7 @@ namespace NKikimr {
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                return Top->GetQuorumChecker().CheckStartupFailModelForGroup(info, ~SyncedDisks);
+                return info.CheckStartupFailModelForGroup(~SyncedDisks);
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {

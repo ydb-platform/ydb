@@ -11,7 +11,7 @@ namespace NKikimr {
 
 // Write acknowledgement and FULL use W; absence checks use the confirmed read bound.
 class TMirror3dcWriteQuorumChecker {
-    friend class TQuorumCheckerMirror3dc;
+    friend class TBlobStorageGroupInfo;
 
     std::array<EMirror3dcFailRealmState, 3> Realms; // In subgroup part order.
     EMirror3dcGroupState State;

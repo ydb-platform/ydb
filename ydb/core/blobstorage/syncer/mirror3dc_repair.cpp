@@ -96,7 +96,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            auto checker = Info->GetMirror3dcQuorumChecker(blob.Id.Hash());
+            std::optional<TMirror3dcWriteQuorumChecker> checker = Info->GetMirror3dcQuorumChecker(blob.Id.Hash());
             if (!checker) {
                 return Finish(NKikimrProto::ERROR);
             }

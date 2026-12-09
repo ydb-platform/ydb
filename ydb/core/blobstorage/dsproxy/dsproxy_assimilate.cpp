@@ -448,7 +448,7 @@ public:
                 disksWithData += {top, top->GetVDiskId(i)};
             }
         }
-        if (!Info->GetQuorumChecker().CheckStartupFailModelForGroup(*Info, ~disksWithData)) {
+        if (!Info->CheckStartupFailModelForGroup(~disksWithData)) {
             bool emptyResult = Result->Blocks.empty() && Result->Barriers.empty() && Result->Blobs.empty();
             if (emptyResult) {
                 // An empty successful page would signal end of scan.

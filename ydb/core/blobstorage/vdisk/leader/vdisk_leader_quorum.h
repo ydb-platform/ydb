@@ -22,7 +22,7 @@ inline bool HasVDiskLeaderQuorum(const TBlobStorageGroupInfo& info,
         return false;
     }
 
-    if (!topology.GetQuorumChecker().CheckStartupFailModelForGroup(info, ~connected)) {
+    if (!info.CheckStartupFailModelForGroup(~connected)) {
         return false;
     }
 

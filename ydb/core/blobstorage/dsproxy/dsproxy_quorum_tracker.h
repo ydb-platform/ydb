@@ -79,10 +79,9 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            const auto& checker = Info->GetQuorumChecker();
-            const auto check = [&](const TBlobStorageGroupInfo::TGroupVDisks& failed) {
-                return Quorum == EQuorum::Read ? checker.CheckReadFailModelForGroup(*Info, failed)
-                                              : checker.CheckStartupFailModelForGroup(*Info, failed);
+            auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& failed) {
+                return Quorum == EQuorum::Read ? Info->GetQuorumChecker().CheckReadFailModelForGroup(*Info, failed)
+                                              : Info->CheckStartupFailModelForGroup(failed);
             };
             return !check(ErroneousDisks) ? NKikimrProto::ERROR :
                    check(~SuccessfulDisks) ? NKikimrProto::OK :

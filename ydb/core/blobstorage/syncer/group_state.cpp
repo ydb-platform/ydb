@@ -185,7 +185,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         dynamic.Mirror3dcState = {*group.Info.GroupState, group.Info.States};
         dynamic.ServiceIdForOrderNumber.resize(topology->GetTotalVDisksNum());
         TBlobStorageGroupInfo info(group.Info.Topology, std::move(dynamic), TString(), {}, NPDisk::DEVICE_TYPE_UNKNOWN);
-        return info.GetQuorumChecker().CheckStartupFailModelForGroup(info, uncertain);
+        return info.CheckStartupFailModelForGroup(uncertain);
     }
 
     void StartRepair(ui32 groupId, TGroup* group) {

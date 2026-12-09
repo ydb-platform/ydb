@@ -14,8 +14,9 @@ TString QuoteAnsiStringLiteral(TStringBuf value) {
 }
 
 TString UnescapeAnsiQuoted(TStringBuf token) {
-    TString value(token.SubStr(/* beg */ 1, token.size() - 2));
-    SubstGlobal(value, TString(/* n */ 2, token.front()), TString(/* n */ 1, token.front()));
+    const char quote = token.front();
+    TString value(token.SubStr(1).RBefore(quote));
+    SubstGlobal(value, TString(/* n */ 2, quote), TString(/* n */ 1, quote));
     return value;
 }
 

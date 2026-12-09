@@ -1,5 +1,6 @@
 #include "sql_identifier.h"
 
+#include <util/charset/utf8.h>
 #include <util/stream/str.h>
 #include <util/string/split.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -26,7 +27,7 @@ TString QuoteYqlIdentifier(TStringBuf name) {
 }
 
 std::optional<TString> UnquoteYqlIdentifier(TStringBuf quoted) {
-    if (!quoted.SkipPrefix("`") || !quoted.EndsWith('`')) {
+    if (!quoted.SkipPrefix("`") || !quoted.EndsWith('`') || !IsUtf<StrictUTF8::Yes>(quoted)) {
         return std::nullopt;
     }
 

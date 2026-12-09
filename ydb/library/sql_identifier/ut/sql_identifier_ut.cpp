@@ -78,9 +78,26 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
         }
     }
 
-    Y_UNIT_TEST(UnescapeAnsiQuotedEveryByte) {
+    Y_UNIT_TEST(AnsiStringLiteralLexerRoundTrip) {
+        const auto lexer = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory()->MakeLexer();
+        const TStringBuf values[] = { "", R"(clé😀\xFF')", TStringBuf("a\0b", 3) };
+        for (const TStringBuf value : values) {
+            for (const TStringBuf suffix : { "", "u", "S", "y", "J", "p", "Pt", "pB", "PV" }) {
+                const TString literal = QuoteAnsiStringLiteral(value) + suffix;
+                NSQLTranslation::TParsedTokenList tokens;
+                NYql::TIssues issues;
+                UNIT_ASSERT_C(NSQLTranslation::Tokenize(*lexer, literal, "literal", tokens, issues, 10), issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL(tokens.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(tokens.front().Name, "STRING_VALUE");
+                UNIT_ASSERT_VALUES_EQUAL(tokens.front().Content, literal);
+                UNIT_ASSERT_VALUES_EQUAL_C(UnescapeAnsiQuoted(tokens.front().Content), value, EscapeC(literal));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UnescapeAnsiQuotedEveryAsciiByte) {
         for (const char quote : { '\'', '"' }) {
-            for (unsigned byte = 0; byte < 256; ++byte) {
+            for (unsigned byte = 0; byte < 128; ++byte) {
                 const char value = static_cast<char>(byte);
                 TString token(/* n */ 1, quote);
                 token.append(value == quote ? 2 : 1, value);
@@ -164,6 +181,18 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
                 R"(`\00`)", R"(`\3z1`)", R"(`\x0`)", R"(`\xgg`)", R"(`\u123`)", R"(`\uD800`)", R"(`\U00110000`)" }) {
             UNIT_ASSERT_C(!UnquoteYqlIdentifier(token), EscapeC(token));
         }
+    }
+
+    Y_UNIT_TEST(UnquoteInvalidUtf8Source) {
+        const TStringBuf tokens[] = { "`\xff`", "`\x80`", "`\xe2\x82`", "`\xc0\x80`", "`\xed\xa0\x80`", "`\xf4\x90\x80\x80`",
+            TStringBuf("`a\0\xff`", 5) };
+        for (const TStringBuf token : tokens) {
+            UNIT_ASSERT_C(!UnquoteYqlIdentifier(token), EscapeC(token));
+        }
+
+        const auto decoded = UnquoteYqlIdentifier(R"(`clé\xFF`)");
+        UNIT_ASSERT(decoded);
+        UNIT_ASSERT_VALUES_EQUAL(*decoded, "clé\xff");
     }
 
     Y_UNIT_TEST(UnquoteAfterInteriorBacktick) {

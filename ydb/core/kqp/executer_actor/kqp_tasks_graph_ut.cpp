@@ -955,6 +955,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
                 WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
             CREATE TABLE B (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
                 WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+            CREATE TABLE C (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
         )");
         const auto readStage = [&](const TString& query) {
             const auto plan = CompileQuery(query);
@@ -970,22 +972,25 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         };
         const auto [anchor, anchorTables] = readStage("SELECT k FROM A");
         const auto [candidate, candidateTables] = readStage("SELECT k FROM B");
-        for (const bool fixed : {false, true}) {
+        const auto [incompatible, incompatibleTables] = readStage("SELECT k FROM C");
+        for (const auto& [anchorTasks, scanTasks, keepShuffle] : {
+            std::tuple{4u, 0u, false}, std::tuple{4u, 2u, false}, std::tuple{2u, 4u, false}, std::tuple{4u, 2u, true}
+        }) {
             auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
             auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
             tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
             tx.SetEnableShuffleElimination(true);
             tx.MutableTables()->CopyFrom(anchorTables);
-            tx.MutableTables()->MergeFrom(candidateTables);
+            tx.MutableTables()->MergeFrom(keepShuffle ? incompatibleTables : candidateTables);
             tx.AddStages()->CopyFrom(anchor);
-            tx.AddStages()->CopyFrom(candidate);
+            tx.AddStages()->CopyFrom(keepShuffle ? incompatible : candidate);
             for (auto& scan : *tx.MutableStages()) {
                 scan.SetIsShuffleEliminated(true);
                 scan.SetOutputsCount(1);
             }
-            tx.MutableStages(0)->SetTaskCount(4);
-            if (fixed) {
-                tx.MutableStages(1)->SetTaskCount(2);
+            tx.MutableStages(0)->SetTaskCount(anchorTasks);
+            if (scanTasks) {
+                tx.MutableStages(1)->SetTaskCount(scanTasks);
             }
 
             auto* intermediate = tx.AddStages();
@@ -1008,10 +1013,10 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             cfg.ColumnScanThreadsPerNode = 1;
             const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
             UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), fixed ? 2 : 4);
+            UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
             UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), 4);
             UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), 4);
-            UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), fixed);
+            UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
             AssertNoCrossNodeCopyChannels(dist);
         }
     }

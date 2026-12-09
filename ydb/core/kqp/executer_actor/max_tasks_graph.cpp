@@ -297,9 +297,10 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowt
         if (Drafts[scan].Tasks.size() == Drafts[anchor].Tasks.size() && layout == required) {
             return true;
         }
-        // A shared scan or an explicit task count cannot be changed to suit one consumer.
+        // The draft already contains any scan override. Grow from that count only
+        // if the scan is exclusive and the additional slots preserve its layout.
         const auto limit = Drafts[scan].Info->Meta.Tx.Body->GetMaxTasksPerStage();
-        if (!allowScanGrowth || physicalStage(scan).GetTaskCount() || outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
+        if (!allowScanGrowth || outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
             transformGroups[transformRoots[scan]].size() != 1 || Drafts[scan].Tasks.size() >= Drafts[anchor].Tasks.size() ||
             (limit && Drafts[anchor].Tasks.size() > limit) || layout.KeyTypes != required.KeyTypes ||
             layout.Buckets.size() != required.Buckets.size()) {
@@ -438,10 +439,22 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowt
         Drafts[stage].Info->Meta.RepartitionedInputs.insert_or_assign(edge.GetInputIndex(), std::move(copy));
     };
 
-    // A speculative scan map can join an existing layout, but must not change its anchor.
-    // Follow only the original map at each stage, including through earlier speculative joins.
+    struct TScanMap {
+        TStageIdx Stage;
+        TStageIdx Source;
+        TStageIdx Anchor;
+        const TConnection* Edge;
+    };
+    std::vector<TScanMap> scanMaps;
+    std::vector<std::vector<TStageIdx>> mapConsumers(stageCount);
+    std::vector<size_t> mapInputs(stageCount);
+    // Trace the layout through the original maps. The added scan maps are resolved below.
     for (TStageIdx stage = 0; stage < stageCount; ++stage) {
         for (const auto& edge : physicalStage(stage).GetInputs()) {
+            if (isLookupMap(edge) || (edge.HasMap() && !edge.GetMap().GetAlignScanToExistingMap())) {
+                mapConsumers[producer(stage, edge)].push_back(stage);
+                ++mapInputs[stage];
+            }
             if (!edge.HasMap() || !edge.GetMap().GetAlignScanToExistingMap()) {
                 continue;
             }
@@ -463,18 +476,50 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowt
                 anchor = *upstream;
             }
 
-            const auto source = producer(stage, edge);
-            if (scans[anchor] && canResize(stage, Drafts[anchor].Tasks.size()) && tryAlignScan(source, anchor)) {
+            scanMaps.push_back({stage, producer(stage, edge), anchor, &edge});
+        }
+    }
+
+    const auto canGrowMapChain = [&](TStageIdx anchor, TStageIdx targetScan) {
+        const TTarget target{.Count = Drafts[targetScan].Tasks.size(), .Placement = targetScan};
+        std::vector<TStageIdx> pending = mapConsumers[anchor];
+        while (!pending.empty()) {
+            const auto current = pending.back();
+            pending.pop_back();
+            const auto limit = Drafts[current].Info->Meta.Tx.Body->GetMaxTasksPerStage();
+            if (mapInputs[current] != 1 || transformGroups[transformRoots[current]].size() != 1 ||
+                !canResize(current, target.Count) || placementConflicts(current, target) || (limit && target.Count > limit)) {
+                return false;
+            }
+            pending.insert(pending.end(), mapConsumers[current].begin(), mapConsumers[current].end());
+        }
+        return true;
+    };
+
+    // Try the largest starting layout first so subsequent scans can grow to match
+    // it without changing a layout that has already accepted another input.
+    std::ranges::stable_sort(scanMaps, std::ranges::greater{}, [&](const auto& map) {
+        return Drafts[map.Source].Tasks.size();
+    });
+    for (const auto& [stage, source, anchor, edge] : scanMaps) {
+        if (scans[anchor]) {
+            const auto anchorCount = Drafts[anchor].Tasks.size();
+            const auto sourceCount = Drafts[source].Tasks.size();
+            if (sourceCount <= anchorCount) {
+                if (canResize(stage, anchorCount) && tryAlignScan(source, anchor)) {
+                    continue;
+                }
+            } else if (scans[source] && canGrowMapChain(anchor, source) && tryAlignScan(anchor, source)) {
                 continue;
             }
-            auto fallback = edge;
-            auto& shuffle = *fallback.MutableHashShuffle();
-            const auto& map = edge.GetMap();
-            *shuffle.MutableKeyColumns() = map.GetRepartitionKeyColumns();
-            *shuffle.MutableColumnShardHashV1()->MutableKeyColumnTypes() = map.GetRepartitionKeyColumnTypes();
-            shuffle.SetUseSpilling(true);
-            Drafts[stage].Info->Meta.RepartitionedInputs.emplace(edge.GetInputIndex(), std::move(fallback));
         }
+        auto fallback = *edge;
+        auto& shuffle = *fallback.MutableHashShuffle();
+        const auto& map = edge->GetMap();
+        *shuffle.MutableKeyColumns() = map.GetRepartitionKeyColumns();
+        *shuffle.MutableColumnShardHashV1()->MutableKeyColumnTypes() = map.GetRepartitionKeyColumnTypes();
+        shuffle.SetUseSpilling(true);
+        Drafts[stage].Info->Meta.RepartitionedInputs.emplace(edge->GetInputIndex(), std::move(fallback));
     }
 
     // Resolve downstream consumers first. A shared producer retains the first layout

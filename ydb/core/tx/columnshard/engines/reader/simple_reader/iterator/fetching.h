@@ -334,7 +334,7 @@ private:
         class TStartJob: public NCommon::IAsyncJob {
         private:
             const NActors::TActorId DuplicatesManager;
-            const TFetchingScriptCursor Step;
+            TFetchingScriptCursor Step;
             const std::optional<ui32> OutputResourceId;
 
         public:
@@ -348,8 +348,8 @@ private:
             virtual void Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) override;
         };
 
-        TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step,
-            const std::optional<ui32> outputResourceId);
+        TFilterSubscriber(
+            std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const std::optional<ui32> outputResourceId);
     };
 
     static TConclusion<TExecutionResult> Start(

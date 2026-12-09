@@ -152,7 +152,7 @@ private:
 public:
     class TStartJob: public NCommon::IAsyncJob {
     private:
-        const TFetchingScriptCursor Step;
+        TFetchingScriptCursor Step;
         const ui32 RecordsCount;
 
     public:
@@ -172,16 +172,17 @@ public:
             const ui64 rawBytes = source.GetAs<IDataSource>()->GetUsedRawBytes();
             const ui32 totalRows = source.GetRecordsCount();
             const ui64 reservedMemory = source.GetReservedMemory();
-            auto applyAction = std::make_shared<TApplySourceResult>(std::move(sourceLease), Step);
+            Step.StartStepWait();
+            auto applyAction = std::make_shared<TApplySourceResult>(std::move(sourceLease), std::move(Step));
             NActors::TActivationContext::AsActorContext().Send(
                 scanActorId, new NColumnShard::TEvPrivate::TEvTaskProcessedResult(std::move(applyAction), std::move(guard), sourceId, blobBytes,
                                  rawBytes, RecordsCount, totalRows, reservedMemory));
         }
     };
 
-    TApplySourceResult(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step)
+    TApplySourceResult(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step)
         : SourceLease(std::move(sourceLease))
-        , Step(step)
+        , Step(std::move(step))
     {
     }
 
@@ -454,9 +455,9 @@ void TDuplicateFilter::TFilterSubscriber::OnFailure(const TString& reason) {
 }
 
 TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(
-    std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId)
+    std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const std::optional<ui32> outputResourceId)
     : SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
     , OutputResourceId(outputResourceId)
     , TaskGuard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFilterFetchingGuard())
 {
@@ -464,7 +465,8 @@ TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(
 
 void TDuplicateFilter::TFilterSubscriber::TStartJob::Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     const auto& portionSource = *sourceLease->GetSource().GetAs<TPortionDataSource>();
-    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), Step, OutputResourceId);
+    Step.StartStepWait();
+    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), std::move(Step), OutputResourceId);
     NActors::TActivationContext::AsActorContext().Send(DuplicatesManager, new NDuplicateFiltering::TEvRequestFilter(portionSource, subscriber));
 }
 

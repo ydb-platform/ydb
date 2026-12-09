@@ -1,3 +1,5 @@
+#include <ydb/core/tx/columnshard/blob_cache.h>
+#include <ydb/core/tx/columnshard/blobs_action/counters/storage.h>
 #include <ydb/core/tx/columnshard/column_fetching/manager.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/counters/scan.h>
@@ -54,6 +56,13 @@ std::shared_ptr<TReadContext> MakeReadContext(
 constexpr ui32 ProbeColumnId = 1;
 constexpr ui32 ProbeRows = 10;
 
+void WaitForMonotonicTick() {
+    const auto start = TMonotonic::Now();
+    while (TMonotonic::Now() == start) {
+        Sleep(TDuration::MicroSeconds(1));
+    }
+}
+
 std::shared_ptr<TVersionedIndex> MakeProbeIndex() {
     NTable::TColumn column("pk", 0, NScheme::TTypeInfo(NScheme::NTypeIds::Uint64), "");
     column.KeyOrder = 0;
@@ -77,25 +86,32 @@ public:
 };
 
 class TInMemoryReadAction: public IBlobsReadingAction {
-    void DoStartReading(THashSet<TBlobRange>&&) override {
-        UNIT_FAIL("In-memory test blob should already be available");
+    void DoStartReading(THashSet<TBlobRange>&& ranges) override {
+        UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 1);
+        const auto& range = *ranges.begin();
+        WaitForMonotonicTick();
+        const auto& context = NActors::TActivationContext::AsActorContext();
+        context.Send(context.SelfID,
+            new NBlobCache::TEvBlobCache::TEvReadBlobRangeResult(range, NKikimrProto::OK, TString(range.Size, 'x'), "", false, GetStorageId()));
     }
 
-    THashMap<TBlobRange, std::vector<TBlobRange>> GroupBlobsForOptimization(std::vector<TBlobRange>&&) const override {
-        UNIT_FAIL("In-memory test blob needs no storage reads");
-        return {};
+    THashMap<TBlobRange, std::vector<TBlobRange>> GroupBlobsForOptimization(std::vector<TBlobRange>&& ranges) const override {
+        return TBlobsGlueing::GroupRanges(std::move(ranges), TBlobsGlueing::TSequentialGluePolicy());
     }
 
 public:
     TInMemoryReadAction(const TString& storageId, const TBlobRange& range)
         : IBlobsReadingAction(storageId)
     {
-        AddRange(range, TString(range.Size, 'x'));
+        NBlobOperations::TStorageCounters storageCounters("TestScanStats");
+        SetCounters(storageCounters.GetConsumerCounter(NBlobOperations::EConsumer::SCAN)->GetReadCounters());
+        AddRange(range);
     }
 };
 
 class TInMemoryScanSource: public NTrivial::TPortionDataSource {
     NCommon::TExecutionResult DoStartFetchingColumns(const NCommon::TFetchingScriptCursor& cursor, const NCommon::TColumnsSetIds&) override {
+        WaitForMonotonicTick();
         const auto& record = GetPortionAccessor().GetRecordsVerified().front();
         const auto range = RestoreBlobRange(record.GetBlobRange());
         std::vector<std::shared_ptr<IBlobsReadingAction>> actions{ std::make_shared<TInMemoryReadAction>(
@@ -394,19 +410,28 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetReadBytes().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(firstFetch.GetReadBytes().GetSum(), firstBlobSize);
+        UNIT_ASSERT(firstFetch.GetActiveTimeUs() > 0);
+        UNIT_ASSERT(firstFetch.GetWaitTimeUs() > 0);
         const auto& fetch = FindStep(both, FETCH_COLUMNS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetReadBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetReadBytes().GetSum(), firstBlobSize + secondBlobSize);
+        UNIT_ASSERT(fetch.GetActiveTimeUs() > firstFetch.GetActiveTimeUs());
+        UNIT_ASSERT(fetch.GetWaitTimeUs() > firstFetch.GetWaitTimeUs());
+        const auto legacy = counters.ReadStepsCounters().at(fetch.GetName());
+        UNIT_ASSERT_VALUES_EQUAL(fetch.GetActiveTimeUs(), legacy.ExecutionDuration.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(fetch.GetWaitTimeUs(), legacy.WaitDuration.MicroSeconds());
         const auto& predicate = FindStep(both, PK_FILTER, "PREDICATE");
         UNIT_ASSERT_VALUES_EQUAL(predicate.GetCalls(), 1);
         UNIT_ASSERT(!predicate.HasReadBytes());
+        UNIT_ASSERT_VALUES_EQUAL(predicate.GetWaitTimeUs(), 0);
         const auto& next = FindStep(both, BUILD_RESULT, "BUILD_STAGE_RESULT");
         UNIT_ASSERT_VALUES_EQUAL(next.GetCalls(), 2);
         UNIT_ASSERT(!next.HasReadBytes());
+        UNIT_ASSERT_VALUES_EQUAL(next.GetWaitTimeUs(), 0);
     }
 
-    Y_UNIT_TEST(ReserveWaitIsChargedToYieldingStep) {
+    Y_UNIT_TEST(ReserveRequestIsRecordedByCursor) {
         using namespace NColumnShard;
         using EStage = NArrow::NSSA::IMemoryCalculationPolicy::EStage;
         const auto index = MakeProbeIndex();
@@ -435,18 +460,12 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             UNIT_ASSERT(pending.GetReserveMemory().HasRequestedBytes());
             UNIT_ASSERT_VALUES_EQUAL(pending.GetReserveMemory().GetRequestedBytes(), blobBytes);
 
-            // The cursor uses the system monotonic clock. Let it tick before resuming.
-            const auto pendingSince = TMonotonic::Now();
-            while (TMonotonic::Now() == pendingSince) {
-                Sleep(TDuration::MicroSeconds(1));
-            }
             job->Start(std::make_unique<NCommon::TDataSourceLease>(std::move(source)));
 
             return RequireStepStats(counters);
         });
         const auto& reserve = FindStep(report, FETCH_COLUMNS, "ALLOCATE_MEMORY::FETCHING");
         UNIT_ASSERT_VALUES_EQUAL(reserve.GetCalls(), 1);
-        UNIT_ASSERT(reserve.GetWaitTimeUs() > 0);
         const auto& next = FindStep(report, BUILD_RESULT, "BUILD_STAGE_RESULT");
         UNIT_ASSERT_VALUES_EQUAL(next.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(next.GetOutputRows().GetCount(), 1);

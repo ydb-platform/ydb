@@ -1,5 +1,6 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/kqp_shard_meta.h>
+#include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_stream_lookup_actor.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -56,19 +57,14 @@ struct TEvLookupFinished : TEventLocal<TEvLookupFinished, EventSpaceBegin(TEvent
 
 class TLookupOwner : public TActorBootstrapped<TLookupOwner> {
 public:
-    TLookupOwner(TActorId edge, TVector<ui64> keys)
+    TLookupOwner(TActorId edge, TVector<ui64> keys, TTxAllocatorState& allocState)
         : Edge(edge)
         , Keys(std::move(keys))
-    {
-        Alloc->Release();
-    }
-
-    ~TLookupOwner() {
-        Alloc->Acquire();
-    }
+        , AllocState(allocState)
+    {}
 
     void Bootstrap() {
-        auto guard = TypeEnv.BindAllocator();
+        auto guard = AllocState.TypeEnv.BindAllocator();
         NKikimrKqp::TKqpStreamLookupSettings settings;
         settings.MutableTable()->SetOwnerId(1);
         settings.MutableTable()->SetTableId(2);
@@ -91,11 +87,12 @@ public:
 
         const THashMap<TString, TString> params;
         const NYql::NDqProto::TTaskInput desc;
+        auto& factory = AllocState.HolderFactory;
         auto [input, actor] = CreateStreamLookupActor({
             .InputDesc = desc, .InputIndex = 0, .StatsLevel = TCollectStatsLevel::None,
-            .TxId = ui64(42), .TaskId = 1, .TransformInput = Factory.Create<TKeyStream>(Factory, std::move(Keys)),
+            .TxId = ui64(42), .TaskId = 1, .TransformInput = factory.Create<TKeyStream>(factory, std::move(Keys)),
             .SecureParams = params, .TaskParams = params, .ComputeActorId = SelfId(), .TaskCounters = {},
-            .TypeEnv = TypeEnv, .HolderFactory = Factory, .Alloc = Alloc, .TraceId = {},
+            .TypeEnv = AllocState.TypeEnv, .HolderFactory = factory, .Alloc = AllocState.Alloc, .TraceId = {},
         }, std::move(settings), MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), nullptr);
         Input = input;
         RegisterWithSameMailbox(actor);
@@ -109,7 +106,7 @@ private:
     )
 
     void Poll(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived::TPtr&) {
-        auto guard = TypeEnv.BindAllocator();
+        auto guard = AllocState.TypeEnv.BindAllocator();
         TUnboxedValueBatch batch;
         TMaybe<TInstant> watermark;
         bool finished = false;
@@ -129,14 +126,13 @@ private:
 
     const TActorId Edge;
     TVector<ui64> Keys;
-    std::shared_ptr<TScopedAlloc> Alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
-    TTypeEnvironment TypeEnv{*Alloc};
-    TMemoryUsageInfo MemoryInfo{"StreamLookupLockTest"};
-    THolderFactory Factory{Alloc->Ref(), MemoryInfo};
+    TTxAllocatorState& AllocState;
     IDqComputeActorAsyncInput* Input = nullptr;
 };
 
 struct TLookupFixture {
+    // The lookup actor can release MiniKQL values during runtime teardown.
+    TTxAllocatorState AllocState{nullptr, nullptr, nullptr};
     TTestActorRuntime Runtime;
     TActorId Edge;
     TActorId SchemeCache;
@@ -152,7 +148,7 @@ struct TLookupFixture {
         PipeCache = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakePipePerNodeCacheID(false), PipeCache);
-        Runtime.Register(new TLookupOwner(Edge, std::move(keys)));
+        Runtime.Register(new TLookupOwner(Edge, std::move(keys), AllocState));
     }
 
     TPartitioning::TCPtr Resolve(TResolve::TPtr ev, ui64 version) {

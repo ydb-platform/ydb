@@ -55,7 +55,7 @@ class TestSnapshotRetentionWorkload(unittest.TestCase):
         self.monitor.wait_registry_empty()
 
     def test_split_merge_and_retained_reads(self):
-        self._start_workload(split_merge=True)
+        self._start_workload()
         with self.workload.background_writer(retry_uncertain=True) as writer:
             with ExitStack() as stack:
                 first = self._hold_snapshots(stack, writer)
@@ -81,16 +81,8 @@ class TestSnapshotRetentionWorkload(unittest.TestCase):
         self._check_writer_result(writer)
         self.monitor.wait_registry_empty()
 
-    def _start_workload(self, *, split_merge=False):
-        config = retention_cluster_config(
-            # The default write-sequence protocol can fail during a split with
-            # "Ancestor shard ... not found in lock" before retained reads run.
-            # Isolate that unrelated protocol in this retention scenario; the
-            # normal and restart cases keep the default protocol enabled.
-            disabled_feature_flags=(
-                ["enable_data_shard_uncommitted_write_seq_num"] if split_merge else []
-            ),
-        )
+    def _start_workload(self):
+        config = retention_cluster_config()
         self.cluster = KiKiMR(config)
         self.addCleanup(self.cluster.stop)
         self.cluster.start()

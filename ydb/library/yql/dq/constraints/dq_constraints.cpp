@@ -409,8 +409,6 @@ TStatus ConstraintDqStage(const TExprNode::TPtr& input, TExprContext& ctx, bool 
 }
 
 TStatus ConstraintDqOutput(const TExprNode::TPtr& input, TExprContext& ctx, bool processSortConstraint) {
-    Y_UNUSED(ctx);
-
     const TDqOutput output(input);
     const auto& programBody = output.Stage().Program().Body().Ref();
     if (const auto* multi = programBody.GetConstraint<TMultiConstraintNode>()) {
@@ -422,6 +420,8 @@ TStatus ConstraintDqOutput(const TExprNode::TPtr& input, TExprContext& ctx, bool
             programBody.GetConstraintSet(), output.Stage().Ref().GetConstraintSet());
         if (processSortConstraint) {
             constraints = OverlayConstraints<TSortedConstraintNode>(std::move(constraints), output.Stage().Ref().GetConstraintSet());
+        } else if (const auto* structType = GetWideChannelStructType(*programBody.GetTypeAnn(), *input->GetTypeAnn())) {
+            constraints = RenameConstraints<TSortedConstraintNode>(std::move(constraints), ctx, MakeMultiToStructPathRename(*structType));
         }
         output.MutableRef().SetConstraints(constraints);
     }

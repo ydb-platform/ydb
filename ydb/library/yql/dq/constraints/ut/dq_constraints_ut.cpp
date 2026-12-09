@@ -14,7 +14,7 @@ namespace NYql::NDq {
             const auto* keyType = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
             const auto* row = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{
                 ctx.MakeType<TItemExprType>("id", keyType), ctx.MakeType<TItemExprType>("value", keyType)});
-            const auto* rows = ctx.MakeType<TStreamExprType>(row);
+            const auto* rows = ctx.MakeType<TListExprType>(row);
             const auto* wideRows = ctx.MakeType<TStreamExprType>(
                 ctx.MakeType<TMultiExprType>(TVector<const TTypeAnnotationNode*>{keyType, keyType}));
 
@@ -55,7 +55,21 @@ namespace NYql::NDq {
             auto output = ctx.NewCallable(pos, TDqOutput::CallableName(), {stage, ctx.NewAtom(pos, "0")});
             output->SetTypeAnn(rows);
             UNIT_ASSERT_VALUES_EQUAL(ConstraintDqOutput(output, ctx, ProcessSortConstraint), IGraphTransformer::TStatus::Ok);
-            UNIT_ASSERT_EQUAL(output->GetConstraint<TSortedConstraintNode>(), ProcessSortConstraint ? named : positional);
+            UNIT_ASSERT_EQUAL(output->GetConstraint<TSortedConstraintNode>(), named);
+
+            auto merge = ctx.NewCallable(pos, TDqCnMerge::CallableName(), {output, sortColumns});
+            merge->SetTypeAnn(rows);
+            UNIT_ASSERT_VALUES_EQUAL(ConstraintDqCnMerge(merge, ctx), IGraphTransformer::TStatus::Ok);
+            auto nextArg = ctx.NewArgument(pos, "nextWide");
+            nextArg->SetTypeAnn(wideRows);
+            nextArg->SetState(TExprNode::EState::TypeComplete);
+            auto nextProgram = ctx.NewLambda(pos, ctx.NewArguments(pos, {nextArg}), TExprNode::TPtr(nextArg));
+            nextProgram->SetTypeAnn(wideRows);
+            auto nextStage = ctx.NewCallable(pos, TDqPhyStage::CallableName(),
+                                             {ctx.NewList(pos, {merge}), nextProgram, ctx.NewList(pos, {})});
+            nextStage->SetTypeAnn(stage->GetTypeAnn());
+            UNIT_ASSERT_VALUES_EQUAL(ConstraintDqStage(nextStage, ctx, ProcessSortConstraint), IGraphTransformer::TStatus::Repeat);
+            UNIT_ASSERT_EQUAL(nextArg->GetConstraint<TSortedConstraintNode>(), positional);
         }
     } // Y_UNIT_TEST_SUITE(DqStageConstraints)
 

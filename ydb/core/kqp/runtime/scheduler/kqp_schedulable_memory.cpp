@@ -157,6 +157,10 @@ void TSchedulableMemory::SetDemand(ui64 bytes) {
         GetLeaf()->MemoryDemand -= Demand - bytes;
     }
     Demand = bytes;
+    // Hand over demand tracking from registration-time InitialMemoryDemand without a transient zero.
+    if (auto* query = GetQuery()) {
+        query->InitialMemoryDemand = 0;
+    }
 }
 
 void TSchedulableMemory::DecreaseUsage(ui64 bytes) {

@@ -868,6 +868,46 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->IsMemoryEnabled(), MemoryEnabled);
     }
 
+    Y_UNIT_TEST(AddQueryForwardsInitialMemoryDemand) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+
+        auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
+            MakeIntrusive<NMonitoring::TDynamicCounters>(),
+            NScheduler::TOptions{
+                .DelayParams = NScheduler::TDelayParams{
+                    .MaxDelay = TDuration::MicroSeconds(3'000'000),
+                    .MinDelay = TDuration::MicroSeconds(10),
+                    .AttemptBonus = TDuration::MicroSeconds(5),
+                    .MaxRandomDelay = TDuration::MicroSeconds(100),
+                },
+                .MemoryEnabled = true,
+            });
+        scheduler->UpdateConfiguration(std::make_unique<NScheduler::NHdrf::NStatic::TRoot>(NScheduler::NHdrf::Infinity(), 1000_MB));
+        runtime.GetAppData().KqpComputeScheduler = scheduler;
+
+        runtime.RegisterService(NMemory::MakeMemoryControllerId(), runtime.AllocateEdgeActor());
+        runtime.RegisterService(MakeKqpRmServiceID(runtime.GetNodeId()), runtime.AllocateEdgeActor());
+
+        const TActorId service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::MilliSeconds(100)));
+
+        NResourcePool::TPoolSettings poolSettings;
+        const TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool", poolSettings)), 0, true);
+
+        auto addQuery = MakeHolder<NScheduler::TEvAddQuery>();
+        addQuery->DatabaseId = "db";
+        addQuery->PoolId = "pool";
+        addQuery->QueryId = 1;
+        addQuery->InitialMemoryDemand = 128_MB;
+        runtime.Send(new IEventHandle(service, sender, addQuery.Release(), 0, 1), 0, true);
+
+        auto query = runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query;
+        UNIT_ASSERT(query);
+        UNIT_ASSERT_VALUES_EQUAL(query->InitialMemoryDemand.load(), 128_MB);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 128_MB);
+    }
+
 }
 
 } // namespace NKikimr::NKqp

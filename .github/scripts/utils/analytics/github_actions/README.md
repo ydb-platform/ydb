@@ -182,7 +182,7 @@ trap 'rc=$?; trap - EXIT; analytics send --rc "$rc"; exit $rc' EXIT
 | `s3_sync_try` | залить `PUBLIC_DIR` на публичный S3, чтобы ссылки из комментария открывались |
 | `upload_tests_results` | залить результаты тестов в таблицу `test_results` (это не `ci_metrics`) |
 | `runner_info` | одна строка на весь job, **до** цикла `ya make`: сколько ядер, RAM и диска у машины. Не длительность (`kind = info`), потому что железо за job не меняется. На дашборде: отфильтровать «медленно на 8 ядрах» от «медленно на 64». Не путать с `--runner`/`--usage` на фазе сборки — те пишутся в labels той фазы (спека на старте, занятость в конце) |
-| `github_proxy` | результат [probe перед checkout](../../../github_proxy_probe.md), пишется в Init до `ya make`. `labels.use_proxy` — выбран ли proxy; `labels.direct_mbps`, `labels.proxy_mbps` и `value` (скорость выбранного пути) — в МБ/с. Если замера не было (`speed not measured`), в метрике пишется `0` |
+| `github_proxy` | результат [probe перед checkout](../../../github_proxy_probe.md), пишется в Init до `ya make`. `labels.use_proxy` — выбран ли proxy; `labels.direct_mbps`, `labels.proxy_mbps` и `value` (скорость выбранного маршрута) — в МБ/с. `0` при отсутствии замера (`speed not measured` в логе) |
 
 `ya_build` / `ya_tests` / `ya_cache_*` считает
 [`ya_evlog_phases.py`](ya_evlog_phases.py) по `ya_evlog.jsonl` — те же узлы,

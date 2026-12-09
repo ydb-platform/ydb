@@ -51,6 +51,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     TString DatabaseReadOnlyIssue;
     bool DatabaseReadOnlyPersisting = false;
     THashSet<TActorId> DatabaseReadOnlyPendingPartitions;
+    THashSet<TActorId> DatabaseReadOnlyPendingPartitionDrains;
     THashSet<TPartitionId> DatabaseReadOnlyPendingPartitionCreations;
     bool IsDatabaseReadOnlyAppliedToPartitions() const;
     void NotifyPartitionDatabaseReadOnly(const TPartitionId& partitionId, const TActorContext& ctx);
@@ -58,6 +59,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     bool IsDatabaseReadOnlyCommitAllowed(const TString& consumer, bool kafkaApi = false) const;
     bool ApplyDatabaseReadOnly(TDistributedTransaction& tx, const TActorContext& ctx);
     void Handle(TEvPQ::TEvDatabaseReadOnlyApplied::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvDatabaseReadOnlyDrained::TPtr& ev, const TActorContext& ctx);
     THashSet<ui64> ClientMutationCookies;
     THashSet<ui64> DatabaseReadOnlyPendingCookies;
     struct TResetOffsetReply {

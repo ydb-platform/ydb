@@ -5959,6 +5959,7 @@ void TPersQueue::DeletePartition(const TPartitionId& partitionId, const TActorCo
     LOG_D("DeletePartition",
         {"partitionId", partitionId});
     DatabaseReadOnlyPendingPartitions.erase(partition.Actor);
+    DatabaseReadOnlyPendingPartitionDrains.erase(partition.Actor);
     DatabaseReadOnlyPendingPartitionCreations.erase(partitionId);
     Partitions.erase(partitionId);
 }
@@ -6248,6 +6249,7 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
         HFuncTraced(TEvPersQueue::TEvRequest, Handle);
         HFuncTraced(TEvPersQueue::TEvDatabaseReadOnly, Handle);
         HFuncTraced(TEvPQ::TEvDatabaseReadOnlyApplied, Handle);
+        HFuncTraced(TEvPQ::TEvDatabaseReadOnlyDrained, Handle);
         HFuncTraced(TEvPersQueue::TEvPartitionUpdateReadMetrics, Handle);
         HFuncTraced(TEvPersQueue::TEvOffsets, Handle);
         HFuncTraced(TEvPersQueue::TEvHasDataInfo, Handle);

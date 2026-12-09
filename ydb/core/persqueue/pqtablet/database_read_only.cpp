@@ -83,6 +83,7 @@ void TPersQueue::NotifyPartitionDatabaseReadOnly(const TPartitionId& partitionId
     }
     DatabaseReadOnlyPendingPartitionCreations.erase(partitionId);
     DatabaseReadOnlyPendingPartitions.insert(partition.Actor);
+    DatabaseReadOnlyPendingPartitionDrains.insert(partition.Actor);
     auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainOutOfSpace);
     status->Record.SetDatabaseReadOnly(DatabaseReadOnly.GetReadOnly());
     status->Record.SetDatabaseReadOnlyVersion(DatabaseReadOnly.GetVersion());
@@ -91,6 +92,7 @@ void TPersQueue::NotifyPartitionDatabaseReadOnly(const TPartitionId& partitionId
 
 void TPersQueue::NotifyPartitionsDatabaseReadOnly(const TActorContext& ctx) {
     DatabaseReadOnlyPendingPartitions.clear();
+    DatabaseReadOnlyPendingPartitionDrains.clear();
     DatabaseReadOnlyPendingPartitionCreations.clear();
     for (const auto& [partitionId, _] : Partitions) {
         NotifyPartitionDatabaseReadOnly(partitionId, ctx);
@@ -203,10 +205,11 @@ void TPersQueue::Handle(TEvPersQueue::TEvDatabaseReadOnly::TPtr& ev, const TActo
         });
     }
     result.SetReady(IsDatabaseReadOnlyAppliedToPartitions()
-        && (!DatabaseReadOnly.GetReadOnly() || (DatabaseReadOnlyPendingCookies.empty() && !pendingTx)));
+        && (!DatabaseReadOnly.GetReadOnly() || (DatabaseReadOnlyPendingCookies.empty()
+            && DatabaseReadOnlyPendingPartitionDrains.empty() && !pendingTx)));
     if (!result.GetReady()) {
         result.SetIssue(IsDatabaseReadOnlyAppliedToPartitions()
-            ? "Waiting for pre-fence PQ writes, offset resets and transactions"
+            ? "Waiting for pre-fence PQ writes, offset resets, transactions and partition drains"
             : "Waiting for PQ partition creation and READ_ONLY application acknowledgements");
     }
     reply();
@@ -321,4 +324,13 @@ bool TPersQueue::HandleDatabaseReadOnlyProposeRetry(const NKikimrPQ::TEvProposeT
         return abort("READ_ONLY proposal is no longer active");
     }
 }
+
+void TPersQueue::Handle(TEvPQ::TEvDatabaseReadOnlyDrained::TPtr& ev, const TActorContext&) {
+    if (ev->Get()->Version == DatabaseReadOnly.GetVersion()
+        && ev->Get()->ReadOnly == DatabaseReadOnly.GetReadOnly())
+    {
+        DatabaseReadOnlyPendingPartitionDrains.erase(ev->Sender);
+    }
+}
+
 } // namespace NKikimr::NPQ

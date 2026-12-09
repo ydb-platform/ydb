@@ -250,8 +250,11 @@ NKikimrPQ::TEvResetOffsetResponse ResetOffset(TTestContext& context, const TStri
     return response->Get()->Record;
 }
 
-TWriteId SendSupportiveOwnership(TTestContext& context, const TActorId& sender) {
+TWriteId SendSupportiveOwnership(TTestContext& context, const TActorId& sender, TActorId* pipeResult = nullptr) {
     const auto pipe = context.Runtime->ConnectToPipe(context.TabletId, sender, 0, GetPipeConfigWithRetries());
+    if (pipeResult) {
+        *pipeResult = pipe;
+    }
     auto request = MakeHolder<TEvPersQueue::TEvRequest>();
     auto& partition = *request->Record.MutablePartitionRequest();
     partition.SetPartition(0);
@@ -267,6 +270,39 @@ TWriteId SendSupportiveOwnership(TTestContext& context, const TActorId& sender) 
     const auto identity = GetWriteId(partition);
     context.Runtime->SendToPipe(context.TabletId, sender, request.Release(), 0, GetPipeConfigWithRetries(), pipe);
     return identity;
+}
+
+void SendImmediateOffsetCommit(TTestContext& context, const TActorId& sender, const TString& consumer,
+    ui64 begin, ui64 end, bool force = false)
+{
+    auto proposal = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
+    auto& record = *proposal->MutableRecord();
+    ActorIdToProto(sender, record.MutableSourceActor());
+    auto& data = *record.MutableData();
+    data.SetImmediate(true); // Real immediate proposals may all have TxId=0.
+    data.SetOp(NKikimrPQ::TDataTransaction::Commit);
+    auto& operation = *data.AddOperations();
+    operation.SetPartitionId(0);
+    auto& read = *operation.MutableRead()->MutableTopic();
+    read.SetConsumer(consumer);
+    read.SetCommitOffsetsBegin(begin);
+    read.SetCommitOffsetsEnd(end);
+    read.SetForceCommit(force);
+    context.Runtime->SendToPipe(context.TabletId, sender, proposal.Release(), 0, GetPipeConfigWithRetries());
+}
+
+void ApplyModeWithPendingImmediate(TTestContext& context, ui64 modeTxId) {
+    const auto prepared = PrepareMode(context, modeTxId, 1, true);
+    UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::PREPARED,
+        prepared.ShortDebugString());
+    PlanMode(context, modeTxId, prepared.GetMinStep());
+    const auto applied = WaitForModeResult(context, modeTxId);
+    UNIT_ASSERT_VALUES_EQUAL_C(applied.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE,
+        applied.ShortDebugString());
+    const auto status = GetModeStatus(context, modeTxId, 1, true);
+    UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), status.ShortDebugString());
+    UNIT_ASSERT_C(status.GetModeApplied(), status.ShortDebugString());
+    UNIT_ASSERT_C(!status.GetReady(), "READ_ONLY completed before the immediate transaction: " << status.ShortDebugString());
 }
 
 } // namespace
@@ -1176,6 +1212,254 @@ Y_UNIT_TEST_SUITE(PqDatabaseReadOnly) {
         WaitReadOnly(context, 2, true);
         WaitReadOnly(context, 3, false);
     }
+
+    Y_UNIT_TEST_QUAD(ImmediateWriteDrainWaitsForWriteInfoAndPersistence, largeMessage, failWriteInfo) {
+        TTestContext context;
+        TFinalizer finalizer(context);
+        context.Prepare();
+        PrepareTopic({.deleteTime = 10000, .partitions = 1}, {{.Name = "reader"}}, context);
+        auto& runtime = *context.Runtime;
+        const auto writer = runtime.AllocateEdgeActor();
+        TActorId pipe;
+        const auto writeId = SendSupportiveOwnership(context, writer, &pipe);
+        const auto owned = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(writer)->Get()->Record;
+        UNIT_ASSERT_EQUAL_C(owned.GetErrorCode(), NPersQueue::NErrorCode::OK, owned.ShortDebugString());
+        const auto& ownership = owned.GetPartitionResponse().GetCmdGetOwnershipResult();
+        const TString payload(largeMessage ? 600 * 1024 : 16, 'x');
+        auto write = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto& partition = *write->Record.MutablePartitionRequest();
+        partition.SetPartition(0);
+        partition.SetOwnerCookie(ownership.GetOwnerCookie());
+        partition.SetMessageNo(0);
+        SetWriteId(partition, writeId);
+        ActorIdToProto(pipe, partition.MutablePipeClient());
+        auto& command = *partition.AddCmdWrite();
+        command.SetSourceId("immediate-drain-source");
+        command.SetSeqNo(1);
+        command.SetData(payload);
+        command.SetUncompressedSize(payload.size());
+        command.SetCreateTimeMS(1);
+        command.SetDisableDeduplication(true);
+        command.SetIgnoreQuotaDeadline(true);
+        command.SetExternalOperation(true);
+        runtime.SendToPipe(context.TabletId, writer, write.Release(), 0, GetPipeConfigWithRetries(), pipe);
+        const auto staged = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(writer);
+        UNIT_ASSERT_EQUAL_C(staged->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OK,
+            staged->Get()->Record.ShortDebugString());
+
+        NActors::TBlockEvents<TEvPQ::TEvGetWriteInfoResponse> writeInfo(runtime);
+        auto proposal = MakeHolder<TEvPersQueue::TEvProposeTransaction>();
+        auto& record = *proposal->MutableRecord();
+        ActorIdToProto(writer, record.MutableSourceActor());
+        auto& data = *record.MutableData();
+        data.SetOp(NKikimrPQ::TDataTransaction::Commit);
+        data.SetImmediate(true);
+        SetWriteId(data, writeId);
+        auto& operation = *data.AddOperations();
+        operation.SetPartitionId(0);
+        operation.SetPath("/Root/PQ/topic");
+        operation.SetKafkaTransaction(true);
+        runtime.SendToPipe(context.TabletId, writer, proposal.Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("immediate commit waiting for WriteInfo", [&] { return !writeInfo.empty(); });
+        const auto main = writeInfo.front()->GetRecipientRewrite();
+        constexpr ui64 modeTxId = 980001;
+        ApplyModeWithPendingImmediate(context, modeTxId);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+
+        if (failWriteInfo) {
+            const auto supportive = writeInfo.front()->Sender;
+            writeInfo.Stop().clear();
+            runtime.Send(new IEventHandle(main, supportive,
+                new TEvPQ::TEvGetWriteInfoError(0, "injected WriteInfo failure")));
+        } else {
+            NActors::TBlockEvents<TEvKeyValue::TEvResponse> persistence(runtime, [&](const auto& event) {
+                return event->GetRecipientRewrite() == main;
+            });
+            writeInfo.Stop().Unblock();
+            runtime.WaitFor("immediate publication waiting for persistence acknowledgement", [&] { return !persistence.empty(); });
+            const auto pending = GetModeStatus(context, modeTxId, 1, true);
+            UNIT_ASSERT_C(pending.GetModeApplied() && !pending.GetReady(), pending.ShortDebugString());
+            persistence.Stop().Unblock();
+        }
+        const auto committed = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(writer);
+        UNIT_ASSERT_VALUES_EQUAL_C(committed->Get()->Record.GetStatus(), failWriteInfo
+            ? NKikimrPQ::TEvProposeTransactionResult::ABORTED : NKikimrPQ::TEvProposeTransactionResult::COMPLETE,
+            committed->Get()->Record.ShortDebugString());
+        auto checkPublishedData = [&] {
+            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+            auto& partition = *request->Record.MutablePartitionRequest();
+            partition.SetPartition(0);
+            auto& read = *partition.MutableCmdRead();
+            read.SetOffset(0);
+            read.SetClientId("reader");
+            read.SetCount(1);
+            read.SetBytes(payload.size() + 1024);
+            runtime.SendToPipe(context.TabletId, writer, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(writer);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_EQUAL_C(record.GetErrorCode(), NPersQueue::NErrorCode::OK, record.ShortDebugString());
+            UNIT_ASSERT(record.GetPartitionResponse().HasCmdReadResult());
+            const auto& result = record.GetPartitionResponse().GetCmdReadResult();
+            UNIT_ASSERT_VALUES_EQUAL(result.ResultSize(), failWriteInfo ? 0 : 1);
+            if (!failWriteInfo) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetOffset(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(0).GetData(), payload);
+            }
+        };
+        WaitModeApplied(context, modeTxId, 1, true);
+        checkPublishedData();
+        PQTabletRestart(context);
+        WaitModeApplied(context, modeTxId, 1, true);
+        checkPublishedData();
+        WaitReadOnly(context, 2, false);
+        CmdWrite(0, "source", {{1, "after"}}, context);
+    }
+
+    Y_UNIT_TEST(ImmediateOffsetDrainExcludesLaterReplicationCommitsAndKeepsBoundaryOnRetry) {
+        TTestContext context;
+        TFinalizer finalizer(context);
+        context.Prepare();
+        PrepareTopic({.deleteTime = 10000, .partitions = 1}, {
+            {.Name = "reader"},
+            {.Name = "replicator", .Type = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION}}, context);
+        CmdWrite(0, "source", {{1, "first"}, {2, "second"}}, context);
+        auto& runtime = *context.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        const auto replication = runtime.AllocateEdgeActor();
+        const auto tablet = ResolveTablet(runtime, context.TabletId);
+        TActorId main;
+        auto forwarded = runtime.AddObserver<TEvPersQueue::TEvProposeTransaction>([&](auto& event) {
+            if (event->Sender == tablet && event->Get()->GetRecord().GetData().GetImmediate()) {
+                main = event->GetRecipientRewrite();
+            }
+        });
+        NActors::TBlockEvents<TEvKeyValue::TEvResponse> persistence(runtime, [&](const auto& event) {
+            return main && event->GetRecipientRewrite() == main;
+        });
+        SendImmediateOffsetCommit(context, client, "reader", 0, 1);
+        runtime.WaitFor("immediate offset commit waiting for persistence acknowledgement", [&] { return !persistence.empty(); });
+        constexpr ui64 modeTxId = 980002;
+        ApplyModeWithPendingImmediate(context, modeTxId);
+        bool replicationAccepted = false;
+        auto accepted = runtime.AddObserver<TEvPersQueue::TEvProposeTransaction>([&](auto& event) {
+            replicationAccepted |= event->Sender == tablet && event->GetRecipientRewrite() == main
+                && ActorIdFromProto(event->Get()->GetRecord().GetSourceActor()) == replication;
+        });
+        SendImmediateOffsetCommit(context, replication, "replicator", 0, 2, true);
+        runtime.WaitFor("post-fence replication commit accepted by partition", [&] { return replicationAccepted; });
+        auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(false);
+        status->Record.SetDatabaseReadOnly(true);
+        status->Record.SetDatabaseReadOnlyVersion(1);
+        runtime.Send(new IEventHandle(main, tablet, status.Release()));
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!GetModeStatus(context, modeTxId, 1, true).GetReady());
+        persistence.Unblock(1);
+        const auto committed = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(client);
+        UNIT_ASSERT_VALUES_EQUAL_C(committed->Get()->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE,
+            committed->Get()->Record.ShortDebugString());
+        runtime.WaitFor("later replication commit still waiting for its own persistence acknowledgement", [&] { return !persistence.empty(); });
+        WaitModeApplied(context, modeTxId, 1, true);
+        persistence.Stop().Unblock();
+        const auto replicated = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvProposeTransactionResult>(replication);
+        UNIT_ASSERT_VALUES_EQUAL_C(replicated->Get()->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::COMPLETE,
+            replicated->Get()->Record.ShortDebugString());
+        PQTabletRestart(context);
+        WaitModeApplied(context, modeTxId, 1, true);
+        CmdGetOffset(0, "reader", 1, context);
+        CmdGetOffset(0, "replicator", 2, context);
+    }
+
+    Y_UNIT_TEST_TWIN(ImmediateOffsetDrainRecoversAfterRestartWithPendingPersistence, persisted) {
+        TTestContext context;
+        TFinalizer finalizer(context);
+        context.Prepare();
+        PrepareTopic({.deleteTime = 10000, .partitions = 1}, {{.Name = "reader"}}, context);
+        CmdWrite(0, "source", {{1, "first"}}, context);
+        auto& runtime = *context.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        const auto tablet = ResolveTablet(runtime, context.TabletId);
+        TActorId main;
+        auto forwarded = runtime.AddObserver<TEvPersQueue::TEvProposeTransaction>([&](auto& event) {
+            if (event->Sender == tablet && event->Get()->GetRecord().GetData().GetImmediate()) {
+                main = event->GetRecipientRewrite();
+            }
+        });
+        NActors::TBlockEvents<TEvKeyValue::TEvRequest> requests(runtime, [&](const auto& event) {
+            return !persisted && main && event->Sender == main && event->Get()->Record.CmdWriteSize();
+        });
+        NActors::TBlockEvents<TEvKeyValue::TEvResponse> replies(runtime, [&](const auto& event) {
+            return persisted && main && event->GetRecipientRewrite() == main;
+        });
+        SendImmediateOffsetCommit(context, client, "reader", 0, 1);
+        runtime.WaitFor("immediate offset commit paused at persistence", [&] {
+            return persisted ? !replies.empty() : !requests.empty();
+        });
+        constexpr ui64 modeTxId = 980003;
+        ApplyModeWithPendingImmediate(context, modeTxId);
+        PQTabletRestart(context);
+        WaitModeApplied(context, modeTxId, 1, true);
+        // In-memory immediate transactions are not replayed after restart.
+        // The recovered offset must reflect only the write that reached KV.
+        CmdGetOffset(0, "reader", persisted ? 1 : 0, context);
+        requests.Stop().Unblock();
+        replies.Stop().Unblock();
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        CmdGetOffset(0, "reader", persisted ? 1 : 0, context);
+        UNIT_ASSERT_EQUAL(WriteRejected(context, 0).GetErrorCode(), NPersQueue::NErrorCode::PRECONDITION_FAILED);
+        WaitReadOnly(context, 2, false);
+        CmdWrite(0, "source", {{2, "after"}}, context);
+    }
+
+    Y_UNIT_TEST(PartitionDrainRejectsStaleUnknownAndDuplicateAcknowledgementsAndRecoversAfterRestart) {
+        TTestContext context;
+        TFinalizer finalizer(context);
+        context.Prepare();
+        PrepareTopic({.deleteTime = 10000, .partitions = 2}, {}, context);
+        auto& runtime = *context.Runtime;
+        NActors::TBlockEvents<TEvPQ::TEvDatabaseReadOnlyDrained> drained(runtime, [](const auto& event) {
+            return event->Get()->Version == 1 && event->Cookie != 777;
+        });
+        const auto pending = SetReadOnly(context, 1, true);
+        UNIT_ASSERT_C(pending.GetModeApplied() && !pending.GetReady(), pending.ShortDebugString());
+        auto partitionActors = [&] {
+            THashSet<TActorId> actors;
+            for (size_t i = 0; i < drained.size(); ++i) {
+                actors.insert(drained[i]->Sender);
+            }
+            return actors;
+        };
+        runtime.WaitFor("drain acknowledgements from both partitions", [&] { return partitionActors().size() == 2; });
+        const auto oldActors = partitionActors();
+        auto acknowledge = [&](const TActorId& sender, ui64 version, bool readOnly) {
+            runtime.Send(new IEventHandle(ResolveTablet(runtime, context.TabletId), sender,
+                new TEvPQ::TEvDatabaseReadOnlyDrained(version, readOnly), 0, 777));
+        };
+        // Cookie 777 bypasses the blocker for explicit fault injection only.
+        const auto firstActor = *oldActors.begin();
+        acknowledge(firstActor, 0, true);
+        acknowledge(runtime.AllocateEdgeActor(), 1, true);
+        acknowledge(firstActor, 1, false);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!SetReadOnly(context, 1, true).GetReady());
+        // Repeating the same sender must not satisfy the other partition.
+        acknowledge(firstActor, 1, true);
+        acknowledge(firstActor, 1, true);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!SetReadOnly(context, 1, true).GetReady());
+        drained.clear();
+        PQTabletRestart(context);
+        runtime.WaitFor("fresh partition drain acknowledgements after restart", [&] { return partitionActors().size() == 2; });
+        for (const auto& actor : oldActors) {
+            acknowledge(actor, 1, true);
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!SetReadOnly(context, 1, true).GetReady());
+        drained.Stop().Unblock();
+        WaitReadOnly(context, 1, true);
+        WaitReadOnly(context, 2, false);
+        CmdWrite(0, "source", {{1, "after"}}, context);
+    }
+
 }
 
 } // namespace NKikimr::NPQ

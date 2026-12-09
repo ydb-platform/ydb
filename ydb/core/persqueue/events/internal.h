@@ -258,6 +258,7 @@ struct TEvPQ {
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
         EvDatabaseReadOnlyApplied,
+        EvDatabaseReadOnlyDrained,
         EvEnd,
     };
 
@@ -2051,6 +2052,11 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+    struct TEvDatabaseReadOnlyDrained : TEventLocal<TEvDatabaseReadOnlyDrained, EvDatabaseReadOnlyDrained> {
+        const ui64 Version;
+        const bool ReadOnly;
+        TEvDatabaseReadOnlyDrained(ui64 version, bool readOnly) : Version(version), ReadOnly(readOnly) {}
     };
 };
 

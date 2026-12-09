@@ -144,6 +144,7 @@ struct TTransaction {
     TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
     TMaybe<NKikimrPQ::TBootstrapConfig> BootstrapConfig;
     TMaybe<NKikimrPQ::TPartitions> PartitionsData;
+    ui64 ImmediateSequence = 0;
 };
 class TPartitionCompaction;
 
@@ -473,7 +474,7 @@ private:
     void ScheduleReplyError(const TEvPQ::TEvSetClientInfo& act,
                             NPersQueue::NErrorCode::EErrorCode errorCode,
                             const TString& error);
-    void ScheduleReplyPropose(const NKikimrPQ::TEvProposeTransaction& event,
+    void ScheduleReplyPropose(const TTransaction& transaction,
                               NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
                               NKikimrPQ::TError::EKind kind,
                               const TString& reason);
@@ -1462,6 +1463,14 @@ private:
     void TryAppendStaleTxMetaWrites();
     void FlushStaleTxMetaDone(const TActorContext& ctx);
     void AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry);
+
+    void MaybeReportDatabaseReadOnlyDrained(const TActorContext& ctx);
+    ui64 ImmediateTxSequence = 0;
+    TSet<ui64> PendingImmediateTransactions;
+    TVector<ui64> ImmediateRepliesPendingPersistence;
+    TMaybe<ui64> DatabaseReadOnlyDrainVersion;
+    ui64 DatabaseReadOnlyDrainLimit = 0;
+    TActorId DatabaseReadOnlyDrainRecipient;
 };
 
 inline ui64 TPartition::GetStartOffset() const {

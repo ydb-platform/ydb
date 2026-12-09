@@ -173,104 +173,28 @@ jobs:
 
       - name: Probe GitHub speed
         if: vars.GH_PROXY_URL != ''
+        continue-on-error: true
         env:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+          GH_PROXY_PROBE_BUCKET: ${{ vars.GH_PROXY_PROBE_BUCKET }}
+          PROBE_SHA256: "f8487a84510a13019c591ba1e18b76d26f32fe706de91138ba16c358fdaece52"
         shell: bash
         run: |
-          python3 - <<'PYTHON'
-          import os
-          import signal
-          import subprocess
-          import tempfile
-          import time
-          from pathlib import Path
-
-          START_TIMEOUT = 45
-          SAMPLE_SECONDS = 15
-          MIN_DIRECT_BPS = 1_000_000
-          REPO_URL = "https://github.com/ydb-platform/ydb.git"
-
-
-          def pack_size(directory):
-              pack_dir = directory / ".git/objects/pack"
-              sizes = [0]
-              for pattern in ("tmp_pack_*", "pack-*.pack"):
-                  for path in pack_dir.glob(pattern):
-                      try:
-                          sizes.append(path.stat().st_size)
-                      except FileNotFoundError:
-                          pass  # Git may rename or remove the temporary pack while we sample.
-              return max(sizes)
-
-
-          def probe(config):
-              with tempfile.TemporaryDirectory(prefix="gh-probe-") as temp_dir:
-                  directory = Path(temp_dir)
-                  started = time.monotonic()
-                  clone = subprocess.Popen(
-                      ["git", *config, "clone", "--depth", "1", "--no-tags", "--no-checkout",
-                       REPO_URL, temp_dir],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                  )
-                  peak = baseline = 0
-                  sample_start = None
-                  try:
-                      while True:
-                          status = clone.poll()
-                          peak = max(peak, pack_size(directory))
-                          now = time.monotonic()
-                          if status is not None and status != 0:
-                              return peak, 0, f"git error ({status})"
-                          if status == 0:
-                              if sample_start is None or peak == baseline:
-                                  return peak, peak / (now - started), "clone completed"
-                              return peak, (peak - baseline) / (now - sample_start), "clone completed"
-                          if sample_start is None:
-                              if peak:
-                                  sample_start, baseline = now, peak
-                              elif now - started >= START_TIMEOUT:
-                                  return 0, 0, "timeout waiting for pack"
-                          elif now - sample_start >= SAMPLE_SECONDS:
-                              return peak, (peak - baseline) / (now - sample_start), "sample completed"
-                          time.sleep(0.25)
-                  finally:
-                      if clone.returncode is None:
-                          # Stop the sample and any Git helpers, without treating it as a Git error.
-                          try:
-                              os.killpg(clone.pid, signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                          clone.wait()
-
-
-          def report(route, result):
-              size, bps, reason = result
-              print(f"git pack {route}: {size} bytes, {bps / 1e6:.2f} MB/s ({reason})")
-
-
-          proxy_url = os.environ.get("GH_PROXY_URL", "").rstrip("/")
-          if not proxy_url:
-              raise SystemExit(0)
-
-          rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
-          direct = probe([])
-          report("GitHub", direct)
-          proxy_probed = direct[1] < MIN_DIRECT_BPS
-          proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else (0, 0, "skipped")
-          report("proxy", proxy)
-          use_proxy = proxy_probed and proxy[1] > direct[1]
-          print(f"use_proxy={str(use_proxy).lower()}")
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              print("GH_PROXY_MEASURED=1", file=env)
-              print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
-              print(f"GH_PROXY_DIRECT_MBPS={direct[1] / 1e6:.2f}", file=env)
-              print(f"GH_PROXY_PROXY_MBPS={proxy[1] / 1e6:.2f}", file=env)
-              if use_proxy:
-                  print("GIT_CONFIG_COUNT=1", file=env)
-                  print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)
-                  print("GIT_CONFIG_VALUE_0=https://github.com/", file=env)
-                  print(f"GH_FETCH_PROXY_URL={proxy_url}", file=env)
-          PYTHON
+          set -euo pipefail
+          if [ -z "$GH_PROXY_PROBE_BUCKET" ]; then
+            echo "::warning::GH_PROXY_PROBE_BUCKET is not configured; using direct GitHub checkout"
+            exit 0
+          fi
+          probe=$(mktemp)
+          trap 'rm -f -- "$probe"' EXIT
+          url="https://storage.yandexcloud.net/${GH_PROXY_PROBE_BUCKET}/ci-tools/github-proxy-probe/${PROBE_SHA256}/probe.py"
+          curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --output "$probe" "$url"
+          actual=$(sha256sum "$probe")
+          if [ "${actual%% *}" != "$PROBE_SHA256" ]; then
+            echo "::error::Downloaded GitHub proxy probe failed SHA-256 verification"
+            exit 1
+          fi
+          python3 "$probe" --export-fetch-url
 
       - name: Checkout PR branch
         uses: actions/checkout@v4

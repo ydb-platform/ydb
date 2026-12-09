@@ -29,7 +29,7 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
-    bool PrefixHostnames = false;
+    TString HostnamePrefix;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -62,15 +62,34 @@ public:
 
         // request endpoints
         if (AppData()->FeatureFlags.GetEnableBalancerNodeSplit()) {
-            const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
+            const auto& config = AppData()->PQConfig;
             const TString authority = Request->GetAuthority();
-            PrefixHostnames = !std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
-                return balancer == authority;
-            });
+            const auto matchesAuthority = [&authority](const auto& balancers) {
+                return std::any_of(balancers.begin(), balancers.end(), [&authority](const auto& balancer) {
+                    return balancer == authority;
+                });
+            };
+            if (matchesAuthority(config.GetTemporaryBalancers())) {
+                HostnamePrefix = "temp-";
+            } else if (!matchesAuthority(config.GetGoodBalancers())) {
+                HostnamePrefix = "new-";
+            }
         }
+<<<<<<< HEAD
         // Request-specific hostnames need raw entries instead of the shared serialized response.
         const bool unfiltered = Request->GetEndpointId().empty()
             && Request->GetProtoRequest()->Getservice().empty() && !PrefixHostnames;
+=======
+        // Request-specific hostnames need raw entries and cannot use the shared snapshot hash.
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && HostnamePrefix.empty();
+        NDiscovery::TDiscoveryPoll poll;
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
+            poll = {request.snapshot_hash(), Request->SslServer()};
+            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
+                system->Send(self, new TEvents::TEvPoisonPill);
+            });
+        }
+>>>>>>> 49cf0710c60 (add second type of balancers)
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             database, unfiltered, SelfId(), CacheId));
 
@@ -165,11 +184,15 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
-            if (PrefixHostnames) {
+            if (!HostnamePrefix.empty()) {
                 for (auto& [actorId, info] : LookupResponse->InfoEntries) {
                     NKikimrStateStorage::TEndpointBoardEntry entry;
                     if (entry.ParseFromString(info.Payload)) {
+<<<<<<< HEAD
                         entry.SetAddress(TStringBuilder() << "new-" << entry.GetAddress());
+=======
+                        entry.SetAddress(TStringBuilder() << HostnamePrefix << entry.GetAddress());
+>>>>>>> 49cf0710c60 (add second type of balancers)
                         info.Payload = entry.SerializeAsString();
                     }
                 }

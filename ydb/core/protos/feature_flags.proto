@@ -370,7 +370,32 @@ message TFeatureFlags {
     // the legacy zeroing behaviour that undercounted the consumed
     // write quota.
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+<<<<<<< HEAD
     // ChooseProxy and ListEndpoints prefix hostnames with "new-" for clients whose
     // authority is not in PQConfig.GoodBalancers. All node IDs remain available.
+=======
+    optional bool EnableColumnShardStats = 395 [default = false];
+    optional bool EnableTopicReplication = 396 [default = false];
+    optional bool EnableRebuildIndex = 397 [default = false];
+    optional bool EnableDefaultFromExpression = 398 [default = false];
+    optional bool ShareShardedMkqlProgram = 399 [default = false];
+    // Disables client access to built-in PostgreSQL compatibility in YDB.
+    optional bool DisablePgCompatibility = 400 [default = true];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
+    optional bool EnableChecksumTable = 402 [default = false];
+    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
+    optional bool EnableBlobDepotDataCooling = 403 [default = false];
+    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
+    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
+    optional bool EnableReadSecretRpcHandler = 406 [default = false];
+    optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
+    optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Preparation only: unused until the lock-free page cache is integrated.
+    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
+    optional bool EnableVectorIndexTtl = 410 [default = true];
+    // ChooseProxy and ListEndpoints prefix hostnames with "temp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "new-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
+>>>>>>> 49cf0710c60 (add second type of balancers)
     optional bool EnableBalancerNodeSplit = 411 [default = false];
 }

@@ -384,11 +384,20 @@ public:
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
 
-        const bool prefixHostnamesEnabled = AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit();
-        const auto& goodBalancers = AppData(ctx)->PQConfig.GetGoodBalancers();
-        const bool usedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [this](const auto& balancer) {
-            return balancer == Authority;
-        });
+        TString hostnamePrefix;
+        if (AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit()) {
+            const auto& config = AppData(ctx)->PQConfig;
+            const auto matchesAuthority = [this](const auto& balancers) {
+                return std::any_of(balancers.begin(), balancers.end(), [this](const auto& balancer) {
+                    return balancer == Authority;
+                });
+            };
+            if (matchesAuthority(config.GetTemporaryBalancers())) {
+                hostnamePrefix = "temp-";
+            } else if (!matchesAuthority(config.GetGoodBalancers())) {
+                hostnamePrefix = "new-";
+            }
+        }
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {
@@ -408,8 +417,8 @@ public:
             totalWeight += weight;
         }
 
-        if (!name.empty() && prefixHostnamesEnabled && !usedGoodBalancer) {
-            name = TStringBuilder() << "new-" << name;
+        if (!name.empty() && !hostnamePrefix.empty()) {
+            name = TStringBuilder() << hostnamePrefix << name;
         }
 
         YDB_LOG_DEBUG_CTX(ctx, "ChooseProxyResponses",

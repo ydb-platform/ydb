@@ -23,28 +23,30 @@ jobs:
       - name: Publish and verify the immutable object
         shell: bash
         env:
-          BUCKET: ${{ vars.GH_PROXY_PROBE_BUCKET }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.GH_PROXY_PROBE_S3_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.GH_PROXY_PROBE_S3_SECRET_KEY }}
+          AWS_BUCKET: ${{ vars.AWS_BUCKET }}
+          AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_KEY_VALUE }}
           AWS_DEFAULT_REGION: ru-central1
           # Yandex Object Storage uses the S3-compatible API.
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
         run: |
           set -euo pipefail
-          : "${BUCKET:?Set GH_PROXY_PROBE_BUCKET}"
-          : "${AWS_ACCESS_KEY_ID:?Set GH_PROXY_PROBE_S3_KEY_ID}"
-          : "${AWS_SECRET_ACCESS_KEY:?Set GH_PROXY_PROBE_S3_SECRET_KEY}"
-          endpoint=https://storage.yandexcloud.net
+          : "${AWS_BUCKET:?Set AWS_BUCKET}"
+          : "${AWS_ENDPOINT:?Set AWS_ENDPOINT}"
+          : "${AWS_ACCESS_KEY_ID:?Set AWS_KEY_ID}"
+          : "${AWS_SECRET_ACCESS_KEY:?Set AWS_KEY_VALUE}"
+          endpoint="${AWS_ENDPOINT%/}"
           script=.github/scripts/github_proxy_probe.py
           python3 -m py_compile "$script"
           sha=$(sha256sum "$script")
           sha=${sha%% *}
           key="ci-tools/github-proxy-probe/${sha}/probe.py"
-          url="${endpoint}/${BUCKET}/${key}"
+          url="${endpoint}/${AWS_BUCKET}/${key}"
           # On a rerun the conditional upload can fail because the object already exists.
           if ! aws --endpoint-url "$endpoint" s3api put-object \
-            --bucket "$BUCKET" --key "$key" --body "$script" \
-            --content-type text/x-python --if-none-match '*'; then
+            --bucket "$AWS_BUCKET" --key "$key" --body "$script" \
+            --acl public-read --content-type text/x-python --if-none-match '*'; then
             echo "Upload did not create an object; checking the public URL"
           fi
           downloaded=$(mktemp)

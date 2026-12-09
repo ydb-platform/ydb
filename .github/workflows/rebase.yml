@@ -176,18 +176,19 @@ jobs:
         continue-on-error: true
         env:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
-          GH_PROXY_PROBE_BUCKET: ${{ vars.GH_PROXY_PROBE_BUCKET }}
+          AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
+          AWS_BUCKET: ${{ vars.AWS_BUCKET }}
           PROBE_SHA256: "f8487a84510a13019c591ba1e18b76d26f32fe706de91138ba16c358fdaece52"
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$GH_PROXY_PROBE_BUCKET" ]; then
-            echo "::warning::GH_PROXY_PROBE_BUCKET is not configured; using direct GitHub checkout"
+          if [ -z "$AWS_BUCKET" ] || [ -z "$AWS_ENDPOINT" ]; then
+            echo "::warning::CI artifact storage is not configured; using direct GitHub checkout"
             exit 0
           fi
           probe=$(mktemp)
           trap 'rm -f -- "$probe"' EXIT
-          url="https://storage.yandexcloud.net/${GH_PROXY_PROBE_BUCKET}/ci-tools/github-proxy-probe/${PROBE_SHA256}/probe.py"
+          url="${AWS_ENDPOINT%/}/${AWS_BUCKET}/ci-tools/github-proxy-probe/${PROBE_SHA256}/probe.py"
           curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --output "$probe" "$url"
           actual=$(sha256sum "$probe")
           if [ "${actual%% *}" != "$PROBE_SHA256" ]; then

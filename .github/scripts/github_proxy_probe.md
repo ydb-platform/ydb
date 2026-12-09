@@ -4,14 +4,10 @@
 публикует его из `main` в Yandex Cloud Object Storage. Раннеры скачивают его
 до checkout без S3-ключей.
 
-Настройка в `ydb-platform/ydb`:
-
-- `GH_PROXY_PROBE_BUCKET` — имя бакета (Actions variable).
-- `GH_PROXY_PROBE_S3_KEY_ID` и `GH_PROXY_PROBE_S3_SECRET_KEY` — Actions secrets
-  сервисного аккаунта с правом записи объектов в префикс
-  `ci-tools/github-proxy-probe/`.
-- Для этого префикса нужен анонимный `GetObject`, без публичной записи.
-  Не удаляйте активные версии через lifecycle policy.
+Используются настройки S3 для CI-артефактов: `AWS_ENDPOINT`, `AWS_BUCKET`
+и секреты `AWS_KEY_ID`, `AWS_KEY_VALUE`. Секреты получает только шаг
+публикации. `public-read` выставляется на сам объект probe, не на весь бакет.
+Не удаляйте активные версии через lifecycle policy.
 
 Версия — SHA-256 содержимого. Workflow создаёт объект
 `ci-tools/github-proxy-probe/<sha256>/probe.py` без перезаписи и проверяет, что

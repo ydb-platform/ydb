@@ -2455,10 +2455,10 @@ private:
                 }
 
                 if (const auto* ttlColumn = meta->Columns.FindPtr(ttlSettings.ColumnName);
-                    ttlColumn && ttlColumn->IsDefaultFromExpression() && ttlColumn->DefaultExpression->IsGenerated())
+                    ttlColumn && ttlColumn->IsDefaultFromExpression() && !ttlColumn->DefaultExpression->Stored)
                 {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), TStringBuilder()
-                        << "TTL column " << ttlSettings.ColumnName << " can not be a GENERATED column"));
+                        << "TTL column " << ttlSettings.ColumnName << " can not be a VIRTUAL GENERATED column"));
                     return TStatus::Error;
                 }
 

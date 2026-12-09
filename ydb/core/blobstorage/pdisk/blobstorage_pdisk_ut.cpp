@@ -6870,7 +6870,7 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             ui32 sectorsPerChunk = chunkInfo.Sectors.size();
             ui32 sectorOffset = Random.GenRand() % sectorsPerChunk;
             ui32 initialSectorOffset = sectorOffset;
-            while (!chunkInfo.Sectors[sectorOffset].WasWritten && sectorOffset < sectorsPerChunk) {
+            while (sectorOffset < sectorsPerChunk && !chunkInfo.Sectors[sectorOffset].WasWritten) {
                 sectorOffset++;
             }
             if (sectorOffset >= sectorsPerChunk) {

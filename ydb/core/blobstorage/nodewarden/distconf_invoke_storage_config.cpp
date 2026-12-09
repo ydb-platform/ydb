@@ -436,7 +436,8 @@ namespace NKikimr::NStorage {
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
                 state = TStringBuilder() << "loading " << expectedKind << " YAML";
-                NJson::TJsonValue json = NYaml::Yaml2Json(YAML::Load(yaml), true);
+                const auto document = YAML::Load(yaml);
+                NJson::TJsonValue json = NYaml::Yaml2Json(document, true);
 
                 state = TStringBuilder() << "extracting " << expectedKind << " metadata";
                 if (!json.Has("metadata") || !json["metadata"].IsMap()) {
@@ -448,8 +449,9 @@ namespace NKikimr::NStorage {
                     throw yexception() << "missing or invalid kind provided";
                 }
                 version = metadata["version"].GetUIntegerRobust();
-                if (metadata.Has("cluster") && metadata["cluster"] != AppData()->ClusterName) {
-                    throw yexception() << "cluster name mismatch: provided# " << metadata["cluster"]
+                const TString clusterName(document["metadata"]["cluster"].Scalar());
+                if (clusterName != AppData()->ClusterName) {
+                    throw yexception() << "cluster name mismatch: provided# " << NJson::TJsonValue(clusterName)
                         << " expected# " << AppData()->ClusterName;
                 }
 
@@ -480,13 +482,29 @@ namespace NKikimr::NStorage {
                 }
             }
 
+            NKikimrConfig::TAppConfig appConfig;
             if (effective) {
                 state = "parsing final config";
-
-                NKikimrConfig::TAppConfig appConfig;
                 NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+            }
+            const auto& domains = appConfig.GetDomainsConfig();
+            const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
+                domains.HasExplicitStateStorageConfig() || domains.HasExplicitStateStorageBoardConfig() ||
+                domains.HasExplicitSchemeBoardConfig());
+            const auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
+            const auto currentMain = Self->MainConfigYaml && (config.HasClusterState() ||
+                (compareDeclaredLayouts && !Self->StorageConfigYaml)) ? parse(Self->MainConfigYaml) : NJson::TJsonValue();
+            const auto currentStorage = Self->StorageConfigYaml && (config.HasClusterState() || compareDeclaredLayouts)
+                ? parse(*Self->StorageConfigYaml) : NJson::TJsonValue();
 
-                if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason)) {
+            if (effective) {
+                NKikimrConfig::TAppConfig previous;
+                const auto& previousJson = Self->StorageConfigYaml ? currentStorage : currentMain;
+                if (compareDeclaredLayouts && previousJson.IsMap()) {
+                    NYaml::Parse(previousJson, NYaml::GetJsonToProtoConfig(true), previous, true);
+                }
+                if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason,
+                        previous.HasDomainsConfig() ? &previous.GetDomainsConfig() : nullptr)) {
                     throw TExError() << "Error while deriving StorageConfig: " << errorReason;
                 }
             }
@@ -495,11 +513,6 @@ namespace NKikimr::NStorage {
             // this view whichever of the configs is replaced; bridged cluster can't lose its bridge config
             if (config.HasClusterState()) {
                 state = "checking bridge config";
-                auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
-                const NJson::TJsonValue currentMain = Self->MainConfigYaml ? parse(Self->MainConfigYaml)
-                    : NJson::TJsonValue();
-                const NJson::TJsonValue currentStorage = Self->StorageConfigYaml ? parse(*Self->StorageConfigYaml)
-                    : NJson::TJsonValue();
                 if (!NewYaml) {
                     main = currentMain;
                 }

@@ -24,6 +24,7 @@ TKikimrRunner Kikimr(bool enableIndexStreamWrite) {
 TKikimrRunner Kikimr() {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
+    featureFlags.SetEnableFulltextIndexTtl(true);
     featureFlags.SetEnableCompactFulltextIndex(false);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);

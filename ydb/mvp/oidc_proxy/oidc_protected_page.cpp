@@ -81,9 +81,9 @@ void THandlerSessionServiceCheck::HandleDataChunk(NHttp::TEvHttpProxy::TEvHttpIn
         return PassAway();
     }
 
-    YDB_LOG_DEBUG("Incoming data chunk for protected bytes",
+    YDB_LOG_DEBUG("Incoming data chunk for protected resource",
         {"logPrefix", GetLogPrefix()},
-        {"resource", event->Get()->Data.size()});
+        {"chunkSizeBytes", event->Get()->Data.size()});
     NHttp::THttpOutgoingDataChunkPtr dataChunk;
     if (event->Get()->IsEndOfData()) {
         dataChunk = StreamResponse->CreateIncompleteDataChunk();

@@ -55,9 +55,9 @@ void THandlerSessionServiceCheckNebius::HandleExchange(NHttp::TEvHttpProxy::TEvH
     }
 
     NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-    YDB_LOG_DEBUG("Getting access",
+    YDB_LOG_DEBUG("Getting access token",
         {"logPrefix", GetLogPrefix()},
-        {"token", response->Status},
+        {"status", response->Status},
         {"responseMessage", response->Message});
     if (response->Status == "200") {
         TString iamToken;

@@ -62,7 +62,7 @@ public:
         class TStartJob: public IAsyncJob {
         private:
             const ui64 Memory;
-            const TFetchingScriptCursor Step;
+            TFetchingScriptCursor Step;
             const NArrow::NSSA::IMemoryCalculationPolicy::EStage StageIndex;
             const bool NeedNextStep;
 
@@ -83,7 +83,7 @@ public:
             virtual void Start(std::unique_ptr<TDataSourceLease> sourceLease) override;
         };
 
-        TFetchingStepAllocation(std::unique_ptr<TDataSourceLease> sourceLease, const ui64 mem, const TFetchingScriptCursor& step,
+        TFetchingStepAllocation(std::unique_ptr<TDataSourceLease> sourceLease, const ui64 mem, TFetchingScriptCursor&& step,
             const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex, const bool needNextStep);
     };
 

@@ -9,10 +9,15 @@ namespace NKikimr::NOlap::NReader::NCommon {
 
 class TFetchingScriptCursor {
 private:
+    struct TPendingStepWait {
+        TMonotonic StartedAt;
+        ui32 StepIndex;
+    };
+
     ui32 CurrentStepIdx = 0;
     YDB_READONLY(TMonotonic, StepStartInstant, TMonotonic::Zero());
     std::shared_ptr<TFetchingScript> Script;
-    std::optional<TMonotonic> StepEndIfStepIsAsync = std::nullopt;
+    std::optional<TPendingStepWait> PendingStepWait;
 
 public:
     TFetchingScriptCursor(const std::shared_ptr<TFetchingScript>& script, const ui32 index)
@@ -44,6 +49,10 @@ public:
 
     ui32 GetStepIndex() const {
         return CurrentStepIdx;
+    }
+
+    void StartStepWait() {
+        PendingStepWait = TPendingStepWait{ TMonotonic::Now(), CurrentStepIdx };
     }
 
     TString DebugString() const {

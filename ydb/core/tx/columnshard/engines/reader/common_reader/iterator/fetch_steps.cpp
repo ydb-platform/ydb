@@ -77,7 +77,8 @@ ui64 TOptionalAssemblerStep::GetProcessingDataSize(const IDataSource& source) co
 void TAllocateMemoryStep::TFetchingStepAllocation::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
     const auto context = sourceLease->GetSource().GetContext();
     const ui64 groupId = sourceLease->GetSource().GetMemoryGroupId();
-    auto allocation = std::make_shared<TFetchingStepAllocation>(std::move(sourceLease), Memory, Step, StageIndex, NeedNextStep);
+    Step.StartStepWait();
+    auto allocation = std::make_shared<TFetchingStepAllocation>(std::move(sourceLease), Memory, std::move(Step), StageIndex, NeedNextStep);
     context->SendToGroupedMemoryAllocation(groupId, { allocation }, (ui32)StageIndex);
 }
 
@@ -105,10 +106,10 @@ bool TAllocateMemoryStep::TFetchingStepAllocation::DoOnAllocated(std::shared_ptr
 }
 
 TAllocateMemoryStep::TFetchingStepAllocation::TFetchingStepAllocation(std::unique_ptr<TDataSourceLease> sourceLease, const ui64 mem,
-    const TFetchingScriptCursor& step, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex, const bool needNextStep)
+    TFetchingScriptCursor&& step, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex, const bool needNextStep)
     : TBase(mem)
     , SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
     , TasksGuard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetResourcesAllocationTasksGuard())
     , StageIndex(stageIndex)
     , NeedNextStep(needNextStep)

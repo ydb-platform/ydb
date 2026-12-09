@@ -5303,6 +5303,44 @@ partitioning_settings {
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
     }
 
+    Y_UNIT_TEST(ExportSkipsDenyPermissions) {
+        EnvOptions().EnablePermissionsExport(true);
+        Env();
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const TString reader = "reader@builtin";
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Deny, NACLib::SelectRow, reader, NACLib::InheritNone);
+        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", diffACL.SerializeAsString(), /* newOwner */ "");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        CheckPermissions(GetS3FileContent("/permissions.pb"), [](const auto& permissions) {
+            for (const auto& action : permissions.actions()) {
+                UNIT_ASSERT_C(!action.has_grant(), action.DebugString());
+            }
+        });
+    }
+
     Y_UNIT_TEST(Checksums) {
         EnvOptions().EnablePermissionsExport(true).EnableChecksumsExport(true);
         Env(); // Init test env

@@ -434,7 +434,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
-    assert queries == [f'ANALYZE `/Root/db/data/{name}`' for name in row_names + column_names]
+    assert queries == ['\n'.join(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)]
 
 
 def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):

@@ -567,12 +567,14 @@ class TableFiller:
                 LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
                 wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
 
+            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
+            statements = []
+            for table in row_tables + column_tables:
+                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+                statements.append(f'ANALYZE `{quoted_table}`;')
             settings = ydb.BaseRequestSettings().with_timeout(timeout)
             with ydb.QuerySessionPool(driver) as pool:
-                for table in row_tables + column_tables:
-                    LOGGER.info('Analyzing %s', table)
-                    quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
-                    pool.execute_with_retries(f'ANALYZE `{quoted_table}`', settings=settings)
+                pool.execute_with_retries('\n'.join(statements), settings=settings)
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -768,7 +770,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Timeout in seconds for compaction and for each ANALYZE. Use 0 to skip both (default: 3600)')
+                        help='Timeout in seconds for compaction and for each dataset ANALYZE request. Use 0 to skip both (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()

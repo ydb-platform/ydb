@@ -232,7 +232,9 @@ public:
         TDeadline::Duration delay,
         TDeadline globalDeadline,
         TDbDriverStatePtr dbState,
-        const std::string& endpoint);
+        const std::string& endpoint,
+        bool internalDiscovery,
+        bool longPoll);
 
     void OnAlarm() override;
     void OnError() override;
@@ -244,6 +246,8 @@ private:
     TDbDriverStatePtr DbDriverState_;
     const std::string OperationId_;
     const std::string Endpoint_;
+    const bool InternalDiscovery_;
+    const bool LongPoll_;
 };
 
 class TPeriodicAction

@@ -740,6 +740,8 @@ public:
     std::unordered_map<TGroupId, const NKikimrWhiteboard::TBSGroupStateInfo*> MergedBSGroupState;
 
     THashMap<ui64, TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>> NavigateKeySet;
+    std::optional<ui64> FilterDatabaseNavigateCookie;
+    TString SchemeCacheNavigateError;
 
     struct THintOverloadedShard {
         TTabletId TabletId;
@@ -850,7 +852,7 @@ public:
             if (!FilterDatabase) {
                 ListTenants = RequestListTenants();
             } else {
-                RequestSchemeCacheNavigate(FilterDatabase);
+                FilterDatabaseNavigateCookie = RequestSchemeCacheNavigate(FilterDatabase);
             }
         }
 
@@ -1557,6 +1559,14 @@ public:
                 break;
             case TimeoutFinal:
                 Span.Event("TimeoutFinal");
+                if (IsSpecificDatabaseFilter() && SchemeCacheNavigateError.empty()) {
+                    for (auto& [cookie, response] : NavigateKeySet) {
+                        if (response.Error("Timeout")) {
+                            SetSchemeCacheNavigateError(cookie, response.GetError());
+                            break;
+                        }
+                    }
+                }
                 ReplyAndPassAway();
                 break;
         }
@@ -1757,8 +1767,16 @@ public:
         }
     }
 
+    void SetSchemeCacheNavigateError(ui64 cookie, const TString& error) {
+        SchemeCacheNavigateError = TStringBuilder()
+            << "SchemeCache could not navigate the "
+            << (FilterDatabaseNavigateCookie == cookie ? "requested database: " : "shared database: ")
+            << error;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[ev->Get()->Request->Cookie];
+        const ui64 cookie = ev->Get()->Request->Cookie;
+        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[cookie];
         if (!response.Set(std::move(ev))) {
             return;
         }
@@ -1812,9 +1830,12 @@ public:
                 }
             }
         } else {
+            const TString error = response.GetError();
             YDB_LOG_DEBUG("TEvNavigateKeySetResult",
-                {"error", response.GetError()});
-            if (response.GetError() == "PathErrorUnknown") {
+                {"error", error});
+            const bool specificDatabase = IsSpecificDatabaseFilter();
+            const bool requestedDatabase = FilterDatabaseNavigateCookie == cookie;
+            if (error == "PathErrorUnknown" && (!specificDatabase || requestedDatabase)) {
                 auto result = MakeHolder<TEvSelfCheckResult>();
                 result->Result.set_self_check_result(Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
                 auto* issue = result->Result.add_issue_log();
@@ -1822,6 +1843,9 @@ public:
                 issue->set_status(Ydb::Monitoring::StatusFlag::GREY);
                 issue->set_message("Database does not exist");
                 return ReplyAndPassAway(std::move(result));
+            }
+            if (specificDatabase) {
+                SetSchemeCacheNavigateError(cookie, error);
             }
         }
         RequestDone("TEvNavigateKeySetResult");
@@ -3870,6 +3894,9 @@ public:
             dbContext.ReportStatus(databaseStatus.compute().overall(), "Database has compute issues", ETags::DBState, {ETags::ComputeState});
         } else if (databaseStatus.storage().overall() != Ydb::Monitoring::StatusFlag::GREEN) {
             dbContext.ReportStatus(databaseStatus.storage().overall(), "Database has storage issues", ETags::DBState, {ETags::StorageState});
+        }
+        if (!SchemeCacheNavigateError.empty()) {
+            dbContext.ReportStatus(Ydb::Monitoring::StatusFlag::RED, SchemeCacheNavigateError, ETags::DBState);
         }
         databaseStatus.set_overall(dbContext.GetOverallStatus());
         context.UpdateMaxStatus(dbContext.GetOverallStatus());

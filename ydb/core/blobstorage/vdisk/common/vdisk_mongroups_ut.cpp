@@ -272,6 +272,7 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
                 ->FindSubgroup("subsystem", "latency_histo");
             UNIT_ASSERT(asyncLatency->FindHistogram("LatencyMs"));
             UNIT_ASSERT(!latency->FindCounter("LatencyCompletedCount"));
+            UNIT_ASSERT(!latency->FindCounter("LatencyUsCompletedSum"));
             UNIT_ASSERT(!asyncLatency->FindCounter("LatencyCompletedCount"));
             auto extendedLatency = counters.Extended->FindSubgroup("handleclass", "GetFast")
                 ->FindSubgroup("subsystem", "latency_histo");
@@ -281,9 +282,9 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
             UNIT_ASSERT_VALUES_EQUAL(completed->Val(), count);
             UNIT_ASSERT(completed->Visibility() == ExtendedVisibility(extended));
             UNIT_ASSERT(extendedAsyncLatency->FindCounter("LatencyCompletedCount")->Visibility() == ExtendedVisibility(extended));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 51);
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(asyncCounters), 52);
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), extended ? 3 + 4 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 51 - 3);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(asyncCounters), 52 - 4);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), extended ? 7 + 7 : 0);
         }
     }
 

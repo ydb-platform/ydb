@@ -32,7 +32,8 @@ namespace NKikimr {
             auto h = NMonitoring::ExplicitHistogram(std::move(bounds));
             Histo = histoGroup.Regular->GetHistogram("LatencyMs", std::move(h));
             LatencyUsMax.Init(histoGroup.Regular->GetCounter("LatencyUsMax", false));
-            LatencyUsCompletedSum = histoGroup.Regular->GetCounter("LatencyUsCompletedSum", true);
+            LatencyUsCompletedSum = histoGroup.Extended->GetCounter("LatencyUsCompletedSum", true,
+                NMonGroup::GetVDiskCounterVisibility());
             LatencyCompletedCount = histoGroup.Extended->GetCounter("LatencyCompletedCount", true,
                 NMonGroup::GetVDiskCounterVisibility());
             InFlightLatencyUsSum = histoGroup.Regular->GetCounter("InFlightLatencyUsSum", false);

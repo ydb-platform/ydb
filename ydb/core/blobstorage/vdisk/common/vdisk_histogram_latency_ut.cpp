@@ -74,6 +74,7 @@ namespace NKikimr::NVDiskMon {
                     UNIT_ASSERT_VALUES_EQUAL(snapshot->UpperBound(bounds.size()), Max<double>());
                     UNIT_ASSERT_VALUES_EQUAL(group->FindCounter("requestBytes")->Val(), 42 * snapshot->Count());
                     UNIT_ASSERT(!latency->FindCounter("LatencyCompletedCount"));
+                    UNIT_ASSERT(!latency->FindCounter("LatencyUsCompletedSum"));
                     auto extendedGroup = extendedCounters->FindSubgroup("handleclass", handleClass);
                     UNIT_ASSERT_C(extendedGroup, handleClass);
                     UNIT_ASSERT(!extendedGroup->FindCounter("requestBytes"));
@@ -83,7 +84,7 @@ namespace NKikimr::NVDiskMon {
                     UNIT_ASSERT(completedCount);
                     UNIT_ASSERT_VALUES_EQUAL(completedCount->Val(), snapshot->Count());
                     UNIT_ASSERT(!extendedLatency->FindHistogram("LatencyMs"));
-                    UNIT_ASSERT(!extendedLatency->FindCounter("LatencyUsCompletedSum"));
+                    UNIT_ASSERT(extendedLatency->FindCounter("LatencyUsCompletedSum"));
                     UNIT_ASSERT(!extendedLatency->FindCounter("InFlightCount"));
                     UNIT_ASSERT(!extendedLatency->FindCounter("InFlightLatencyUsSum"));
                     UNIT_ASSERT(!extendedLatency->FindCounter("LatencyUsMax"));
@@ -91,7 +92,7 @@ namespace NKikimr::NVDiskMon {
                     for (double bound : bounds) {
                         completedSumUs += TDuration::MicroSeconds(bound * 1'000).MicroSeconds();
                     }
-                    UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("LatencyUsCompletedSum")->Val(), completedSumUs);
+                    UNIT_ASSERT_VALUES_EQUAL(extendedLatency->FindCounter("LatencyUsCompletedSum")->Val(), completedSumUs);
                     UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("InFlightCount")->Val(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("InFlightLatencyUsSum")->Val(), 120'000'000);
                     UNIT_ASSERT_VALUES_EQUAL(latency->FindCounter("LatencyUsMax")->Val(), 120'000'000);
@@ -127,7 +128,7 @@ namespace NKikimr::NVDiskMon {
             auto extendedLatencyGroup = extendedHandleClassGroup->FindSubgroup("subsystem", "latency_histo");
             UNIT_ASSERT(extendedLatencyGroup);
 
-            auto completedSum = latencyGroup->FindCounter("LatencyUsCompletedSum");
+            auto completedSum = extendedLatencyGroup->FindCounter("LatencyUsCompletedSum");
             auto completedCount = extendedLatencyGroup->FindCounter("LatencyCompletedCount");
             UNIT_ASSERT(completedCount);
             auto inFlightSum = latencyGroup->FindCounter("InFlightLatencyUsSum");

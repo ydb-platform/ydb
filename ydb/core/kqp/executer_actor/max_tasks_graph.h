@@ -44,7 +44,7 @@ public:
     void AddTask(const TTask& task, std::optional<TNodeId> node);
 
     void DeferPlacementGroups();
-    void ResolveMapInputs(TKqpTasksGraph& graph);
+    void ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowth);
 
     void EstimateTasksResources();
 

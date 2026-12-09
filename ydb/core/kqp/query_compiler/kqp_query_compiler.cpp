@@ -2933,6 +2933,10 @@ private:
                     mapProto.ClearRepartitionKeyColumnTypes();
                 }
             }
+            if (map.Cast().AlignScanToExistingMap()) {
+                Y_ENSURE(mapProto.RepartitionKeyColumnsSize(), "Expected verified keys for a scan map with a shuffle fallback");
+                mapProto.SetAlignScanToExistingMap(true);
+            }
             return;
         }
 

@@ -68,12 +68,14 @@ struct TBroadcastConnection: public TConnection {
 // Map producer output partitions to consumer tasks without repartitioning.
 struct TMapConnection: public TConnection {
     TIntrusivePtr<TConnection> Clone() const override { return MakeIntrusive<TMapConnection>(*this); }
-    explicit TMapConnection(ui32 outputIndex, TOrderedIUs<> repartitionKeys = {})
+    explicit TMapConnection(ui32 outputIndex, TOrderedIUs<> repartitionKeys = {}, bool alignScanToExistingMap = false)
         : TConnection("Map", outputIndex)
-        , RepartitionKeys(std::move(repartitionKeys)) {
+        , RepartitionKeys(std::move(repartitionKeys))
+        , AlignScanToExistingMap(alignScanToExistingMap) {
     }
     const TUnorderedIUs& GetUsedIUs() const override { return RepartitionKeys.Unordered(); }
     TOrderedIUs<> RepartitionKeys;
+    bool AlignScanToExistingMap;
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
 };
 

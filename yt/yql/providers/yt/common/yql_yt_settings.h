@@ -142,6 +142,7 @@ public:
     NCommon::TConfSetting<ui32, StaticPerCluster> QLFilterDepthLimit;
     NCommon::TConfSetting<ui64, StaticPerCluster> NativeYtTypeCompatibility;
     NCommon::TConfSetting<bool, StaticPerCluster> ApplyMaxJobCountToAll;
+    NCommon::TConfSetting<bool, StaticPerCluster> _IntermediateOutputRecalculation;
 
     // static global
     NCommon::TConfSetting<TString, Static> Auth;
@@ -316,6 +317,7 @@ public:
     NCommon::TConfSetting<double, Static> JoinMergeUnsortedFactor; // (>=0.0)
     NCommon::TConfSetting<bool, Static> JoinMergeForce;
     NCommon::TConfSetting<NSize::TSize, Static> MapJoinLimit;
+    NCommon::TConfSetting<NSize::TSize, Static> BlockMapJoinLimit;
     NCommon::TConfSetting<ui64, Static> MapJoinShardMinRows;
     NCommon::TConfSetting<ui64, Static> MapJoinShardCount; // [1-10]
     NCommon::TConfSetting<bool, Static> MapJoinUseFlow;
@@ -324,6 +326,8 @@ public:
     NCommon::TConfSetting<ui64, Static> LookupJoinMaxRows;
     NCommon::TConfSetting<EConvertDynamicTablesToStatic, Static> ConvertDynamicTablesToStatic;
     NCommon::TConfSetting<bool, Static> KeepMergeWithDynamicInput;
+    NCommon::TConfSetting<bool, Static> BypassMergeWithInputSettings;
+    NCommon::TConfSetting<bool, Static> BypassIdentityMapWithSysColumns;
     NCommon::TConfSetting<NSize::TSize, Static> EvaluationTableSizeLimit;
     NCommon::TConfSetting<TSet<TString>, Static> DisableOptimizers;
     NCommon::TConfSetting<ui32, Static> MaxInputTables;

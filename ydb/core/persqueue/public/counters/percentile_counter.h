@@ -19,7 +19,8 @@ public:
                   const TVector<TString>& counter_names,
                   bool deriv,
                   const TString& name = "sensor",
-                  bool expiring = true);
+                  bool expiring = true,
+                  bool exportCounters = true);
 
     void Inc(ui64 val = 1);
     void Dec(ui64 val = 1);
@@ -43,7 +44,8 @@ public:
                        const TString& sensor,
                        const TVector<std::pair<ui64, TString>>& intervals,
                        const bool deriv,
-                       bool expiring = true);
+                       bool expiring = true,
+                       bool exportCounters = true);
 
     void IncFor(ui64 key, ui64 value = 1);
     void DecFor(ui64 key, ui64 value = 1);
@@ -57,7 +59,7 @@ private:
 
 NKikimr::NPQ::TPercentileCounter CreateSLIDurationCounter(
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TVector<NPersQueue::TPQLabelsInfo> aggr,
-        const TString name, ui32 border, TVector<ui32> durations);
+        const TString name, ui32 border, TVector<ui32> durations, bool exportCounters = true, bool expiring = false);
 
 
 class TPartitionCounterWrapper {

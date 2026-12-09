@@ -1,16 +1,28 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
-#include <yt/yt/library/profiling/sensor.h>
+#include <yt/yt/core/misc/collection_helpers.h>
+
+#include <yt/yt/core/ytree/fluent.h>
+
 #include <yt/yt/library/profiling/impl.h>
 #include <yt/yt/library/profiling/producer.h>
+#include <yt/yt/library/profiling/sensor.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 #include <yt/yt/library/profiling/solomon/remote.h>
 
+#include <library/cpp/monlib/encode/json/json.h>
+
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
+#include <util/stream/str.h>
+
 #include <util/string/join.h>
+
+#include <exception>
 
 namespace NYT::NProfiling {
 namespace {
@@ -207,6 +219,184 @@ TTestMetricConsumer ReadSensors(TSolomonRegistryPtr impl)
     Cerr << "-------------------------------------" << Endl;
 
     return testConsumer;
+}
+
+TEST(TSolomonRegistryTest, ReconfigureWindowSizePreservesCounter)
+{
+    for (int initialSize : {1, 2, 4, 9}) {
+        for (int resizedSize : {1, 2, 4, 9}) {
+            // Resize at every slot before and after the first wrap, including an empty window.
+            for (int initialSamples = 0; initialSamples <= 2 * initialSize; ++initialSamples) {
+                SCOPED_TRACE(testing::Message()
+                    << "initial size " << initialSize << ", resized size " << resizedSize
+                    << ", samples before resize " << initialSamples);
+
+                auto registry = New<TSolomonRegistry>();
+                registry->SetWindowSize(initialSize);
+                auto counter = TProfiler(registry, "/d").Counter("/count");
+                registry->ProcessRegistrations();
+
+                // Keep an unbounded reference history indexed by collection iteration.
+                std::vector<std::pair<i64, i64>> samples;
+                i64 total = 0;
+                int windowSize = initialSize;
+                int firstRetained = 0;
+
+                auto collect = [&] {
+                    int iteration = std::ssize(samples);
+                    i64 delta = iteration % 3 == 1 ? 0 : iteration + 1;
+                    counter.Increment(delta);
+                    registry->Collect();
+                    total += delta;
+                    samples.emplace_back(delta, total);
+                    firstRetained = std::max(firstRetained, iteration + 1 - windowSize);
+                };
+
+                auto resize = [&] (int size) {
+                    registry->ReconfigureWindowSize(size);
+                    windowSize = size;
+                    firstRetained = std::max(firstRetained, static_cast<int>(std::ssize(samples)) - size);
+                    EXPECT_EQ(registry->GetWindowSize(), size);
+                };
+
+                auto expectHistory = [&] {
+                    int nextIteration = std::ssize(samples);
+                    EXPECT_EQ(registry->GetNextIteration(), nextIteration);
+                    for (int iteration = std::max(0, nextIteration - windowSize); iteration < nextIteration; ++iteration) {
+                        SCOPED_TRACE(testing::Message()
+                            << "window size " << windowSize << ", next iteration " << nextIteration
+                            << ", reading iteration " << iteration);
+
+                        TReadOptions options;
+                        options.Times = {{{registry->IndexOf(iteration)}, TInstant::Now()}};
+                        TTestMetricConsumer consumer;
+                        if (iteration >= firstRetained) {
+                            registry->ReadSensors(options, &consumer);
+                            ASSERT_TRUE(consumer.Counters.contains("yt.d.count{}"));
+                            EXPECT_EQ(consumer.Counters.at("yt.d.count{}"), samples[iteration].second);
+                        }
+
+                        // Growing the ring must leave empty slots for previously evicted deltas.
+                        options.ConvertCountersToDeltaGauge = true;
+                        registry->ReadSensors(options, &consumer);
+                        ASSERT_TRUE(consumer.Gauges.contains("yt.d.count{}"));
+                        EXPECT_DOUBLE_EQ(
+                            consumer.Gauges.at("yt.d.count{}"),
+                            iteration >= firstRetained ? samples[iteration].first : 0);
+                    }
+                };
+
+                for (int iteration = 0; iteration < initialSamples; ++iteration) {
+                    collect();
+                }
+
+                resize(resizedSize);
+                ASSERT_NO_FATAL_FAILURE(expectHistory());
+                collect();
+                ASSERT_NO_FATAL_FAILURE(expectHistory());
+
+                resize(initialSize);
+                ASSERT_NO_FATAL_FAILURE(expectHistory());
+                for (int iteration = 0; iteration <= initialSize; ++iteration) {
+                    collect();
+                    ASSERT_NO_FATAL_FAILURE(expectHistory());
+                }
+            }
+        }
+    }
+}
+
+TEST(TSolomonRegistryTest, ReconfigureWindowSizePreservesCounterSharedProjections)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(3);
+    TProfiler profiler(registry, "/d");
+    auto first = profiler.WithTag("user", "first").Counter("/count");
+    auto second = profiler.WithTag("user", "second").Counter("/count");
+    first.Increment(2);
+    second.Increment(3);
+    registry->Collect();
+
+    registry->ReconfigureWindowSize(1);
+    auto third = profiler.WithTag("user", "third").Counter("/count");
+    first.Increment(5);
+    second.Increment(7);
+    third.Increment(11);
+    auto counters = CollectSensors(registry).Counters;
+    EXPECT_EQ(counters.at("yt.d.count{}"), 28);
+    EXPECT_EQ(counters.at("yt.d.count{user=first}"), 7);
+    EXPECT_EQ(counters.at("yt.d.count{user=second}"), 10);
+    EXPECT_EQ(counters.at("yt.d.count{user=third}"), 11);
+
+    first = {};
+    registry->ReconfigureWindowSize(4);
+    second.Increment(13);
+    counters = CollectSensors(registry).Counters;
+    EXPECT_FALSE(counters.contains("yt.d.count{user=first}"));
+    EXPECT_EQ(counters.at("yt.d.count{}"), 41);
+    EXPECT_EQ(counters.at("yt.d.count{user=second}"), 23);
+    EXPECT_EQ(counters.at("yt.d.count{user=third}"), 11);
+
+    second = {};
+    third = {};
+    EXPECT_TRUE(CollectSensors(registry).Counters.empty());
+
+    auto recreated = profiler.WithTag("user", "first").Counter("/count");
+    recreated.Increment(17);
+    counters = CollectSensors(registry).Counters;
+    ASSERT_EQ(counters.size(), 2u);
+    EXPECT_EQ(counters.at("yt.d.count{}"), 17);
+    EXPECT_EQ(counters.at("yt.d.count{user=first}"), 17);
+}
+
+TEST(TSolomonRegistryTest, ReconfigureWindowSizePreservesCounterOnSparseGrid)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(4);
+    registry->SetGridFactor([] (TStringBuf) { return 3; });
+    auto counter = TProfiler(registry, "/d").WithSparse().Counter("/count");
+
+    auto expectLatestSample = [&] (bool hasValue, i64 delta) {
+        auto dump = registry->DumpSensors();
+        ASSERT_EQ(dump.cubes_size(), 1);
+        ASSERT_EQ(dump.cubes(0).projections_size(), 1);
+        const auto& projection = dump.cubes(0).projections(0);
+        EXPECT_EQ(projection.has_value(), hasValue);
+        EXPECT_EQ(projection.counter(), delta);
+    };
+
+    counter.Increment(4);
+    registry->Collect(); // Global tick 0, sensor tick 0.
+    registry->Collect(); // Global tick 1, no sample.
+    registry->ReconfigureWindowSize(1);
+    expectLatestSample(true, 4);
+    registry->ReconfigureWindowSize(5);
+    expectLatestSample(true, 4);
+
+    auto readCounter = [&] (i64 iteration) {
+        TReadOptions options;
+        options.LingerWindowSize = 1;
+        options.Times = {{{registry->IndexOf(iteration)}, TInstant::Now()}};
+        TTestMetricConsumer consumer;
+        registry->ReadSensors(options, &consumer);
+        return consumer.Counters;
+    };
+
+    while (registry->GetNextIteration() <= 6) {
+        registry->Collect();
+    }
+    registry->ReconfigureWindowSize(3);
+    // The sample at sensor tick 1 is still within the linger window, but tick 2 has expired.
+    EXPECT_EQ(readCounter(1).at("yt.d.count{}"), 4);
+    EXPECT_TRUE(readCounter(2).empty());
+    expectLatestSample(false, 0);
+
+    counter.Increment(7);
+    while (registry->GetNextIteration() <= 9) {
+        registry->Collect();
+    }
+    EXPECT_EQ(readCounter(3).at("yt.d.count{}"), 11);
+    expectLatestSample(true, 7);
 }
 
 TEST(TSolomonRegistryTest, CounterProjections)
@@ -417,6 +607,31 @@ TEST(TSolomonRegistryTest, HistogramWithBigCounterValues)
 
     ASSERT_FALSE(result.empty());
     ASSERT_EQ(result.front(), 4e9);
+}
+
+TEST(TSolomonRegistryTest, GaugeAndRateHistogramCollection)
+{
+    auto impl = New<TSolomonRegistry>();
+    impl->SetWindowSize(12);
+    TProfiler profiler(impl, "/d");
+
+    auto gaugeHistogram = profiler.GaugeHistogram("/gauge_histogram", {1.0});
+    auto rateHistogram = profiler.RateHistogram("/rate_histogram", {1.0});
+
+    gaugeHistogram.Add(0.5, 2);
+    rateHistogram.Add(0.5, 3);
+
+    auto result = CollectSensors(impl).Histograms;
+
+    auto gaugeIt = result.find("yt.d.gauge_histogram{}");
+    ASSERT_NE(gaugeIt, result.end());
+    ASSERT_EQ(gaugeIt->second->Count(), 2u);
+    EXPECT_EQ(gaugeIt->second->Value(0), 2u);
+
+    auto rateIt = result.find("yt.d.rate_histogram{}");
+    ASSERT_NE(rateIt, result.end());
+    ASSERT_EQ(rateIt->second->Count(), 2u);
+    EXPECT_EQ(rateIt->second->Value(0), 3u);
 }
 
 TEST(TSolomonRegistryTest, SparseCounters)
@@ -840,6 +1055,32 @@ TEST(TSolomonRegistryTest, RemoteTransfer)
     ASSERT_TRUE(sensors.Counters.empty());
 }
 
+TEST(TSolomonRegistryTest, RemoteTransferUnknownPolicyPreservesDetach)
+{
+    auto source = New<TSolomonRegistry>();
+    source->SetWindowSize(12);
+    auto counter = TProfiler(source, "/r").Counter("/c");
+    counter.Increment(1);
+    source->Collect();
+    auto dump = source->DumpSensors();
+
+    auto destination = New<TSolomonRegistry>();
+    destination->SetWindowSize(12);
+    destination->Collect();
+    TRemoteRegistry remote(destination.Get());
+    remote.Transfer(dump);
+    ASSERT_EQ(GetOrCrash(ReadSensors(destination).Counters, "yt.r.c{}"), 1);
+
+    auto* unknownCube = dump.add_cubes();
+    unknownCube->set_name("/unknown");
+    unknownCube->set_summary_policy(0x80);
+
+    destination->Collect();
+    ASSERT_THROW(remote.Transfer(dump), std::exception);
+    remote.Detach();
+    EXPECT_TRUE(ReadSensors(destination).Counters.empty());
+}
+
 TEST(TSolomonRegistryTest, RemoteTransferWithDistinctTags)
 {
     auto impl = New<TSolomonRegistry>();
@@ -945,8 +1186,12 @@ TEST_P(TRenameTest, RenameTag)
     auto c0 = r.Counter("/bytes_read");
     c0.Increment();
 
+    // A sensor without dynamic tags must survive the rename untouched.
+    auto plain = TProfiler(impl, "/d").Counter("/plain");
+    plain.Increment();
+
     auto result = CollectSensors(impl);
-    ASSERT_EQ(result.Counters.size(), 4u);
+    ASSERT_EQ(result.Counters.size(), 5u);
 
     ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{}"));
     ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{location_type=store}"));
@@ -960,14 +1205,18 @@ TEST_P(TRenameTest, RenameTag)
     }
 
     c0.Increment();
+    plain.Increment();
 
     result = CollectSensors(impl);
-    ASSERT_EQ(result.Counters.size(), 4u);
+    ASSERT_EQ(result.Counters.size(), 5u);
 
-    ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{}"));
-    ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{location_type=store}"));
-    ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{location_type=store;medium=default}"));
-    ASSERT_TRUE(result.Counters.contains("yt.d.bytes_read{location_type=store;location_id=store0;device=sdb;model=M5100;medium=default}"));
+    ASSERT_EQ(result.Counters.at("yt.d.plain{}"), 2);
+    ASSERT_EQ(result.Counters.at("yt.d.bytes_read{}"), 1);
+    ASSERT_EQ(result.Counters.at("yt.d.bytes_read{location_type=store}"), 1);
+    ASSERT_EQ(result.Counters.at("yt.d.bytes_read{location_type=store;medium=default}"), 1);
+    ASSERT_EQ(
+        result.Counters.at("yt.d.bytes_read{location_type=store;location_id=store0;device=sdb;model=M5100;medium=default}"),
+        1);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1432,6 +1681,340 @@ TEST(TRemoteRegistryTest, TransferDisableSensorsRenameFalse)
     auto sensors = ReadSensors(impl);
     ASSERT_EQ(1, sensors.Counters["foo.bar{}"]);
     ASSERT_TRUE(sensors.Counters.find("/foo/bar{}") == sensors.Counters.end());
+}
+
+TEST(TSummaryCountTest, PolicyConflicts)
+{
+    EXPECT_TRUE(CheckSummaryPolicy(ESummaryPolicy::Count));
+    EXPECT_TRUE(CheckSummaryPolicy(ESummaryPolicy::Sum | ESummaryPolicy::Count));
+    EXPECT_TRUE(CheckSummaryPolicy(ESummaryPolicy::Count | ESummaryPolicy::OmitNameLabelSuffix));
+    EXPECT_FALSE(CheckSummaryPolicy(ESummaryPolicy::All | ESummaryPolicy::Count));
+    EXPECT_FALSE(CheckSummaryPolicy(ESummaryPolicy::Sum | ESummaryPolicy::Count | ESummaryPolicy::OmitNameLabelSuffix));
+}
+
+TEST(TSummaryCountTest, CountReadValuesIsUnsigned)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, "", "").Summary("summary");
+    for (int index = 0; index < 3; ++index) {
+        summary.Record(2.0);
+    }
+    registry->Collect();
+
+    TReadOptions options;
+    options.SummaryPolicy = ESummaryPolicy::Count;
+    auto value = NYTree::BuildYsonNodeFluently()
+        .Do([&] (NYTree::TFluentAny fluent) {
+            registry->ReadRecentSensorValues("summary", {}, options, fluent);
+        });
+    ASSERT_EQ(value->GetType(), NYTree::ENodeType::Uint64);
+    EXPECT_EQ(value->AsUint64()->GetValue(), 3u);
+}
+
+struct TSummaryWindowConsumer
+    : public TTestMetricConsumer
+{
+    THashMap<std::string, std::vector<std::pair<TInstant, double>>> Points;
+
+    void OnDouble(TInstant time, double value) override
+    {
+        Points[FormatName()].emplace_back(time, value);
+    }
+};
+
+TSummaryWindowConsumer ReadSummaryWindow(
+    const TSolomonRegistryPtr& registry,
+    i64 firstIteration,
+    int slotCount,
+    int gridSeconds,
+    int groupSize,
+    bool spack,
+    int lingerWindowSize = 20)
+{
+    TReadOptions options;
+    options.DisableSensorsRename = true;
+    options.EnableSolomonAggregationWorkaround = true;
+    options.LingerWindowSize = lingerWindowSize;
+    // Counter conversion must not change Summary's per-window units.
+    options.ConvertCountersToRateGauge = true;
+    options.RateDenominator = gridSeconds * groupSize;
+    for (int slot = 0; slot < slotCount; slot += groupSize) {
+        std::vector<int> indices;
+        for (int offset = 0; offset < groupSize; ++offset) {
+            indices.push_back(registry->IndexOf(firstIteration + slot + offset));
+        }
+        options.Times.emplace_back(std::move(indices), TInstant::Seconds(120 + gridSeconds * slot));
+    }
+
+    TStringStream body;
+    auto encoder = spack
+        ? NMonitoring::EncoderSpackV1(&body, NMonitoring::ETimePrecision::SECONDS, NMonitoring::ECompression::IDENTITY)
+        : NMonitoring::BufferedEncoderJson(&body);
+    encoder->OnStreamBegin();
+    registry->ReadSensors(options, encoder.Get());
+    encoder->OnStreamEnd();
+    encoder->Close();
+
+    TSummaryWindowConsumer consumer;
+    if (spack) {
+        TStringInput input(body.Str());
+        NMonitoring::DecodeSpackV1(&input, &consumer, "sensor");
+    } else {
+        NMonitoring::DecodeJson(body.Str(), &consumer, "sensor");
+    }
+    return consumer;
+}
+
+class TSummaryImplementationTest
+    : public testing::TestWithParam<bool>
+{ };
+
+TEST_P(TSummaryImplementationTest, CountAccumulatesAcrossCollectionTicks)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    registry->SetGridFactor([] (TStringBuf name) { return name == "avg" ? 4 : 1; });
+    auto summary = TProfiler(registry, "", "").WithDense().WithHot(GetParam()).Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    registry->Collect();
+    for (int tick = 1; tick <= 4; ++tick) {
+        for (int index = 0; index < tick; ++index) {
+            summary.Record(2.0);
+        }
+        registry->Collect();
+    }
+    auto values = ReadSummaryWindow(registry, /*firstIteration*/ 1, /*slotCount*/ 1, /*gridSeconds*/ 20, /*groupSize*/ 1, /*spack*/ false).Points;
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.sum{}")[0].second, 20.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 10.0);
+}
+
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSumAndCount)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, /*prefix*/ "", /*namespace*/ "").WithDense().WithHot(GetParam()).Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    auto firstIteration = registry->GetNextIteration();
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 6.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.RecordBatch(/*count*/ 4, /*sum*/ 0.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.RecordBatch(/*count*/ 0, /*sum*/ 100.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.Record(-5.0);
+    registry->Collect();
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ -3.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    registry->Collect();
+
+    auto values = ReadSummaryWindow(
+        registry,
+        firstIteration,
+        /*slotCount*/ 2,
+        /*gridSeconds*/ 15,
+        /*groupSize*/ 1,
+        /*spack*/ false).Points;
+    ASSERT_EQ(values.size(), 2u);
+    const auto& sums = GetOrCrash(values, "avg.sum{}");
+    const auto& counts = GetOrCrash(values, "avg.count{}");
+    ASSERT_EQ(sums.size(), 2u);
+    ASSERT_EQ(counts.size(), 2u);
+    EXPECT_DOUBLE_EQ(sums[0].second, 1.0);
+    EXPECT_DOUBLE_EQ(counts[0].second, 7.0);
+    EXPECT_DOUBLE_EQ(sums[1].second, -3.0);
+    EXPECT_DOUBLE_EQ(counts[1].second, 2.0);
+
+    auto totals = ReadSummaryWindow(
+        registry,
+        firstIteration,
+        /*slotCount*/ 2,
+        /*gridSeconds*/ 15,
+        /*groupSize*/ 2,
+        /*spack*/ false).Points;
+    EXPECT_DOUBLE_EQ(GetOrCrash(totals, "avg.sum{}")[0].second, -2.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(totals, "avg.count{}")[0].second, 9.0);
+}
+
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSparseFiltering)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, /*prefix*/ "", /*namespace*/ "").WithSparse().WithHot(GetParam()).Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    auto collect = [&] {
+        registry->Collect();
+        return ReadSummaryWindow(
+            registry,
+            registry->GetNextIteration() - 1,
+            /*slotCount*/ 1,
+            /*gridSeconds*/ 15,
+            /*groupSize*/ 1,
+            /*spack*/ false).Points;
+    };
+
+    summary.RecordBatch(/*count*/ 4, /*sum*/ 0.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    EXPECT_TRUE(collect().empty());
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 6.0, /*min*/ 2.0, /*max*/ 4.0, /*last*/ 4.0);
+    auto positive = collect();
+    ASSERT_EQ(positive.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(positive, "avg.sum{}")[0].second, 6.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(positive, "avg.count{}")[0].second, 2.0);
+
+    summary.RecordBatch(/*count*/ 1, /*sum*/ -3.0, /*min*/ -3.0, /*max*/ -3.0, /*last*/ -3.0);
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 3.0, /*min*/ 1.0, /*max*/ 2.0, /*last*/ 2.0);
+    auto cancelling = collect();
+    ASSERT_EQ(cancelling.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(cancelling, "avg.sum{}")[0].second, 0.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(cancelling, "avg.count{}")[0].second, 3.0);
+}
+
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSnapshotFields)
+{
+    auto registry = New<TSolomonRegistry>();
+    TSensorOptions options;
+    options.Hot = GetParam();
+    auto summary = registry->RegisterSummary("summary", {}, options);
+
+    summary->RecordBatch(/*count*/ 4, /*sum*/ 7.0, /*min*/ -3.0, /*max*/ 4.0, /*last*/ -3.0);
+
+    const auto snapshot = summary->GetSummaryAndReset();
+    EXPECT_EQ(snapshot.Count(), 4);
+    EXPECT_DOUBLE_EQ(snapshot.Sum(), 7.0);
+    EXPECT_DOUBLE_EQ(snapshot.Min(), -3.0);
+    EXPECT_DOUBLE_EQ(snapshot.Max(), 4.0);
+    EXPECT_DOUBLE_EQ(snapshot.Last(), -3.0);
+    EXPECT_EQ(summary->GetSummary().Count(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(SimpleAndPerCpu, TSummaryImplementationTest, testing::Bool());
+
+class TSummaryEncodingTest
+    : public testing::TestWithParam<bool>
+{ };
+
+TEST_P(TSummaryEncodingTest, CountExportedThroughEncoders)
+{
+    const bool spack = GetParam();
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, "", "").WithDense().Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    for (int index = 0; index < 3; ++index) {
+        summary.Record(2.0);
+    }
+    registry->Collect();
+    registry->Collect();
+
+    auto fine = ReadSummaryWindow(registry, /*firstIteration*/ 0, /*slotCount*/ 2, /*gridSeconds*/ 15, /*groupSize*/ 1, spack).Points;
+    ASSERT_EQ(fine.size(), 2u);
+    const auto& sums = GetOrCrash(fine, "avg.sum{}");
+    const auto& counts = GetOrCrash(fine, "avg.count{}");
+    ASSERT_EQ(sums.size(), 2u);
+    ASSERT_EQ(counts.size(), sums.size());
+    for (int slot = 0; slot < 2; ++slot) {
+        EXPECT_EQ(sums[slot].first, counts[slot].first);
+        EXPECT_DOUBLE_EQ(sums[slot].second, slot == 0 ? 6.0 : 0.0);
+        EXPECT_DOUBLE_EQ(counts[slot].second, slot == 0 ? 3.0 : 0.0);
+    }
+
+    auto coarse = ReadSummaryWindow(registry, /*firstIteration*/ 0, /*slotCount*/ 2, /*gridSeconds*/ 15, /*groupSize*/ 2, spack).Points;
+    ASSERT_EQ(coarse.size(), 2u);
+    ASSERT_EQ(GetOrCrash(coarse, "avg.sum{}").size(), 1u);
+    ASSERT_EQ(GetOrCrash(coarse, "avg.count{}").size(), 1u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(coarse, "avg.sum{}")[0].second, 6.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(coarse, "avg.count{}")[0].second, 3.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(JsonAndSpack, TSummaryEncodingTest, testing::Bool());
+
+TEST(TSummaryCountTest, CountPolicyPreservesSparseZeroFiltering)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, "", "").WithSparse().Summary("avg", ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    auto collect = [&] {
+        registry->Collect();
+        return ReadSummaryWindow(registry, registry->GetNextIteration() - 1, /*slotCount*/ 1, /*gridSeconds*/ 15, /*groupSize*/ 1, /*spack*/ false, /*lingerWindowSize*/ 2).Points;
+    };
+    EXPECT_TRUE(collect().empty());
+    summary.Record(0.0);
+    EXPECT_TRUE(collect().empty());
+
+    summary.Record(2.0);
+    auto values = collect();
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.sum{}")[0].second, 2.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 1.0);
+    for (int index = 0; index < 2; ++index) {
+        values = collect();
+        ASSERT_EQ(values.size(), 2u);
+        EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.sum{}")[0].second, 0.0);
+        EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 0.0);
+    }
+    EXPECT_TRUE(collect().empty());
+    summary.Record(0.0);
+    EXPECT_TRUE(collect().empty());
+
+    summary.Record(3.0);
+    values = collect();
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.sum{}")[0].second, 3.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 1.0);
+}
+
+class TSummaryAggregationLabelsTest
+    : public testing::TestWithParam<bool>
+{ };
+
+TEST_P(TSummaryAggregationLabelsTest, CountAggregationLabels)
+{
+    const bool extended = GetParam();
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, "", "").Summary("avg", ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    for (int index = 0; index < 3; ++index) {
+        summary.Record(2.0);
+    }
+    registry->Collect();
+    TReadOptions options;
+    options.MarkAggregates = true;
+    options.EnableSolomonAggregates = extended;
+    options.Times = {{{registry->IndexOf(0)}, TInstant::Seconds(15)}};
+    TTestMetricConsumer consumer;
+    registry->ReadSensors(options, &consumer);
+    ASSERT_EQ(consumer.Gauges.size(), 2u);
+    auto suffix = extended ? "{yt_aggr=sum}"s : "{yt_aggr=1}"s;
+    EXPECT_DOUBLE_EQ(GetOrCrash(consumer.Gauges, "avg.sum" + suffix), 6.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(consumer.Gauges, "avg.count" + suffix), 3.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(LegacyAndExtended, TSummaryAggregationLabelsTest, testing::Bool());
+
+TEST(TSummaryCountTest, CountSurvivesRemoteTransfer)
+{
+    auto source = New<TSolomonRegistry>();
+    source->SetWindowSize(12);
+    auto summary = TProfiler(source, "", "").WithDense().Summary("avg", ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    for (int index = 0; index < 9; ++index) {
+        summary.Record(0.0);
+    }
+    source->Collect();
+    auto dump = source->DumpSensors();
+
+    auto destination = New<TSolomonRegistry>();
+    destination->SetWindowSize(12);
+    destination->Collect();
+    TRemoteRegistry remote(destination.Get());
+    remote.Transfer(dump);
+    auto values = ReadSummaryWindow(destination, /*firstIteration*/ 0, /*slotCount*/ 1, /*gridSeconds*/ 15, /*groupSize*/ 1, /*spack*/ false).Points;
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.sum{}")[0].second, 0.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 9.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

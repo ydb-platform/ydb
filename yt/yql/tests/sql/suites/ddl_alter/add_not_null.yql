@@ -1,0 +1,4 @@
+/* custom error: Additional contrains for columns isn't supported. */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN bad Float NOT NULL;

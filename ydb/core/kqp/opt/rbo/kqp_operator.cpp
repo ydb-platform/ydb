@@ -2,7 +2,10 @@
 #include "kqp_expression.h"
 #include "kqp_rbo_utils.h"
 #include <ydb/core/kqp/opt/rbo/kqp_olap_expr_inspection.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+
+#include <util/generic/algorithm.h>
 
 #include <algorithm>
 #include <limits>
@@ -250,8 +253,15 @@ TIntrusivePtr<TOpRead> TOpRead::FromExpr(TExprNode::TPtr node, TInfoUnitRegistry
     TUnorderedIUs columns;
     columns.Assign(ids);
     const auto storageType = opSource.SourceType().StringValue() == "Row" ? NYql::EStorageType::RowStorage : NYql::EStorageType::ColumnStorage;
-    return MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
+    auto read = MakeIntrusive<TOpRead>(alias, std::move(columns), storageType, opSource.Table().Ptr(),
         nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, node->Pos());
+    if (const auto settings = opSource.Settings()) {
+        read->ForcePrimary = TKqpReadTableSettings::Parse(settings.Cast()).ForcePrimary;
+    }
+    if (const auto index = opSource.Index()) {
+        read->ForceIndex = index.Cast().StringValue();
+    }
+    return read;
 }
 
 TOpRead::TOpRead(const TString& alias, TUnorderedIUs columns, const NYql::EStorageType storageType,
@@ -296,6 +306,22 @@ TUnorderedIUs TOpRead::GetRequiredColumns(TExprContext& ctx) const {
         }
     }
     return required;
+}
+
+TUnorderedIUs TOpRead::GetComputedColumns() const {
+    TUnorderedIUs computed;
+    if (!OlapFilterLambda) {
+        return computed;
+    }
+    // A projection which overwrites a stored column reads it too.
+    const auto inspection = NOpt::InspectOlapProcessLambda(OlapFilterLambda);
+    for (const auto id : Columns_) {
+        const auto name = ::ToString(id);
+        if (!inspection.Columns.contains(name) && IsIn(inspection.ProjectionColumns, name)) {
+            computed.Add(id);
+        }
+    }
+    return computed;
 }
 
 TInfoUnitId TMapElement::GetColumnAccess() const {
@@ -463,7 +489,35 @@ TOpJoin::TOpJoin(TIntrusivePtr<IOperator> left, TIntrusivePtr<IOperator> right, 
     , JoinKind(std::move(kind))
     , JoinKeys(std::move(keys))
     , JoinFilters(filters)
-{}
+{
+    Y_ENSURE(JoinKind != "LeftMark", "A mark join needs its mark");
+}
+
+TOpJoin::TOpJoin(TIntrusivePtr<IOperator> left, TIntrusivePtr<IOperator> right, TPositionHandle pos,
+    TJoinIUs keys, TJoinIUs markKeys, TInfoUnitId markOutput)
+    : IBinaryOperator(EOperator::Join, pos, std::move(left), std::move(right))
+    , JoinKind("LeftMark")
+    , JoinKeys(std::move(keys))
+    , MarkKeys(std::move(markKeys))
+    , MarkOutput(markOutput)
+{
+    // A null in a mark key is unknown, never equal.
+    Y_ENSURE(!HasEqualNullsKey(MarkKeys), "Mark keys cannot use IS NOT DISTINCT FROM");
+    Y_ENSURE(!JoinKeys.Items().empty() || !MarkKeys.Items().empty(), "A mark join needs keys");
+}
+
+TIntrusivePtr<TOpJoin> TOpJoin::WithInputs(TIntrusivePtr<IOperator> left, TIntrusivePtr<IOperator> right, TJoinIUs keys) const {
+    if (IsMarkJoin()) {
+        return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, std::move(keys), MarkKeys, *MarkOutput);
+    }
+    return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, JoinKind, std::move(keys), JoinFilters);
+}
+
+TJoinIUs::TPairs TOpJoin::GetAllKeys() const {
+    auto keys = JoinKeys.Items();
+    keys.insert(keys.end(), MarkKeys.Items().begin(), MarkKeys.Items().end());
+    return keys;
+}
 
 void TOpJoin::ComputeOutputIUs() {
     Y_ENSURE(!GetLeftInput()->GetOutputIUs().HasAny(GetRightInput()->GetOutputIUs()),
@@ -474,6 +528,9 @@ void TOpJoin::ComputeOutputIUs() {
     }
     if (JoinOutputsRight(JoinKind)) {
         result.UnionWith(GetRightInput()->GetOutputIUs());
+    }
+    if (MarkOutput) {
+        result.Add(*MarkOutput);
     }
     Props.OutputIUs = std::move(result);
 }
@@ -489,6 +546,8 @@ const TUnorderedIUs& TOpJoin::GetUniqueRawInputIUs() const {
 TUnorderedIUs TOpJoin::GetUsedIUs(TPlanProps& props) {
     auto result = JoinKeys.Left();
     result.UnionWith(JoinKeys.Right());
+    result.UnionWith(MarkKeys.Left());
+    result.UnionWith(MarkKeys.Right());
     for (const auto& filter : JoinFilters) {
         filter.BindPlanProps(&props);
         result.UnionWith(filter.GetInputIUs(false, true));
@@ -1022,7 +1081,34 @@ TUnorderedIUs TOpTableEffect::GetUsedIUs(TPlanProps& props) {
     return used;
 }
 
-TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) {
+namespace {
+
+bool ReadsWriteTarget(const TOpTableEffect& effect, TPlanProps& props, const NOpt::TKqpOptimizeContext& kqpCtx,
+    const TKikimrTableDescription& target) {
+    const auto targetId = TKqpTable(effect.Table).PathId().Value();
+    for (const auto& item : IterateSubtreeWithSubplans(effect.GetInput().Get(), props)) {
+        TExprNode::TPtr table;
+        if (item.Current->Kind == EOperator::Source) {
+            table = CastOperator<TOpRead>(*item.Current).GetTable();
+        } else if (item.Current->Kind == EOperator::TableLookup) {
+            table = CastOperator<TOpTableLookup>(*item.Current).Table;
+        } else {
+            continue;
+        }
+        // A covering index can supply all input columns without a read of the main table.
+        const TKqpTable read(table);
+        if (read.PathId().Value() == targetId ||
+            kqpCtx.Tables->GetMainTableIfTableIsImplTableOfIndex(kqpCtx.Cluster, read.Path().Value()) == &target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+TExprNode::TPtr TOpTableEffect::BuildSettings(TRBOContext& rboCtx, TPlanProps& props, ui64 priority) {
+    auto& ctx = rboCtx.ExprCtx;
     TString mode;
     
     switch(EffectType) {
@@ -1050,14 +1136,24 @@ TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) 
 
     // KqlUpsertRows also represents REPLACE and predicate UPDATE. The
     // frontend's mode determines both main-table and index maintenance.
+    bool isConditionalWrite = false;
     if (Options.Settings) {
         for (const auto& setting : *Options.Settings) {
-            if (setting->Head().IsAtom("Mode")) {
+            if (setting->Head().IsAtom(TKqpUpsertRowsSettings::ModeSettingName)) {
                 Y_ENSURE(setting->ChildrenSize() == 2 && setting->Child(1)->IsAtom());
                 mode = setting->Child(1)->Content();
+            } else if (setting->Head().IsAtom({TKqpUpsertRowsSettings::IsConditionalUpdateSettingName,
+                                               TKqpDeleteRowsSettings::IsConditionalDeleteSettingName})) {
+                isConditionalWrite = true;
             }
         }
     }
+    const auto& kqpCtx = rboCtx.KqpCtx;
+    const auto& target = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TKqpTable(Table).Path());
+    // Keep an ordinary self-read buffered until its input is consumed. Predicate
+    // UPDATE/DELETE carry the same explicit exception as in the YQL optimizer.
+    const bool streamWrite = NOpt::CanEnableStreamWrite(target, kqpCtx)
+        && (isConditionalWrite || !ReadsWriteTarget(*this, props, kqpCtx, target));
 
     TString isBatch = "false";
     if (Options.IsBatch.has_value() && Options.IsBatch.value()){
@@ -1092,7 +1188,7 @@ TExprNode::TPtr TOpTableEffect::BuildSettings(TExprContext& ctx, ui64 priority) 
             .InconsistentWrite().Build("false")
             .Mode().Build(mode)
             .Priority().Build(::ToString(priority))
-            .StreamWrite().Build("false")
+            .StreamWrite().Build(streamWrite ? "true" : "false")
             .IsBatch().Build(isBatch)
             .IsIndexImplTable().Build("false")
             .DefaultColumns()

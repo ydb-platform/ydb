@@ -1,0 +1,34 @@
+--- contrib/python/simplejson/py2/simplejson/tests/test_free_threading.py	(index)
++++ contrib/python/simplejson/py2/simplejson/tests/test_free_threading.py	(working tree)
+@@ -13 +13 @@ import simplejson
+-from simplejson.tests._helpers import skip_if_speedups_missing
++from ._helpers import skip_if_speedups_missing
+--- contrib/python/simplejson/py2/simplejson/tests/test_speedups.py	(index)
++++ contrib/python/simplejson/py2/simplejson/tests/test_speedups.py	(working tree)
+@@ -8 +8 @@ from simplejson.compat import PY3, long_type, b
+-from simplejson.tests._helpers import has_speedups, skip_if_speedups_missing
++from ._helpers import has_speedups, skip_if_speedups_missing
+--- contrib/python/simplejson/py2/simplejson/tests/test_subinterpreters.py	(index)
++++ contrib/python/simplejson/py2/simplejson/tests/test_subinterpreters.py	(working tree)
+@@ -11 +11 @@ from unittest import TestCase
+-from simplejson.tests._helpers import skip_if_speedups_missing
++from ._helpers import skip_if_speedups_missing
+--- contrib/python/simplejson/py2/simplejson/_speedups.c	(index)
++++ contrib/python/simplejson/py2/simplejson/_speedups.c	(working tree)
+@@ -174,13 +174,14 @@ get_speedups_state(PyObject *module)
+      * methods) or Scanner/Encoder->module_ref (set during instance
+      * construction). Both must be non-NULL; catch any regression where an
+      * uninitialized instance leaks into the hot path. */
+-    assert(module != NULL);
+ #if PY_VERSION_HEX >= 0x030D0000
+     {
+         /* Wrapped in an inner block so `state` is declared at the top
+          * of a scope, keeping the file C89-clean under
+          * -Wdeclaration-after-statement. */
+-        void *state = PyModule_GetState(module);
++        void *state;
++        assert(module != NULL);
++        state = PyModule_GetState(module);
+         assert(state != NULL);
+         return (_speedups_state *)state;
+     }

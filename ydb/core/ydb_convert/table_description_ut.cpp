@@ -44,12 +44,262 @@ Ydb::Table::ColumnMeta NullDefaultColumn(const TString& typeText, bool notNull, 
 }
 
 Y_UNIT_TEST_SUITE(ConvertTableDescription) {
+    Y_UNIT_TEST_TWIN(DescribeTableProjectsCoolingPolicy, WithDelete) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* column = schema.AddColumns();
+        column->SetId(1);
+        column->SetName("created");
+        column->SetType("Timestamp");
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_AUTO);
+        auto* move = ttl->AddTiers();
+        move->SetApplyAfterSeconds(3600);
+        move->MutableMoveToTier()->SetTierName("archive");
+        if constexpr (WithDelete) {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(86400);
+            deletion->MutableDelete();
+        }
+        const auto original = schema.SerializeAsString();
+
+        Ydb::Table::DescribeTableResult described;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(described, splitKeyType, schema);
+        UNIT_ASSERT_VALUES_EQUAL(described.columns_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(described.has_ttl_settings(), WithDelete);
+        if constexpr (WithDelete) {
+            UNIT_ASSERT(described.ttl_settings().has_date_type_column());
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().column_name(), "created");
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(schema.SerializeAsString(), original);
+
+        // The same projection must not silently drop cooling settings from a dump.
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT_EXCEPTION(FillColumnDescription(exported, splitKeyType, schema), yexception);
+    }
+
+    Y_UNIT_TEST_TWIN(DescribeTablePreservesDeleteTtl, Legacy) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        if constexpr (Legacy) {
+            ttl->SetExpireAfterSeconds(7200);
+        } else {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(7200);
+            deletion->MutableDelete();
+        }
+        Ydb::Table::DescribeTableResult result;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(result, splitKeyType, schema);
+        UNIT_ASSERT(result.has_ttl_settings());
+        const auto& settings = result.ttl_settings().value_since_unix_epoch();
+        UNIT_ASSERT_VALUES_EQUAL(settings.column_name(), "created");
+        UNIT_ASSERT_VALUES_EQUAL(settings.expire_after_seconds(), 7200);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(settings.column_unit()),
+            static_cast<int>(Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_SECONDS));
+    }
+
+    Y_UNIT_TEST(GeneratedExpressionWireCompatibility) {
+        // Serialized by the old schema: ExprText=1, dependencies=2, Stored=3.
+        const TString wire("\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01", 12);
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription scheme;
+        UNIT_ASSERT(scheme.ParseFromString(wire));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprText(), "a + 1");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.DependencyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetDependencyColumnNames(0), "a");
+        UNIT_ASSERT(scheme.GetStored());
+        UNIT_ASSERT(!scheme.GetWritable());
+        UNIT_ASSERT(!scheme.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprTextVersion(), 1u);
+
+        NKikimrKqp::TDefaultExpression metadata;
+        UNIT_ASSERT(metadata.ParseFromString(wire));
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprText(), "a + 1");
+        UNIT_ASSERT_VALUES_EQUAL(metadata.DependenciesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetDependencies(0), "a");
+        UNIT_ASSERT(metadata.GetStored());
+        UNIT_ASSERT(!metadata.GetWritable());
+        UNIT_ASSERT(!metadata.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprTextVersion(), 1u);
+    }
+
+    Y_UNIT_TEST_TWIN(DescribeTableBuildingColumns, Finalized) {
+        NKikimrSchemeOp::TTableDescription schema;
+        const auto addColumn = [&](ui32 id, const TString& name, bool building) {
+            auto* column = schema.AddColumns();
+            column->SetId(id);
+            column->SetName(name);
+            column->SetType("Uint32");
+            column->SetIsBuildInProgress(building && !Finalized);
+            return column;
+        };
+        addColumn(1, "key", false)->SetNotNull(true);
+        auto* extra = addColumn(2, "extra", true);
+        extra->MutableDefaultFromLiteral()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        extra->MutableDefaultFromLiteral()->mutable_value()->set_uint32_value(42);
+        addColumn(3, "value", false);
+        auto* other = addColumn(4, "other", true);
+        other->MutableDefaultFromLiteral()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        other->MutableDefaultFromLiteral()->mutable_value()->set_uint32_value(73);
+        schema.AddKeyColumnIds(1);
+
+        Ydb::Table::DescribeTableResult result;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(result, splitKeyType, schema);
+
+        UNIT_ASSERT_VALUES_EQUAL(result.columns_size(), Finalized ? 4 : 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.columns(0).name(), "key");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result.columns(0).type().type_id()), static_cast<int>(Ydb::Type::UINT32));
+        const auto& value = result.columns(Finalized ? 2 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(value.name(), "value");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(value.type().optional_type().item().type_id()), static_cast<int>(Ydb::Type::UINT32));
+        if constexpr (Finalized) {
+            UNIT_ASSERT_VALUES_EQUAL(result.columns(1).name(), "extra");
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result.columns(1).from_literal().type().type_id()), static_cast<int>(Ydb::Type::UINT32));
+            UNIT_ASSERT_VALUES_EQUAL(result.columns(1).from_literal().value().uint32_value(), 42);
+            UNIT_ASSERT_VALUES_EQUAL(result.columns(3).name(), "other");
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result.columns(3).from_literal().type().type_id()), static_cast<int>(Ydb::Type::UINT32));
+            UNIT_ASSERT_VALUES_EQUAL(result.columns(3).from_literal().value().uint32_value(), 73);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(1).GetIsBuildInProgress(), !Finalized);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(3).GetIsBuildInProgress(), !Finalized);
+    }
+
     NKikimrSchemeOp::TModifyScheme BuildInternalAlter(const NKikimrKqp::TKqpAlterTableRequest& request) {
         NKikimrSchemeOp::TModifyScheme result;
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
         UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error), error);
         return result;
+    }
+
+    Y_UNIT_TEST(InternalDefaultExpressionPreservesMetadata) {
+        TActorSystemStub actorSystem;
+        NKikimrKqp::TKqpAlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& column = *request.add_alter_columns();
+        column.SetName("value");
+        column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetExprText("RandomNumber(1)");
+        expression.SetStored(true);
+        expression.SetWritable(true);
+
+        const auto scheme = BuildInternalAlter(request);
+        const auto& columns = scheme.GetAlterTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1);
+        const auto& altered = columns[0];
+        UNIT_ASSERT_VALUES_EQUAL(altered.GetName(), "value");
+        UNIT_ASSERT_C(!altered.HasType() && !altered.HasNotNull(), altered.DebugString());
+        UNIT_ASSERT(altered.HasDefaultFromExpression());
+        const auto& result = altered.GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetExprText(), "RandomNumber(1)");
+        UNIT_ASSERT(result.GetStored());
+        UNIT_ASSERT(result.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(result.DependencyColumnNamesSize(), 0);
+    }
+
+    NKikimrSchemeOp::TModifyScheme BuildPublicAlterWithChangefeed(Ydb::Table::Changefeed changefeed) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        *request.add_add_changefeeds() = std::move(changefeed);
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error), error);
+        return result;
+    }
+
+    Y_UNIT_TEST(ChangefeedTopicMaxDefaultsToMin) {
+        Ydb::Table::Changefeed changefeed;
+        auto& settings = *changefeed.mutable_topic_partitioning_settings();
+        settings.set_min_active_partitions(64);
+        settings.mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
+
+        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetTopicPartitions(), 64);
+        UNIT_ASSERT(stream.GetTopicAutoPartitioning());
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetMaxPartitionCount(), 64);
+    }
+
+    Y_UNIT_TEST(ChangefeedTopicUnsetMinMaxDefaultToFifty) {
+        Ydb::Table::Changefeed changefeed;
+        changefeed.mutable_topic_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
+
+        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetTopicPartitions(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetMaxPartitionCount(), 50);
+    }
+
+    Y_UNIT_TEST(ChangefeedTopicExplicitMaxKept) {
+        Ydb::Table::Changefeed changefeed;
+        auto& settings = *changefeed.mutable_topic_partitioning_settings();
+        settings.set_min_active_partitions(10);
+        settings.set_max_active_partitions(100);
+        settings.mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
+
+        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetTopicPartitions(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetMaxPartitionCount(), 100);
+    }
+
+    Y_UNIT_TEST(ChangefeedTopicMinActivePartitionsOverflow) {
+        // 2^32 + 64 fits the public int64 field but would silently truncate
+        // to 64 in the uint32 internal fields.
+        TActorSystemStub actorSystem;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        auto& settings = *changefeed.mutable_topic_partitioning_settings();
+        settings.set_min_active_partitions(4294967360LL);
+        settings.mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
+    }
+
+    Y_UNIT_TEST(ChangefeedTopicMaxActivePartitionsOverflow) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        auto& settings = *changefeed.mutable_topic_partitioning_settings();
+        settings.set_min_active_partitions(10);
+        settings.set_max_active_partitions(4294967296LL); // 2^32
+        settings.mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
     }
 
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {
@@ -64,6 +314,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetExprText("a + 1");
+            expression.SetExprTextVersion(2);
             expression.AddDependencies("a");
             expression.SetStored(stored);
 
@@ -74,6 +325,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_C(result.HasDefaultFromExpression(), result.DebugString());
             const auto& generated = result.GetDefaultFromExpression();
             UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "a + 1");
+            UNIT_ASSERT(generated.HasExprTextVersion());
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 2u);
             UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "a");
             UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
@@ -525,17 +778,22 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
-    Y_UNIT_TEST(ExpressionMetadataKeepsExistingWireEncoding) {
+    Y_UNIT_TEST_TWIN(ExpressionMetadataKeepsExistingWireEncoding, ExplicitVersion) {
         // DefaultKind=EXPRESSION and the original field 17 expression payload.
         const TString legacy = "\x48\x04\x8a\x01\x0c\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01";
         NKikimrKqp::TKqpColumnMetadataProto message;
         UNIT_ASSERT(message.ParseFromString(legacy));
+        if (ExplicitVersion) {
+            message.MutableDefaultFromExpression()->SetExprTextVersion(2);
+        }
         const NYql::TKikimrColumnMetadata metadata(&message);
         UNIT_ASSERT(metadata.IsDefaultFromExpression());
         NKikimrKqp::TKqpColumnMetadataProto restored;
         metadata.ToMessage(&restored);
         const auto& expression = restored.GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "a + 1");
+        UNIT_ASSERT(expression.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprTextVersion(), ExplicitVersion ? 2u : 1u);
         UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencies(0), "a");
         UNIT_ASSERT(expression.GetStored());
     }

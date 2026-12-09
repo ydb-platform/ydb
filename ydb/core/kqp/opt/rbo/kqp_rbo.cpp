@@ -1,3 +1,4 @@
+#include "explain/kqp_explain_context.h"
 #include "kqp_rbo.h"
 #include "traces/kqp_rbo_rule_trace.h"
 #include "kqp_plan_conversion_utils.h"
@@ -16,6 +17,7 @@ bool HasProperty(ui32 props, ui32 property) {
 }
 
 std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
+    TExplainContext explain;
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -23,8 +25,8 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     TVector<NJson::TJsonValue> explainJsons;
 
     for (auto & rootPtr : roots) {
-        executionJsons.push_back(rootPtr->GetExecutionJson(counter, operatorIdx, operatorIds));
-        explainJsons.push_back(rootPtr->GetExplainJson(counter, operatorIds));
+        executionJsons.push_back(rootPtr->GetExecutionJson(counter, operatorIdx, operatorIds, 0, &explain));
+        explainJsons.push_back(rootPtr->GetExplainJson(counter, operatorIds, 0, &explain));
     }
 
     if (roots.size()==1) {
@@ -233,24 +235,34 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     Y_ENSURE(numMatches < maxNumOfMatches);
 }
 
-TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
+TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx,
+                                              const TCheckpointHandler& onCheckpoint, bool restoredFromSnapshot) {
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;
     auto* trace = rboCtx.GetCompileTrace();
     auto stageIds = std::make_shared<TStageIdAllocator>();
+    Y_ENSURE(!restoredFromSnapshot || SnapshotCheckpoint, "A restored plan needs the snapshot checkpoint");
+    const size_t firstStage = restoredFromSnapshot ? *SnapshotCheckpoint : 0;
 
-    for (auto & rootPtr : roots) {
-        auto & root = *rootPtr;
-        root.PlanProps.StageGraph.SetIdAllocator(stageIds);
-        SubmitInitialPlanTrace(root, rboCtx);
+    for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+        roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
+        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
 
         if (needToLog) {
-            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << root.PlanToString(ctx);
+            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << roots[rootIndex]->PlanToString(ctx);
         }
 
         {
             TCompileTraceScope rulesTraceScope(trace, TCompileTraceLevels::Phase, "Rule-based optimization");
-            for (const auto& stage : Stages) {
+            for (size_t stageIndex = firstStage; stageIndex < Stages.size(); ++stageIndex) {
+                if (onCheckpoint && stageIndex == SnapshotCheckpoint) {
+                    if (auto replacement = onCheckpoint(rootIndex, *roots[rootIndex])) {
+                        replacement->PlanProps.StageGraph.SetIdAllocator(stageIds);
+                        roots[rootIndex] = std::move(replacement);
+                    }
+                }
+                auto& root = *roots[rootIndex];
+                const auto& stage = Stages[stageIndex];
                 TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
                 if (rboCtx.NeedToLog()) {
                     rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
@@ -270,6 +282,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
         }
 
         TCompileTraceScope finalizeTraceScope(trace, TCompileTraceLevels::Step, "Finalize new RBO operators");
+        auto& root = *roots[rootIndex];
         auto convertProps = ERuleProperties::RequireParents | ERuleProperties::RequireStatistics
             | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");

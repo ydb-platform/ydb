@@ -74,6 +74,7 @@ using NNodeWhiteboard::TTabletId;
 
 const TString NONE = "none";
 const TString BLOCK_4_2 = "block-4-2";
+const TString BLOCK_8_2 = "block-8-2";
 const TString MIRROR_3_DC = "mirror-3-dc";
 
 void RemoveUnrequestedEntries(Ydb::Monitoring::SelfCheckResult& result, const Ydb::Monitoring::SelfCheckRequest& request) {
@@ -739,6 +740,8 @@ public:
     std::unordered_map<TGroupId, const NKikimrWhiteboard::TBSGroupStateInfo*> MergedBSGroupState;
 
     THashMap<ui64, TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>> NavigateKeySet;
+    std::optional<ui64> FilterDatabaseNavigateCookie;
+    TString SchemeCacheNavigateError;
 
     struct THintOverloadedShard {
         TTabletId TabletId;
@@ -849,7 +852,7 @@ public:
             if (!FilterDatabase) {
                 ListTenants = RequestListTenants();
             } else {
-                RequestSchemeCacheNavigate(FilterDatabase);
+                FilterDatabaseNavigateCookie = RequestSchemeCacheNavigate(FilterDatabase);
             }
         }
 
@@ -1556,6 +1559,14 @@ public:
                 break;
             case TimeoutFinal:
                 Span.Event("TimeoutFinal");
+                if (IsSpecificDatabaseFilter() && SchemeCacheNavigateError.empty()) {
+                    for (auto& [cookie, response] : NavigateKeySet) {
+                        if (response.Error("Timeout")) {
+                            SetSchemeCacheNavigateError(cookie, response.GetError());
+                            break;
+                        }
+                    }
+                }
                 ReplyAndPassAway();
                 break;
         }
@@ -1756,8 +1767,16 @@ public:
         }
     }
 
+    void SetSchemeCacheNavigateError(ui64 cookie, const TString& error) {
+        SchemeCacheNavigateError = TStringBuilder()
+            << "SchemeCache could not navigate the "
+            << (FilterDatabaseNavigateCookie == cookie ? "requested database: " : "shared database: ")
+            << error;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[ev->Get()->Request->Cookie];
+        const ui64 cookie = ev->Get()->Request->Cookie;
+        TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult>& response = NavigateKeySet[cookie];
         if (!response.Set(std::move(ev))) {
             return;
         }
@@ -1811,9 +1830,12 @@ public:
                 }
             }
         } else {
+            const TString error = response.GetError();
             YDB_LOG_DEBUG("TEvNavigateKeySetResult",
-                {"error", response.GetError()});
-            if (response.GetError() == "PathErrorUnknown") {
+                {"error", error});
+            const bool specificDatabase = IsSpecificDatabaseFilter();
+            const bool requestedDatabase = FilterDatabaseNavigateCookie == cookie;
+            if (error == "PathErrorUnknown" && (!specificDatabase || requestedDatabase)) {
                 auto result = MakeHolder<TEvSelfCheckResult>();
                 result->Result.set_self_check_result(Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
                 auto* issue = result->Result.add_issue_log();
@@ -1821,6 +1843,9 @@ public:
                 issue->set_status(Ydb::Monitoring::StatusFlag::GREY);
                 issue->set_message("Database does not exist");
                 return ReplyAndPassAway(std::move(result));
+            }
+            if (specificDatabase) {
+                SetSchemeCacheNavigateError(cookie, error);
             }
         }
         RequestDone("TEvNavigateKeySetResult");
@@ -2987,7 +3012,7 @@ public:
                 if (failedDisks > 0) {
                     return {Ydb::Monitoring::StatusFlag::RED, "Group failed"};
                 }
-            } else if (ErasureSpecies == BLOCK_4_2) {
+            } else if (ErasureSpecies == BLOCK_4_2 || ErasureSpecies == BLOCK_8_2) {
                 if (failedDisks > 2) {
                     return {Ydb::Monitoring::StatusFlag::RED, "Group failed"};
                 } else if (failedDisks > 1) {
@@ -3869,6 +3894,9 @@ public:
             dbContext.ReportStatus(databaseStatus.compute().overall(), "Database has compute issues", ETags::DBState, {ETags::ComputeState});
         } else if (databaseStatus.storage().overall() != Ydb::Monitoring::StatusFlag::GREEN) {
             dbContext.ReportStatus(databaseStatus.storage().overall(), "Database has storage issues", ETags::DBState, {ETags::StorageState});
+        }
+        if (!SchemeCacheNavigateError.empty()) {
+            dbContext.ReportStatus(Ydb::Monitoring::StatusFlag::RED, SchemeCacheNavigateError, ETags::DBState);
         }
         databaseStatus.set_overall(dbContext.GetOverallStatus());
         context.UpdateMaxStatus(dbContext.GetOverallStatus());

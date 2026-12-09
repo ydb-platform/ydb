@@ -43,6 +43,9 @@ YT_DEFINE_ERROR_ENUM(
     ((TimerStoreLimitExceeded)         (3307))
     ((PartitionKeyLimitExceeded)       (3308))
     ((PersistedStateSnapshotOutdated)   (3309))
+    ((NotAFlowPipeline)                (3310))
+    ((UnsupportedFlowPipelineFormat)   (3311))
+    ((CompanionBatchTooLarge)           (3312))
 );
 
 YT_DEFINE_STRONG_TYPEDEF(TVersion, i64);

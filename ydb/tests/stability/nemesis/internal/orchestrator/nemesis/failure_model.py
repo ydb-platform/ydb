@@ -27,12 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-import yaml
-
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_target import (
     ChaosTarget,
     TargetKind,
 )
+from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +230,7 @@ class ClusterTopologyModel:
             raise FailureModelConfigError(f"cluster.yaml not found at {path!r}")
         try:
             with open(path, "r", encoding="utf-8") as f:
-                doc = yaml.safe_load(f.read())
+                doc = load_cluster_yaml(f)
         except Exception as e:
             raise FailureModelConfigError(f"cannot parse {path!r}: {e}") from e
         if not isinstance(doc, dict):

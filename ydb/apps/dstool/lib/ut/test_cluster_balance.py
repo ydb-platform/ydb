@@ -8,7 +8,7 @@ from ydb.apps.dstool.lib import dstool_cmd_cluster_balance as balance
 @pytest.fixture
 def strategy():
     args = SimpleNamespace(
-        group_ids=None, storage_pool=None, only_from_overpopulated_pdisks=False,
+        group_ids=None, storage_pool=None, pdisk_type=None, only_from_overpopulated_pdisks=False,
         max_donors_per_pdisk=0, max_replicating_pdisks=None,
         prefer_less_occupied_rack=False, with_attention_to_replication=False,
         dry_run=False, quiet=True,
@@ -44,6 +44,56 @@ def response_to(node, index=0):
     item.From.NodeId, item.From.PDiskId = 1, 1
     item.To.NodeId, item.To.PDiskId = node, 1
     return response
+
+
+@pytest.mark.parametrize('pdisk_type, expected_groups, expected_histo', [
+    (None, {101, 202, 303}, {6: 1, 5: 1, 2: 1}),
+    ('ROT', {101}, {6: 1}),
+    ('SSD', {202}, {5: 1}),
+    ('NVME', {303}, {2: 1}),
+])
+def test_pdisk_type_selection(strategy, pdisk_type, expected_groups, expected_histo):
+    info = strategy.cluster_info
+    vslots = balance.common.build_vslot_map(info.base_config)
+    for node, media_type, group_id, used_slots in (
+        (1, 'ROT', 101, 6),
+        (2, 'SSD', 202, 5),
+        (3, 'NVME', 303, 2),
+    ):
+        info.pdisk_map[node, 1].Type = balance.common.EPDiskType.Value(media_type)
+        vslots[node, 1, 1].GroupId = group_id
+        info.pdisk_usage[node, 1] = used_slots
+    strategy.groups_info.healthy_groups = {101, 202, 303}
+
+    by_type_args = SimpleNamespace(**vars(strategy.args))
+    by_type_args.pdisk_type = pdisk_type
+    by_type = balance.VSlotBalancingStrategy(by_type_args, info, strategy.groups_info)
+    by_type.calculate_extra_info()
+    candidates, _ = by_type.list_candidate_vslots()
+    assert {vslot.GroupId for vslot in candidates} == expected_groups
+    assert by_type.histo == expected_histo
+
+    by_group_ids_args = SimpleNamespace(**vars(strategy.args))
+    by_group_ids_args.group_ids = expected_groups
+    by_group_ids = balance.VSlotBalancingStrategy(by_group_ids_args, info, strategy.groups_info)
+    assert by_group_ids.list_candidate_vslots()[0] == candidates
+
+
+@pytest.mark.parametrize('pdisk_type, limit, expect_wait', [
+    (None, 2, True),
+    ('NVME', 2, False),
+    ('NVME', 1, True),
+])
+def test_replication_limit_respects_pdisk_type(strategy, pdisk_type, limit, expect_wait):
+    info = strategy.cluster_info
+    for pdisk, vslot, media_type in zip(info.base_config.PDisk, info.base_config.VSlot, ('NVME', 'NVME', 'SSD')):
+        pdisk.Type = balance.common.EPDiskType.Value(media_type)
+        vslot.Status = 'REPLICATING'
+
+    strategy.args.pdisk_type = pdisk_type
+    strategy.args.max_replicating_pdisks = limit
+    by_type = balance.VSlotBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert bool(by_type.check_waiting_conditions()) == expect_wait
 
 
 @pytest.fixture
@@ -120,6 +170,25 @@ def test_destination_capacity(strategy, monkeypatch, expected_slot_count, donors
     monkeypatch.setattr(balance.common, 'invoke_bsc_request', invoke)
     assert strategy.reassign_vslot(info.base_config.VSlot[0], False) == accepted
     assert requests == ([True, False] if accepted else [True])
+
+
+def test_space_ratio_accounts_for_donor_allocated_size(strategy):
+    info = strategy.cluster_info
+    source, other, _ = info.base_config.PDisk
+    source.PDiskMetrics.TotalSize = 100
+    source.PDiskMetrics.AvailableSize = 10
+    other.PDiskMetrics.TotalSize = 200
+    other.PDiskMetrics.AvailableSize = 70
+
+    source_vslot, other_vslot, acceptor = info.base_config.VSlot
+    for slot_id, allocated_size in ((2, 10), (3, 20)):
+        donor = acceptor.Donors.add()
+        donor.VSlotId.CopyFrom(source_vslot.VSlotId)
+        donor.VSlotId.VSlotId = slot_id
+        donor.VDiskMetrics.AllocatedSize = allocated_size
+
+    by_space = balance.SpaceRatioBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert by_space.order_candidate_vslots([source_vslot, other_vslot]) == [[other_vslot], [source_vslot]]
 
 
 @pytest.mark.parametrize('strategy_type', [balance.VSlotBalancingStrategy, balance.SpaceRatioBalancingStrategy])

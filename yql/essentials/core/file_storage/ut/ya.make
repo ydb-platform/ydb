@@ -9,6 +9,7 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/core/file_storage/impl
     library/cpp/http/server
     library/cpp/threading/future
     library/cpp/deprecated/atomic

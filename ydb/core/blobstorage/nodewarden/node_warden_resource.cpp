@@ -12,6 +12,7 @@
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
+
 using namespace NKikimr;
 using namespace NStorage;
 
@@ -114,15 +115,16 @@ void TNodeWarden::ApplyServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSe
             const bool firstInvalidEncryptionMode = !storedHasEncryptionMode && !incomingEncryptionModeIsKnown;
             const bool encryptionModeChanged = storedHasEncryptionMode && storedEncryptionMode != incomingEncryptionMode;
             if (firstInvalidEncryptionMode || encryptionModeChanged) {
-                STLOG(PRI_ERROR, BS_NODE, NW114, "ApplyServiceSet group EncryptionMode diagnostics",
-                    (Origin, origin),
-                    (GroupId, groupId),
-                    (IncomingGeneration, incomingGroup.GetGroupGeneration()),
-                    (StoredHasEncryptionMode, storedHasEncryptionMode),
-                    (StoredEncryptionModeRaw, storedEncryptionMode),
-                    (IncomingEncryptionModeRaw, incomingEncryptionMode),
-                    (StoredLifeCyclePhase, storedLifeCyclePhase),
-                    (IncomingLifeCyclePhase, incomingGroup.GetLifeCyclePhase()));
+                YDB_LOG_ERROR("ApplyServiceSet group EncryptionMode diagnostics",
+                    {"marker", "NW114"},
+                    {"origin", origin},
+                    {"groupId", groupId},
+                    {"incomingGeneration", incomingGroup.GetGroupGeneration()},
+                    {"storedHasEncryptionMode", storedHasEncryptionMode},
+                    {"storedEncryptionModeRaw", storedEncryptionMode},
+                    {"incomingEncryptionModeRaw", incomingEncryptionMode},
+                    {"storedLifeCyclePhase", storedLifeCyclePhase},
+                    {"incomingLifeCyclePhase", incomingGroup.GetLifeCyclePhase()});
                 break;
             }
         }
@@ -382,20 +384,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
 
     auto changed = [](const TStateStorageInfo& prev, const TStateStorageInfo& cur) {
 
-        auto equalGroup = [](const auto& g1, const auto& g2) {
-            auto equalRing = [](const auto& r1, const auto& r2) {
-                return r1.IsDisabled == r2.IsDisabled
-                    && r1.UseRingSpecificNodeSelection == r2.UseRingSpecificNodeSelection
-                    && r1.Replicas == r2.Replicas;
-            };
-            return g1.Rings.size() == g2.Rings.size()
-                && g1.NToSelect == g2.NToSelect
-                && g1.WriteOnly == g2.WriteOnly
-                && g1.State == g2.State
-                && std::equal(g1.Rings.begin(), g1.Rings.end(), g2.Rings.begin(), equalRing);
-        };
-        return prev.RingGroups.size() != cur.RingGroups.size()
-            || !std::equal(prev.RingGroups.begin(), prev.RingGroups.end(), cur.RingGroups.begin(), equalGroup)
+        return prev.RingGroups != cur.RingGroups
             || prev.StateStorageVersion != cur.StateStorageVersion
             || prev.ClusterStateGeneration != cur.ClusterStateGeneration
             || prev.ClusterStateGuid != cur.ClusterStateGuid

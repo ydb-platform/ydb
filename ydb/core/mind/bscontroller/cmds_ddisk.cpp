@@ -28,6 +28,7 @@ namespace NKikimr::NBsController {
             maxPoolId = Max(maxPoolId, id);
         }
         if (!storagePoolId) {
+            CheckStoragePoolName(cmd.GetName(), false);
             storagePoolId = maxPoolId + 1;
         }
 

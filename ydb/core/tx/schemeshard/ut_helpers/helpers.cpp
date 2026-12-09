@@ -1156,6 +1156,7 @@ namespace NSchemeShardUT_Private {
     GENERIC_HELPERS(BackupBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpBackupBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableBackupBackupCollection)
     GENERIC_HELPERS(BackupIncrementalBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpBackupIncrementalBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableBackupIncrementalBackupCollection)
     GENERIC_HELPERS(RestoreBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpRestoreBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableRestoreBackupCollection)
+    GENERIC_HELPERS(CreateLongIncrementalRestoreOp, NKikimrSchemeOp::EOperationType::ESchemeOpCreateLongIncrementalRestoreOp, &NKikimrSchemeOp::TModifyScheme::MutableRestoreBackupCollection)
 
     // sysview
     GENERIC_HELPERS(CreateSysView, NKikimrSchemeOp::EOperationType::ESchemeOpCreateSysView, &NKikimrSchemeOp::TModifyScheme::MutableCreateSysView)
@@ -1434,6 +1435,22 @@ namespace NSchemeShardUT_Private {
         return TestGetExport(runtime, TTestTxConfig::SchemeShard, id, dbName, expectedStatus);
     }
 
+    NKikimrExport::TListExportsResponse TestListExports(TTestActorRuntime& runtime, ui64 schemeshardId, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        AsyncSend(runtime, schemeshardId, new TEvExport::TEvListExportsRequest(dbName, pageSize, pageToken, kind));
+
+        TAutoPtr<IEventHandle> handle;
+        auto ev = runtime.GrabEdgeEvent<TEvExport::TEvListExportsResponse>(handle);
+        const auto& response = ev->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        return response;
+    }
+
+    NKikimrExport::TListExportsResponse TestListExports(TTestActorRuntime& runtime, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        return TestListExports(runtime, TTestTxConfig::SchemeShard, dbName, pageSize, pageToken, kind);
+    }
+
     TEvExport::TEvCancelExportRequest* CancelExportRequest(ui64 txId, const TString& dbName, ui64 exportId) {
         return new TEvExport::TEvCancelExportRequest(txId, dbName, exportId);
     }
@@ -1545,6 +1562,22 @@ namespace NSchemeShardUT_Private {
     NKikimrImport::TEvGetImportResponse TestGetImport(TTestActorRuntime& runtime, ui64 id, const TString& dbName,
             Ydb::StatusIds::StatusCode expectedStatus) {
         return TestGetImport(runtime, TTestTxConfig::SchemeShard, id, dbName, expectedStatus);
+    }
+
+    NKikimrImport::TListImportsResponse TestListImports(TTestActorRuntime& runtime, ui64 schemeshardId, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        AsyncSend(runtime, schemeshardId, new TEvImport::TEvListImportsRequest(dbName, pageSize, pageToken, kind));
+
+        TAutoPtr<IEventHandle> handle;
+        auto ev = runtime.GrabEdgeEvent<TEvImport::TEvListImportsResponse>(handle);
+        const auto& response = ev->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        return response;
+    }
+
+    NKikimrImport::TListImportsResponse TestListImports(TTestActorRuntime& runtime, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        return TestListImports(runtime, TTestTxConfig::SchemeShard, dbName, pageSize, pageToken, kind);
     }
 
     TEvImport::TEvCancelImportRequest* CancelImportRequest(ui64 txId, const TString& dbName, ui64 importId) {
@@ -1953,6 +1986,7 @@ namespace NSchemeShardUT_Private {
                                         (let acl '('AclByteSizeLimit (Uint64 '%lu)))
                                         (let columns '('TableColumnsLimit (Uint64 '%lu)))
                                         (let columnColumns '('ColumnTableColumnsLimit (Uint64 '%lu)))
+                                        (let tiers '('TiersLimit (Uint64 '%lu)))
                                         (let colName '('TableColumnNameLengthLimit (Uint64 '%lu)))
                                         (let keyCols '('TableKeyColumnsLimit (Uint64 '%lu)))
                                         (let indices '('TableIndicesLimit (Uint64 '%lu)))
@@ -1965,11 +1999,11 @@ namespace NSchemeShardUT_Private {
                                         (let pqPartitions '('PQPartitionsLimit (Uint64 '%lu)))
                                         (let exports '('ExportsLimit (Uint64 '%lu)))
                                         (let imports '('ImportsLimit (Uint64 '%lu)))
-                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
+                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns tiers colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
                                         (return ret)
                                     )
                                  )", domainId, limits.MaxDepth, limits.MaxPaths, limits.MaxChildrenInDir, limits.MaxAclBytesSize,
-                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
+                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTiers, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
                                limits.MaxTableIndices, limits.MaxTableCdcStreams,
                                limits.MaxShards, limits.MaxShardsInPath, limits.MaxConsistentCopyTargets,
                                limits.MaxPathElementLength, escapedStr.c_str(), limits.MaxPQPartitions,
@@ -2849,7 +2883,7 @@ namespace NSchemeShardUT_Private {
     // class TFakeDataReq {
     TFakeDataReq::TFakeDataReq(NActors::TTestActorRuntime &runtime, ui64 txId, const TString &table, const TString &query)
         : Runtime(runtime)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , TxId(txId)
         , Table(table)
         , Query(query)

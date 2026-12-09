@@ -16,6 +16,7 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_type_helpers.h>
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/langver/yql_core_langver.h>
 #include <yql/essentials/core/sql_types/yql_callable_names.h>
@@ -186,6 +187,7 @@ TIntrusivePtr<TTypeAnnotationContext> TWorkerFactory<TBase>::PrepareTypeContext(
 
     IModuleResolver::TPtr moduleResolver = factoryModuleResolver ? factoryModuleResolver->CreateMutableChild() : nullptr;
     auto typeContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
     typeContext->LangVer = LangVer_;
     typeContext->UseTypeDiffForConvertToError = true;
     typeContext->RandomProvider = CreateDefaultRandomProvider();

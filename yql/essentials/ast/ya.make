@@ -37,13 +37,22 @@ PEERDIR(
     library/cpp/yson/node
     yql/essentials/public/udf
     yql/essentials/utils
-    yql/essentials/utils/fetch
     yql/essentials/core/issue
     yql/essentials/core/sql_types
     yql/essentials/core/url_lister/interface
     yql/essentials/parser/pg_catalog
 )
 
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/qb3/ast_builder
+    statbox/qb4/udfs/enum_based
+    statbox/uv
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

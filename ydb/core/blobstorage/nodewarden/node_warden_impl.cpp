@@ -15,6 +15,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
 #include <ydb/core/blobstorage/pdisk/drivedata_serializer.h>
+#include <ydb/core/blobstorage/syncer/group_state_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompactbroker.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_operation_broker.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
@@ -105,6 +106,7 @@ TNodeWarden::TNodeWarden(const TIntrusivePtr<TNodeWardenConfig> &cfg)
     , VolatilePhantomFlagStorageBlobSizeLimitBytes(1'000'000, 1, 10'000'000)
     , EnableChecksumReadValidationOnVDisk(0, 0, 1)
     , EnableChecksumWriteValidationOnVDisk(0, 0, 1)
+    , EnableVDiskSectorPreparation(0, 0, 1)
     , EnableChunkKeeper(0, 0, 1)
     , SpaceReportPeriodSeconds(0, 0, 86400)
     , MaxCommonLogChunksHDD(NPDisk::MaxCommonLogChunks, 1, 1'000'000)
@@ -436,6 +438,11 @@ void TNodeWarden::PassAway() {
         new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest(SelfId()));
 
     NTabletPipe::CloseClient(SelfId(), PipeClientId);
+    WorkingSyncers.clear();
+    UpdateSyncerCounters();
+    if (BridgeSyncNodeCounters) {
+        BridgeSyncNodeCounters->RateLimit->Set(0);
+    }
     StopInvalidGroupProxy();
     TerminateBlobDepotS3Routers();
     TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, DsProxyNodeMonActor, {}, nullptr, 0));
@@ -502,6 +509,7 @@ void TNodeWarden::Bootstrap() {
     YDB_LOG_DEBUG_COMP(BS_NODE, "Bootstrap",
         {"marker", "NW26"});
 
+    NGroupSyncer::RegisterGroupStateBarrierControls();
     LocalNodeId = SelfId().NodeId();
     WhiteboardId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(LocalNodeId);
 
@@ -586,6 +594,7 @@ void TNodeWarden::Bootstrap() {
                 icb->VDiskControls.VolatilePhantomFlagStorageBlobSizeLimitBytes);
         TControlBoard::RegisterSharedControl(EnableChecksumReadValidationOnVDisk, icb->VDiskControls.EnableChecksumReadValidationOnVDisk);
         TControlBoard::RegisterSharedControl(EnableChecksumWriteValidationOnVDisk, icb->VDiskControls.EnableChecksumWriteValidationOnVDisk);
+        TControlBoard::RegisterSharedControl(EnableVDiskSectorPreparation, icb->VDiskControls.EnableVDiskSectorPreparation);
         TControlBoard::RegisterSharedControl(EnableChunkKeeper, icb->VDiskControls.EnableChunkKeeper);
         TControlBoard::RegisterSharedControl(SpaceReportPeriodSeconds, icb->VDiskControls.SpaceReportPeriodSeconds);
 
@@ -663,6 +672,7 @@ void TNodeWarden::Bootstrap() {
     // create bridge syncer rate quoter
     SyncRateConfigLimit = Cfg->BlobStorageConfig->GetBridgeSyncRateBytesPerSecond();
     SyncRateQuoter = std::make_shared<TReplQuoter>(SyncRateConfigLimit);
+    UpdateSyncerCounters();
 
     // start compaction broker
     actorSystem->RegisterLocalService(MakeBlobStorageCompBrokerID(), Register(
@@ -795,7 +805,12 @@ void TNodeWarden::Handle(TEvInterconnect::TEvNodesInfo::TPtr ev) {
             if (group.ProxyId) {
                 Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(group.Info, group.NodeLayoutInfo));
             }
+        } else {
+            group.NodeLayoutInfo.Reset();
         }
+    }
+    for (const auto& [groupId, _] : BridgeProxies) {
+        SendBridgeReadLayouts(groupId);
     }
 }
 
@@ -1132,12 +1147,16 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
         ApplyControllerServiceSet(record.GetServiceSet(), comprehensive);
     }
 
+    bool syncersChanged = false;
     for (const auto& item : record.GetGroupMetadata()) {
         const ui32 groupId = item.GetGroupId();
         const ui32 generation = item.GetCurrentGeneration();
         if (const auto it = Groups.find(groupId); it != Groups.end() && it->second.MaxKnownGeneration < generation) {
-            ApplyGroupInfo(groupId, generation, nullptr, false, false);
+            syncersChanged |= ApplyGroupInfo(groupId, generation, nullptr, false, false);
         }
+    }
+    if (syncersChanged) {
+        UpdateSyncerCounters();
     }
 
     if (record.HasShredRequest()) {
@@ -1531,6 +1550,7 @@ void TNodeWarden::Handle(TEvPrivate::TEvRetrySaveConfig::TPtr& ev) {
 }
 
 void TNodeWarden::Handle(TEvPrivate::TEvUpdateStats::TPtr&) {
+    ExpireS3EndpointHandoffs();
     const bool useFixedVDiskSlotSize = UseFixedVDiskSlotSize;
     if (useFixedVDiskSlotSize != UseFixedVDiskSlotSizeCached) {
         UseFixedVDiskSlotSizeCached = useFixedVDiskSlotSize;
@@ -1850,8 +1870,32 @@ static void CleanupRemovedNodeEntries(NKikimrBlobStorage::TStorageConfig& config
     }
 }
 
+// Compare declarations by value for settings whose consumers use protobuf defaults.
+// Keep presence for fields such as BridgePileId and fields forbidden on nested rings.
+static NKikimrConfig::TStateStorageConfig NormalizeStateStorageDeclaration(NKikimrConfig::TStateStorageConfig config) {
+    config.SetSSId(config.GetSSId());
+    config.SetStateStorageVersion(config.GetStateStorageVersion());
+    const auto normalizeGroup = [](auto& group) {
+        group.SetWriteOnly(group.GetWriteOnly());
+        group.SetRingGroupActorIdOffset(group.GetRingGroupActorIdOffset());
+        group.SetUseRingIndexForNodeSelection(group.GetUseRingIndexForNodeSelection());
+        for (auto& ring : *group.MutableRing()) {
+            ring.SetIsDisabled(ring.GetIsDisabled());
+            ring.SetUseSingleNodeActorId(ring.GetUseSingleNodeActorId());
+            ring.SetUseRingSpecificNodeSelection(ring.GetUseRingSpecificNodeSelection());
+        }
+    };
+    if (config.HasRing()) {
+        normalizeGroup(*config.MutableRing());
+    }
+    for (auto& group : *config.MutableRingGroups()) {
+        normalizeGroup(group);
+    }
+    return config;
+}
+
 bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig,
-        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason) {
+        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains) {
     // copy blob storage config
     if (!appConfig.HasBlobStorageConfig()) {
         *errorReason = "original config missing mandatory BlobStorageConfig section";
@@ -2124,52 +2168,61 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
     if (appConfig.HasDomainsConfig()) {
         const auto& domains = appConfig.GetDomainsConfig();
 
-        // we expect strictly one domain
-        if (domains.DomainSize() == 1) {
-            const auto& domain = domains.GetDomain(0);
-
-            auto updateConfig = [&](bool needMerge, auto *to, const auto& from, const char *entity) {
-                if (needMerge) {
-                    *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(entity, *to, from);
-                    if (!errorReason->empty()) {
-                        return false;
+        using TDomains = NKikimrConfig::TDomainsConfig;
+        using TConfig = NKikimrConfig::TStateStorageConfig;
+        const auto findShared = [](const TDomains& domains) -> const TConfig* {
+            if (domains.DomainSize() == 1) {
+                const auto& domain = domains.GetDomain(0);
+                for (const auto& ss : domains.GetStateStorage()) {
+                    if (!domain.SSIdSize() || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
+                        return &ss;
                     }
-                }
-
-                to->CopyFrom(from);
-                return true;
-            };
-
-            // find state storage setup for that domain
-            for (const auto& ss : domains.GetStateStorage()) {
-                if (domain.SSIdSize() == 0 || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
-                    const bool hadStateStorageConfig = config->HasStateStorageConfig();
-                    const bool hadStateStorageBoardConfig = config->HasStateStorageBoardConfig();
-                    const bool hadSchemeBoardConfig = config->HasSchemeBoardConfig();
-                    if (!updateConfig(hadStateStorageConfig, config->MutableStateStorageConfig(), ss, "StateStorage") ||
-                            !updateConfig(hadStateStorageBoardConfig, config->MutableStateStorageBoardConfig(), ss, "StateStorageBoard") ||
-                            !updateConfig(hadSchemeBoardConfig, config->MutableSchemeBoardConfig(), ss, "SchemeBoard")) {
-                        return false;
-                    }
-                    break;
                 }
             }
-        }
+            return nullptr;
+        };
+        const auto *shared = findShared(domains);
+        const auto *previousShared = previousDomains ? findShared(*previousDomains) : nullptr;
+        const auto update = [&](const char *name, bool hasCurrent, auto mutableConfig,
+                auto hasExplicit, auto getExplicit) {
+            const auto getDeclared = [&](const TDomains& source, const TConfig *fallback) {
+                return (source.*hasExplicit)() ? &(source.*getExplicit)() : fallback;
+            };
+            const TConfig *declared = getDeclared(domains, shared);
+            if (!declared) {
+                return true;
+            }
+            if (previousDomains && hasCurrent) {
+                const TConfig *previous = getDeclared(*previousDomains, previousShared);
+                using NProtoBuf::util::MessageDifferencer;
+                if (previous && (MessageDifferencer::Equals(*previous, *declared) ||
+                        MessageDifferencer::Equals(NormalizeStateStorageDeclaration(*previous),
+                            NormalizeStateStorageDeclaration(*declared)))) {
+                    // SelfHeal may have replaced this layout since the operator last edited it.
+                    return true;
+                }
+            }
 
-#define UPDATE_EXPLICIT_CONFIG(NAME) \
-        if (domains.HasExplicit##NAME##Config()) { \
-            if (config->Has##NAME##Config()) { \
-                *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(#NAME, config->Get##NAME##Config(), domains.GetExplicit##NAME##Config()); \
-                if (!errorReason->empty()) { \
-                    return false; \
-                } \
-            } \
-            config->Mutable##NAME##Config()->CopyFrom(domains.GetExplicit##NAME##Config()); \
-        }
+            auto *current = (config->*mutableConfig)();
+            *errorReason = hasCurrent ? NConfig::ValidateStateStorageConfig(name, *current, *declared)
+                : NConfig::ValidateStateStorageConfigLayout(name, *declared);
+            if (!errorReason->empty()) {
+                return false;
+            }
+            current->CopyFrom(*declared);
+            return true;
+        };
 
-        UPDATE_EXPLICIT_CONFIG(StateStorage)
-        UPDATE_EXPLICIT_CONFIG(StateStorageBoard)
-        UPDATE_EXPLICIT_CONFIG(SchemeBoard)
+#define UPDATE_STATE_STORAGE(NAME) \
+        update(#NAME, config->Has##NAME##Config(), \
+            &NKikimrBlobStorage::TStorageConfig::Mutable##NAME##Config, \
+            &TDomains::HasExplicit##NAME##Config, &TDomains::GetExplicit##NAME##Config)
+
+        if (!UPDATE_STATE_STORAGE(StateStorage) || !UPDATE_STATE_STORAGE(StateStorageBoard) ||
+                !UPDATE_STATE_STORAGE(SchemeBoard)) {
+            return false;
+        }
+#undef UPDATE_STATE_STORAGE
     }
 
     return true;

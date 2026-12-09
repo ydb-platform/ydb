@@ -1,18 +1,80 @@
 #include "logic.h"
 
+#include <ydb/core/formats/arrow/accessor/composite/accessor.h>
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/switch/switch_type.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
+
+#include <ydb/library/formats/arrow/arrow_helpers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NCompaction {
 
-void TSparsedMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>>& input, TMergingContext& /*mergingContext*/) {
+void TSparsedMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>>& input, TMergingContext& mergingContext) {
+    Inputs = input;
     ui32 idx = 0;
-    for (auto&& p : input) {
+    const auto outputDefault = Context.GetIndexInfo().GetColumnFeaturesVerified(Context.GetColumnId()).GetDefaultValue().GetValue();
+    for (auto&& p : Inputs) {
+        std::shared_ptr<arrow::Scalar> fill = Context.GetDefaultValue();
+        const auto& portionSchemas = mergingContext.GetPortionSchemas();
+        const bool hasPortionSchema = idx < portionSchemas.size() && portionSchemas[idx] && Context.GetSchemaInfo();
+        if (hasPortionSchema) {
+            fill = ISnapshotSchema::GetAbsentColumnFill(*portionSchemas[idx], *Context.GetSchemaInfo(), Context.GetColumnId());
+        }
+        if (!p) {
+            if (!NArrow::ScalarIdenticalNullable(fill, outputDefault)) {
+                const auto& containers = mergingContext.GetInputContainers();
+                const ui32 rows = idx < containers.size() && containers[idx] ? containers[idx]->num_rows() : 0;
+                if (rows) {
+                    p = ISnapshotSchema::BuildAbsentColumnArray(Context.GetResultField()->type(), fill, rows);
+                }
+            }
+        }
+        const auto materializeMismatched = [&](std::shared_ptr<NArrow::NAccessor::IChunkedArray>& item) {
+            const auto expand = [&](auto&& self, std::shared_ptr<NArrow::NAccessor::IChunkedArray>& current) -> void {
+                if (!current) {
+                    return;
+                }
+                using EType = NArrow::NAccessor::IChunkedArray::EType;
+                if (current->GetType() == EType::CompositeChunkedArray) {
+                    const auto composite = std::static_pointer_cast<NArrow::NAccessor::TCompositeChunkedArray>(current);
+                    auto chunks = composite->GetChunks();
+                    bool changed = false;
+                    for (auto& chunk : chunks) {
+                        const auto before = chunk;
+                        self(self, chunk);
+                        changed = changed || chunk != before;
+                    }
+                    if (changed) {
+                        if (chunks.size() == 1) {
+                            current = std::move(chunks.front());
+                        } else {
+                            current = std::make_shared<NArrow::NAccessor::TCompositeChunkedArray>(
+                                std::move(chunks), current->GetRecordsCount(), current->GetDataType());
+                        }
+                    }
+                    return;
+                }
+                if (current->GetType() == EType::SerializedChunkedArray) {
+                    current = current->GetArraySlow(0, current).GetArray();
+                    self(self, current);
+                    return;
+                }
+                if (current->GetType() == EType::SparsedArray) {
+                    const auto sparsed = std::static_pointer_cast<NArrow::NAccessor::TSparsedArray>(current);
+                    if (!NArrow::ScalarIdenticalNullable(sparsed->GetDefaultValue(), outputDefault)) {
+                        current = std::make_shared<NArrow::NAccessor::TTrivialChunkedArray>(sparsed->GetChunkedArray());
+                    }
+                }
+            };
+            expand(expand, item);
+        };
+        if (!hasPortionSchema || !NArrow::ScalarIdenticalNullable(fill, outputDefault)) {
+            materializeMismatched(p);
+        }
         Cursors.emplace_back(TSparsedChunkCursor(p, Context.GetLoader(), idx++));
     }
-    Inputs = input;
 }
 
 TColumnPortionResult TSparsedMerger::DoExecute(const TChunkMergeContext& chunkContext, TMergingContext& /*mergeContext*/) {
@@ -43,10 +105,11 @@ TColumnPortionResult TSparsedMerger::DoExecute(const TChunkMergeContext& chunkCo
     std::make_heap(heap.begin(), heap.end(), heapComparator);
     while (heap.size()) {
         std::pop_heap(heap.begin(), heap.end(), heapComparator);
-        AFL_VERIFY(heap.back()->IsValid());
-        AFL_VERIFY(heap.back()->GetGlobalResultIndexVerified() < chunkContext.GetRemapper().GetRecordsCount())(
-                                                                   "cursor", heap.back()->DebugString())("context", chunkContext.DebugString());
-        AFL_VERIFY(heap.back()->AddIndexTo(*writer));
+        YDB_LOG_VERIFY(heap.back()->IsValid());
+        YDB_LOG_VERIFY(heap.back()->GetGlobalResultIndexVerified() < chunkContext.GetRemapper().GetRecordsCount(),
+            {"cursor", heap.back()->DebugString()},
+            {"context", chunkContext.DebugString()});
+        YDB_LOG_VERIFY(heap.back()->AddIndexTo(*writer));
         if (!heap.back()->Next()) {
             YDB_LOG_TRACE("",
                 {"event", "stopped_source"},
@@ -104,7 +167,7 @@ bool TSparsedMerger::TSparsedChunkCursor::AddIndexTo(TWriter& writer) {
 
 bool TSparsedMerger::TSparsedChunkCursor::MoveToSignificant(const std::optional<ui32> sourceLowerBound) {
     if (ScanIndex < GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->length()) {
-        AFL_VERIFY(MoveToPosition(TBase::GetGlobalPosition(GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->Value(ScanIndex))));
+        YDB_LOG_VERIFY(MoveToPosition(TBase::GetGlobalPosition(GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->Value(ScanIndex))));
         if (GetGlobalResultIndexImpl().value_or(0) >= 0) {
             if (!sourceLowerBound || *sourceLowerBound <= GetGlobalPosition()) {
                 return true;
@@ -124,7 +187,7 @@ bool TSparsedMerger::TSparsedChunkCursor::MoveToSignificant(const std::optional<
                 {"cursorIdx", CursorIdx},
                 {"recordIdx", GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->Value(ScanIndex)},
                 {"lb", sourceLowerBound});
-            AFL_VERIFY(MoveToPosition(TBase::GetGlobalPosition(GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->Value(ScanIndex))));
+            YDB_LOG_VERIFY(MoveToPosition(TBase::GetGlobalPosition(GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->Value(ScanIndex))));
             if (GetGlobalResultIndexImpl().value_or(0) >= 0) {
                 if (!sourceLowerBound || *sourceLowerBound <= GetGlobalPosition()) {
                     return true;
@@ -133,7 +196,7 @@ bool TSparsedMerger::TSparsedChunkCursor::MoveToSignificant(const std::optional<
             ++ScanIndex;
         }
     }
-    AFL_VERIFY(ScanIndex == GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->length());
+    YDB_LOG_VERIFY(ScanIndex == GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->length());
     while (TBase::IsValid() && ScanIndex == GetCurrentDataChunk().GetSparsedChunk().GetUI32ColIndex()->length()) {
         Y_UNUSED(TBase::MoveToPosition(TBase::GetGlobalPosition(GetCurrentDataChunk().GetRecordsCount())));
         ScanIndex = 0;
@@ -146,8 +209,8 @@ bool TSparsedMerger::TSparsedChunkCursor::MoveToSignificant(const std::optional<
 }
 
 std::optional<i64> TSparsedMerger::TSparsedChunkCursor::GetGlobalResultIndexImpl() const {
-    AFL_VERIFY(TBase::IsValid());
-    AFL_VERIFY(RemapToGlobalResult);
+    YDB_LOG_VERIFY(TBase::IsValid());
+    YDB_LOG_VERIFY(RemapToGlobalResult);
     std::optional<i64> result = RemapToGlobalResult->RemapSourceIndex(GetGlobalPosition());
     if (!result) {
         return result;
@@ -155,7 +218,9 @@ std::optional<i64> TSparsedMerger::TSparsedChunkCursor::GetGlobalResultIndexImpl
     if (*result < 0) {
         return result;
     }
-    AFL_VERIFY(*GlobalResultOffset <= *result)("result", result)("offset", GlobalResultOffset);
+    YDB_LOG_VERIFY(*GlobalResultOffset <= *result,
+        {"result", result},
+        {"offset", GlobalResultOffset});
     return *result - *GlobalResultOffset;
 }
 
@@ -175,12 +240,12 @@ bool TSparsedMerger::TSparsedChunkCursor::InitGlobalRemapping(
             {"idx", GetCursorIdx()});
         return false;
     }
-    AFL_VERIFY(IsValid());
+    YDB_LOG_VERIFY(IsValid());
     GlobalResultOffset = globalResultOffset;
     RemapToGlobalResult = &remapToGlobalResult;
     {
         Y_UNUSED(MoveToSignificant(RemapToGlobalResult->GetMinSourceIndex()));
-        AFL_VERIFY(RemapToGlobalResult->GetMinSourceIndex() <= GetGlobalPosition());
+        YDB_LOG_VERIFY(RemapToGlobalResult->GetMinSourceIndex() <= GetGlobalPosition());
         if (!IsValid()) {
             return false;
         }

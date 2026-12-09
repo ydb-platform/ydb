@@ -12,6 +12,7 @@ TEST_SRCS(
     test_pybuild.py
     test_requirements.py
     test_res.py
+    test_pybuild_staging.py
     test_yql_prebuilt.py
     test_yql_python_udf.py
     test_ytest.py
@@ -27,10 +28,13 @@ PEERDIR(
 )
 
 DATA(
-    arcadia/devtools/frontend_build_platform/nots/constants/src/tier0-settings.yaml
+    arcadia/devtools/frontend_build_platform/nots/tier0-settings/src/settings.yaml
+    arcadia/devtools/frontend_build_platform/nots/tier0-settings/src/pnpmfile.mjs
     arcadia/build/rules/go/extended_lint.yaml
     arcadia/build/rules/go/migrations.yaml
     arcadia/build/rules/go/risky_imports.yaml
 )
+
+EXPLICIT_DATA()
 
 END()

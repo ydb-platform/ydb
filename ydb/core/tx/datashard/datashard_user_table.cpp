@@ -5,6 +5,7 @@
 #include <util/generic/algorithm.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/flat_tier_policy.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 
@@ -16,32 +17,57 @@ namespace NDataShard {
 
 namespace {
 
-void ParseHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr) {
+void MergeLocalHnswIndex(NKikimrSchemeOp::TTableDescription& schema,
+        const NKikimrSchemeOp::TTableDescription& delta) {
+    if (delta.HasLocalHnswIndex()) {
+        schema.MutableLocalHnswIndex()->CopyFrom(delta.GetLocalHnswIndex());
+    }
+    if (delta.HasHnswInitialBuildId()) {
+        if (delta.GetHnswInitialBuildId()) {
+            schema.SetHnswInitialBuildId(delta.GetHnswInitialBuildId());
+            schema.SetHnswInitialBuildDeadlineUs(delta.GetHnswInitialBuildDeadlineUs());
+        } else {
+            schema.ClearHnswInitialBuildId();
+            schema.ClearHnswInitialBuildDeadlineUs();
+        }
+    }
+}
+
+void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr) {
     table.HnswIndexes.clear();
-    for (const auto& index : descr.GetTableIndexes()) {
-        if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobalHnsw || !index.HasHnswIndexDescription()) {
-            continue;
-        }
-        const auto& description = index.GetHnswIndexDescription();
-        if (description.HasSettings() && description.GetSettings().has_settings()
-                && description.HasEmbeddingColumnId()) {
-            table.HnswIndexes.emplace(TPathId(index.GetPathOwnerId(), index.GetLocalPathId()),
-                TUserTable::THnswIndexInfo{description.GetSettings().settings(),
-                    description.GetEmbeddingColumnId(), index.GetSchemaVersion()});
-        }
+    table.HnswInitialBuildId = descr.GetHnswInitialBuildId();
+    table.HnswInitialBuildDeadline = TInstant::MicroSeconds(descr.GetHnswInitialBuildDeadlineUs());
+    if (!descr.HasLocalHnswIndex()) {
+        return;
+    }
+    const auto& index = descr.GetLocalHnswIndex();
+    if (!index.HasIndexId() || !index.HasHnswIndexDescription()) {
+        return;
+    }
+    const auto& description = index.GetHnswIndexDescription();
+    if (description.HasSettings() && description.GetSettings().has_settings()
+            && description.HasEmbeddingColumnId()) {
+        table.HnswIndexes.emplace(TPathId::FromProto(index.GetIndexId()),
+            TUserTable::THnswIndexInfo{description.GetSettings().settings(),
+                description.GetEmbeddingColumnId(), index.GetSchemaVersion()});
     }
 }
 
 } // namespace
 
-TUserTable::TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid)
+TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid)
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
 {
-    Y_PROTOBUF_SUPPRESS_NODISCARD descr.SerializeToString(&Schema);
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();
     ParseProto(descr);
+    if (descr.GetPartitionConfig().ColumnFamiliesSize()) {
+        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
+            Families.at(family.GetId()).SerializeIndexPlacement(family);
+        }
+    }
+    SetSchema(descr);
 }
 
 TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr)
@@ -85,6 +111,33 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+bool TUserTable::FinishColumnBuilding() {
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+
+    bool changed = false;
+    for (auto& column : *schema.MutableColumns()) {
+        if (column.GetIsBuildInProgress()) {
+            Columns.at(column.GetId()).IsBuildInProgress = false;
+            column.SetIsBuildInProgress(false);
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        SetSchema(schema);
+    }
+    return changed;
+}
+
+void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    MergeLocalHnswIndex(schema, description);
+    ParseLocalHnswSettings(*this, schema);
+    SetSchema(schema);
+}
+
 void TUserTable::AddIndex(const NKikimrSchemeOp::TIndexDescription& indexDesc) {
     Y_ENSURE(indexDesc.HasPathOwnerId() && indexDesc.HasLocalPathId());
     const auto addIndexPathId = TPathId(indexDesc.GetPathOwnerId(), indexDesc.GetLocalPathId());
@@ -101,7 +154,6 @@ void TUserTable::AddIndex(const NKikimrSchemeOp::TIndexDescription& indexDesc) {
     GetSchema(schema);
 
     schema.MutableTableIndexes()->Add()->CopyFrom(indexDesc);
-    ParseHnswSettings(*this, schema);
     SetSchema(schema);
 }
 
@@ -145,7 +197,6 @@ void TUserTable::DropIndex(const TPathId& indexPathId) {
     for (auto it = indexes.begin(); it != indexes.end(); ++it) {
         if (indexPathId == TPathId(it->GetPathOwnerId(), it->GetLocalPathId())) {
             indexes.erase(it);
-            ParseHnswSettings(*this, schema);
             SetSchema(schema);
             return;
         }
@@ -269,22 +320,21 @@ bool TUserTable::IsIncrementalRestore() const {
 
 void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
 {
-    // We expect schemeshard to send us full list of storage rooms
-    if (descr.GetPartitionConfig().StorageRoomsSize()) {
+    const auto& config = descr.GetPartitionConfig();
+    const bool hasFullRoomMap = config.StorageRoomsSize() != 0;
+    if (hasFullRoomMap) {
         Rooms.clear();
     }
 
-    for (const auto& roomDescr : descr.GetPartitionConfig().GetStorageRooms()) {
+    for (const auto& roomDescr : config.GetStorageRooms()) {
         TStorageRoom::TPtr room = new TStorageRoom(roomDescr);
         Rooms[room->GetId()] = room;
     }
 
-    for (const auto& family : descr.GetPartitionConfig().GetColumnFamilies()) {
-        auto it = Families.find(family.GetId());
-        if (it == Families.end()) {
-            it = Families.emplace(std::make_pair(family.GetId(), TUserFamily(family))).first;
-        } else {
-            it->second.Update(family);
+    for (const auto& family : config.GetColumnFamilies()) {
+        auto [it, inserted] = Families.try_emplace(family.GetId(), family);
+        if (!inserted) {
+            it->second.Update(family, hasFullRoomMap);
         }
     }
 
@@ -305,6 +355,9 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         column.Family = col.GetFamily();
         column.NotNull = col.GetNotNull();
         column.SetNotNullInProgress = col.GetSetNotNullInProgress();
+        if (col.HasIsBuildInProgress()) {
+            column.IsBuildInProgress = col.GetIsBuildInProgress();
+        }
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
@@ -366,7 +419,7 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         : NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
     ReplicationConfig = TReplicationConfig(descr.GetReplicationConfig());
     IncrementalBackupConfig = TIncrementalBackupConfig(descr.GetIncrementalBackupConfig());
-    ParseHnswSettings(*this, descr);
+    ParseLocalHnswSettings(*this, descr);
     if (descr.GetPartitionConfig().HasUniqueIndexKeySize()) {
         UniqueIndexKeySize = descr.GetPartitionConfig().GetUniqueIndexKeySize();
     }
@@ -447,6 +500,7 @@ void TUserTable::AlterSchema() {
         }
         columnFamily->SetColumnCache(family.ColumnCache);
         columnFamily->SetColumnCacheMode(family.ColumnCacheMode);
+        family.SerializeIndexPlacement(*columnFamily);
         columnFamily->MutableStorageConfig()->CopyFrom(family.StorageConfig);
         columnFamily->SetRoom(family.GetRoomId());
     }
@@ -465,6 +519,7 @@ void TUserTable::AlterSchema() {
         }
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
+        descr->SetIsBuildInProgress(column.IsBuildInProgress);
         if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }
@@ -529,11 +584,12 @@ void TUserTable::DoApplyCreate(
         ui32 familyId = fam.first;
         const TUserFamily& family = fam.second;
 
-        alter.AddFamily(tid, familyId, family.GetRoomId());
+        alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
         alter.SetFamilyCache(tid, familyId, family.Cache);
         alter.SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+        alter.SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
         if (appliedRooms.insert(family.GetRoomId()).second) {
             // Call SetRoom once per room
             alter.SetRoom(tid, family.GetRoomId(), family.MainChannel(), family.ExternalChannels(), family.OuterChannel());
@@ -558,6 +614,9 @@ void TUserTable::DoApplyCreate(
         alter.SetCompactionPolicy(tid, *policy);
     } else {
         alter.SetCompactionPolicy(tid, *NLocalDb::CreateDefaultUserTablePolicy());
+    }
+    if (partConfig.HasTieringPolicy()) {
+        alter.SetTieringPolicy(tid, NTable::TieringPolicyFromProto(partConfig.GetTieringPolicy()));
     }
 
     {
@@ -651,11 +710,12 @@ void TUserTable::ApplyAlter(
         const TUserFamily& family = f.second;
 
         for (ui32 tid : tids) {
-            alter.AddFamily(tid, familyId, family.GetRoomId());
+            alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
             alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
             alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
             alter.SetFamilyCache(tid, familyId, family.Cache);
             alter.SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+            alter.SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
         }
 
         if (appliedRooms.insert(family.GetRoomId()).second) {
@@ -683,24 +743,13 @@ void TUserTable::ApplyAlter(
         }
     }
 
-    for (const auto& col : delta.GetDropColumns()) {
-        ui32 colId = col.GetId();
-        const TUserTable::TUserColumn * oldCol = oldTable.Columns.FindPtr(colId);
-        Y_ENSURE(oldCol);
-        Y_ENSURE(oldCol->Name == col.GetName());
-        Y_ENSURE(!Columns.contains(colId));
-
-        for (ui32 tid : tids) {
-            alter.DropColumn(tid, colId);
-        }
-    }
-
     for (size_t i = 0; i < KeyColumnIds.size(); ++i) {
         for (ui32 tid : tids) {
             alter.AddColumnToKey(tid, KeyColumnIds[i]);
         }
     }
 
+    bool applyTieringPolicy = configDelta.HasTieringPolicy();
     if (configDelta.HasCompactionPolicy()) {
         TIntrusiveConstPtr<NLocalDb::TCompactionPolicy> oldPolicy =
                 txc.DB.GetScheme().Tables.find(LocalTid)->second.CompactionPolicy;
@@ -714,6 +763,28 @@ void TUserTable::ApplyAlter(
             newPolicy.Serialize(*config.MutableCompactionPolicy());
         } else {
             strError = TString("cannot change compaction policy: ") + strError;
+            applyTieringPolicy = false;
+        }
+    }
+
+    if (applyTieringPolicy) {
+        const auto policy = NTable::TieringPolicyFromProto(configDelta.GetTieringPolicy());
+        for (ui32 tid : tids) {
+            alter.SetTieringPolicy(tid, policy);
+        }
+        config.MutableTieringPolicy()->CopyFrom(configDelta.GetTieringPolicy());
+    }
+
+    // A column used by the old tiering policy can be dropped after updating that policy.
+    for (const auto& col : delta.GetDropColumns()) {
+        ui32 colId = col.GetId();
+        const TUserTable::TUserColumn * oldCol = oldTable.Columns.FindPtr(colId);
+        Y_ENSURE(oldCol);
+        Y_ENSURE(oldCol->Name == col.GetName());
+        Y_ENSURE(!Columns.contains(colId));
+
+        for (ui32 tid : tids) {
+            alter.DropColumn(tid, colId);
         }
     }
 
@@ -790,27 +861,12 @@ void TUserTable::ApplyAlter(
 
     schema.SetTableSchemaVersion(delta.GetTableSchemaVersion());
 
-    // Persist HNSW index descriptions with the table schema so restart and split
-    // recovery use the same graph settings. Other index types retain their
-    // existing add/drop handling.
-    for (const auto& index : delta.GetTableIndexes()) {
-        if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
-            continue;
-        }
-        auto& indexes = *schema.MutableTableIndexes();
-        auto it = FindIf(indexes, [&](const auto& existing) {
-            return existing.GetPathOwnerId() == index.GetPathOwnerId()
-                && existing.GetLocalPathId() == index.GetLocalPathId();
-        });
-        if (it != indexes.end()) {
-            it->CopyFrom(index);
-        } else {
-            indexes.Add()->CopyFrom(index);
-        }
-    }
+    // Local graphs have their own metadata; TableIndexes only describes logical
+    // child indexes maintained by this table (including CDC/change collection).
+    MergeLocalHnswIndex(schema, delta);
     // An omitted index preserves its metadata; an explicitly empty HNSW
     // description disables the graph, including after a restart.
-    ParseHnswSettings(*this, schema);
+    ParseLocalHnswSettings(*this, schema);
     SetSchema(schema);
 }
 
@@ -860,11 +916,12 @@ void TUserTable::Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const
 
         const TUserFamily& family = fam.second;
 
-        db.Alter().AddFamily(tid, familyId, family.GetRoomId());
+        db.Alter().AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         db.Alter().SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         db.Alter().SetFamilyCacheMode(tid, familyId, family.CacheMode);
         db.Alter().SetFamilyCache(tid, familyId, family.Cache);
         db.Alter().SetFamilyBlobs(tid, familyId, family.GetOuterThreshold(), family.GetExternalThreshold());
+        db.Alter().SetFamilyIndexPlacement(tid, familyId, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
     }
 }
 

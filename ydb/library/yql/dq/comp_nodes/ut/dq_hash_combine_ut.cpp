@@ -1966,7 +1966,7 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
                 [](TRuntimeNode::TList keys, TRuntimeNode::TList state) -> TRuntimeNode::TList { return {keys[0], state[0]}; });
             if (UseFlow) root = pb.FromFlow(root);
 
-            TMemoryUsageInfo memInfo("MemoryEstimationExceptionCleanup");
+            TMemoryUsageHolder memInfo("MemoryEstimationExceptionCleanup");
             THolderFactory factory(setup.Alloc.Ref(), memInfo);
             TDefaultValueBuilder builder(factory);
             NUdf::TUnboxedValue string = NUdf::TUnboxedValuePod(NUdf::TStringValue("heap-backed field in a short composite"));

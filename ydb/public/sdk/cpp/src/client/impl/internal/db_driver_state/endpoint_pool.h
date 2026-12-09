@@ -10,30 +10,26 @@
 
 #include <library/cpp/threading/future/future.h>
 
-#include <mutex>
-
 namespace NYdb::inline Dev {
+
+constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
+constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
 
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
     TPlainStatus DiscoveryStatus;
+    TDeadline::TimePoint CompletedAt = TDeadline::Clock::now();
 };
 
 using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
-using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
-
-struct TEndpointUpdateResult {
-    std::vector<std::string> Removed;
-    TPlainStatus DiscoveryStatus;
-};
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
-    ~TEndpointPool();
-    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync();
+    explicit TEndpointPool(const IInternalClient* client);
+    std::vector<std::string> Update(const Ydb::Discovery::ListEndpointsResult& result);
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
+    void InvalidateSnapshot() { LastUpdateTime_ = 0; }
     void BanEndpoint(const std::string& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
@@ -51,12 +47,8 @@ private:
                              const std::string& selfLocation,
                              const std::unordered_map<std::string, Ydb::Bridge::PileState>& pileStates) const;
     EPileState GetPileState(const Ydb::Bridge::PileState::State& state) const;
-
 private:
-    TListEndpointsResultProvider Provider_;
-    std::mutex Mutex_;
     TEndpointElectorSafe Elector_;
-    NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;
     std::atomic_uint64_t LastUpdateTime_;
     const TBalancingPolicy::TImpl BalancingPolicy_;
 

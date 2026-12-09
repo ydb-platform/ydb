@@ -161,7 +161,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     ui64 MemUsage = 0;
     ui64 MemLimit = 0;
     double NodeUsage = 0;
-    double CpuUsage = 0; // Sum of CPU usage in all pools / Number of CPUs
+    double CpuUsage = 0; // Cores used by all pools of the actor system / cores available to the node
 
     // Resource broker queue usage, reported to Hive as named resources
     struct TQueueUsageValue {
@@ -230,11 +230,11 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         // - Node* - means that this metric is about the whole node, not only about tablets.
         // - Tablets* - means that this metric includes only the resource usage reported by tablets.
         TCounterPtr NodeUsagePercent; // TotalNodeUsage reported to Hive: max{pool usage among monitored pools (System,User,IC by default), node memory usage over memory limit (if the limit is known)}.
-        TCounterPtr NodeCpuUsagePercent; // TotalNodeCpuUsage reported to Hive: overall CPU usage by all pools of the actor system divided by the number of CPUs on the machine.
+        TCounterPtr NodeCpuUsagePercent; // TotalNodeCpuUsage reported to Hive: overall CPU usage by all pools of the actor system divided by the number of cores available to the node.
         TCounterPtr NodeUserPoolUsageUs; // TotalResourceUsage.CPU in μs per second reported to Hive.
         TCounterPtr NodeUserPoolLimitUs; // User pool limit in μs per second.
         TCounterPtr NodeUsageUserPoolPercent; // Usage of user pool over ResourceMaximum.CPU, consistent with Hive's NodeUsageAvgCpuPercent.
-        TCounterPtr NodeMemUsageBytes; // TotalResourceUsage.Memory reported to Hive: overall memory usage taken from the allocator.
+        TCounterPtr NodeMemUsageBytes; // TotalResourceUsage.Memory reported to Hive: overall memory usage taken from the allocator, without the shared cache if Hive excludes it.
         TCounterPtr NodeMemLimitBytes; // Memory limit.
         TCounterPtr NodeUsageMemPercent; // MemUsage over ResourceMaximum.Memory, consistent with Hive's NodeUsageAvgMemPercent.
         TCounterPtr NodeResourceMaximumCpuUs; // ResourceMaximum reported to Hive.
@@ -451,14 +451,44 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
     }
 
-    void UpdateSettings(const NKikimrLocal::THiveSettings& settings) {
+    // Called from the TEvPing handler only, which sends the status and the tablet metrics afterwards
+    void UpdateSettings(const NKikimrLocal::THiveSettings& settings, const TActorContext& ctx) {
         // Replace the full snapshot. Apply individual settings here when added.
+        const bool previousTrackResourceBrokerUsage = HiveSettings.GetTrackResourceBrokerUsage();
         HiveSettings.CopyFrom(settings);
         if (HiveSettings.GetCountersExportMode() >= NKikimrConfig::THiveConfig::COUNTERS_EXPORT_MODE_LOCAL_PER_NODE_COUNTERS) {
             CreateNodeUsageCounters(); // the values appear with the next metrics sent to Hive
         } else {
             NodeUsageCounters.reset();
         }
+        if (previousTrackResourceBrokerUsage != HiveSettings.GetTrackResourceBrokerUsage()) {
+            if (HiveSettings.GetTrackResourceBrokerUsage()) {
+                StartQueueUsageTracking(ctx);
+            } else {
+                StopQueueUsageTracking(ctx);
+            }
+        }
+    }
+
+    void StartQueueUsageTracking(const TActorContext& ctx) {
+        YDB_LOG_INFO_CTX(ctx, "TLocalNodeRegistrar: resource broker usage tracking enabled");
+        // the next poll of the resource broker reports everything
+        LastQueueUsageResend = TInstant::Zero();
+    }
+
+    // The status and the tablet metrics are sent by the caller (TEvPing handler)
+    void StopQueueUsageTracking(const TActorContext& ctx) {
+        YDB_LOG_INFO_CTX(ctx, "TLocalNodeRegistrar: resource broker usage tracking disabled");
+        // Hive keeps reported values until they are changed: reset them. The names stay, for ResendQueueUsageZeros
+        for (auto& [tabletId, reported] : ReportedQueueUsage) {
+            for (auto& [name, value] : reported) {
+                if (value != TQueueUsageValue{}) {
+                    value = TQueueUsageValue{};
+                    ReportQueueUsage(tabletId, name, value);
+                }
+            }
+        }
+        QueueLimits.clear();
     }
 
     void CreateNodeUsageCounters() {
@@ -719,7 +749,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
         // Updates also apply while connected; an ordinary ping changes nothing.
         if (record.HasHiveSettings()) {
-            UpdateSettings(record.GetHiveSettings());
+            UpdateSettings(record.GetHiveSettings(), ctx);
         }
 
         if (!Connected) {
@@ -770,7 +800,11 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             NTabletPipe::SendData(ctx, HivePipeClient, eventSyncTablets.Release());
 
             Connected = true;
-            LastQueueUsageResend = TInstant::Zero(); // resend all queue usage with the next update
+            if (HiveSettings.GetTrackResourceBrokerUsage()) {
+                LastQueueUsageResend = TInstant::Zero(); // resend all queue usage with the next update
+            } else {
+                ResendQueueUsageZeros(); // sent by ScheduleSendTabletMetrics below
+            }
             YDB_LOG_DEBUG_CTX(ctx, "TLocalNodeRegistrar::Handle TEvLocal::TEvPing: connected to hive");
             for (const auto& tabletEntries : RetainedCutHistory) {
                 for (const auto& e : tabletEntries.second) {
@@ -1182,17 +1216,60 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         static constexpr auto REQUIRED_FIELDS = std::to_array<i32>({
             NKikimrWhiteboard::TSystemStateInfo::kNumberOfCpusFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kPoolStatsFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresUsedFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresTotalFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryUsedInAllocFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryLimitFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kSharedCacheStatsFieldNumber,
         });
         auto req = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateRequest>();
         req->Record.MutableFieldsRequired()->Assign(REQUIRED_FIELDS.begin(), REQUIRED_FIELDS.end());
         Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()), req.release());
-        Send(NResourceBroker::MakeResourceBrokerID(), new NResourceBroker::TEvResourceBroker::TEvQueueUsageRequest());
+        if (HiveSettings.GetTrackResourceBrokerUsage()) {
+            Send(NResourceBroker::MakeResourceBrokerID(), new NResourceBroker::TEvResourceBroker::TEvQueueUsageRequest());
+        }
         Schedule(UPDATE_SYSTEM_USAGE_INTERVAL, new TEvPrivate::TEvUpdateSystemUsage());
     }
 
+    // Queues the usage of a resource broker queue by an online tablet to be sent to Hive
+    bool ReportQueueUsage(const TTabletId& tabletId, const TString& name, const TQueueUsageValue& value) {
+        auto it = OnlineTablets.find(tabletId);
+        if (it == OnlineTablets.end()) {
+            return false;
+        }
+        SetNamedResource(it->second.ResourceValues, name, value.Value, value.Transferable);
+        // same bookkeeping as for TEvTabletMetrics
+        if (!TabletMetricsAckCookiesSupported) {
+            auto [legacy, inserted] = LegacyPendingTabletMetrics.emplace(tabletId, 1);
+            if (!inserted) {
+                legacy->second = 2;
+            }
+        }
+        auto uit = UpdatedTabletMetrics.find(tabletId);
+        if (uit == UpdatedTabletMetrics.end()) {
+            UpdatedTabletMetrics.emplace(tabletId, TUpdatedTabletMetrics{});
+        } else if (uit->second.InFlight) {
+            uit->second.UpdatedAfterSend = true;
+        }
+        return true;
+    }
+
+    // While the tracking is disabled, the zeros it left are resent on every connect (instead of the periodic
+    // resend): Hive acks metrics before it persists named resources (TTxProcessTabletMetrics), so a zero acked
+    // just before a Hive restart may be lost, and nothing else would ever repair it.
+    void ResendQueueUsageZeros() {
+        std::erase_if(ReportedQueueUsage, [&](const auto& item) { return !OnlineTablets.contains(item.first); });
+        for (const auto& [tabletId, reported] : ReportedQueueUsage) {
+            for (const auto& [name, value] : reported) {
+                ReportQueueUsage(tabletId, name, value);
+            }
+        }
+    }
+
     void Handle(NResourceBroker::TEvResourceBroker::TEvQueueUsageResponse::TPtr& ev, const TActorContext& ctx) {
+        if (!HiveSettings.GetTrackResourceBrokerUsage()) {
+            return; // requested before the tracking was disabled
+        }
         const auto& queues = ev->Get()->Queues;
 
         TMap<TString, ui64> queueLimits;
@@ -1224,25 +1301,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
         bool changed = false;
         auto reportChange = [&](const TTabletId& tabletId, const TString& name, const TQueueUsageValue& value) {
-            auto it = OnlineTablets.find(tabletId);
-            if (it == OnlineTablets.end()) {
-                return;
-            }
-            SetNamedResource(it->second.ResourceValues, name, value.Value, value.Transferable);
-            // same bookkeeping as for TEvTabletMetrics
-            if (!TabletMetricsAckCookiesSupported) {
-                auto [legacy, inserted] = LegacyPendingTabletMetrics.emplace(tabletId, 1);
-                if (!inserted) {
-                    legacy->second = 2;
-                }
-            }
-            auto uit = UpdatedTabletMetrics.find(tabletId);
-            if (uit == UpdatedTabletMetrics.end()) {
-                UpdatedTabletMetrics.emplace(tabletId, TUpdatedTabletMetrics{});
-            } else if (uit->second.InFlight) {
-                uit->second.UpdatedAfterSend = true;
-            }
-            changed = true;
+            changed |= ReportQueueUsage(tabletId, name, value);
         };
 
         // Tablets which went offline are forgotten, see also the (re)start of a tablet
@@ -1293,12 +1352,22 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         if (!record.GetSystemStateInfo().empty()) {
             const NKikimrWhiteboard::TSystemStateInfo& info = record.GetSystemStateInfo(0);
 
-            if (info.HasNumberOfCpus()) {
-                double cpuUsageSum = 0;
-                for (const auto& poolInfo : info.poolstats()) {
-                    cpuUsageSum += poolInfo.usage() * poolInfo.limit();
+            // NumberOfCpus is the whole machine when no cgroup CPU quota is visible, while the actor system may be
+            // configured for fewer cores (CoresTotal). The threads may also outnumber the CPUs, so take the lesser.
+            ui32 availableCores = info.GetNumberOfCpus();
+            if (info.GetCoresTotal() != 0 && (availableCores == 0 || info.GetCoresTotal() < availableCores)) {
+                availableCores = info.GetCoresTotal();
+            }
+            if (availableCores != 0) {
+                double coresUsed = 0;
+                if (info.HasCoresUsed()) {
+                    coresUsed = info.GetCoresUsed();
+                } else {
+                    for (const auto& poolInfo : info.poolstats()) {
+                        coresUsed += poolInfo.usage() * poolInfo.limit();
+                    }
                 }
-                CpuUsage = cpuUsageSum / info.GetNumberOfCpus();
+                CpuUsage = coresUsed / availableCores;
             }
 
             if (static_cast<ui32>(info.PoolStatsSize()) > AppData()->UserPoolId) {
@@ -1310,6 +1379,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             // Note: we use allocated memory because MemoryUsed(AnonRSS) has lag
             if (info.HasMemoryUsedInAlloc()) {
                 MemUsage = info.GetMemoryUsedInAlloc();
+                if (HiveSettings.GetExcludeSharedCacheFromNodeMemoryUsage()) {
+                    const ui64 sharedCache = info.GetSharedCacheStats().GetUsedBytes();
+                    MemUsage -= std::min(MemUsage, sharedCache);
+                }
             }
 
             double usage = 0;

@@ -30,6 +30,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/extensions/discovery_mutator/discovery_mutator.h>
 
 #include <util/system/file.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/providers/common/proto/static_gateways_config.pb.h>
 #include <yql/essentials/public/issue/yql_issue_utils.h>

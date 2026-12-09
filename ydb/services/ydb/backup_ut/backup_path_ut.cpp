@@ -21,6 +21,25 @@ using namespace NYdb;
 using TBackupPathTestFixture = TS3BackupTestFixture;
 using TBackupPathTestFixtureFs = TFsBackupTestFixture;
 
+class TExportPermissionsFixture : public TS3BackupTestFixture {
+public:
+    void SetExportPermissions(const TString& deniedPath) {
+        auto result = YdbSchemeClient().ModifyPermissions("/Root", NYdb::NScheme::TModifyPermissionsSettings()
+            .AddGrantPermissions(NYdb::NScheme::TPermissions("exporter@builtin", {"ydb.generic.full"}))).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = YdbSchemeClient().ModifyPermissions(deniedPath, NYdb::NScheme::TModifyPermissionsSettings()
+            .AddClearAcl().AddInterruptInheritance(true)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    NExport::TExportToS3Response ExportAsUser(const NExport::TExportToS3Settings& settings) {
+        TDriver driver(TDriverConfig(YdbConnectionString()).SetAuthToken("exporter@builtin"));
+        NExport::TExportClient client(driver);
+        return client.ExportToS3(settings).GetValueSync();
+    }
+};
+
 class TPathAliasExplicitExportFixture : public TFsBackupTestFixture {
 public:
     TPathAliasExplicitExportFixture() {
@@ -535,6 +554,7 @@ void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap, bool en
 
 template <typename TExportSettings, typename TBackupTestFixture>
 void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
+    f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(false);
     TBackupTraits<TExportSettings> traits;
     auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing/dir1");
     exportSettings
@@ -543,6 +563,7 @@ void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
         .AppendItem(typename TExportSettings::TItem{.Src = "dir2/"});
     auto res = traits.Export(f, exportSettings);
     f.WaitOpStatus(res, EStatus::BAD_REQUEST);
+    UNIT_ASSERT_STRING_CONTAINS(res.Status().GetIssues().ToString(), "Duplicate export item source path");
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
@@ -1258,7 +1279,7 @@ void EmptyDirectoryIsOkImpl(TBackupTestFixture& f, bool isOlap) {
     {
         auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing/dir1/dir2");
         exportSettings
-            .AppendItem(typename TExportSettings::TItem{.Src = "/Table2"})
+            .AppendItem(typename TExportSettings::TItem{.Src = "Table2"})
             .AppendItem(typename TExportSettings::TItem{.Src = "/Root/RecursiveFolderProcessing/dir1/dir2/dir3"});
         auto res = traits.Export(f, exportSettings);
         f.WaitOpSuccess(res);
@@ -1476,7 +1497,7 @@ void FilterByPathFailsWhenNoSchemaMappingImpl(TBackupTestFixture& f, bool /*isOl
     {
         auto exportSettings = traits.MakeExportSettingsNoPrefix(f, "/Root/RecursiveFolderProcessing/dir1");
         exportSettings
-            .AppendItem(typename TExportSettings::TItem{.Src = "/Table1", .Dst = "Prefix/t1"});
+            .AppendItem(typename TExportSettings::TItem{.Src = "Table1", .Dst = "Prefix/t1"});
         auto res = traits.Export(f, exportSettings);
         f.WaitOpSuccess(res);
 
@@ -2328,6 +2349,77 @@ void CancelWhileProcessingImpl(TBackupTestFixture& f, bool isOlap) {
 
 } // anonymous namespace
 
+Y_UNIT_TEST_SUITE_F(ExportPermissions, TExportPermissionsFixture) {
+    Y_UNIT_TEST_TWIN(OmittedTableDoesNotRequireReadPermission, HasOtherItem) {
+        auto sessionResult = YdbTableClient().CreateSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto alterResult = session.AlterTable(Table0Path, NYdb::NTable::TAlterTableSettings()
+            .BeginAlterAttributes().Add("__omit_backup", "true").EndAlterAttributes()).GetValueSync();
+        UNIT_ASSERT_C(alterResult.IsSuccess(), alterResult.GetIssues().ToString());
+        SetExportPermissions(Table0Path);
+
+        auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");
+        settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = Table0Path});
+        if (HasOtherItem) {
+            settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = "/Root/RecursiveFolderProcessing/dir1/Table1"});
+        }
+
+        const auto result = ExportAsUser(settings);
+        if (HasOtherItem) {
+            WaitOpSuccess(result);
+            UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/dir1/Table1/scheme.pb"));
+            for (const auto& [key, _] : GetS3Data()) {
+                UNIT_ASSERT_C(!key.StartsWith("/test_bucket/Prefix/Table0/"), key);
+            }
+        } else {
+            WaitOpStatus(result, EStatus::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Nothing to export");
+            ValidateS3FileList({});
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ExcludedSourceRootDoesNotRequireReadPermission, EmptyPathRegexp) {
+        SetExportPermissions(Table0Path);
+        auto settings = MakeExportSettings(Table0Path, "Prefix");
+        settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = Table0Path});
+
+        // The same selected table must still require read permission without exclusion.
+        const auto selected = ExportAsUser(settings);
+        WaitOpStatus(selected, EStatus::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(selected.Status().GetIssues().ToString(), Table0Path);
+
+        settings.AppendExcludeRegexp(EmptyPathRegexp ? "^$" : ".*");
+        const auto excluded = ExportAsUser(settings);
+        WaitOpStatus(excluded, EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(excluded.Status().GetIssues().ToString(), "Nothing to export");
+        ValidateS3FileList({});
+    }
+
+    Y_UNIT_TEST(SelectedTableRequiresReadPermission) {
+        SetExportPermissions(Table0Path);
+        auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");
+        settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = Table0Path});
+
+        const auto result = ExportAsUser(settings);
+        WaitOpStatus(result, EStatus::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), Table0Path);
+        ValidateS3FileList({});
+    }
+
+    Y_UNIT_TEST(ExpandedDirectoryRequiresReadPermission) {
+        const TString directory = "/Root/RecursiveFolderProcessing/dir1";
+        SetExportPermissions(directory);
+        auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");
+        settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = directory});
+
+        const auto result = ExportAsUser(settings);
+        WaitOpStatus(result, EStatus::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), directory);
+        ValidateS3FileList({});
+    }
+}
+
 Y_UNIT_TEST_SUITE_F(PathAliasingExplicitExport, TPathAliasExplicitExportFixture) {
     Y_UNIT_TEST(RelativeExportAndImportItemsUseAliases) {
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
@@ -2483,6 +2575,49 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         ExportWithExcludeRegexpsImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
     }
 
+    Y_UNIT_TEST_TWIN(ExportSourceRootObjectRejected, ExplicitItem) {
+        const TString sourcePath = "/Root/RecursiveFolderProcessing/Table0";
+        auto settings = MakeExportSettings(sourcePath, "Prefix");
+        if (ExplicitItem) {
+            settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = sourcePath});
+        }
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpStatus(result, EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "equals the export source_path");
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "parent directory");
+        ValidateS3FileList({});
+    }
+
+    Y_UNIT_TEST_TWIN(ExportSourceRootDirectoryWithEmptyPathFilter, ExplicitItem) {
+        const TString sourcePath = "/Root/RecursiveFolderProcessing";
+        auto settings = MakeExportSettings(sourcePath, "Prefix");
+        settings.AppendExcludeRegexp("^$");
+        if (ExplicitItem) {
+            settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = sourcePath});
+        }
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/Table0/scheme.pb"));
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/dir1/Table1/scheme.pb"));
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/dir1/dir2/Table2/scheme.pb"));
+    }
+
+    Y_UNIT_TEST_TWIN(ExportExcludedSourceRoot, ExplicitItem) {
+        const TString sourcePath = "/Root/RecursiveFolderProcessing/Table0";
+        auto settings = MakeExportSettings(sourcePath, "Prefix");
+        settings.AppendExcludeRegexp("^$");
+        if (ExplicitItem) {
+            settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = sourcePath});
+        }
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpStatus(result, EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Nothing to export");
+        ValidateS3FileList({});
+    }
+
     Y_UNIT_TEST_TWIN(ExportFilteringWithoutEncryption, IsOlap) {
         ExportFilteringWithoutEncryptionImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
     }
@@ -2540,6 +2675,56 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
 
     Y_UNIT_TEST_TWIN(ExplicitDuplicatedItems, IsOlap) {
         ExplicitDuplicatedItemsImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
+    }
+
+    Y_UNIT_TEST(EquivalentSourcePathsWithSameDestinationExportOneItem) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "./Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/Table0");
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Dst, "Prefix/Selected");
+    }
+
+    Y_UNIT_TEST(EquivalentSourcePathsWithDifferentDestinationsAreRejected) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Other"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status().GetStatus(), EStatus::BAD_REQUEST, result.Status().GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Duplicate export item source path");
+    }
+
+    Y_UNIT_TEST(ExcludedEquivalentSourcePathsStayExcluded) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendExcludeRegexp("^Table0$")
+            .AppendItem({.Src = "Table0", .Dst = "Excluded"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "OtherExcluded"})
+            .AppendItem({.Src = "dir1/Table1", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/dir1/Table1");
     }
 
     Y_UNIT_TEST_TWIN(ExportUnexistingExplicitPath, IsOlap) {

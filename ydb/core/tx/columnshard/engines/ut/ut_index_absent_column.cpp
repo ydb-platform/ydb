@@ -53,7 +53,7 @@ NOlap::ISnapshotSchema::TPtr MakeSchemaWithIndexesOnValue() {
 
     auto indexInfoOpt = TIndexInfo::BuildFromProto(1, proto, storages, cache);
     UNIT_ASSERT(indexInfoOpt);
-    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*indexInfoOpt)), TSnapshot(1, 1));
+    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*indexInfoOpt)), TSnapshot(1, 1));
 }
 
 // Portion data of rows written before `value` was added to the table: only `pk`.

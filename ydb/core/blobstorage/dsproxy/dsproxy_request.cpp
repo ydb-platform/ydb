@@ -912,7 +912,19 @@ namespace NKikimr {
     bool TBlobStorageGroupRequestActor::ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors) {
         auto processEventKind = [&](auto& record, ui32 type) {
             if (!record.HasStatus() || !record.HasVDiskID()) { // some mandatory fields are missing
-                return false;
+                ErrorReason = TStringBuilder() << "mandatory fields are missing in VDisk reply# " << SingleLineProto(record);
+                DSP_LOG_LOG_S(NLog::PRI_ERROR, "DSP11", "Query failed " << ErrorReason);
+                ReplyAndDie(NKikimrProto::ERROR);
+                return true;
+            }
+
+            // validate the reply origin before any actor-specific handler uses it to index group topology
+            const TVDiskID replyVDiskId = VDiskIDFromVDiskID(record.GetVDiskID());
+            if (replyVDiskId.GroupID != Info->GroupID || !Info->IsValidId(replyVDiskId)) {
+                ErrorReason = TStringBuilder() << "incorrect VDiskID in VDisk reply# " << replyVDiskId.ToString();
+                DSP_LOG_LOG_S(NLog::PRI_ERROR, "DSP12", "Query failed " << ErrorReason);
+                ReplyAndDie(NKikimrProto::ERROR);
+                return true;
             }
             bool setErrorAndPostpone = false;
             bool setRaceToError = false;

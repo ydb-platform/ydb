@@ -89,6 +89,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
 
         bool isOk = status == NKikimrProto::OK;
         switch (status) {
+            default:
+                // unexpected status from VDisk -- treat it as an error from this disk
             case NKikimrProto::ERROR:
             case NKikimrProto::VDISK_ERROR_STATE: {
                 const TBlobStorageGroupInfo::TGroupVDisks failed(&Info->GetTopology(), vdisk);
@@ -114,28 +116,37 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
                 }
                 break;
 
-            default:
-                Y_ABORT("unexpected queryStatus# %s", NKikimrProto::EReplyStatus_Name(status).data());
         }
 
         if (isOk) {
             TLogoBlobID lastBlobId = From;
             for (const NKikimrBlobStorage::TQueryResult& blob : record.GetResult()) {
-                Y_ABORT_UNLESS(blob.HasBlobID());
+                if (!blob.HasBlobID()) {
+                    ErrorReason = "TEvVGetResult item without BlobID";
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
                 const TLogoBlobID blobId(LogoBlobIDFromLogoBlobID(blob.GetBlobID()));
                 const TLogoBlobID fullId(blobId.FullID());
 
                 // as this is index only query, we operate only with full blob ids, not using parts
-                Y_ABORT_UNLESS(blobId == fullId);
+                if (blobId != fullId) {
+                    ErrorReason = TStringBuilder() << "TEvVGetResult item is not a full blob id# " << blobId.ToString();
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
 
                 auto it = BlobStatus.find(fullId);
                 if (it == BlobStatus.end()) {
                     it = BlobStatus.emplace(fullId, TBlobStatusTracker(fullId, Info.Get())).first;
                 }
-                it->second.UpdateFromResponseData(blob, vdisk, Info.Get());
+                if (!it->second.UpdateFromResponseData(blob, vdisk, Info.Get())) {
+                    ErrorReason = TStringBuilder() << "malformed TEvVGetResult item# " << blob.ShortDebugString();
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
 
-                Y_ABORT_UNLESS(From <= To ? lastBlobId <= fullId : lastBlobId >= fullId,
-                        "Blob IDs are out of order in TEvVGetResult");
+                if (From <= To ? lastBlobId > fullId : lastBlobId < fullId) {
+                    ErrorReason = "Blob IDs are out of order in TEvVGetResult";
+                    return ReplyAndDie(NKikimrProto::ERROR);
+                }
                 // remember last processed blob id to resume query
                 lastBlobId = fullId;
             }
@@ -299,10 +310,18 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
 
         std::unique_ptr<TEvBlobStorage::TEvRangeResult> result(new TEvBlobStorage::TEvRangeResult(status, From, To, Info->GroupID));
         result->Responses.reserve(getResult.ResponseSz);
-        Y_ABORT_UNLESS(getResult.ResponseSz == BlobsToGet.size());
+        if (getResult.ResponseSz != BlobsToGet.size()) {
+            ErrorReason = TStringBuilder() << "TEvGetResult response count mismatch, expected# " << BlobsToGet.size()
+                << " got# " << getResult.ResponseSz;
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         for (ui32 i = 0; i < getResult.ResponseSz; ++i) {
             TEvBlobStorage::TEvGetResult::TResponse &response = getResult.Responses[i];
-            Y_ABORT_UNLESS(response.Id == BlobsToGet[i].BlobId);
+            if (response.Id != BlobsToGet[i].BlobId) {
+                ErrorReason = TStringBuilder() << "TEvGetResult response id mismatch at index# " << i
+                    << " expected# " << BlobsToGet[i].BlobId.ToString() << " got# " << response.Id.ToString();
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
 
             if (getResult.Responses[i].Status == NKikimrProto::OK) {
                 result->Responses.emplace_back(response.Id, IsIndexOnly ? TString() : response.Buffer.ConvertToString(),

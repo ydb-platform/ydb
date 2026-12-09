@@ -116,7 +116,9 @@ public:
         Y_ABORT_UNLESS(record.HasStatus());
 
         // ensure response came from our VDisk
-        Y_ABORT_UNLESS(record.HasVDiskID() && VDiskIDFromVDiskID(record.GetVDiskID()).SameExceptGeneration(VDiskId));
+        if (!record.HasVDiskID() || !VDiskIDFromVDiskID(record.GetVDiskID()).SameExceptGeneration(VDiskId)) {
+            return false;
+        }
 
         // apply record according to the returned status
         switch (NKikimrProto::EReplyStatus status = record.GetStatus()) {
@@ -141,7 +143,10 @@ public:
                 break;
 
             default:
-                Y_ABORT("unexpected reply status# %s", NKikimrProto::EReplyStatus_Name(status).data());
+                // unexpected status from VDisk -- start ignoring this VDisk
+                Finished = true;
+                Erroneous = true;
+                break;
         }
 
         return true;
@@ -204,8 +209,20 @@ private:
 
         // update queue with new items
         for (const NKikimrBlobStorage::TQueryResult& item : record.GetResult()) {
+            if (!item.HasBlobID() || !item.HasIngress() || !item.HasStatus()) {
+                Finished = true;
+                Erroneous = true;
+                BlobQueue.clear();
+                return;
+            }
             TBlobQueueItem newItem(item);
-            Y_ABORT_UNLESS(newItem.Id.PartId() == 0);
+            if (newItem.Id.PartId() != 0) {
+                // index query must return full blob ids only
+                Finished = true;
+                Erroneous = true;
+                BlobQueue.clear();
+                return;
+            }
             BlobQueue.emplace_back(newItem);
         }
         if (record.ResultSize() < BlobsAtOnce && !record.GetIsRangeOverflow()) {
@@ -215,7 +232,13 @@ private:
         // and then check for strict ordering
         if (BlobQueue.size() > 1) {
             for (auto it1 = BlobQueue.begin(), it2 = std::next(it1); it2 != BlobQueue.end(); ++it1, ++it2) {
-                Y_ABORT_UNLESS(it1->Id > it2->Id, "id1# %s id2# %s", it1->Id.ToString().data(), it2->Id.ToString().data());
+                if (!(it1->Id > it2->Id)) {
+                    // blobs are not in strict descending order -- ignore this VDisk
+                    Finished = true;
+                    Erroneous = true;
+                    BlobQueue.clear();
+                    return;
+                }
             }
         }
 
@@ -414,11 +437,10 @@ private:
                     break;
 
                 case NKikimrProto::ERROR:
+                default:
+                    // ERROR and any unexpected status from VDisk count this disk as failed
                     failedSubgroupDisks += TBlobStorageGroupInfo::TSubgroupVDisks(&Info->GetTopology(), i);
                     break;
-
-                default:
-                    Y_ABORT("unexpected status# %s", NKikimrProto::EReplyStatus_Name(status).data());
             }
         }
     }

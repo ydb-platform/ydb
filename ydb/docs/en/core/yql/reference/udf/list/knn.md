@@ -469,11 +469,11 @@ LIMIT $K;
 
 {% if backend_name == "YDB" %}
 
-## Text embedding examples {#applyremoteembedder-examples}
+## Compute vectors examples {#applyremoteembedder-examples}
 
 ### Compute vector for a search phrase
 
-This query computes the vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+This query computes a vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
 
 ```yql
 SELECT Knn::ApplyRemoteEmbedder(
@@ -507,3 +507,4 @@ WHERE Status BETWEEN 200u AND 299u;
 ```
 
 {% endif %}
+

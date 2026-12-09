@@ -3906,6 +3906,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
 
         runtime.WaitFor("copy switched to TWaitCopiedPathPublication", [&] { return !progressBlocker.empty(); });
         UNIT_ASSERT_VALUES_EQUAL(completions, 1);
+        UNIT_ASSERT_VALUES_EQUAL(failedCompletions, 0);
 
         RebootTablet(runtime, shardId, runtime.AllocateEdgeActor());
 

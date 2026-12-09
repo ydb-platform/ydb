@@ -34,7 +34,10 @@ class Constants:
 
 
 def add_options(p):
-    p.add_argument('--max-replicating-pdisks', type=int, help='Limit number of maximum replicating PDisks in the cluster')
+    p.add_argument(
+        '--max-replicating-pdisks', type=int,
+        help='Wait when the number of replicating PDisks exceeds this limit. Counts only the selected --pdisk-type when set.',
+    )
     p.add_argument('--only-from-overpopulated-pdisks', action='store_true', help='Move vdisks out only from pdisks with over expected slot count')
     p.add_argument(
         '--sort-by',
@@ -231,6 +234,8 @@ class BalancingStrategy(IBalancingStrategy):
 
         if self.args.max_replicating_pdisks is not None:
             replicating_pdisks = self.cluster_info.list_replicating_pdisks()
+            if self.args.pdisk_type is not None:
+                replicating_pdisks = replicating_pdisks & self.selected_pdisks
             if len(replicating_pdisks) > self.args.max_replicating_pdisks:
                 over_replication_count = len(replicating_pdisks) - self.args.max_replicating_pdisks
                 common.print_if_not_quiet(self.args, f'Waiting for {over_replication_count} pdisks to finish replication...', sys.stdout)

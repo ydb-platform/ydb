@@ -1,21 +1,11 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/syncer/syncer_job_actor.h>
 #include <ydb/core/blobstorage/vdisk/syncer/syncer_job_task.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_private_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogformat.h>
-#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
-
-#include <util/random/random.h>
-
-#include <algorithm>
-#include <optional>
-#include <random>
-#include <unordered_set>
->>>>>>> 81a70da5ed7 (Fix FullSync blocked by group GenerationChange (#61506))
 
 using namespace NKikimr;
 
@@ -601,7 +591,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         TBlobStorageGroupInfo::TDynamicInfo dynamic(info->GroupID, info->GroupGeneration + 1);
         dynamic.ServiceIdForOrderNumber = info->GetDynamicInfo().ServiceIdForOrderNumber;
         const auto updated = MakeIntrusive<TBlobStorageGroupInfo>(info->PickTopology(), std::move(dynamic),
-            TString(), Nothing(), info->GetDeviceType());
+            info->GetStoragePoolName(), Nothing(), info->GetDeviceType(), info->GroupSizeInUnits);
         env.Runtime->Send(new IEventHandle(target, {},
             new TEvVGenerationChange(updated->GetVDiskId(1), updated)), target.NodeId());
         env.Sim(TDuration::Seconds(30));

@@ -451,7 +451,7 @@ namespace NKikimr {
         }
 
         void HandlePoison() {
-            if (CurrentEvent) {
+            if (Result) {
                 Result->Record.SetStatus(NKikimrProto::ERROR);
                 Result->Record.ClearData();
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
@@ -470,13 +470,8 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
-<<<<<<< HEAD
             hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
-            cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
-=======
-            hFunc(TEvUnorderedFullSyncRequest, Handle)
             cFunc(TEvents::TEvPoisonPill::EventType, HandlePoison)
->>>>>>> 81a70da5ed7 (Fix FullSync blocked by group GenerationChange (#61506))
             cFunc(TEvents::TEvWakeup::EventType, Run)
         )
 

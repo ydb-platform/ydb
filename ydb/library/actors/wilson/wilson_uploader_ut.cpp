@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <ydb/library/services/services.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/str.h>
@@ -20,6 +21,10 @@ namespace NWilson {
 
             NActors::TTestActorRuntimeBase runtime;
             runtime.Initialize();
+            runtime.GetLogSettings(0)->Append(
+                NKikimrServices::EServiceKikimr_MIN,
+                NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name);
             const auto uploader = runtime.Register(CreateWilsonUploader(std::move(params)));
             const auto edge = runtime.AllocateEdgeActor();
             NMonitoring::TMonService2HttpRequest request(nullptr, nullptr, nullptr, nullptr, "/wilson", nullptr);

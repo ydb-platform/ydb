@@ -8,6 +8,7 @@ SRCS(
 
 PEERDIR(
     ydb/library/actors/testlib
+    ydb/library/services
 )
 
 END()

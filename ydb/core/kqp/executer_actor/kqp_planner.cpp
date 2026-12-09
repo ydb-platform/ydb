@@ -598,7 +598,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
                 Query,
                 UserRequestContext->DatabaseId,
                 UserRequestContext->PoolId,
-                CaFactory_->ElasticMemoryPercent),
+                CaFactory_->ExtendedMemoryPercent),
             CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
@@ -624,11 +624,11 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
     taskDesc->SetDqChannelVersion(TasksGraph.GetMeta().DqChannelVersion);
 
     auto initialMemoryLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
-    const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit,
+    const auto extendedMemory = EstimateTaskExtendedMemory(*taskDesc, initialMemoryLimit,
         CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
 
     // the task starts with it and returns it when its compute actor terminates
-    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory);
+    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, extendedMemory);
 
     if (!rmResult) {
         return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
@@ -664,7 +664,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .BlockTrackingMode = BlockTrackingMode,
             .QueryQuotaManager = QueryQuotaManager,
             .InitialMemoryLimit = initialMemoryLimit,
-            .ElasticMemory = elasticMemory,
+            .ExtendedMemory = extendedMemory,
             .UserToken = UserToken,
             .Database = Database,
             .Query = Query,
@@ -678,7 +678,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             {"ctx", *UserRequestContext},
             {"taskId", taskId},
             {"message", message});
-        QueryQuotaManager->FreeTasks(1, initialMemoryLimit, elasticMemory);
+        QueryQuotaManager->FreeTasks(1, initialMemoryLimit, extendedMemory);
         return MakeActorStartFailureError(ExecuterId, message, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
     }
 

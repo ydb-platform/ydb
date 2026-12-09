@@ -190,14 +190,11 @@ public:
     }
 
     bool TryFlushRows(TBufferData& buffer) {
-        if (Uploading) {
-            return false;
-        }
-        auto it = std::find_if(Destinations.begin(), Destinations.end(), [&](const auto& entry) {
-            return &entry.second.Buffer == &buffer;
-        });
-        Y_ENSURE(it != Destinations.end());
-        return TryUpload(it->second, false /* by limit */);
+        return TryFlush(buffer, &TDestination::Buffer);
+    }
+
+    bool TryFlushKeys(TEraseBuffer& buffer) {
+        return TryFlush(buffer, &TDestination::EraseBuffer);
     }
 
     bool CanFinish() {
@@ -336,6 +333,18 @@ public:
     }
 
 private:
+    template <typename TBuffer>
+    bool TryFlush(TBuffer& buffer, TBuffer TDestination::* member) {
+        if (Uploading) {
+            return false;
+        }
+        auto it = std::find_if(Destinations.begin(), Destinations.end(), [&](const auto& entry) {
+            return &(entry.second.*member) == &buffer;
+        });
+        Y_ENSURE(it != Destinations.end());
+        return TryUpload(it->second, false /* by limit */);
+    }
+
     bool HandleResponse(EDestinationKind kind, const TActorId& sender,
         Ydb::StatusIds::StatusCode statusCode, const NYql::TIssues& issues)
     {

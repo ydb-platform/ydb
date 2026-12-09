@@ -28,9 +28,8 @@ NTable::TLead CreateLeadFrom(const TTableRange& range) {
     return lead;
 }
 
-namespace {
 bool TryAddUploadRow(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
-    TConstArrayRef<TCell> pk, TConstArrayRef<TCell> data, TConstArrayRef<TCell> originalKey = {}) {
+    TConstArrayRef<TCell> pk, TConstArrayRef<TCell> data, TConstArrayRef<TCell> originalKey) {
     // Keep an oversized row in a batch by itself.
     const auto rowBytes = TSerializedCellVec::SerializedSize(pk)
         + (data.empty() ? 0 : TSerializedCellVec::SerializedSize(data));
@@ -42,6 +41,7 @@ bool TryAddUploadRow(TBufferData& buffer, const TIndexBuildScanSettings& scanSet
     return true;
 }
 
+namespace {
 bool TryAddPosting(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
     TClusterId parent, TConstArrayRef<TCell> sourceKey, TConstArrayRef<TCell> dataColumns,
     TConstArrayRef<TCell> originalKey, bool isPostingLevel, std::optional<bool> foreign, double distance) {

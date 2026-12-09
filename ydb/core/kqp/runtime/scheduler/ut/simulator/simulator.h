@@ -130,7 +130,7 @@ public:
         } else if (cmd == "query_end") {
             const auto qid = num(1);
             if (const auto query = Queries.find(qid); query != Queries.end()) {
-                if (const auto bytes = query->second->MemoryUsage.load()) {
+                if (const ui64 bytes = query->second->MemoryUsage) {
                     GetMemory(qid).DecreaseUsage(bytes);
                 }
                 Memories.erase(qid);
@@ -185,7 +185,7 @@ public:
         } else if (cmd == "free") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Bytes");
-            const auto usage = GetQuery(qid)->MemoryUsage.load();
+            const ui64 usage = GetQuery(qid)->MemoryUsage;
             Y_ENSURE(bytes <= usage, "Cannot free " << bytes << " bytes: query holds " << usage);
             GetMemory(qid).DecreaseUsage(bytes);
             reply << "ok";

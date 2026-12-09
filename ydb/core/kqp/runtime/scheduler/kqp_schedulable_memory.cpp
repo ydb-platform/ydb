@@ -45,7 +45,7 @@ bool TryIncrease(std::atomic<ui64>& usage, ui64 bytes, ui64 limit) {
 
     // The usage may already exceed the limit, since memory can't be taken back.
     const ui64 maxUsage = limit - bytes;
-    ui64 current = usage.load();
+    ui64 current = usage;
     bool increased = false;
 
     while (!increased && current <= maxUsage) {

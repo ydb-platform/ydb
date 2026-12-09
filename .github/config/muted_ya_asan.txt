@@ -21,7 +21,6 @@ ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut py3test.sole chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.test_api_handles_are_isolated
 ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.ReadFromLocalTopicsWithAuth
-ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.RestoreScriptPhysicalGraphOnRetry+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.RestoreScriptPhysicalGraphOnRetry-ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.RestoreScriptPhysicalGraphOnRetryWithCheckpoints
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CreateStreamingQueryUnderTimeout
@@ -42,7 +41,6 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommi
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.RestartStreamingQueryWithExactlyOnceWriting-LocalTopics-ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithDeferredComitPublicationCreation+LocalTopics
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithDeferredComitPublicationCreation-LocalTopics
-ydb/core/kqp/ut/join KqpJoinOrder.Chain65Nodes
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.CompactionAndActualizationKeepFill
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
 ydb/core/kqp/ut/olap KqpOlapTiering.EvictionIncreaseDuration
@@ -78,7 +76,6 @@ ydb/core/persqueue/ut TPartitionTests.ReplicationDataRewindsConsumerOffsetsAndCl
 ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
-ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/columnshard/ut_rw unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_database_freeze DataShardDatabaseFreeze.FinalResolvedWaitsForSplitTopicPartitions
@@ -87,38 +84,6 @@ ydb/core/tx/replication/service/ut_worker Worker.WriterRestartAfterAppliedReplay
 ydb/core/tx/schemeshard/ut_shred_reboots ShredReboots.SimpleShredTest
 ydb/core/tx/schemeshard/ut_shred_reboots unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_stats TStoragePoolsStatsPersistence.DatabaseUsageAfterRestartDuringMoveWithShardIdxStats
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildLastKeyAckTests.RebootAfterFirstInProgressResumesScanLocalKMeans
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildLastKeyAckTests.RebootAfterFirstInProgressResumesScanPrefixed
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.BaseCase[PipeResetsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.BaseCase[PipeResetsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.BaseCase[TabletRebootsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.BaseCase[TabletRebootsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[PipeResetsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[PipeResetsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[PipeResetsBucket2]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[PipeResetsBucket3]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[TabletRebootsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[TabletRebootsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[TabletRebootsBucket2]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Overlap[TabletRebootsBucket3]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[PipeResetsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[PipeResetsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[PipeResetsBucket2]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[PipeResetsBucket3]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket2]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket3]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket4]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket5]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket6]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.PrefixedOverlap[TabletRebootsBucket7]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[PipeResetsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[PipeResetsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[TabletRebootsBucket0]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[TabletRebootsBucket1]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[TabletRebootsBucket2]
-ydb/core/tx/schemeshard/ut_vector_index_build_reboots VectorIndexBuildTestReboots.Prefixed[TabletRebootsBucket3]
 ydb/core/viewer/ut Viewer.ClusterBridgePileQueryMatrix
 ydb/core/viewer/ut Viewer.PutRecordViewer
 ydb/core/viewer/ut unittest.[*/*] chunk
@@ -143,7 +108,6 @@ ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fu
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId.test_compact_json_row_id_across_rolls[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]
@@ -163,46 +127,6 @@ ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedClust
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads py3test.[test_statistics.py */*] chunk
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/workloads test_statistics.py.TestAnalyzeRollingUpdate.test[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/datashard/vector_index/large test_vector_index.py.TestVectorIndex.test_vector_index
-ydb/tests/datashard/vector_index/large test_vector_index_large_levels_and_clusters.py.TestVectorIndexLargeLevelsAndClusters.test_vector_index_large_levels_and_clusters
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_all_types-pk_types11-all_types11-index11-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_all_types-pk_types17-all_types17-index17-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_all_types_float-pk_types5-all_types5-index5-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_0-pk_types10-all_types10-index10-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_0-pk_types16-all_types16-index16-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_0_float-pk_types4-all_types4-index4-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_1-pk_types15-all_types15-index15-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_1-pk_types9-all_types9-index9-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_1_float-pk_types3-all_types3-index3-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_2-pk_types14-all_types14-index14-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_2-pk_types8-all_types8-index8-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_2_float-pk_types2-all_types2-index2-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_3-pk_types13-all_types13-index13-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_3-pk_types7-all_types7-index7-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_3_float-pk_types1-all_types1-index1-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_4-pk_types12-all_types12-index12-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_4-pk_types6-all_types6-index6-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index[table_index_4_float-pk_types0-all_types0-index0-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_all_types-pk_types11-all_types11-index11-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_all_types-pk_types17-all_types17-index17-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_all_types_float-pk_types5-all_types5-index5-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_0-pk_types10-all_types10-index10-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_0-pk_types16-all_types16-index16-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_0_float-pk_types4-all_types4-index4-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_1-pk_types15-all_types15-index15-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_1-pk_types9-all_types9-index9-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_1_float-pk_types3-all_types3-index3-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_2-pk_types14-all_types14-index14-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_2-pk_types8-all_types8-index8-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_2_float-pk_types2-all_types2-index2-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_3-pk_types13-all_types13-index13-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_3-pk_types7-all_types7-index7-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_3_float-pk_types1-all_types1-index1-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_4-pk_types12-all_types12-index12-Int8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_4-pk_types6-all_types6-index6-Uint8]
-ydb/tests/datashard/vector_index/medium test_vector_index.py.TestVectorIndex.test_vector_index_prefix[table_index_4_float-pk_types0-all_types0-index0-Float]
-ydb/tests/datashard/vector_index/medium test_vector_index_negative.py.TestVectorIndexNegative.test_vector_index_negative
 ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part12 test.py.test[action-eval_for_over_subquery-default.txt]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/api test_public_api.py.TestCRUDOperations.test_when_result_set_is_large_then_issue_occure

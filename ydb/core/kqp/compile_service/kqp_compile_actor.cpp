@@ -51,6 +51,10 @@ bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKq
         return false;
     }
 
+    if (queryId.Settings().IsStreamingQuery && config.GetEnableFallbackOnStreamingQueries()) {
+        return false;
+    }
+
     const double ratio = config.GetNewRBORolloutRatio();
     if (ratio >= 1.0) {
         return true;

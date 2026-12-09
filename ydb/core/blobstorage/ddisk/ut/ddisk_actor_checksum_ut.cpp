@@ -2050,7 +2050,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                     if (checksumMode != 0 && i != 1) {
                         expected = supplied[i] ^ (checksumMode == 2 ? 0x123456789abcdef0ull : 0);
                     }
-                    UNIT_ASSERT_VALUES_EQUAL(locations[i].ChecksumOrData, expected ^ header->PersistentBufferUniqueId);
+                    UNIT_ASSERT_VALUES_EQUAL(locations[i].Checksum, expected ^ header->PersistentBufferUniqueId);
                 }
                 UNIT_ASSERT_VALUES_EQUAL(bytes[2 * BlockSize], '\0');
                 const ui64 storedHeaderChecksum = header->Checksum;

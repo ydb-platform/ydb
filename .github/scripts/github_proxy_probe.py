@@ -28,20 +28,20 @@ class Result:
 
 def pack_size(directory):
     pack_dir = directory / ".git/objects/pack"
-    sizes = [0]
+    largest = 0
     for pattern in ("tmp_pack_*", "pack-*.pack"):
         for path in pack_dir.glob(pattern):
             try:
-                sizes.append(path.stat().st_size)
+                largest = max(largest, path.stat().st_size)
             except FileNotFoundError:
                 pass  # Git may rename or remove the temporary pack while we sample.
-    return max(sizes)
+    return largest
 
 
 def receive_finished(progress):
     # "Receiving objects: 100%" can precede the pack checksum. Git starts
     # resolving deltas only after reading and verifying it.
-    # Read a tail without moving the child's write offset or logging Git output.
+    # pread doesn't move the child's write offset.
     size = os.fstat(progress.fileno()).st_size
     offset = max(0, size - 65536)
     tail = os.pread(progress.fileno(), size - offset, offset)
@@ -75,9 +75,9 @@ def probe(config):
                     peak, last_growth = size, now
                     if sample_start is None:
                         sample_start, baseline = now, peak
-                if status is not None and status != 0:
-                    return Result(peak, receive_speed() or 0, f"git error ({status})", failed=True)
-                if status == 0:
+                if status is not None:
+                    if status:
+                        return Result(peak, receive_speed() or 0, f"git error ({status})", failed=True)
                     return Result(peak, receive_speed(), "clone completed")
                 if sample_start is None:
                     if now - started >= START_TIMEOUT:
@@ -92,7 +92,6 @@ def probe(config):
                 time.sleep(0.25)
         finally:
             if clone.returncode is None:
-                # Stop the sample and any Git helpers, without treating it as a Git error.
                 try:
                     os.killpg(clone.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -113,25 +112,26 @@ def main(export_fetch_url):
     rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
     direct = probe([])
     report("GitHub", direct)
-    proxy_probed = direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS)
-    proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else Result(0, None, "skipped")
+    proxy = Result(0, None, "skipped")
+    use_proxy = False
+    if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
+        proxy = probe(["-c", f"{rewrite}=https://github.com/"])
+        # A completed but unmeasured proxy is usable only if the direct route failed.
+        use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
     report("proxy", proxy)
-    # A completed but unmeasured proxy is evidence of availability, not of better speed.
-    use_proxy = proxy_probed and not proxy.failed and (
-        direct.failed or (proxy.bps is not None and proxy.bps > direct.bps)
-    )
     print(f"use_proxy={str(use_proxy).lower()}")
     with open(os.environ["GITHUB_ENV"], "a") as env:
         print("GH_PROXY_MEASURED=1", file=env)
         print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
         print(f"GH_PROXY_DIRECT_MBPS={(direct.bps or 0) / 1e6:.2f}", file=env)
         print(f"GH_PROXY_PROXY_MBPS={(proxy.bps or 0) / 1e6:.2f}", file=env)
-        if use_proxy:
-            print("GIT_CONFIG_COUNT=1", file=env)
-            print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)
-            print("GIT_CONFIG_VALUE_0=https://github.com/", file=env)
-            if export_fetch_url:
-                print(f"GH_FETCH_PROXY_URL={proxy_url}", file=env)
+        if not use_proxy:
+            return
+        print("GIT_CONFIG_COUNT=1", file=env)
+        print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)
+        print("GIT_CONFIG_VALUE_0=https://github.com/", file=env)
+        if export_fetch_url:
+            print(f"GH_FETCH_PROXY_URL={proxy_url}", file=env)
 
 
 if __name__ == "__main__":

@@ -997,7 +997,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         RunSimpleSnapshotsTest(4, HasTable, true);
     }
 
-    Y_UNIT_TEST(SnapshotsLockingNetworkPartition) {
+    Y_UNIT_TEST(SnapshotsLockingNetworkPartitionSkipsIncompleteRounds) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);
         appConfig.MutableLongTxServiceConfig()->SetInsideDataCenterExchangeFanOut(3);
@@ -1104,13 +1104,12 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         SimulateSleep(runtime, TDuration::Seconds(5));
 
         UNIT_ASSERT(dropCounter > 1);
-        for (size_t i = 0; i < nodeCount / 2; ++i) {
-            UNIT_ASSERT(runtime.GetAppData(i).SnapshotRegistryHolder->Get()->HasSnapshot(table, snapshot2)
-                    == runtime.GetAppData(0).SnapshotRegistryHolder->Get()->HasSnapshot(table, snapshot2));
-        }
-        for (size_t i = nodeCount / 2; i < nodeCount; ++i) {
-            UNIT_ASSERT(runtime.GetAppData(i).SnapshotRegistryHolder->Get()->HasSnapshot(table, snapshot2)
-                    != runtime.GetAppData(0).SnapshotRegistryHolder->Get()->HasSnapshot(table, snapshot2));
+        // Incomplete rounds are discarded, so no other node learns snapshot2 during the partition.
+        for (size_t i = 0; i < nodeCount; ++i) {
+            const bool expected = i == indexByNodeId.at(rootNode);
+            UNIT_ASSERT_VALUES_EQUAL(
+                runtime.GetAppData(i).SnapshotRegistryHolder->Get()->HasSnapshot(table, snapshot2),
+                expected);
         }
     }
 

@@ -1229,6 +1229,21 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     Migrate(config);
     TConfig localConfig = TabletConfig;
 
+    // Save the immediate source's settings before replacing them with local ones.
+    // Rebuild this message to discard stale values and any source's own restoration metadata.
+    auto* afterReplication = config.MutableAfterReplicationConfig();
+    afterReplication->Clear();
+    const auto& sourceStrategy = sourceConfig.GetPartitionStrategy();
+    if (sourceStrategy.HasMinPartitionCount()) {
+        afterReplication->SetMinPartitionCount(sourceStrategy.GetMinPartitionCount());
+    }
+    if (sourceStrategy.HasMaxPartitionCount()) {
+        afterReplication->SetMaxPartitionCount(sourceStrategy.GetMaxPartitionCount());
+    }
+    if (sourceConfig.GetPartitionConfig().HasMirrorFrom()) {
+        afterReplication->MutableMirrorFrom()->CopyFrom(sourceConfig.GetPartitionConfig().GetMirrorFrom());
+    }
+
     // SwapFields also preserves absence of optional fields in the destination config.
     const auto preserveLocalFields = [](auto& target, auto& local, std::initializer_list<int> fieldNumbers) {
         std::vector<const google::protobuf::FieldDescriptor*> fields;

@@ -89,6 +89,7 @@ struct TBalancerUpdate {
     absl::flat_hash_map<TString, bool> ReplicateOffsets;
     absl::flat_hash_map<ui32, NKikimrPQ::ETopicPartitionStatus> PartitionStatuses;
     TMaybe<ui64> ReplicatedConfigVersion;
+    TMaybe<NKikimrPQ::TPQTabletConfig::TAfterReplicationConfig> AfterReplicationConfig;
 };
 
 inline ui32 NextBalancerVersion() {
@@ -159,6 +160,9 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
     }
     if (params.ReplicatedConfigVersion) {
         record.MutableTabletConfig()->SetReplicatedConfigVersion(*params.ReplicatedConfigVersion);
+    }
+    if (params.AfterReplicationConfig) {
+        record.MutableTabletConfig()->MutableAfterReplicationConfig()->CopyFrom(*params.AfterReplicationConfig);
     }
     if (params.MirrorFrom) {
         record.MutableTabletConfig()->MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(*params.MirrorFrom);

@@ -130,6 +130,33 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
         } else if (owned) {
             partition.ClearMirrorFrom();
+            if ((DesiredState == TReplication::EState::Done || DesiredState == TReplication::EState::Removing)
+                && config.HasAfterReplicationConfig()) {
+                const auto& after = config.GetAfterReplicationConfig();
+                if (after.HasMirrorFrom()) {
+                    partition.MutableMirrorFrom()->CopyFrom(after.GetMirrorFrom());
+                }
+                if (updated.HasPartitionStrategy() || after.HasMinPartitionCount() || after.HasMaxPartitionCount()) {
+                    auto* strategy = updated.MutablePartitionStrategy();
+                    if (!strategy->HasPartitionStrategyType()) {
+                        strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+                    }
+                    if (after.HasMinPartitionCount()) {
+                        strategy->SetMinPartitionCount(after.GetMinPartitionCount());
+                    } else {
+                        strategy->ClearMinPartitionCount();
+                    }
+                    if (after.HasMaxPartitionCount()) {
+                        strategy->SetMaxPartitionCount(after.GetMaxPartitionCount());
+                    } else {
+                        strategy->ClearMaxPartitionCount();
+                    }
+                }
+                updated.ClearAfterReplicationConfig();
+                updated.ClearReplicatedConfigVersion();
+                // Later cleanup of this replication must not detach the restored mirror.
+                updated.ClearReplicationSourceConsumer();
+            }
             if (DesiredState == TReplication::EState::Removing) {
                 updated.ClearReplicationSourceConsumer();
             }

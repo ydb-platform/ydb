@@ -207,7 +207,16 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         const auto& draft = Drafts[stage];
         const auto& meta = draft.Info->Meta;
         const auto& physical = physicalStage(stage);
-        const bool hardConstraint = physical.GetIsSinglePartition() || physical.GetIsEffectsStage() || meta.IsCsWriteAffinitySink();
+        const bool gathers = std::ranges::any_of(physical.GetInputs(), [](const auto& edge) {
+            if (edge.HasDqSourceStreamLookup()) {
+                const auto mode = edge.GetDqSourceStreamLookup().GetShuffleMode();
+                return mode == NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_DEFAULT ||
+                    mode == NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_OFF;
+            }
+            return edge.HasUnionAll() || edge.HasMerge();
+        });
+        const bool hardConstraint = draft.Type == FIXED || gathers || physical.GetIsSinglePartition() ||
+            physical.GetIsEffectsStage() || meta.IsCsWriteAffinitySink();
         if (!hardConstraint && physical.SourcesSize() == 1 && physical.GetSources(0).HasExternalSource()) {
             externalCapacity[stage] = physical.GetSources(0).GetExternalSource().GetPartitionedTaskParams().size();
         }
@@ -424,6 +433,54 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                     // be redirected into a table layout safely.
                     setShuffle(current, edge, target);
                 }
+            }
+        }
+    }
+
+    // A generic shuffle can replace a map that the compiler treated as ColumnShard
+    // partitioned. Carry the new hash forward through retained maps, and align
+    // sibling shuffles even at stages with just one map input.
+    std::vector<std::optional<TShuffle::HashKindCase>> changedHashes(stageCount);
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        const auto& meta = Drafts[stage].Info->Meta;
+        if (columnReads[stage] || meta.IsCsWriteAffinitySink()) {
+            continue;
+        }
+
+        auto& changedHash = changedHashes[stage];
+        const auto inheritHash = [&](std::optional<TShuffle::HashKindCase> hash) {
+            if (hash) {
+                Y_ENSURE(!changedHash || changedHash == hash,
+                    "Incompatible map hash functions at stage " << Drafts[stage].Info->Id.StageId);
+                changedHash = hash;
+            }
+        };
+        const auto& inputs = physicalStage(stage).GetInputs();
+        for (const auto& edge : inputs) {
+            const auto source = producer(stage, edge);
+            if (mapInput(stage, edge) || isLookupMap(edge)) {
+                inheritHash(changedHashes[source]);
+                continue;
+            }
+            const auto it = meta.RepartitionedInputs.find(edge.GetInputIndex());
+            const auto sourceCount = targets[source] ? targets[source]->Count : Drafts[source].Tasks.size();
+            if (it != meta.RepartitionedInputs.end() && sourceCount) {
+                const auto hash = it->second.GetHashShuffle().GetHashKindCase();
+                if (hash == TShuffle::kHashV1 || hash == TShuffle::kHashV2) {
+                    inheritHash(hash);
+                }
+            }
+        }
+        if (!changedHash) {
+            continue;
+        }
+        Y_ENSURE(!targets[stage] || targets[stage]->Hash == *changedHash,
+            "Incompatible resolved partitioning at stage " << Drafts[stage].Info->Id.StageId);
+        for (const auto& edge : inputs) {
+            const auto it = meta.RepartitionedInputs.find(edge.GetInputIndex());
+            const auto& effective = it == meta.RepartitionedInputs.end() ? edge : it->second;
+            if (effective.HasHashShuffle() && effective.GetHashShuffle().GetHashKindCase() != *changedHash) {
+                setShuffle(stage, effective, TTarget{.Hash = *changedHash});
             }
         }
     }

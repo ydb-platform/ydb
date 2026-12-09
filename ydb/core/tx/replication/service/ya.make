@@ -1,11 +1,6 @@
 LIBRARY()
 
 PEERDIR(
-<<<<<<< HEAD
-    contrib/libs/rapidjson
-=======
-    contrib/libs/zstd
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
     library/cpp/json
     library/cpp/string_utils/base64
     ydb/core/base

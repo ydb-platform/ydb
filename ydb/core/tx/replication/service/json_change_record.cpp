@@ -7,12 +7,6 @@
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 
-<<<<<<< HEAD
-#include <contrib/libs/rapidjson/include/rapidjson/reader.h>
-=======
-#include <contrib/libs/zstd/include/zstd.h>
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
-
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
@@ -23,89 +17,6 @@
 namespace NKikimr::NReplication::NService {
 
 namespace {
-
-<<<<<<< HEAD
-// NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
-// callback adapter is private to the JSON library. This local bridge lets
-// replication parse CDC doubles exactly while retaining the existing schema
-// validation callbacks.
-class TRapidJsonCallbacks {
-public:
-    explicit TRapidJsonCallbacks(NJson::TJsonCallbacks& callbacks)
-        : Callbacks(callbacks)
-    {
-    }
-
-    bool Null() {
-        return Callbacks.OnNull();
-    }
-
-    bool Bool(bool value) {
-        return Callbacks.OnBoolean(value);
-    }
-
-    bool Int(int value) {
-        return Callbacks.OnInteger(value);
-    }
-
-    bool Uint(unsigned value) {
-        return Uint64(value);
-    }
-
-    bool Int64(i64 value) {
-        return Callbacks.OnInteger(value);
-    }
-
-    bool Uint64(ui64 value) {
-        if (value <= ui64(Max<i64>())) {
-            return Callbacks.OnInteger(i64(value));
-        }
-        return Callbacks.OnUInteger(value);
-    }
-
-    bool Double(double value) {
-        return Callbacks.OnDouble(value);
-    }
-
-    bool RawNumber(const char*, rapidjson::SizeType, bool) {
-        return false;
-    }
-
-    bool String(const char* value, rapidjson::SizeType length, bool) {
-        return Callbacks.OnString(TStringBuf(value, length));
-    }
-
-    bool StartObject() {
-        return Callbacks.OnOpenMap();
-    }
-
-    bool Key(const char* value, rapidjson::SizeType length, bool) {
-        return Callbacks.OnMapKey(TStringBuf(value, length));
-    }
-
-    bool EndObject(rapidjson::SizeType) {
-        return Callbacks.OnCloseMap();
-    }
-
-    bool StartArray() {
-        return Callbacks.OnOpenArray();
-    }
-
-    bool EndArray(rapidjson::SizeType) {
-        return Callbacks.OnCloseArray();
-    }
-
-private:
-    NJson::TJsonCallbacks& Callbacks;
-};
-=======
-bool IsSupportedSetting(TStringBuf setting) {
-    return setting == "data"
-        || setting == "compression"
-        || setting == "compressionLevel"
-        || setting == "cacheMode";
-}
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 
 class TSchemaKeyParser: public NJson::TParserCallbacks {
 public:

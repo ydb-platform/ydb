@@ -104,6 +104,7 @@ public:
                 if (RowEntry) {
                     RowEntry->SetValue(Graph->GetContext(), {});
                 }
+                Graph->InvalidateCaches();
             };
             if (RowEntry) {
                 NYql::NUdf::TUnboxedValue* items = nullptr;

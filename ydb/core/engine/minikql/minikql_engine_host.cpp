@@ -1034,13 +1034,8 @@ NUdf::TUnboxedValue GetCellValue(const TCell& cell, NScheme::TTypeInfo type) {
         case NYql::NProto::TypeIds::Double:
             return NUdf::TUnboxedValuePod(cell.AsValue<double>());
 
-        case NYql::NProto::TypeIds::Decimal: {
-            // Decimal values are stored as 128-bit integers in Kikimr but
-            // should be stored as 120-bit embedded value in UnboxedValue.
-            NYql::NDecimal::TInt128 val;
-            std::memcpy(reinterpret_cast<char*>(&val), cell.Data(), cell.Size());
-            return NUdf::TUnboxedValuePod(val);
-        }
+        case NYql::NProto::TypeIds::Decimal:
+            return NUdf::TUnboxedValuePod(cell.AsValue<NYql::NDecimal::TInt128>());
 
         case NYql::NProto::TypeIds::Date: {
             NUdf::TDataType<NUdf::TDate>::TLayout v = cell.AsValue<ui16>();

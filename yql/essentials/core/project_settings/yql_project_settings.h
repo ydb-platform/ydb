@@ -11,6 +11,10 @@
 namespace NYql {
 
 struct TProjectSettings {
+    struct TFile {
+        TString Name;
+        TString Content;
+    };
     struct TPragma {
         TString Name;           // e.g. "yt.StaticPool"
         TVector<TString> Value; // multi-value
@@ -20,6 +24,9 @@ struct TProjectSettings {
     TString DefaultCluster;
     TMaybe<TLangVersion> LangVer;
     NYT::TNode Attributes = NYT::TNode::CreateMap();
+    TVector<TFile> Files;
+
+    void ValidateFiles() const;
 
     void AddPragma(TString name, TVector<TString> values);
 

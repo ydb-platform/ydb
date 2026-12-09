@@ -50,6 +50,11 @@ TProjectSettings ProjectSettingsFromProto(const NProto::TProjectSettings& proto)
         }
     }
     auto settings = ProjectSettingsFromYson(node);
+    for (const auto& file : proto.GetFiles()) {
+        YQL_ENSURE(file.HasContent(), "Missing project file Content: " << file.GetName());
+        settings.Files.push_back({.Name = file.GetName(), .Content = file.GetContent()});
+    }
+    settings.ValidateFiles();
     for (const auto& pragma : proto.GetPragmas()) {
         settings.AddPragma(pragma.GetName(), TVector<TString>(pragma.GetValue().begin(), pragma.GetValue().end()));
     }
@@ -90,6 +95,17 @@ TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
                 projectSettings.AddPragma(pragma["Name"].AsString(), std::move(values));
             }
         }
+        field = "Files";
+        if (settings.HasKey("Files")) {
+            for (const auto& entry : settings["Files"].AsList()) {
+                field = "Files.Name";
+                const auto& name = entry["Name"].AsString();
+                field = "Files.Content";
+                projectSettings.Files.push_back({.Name = name, .Content = entry["Content"].AsString()});
+            }
+            field = "Files";
+            projectSettings.ValidateFiles();
+        }
         return projectSettings;
     } catch (const std::exception& error) {
         ythrow yexception() << "Failed to parse project settings field " << field << ": " << error.what();
@@ -106,6 +122,13 @@ NYT::TNode ProjectSettingsToYson(const TProjectSettings& settings) {
         pragmas.Add(NYT::TNode()("Name", pragma.Name)("Value", values));
     }
     auto node = NYT::TNode()("Pragmas", pragmas)("DefaultCluster", settings.DefaultCluster)("Attributes", settings.Attributes);
+    if (!settings.Files.empty()) {
+        auto files = NYT::TNode::CreateList();
+        for (const auto& file : settings.Files) {
+            files.Add(NYT::TNode()("Name", file.Name)("Content", file.Content));
+        }
+        node["Files"] = std::move(files);
+    }
     if (settings.LangVer) {
         node["LangVer"] = FormatProjectLangVersion(*settings.LangVer);
     }

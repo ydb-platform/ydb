@@ -4,6 +4,10 @@ package NYql.NProto;
 option java_package = "ru.yandex.yql.proto";
 
 message TProjectSettings {
+    message TFile {
+        optional string Name = 1;
+        optional string Content = 2;
+    }
     message TPragma {
         optional string Name = 1;
         repeated string Value = 2;
@@ -12,4 +16,5 @@ message TProjectSettings {
     optional string DefaultCluster = 2;
     optional string LangVer = 3;
     optional bytes Attributes = 4; // binary yson
+    repeated TFile Files = 5;
 }

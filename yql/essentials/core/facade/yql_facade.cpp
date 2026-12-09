@@ -530,13 +530,19 @@ TProgram::TProgram(
         }
     }
 
-    for (auto& [key, block] : SavedUserDataTable_) {
-        if (autoUseYqlLibs && key.Alias().StartsWith(NYql::GetDefaultFilePrefix() + "yql_libs/")) {
-            block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true); // See YQL-21401
+    auto projectData = ProjectFilesToUserDataTable(ProjectSettings_);
+    if (autoUseYqlLibs) {
+        const auto libraryPrefix = GetDefaultFilePrefix() + "yql_libs/";
+        for (auto* data : {&SavedUserDataTable_, &projectData}) {
+            for (auto& [key, block] : *data) {
+                if (key.Alias().StartsWith(libraryPrefix)) {
+                    block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true);
+                }
+            }
         }
     }
 
-    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex);
+    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex, std::move(projectData));
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->AttachUserData(UserDataStorage_);
         modules->SetUrlLoader(new TUrlLoader(FileStorage_));

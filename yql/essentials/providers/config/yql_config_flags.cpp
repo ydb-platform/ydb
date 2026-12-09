@@ -861,8 +861,8 @@ bool TConfigFlags::AddFileByUrlImpl(const TStringBuf alias, const TStringBuf url
     }
 
     auto key = TUserDataStorage::ComposeUserDataKey(alias);
-    if (Types_.UserDataStorage->ContainsUserDataBlock(key)) {
-        // Don't overwrite.
+    if (Types_.UserDataStorage->ContainsUserDataBlock(key, /*includeProjectData=*/false)) {
+        // A query file may override a project file.
         return true;
     }
 

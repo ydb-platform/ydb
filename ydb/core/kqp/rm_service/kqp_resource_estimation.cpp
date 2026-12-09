@@ -40,7 +40,7 @@ bool IsHeavyProgram(const TProgram& program) {
     return opts.GetHasMapJoin() || opts.GetHasStateAggregation();
 }
 
-ui64 EstimateTaskElasticMemory(const TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
+ui64 EstimateTaskExtendedMemory(const TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
     const ui64 expectedLimit = IsHeavyProgram(program) ? heavyLimit : lightLimit;
     return expectedLimit > initialLimit ? expectedLimit - initialLimit : 0;
 }

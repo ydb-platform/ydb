@@ -50,13 +50,13 @@ inline bool IsHeavyProgram(const NYql::NDqProto::TDqTask& task) {
     return IsHeavyProgram(task.GetProgram());
 }
 
-// The memory a task is expected to take beyond its initial limit - the elastic part (E) of its memory demand.
+// The memory a task is expected to take beyond its initial limit - the extended part (X) of its memory demand.
 // TODO: the first version - no statistics and data volumes, only the flags of the program, like the initial limits:
 //       a heavy program is expected to grow up to the heavy limit, a light one - not to grow at all.
-ui64 EstimateTaskElasticMemory(const NYql::NDqProto::TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit);
+ui64 EstimateTaskExtendedMemory(const NYql::NDqProto::TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit);
 
-inline ui64 EstimateTaskElasticMemory(const NYql::NDqProto::TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
-    return EstimateTaskElasticMemory(task.GetProgram(), initialLimit, lightLimit, heavyLimit);
+inline ui64 EstimateTaskExtendedMemory(const NYql::NDqProto::TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
+    return EstimateTaskExtendedMemory(task.GetProgram(), initialLimit, lightLimit, heavyLimit);
 }
 
 } // namespace NKikimr::NKqp

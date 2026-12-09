@@ -12,6 +12,11 @@ on:
         type: string
         default: ""
 
+# One exporter at a time: overlapping runs can overwrite open_runs / watermark.
+concurrency:
+  group: collect-analytics-fast
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash

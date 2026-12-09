@@ -197,24 +197,6 @@ def already_exported(run_id: Any, run_attempt: Any, exported: set) -> bool:
         return False
 
 
-def should_skip_job_fetch(
-    run: Dict[str, Any],
-    exported: Optional[set],
-    failed: Optional[Dict[tuple, int]] = None,
-) -> bool:
-    """True when this attempt already has rows in YDB and is not queued for retry.
-
-    Any re-run (including failed jobs) bumps `run_attempt`, so a new attempt is
-    never skipped here. Refs in `failed` are always fetched again.
-    """
-    ref = run_ref(run)
-    if ref is None or not exported or not already_exported(ref[0], ref[1], exported):
-        return False
-    if failed and ref in failed:
-        return False
-    return True
-
-
 def exported_run_ids(since: datetime, table_path: Optional[str] = None) -> set:
     """(run_id, run_attempt) pairs that already have a github_job row in this window.
 
@@ -354,6 +336,8 @@ def selected_workflows(explicit: Optional[List[str]] = None) -> List[str]:
 MAX_WORKFLOW_PAGES = 10
 REPO_RUN_PAGE_SIZE = 100
 REPO_RUN_MAX_PAGES = 30
+# Filtered Actions run lists stop after this many hits; further pages look empty.
+GITHUB_FILTERED_RUN_CAP = 1000
 
 
 def active_workflow_files(org: str, repo: str) -> List[str]:
@@ -581,7 +565,8 @@ def list_repo_runs(
         if not batch:
             empty_streak += 1
             if empty_streak >= 2:
-                return runs, False
+                # status/created filters are capped; empty tail can hide older runs.
+                return runs, len(runs) >= GITHUB_FILTERED_RUN_CAP
             continue
         empty_streak = 0
         for run in batch:
@@ -595,11 +580,6 @@ def list_repo_runs(
     return runs, True
 
 
-def workflow_file_from_run(run: Dict[str, Any]) -> str:
-    path = str(run.get("path") or "")
-    return path.rsplit("/", 1)[-1].strip()
-
-
 def collect_rows(
     org: str,
     repo: str,
@@ -608,7 +588,6 @@ def collect_rows(
     skip_job_ids: Optional[set] = None,
     failed: Optional[Dict[tuple, int]] = None,
     created_until: Optional[datetime] = None,
-    exported: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Rows for completed runs in the window.
 
@@ -616,21 +595,17 @@ def collect_rows(
     retries it by id. Previously it was logged and dropped while the watermark
     moved past it, which lost the run permanently.
 
-    Attempts already present in `exported` skip the jobs list call unless they
-    are queued in `failed` for retry.
+    Already-exported jobs are skipped by `skip_job_ids` after the jobs list call;
+    the attempt is always fetched so a partial upload can still fill gaps.
     """
     rows: List[Dict[str, Any]] = []
     run_count = 0
-    skipped = 0
     skip_job_ids = skip_job_ids or set()
     for run in iter_workflow_runs(
         org, repo, workflow, created_since, created_until=created_until
     ):
         ref = run_ref(run)
         if ref is None:
-            continue
-        if should_skip_job_fetch(run, exported, failed):
-            skipped += 1
             continue
         run_id, attempt = ref
         try:
@@ -658,10 +633,7 @@ def collect_rows(
         if run_count % 20 == 0:
             print(f"Collected {len(rows)} metric rows from {run_count} runs...")
         time.sleep(0.05)
-    print(
-        f"Collected {len(rows)} metric rows from {run_count} workflow runs"
-        + (f" (skipped {skipped} already-exported)" if skipped else "")
-    )
+    print(f"Collected {len(rows)} metric rows from {run_count} workflow runs")
     return rows
 
 
@@ -734,7 +706,6 @@ def export_held_runs(
     still_open: List[tuple],
     known_jobs: set,
     failed: Dict[tuple, int],
-    exported: Optional[set] = None,
 ) -> tuple:
     """Read runs that were open last time and have finished since.
 
@@ -764,9 +735,6 @@ def export_held_runs(
             continue
         if run.get("status") != "completed":
             remember_ref(still_open, run_ref(run) or ref)
-            continue
-        if should_skip_job_fetch(run, exported, failed):
-            failed.pop(ref, None)
             continue
         try:
             jobs = list_run_jobs(org, repo, run_id, attempt=attempt)
@@ -799,7 +767,6 @@ def main(argv=None) -> int:
         wanted = selected_workflows(args.workflow)
         export_all = wanted == ["all"]
         workflows = workflows_to_export(args.org, args.repo, args.workflow)
-        open_workflows = None if export_all else set(workflows)
         last_export, watermark_ok = load_watermark()
         if not watermark_ok:
             print(
@@ -808,7 +775,9 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
             return 1
-        since = completed_since(args.hours, last_export)
+        # workflow=all is a manual backfill: always use --hours, never the shared
+        # scheduled watermark (that checkpoint belongs to the allowlist export).
+        since = completed_since(args.hours, None if export_all else last_export)
         exported = exported_run_ids(since, table_path=args.table_path)
         known_jobs = exported_job_ids(since, table_path=args.table_path)
         failed, failed_ok = load_failed_runs()
@@ -823,6 +792,7 @@ def main(argv=None) -> int:
             f"Exporting {args.org}/{args.repo} workflows={workflows} "
             f"since {since.isoformat()} skip_jobs={len(known_jobs)} "
             f"exported_runs={len(exported)} retry={len(failed)}"
+            + (" backfill=all" if export_all else "")
         )
         rows: List[Dict[str, Any]] = []
         still_open: List[tuple] = []
@@ -836,13 +806,7 @@ def main(argv=None) -> int:
                 try:
                     rows.extend(
                         collect_rows(
-                            args.org,
-                            args.repo,
-                            workflow,
-                            since,
-                            known_jobs,
-                            failed,
-                            exported=exported,
+                            args.org, args.repo, workflow, since, known_jobs, failed
                         )
                     )
                 except RateLimitExhausted:
@@ -853,31 +817,21 @@ def main(argv=None) -> int:
                 except Exception as exc:  # noqa: BLE001 — keep other workflows
                     list_failed = True
                     print(f"Warning: failed to export workflow {workflow}: {exc}")
-            # One repo-wide list per open status instead of N workflow queries.
-            for status in ("in_progress", "queued"):
-                try:
-                    open_listed, truncated = list_repo_runs(
-                        args.org, args.repo, status, created_since=open_since
-                    )
-                    if truncated:
+                for status in ("in_progress", "queued"):
+                    try:
+                        for run in iter_workflow_runs(
+                            args.org, args.repo, workflow, open_since, status=status
+                        ):
+                            remember_ref(still_open, run_ref(run))
+                    except RateLimitExhausted:
+                        raise
+                    except NotFound:
+                        break
+                    except Exception as exc:  # noqa: BLE001
                         list_failed = True
-                        print(
-                            f"Warning: {status} run list hit the page cap; "
-                            "keeping the watermark"
-                        )
-                    for run in open_listed:
-                        if open_workflows is not None:
-                            name = workflow_file_from_run(run)
-                            if not name or name not in open_workflows:
-                                continue
-                        remember_ref(still_open, run_ref(run))
-                except RateLimitExhausted:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    list_failed = True
-                    print(f"Warning: failed to list {status} runs: {exc}")
+                        print(f"Warning: failed to list {status} runs for {workflow}: {exc}")
             held_rows, held = export_held_runs(
-                args.org, args.repo, previous, still_open, known_jobs, failed, exported=exported
+                args.org, args.repo, previous, still_open, known_jobs, failed
             )
             rows.extend(held_rows)
         except RateLimitExhausted as exc:
@@ -902,9 +856,11 @@ def main(argv=None) -> int:
             print("Warning: in-progress runs stay on the previous open-run list")
         if not save_failed_runs(failed):
             state_ok = False
-        # Only move the watermark when the whole window was actually read and the
-        # carry-over lists were persisted. Otherwise the next run re-reads it.
-        if not (list_failed or rate_limited) and state_ok:
+        # Only move the allowlist watermark when the whole window was read and
+        # carry-over lists were persisted. workflow=all must not move it.
+        if export_all:
+            print("Watermark left in place: workflow=all is a backfill")
+        elif not (list_failed or rate_limited) and state_ok:
             if not save_watermark(started_at):
                 print("Warning: watermark was not saved, the next export repeats this window")
         else:

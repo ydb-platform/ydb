@@ -758,16 +758,25 @@ def enrich_run_pull(org: str, repo: str, run: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def collect_open_jobs(org: str, repo: str) -> List[tuple]:
-    pairs = []
-    seen_runs = set()
+    """Open jobs across in_progress and queued. Keep the newest attempt per run."""
+    best: Dict[Any, Dict[str, Any]] = {}
     for status in ("in_progress", "queued"):
         for run in list_workflow_runs(org, repo, status):
             run_id = run.get("id")
-            if run_id is None or run_id in seen_runs:
+            if run_id is None:
                 continue
-            seen_runs.add(run_id)
-            run = enrich_run_pull(org, repo, run)
-            pairs.extend((run, job) for job in list_run_jobs(org, repo, int(run_id)))
+            try:
+                attempt = int(run.get("run_attempt") or 1)
+            except (TypeError, ValueError):
+                attempt = 1
+            prev = best.get(run_id)
+            if prev is not None and int(prev.get("run_attempt") or 1) > attempt:
+                continue
+            best[run_id] = run
+    pairs = []
+    for run in best.values():
+        run = enrich_run_pull(org, repo, run)
+        pairs.extend((run, job) for job in list_run_jobs(org, repo, int(run["id"])))
     return pairs
 
 

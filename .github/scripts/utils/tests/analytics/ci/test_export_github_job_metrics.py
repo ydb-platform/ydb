@@ -23,11 +23,11 @@ from github_actions.export_github_job_metrics import (
     already_exported,
     attach_pull_requests,
     completed_since,
+    list_repo_runs,
     metrics_from_workflow_run,
     open_runs_to_save,
     pull_requests_have_target,
     selected_workflows,
-    should_skip_job_fetch,
 )
 
 
@@ -532,22 +532,19 @@ class HeldRunTest(unittest.TestCase):
         self.assertEqual(failed, {})
 
 
-class SkipJobFetchTest(unittest.TestCase):
-    def test_skips_exported_attempt(self):
-        run = {"id": 10, "run_attempt": 1, "conclusion": "failure"}
-        self.assertTrue(should_skip_job_fetch(run, {(10, 1)}, {}))
+class ListRepoRunsTest(unittest.TestCase):
+    def test_filtered_cap_is_truncated(self):
+        def fetcher(_url, params=None):
+            page = params["page"]
+            if page <= 10:
+                return {"workflow_runs": [{"id": (page - 1) * 100 + i} for i in range(100)]}
+            return {"workflow_runs": []}
 
-    def test_fetches_when_queued_for_retry(self):
-        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
-        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {(10, 1): 1}))
-
-    def test_fetches_when_not_exported(self):
-        run = {"id": 10, "run_attempt": 1, "conclusion": "success"}
-        self.assertFalse(should_skip_job_fetch(run, set(), {}))
-
-    def test_fetches_new_attempt(self):
-        run = {"id": 10, "run_attempt": 2, "conclusion": "success"}
-        self.assertFalse(should_skip_job_fetch(run, {(10, 1)}, {}))
+        runs, truncated = list_repo_runs(
+            "ydb-platform", "ydb", "in_progress", per_page=100, max_pages=30, fetcher=fetcher
+        )
+        self.assertEqual(len(runs), 1000)
+        self.assertTrue(truncated)
 
 
 class CollectRowsFailureTest(unittest.TestCase):
@@ -566,31 +563,9 @@ class CollectRowsFailureTest(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(failed, {(5, 1): 1})
 
-    def test_skips_list_run_jobs_for_exported_success(self):
-        failed = {}
-        with patch.object(
-            export_github_job_metrics,
-            "iter_workflow_runs",
-            return_value=[{"id": 5, "run_attempt": 1, "conclusion": "success"}],
-        ), patch.object(
-            export_github_job_metrics, "list_run_jobs"
-        ) as list_jobs:
-            rows = export_github_job_metrics.collect_rows(
-                "ydb-platform",
-                "ydb",
-                "pr_check.yml",
-                datetime.now(timezone.utc),
-                set(),
-                failed,
-                exported={(5, 1)},
-            )
-        self.assertEqual(rows, [])
-        self.assertEqual(failed, {})
-        list_jobs.assert_not_called()
-
 
 class WatermarkDisciplineTest(unittest.TestCase):
-    def _patch_main(self, *, collect_raises=None, uploaded=1):
+    def _patch_main(self, *, collect_raises=None, uploaded=1, workflows=None, wanted=None):
         run = {
             "id": 1,
             "run_attempt": 1,
@@ -618,13 +593,14 @@ class WatermarkDisciplineTest(unittest.TestCase):
 
         return patch.multiple(
             export_github_job_metrics,
-            workflows_to_export=lambda *a, **k: ["pr_check.yml"],
+            selected_workflows=lambda *a, **k: list(wanted or ["pr_check.yml"]),
+            workflows_to_export=lambda *a, **k: list(workflows or ["pr_check.yml"]),
             load_watermark=lambda *a, **k: (None, True),
             exported_run_ids=lambda *a, **k: set(),
             exported_job_ids=lambda *a, **k: set(),
             load_failed_runs=lambda *a, **k: ({}, True),
             load_open_runs=lambda *a, **k: ([], True),
-            list_repo_runs=lambda *a, **k: ([], False),
+            iter_workflow_runs=lambda *a, **k: [],
             collect_rows=collect,
             export_held_runs=lambda *a, **k: ([], []),
             upload_rows=lambda *a, **k: uploaded,
@@ -638,6 +614,13 @@ class WatermarkDisciplineTest(unittest.TestCase):
         ) as save:
             self.assertEqual(export_github_job_metrics.main([]), 0)
         save.assert_called_once()
+
+    def test_workflow_all_does_not_advance_the_watermark(self):
+        with self._patch_main(wanted=["all"], workflows=["pr_check.yml"]), patch.object(
+            export_github_job_metrics, "save_watermark", return_value=True
+        ) as save:
+            self.assertEqual(export_github_job_metrics.main([]), 0)
+        save.assert_not_called()
 
     def test_listing_failure_keeps_the_watermark(self):
         with self._patch_main(collect_raises=RuntimeError("boom")), patch.object(

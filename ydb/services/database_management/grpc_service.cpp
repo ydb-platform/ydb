@@ -2,7 +2,6 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
-#include <ydb/core/base/database_kind.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/base/base.h>
@@ -69,19 +68,24 @@ private:
                 return Reply(StatusIds::UNAVAILABLE);
         }
         const auto& desc = record.GetPathDescription();
-        if (!IsDatabase(desc)) {
+        const auto& self = desc.GetSelf();
+        const auto& key = desc.GetDomainDescription().GetDomainKey();
+        const bool isRoot = self.GetPathType() == NKikimrSchemeOp::EPathTypeDir
+            && self.GetPathId() == NSchemeShard::RootPathId
+            && key.GetPathId() == self.GetPathId() && key.GetSchemeShard() == self.GetSchemeshardId();
+        if (!isRoot && self.GetPathType() != NKikimrSchemeOp::EPathTypeSubDomain
+                && self.GetPathType() != NKikimrSchemeOp::EPathTypeExtSubDomain) {
             return Reply(StatusIds::BAD_REQUEST);
         }
         const auto* token = Request->GetInternalToken().Get();
         const bool clusterAdmin = !AppData()->AdministrationAllowedSIDs.empty() && IsAdministrator(AppData(), token);
-        if (!clusterAdmin && !IsDatabaseAdministrator(token, desc.GetSelf().GetOwner())) {
+        if (!clusterAdmin && !IsDatabaseAdministrator(token, self.GetOwner())) {
             return Reply(StatusIds::UNAUTHORIZED);
         }
         if (Request->IsClientLost() || Request->GetDeadline() <= TActivationContext::Now()) {
             return Cancel();
         }
 
-        const auto& key = desc.GetDomainDescription().GetDomainKey();
         if (!key.HasSchemeShard() || !key.HasPathId()) {
             return Reply(StatusIds::UNAVAILABLE);
         }

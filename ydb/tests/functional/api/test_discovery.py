@@ -435,6 +435,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
     with ydb.Driver(ydb.DriverConfig(cluster.nodes[1].endpoint, "/Root", auth_token=admin)) as driver:
         driver.wait(timeout=10)
         driver.scheme_client.modify_permissions(other, ydb.ModifyPermissionsSettings().change_owner(owner))
+        driver.scheme_client.make_directory("/Root/folder")
 
     def snapshot(stub, database, expected_port=slot.grpc_port):
         result = discovery.ListEndpointsResult()
@@ -481,6 +482,7 @@ def test_trigger_rediscovery_is_local_to_node_and_database(request):
         other_db = poll(local, other)
         other_node = poll(remote, target)
         root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)
+        assert trigger(static, "/Root/folder").status == StatusIds.BAD_REQUEST
         assert trigger(static, target, None).status == StatusIds.UNAUTHORIZED
         assert trigger(static, target, owner).status == StatusIds.UNAUTHORIZED
         assert trigger(dynamic, "/Root", "reader@builtin").status == StatusIds.UNAUTHORIZED

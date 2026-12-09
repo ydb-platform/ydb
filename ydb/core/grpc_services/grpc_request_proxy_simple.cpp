@@ -109,7 +109,7 @@ private:
         Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
     }
 
-    void Handle(TEvHttpRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
+    void Handle(TEvRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
         ev->Get()->ReplyWithYdbStatus(Ydb::StatusIds::SUCCESS);
     }
 

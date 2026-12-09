@@ -187,6 +187,46 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         RestartControllerAndCheck(env, checker);
     }
 
+    Y_UNIT_TEST(ResizingExplicitBridgeGroupResizesItsParts) {
+        TEnvironmentSetup env(MakeSettings());
+        const ui32 proxy = CreatePoolAndGetGroup(env, 2);
+        const ui32 other = env.GetGroups().back();
+        const auto parts = GetPileGroups(env, proxy);
+        const auto otherParts = GetPileGroups(env, other);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(otherParts.size(), 2);
+
+        const auto before = env.FetchBaseConfig();
+        auto resizeAndCheck = [&](std::initializer_list<ui32> groupIds, ui32 size) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto *resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+            resize->SetBoxId(1);
+            resize->SetStoragePoolId(1);
+            resize->SetItemConfigGeneration(ReadStoragePool(env, 1).GetItemConfigGeneration());
+            resize->SetSizeInUnits(size);
+            for (const ui32 groupId : groupIds) {
+                resize->AddGroupId(groupId);
+            }
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+
+            const auto after = env.FetchBaseConfig();
+            UNIT_ASSERT_VALUES_EQUAL(FindGroup(after, proxy).GetGroupSizeInUnits(), size);
+            for (const ui32 part : parts) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FindGroup(after, part).GetGroupSizeInUnits(), size, "GroupId# " << part);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(FindGroup(after, other).GetGroupSizeInUnits(),
+                FindGroup(before, other).GetGroupSizeInUnits());
+            for (const ui32 part : otherParts) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FindGroup(after, part).GetGroupSizeInUnits(),
+                    FindGroup(before, part).GetGroupSizeInUnits(), "GroupId# " << part);
+            }
+        };
+
+        resizeAndCheck({proxy}, 2);
+        resizeAndCheck({parts.front(), parts.front()}, 3);
+    }
+
     Y_UNIT_TEST(MovingGroupKeepsAdmittedRequestCountersInOriginPool) {
         TEnvironmentSetup env(MakeSettings());
         const ui32 groupId = CreatePoolAndGetGroup(env);

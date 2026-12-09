@@ -3,14 +3,15 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
-  componentLabels, statusName, runPrefix, attemptUrl, compareVersion, latestOwnStatuses,
+  componentLabels, statusName, runPrefix, compareVersion, coverageJobsForAttempt,
+  latestOwnStatuses, createCoverageStatus,
 } = require('./coverage_status.js');
 
 const sha = /^[a-f0-9]{40}$/;
 const codecovRepo = 'https://api.codecov.io/api/v2/github/ydb-platform/repos/ydb';
 
 async function readResult(resultDir, suite, run) {
-  const { conclusion, description, upload_name: upload } = JSON.parse(
+  const { conclusion, description, upload_name: upload, report_totals: totals } = JSON.parse(
     await fs.readFile(path.join(resultDir, suite + '.json'), 'utf8'));
   if (!['success', 'failure', 'neutral'].includes(conclusion) ||
       typeof description !== 'string' || !description.trim() || description.length > 140 ||
@@ -18,13 +19,22 @@ async function readResult(resultDir, suite, run) {
     throw new Error('Invalid patch coverage result');
   }
   const prefix = `${suite}-${run}-`;
-  const uploadName = typeof upload === 'string' && upload.startsWith(prefix) &&
-    /^[1-9]\d*$/.test(upload.slice(prefix.length)) ? upload : null;
+  const match = typeof upload === 'string' && upload.startsWith(prefix)
+    ? /^[1-9]\d*$/.exec(upload.slice(prefix.length)) : null;
+  const receiptAttempt = match ? Number(match[0]) : null;
+  const validReceipt = Number.isSafeInteger(receiptAttempt);
+  const localTotal = Number.isSafeInteger(totals?.lines) && totals.lines > 0 &&
+    Number.isSafeInteger(totals.hits) && totals.hits >= 0 && totals.hits <= totals.lines
+    ? Math.round((totals.hits / totals.lines) * 10000) : null;
   // Commit statuses have no neutral state. Test-only PRs still have an
   // uploaded report and can improve overall coverage without a patch score.
-  return conclusion === 'neutral'
-    ? { state: 'success', description: 'patch n/a (no measured lines)', uploadName }
-    : { state: conclusion, description, uploadName };
+  return {
+    state: conclusion === 'neutral' ? 'success' : conclusion,
+    description: conclusion === 'neutral' ? 'patch n/a (no measured lines)' : description,
+    uploadName: validReceipt ? upload : null,
+    receiptAttempt: validReceipt ? receiptAttempt : null,
+    localTotal,
+  };
 }
 
 function coverageHundredths(totals) {
@@ -32,6 +42,8 @@ function coverageHundredths(totals) {
       !Number.isFinite(totals.coverage) || totals.coverage < 0 || totals.coverage > 100) return null;
   return Math.round(totals.coverage * 100);
 }
+
+const percent = n => (n / 100).toFixed(2) + '%';
 
 async function projectSuffixes(fetchImpl, base, head, candidates) {
   const suffixes = new Map();
@@ -59,7 +71,6 @@ async function projectSuffixes(fetchImpl, base, head, candidates) {
     if (!eligible.length) return suffixes;
 
     const flags = await get(`${codecovRepo}/compare/flags?base=${base}&head=${head}`).catch(() => null);
-    const percent = n => (n / 100).toFixed(2) + '%';
     await Promise.all(eligible.map(async ({ suite }) => {
       const matches = Array.isArray(flags) ? flags.filter(row => row?.name === suite) : [];
       const comparison = matches.length === 1 ? matches[0] : null;
@@ -101,15 +112,35 @@ module.exports = async function publishPatchChecks({
     throw new Error('Invalid pinned PR base, head or workflow attempt');
   }
 
-  const pending = await Promise.all(suites.map(async suite => {
+  const version = { run, attempt };
+  const results = await Promise.all(suites.map(async suite => {
     try {
       return { suite, result: await readResult(resultDir, suite, run) };
     } catch (error) {
       return { suite, error };
     }
   }));
+
+  let jobs = new Map();
+  if (attempt > 1 && results.some(({ result }) => result?.receiptAttempt !== attempt)) {
+    try {
+      jobs = await coverageJobsForAttempt(github, { owner, repo }, version);
+    } catch (error) {
+      core.warning(`Could not check which coverage jobs were rerun: ${error.message}`);
+    }
+  }
+  const pending = results.map(({ suite, result, error }) => {
+    const job = jobs.get(suite);
+    const reused = job?.executed === false;
+    if (result?.receiptAttempt === attempt || (reused && job.job.conclusion === 'success' &&
+        result?.receiptAttempt > 0 && result.receiptAttempt < attempt)) {
+      return { suite, result, reused };
+    }
+    return { suite, reused, error: error ?? new Error(
+      `No valid report receipt for workflow attempt ${attempt} (found ${result?.receiptAttempt ?? 'none'})`) };
+  });
   const suffixes = owner === 'ydb-platform' && repo === 'ydb'
-    ? await projectSuffixes(fetchImpl, base, head, pending.filter(item => item.result?.uploadName))
+    ? await projectSuffixes(fetchImpl, base, head, pending.filter(item => item.result))
     : new Map();
 
   // Verify PR state and re-run ordering after the optional external request,
@@ -126,10 +157,21 @@ module.exports = async function publishPatchChecks({
   const latest = await latestOwnStatuses(github, owner, repo, head, new Set(suites.map(statusName)), prefix);
   const measurementErrors = [];
   const publicationErrors = [];
-  for (const { suite, result, error } of pending) {
+  for (const { suite, result, reused, error } of pending) {
     const name = statusName(suite);
-    if (latest.has(name) && compareVersion(latest.get(name), { run, attempt }) > 0) {
+    const previous = latest.get(name);
+    if (previous && compareVersion(previous, version) > 0) {
       core.info(`Skipping ${name}: a newer workflow attempt already published its status.`);
+      continue;
+    }
+    const previousVerdict = ['success', 'failure'].includes(previous?.state) &&
+      previous.description?.startsWith('patch ');
+    if (reused && previous?.run === run && previous.state !== 'pending' &&
+        (!result || (previousVerdict && previous.attempt >= result.receiptAttempt))) {
+      // Re-running another matrix job should keep an existing verdict. A
+      // verified receipt can still repair an earlier publication failure or
+      // publish a measurement newer than that verdict for the first time.
+      core.info(`Keeping ${name}: its coverage job was not rerun.`);
       continue;
     }
 
@@ -141,14 +183,16 @@ module.exports = async function publishPatchChecks({
       description = `Patch coverage could not be measured (attempt ${attempt})`;
     } else {
       ({ state, description } = result);
-      const suffix = suffixes.get(suite);
+      // The measured LCOV still provides an exact local total when Codecov has
+      // not processed this upload or merged several reports at the same SHA.
+      // Its counting rules can differ from Codecov, so label it and omit delta.
+      const suffix = suffixes.get(suite) ?? (result.localTotal === null ? '' :
+        ` · total ${percent(result.localTotal)} (LCOV)`);
       if (suffix && description.length + suffix.length <= 140) description += suffix;
     }
     try {
-      await github.rest.repos.createCommitStatus({
-        owner, repo, sha: head, context: name, target_url: attemptUrl(prefix, run, attempt),
-        state, description,
-      });
+      await createCoverageStatus(github, { owner, repo, sha: head, context: name, state, description },
+        prefix, error ? version : { run, attempt: result.receiptAttempt }, previous);
     } catch (error) {
       const message = `Could not publish ${name}: ${error.message}`;
       publicationErrors.push(message);

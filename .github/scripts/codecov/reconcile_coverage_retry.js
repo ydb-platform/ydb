@@ -2,16 +2,21 @@
 // check out measured code, download artifacts, or run anything from the PR.
 const { setTimeout: delay } = require('node:timers/promises');
 const {
-  componentLabels, statusName, runPrefix, attemptUrl, compareVersion, latestOwnStatuses,
+  componentLabels, suitesByJob, statusName, runPrefix, compareVersion, latestOwnStatuses,
+  coverageJobsForAttempt, createCoverageStatus,
 } = require('./coverage_status.js');
 
 const workflowPath = '.github/workflows/cpp_codecov.yml';
+const cancelledMessage = 'Cancelled — no measurement';
 const activeJobs = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
-const suitesByJob = new Map([
-  ['CLI coverage', 'cli'], ['SDK coverage', 'cpp_sdk'], ['Workload coverage', 'cli_workload'],
-  // GitHub reruns use the workflow definition from the original run.
-  ...[...componentLabels.keys()].map(suite => [`Coverage (${suite})`, suite]),
-]);
+
+function retryable(previous) {
+  // Commit statuses have no cancelled/neutral state. The synthetic success
+  // written on cancellation is not a measured result and can be superseded.
+  return ['error', 'failure', 'pending'].includes(previous.state) ||
+    (previous.state === 'success' &&
+      previous.description === `${cancelledMessage} (attempt ${previous.attempt})`);
+}
 
 async function activeSuites(github, repo, { run, attempt }, candidates, sleep) {
   // The attempt can start before its matrix entries appear in the jobs API.
@@ -67,22 +72,46 @@ module.exports = async function reconcileCoverageRetry({ github, context, core, 
         data.status !== action) return null;
     return data;
   }
-  if (!await liveRun()) return;
+  const observed = await liveRun();
+  if (!observed || (!start && !observed.conclusion)) return;
+  const cancelled = !start && observed.conclusion === 'cancelled';
 
   const prefix = runPrefix(context.serverUrl, owner, repo);
   const version = { run, attempt };
   const all = [...componentLabels.keys()];
   const loadStatuses = suites => latestOwnStatuses(github, owner, repo, head,
     new Set([...suites].map(statusName)), prefix);
-  const canWrite = previous => {
+  const canWrite = (previous, cancelledSuite = false) => {
     if (previous?.run !== run) return false;
     const order = compareVersion(previous, version);
-    return start
-      ? order < 0 && ['error', 'failure', 'pending'].includes(previous.state)
-      : order === 0 && previous.state === 'pending';
+    if (start) return order < 0 && retryable(previous);
+    if (order === 0) return previous.state === 'pending';
+    return cancelledSuite && order < 0 && retryable(previous);
   };
   const statuses = await loadStatuses(all);
   let candidates = new Set(all.filter(suite => canWrite(statuses.get(statusName(suite)))));
+  const cancelledSuites = new Set();
+  if (cancelled) {
+    // The run can be cancelled before the in-progress watcher publishes
+    // pending. An older status then needs positive evidence that its suite
+    // was cancelled in this attempt; a partial retry also lists copied jobs.
+    const earlier = new Set(all.filter(suite =>
+      !candidates.has(suite) && canWrite(statuses.get(statusName(suite)), true)));
+    if (earlier.size) {
+      try {
+        const jobs = await coverageJobsForAttempt(github, repository, version, observed.run_started_at);
+        for (const suite of earlier) {
+          const job = jobs.get(suite);
+          if (job?.executed !== true || job.job.conclusion !== 'cancelled') continue;
+          cancelledSuites.add(suite);
+          candidates.add(suite);
+        }
+      } catch (error) {
+        // Already-owned pending statuses can still be closed safely.
+        core.warning(`Could not check which coverage jobs were cancelled: ${error.message}`);
+      }
+    }
+  }
   if (!candidates.size) return;
 
   if (start) {
@@ -111,17 +140,17 @@ module.exports = async function reconcileCoverageRetry({ github, context, core, 
   const state = start ? 'pending' : ['cancelled', 'success', 'neutral', 'skipped'].includes(live.conclusion)
     ? 'success' : 'error';
   const message = start ? 'Rerunning coverage' : live.conclusion === 'cancelled'
-    ? 'Cancelled — no measurement' : state === 'success'
+    ? cancelledMessage : state === 'success'
       ? 'Completed — no measurement' : 'Patch coverage could not be measured';
   const errors = [];
   for (const suite of candidates) {
     const name = statusName(suite);
-    if (!canWrite(latest.get(name))) continue;
+    const previous = latest.get(name);
+    if (!canWrite(previous, live.conclusion === 'cancelled' && cancelledSuites.has(suite))) continue;
     try {
-      await github.rest.repos.createCommitStatus({
-        ...repository, sha: head, context: name, target_url: attemptUrl(prefix, run, attempt),
-        state, description: `${message} (attempt ${attempt})`,
-      });
+      await createCoverageStatus(github, {
+        ...repository, sha: head, context: name, state, description: `${message} (attempt ${attempt})`,
+      }, prefix, version, previous);
     } catch (error) {
       const problem = `Could not update retry status for ${name}: ${error.message}`;
       core.warning(problem);

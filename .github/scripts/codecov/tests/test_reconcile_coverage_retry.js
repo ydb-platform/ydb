@@ -12,6 +12,7 @@ const run = 456, attempt = 2;
 const runUrl = `https://github.com/${repository}/actions/runs/${run}`;
 const attemptUrl = `${runUrl}/attempts/${attempt}`;
 const statusName = label => `coverage/${label} [non-blocking]`;
+const attemptStarted = '2026-12-09T12:00:00Z';
 
 function status(label, state, target_url = runUrl, login = 'github-actions[bot]') {
   return { context: statusName(label), state, target_url, creator: { login } };
@@ -22,11 +23,12 @@ function job(suite, status, conclusion = null) {
   return { name: names[suite], status, conclusion, run_attempt: attempt, run_id: run };
 }
 
-function fixture(action = 'in_progress', conclusion = null) {
+function fixture(action = 'in_progress', conclusion = null, currentAttempt = attempt) {
   const writes = [], statuses = [], jobs = [], sleeps = [];
   const snapshot = {
     id: run,
-    run_attempt: attempt,
+    run_attempt: currentAttempt,
+    run_started_at: attemptStarted,
     path: workflowPath,
     event: 'pull_request_target',
     status: action,
@@ -61,13 +63,13 @@ function fixture(action = 'in_progress', conclusion = null) {
       async getWorkflowRunAttempt(params) {
         expectRepo(params);
         assert.equal(params.run_id, run);
-        assert.equal(params.attempt_number, attempt);
+        assert.equal(params.attempt_number, currentAttempt);
         return { data: archived };
       },
       async listJobsForWorkflowRunAttempt(params) {
         expectRepo(params);
         assert.equal(params.run_id, run);
-        assert.equal(params.attempt_number, attempt);
+        assert.equal(params.attempt_number, currentAttempt);
         return { data: { jobs, total_count: jobs.length } };
       },
     },
@@ -201,6 +203,24 @@ test('delayed starts do not replace results already published for this or a newe
   assert.deepEqual(writes, []);
 });
 
+test('a later retry reopens a cancelled status, not a genuine success or other synthetic success', async () => {
+  const { args, jobs, statuses, writes } = fixture('in_progress', null, 3);
+  for (const suite of ['cli', 'cpp_sdk', 'cli_workload']) {
+    jobs.push({ ...job(suite, 'queued'), run_attempt: 3 });
+  }
+  statuses.push(
+    { ...status('cli', 'success', attemptUrl), description: 'Cancelled — no measurement (attempt 2)' },
+    { ...status('sdk', 'success', attemptUrl), description: 'patch 100% (target 80%)' },
+    { ...status('workload', 'success', attemptUrl), description: 'Completed — no measurement (attempt 2)' },
+  );
+
+  await reconcile(args);
+
+  assert.deepEqual(writes.map(item => [item.context, item.state, item.target_url]), [
+    [statusName('cli'), 'pending', `${runUrl}/attempts/3`],
+  ]);
+});
+
 test('does not overwrite pending a second time for a duplicate notification', async () => {
   const { args, jobs, statuses, writes } = fixture();
   jobs.push(job('cpp_sdk', 'queued'));
@@ -239,12 +259,12 @@ test('a newer verdict arriving while job metadata is delayed wins over the start
   assert.deepEqual(writes, []);
 });
 
-test('cancellation closes only own pending statuses of the cancelled attempt', async () => {
+test('cancellation without job metadata closes only own pending statuses of this attempt', async () => {
   const { args, statuses, writes } = fixture('completed', 'cancelled');
   statuses.push(
     status('cli', 'pending', attemptUrl),
     status('sdk', 'pending', `${runUrl}/attempts/1`),
-    status('workload', 'success', `${runUrl}/attempts/3`),
+    status('workload', 'failure', `${runUrl}/attempts/1`),
     status('docs', 'pending', attemptUrl, 'someone-else'),
   );
 
@@ -255,6 +275,39 @@ test('cancellation closes only own pending statuses of the cancelled attempt', a
   assert.equal(writes[0].state, 'success');
   assert.equal(writes[0].target_url, attemptUrl);
   assert.match(writes[0].description, /cancelled.*no measurement.*attempt 2/i);
+});
+
+test('a failed jobs lookup does not prevent already-owned pending statuses from closing', async () => {
+  const { args, statuses, writes } = fixture('completed', 'cancelled');
+  statuses.push(status('cli', 'pending', attemptUrl), status('sdk', 'failure', runUrl));
+  args.github.rest.actions.listJobsForWorkflowRunAttempt = async () => { throw new Error('Jobs API down'); };
+
+  await reconcile(args);
+
+  assert.deepEqual(writes.map(({ context, state }) => [context, state]), [[statusName('cli'), 'success']]);
+});
+
+test('a cancelled suite supersedes earlier red when the start event was missed', async () => {
+  const { args, jobs, statuses, writes } = fixture('completed', 'cancelled');
+  jobs.push(
+    { ...job('cli', 'completed', 'cancelled'), started_at: null, completed_at: '2026-12-09T12:00:01Z' },
+    // Copied jobs can still have this run_attempt and a new created_at.
+    {
+      ...job('cpp_sdk', 'completed', 'cancelled'), created_at: attemptStarted,
+      started_at: '2026-12-09T10:00:00Z', completed_at: '2026-12-09T10:00:01Z',
+    },
+    { ...job('cli_workload', 'completed', 'cancelled'), started_at: attemptStarted },
+  );
+  statuses.push(
+    status('cli', 'failure'), status('sdk', 'error'), status('workload', 'failure', attemptUrl),
+  );
+
+  await reconcile(args);
+  await reconcile(args);
+
+  assert.deepEqual(writes.map(item => [item.context, item.state, item.target_url, item.description]), [
+    [statusName('cli'), 'success', attemptUrl, 'Cancelled — no measurement (attempt 2)'],
+  ]);
 });
 
 test('a late cancellation clears only old pending state even after another retry starts', async () => {

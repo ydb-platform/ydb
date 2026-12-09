@@ -485,8 +485,15 @@ def check(args: argparse.Namespace) -> int:
     if args.check_result:
         # A low score is a valid measurement. The commit status gets the
         # failing conclusion; the job that produced the result succeeds.
+        # Also report the full component total from the same verified file,
+        # independent of whether any measured lines intersected the patch.
+        report_lines = sum(len(report["coverage"]) for report in reports.values())
+        report_hits = sum(line["coverage"] == "H" for report in reports.values() for line in report["coverage"])
         try:
-            result = {**totals.check_result(policy), "upload_name": receipt.name}
+            result = {
+                **totals.check_result(policy), "upload_name": receipt.name,
+                "report_totals": {"lines": report_lines, "hits": report_hits},
+            }
             args.check_result.write_text(json.dumps(result) + "\n", encoding="utf-8")
         except OSError as exc:
             raise CoverageError("could not write the patch check result") from exc

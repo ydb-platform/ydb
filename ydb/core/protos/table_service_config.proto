@@ -395,6 +395,11 @@ message TTableServiceConfig {
 
         optional uint64 MaxWriteAttempts = 8 [ default = 5 ];
         optional uint64 MaxResolveAttempts = 9 [ default = 20 ];
+        // Sum of CELLVEC payloads per DataShard TEvWrite during an explicit or memory-pressure flush.
+        // Requires EnableDataShardWritePayloadLimit. Zero disables the limit.
+        // A limited flush fails if a single CELLVEC operation exceeds the limit.
+        optional uint64 DataShardMaxWritePayloadBytes = 10 [ default = 0 ];
+        optional bool EnableDataShardWritePayloadLimit = 11 [ default = false ];
     }
 
     optional TWriteActorSettings WriteActorSettings = 72;
@@ -640,7 +645,7 @@ message TTableServiceConfig {
     // When true, map joins use the scalar hash join (DqScalarHashJoin) instead of MapJoinCore.
     // Overridable per query via PRAGMA ydb.UseScalarHashJoinForMap.
     // Only the legacy optimizer honors it, NewRBO ignores it for now.
-    optional bool UseScalarHashJoinForMap = 153 [default = false, (InvalidateCompileCache) = true];
+    optional bool UseScalarHashJoinForMap = 153 [default = true, (InvalidateCompileCache) = true];
 
     // Allows to collect point predicates for each valid index and use them for index lookup join if applicable.
     optional bool EnableLookupJoinPointPrefixes = 154 [default = true, (InvalidateCompileCache) = true];
@@ -662,4 +667,7 @@ message TTableServiceConfig {
     // hash join, which returns the three-valued result directly. It needs UseBlockHashJoin. When false, the
     // result is assembled from left joins and an aggregate, which nodes without the mark join can run.
     optional bool EnableBlockHashJoinMark = 159 [default = true, (InvalidateCompileCache) = true];
+
+    // Capture and return the new RBO operator plan at the pre-CBO checkpoint.
+    optional bool EnableNewRboPreCboSnapshot = 160 [default = false];
 };

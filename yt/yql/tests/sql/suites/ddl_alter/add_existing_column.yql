@@ -1,0 +1,4 @@
+/* custom error: Column 'xyz' already exists. */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN xyz String;

@@ -234,6 +234,8 @@ message TStateStorageConfig {
         optional uint32 RingGroupActorIdOffset = 8 [default = 0]; // used for ActorId difference for multiple replicas on one node
         optional uint32 BridgePileId = 9; // bridge pile id for this ring group when bridge mode is enabled
         optional EPileState PileState = 10; // state for this ring group's pile
+        // When true, select by ring index. When false, use each ring's UseRingSpecificNodeSelection setting.
+        optional bool UseRingIndexForNodeSelection = 11 [default = false];
     }
 
     optional uint32 SSId = 1 [default = 1];
@@ -492,6 +494,28 @@ message TLogConfig {
     optional bool IgnoreUnknownComponents = 15 [default = true];
     optional string TenantName = 16;
     optional bool EnableStructuredLogInJson = 17 [default = false];
+
+    message TSink {
+        // General sink description: source and destination
+        optional string Source = 1;
+        optional string Destination = 2;
+
+        // Common reusable batching parameters
+        optional uint32 MaxQueueSize = 3 [default = 1000000];
+        optional uint32 FlushBatchSize = 4 [default = 1000];
+        optional uint32 FlushBatchTimeout = 5 [default = 1000];
+        optional uint32 MaxBatchSize = 6 [default = 1000];
+        optional uint32 MaxWriteAttempts = 7 [default = 10];
+        optional uint32 MaxActiveWrites = 8 [default = 10];
+
+        // Send to OpenTelemetry collector
+        optional string CollectorUri = 9;
+        optional string ScopeName = 10 [default = "ydb"];
+        optional uint32 RpcTimeout = 11 [default = 5000];
+        optional uint32 FirstRetryTimeout = 12 [default = 100];
+        optional uint32 MaxRetryTimeout = 13 [default = 5000];
+    }
+    repeated TSink Sink = 18;
 }
 
 message TInterconnectConfig {
@@ -640,6 +664,31 @@ message TInterconnectConfig {
         // Minimum and maximum serialization window size.
         optional uint32 MinSerializeWindowSizeKB = 17 [default = 4];
         optional uint32 MaxSerializeWindowSizeKB = 18 [default = 256];
+
+        enum ECompressionCodec {
+            NONE = 0;
+            ZSTD = 1;
+        }
+
+        // Stream compression of v2 sessions. ZSTD opts this node in; a session is compressed only when both
+        // peers opted in (and passed their CompressionCrossDataCenterOnly checks), otherwise it stays plain.
+        optional ECompressionCodec CompressionCodec = 19 [default = NONE];
+
+        // ZSTD level used by this node when sending; negative values select the fast levels. The peer may use
+        // a different level.
+        optional sint32 CompressionLevel = 20 [default = 1];
+
+        // Also offer compression of the external data channel. It is used only when both peers offer it.
+        optional bool CompressExternalDataChannel = 21 [default = false];
+
+        // Offer and accept compression only when the data_center labels of both nodes are known and differ.
+        // Equal labels count as the same data center even across bridge piles.
+        optional bool CompressionCrossDataCenterOnly = 22 [default = false];
+
+        // Minimum wire savings, in 1/1000 of the uncompressed size and including framing, for a compressed block
+        // to be sent instead of the raw bytes (values above 1000 are clamped). 0 accepts any strictly positive
+        // saving.
+        optional uint32 CompressionMinSavingsPerMille = 23 [default = 125];
     }
 
     optional TV2Config V2Config = 70;
@@ -2694,6 +2743,11 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 StorageStatsMaxStreamsInFlight = 2 [(ControlOptions) = {
+            Description: "Maximum number of concurrent VDisk scans across storage_stats requests on one viewer node",
+            MinValue: 1,
+            MaxValue: 1024,
+            DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
 };
@@ -2992,6 +3046,7 @@ message THiveConfig {
     optional bool TrackResourceBrokerUsage = 100 [default = true, (ParamDescription) = "Whether Locals track resource broker queue usage and report it as rb/* named resources. When turned off, Locals stop polling the resource broker and reset the usage and queue limits they have reported."];
     optional double DataCenterImbalanceToBalance = 101 [default = 0.05, (ParamDescription) = "Threshold for data center imbalance: the difference between the largest and smallest per-node tablet counts of data centers, relative to the largest one. Above it, tablets are moved between data centers so that each data center runs a share of the tablets proportional to its number of nodes; tablets with data center preferences are not counted or moved. 1 disables the balancing."];
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
+    optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
 }
 
 message THealthCheckConfig {
@@ -3033,7 +3088,7 @@ message TColumnShardConfig {
     optional bool CompactionEnabled = 5 [default = true];
     optional bool TTLEnabled = 6 [default = true];
     optional bool WritingEnabled = 7 [default = true];
-    optional uint32 WritingBufferDurationMs = 8 [default = 1000];
+    optional uint32 WritingBufferDurationMs = 8 [default = 100];
     optional uint64 CompactionMemoryLimit = 10 [default = 536870912];
     optional uint64 TieringsMemoryLimit = 11 [default = 536870912];
     message TIndexMetadataMemoryLimit {
@@ -3090,7 +3145,7 @@ message TColumnShardConfig {
     optional bool DeduplicationEnabled = 46 [default = true];
     optional bool BulkUpsertRequireAllColumns = 47 [default = true];
     optional uint64 ProxyMemoryInFlightLimit = 48;
-    optional uint64 WritingBufferVolumeBytes = 49 [default = 524288];
+    optional uint64 WritingBufferVolumeBytes = 49 [default = 4194304];  // 4 MiB
     optional bool OnlyBulkUpsertWritingBuffer = 50 [default = true];
     optional uint64 BadPortionSizeLimit = 51 [default = 524288];
     optional uint64 BadPortionsLimit = 52;

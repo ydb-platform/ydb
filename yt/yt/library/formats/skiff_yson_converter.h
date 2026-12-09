@@ -9,7 +9,11 @@
 
 #include <yt/yt/library/skiff_ext/schema_match.h>
 
+#include <yt/yt/library/tz_types/tz_types.h>
+
 #include <library/cpp/skiff/skiff.h>
+
+#include <array>
 
 namespace NYT::NFormats {
 
@@ -72,20 +76,21 @@ struct TDirectWriteFunction
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
+template <NSkiff::EWireType TimeValueWireType>
 class TTzTupleParseFunction
 {
 public:
-    TTzTupleParseFunction();
     Y_FORCE_INLINE TStringBuf operator()(NSkiff::TCheckedInDebugSkiffParser* parser);
 
 private:
-    std::string Buffer_;
+    using TTraits = TDirectSkiffTypeTraits<TimeValueWireType>;
+
+    std::array<char, NTzTypes::GetTzStringSize<typename TTraits::TWire>()> Buffer_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
+template <NSkiff::EWireType TimeValueWireType>
 struct TTzTupleWriteFunction
 {
     Y_FORCE_INLINE void operator()(TStringBuf value, NSkiff::TCheckedInDebugSkiffWriter* writer) const;

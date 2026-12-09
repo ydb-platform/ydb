@@ -531,4 +531,11 @@ message TFeatureFlags {
     // Enables TTL for compact fulltext and JSON indexes (postings are deleted
     // with negative delta segments written by the distributed erase transaction).
     optional bool EnableFulltextIndexTtl = 418 [default = true];
+    // Logical table checksums for server-side S3 and FS export/import
+    optional bool EnableBackupTableChecksum = 419 [default = false];
+    // Enable after all static and dynamic nodes support UseRingIndexForNodeSelection.
+    // For rollback, disable adoption and automatic management for the affected subsystems.
+    // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
+    // before starting older binaries. A write-only group can already carry the new policy.
+    optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
 }

@@ -1367,7 +1367,6 @@ namespace NKikimr::NDDisk {
         ui64 PersistentBufferInMemoryCacheSize = 0;
         TInstant StartedAt;
 
-        ui64 CalcPersistentBufferInMemoryCacheSize();
 
         void SanitizePersistentBufferInMemoryCache();
         void SanitizePersistentBufferInMemoryCache(ui64 tabletId, ui32 generation, ui64 lsn, TPersistentBuffer::TRecord& record, ui8 directBlockGroupIndex = 0);

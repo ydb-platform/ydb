@@ -85,6 +85,20 @@ TContinuationToken WaitForWriteToken(IWriteSession& session) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(WriteSessionConnect) {
+    Y_UNIT_TEST(DirectWriteRefreshesEndpointsWithDiscoveryOff) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off));
+        TTopicClient client(driver);
+        auto session = client.CreateWriteSession(
+            TWriteSessionSettings()
+                .Path(setup.GetTopicPath())
+                .MessageGroupId(TEST_MESSAGE_GROUP_ID)
+                .PartitionId(0)
+                .DirectWriteToPartition(true));
+
+        UNIT_ASSERT_VALUES_EQUAL(session->GetInitSeqNo().GetValue(TDuration::Seconds(15)), 0u);
+    }
+
     // After TDriver::Stop the driver scope is cancelled. DirectWriteToPartition
     // (false) makes reconnect call Connect() with a still-live ClientContext.
     // Connect must AbortImpl instead of creating children of that context.

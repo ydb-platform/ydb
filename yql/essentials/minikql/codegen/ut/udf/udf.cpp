@@ -29,6 +29,7 @@ public:
 REGISTER_MODULES(TUnwindTestModule)
 
 extern "C" YQL_UDF_API int ThrowFromUdf() {
+    // NOLINTNEXTLINE(hicpp-exception-baseclass): exercise unwinding with a UDF-local exception type.
     throw TLocalException{42};
 }
 

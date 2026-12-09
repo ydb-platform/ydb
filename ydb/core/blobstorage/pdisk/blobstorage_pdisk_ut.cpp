@@ -387,6 +387,21 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
     }
 
+    Y_UNIT_TEST(ChunkForgetDeduplicatesValidChunk) {
+        TActorTestContext testCtx(FewChunksSettings());
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        vdisk.ReserveChunk();
+        const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk, chunk}), NKikimrProto::OK);
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk}), NKikimrProto::ERROR);
+    }
+
     Y_UNIT_TEST(ChunkForgetDeduplicatesInRequestOrder) {
         const NPDisk::TEvChunkForget ev(1, 1, {5, 3, 5, 4, 3});
         NPDisk::TChunkForget request(ev, {}, 0);

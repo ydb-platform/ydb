@@ -221,9 +221,11 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
         FillVectorIndexes(shardInfo.PathId, request);
         FillFulltextIndexes(shardInfo.PathId, request);
 
-        request.MutableExpiration()->SetColumnId(tableInfo->GetTTLColumnId());
-        request.MutableExpiration()->SetWallClockTimestamp(wallClock.GetValue());
-        request.MutableExpiration()->SetColumnUnit(settings.GetColumnUnit());
+        auto* expiration = request.VectorIndexesSize()
+            ? request.MutableVectorExpiration() : request.MutableExpiration();
+        expiration->SetColumnId(tableInfo->GetTTLColumnId());
+        expiration->SetWallClockTimestamp(wallClock.GetValue());
+        expiration->SetColumnUnit(settings.GetColumnUnit());
 
         const auto& sysSettings = settings.GetSysSettings();
         request.MutableLimits()->SetBatchMaxBytes(sysSettings.GetBatchMaxBytes());
@@ -426,6 +428,8 @@ private:
             result.SetOwnerId(postingPath->PathId.OwnerId);
             result.SetPathId(postingPath->PathId.LocalPathId);
             result.SetSchemaVersion(postingTable->AlterVersion);
+            result.SetPostingTablePath(TPath::Init(postingPath->PathId, Self).PathString());
+            result.AddPostingKeyColumns(NTableIndex::NKMeans::ParentColumn);
 
             Y_ABORT_UNLESS(postingColumns.contains(NTableIndex::NKMeans::ParentColumn));
             result.SetParentColumnId(postingColumns.at(NTableIndex::NKMeans::ParentColumn));
@@ -439,6 +443,7 @@ private:
                 auto& keyMap = *result.AddKeyMap();
                 keyMap.SetIndexColumnId(postingColumns.at(columnIt->second.Name));
                 keyMap.SetMainColumnId(mainKeyId);
+                result.AddPostingKeyColumns(columnIt->second.Name);
             }
 
             const TString& embedding = indexKeys.back();

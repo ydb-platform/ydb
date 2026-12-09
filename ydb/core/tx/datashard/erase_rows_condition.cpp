@@ -199,8 +199,8 @@ public:
     {
     }
 
-    void AddToRequest(NKikimrTxDataShard::TEvEraseRowsRequest& request) const override {
-        auto& proto = *request.MutableExpiration();
+    void AddToRequest(NKikimrTxDataShard::TEvEraseRowsRequest& request, bool vectorErase) const override {
+        auto& proto = vectorErase ? *request.MutableVectorExpiration() : *request.MutableExpiration();
         proto.SetColumnId(ColumnId);
         proto.SetWallClockTimestamp(WallClockInstant.GetValue());
         proto.SetColumnUnit(Unit);
@@ -269,6 +269,8 @@ IEraseRowsCondition* CreateEraseRowsConditionImpl(const TProto& proto) {
     switch (proto.GetConditionCase()) {
         case TProto::kExpiration:
             return new TExpirationCondition(proto.GetExpiration());
+        case TProto::kVectorExpiration:
+            return new TExpirationCondition(proto.GetVectorExpiration());
         default:
             return nullptr;
     }

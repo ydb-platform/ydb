@@ -18,6 +18,9 @@
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
+#include <util/generic/ylimits.h>
+
+#include <functional>
 
 namespace NKikimr::NDataShard::NBuildIndex {
 
@@ -61,6 +64,12 @@ struct TEvReadTableRangeRequest : public TEventLocal<TEvReadTableRangeRequest, E
 
     // Optional snapshot version. When unset the shard picks a repeatable version.
     TMaybe<TRowVersion> Snapshot;
+    // Read at this version or at a newer version if the shard already discarded it.
+    TMaybe<TRowVersion> MinimumSnapshot;
+
+    // Optional projection applied to each incoming row. Only projected cells
+    // are retained, so scanning a large table need not buffer its contents.
+    std::function<void(TConstArrayRef<TCell>, TOwnedCellVecBatch&)> ProjectRow;
 };
 
 // Result of one request. Rows reference the DataShard batches and stay valid
@@ -72,12 +81,13 @@ struct TEvReadTableRangeResponse : public TEventLocal<TEvReadTableRangeResponse,
     // PathId of the table the request was resolved to. Set on success.
     TPathId PathId;
     TVector<TEvDataShard::TEvReadResult::TPtr> Batches;
+    TVector<TOwnedCellVecBatch> ProjectedBatches;
 
     explicit TEvReadTableRangeResponse(ui64 requestId)
         : RequestId(requestId)
     {}
 };
 
-NActors::IActor* CreateTableRangeReader();
+NActors::IActor* CreateTableRangeReader(ui32 maxRetries = Max<ui32>());
 
 } // namespace NKikimr::NDataShard::NBuildIndex

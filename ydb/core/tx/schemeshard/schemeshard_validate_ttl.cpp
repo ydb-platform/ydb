@@ -83,6 +83,10 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     }
 
     case TTtlProto::kDisabled:
+        if (ttl.GetDisabled().HasVectorIndexTtl()) {
+            errStr = "VectorIndexTtl is an internal TTL storage field";
+            return false;
+        }
         break;
 
     default:

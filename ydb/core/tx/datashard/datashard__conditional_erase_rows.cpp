@@ -14,6 +14,8 @@
 #include <util/string/builder.h>
 #include <yql/essentials/parser/pg_wrapper/postgresql/src/backend/catalog/pg_type_d.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -37,6 +39,14 @@ protected:
 };
 
 class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, public IScan, public IEraserOps {
+    using TEraseRequest = NKikimrTxDataShard::TEvEraseRowsRequest;
+    using TEraseResponse = NKikimrTxDataShard::TEvEraseRowsResponse;
+
+    struct TPendingEraseBatch {
+        TEraseRequest Record;
+        TRowVersion PostingReadFloor;
+    };
+
     struct TDataShardId {
         TActorId ActorId;
         ui64 TabletId;
@@ -148,7 +158,8 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
     }
 
     static THolder<TEvDataShard::TEvEraseRowsRequest> MakeEraseRowsRequest(const TTableId& tableId,
-            IEraseRowsCondition* condition, const TVector<TKey>& keyOrder, TVector<TString>& keys)
+            IEraseRowsCondition* condition, const TVector<TKey>& keyOrder, TVector<TString>& keys,
+            TMaybe<TRowVersion> vectorScanBoundary)
     {
         auto request = MakeHolder<TEvDataShard::TEvEraseRowsRequest>();
 
@@ -164,14 +175,31 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
             request->Record.AddKeyColumns(std::move(key));
         }
 
-        condition->AddToRequest(request->Record);
+        condition->AddToRequest(request->Record, vectorScanBoundary.Defined());
+        if (vectorScanBoundary) {
+            vectorScanBoundary->ToProto(request->Record.MutableVectorScanBoundary());
+        }
 
         return request;
     }
 
     void SendEraseRowsRequest() {
-        Send(CreateEraser(), MakeEraseRowsRequest(TableId, Condition.Get(), KeyOrder, SerializedKeys.GetKeys()));
+        auto request = MakeEraseRowsRequest(TableId, Condition.Get(), KeyOrder, SerializedKeys.GetKeys(),
+            VectorScanBoundary);
+        if (VectorScanBoundary) {
+            request->VectorPostingReadFloor = BatchPostingReadFloor;
+            PendingEraseBatches.push_back({request->Record, BatchPostingReadFloor});
+            BatchPostingReadFloor = TRowVersion::Min();
+        }
+        Send(CreateEraser(), std::move(request));
         SerializedKeys.Clear();
+    }
+
+    void SendPendingEraseBatch() {
+        auto request = MakeHolder<TEvDataShard::TEvEraseRowsRequest>();
+        request->Record.CopyFrom(PendingEraseBatches.back().Record);
+        request->VectorPostingReadFloor = PendingEraseBatches.back().PostingReadFloor;
+        Send(CreateEraser(), std::move(request));
     }
 
     void Reply(EStatus status = EStatus::Done) {
@@ -182,7 +210,7 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
             response->Record.SetStatus(status == EStatus::Exception
                 ? NKikimrTxDataShard::TEvConditionalEraseRowsResponse::ERASE_ERROR
                 : NKikimrTxDataShard::TEvConditionalEraseRowsResponse::ABORTED);
-        } else if (!Success) {
+        } else if (!Success || (NoMoreData && DeferredEraseError)) {
             response->Record.SetStatus(NKikimrTxDataShard::TEvConditionalEraseRowsResponse::ERASE_ERROR);
         } else if (!NoMoreData) {
             response->Record.SetStatus(NKikimrTxDataShard::TEvConditionalEraseRowsResponse::PARTIAL);
@@ -190,7 +218,7 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
             response->Record.SetStatus(NKikimrTxDataShard::TEvConditionalEraseRowsResponse::OK);
         }
 
-        response->Record.SetErrorDescription(Error);
+        response->Record.SetErrorDescription(Error ? Error : (NoMoreData ? DeferredEraseError : TString()));
         Stats.ToProto(*response->Record.MutableStats());
 
         Send(ReplyTo, std::move(response));
@@ -199,10 +227,38 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
     void Handle(TEvDataShard::TEvEraseRowsResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        Success = (record.GetStatus() == NKikimrTxDataShard::TEvEraseRowsResponse::OK);
-        Error = record.GetErrorDescription();
-
         CloseEraser();
+
+        Success = record.GetStatus() == TEraseResponse::OK;
+        Error = record.GetErrorDescription();
+        if (!PendingEraseBatches.empty()) {
+            if (record.GetStatus() == TEraseResponse::BATCH_TOO_LARGE) {
+                auto& batch = PendingEraseBatches.back();
+                const int size = batch.Record.KeyColumnsSize();
+                if (size > 1) {
+                    // This response arrives before any proposal was sent. Retry
+                    // the halves independently, keeping each row's erase atomic.
+                    const int mid = size / 2;
+                    auto first = batch;
+                    first.Record.MutableKeyColumns()->DeleteSubrange(mid, size - mid);
+                    batch.Record.MutableKeyColumns()->DeleteSubrange(0, mid);
+                    PendingEraseBatches.push_back(std::move(first));
+                    SendPendingEraseBatch();
+                    return;
+                }
+
+                // Keep this row for a later sweep and let the scan reach the
+                // remaining keys. Surface the error at the end of the scan.
+                DeferredEraseError = Error;
+                Error.clear();
+                Success = true;
+            }
+            PendingEraseBatches.pop_back();
+            if (Success && !PendingEraseBatches.empty()) {
+                SendPendingEraseBatch();
+                return;
+            }
+        }
 
         if (NoMoreData || !Success) {
             Driver->Touch(EScan::Final);
@@ -220,7 +276,7 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
 public:
     explicit TCondEraseScan(TDataShard* ds, const TActorId& replyTo,
         const TString& databaseName, const TTableId& tableId, ui64 txId,
-        THolder<IEraseRowsCondition> condition, const TLimits& limits
+        THolder<IEraseRowsCondition> condition, const TLimits& limits, TMaybe<TRowVersion> vectorScanBoundary = Nothing()
     )
         : IActorCallback(static_cast<TReceiveFunc>(&TCondEraseScan::StateWork), NKikimrServices::TActivity::CONDITIONAL_ERASE_ROWS_SCAN_ACTOR)
         , DatabaseName(databaseName)
@@ -229,6 +285,7 @@ public:
         , ReplyTo(replyTo)
         , TxId(txId)
         , Condition(std::move(condition))
+        , VectorScanBoundary(vectorScanBoundary)
         , Driver(nullptr)
         , SerializedKeys(limits.GetBatchMaxBytes(), limits.GetBatchMaxKeys())
         , NoMoreData(false)
@@ -272,7 +329,9 @@ public:
 
         Condition->Prepare(Scheme, 0);
 
-        return {EScan::Feed, {}};
+        IScan::TConf conf;
+        conf.ReadRowVersion = VectorScanBoundary.Defined();
+        return {EScan::Feed, conf};
     }
 
     void Registered(TActorSystem* sys, const TActorId&) override {
@@ -284,9 +343,13 @@ public:
         return EScan::Feed;
     }
 
-    EScan Feed(TArrayRef<const TCell>, const TRow& row) override {
+    EScan Feed(TArrayRef<const TCell> key, const TRow& row) override {
+        return FeedWithVersion(key, row, TRowVersion::Min());
+    }
+
+    EScan FeedWithVersion(TArrayRef<const TCell>, const TRow& row, TRowVersion version) override {
         Stats.IncProcessed();
-        if (!Condition->Check(row)) {
+        if ((VectorScanBoundary && version > *VectorScanBoundary) || !Condition->Check(row)) {
             return EScan::Feed;
         }
 
@@ -296,10 +359,12 @@ public:
             // Send the current batch and keep this row for the next one.
             SendEraseRowsRequest();
             SerializedKeys.Add(std::move(serializedKey));
+            BatchPostingReadFloor = version;
             return EScan::Sleep;
         }
 
         SerializedKeys.Add(std::move(serializedKey));
+        BatchPostingReadFloor = Max(BatchPostingReadFloor, version);
         if (SerializedKeys.CheckLimits()) {
             return EScan::Feed;
         }
@@ -382,17 +447,21 @@ private:
     TActorId ReplyTo;
     const ui64 TxId;
     THolder<IEraseRowsCondition> Condition;
+    const TMaybe<TRowVersion> VectorScanBoundary;
 
     IDriver* Driver;
     TIntrusiveConstPtr<TScheme> Scheme;
     TVector<TKey> KeyOrder;
     TVector<TTag> ScanTags;
     TSerializedKeys SerializedKeys;
+    TVector<TPendingEraseBatch> PendingEraseBatches;
+    TRowVersion BatchPostingReadFloor;
 
     TStats Stats;
     bool NoMoreData;
     bool Success;
     TString Error;
+    TString DeferredEraseError;
 
 }; // TCondEraseScan
 
@@ -402,8 +471,8 @@ public:
             TDataShard* ds, const TActorId& replyTo,
             const TString& databaseName, const TTableId& tableId, ui64 txId,
             THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes,
-            TVectorIndexes vectorIndexes, TFulltextIndexes fulltextIndexes)
-        : TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits)
+            TVectorIndexes vectorIndexes, TFulltextIndexes fulltextIndexes, TMaybe<TRowVersion> vectorScanBoundary)
+        : TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits, vectorScanBoundary)
         , Indexes(std::move(indexes))
         , VectorIndexes(std::move(vectorIndexes))
         , FulltextIndexes(std::move(fulltextIndexes))
@@ -486,25 +555,10 @@ private:
 
 }; // TIndexedCondEraseScan
 
-static TLimits IndexedLimits(const TLimits& orig, const TVectorIndexes& vectorIndexes) {
-    ui32 maxOverlap = 1;
-    for (auto& index: vectorIndexes) {
-        if (index.OverlapClusters > maxOverlap) {
-            maxOverlap = index.OverlapClusters;
-        }
-    }
-    if (maxOverlap > 1) {
-        TLimits limits = orig;
-        limits.SetBatchMaxBytes(orig.GetBatchMaxBytes() / maxOverlap);
-        return limits;
-    }
-    return orig;
-}
-
 IScan* CreateCondEraseScan(
         TDataShard* ds, const TActorId& replyTo, const TString& databaseName, const TTableId& tableId, ui64 txId,
         THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes, TVectorIndexes vectorIndexes,
-        TFulltextIndexes fulltextIndexes)
+        TFulltextIndexes fulltextIndexes, TMaybe<TRowVersion> vectorScanBoundary)
 {
     Y_ENSURE(ds);
     Y_ENSURE(condition.Get());
@@ -512,9 +566,8 @@ IScan* CreateCondEraseScan(
     if (!indexes && vectorIndexes.empty() && fulltextIndexes.empty()) {
         return new TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits);
     } else {
-        auto indexedLimits = IndexedLimits(limits, vectorIndexes);
         return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition),
-            indexedLimits, std::move(indexes), std::move(vectorIndexes), std::move(fulltextIndexes));
+            limits, std::move(indexes), std::move(vectorIndexes), std::move(fulltextIndexes), vectorScanBoundary);
     }
 }
 
@@ -549,6 +602,8 @@ static TVectorIndexes GetVectorIndexes(const NKikimrTxDataShard::TEvConditionalE
         description.PrefixColumnNames.assign(index.GetPrefixColumnNames().begin(), index.GetPrefixColumnNames().end());
         description.LevelTablePath = index.GetLevelTablePath();
         description.PrefixTablePath = index.GetPrefixTablePath();
+        description.PostingTablePath = index.GetPostingTablePath();
+        description.PostingKeyColumns.assign(index.GetPostingKeyColumns().begin(), index.GetPostingKeyColumns().end());
         description.Settings = index.GetSettings();
         description.OverlapClusters = index.GetOverlapClusters();
         description.OverlapRatio = index.GetOverlapRatio();
@@ -664,7 +719,46 @@ static bool CheckUnit(NScheme::TTypeInfo type, NKikimrSchemeOp::TTTLSettings::EU
     }
 }
 
+class TDataShard::TTxFenceVectorTtl final : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+public:
+    TTxFenceVectorTtl(TDataShard* self, TEvDataShard::TEvConditionalEraseRowsRequest::TPtr ev)
+        : TTransactionBase(self)
+        , Event(std::move(ev))
+    {}
+
+    TTxType GetTxType() const override {
+        return TXTYPE_READ;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        // Close the current write version before starting the scan. Otherwise
+        // an idle shard can reuse that version for a delete and reinsert.
+        const auto readVersion = Self->GetMvccTxVersion(EMvccTxMode::ReadOnly);
+        Self->PromoteImmediatePostExecuteEdges(readVersion, EPromotePostExecuteEdges::RepeatableRead, txc);
+        const auto [edge, repeatable, waitStep] = Self->CalculateFollowerReadEdge();
+        Boundary = repeatable || edge.IsMin() ? edge : edge.Prev();
+        Self->GetSnapshotManager().PromoteCompleteEdge(Boundary, txc);
+        if (waitStep) {
+            Self->WaitPlanStep(waitStep);
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        Self->HandleConditionalEraseRows(Event, ctx, Boundary);
+    }
+
+private:
+    TEvDataShard::TEvConditionalEraseRowsRequest::TPtr Event;
+    TRowVersion Boundary;
+};
+
 void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, const TActorContext& ctx) {
+    HandleConditionalEraseRows(ev, ctx);
+}
+
+void TDataShard::HandleConditionalEraseRows(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev,
+        const TActorContext& ctx, TMaybe<TRowVersion> vectorScanBoundary) {
     using TEvRequest = TEvDataShard::TEvConditionalEraseRowsRequest;
     using TEvResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
 
@@ -711,25 +805,41 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
         ui64 localTxId = 0;
         THolder<IScan> scan;
 
+        const bool vectorErase = record.HasVectorExpiration();
+        const size_t vectorIndexCount = std::count_if(userTable->Indexes.begin(), userTable->Indexes.end(), [](const auto& entry) {
+            return entry.second.Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        });
+        if (vectorIndexCount != size_t(record.VectorIndexesSize()) || vectorErase != (vectorIndexCount > 0)) {
+            badRequest("Conditional erase does not include the table's vector indexes");
+            ctx.Send(ev->Sender, std::move(response));
+            return;
+        }
+
         switch (condition) {
-            case TEvRequest::ProtoRecordType::kExpiration: {
-                const ui32 columnId = record.GetExpiration().GetColumnId();
+            case TEvRequest::ProtoRecordType::kExpiration:
+            case TEvRequest::ProtoRecordType::kVectorExpiration: {
+                const auto& expiration = vectorErase ? record.GetVectorExpiration() : record.GetExpiration();
+                const ui32 columnId = expiration.GetColumnId();
                 auto column = userTable->Columns.find(columnId);
 
                 if (column != userTable->Columns.end()) {
                     TString error;
-                    if (!CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
+                    if (!CheckUnit(column->second.Type, expiration.GetColumnUnit(), error)) {
                         badRequest(error);
                     } else if (record.VectorIndexesSize() && !AppData()->FeatureFlags.GetEnableVectorIndexTtl()) {
                         badRequest("EnableVectorIndexTtl is disabled");
                     } else if (record.FulltextIndexesSize() && !AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
                         badRequest("EnableFulltextIndexTtl is disabled");
                     } else {
+                        if (vectorErase && !vectorScanBoundary) {
+                            Execute(new TTxFenceVectorTtl(this, std::move(ev)));
+                            return;
+                        }
                         localTxId = NextTieBreakerIndex++;
                         const auto tableId = TTableId(PathOwnerId, localPathId, record.GetSchemaVersion());
                         scan.Reset(CreateCondEraseScan(this, ev->Sender, record.GetDatabaseName(), tableId, localTxId,
                             THolder(CreateEraseRowsCondition(record)), record.GetLimits(), GetIndexes(record),
-                            GetVectorIndexes(record), GetFulltextIndexes(record)));
+                            GetVectorIndexes(record), GetFulltextIndexes(record), vectorScanBoundary));
                     }
                 } else {
                     badRequest(TStringBuilder() << "Unknown column id: " << columnId);
@@ -766,7 +876,7 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
                     .SetReadAhead(readAheadLo, readAheadHi)
                     .SetReadPrio(TScanOptions::EReadPrio::Low)
             );
-            InFlightCondErase.Enqueue(localTxId, scanId, condition);
+            InFlightCondErase.Enqueue(localTxId, scanId, condition, vectorScanBoundary);
         }
     } else {
         badRequest(TStringBuilder() << "Unknown table id: " << localPathId);

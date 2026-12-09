@@ -45,6 +45,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
     using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
     using TResolve = NSchemeCache::TSchemeCacheRequest;
     using TEvResolve = TEvTxProxySchemeCache::TEvResolveKeySet;
+    using TPostingLookupRows = TVector<std::pair<TSerializedCellVec, ui32>>;
 
     class TTableInfo {
         template <typename T, typename TExtractor>
@@ -140,14 +141,13 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             PresentRows.Set(row);
         }
 
-        // Adds a key that does not correspond to its own main table row, e.g. a
-        // posting table key of a vector index: one row may resolve to several
-        // clusters and thus to several keys.
-        void AddMapped(TString&& key, ui32 mainRow) {
-            const size_t keyIndex = Keys.size();
-            Keys.emplace_back(std::move(key));
-            PresentRows.Set(keyIndex);
-            MainRowIndexes.push_back(mainRow);
+        void AddVectorPosting(ui64 parent, ui32 mainRow, const TString& mainKey) {
+            if (VectorPostingKeys.empty() || VectorPostingKeys.back().GetMainRowIndex() != mainRow) {
+                auto& group = VectorPostingKeys.emplace_back();
+                group.SetMainRowIndex(mainRow);
+                group.SetMainKey(mainKey);
+            }
+            VectorPostingKeys.back().AddParents(parent);
         }
 
         TVector<TString>& GetKeys() {
@@ -158,14 +158,14 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             return PresentRows;
         }
 
-        const TVector<ui32>& GetMainRowIndexes() const {
-            return MainRowIndexes;
+        auto& GetVectorPostingKeys() {
+            return VectorPostingKeys;
         }
 
     private:
         TVector<TString> Keys;
         TDynBitMap PresentRows;
-        TVector<ui32> MainRowIndexes;
+        TVector<NKikimrTxDataShard::TDistributedEraseTransaction::TVectorPostingKeys> VectorPostingKeys;
     }; // TShardKeys
 
     // Resolution of main table rows into posting clusters for one vector index.
@@ -174,7 +174,9 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
         NActors::TActorId ResolverId;
         ui64 RequestId = 0;
         bool InFlight = false;
+        bool LookingUpPostings = false;
         TVector<TString> Vectors;
+        TVector<ui32> EmptyStringRows;
         TVector<TSerializedCellVec> Prefixes;
         TVector<TVector<NTableIndex::NKMeans::TClusterId>> Clusters;
         // Main table key cells in the posting key order, per request row.
@@ -662,6 +664,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
 
         switch (record.GetConditionCase()) {
         case NKikimrTxDataShard::TEvEraseRowsRequest::kExpiration:
+        case NKikimrTxDataShard::TEvEraseRowsRequest::kVectorExpiration:
             break;
         default:
             return BadRequest(TStringBuilder() << "Unknown condition"
@@ -670,6 +673,9 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
 
         if (!record.KeyColumnsSize()) {
             return Reply(TEvResponse::OK);
+        }
+        if (!VectorIndexes.empty() && (!record.HasVectorExpiration() || !record.HasVectorScanBoundary())) {
+            return BadRequest("Vector erase requires a scan boundary");
         }
 
         KeyColumnIdToIdx.clear();
@@ -779,6 +785,9 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 const TCell& embedding = keyCells.GetCells()[KeyColumnIdToIdx.at(index.EmbeddingColumnId)];
                 if (embedding.IsNull() || !embedding.Size()) {
                     state.Vectors.emplace_back();
+                    if (!embedding.IsNull()) {
+                        state.EmptyStringRows.push_back(i);
+                    }
                 } else {
                     state.Vectors.emplace_back(embedding.Data(), embedding.Size());
                 }
@@ -1294,10 +1303,19 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 for (TString& key : shardKeys.GetKeys()) {
                     request.AddKeyColumns(std::move(key));
                 }
+                for (auto& group : shardKeys.GetVectorPostingKeys()) {
+                    *tx.AddVectorPostingKeys() = std::move(group);
+                }
 
                 switch (record.GetConditionCase()) {
                 case NKikimrTxDataShard::TEvEraseRowsRequest::kExpiration:
                     request.MutableExpiration()->CopyFrom(record.GetExpiration());
+                    break;
+                case NKikimrTxDataShard::TEvEraseRowsRequest::kVectorExpiration:
+                    request.MutableVectorExpiration()->CopyFrom(record.GetVectorExpiration());
+                    if (tableId == MainTableId) {
+                        request.MutableVectorScanBoundary()->CopyFrom(record.GetVectorScanBoundary());
+                    }
                     break;
                 default:
                     Y_ENSURE(false, "Unknown condition: " << static_cast<ui32>(record.GetConditionCase()));
@@ -1318,9 +1336,8 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 } else {
                     auto& dependency = *tx.AddDependencies();
                     dependency.SetShardId(mainShardId);
-                    dependency.SetPresentRows(SerializeBitMap(shardKeys.GetPresentRows()));
-                    for (const ui32 mainRow : shardKeys.GetMainRowIndexes()) {
-                        dependency.AddMainRowIndexes(mainRow);
+                    if (!tx.VectorPostingKeysSize()) {
+                        dependency.SetPresentRows(SerializeBitMap(shardKeys.GetPresentRows()));
                     }
                 }
             }
@@ -1339,7 +1356,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
         for (const auto& [shardId, tx] : txs) {
             const ui64 txBytes = tx.ByteSizeLong();
             if (txBytes > MaxDistributedEraseTxBytes) {
-                return ExecError(TStringBuilder() << "Distributed erase transaction is too big"
+                return Reply(TEvResponse::BATCH_TOO_LARGE, TStringBuilder() << "Distributed erase transaction is too big"
                     << ": shard# " << shardId
                     << ", size# " << txBytes
                     << ", limit# " << MaxDistributedEraseTxBytes);
@@ -1397,7 +1414,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             }
 
             state.Clusters.resize(state.MainKeys.size());
-            if (!hasVectors && index.PrefixColumnNames.empty()) {
+            if (!hasVectors && index.PrefixColumnNames.empty() && state.EmptyStringRows.empty()) {
                 continue;
             }
 
@@ -1409,14 +1426,8 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             settings.IndexSettings = index.Settings;
             settings.OverlapClusters = index.OverlapClusters;
             settings.OverlapRatio = index.OverlapRatio;
-            settings.IncludeLegacyTies = true;
-            // TTL conditional erase has no snapshot: the main table is scanned
-            // at the current state and the erase is re-validated by the main
-            // transaction. Snapshot in the resolver only applies to level table
-            // reads, while the prefix table is always read from its latest
-            // version (it is mutable: new prefixes are inserted on demand), so
-            // a snapshot would not make prefix resolution consistent.
-            settings.Snapshot = Nothing();
+            settings.CheckPostingKeys = true;
+            settings.MinimumPrefixSnapshot = Request->Get()->VectorPostingReadFloor;
 
             state.ResolverId = RegisterWithSameMailbox(NBuildIndex::CreateVectorResolveActor(settings));
             state.RequestId = NextVectorResolveRequestId++;
@@ -1471,7 +1482,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 << ", issues# " << msg->Issues.ToString());
         }
 
-        if (msg->Clusters.size() != state->MainKeys.size()) {
+        if (msg->Clusters.size() != state->MainKeys.size() || msg->NeedsPostingLookup.size() != state->MainKeys.size()) {
             return ExecError(TStringBuilder() << "Vector index rows count mismatch"
                 << ": index# " << VectorIndexes[state->Index].TableId
                 << ", expected# " << state->MainKeys.size()
@@ -1479,6 +1490,92 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
         }
 
         state->Clusters = std::move(msg->Clusters);
+        for (ui32 row : state->EmptyStringRows) {
+            if (state->Clusters[row].empty()) {
+                msg->NeedsPostingLookup[row] = true;
+            }
+        }
+
+        TPostingLookupRows lookupRows;
+        for (ui32 row = 0; row < msg->NeedsPostingLookup.size(); ++row) {
+            if (msg->NeedsPostingLookup[row]) {
+                lookupRows.emplace_back(state->MainKeys[row], row);
+            }
+        }
+        if (!lookupRows.empty()) {
+            return LookupVectorPostings(*state, std::move(lookupRows));
+        }
+        FinishVectorResolve();
+    }
+
+    void LookupVectorPostings(TVectorResolveState& state, TPostingLookupRows lookupRows) {
+        const auto& index = VectorIndexes[state.Index];
+        if (index.PostingTablePath.empty() || index.PostingKeyColumns.size() != index.KeyMap.size() + 1) {
+            return SchemeError(TStringBuilder() << "Missing vector posting table description: " << index.TableId);
+        }
+        if (!PostingReader) {
+            PostingReader = RegisterWithSameMailbox(NBuildIndex::CreateTableRangeReader(NBuildIndex::VectorTtlReadRetryLimit));
+        }
+
+        auto request = MakeHolder<NBuildIndex::TEvReadTableRangeRequest>();
+        request->RequestId = state.RequestId;
+        request->DatabaseName = DatabaseName;
+        request->TablePath = index.PostingTablePath;
+        request->Columns = index.PostingKeyColumns;
+        request->FromKey = TSerializedCellVec(TVector<TCell>(index.PostingKeyColumns.size()));
+        request->MinimumSnapshot = Request->Get()->VectorPostingReadFloor;
+        const auto& postingTypes = TableInfos.at(index.TableId).GetKeyDesc()->KeyColumnTypes;
+        auto compare = [types = TVector<NScheme::TTypeInfo>(postingTypes.begin() + 1, postingTypes.end())](
+            TConstArrayRef<TCell> lhs, TConstArrayRef<TCell> rhs)
+        {
+            return CompareTypedCellVectors(lhs.data(), rhs.data(), types.data(), types.size());
+        };
+        std::sort(lookupRows.begin(), lookupRows.end(), [&](const auto& lhs, const auto& rhs) {
+            return compare(lhs.first.GetCells(), rhs.first.GetCells()) < 0;
+        });
+
+        // The posting PK begins with the cluster id. Match by its suffix, and
+        // keep only the row number and cluster id instead of buffering the table.
+        request->ProjectRow = [rows = std::move(lookupRows), compare = std::move(compare)](
+            TConstArrayRef<TCell> cells, TOwnedCellVecBatch& result)
+        {
+            const auto key = cells.Slice(1);
+            const auto it = std::lower_bound(rows.begin(), rows.end(), key, [&](const auto& row, TConstArrayRef<TCell> value) {
+                return compare(row.first.GetCells(), value) < 0;
+            });
+            if (it != rows.end() && compare(it->first.GetCells(), key) == 0) {
+                const TCell matched[] = {TCell::Make(it->second), cells.front()};
+                result.Append(matched);
+            }
+        };
+        state.LookingUpPostings = true;
+        Send(PostingReader, request.Release());
+    }
+
+    void HandleVectorPostings(NBuildIndex::TEvReadTableRangeResponse::TPtr& ev) {
+        if (Cancelled) {
+            return;
+        }
+        const auto& response = *ev->Get();
+        for (auto& state : VectorResolveStates) {
+            if (!state.LookingUpPostings || response.RequestId != state.RequestId) {
+                continue;
+            }
+            if (!response.Success || response.PathId != VectorIndexes[state.Index].TableId.PathId) {
+                return SchemeError(TStringBuilder() << "Cannot read vector postings for " << VectorIndexes[state.Index].TableId
+                    << ": " << response.Issues.ToString());
+            }
+            for (const auto& batch : response.ProjectedBatches) {
+                for (const auto& cells : batch) {
+                    state.Clusters.at(cells[0].AsValue<ui32>()).push_back(cells[1].AsValue<ui64>());
+                }
+            }
+            state.LookingUpPostings = false;
+            return FinishVectorResolve();
+        }
+    }
+
+    void FinishVectorResolve() {
         if (--VectorResolvesRemaining) {
             return;
         }
@@ -1496,12 +1593,10 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
 
             for (size_t row = 0; row < state.Clusters.size(); ++row) {
                 const auto& mainKey = state.MainKeys[row];
+                TVector<TCell> cells(1);
+                cells.insert(cells.end(), mainKey.GetCells().begin(), mainKey.GetCells().end());
                 for (const auto cluster : state.Clusters[row]) {
-                    TVector<TCell> cells(Reserve(1 + mainKey.GetCells().size()));
-                    cells.push_back(TCell::Make(cluster));
-                    for (const auto& cell : mainKey.GetCells()) {
-                        cells.push_back(cell);
-                    }
+                    cells.front() = TCell::Make(cluster);
 
                     const ui64 shardId = GetShardId(TTableRange(cells), info.GetKeyDesc());
 
@@ -1510,7 +1605,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                         it = Keys[index.TableId].emplace(shardId, TShardKeys()).first;
                     }
 
-                    it->second.AddMapped(TSerializedCellVec::Serialize(cells), static_cast<ui32>(row));
+                    it->second.AddVectorPosting(cluster, static_cast<ui32>(row), mainKey.GetBuffer());
                 }
             }
         }
@@ -1808,6 +1903,9 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 Send(std::exchange(state.ResolverId, TActorId()), new TEvents::TEvPoisonPill());
             }
         }
+        if (PostingReader) {
+            Send(std::exchange(PostingReader, TActorId()), new TEvents::TEvPoisonPill());
+        }
 
         if (ResolvingKeys) {
             return;
@@ -1875,6 +1973,7 @@ public:
     STATEFN(StateResolveVectors) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NBuildIndex::TEvVectorResolveResponse, HandleVectorResolve);
+            hFunc(NBuildIndex::TEvReadTableRangeResponse, HandleVectorPostings);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
         default:
             return StatePrepareBase(ev);
@@ -1918,6 +2017,7 @@ private:
     TVector<TString> IndexColumnValues;
     THashMap<ui32, ui32> KeyColumnIdToIdx;
     TVector<TVectorResolveState> VectorResolveStates;
+    TActorId PostingReader;
     size_t VectorResolvesRemaining = 0;
     ui64 NextVectorResolveRequestId = 1;
 

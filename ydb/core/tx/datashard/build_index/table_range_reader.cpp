@@ -118,6 +118,7 @@ class TTableRangeReader : public NActors::TActorBootstrapped<TTableRangeReader> 
         ui64 LastSeqNo = 0;
         ui32 Retries = 0;
         TVector<TEvDataShard::TEvReadResult::TPtr> Batches;
+        TOwnedCellVecBatch ProjectedRows;
     };
 
     struct TEvPrivate {
@@ -155,7 +156,9 @@ class TTableRangeReader : public NActors::TActorBootstrapped<TTableRangeReader> 
         TActorId Sender;
         TString TablePath;
         TMaybe<TRowVersion> Snapshot;
+        TMaybe<TRowVersion> MinimumSnapshot;
         TVector<TString> ColumnNames;
+        std::function<void(TConstArrayRef<TCell>, TOwnedCellVecBatch&)> ProjectRow;
         TVector<ui32> ColumnTags;
         TSerializedTableRange Range;
         TVector<TShardRead> Shards;
@@ -177,7 +180,9 @@ class TTableRangeReader : public NActors::TActorBootstrapped<TTableRangeReader> 
     };
 
 public:
-    TTableRangeReader() = default;
+    explicit TTableRangeReader(ui32 maxRetries)
+        : MaxRetries(maxRetries)
+    {}
 
     void Bootstrap() {
         PipeCacheId = MakePipePerNodeCacheID(false);
@@ -476,7 +481,9 @@ private:
         state->Sender = ev->Sender;
         state->TablePath = request->TablePath;
         state->Snapshot = request->Snapshot;
+        state->MinimumSnapshot = request->MinimumSnapshot;
         state->ColumnNames = request->Columns;
+        state->ProjectRow = std::move(request->ProjectRow);
         state->Range = TSerializedTableRange(request->FromKey.GetCells(), request->FromInclusive,
             request->ToKey.GetCells(), request->ToInclusive);
 
@@ -574,6 +581,10 @@ private:
             record.AddColumns(tag);
         }
         record.SetResultFormat(NKikimrDataEvents::FORMAT_CELLVEC);
+        if (state.ProjectRow) {
+            record.SetMaxBytes(1 << 20);
+            record.SetMaxRowsInResult(1024);
+        }
 
         // The shard picks a snapshot when the request has none; a retry that
         // resumes from a continuation token must keep reading that same
@@ -582,6 +593,10 @@ private:
         if (snapshot) {
             record.MutableSnapshot()->SetStep(snapshot->Step);
             record.MutableSnapshot()->SetTxId(snapshot->TxId);
+        } else if (state.MinimumSnapshot) {
+            // Select a current repeatable read on this leader. Its retained
+            // snapshots need not cover the main shard's exact boundary.
+            record.SetHints(TEvDataShard::TEvRead::HINT_BATCH);
         }
 
         if (shard.HasResumeKey) {
@@ -621,11 +636,25 @@ private:
         }
         TRequestState& state = *requestIt->second;
         TShardRead& shard = state.Shards[route.ShardIndex];
+        if (shard.Finished || shard.RetryPending) {
+            return;
+        }
 
         shard.LastSeqNo = record.GetSeqNo();
 
         const auto status = record.HasStatus() ? record.GetStatus().GetCode() : Ydb::StatusIds::INTERNAL_ERROR;
         if (status != Ydb::StatusIds::SUCCESS) {
+            if (status == Ydb::StatusIds::PRECONDITION_FAILED
+                && state.MinimumSnapshot && !state.Snapshot && shard.Snapshot)
+            {
+                // This leader has already discarded the requested snapshot.
+                // Restart its entire range at the head, above the watermark.
+                shard.Snapshot.Clear();
+                shard.ResumeKey = {};
+                shard.HasResumeKey = false;
+                RetryShardLater(state.InternalId, route.ShardIndex, shard, "snapshot discarded");
+                return;
+            }
             NYql::TIssues issues;
             if (record.HasStatus()) {
                 NYql::IssuesFromMessage(record.GetStatus().GetIssues(), issues);
@@ -636,13 +665,24 @@ private:
 
         if (!shard.Snapshot && record.HasSnapshot()) {
             shard.Snapshot = TRowVersion::FromProto(record.GetSnapshot());
+            if (state.MinimumSnapshot && *shard.Snapshot < *state.MinimumSnapshot) {
+                shard.Snapshot = state.MinimumSnapshot;
+                return RetryShardLater(state.InternalId, route.ShardIndex, shard, "snapshot below the required version");
+            }
+        }
+        if (state.MinimumSnapshot && !shard.Snapshot) {
+            return FailRequest(state.InternalId, "Table range read did not return a repeatable snapshot");
         }
 
         YDB_LOG_DEBUG("TableRangeReader: received read result",
             {"selfId", SelfId()},
             {"shardId", shard.TabletId},
             {"rowCount", record.GetRowCount()});
-        if (record.GetRowCount() > 0) {
+        if (state.ProjectRow) {
+            for (size_t row = 0; row < record.GetRowCount(); ++row) {
+                state.ProjectRow(ev->Get()->GetCells(row), shard.ProjectedRows);
+            }
+        } else if (record.GetRowCount() > 0) {
             shard.Batches.push_back(std::move(ev));
         }
 
@@ -670,12 +710,12 @@ private:
         SendAck(state, shard);
     }
 
-    void SendAck(TRequestState&, TShardRead& shard) {
+    void SendAck(TRequestState& state, TShardRead& shard) {
         auto ack = MakeHolder<TEvDataShard::TEvReadAck>();
         ack->Record.SetReadId(shard.ReadId);
         ack->Record.SetSeqNo(shard.LastSeqNo);
         ack->Record.SetMaxRows(gTableRangeReaderMaxRows);
-        ack->Record.SetMaxBytes(UINT32_MAX);
+        ack->Record.SetMaxBytes(state.ProjectRow ? (1 << 20) : UINT32_MAX);
         Send(PipeCacheId, new TEvPipeCache::TEvForward(ack.Release(), shard.TabletId,
             TEvPipeCache::TEvForwardOptions{.AutoConnect = true, .Subscribe = true}),
             IEventHandle::FlagTrackDelivery);
@@ -710,6 +750,9 @@ private:
         if (shard.RetryPending) {
             // Several failures of one read schedule a single retry.
             return;
+        }
+        if (shard.Retries >= MaxRetries) {
+            return FailRequest(internalId, TStringBuilder() << "Table range read retry limit exceeded: " << reason);
         }
         shard.RetryPending = true;
         ++shard.Retries;
@@ -749,6 +792,7 @@ private:
         if (!state.Shards[shardIndex].HasResumeKey) {
             // No continuation point, so the whole range must be re-read.
             shard.Batches.clear();
+            shard.ProjectedRows = TOwnedCellVecBatch();
         }
         ReadIdRoutes.erase(shard.ReadId);
         // Best effort: the original read may still be alive on the shard.
@@ -775,6 +819,9 @@ private:
         if (state.Waiting) {
             // Already scheduled by another failed shard of this request.
             return;
+        }
+        if (state.Retries >= MaxRetries) {
+            return FailRequest(internalId, TStringBuilder() << "Table range restart limit exceeded: " << reason);
         }
 
         ++state.Retries;
@@ -962,6 +1009,10 @@ private:
         response->PathId = Tables.at(state->TablePath).TableId.PathId;
         size_t rows = 0;
         for (auto& shard : state->Shards) {
+            if (!shard.ProjectedRows.Empty()) {
+                rows += shard.ProjectedRows.Size();
+                response->ProjectedBatches.push_back(std::move(shard.ProjectedRows));
+            }
             for (auto& batch : shard.Batches) {
                 rows += batch->Get()->GetRowsCount();
                 response->Batches.push_back(std::move(batch));
@@ -1034,6 +1085,7 @@ private:
     }
 
 private:
+    const ui32 MaxRetries;
     TActorId PipeCacheId;
     ui64 NextInternalId = 1;
     ui64 NextReadId = 1;
@@ -1055,8 +1107,8 @@ private:
 
 } // anonymous namespace
 
-NActors::IActor* CreateTableRangeReader() {
-    return new TTableRangeReader();
+NActors::IActor* CreateTableRangeReader(ui32 maxRetries) {
+    return new TTableRangeReader(maxRetries);
 }
 
 } // namespace NKikimr::NDataShard::NBuildIndex

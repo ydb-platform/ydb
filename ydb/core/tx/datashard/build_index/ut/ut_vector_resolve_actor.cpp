@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(TVectorResolveActor) {
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters[1][0], SetPostingParentFlag(22));
     }
 
-    Y_UNIT_TEST(LegacyTiesUseIndependentPaths) {
+    Y_UNIT_TEST(CentroidTieRequiresPostingLookup) {
         TResolveTestEnv env;
         env.CreateTables(false);
         const TString equidistant = "\x08\x08\x02";
@@ -204,50 +204,42 @@ Y_UNIT_TEST_SUITE(TVectorResolveActor) {
         UNIT_ASSERT_VALUES_EQUAL(stableResponse->Clusters[0].size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stableResponse->Clusters[0][0], SetPostingParentFlag(21));
 
-        settings.IncludeLegacyTies = true;
+        settings.CheckPostingKeys = true;
         auto resolver = env.CreateResolver(std::move(settings));
-        auto response = env.Resolve(resolver, 1, {equidistant, "\x18\x01\x02"});
+        auto response = env.Resolve(resolver, 1, {equidistant, "\x18\x01\x02", "malformed"});
 
-        UNIT_ASSERT_VALUES_EQUAL(response->Clusters.size(), 2);
-        const TVector<TClusterId> tiedParents{SetPostingParentFlag(11), SetPostingParentFlag(21)};
-        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0], tiedParents);
+        UNIT_ASSERT_VALUES_EQUAL(response->Clusters.size(), 3);
+        UNIT_ASSERT(response->NeedsPostingLookup[0]);
+        UNIT_ASSERT(!response->NeedsPostingLookup[1]);
+        UNIT_ASSERT(response->NeedsPostingLookup[2]);
+        UNIT_ASSERT(response->Clusters[0].empty());
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters[1].size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters[1][0], SetPostingParentFlag(11));
     }
 
-    Y_UNIT_TEST(LegacyTiesKeepOverlapBoundary) {
+    Y_UNIT_TEST(OverlapBoundaryRequiresPostingLookup) {
         TResolveTestEnv env;
         env.CreateTables(false);
         const TString equidistant = "\x08\x08\x02";
 
         env.Upsert(LevelUpsertSql({
             {0, 1, CentroidA()},
-            {0, 2, CentroidB()},
-            {1, 11, CentroidA()},
-            {1, 12, CentroidA()},
-            {1, 13, CentroidA()},
+            {0, 2, "\\x08\\x08\\x02"},
+            {1, SetPostingParentFlag(11), CentroidA()},
             {2, SetPostingParentFlag(21), "\\x08\\x08\\x02"},
-            {11, SetPostingParentFlag(111), "\\x08\\x08\\x02"},
-            {12, SetPostingParentFlag(112), CentroidB()},
-            {13, SetPostingParentFlag(113), "\\x08\\x08\\x02"},
+            {2, SetPostingParentFlag(22), CentroidB()},
         }));
 
         auto settings = MakeSettings(false);
         settings.OverlapClusters = 2;
-        settings.IncludeLegacyTies = true;
+        settings.CheckPostingKeys = true;
         auto resolver = env.CreateResolver(std::move(settings));
         auto response = env.Resolve(resolver, 1, {equidistant});
 
-        // The build can retain parent 12 at the overlap cutoff. Its descendant
-        // must survive even when other paths lead to closer posting parents.
-        const TVector<TClusterId> postingParents{
-            SetPostingParentFlag(21),
-            SetPostingParentFlag(111),
-            SetPostingParentFlag(112),
-            SetPostingParentFlag(113),
-        };
+        // Parents 11 and 22 tie for the last overlap slot. Either can have a posting.
         UNIT_ASSERT_VALUES_EQUAL(response->Clusters.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response->Clusters[0], postingParents);
+        UNIT_ASSERT(response->NeedsPostingLookup[0]);
+        UNIT_ASSERT(response->Clusters[0].empty());
     }
 
     Y_UNIT_TEST(Prefixed) {

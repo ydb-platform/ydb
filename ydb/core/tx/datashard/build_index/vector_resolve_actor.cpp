@@ -19,6 +19,7 @@
 #include <util/string/builder.h>
 
 #include <algorithm>
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
@@ -29,6 +30,7 @@ using namespace NTableIndex::NKMeans;
 namespace {
 
 constexpr ui32 DefaultOverlapClusters = 1;
+constexpr size_t MaxOverlapCandidates = 4096;
 
 class TVectorResolveActor : public NActors::TActorBootstrapped<TVectorResolveActor> {
     using TBase = NActors::TActorBootstrapped<TVectorResolveActor>;
@@ -54,9 +56,7 @@ class TVectorResolveActor : public NActors::TActorBootstrapped<TVectorResolveAct
         TVector<TNewPrefix> NewPrefixes;
 
         // Tree traversal state.
-        bool FoundTie = false;
-        bool PreferLastOnTie = false;
-        TVector<bool> AmbiguousParents;
+        TVector<bool> NeedsPostingLookup;
         TVector<TClusterList> PrevClusters;
         TVector<TClusterList> NextClusters;
         TMap<TClusterId, TVector<size_t>> LevelClusters;
@@ -95,7 +95,7 @@ public:
         Send(NKqp::MakeKqpProxyID(SelfId().NodeId()),
             new NKqp::TEvKqp::TEvGetVectorIndexLevelsCacheRequest(),
             IEventHandle::FlagTrackDelivery);
-        ReaderId = RegisterWithSameMailbox(CreateTableRangeReader());
+        ReaderId = RegisterWithSameMailbox(CreateTableRangeReader(Settings.CheckPostingKeys ? VectorTtlReadRetryLimit : Max<ui32>()));
         Become(&TVectorResolveActor::StateFunc);
     }
 
@@ -184,6 +184,7 @@ private:
 
         auto& request = *Current;
         request.Result.assign(request.Vectors.size(), {});
+        request.NeedsPostingLookup.assign(request.Vectors.size(), false);
         request.Roots.assign(request.Vectors.size(), 0);
         request.SeqEpoch = NextSeqEpoch++;
 
@@ -248,6 +249,7 @@ private:
         request->DatabaseName = Settings.DatabaseName;
         request->TablePath = Settings.PrefixTablePath;
         request->Columns = {IdColumn};
+        request->MinimumSnapshot = Settings.MinimumPrefixSnapshot;
         request->FromKey = prefix;
         request->FromInclusive = true;
 
@@ -390,7 +392,6 @@ private:
             }
         }
 
-        request.AmbiguousParents.assign(request.Vectors.size(), false);
         request.PrevClusters.clear();
         request.NextClusters.clear();
         request.LevelClusters.clear();
@@ -430,12 +431,28 @@ private:
                 auto rows = std::move(cluster->second);
                 request.LevelClusters.erase(cluster);
 
-                const bool preferLastOnTie = !Settings.IncludeLegacyTies || request.PreferLastOnTie;
                 for (size_t row : rows) {
+                    if (request.NeedsPostingLookup[row]) {
+                        continue;
+                    }
                     const TStringBuf embedding(request.Vectors[row]);
-                    TmpClusters.clear();
+                    if (Settings.CheckPostingKeys && !Clusters->IsExpectedFormat(embedding)) {
+                        RequirePostingLookup(request, row);
+                        continue;
+                    }
+
+                    bool foundTie = false;
                     Clusters->FindClusters(request.CurCentroids, embedding, TmpClusters, OverlapClusters, OverlapRatio,
-                        preferLastOnTie, preferLastOnTie ? nullptr : &request.FoundTie);
+                        !Settings.CheckPostingKeys, Settings.CheckPostingKeys ? &foundTie : nullptr);
+                    if (Settings.CheckPostingKeys &&
+                        (foundTie || request.NextClusters[row].size() + TmpClusters.size() > MaxOverlapCandidates
+                            || std::any_of(TmpClusters.begin(), TmpClusters.end(), [](const auto& cluster) {
+                                return std::isnan(cluster.second);
+                            })))
+                    {
+                        RequirePostingLookup(request, row);
+                        continue;
+                    }
                     for (const auto& [pos, distance] : TmpClusters) {
                         request.NextClusters[row].push_back(std::make_pair(request.CurClusterIds[pos], distance));
                     }
@@ -446,12 +463,10 @@ private:
 
             if (OverlapClusters > 1) {
                 for (size_t row = 0; row < request.NextClusters.size(); ++row) {
-                    if (!request.AmbiguousParents[row]) {
-                        // Build and SQL writes can order equally distant children
-                        // differently. Once parent selection is ambiguous, children
-                        // of alternative parents cannot prune one another.
-                        request.AmbiguousParents[row] = NKMeans::FilterOverlapRows(
-                            request.NextClusters[row], OverlapClusters, OverlapRatio, Settings.IncludeLegacyTies);
+                    if (NKMeans::FilterOverlapRows(
+                            request.NextClusters[row], OverlapClusters, OverlapRatio, Settings.CheckPostingKeys))
+                    {
+                        RequirePostingLookup(request, row);
                     }
                 }
             }
@@ -461,6 +476,11 @@ private:
         }
 
         FinishCurrent();
+    }
+
+    static void RequirePostingLookup(TRequest& request, size_t row) {
+        request.NeedsPostingLookup[row] = true;
+        request.NextClusters[row].clear();
     }
 
     // Level tables are immutable, so the cache is keyed by the level table
@@ -666,28 +686,14 @@ private:
             }
         }
 
-        if (Current->FoundTie && !Current->PreferLastOnTie) {
-            // Run the last-on-tie descent independently. Applying a shared overlap
-            // cutoff would discard descendants of one of the tied parents.
-            Current->PreferLastOnTie = true;
-            StartDescent();
-            return;
-        }
-
         auto request = std::move(Current);
         Current.reset();
-
-        if (request->PreferLastOnTie) {
-            for (auto& clusters : request->Result) {
-                std::sort(clusters.begin(), clusters.end());
-                clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
-            }
-        }
 
         auto response = MakeHolder<TEvVectorResolveResponse>(request->RequestId);
         response->Success = true;
         response->NewPrefixes = std::move(request->NewPrefixes);
         response->Clusters = std::move(request->Result);
+        response->NeedsPostingLookup = std::move(request->NeedsPostingLookup);
 
         YDB_LOG_DEBUG("VectorResolveActor: request finished",
             {"logPrefix", LogPrefix},

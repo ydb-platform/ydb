@@ -19,6 +19,8 @@
 
 namespace NKikimr::NDataShard::NBuildIndex {
 
+inline constexpr ui32 VectorTtlReadRetryLimit = 8;
+
 enum EVectorResolveEvent {
     EvVectorResolveRequest = EvReadTableRangeEventsEnd,
     EvVectorResolveResponse = EvReadTableRangeEventsEnd + 1,
@@ -49,13 +51,12 @@ struct TVectorResolveSettings {
     ui32 OverlapClusters = 1;
     double OverlapRatio = 0;
 
-    // TTL needs the posting parents selected by both current and legacy tie rules.
-    bool IncludeLegacyTies = false;
+    // Detect rows whose existing postings cannot be inferred from the tree.
+    bool CheckPostingKeys = false;
 
-    // Optional snapshot for level table reads. The prefix table is always read
-    // from its latest version, so newly inserted prefixes become visible
-    // immediately.
+    // Optional snapshot for level table reads.
     TMaybe<TRowVersion> Snapshot;
+    TMaybe<TRowVersion> MinimumPrefixSnapshot;
 
     bool IsPrefixed() const {
         return !PrefixColumns.empty();
@@ -92,6 +93,7 @@ struct TEvVectorResolveResponse : public NActors::TEventLocal<TEvVectorResolveRe
     bool Success = false;
     NYql::TIssues Issues;
     TVector<TVector<NTableIndex::NKMeans::TClusterId>> Clusters;
+    TVector<bool> NeedsPostingLookup;
     TVector<TNewPrefix> NewPrefixes;
 
     explicit TEvVectorResolveResponse(ui64 requestId)

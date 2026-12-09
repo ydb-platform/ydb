@@ -1375,6 +1375,9 @@ class TDataShard
     void Handle(TEvDataShard::TEvEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
+    class TTxFenceVectorTtl;
+    void HandleConditionalEraseRows(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, const TActorContext& ctx,
+        TMaybe<TRowVersion> vectorScanBoundary = Nothing());
     void Handle(TEvPrivate::TEvConditionalEraseRowsRegistered::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvReadContinue::TPtr& ev, const TActorContext& ctx);
@@ -3075,6 +3078,7 @@ private:
         ui64 ScanId;
         TActorId ActorId;
         ui32 Condition;
+        TMaybe<TRowVersion> VectorScanBoundary;
 
         TInFlightCondErase() {
             Clear();
@@ -3085,12 +3089,14 @@ private:
             ScanId = 0;
             ActorId = TActorId();
             Condition = 0;
+            VectorScanBoundary.Clear();
         }
 
-        void Enqueue(ui64 txId, ui64 scanId, ui32 condition) {
+        void Enqueue(ui64 txId, ui64 scanId, ui32 condition, TMaybe<TRowVersion> vectorScanBoundary) {
             TxId = txId;
             ScanId = scanId;
             Condition = condition;
+            VectorScanBoundary = vectorScanBoundary;
         }
 
         explicit operator bool() const {

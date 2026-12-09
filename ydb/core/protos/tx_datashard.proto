@@ -661,6 +661,12 @@ message TDistributedEraseTransaction {
         repeated uint32 MainRowIndexes = 3 [packed = true];
     }
 
+    message TVectorPostingKeys {
+        optional uint32 MainRowIndex = 1;
+        optional bytes MainKey = 2; // SerializedCellVector without __ydb_parent
+        repeated fixed64 Parents = 3 [packed = true];
+    }
+
     optional TEvEraseRowsRequest EraseRowsRequest = 1;
     repeated TDependent Dependents = 2;
     repeated TDependency Dependencies = 3;
@@ -672,6 +678,7 @@ message TDistributedEraseTransaction {
     // Columns of TDistributedWriteRow::ValueColumns, same order for all rows
     repeated uint32 WriteColumnIds = 6;
     repeated TDistributedWriteRow Writes = 7;
+    repeated TVectorPostingKeys VectorPostingKeys = 8;
 }
 
 message TDistributedEraseRS {
@@ -1504,9 +1511,12 @@ message TEvEraseRowsRequest {
     repeated bytes KeyColumns = 3; // SerilializedCellVector
     optional uint64 SchemaVersion = 5;
     optional uint64 OverloadSubscribe = 6;
+    optional NKikimrProto.TRowVersion VectorScanBoundary = 8;
 
     oneof Condition {
         TExpirationCondition Expiration = 4;
+        // A separate case makes older DataShards reject vector TTL requests.
+        TExpirationCondition VectorExpiration = 9;
     }
 }
 
@@ -1518,6 +1528,7 @@ message TEvEraseRowsResponse {
         EXEC_ERROR = 3;
         WRONG_SHARD_STATE = 4;
         UNKNOWN = 5;
+        BATCH_TOO_LARGE = 7;
         // coordinator
         COORDINATOR_DECLINED = 10;
         COORDINATOR_UNKNOWN = 11;
@@ -1580,6 +1591,8 @@ message TEvConditionalEraseRowsRequest {
         optional Ydb.Table.VectorIndexSettings Settings = 11;
         optional uint32 OverlapClusters = 12;
         optional double OverlapRatio = 13;
+        optional string PostingTablePath = 14;
+        repeated string PostingKeyColumns = 15;
     };
 
     // An additional fulltext index table (docs or stats). Posting rows carry
@@ -1648,6 +1661,7 @@ message TEvConditionalEraseRowsRequest {
 
     oneof Condition {
         TExpirationCondition Expiration = 2;
+        TExpirationCondition VectorExpiration = 9;
     }
 }
 

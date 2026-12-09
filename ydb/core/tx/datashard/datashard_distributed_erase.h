@@ -40,6 +40,8 @@ struct TVectorIndexDescription {
 
     TString LevelTablePath;
     TString PrefixTablePath;
+    TString PostingTablePath;
+    TVector<TString> PostingKeyColumns;
 
     Ydb::Table::VectorIndexSettings Settings;
     ui32 OverlapClusters = 1;

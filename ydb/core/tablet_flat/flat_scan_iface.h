@@ -100,6 +100,7 @@ namespace NTable {
             TConf(bool noe) : NoErased(noe) { }
 
             bool NoErased   = true; /* Skip ERowOp::Erase'ed rows */
+            bool ReadRowVersion = false;
 
             /* External blobs below this bytes edge will be materialized
                 and passed as a regular ELargeObj::Inline values in row TCells,
@@ -122,6 +123,9 @@ namespace NTable {
         virtual TInitialState Prepare(IDriver*, TIntrusiveConstPtr<TScheme>) = 0;
         virtual EScan Seek(TLead&, ui64 seq) = 0;
         virtual EScan Feed(TArrayRef<const TCell>, const TRow&) = 0;
+        virtual EScan FeedWithVersion(TArrayRef<const TCell> key, const TRow& row, TRowVersion) {
+            return Feed(key, row);
+        }
         virtual TAutoPtr<IDestructable> Finish(const std::exception&) {
             return Finish(EStatus::Exception);
         }

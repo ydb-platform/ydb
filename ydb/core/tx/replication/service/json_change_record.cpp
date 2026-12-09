@@ -1,161 +1,13 @@
 #include "json_change_record.h"
 
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/io_formats/json/json.h>
-#include <ydb/core/protos/base.pb.h>
-#include <ydb/core/protos/replication.pb.h>
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 #include <ydb/core/protos/tx_datashard.pb.h>
-
-<<<<<<< HEAD
-#include <contrib/libs/rapidjson/include/rapidjson/reader.h>
-=======
-#include <contrib/libs/zstd/include/zstd.h>
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
 namespace NKikimr::NReplication::NService {
-
-namespace {
-
-<<<<<<< HEAD
-// NJson::ReadJson does not expose kParseFullPrecisionFlag, and its RapidJSON
-// callback adapter is private to the JSON library. This local bridge lets
-// replication parse CDC doubles exactly while retaining the existing JSON
-// tree callbacks.
-class TRapidJsonCallbacks {
-public:
-    explicit TRapidJsonCallbacks(NJson::TJsonCallbacks& callbacks)
-        : Callbacks(callbacks)
-    {
-    }
-
-    bool Null() {
-        return Callbacks.OnNull();
-    }
-
-    bool Bool(bool value) {
-        return Callbacks.OnBoolean(value);
-    }
-
-    bool Int(int value) {
-        return Callbacks.OnInteger(value);
-    }
-
-    bool Uint(unsigned value) {
-        return Uint64(value);
-    }
-
-    bool Int64(i64 value) {
-        return Callbacks.OnInteger(value);
-    }
-
-    bool Uint64(ui64 value) {
-        if (value <= ui64(Max<i64>())) {
-            return Callbacks.OnInteger(i64(value));
-        }
-        return Callbacks.OnUInteger(value);
-    }
-
-    bool Double(double value) {
-        return Callbacks.OnDouble(value);
-    }
-
-    bool RawNumber(const char*, rapidjson::SizeType, bool) {
-        return false;
-    }
-
-    bool String(const char* value, rapidjson::SizeType length, bool) {
-        return Callbacks.OnString(TStringBuf(value, length));
-    }
-
-    bool StartObject() {
-        return Callbacks.OnOpenMap();
-    }
-
-    bool Key(const char* value, rapidjson::SizeType length, bool) {
-        return Callbacks.OnMapKey(TStringBuf(value, length));
-    }
-
-    bool EndObject(rapidjson::SizeType) {
-        return Callbacks.OnCloseMap();
-    }
-
-    bool StartArray() {
-        return Callbacks.OnOpenArray();
-    }
-
-    bool EndArray(rapidjson::SizeType) {
-        return Callbacks.OnCloseArray();
-    }
-
-private:
-    NJson::TJsonCallbacks& Callbacks;
-=======
-bool IsSupportedSetting(TStringBuf setting) {
-    return setting == "data"
-        || setting == "compression"
-        || setting == "compressionLevel"
-        || setting == "cacheMode";
-}
-
-class TSchemaKeyParser: public NJson::TParserCallbacks {
-public:
-    explicit TSchemaKeyParser(NJson::TJsonValue& value)
-        : TParserCallbacks(value)
-    {
-    }
-
-    bool OnOpenMap() override {
-        const bool isSchemaMap = CurrentState == AFTER_MAP_KEY && (Key == "columnFamilies" || Key == "indexes");
-        const TString mapKind = isSchemaMap ? Key : TString();
-        if (!TParserCallbacks::OnOpenMap()) {
-            return false;
-        }
-
-        if (isSchemaMap) {
-            SchemaMaps.push_back(ValuesStack.back());
-            MapKind = mapKind;
-        }
-
-        return true;
-    }
-
-    bool OnMapKey(const TStringBuf& key) override {
-        if (!SchemaMaps.empty() && ValuesStack.back()->Has(key)) {
-            if (SchemaMaps.back() == ValuesStack.back()) {
-                DuplicateName = key;
-            } else {
-                DuplicateSetting = key;
-            }
-            return false;
-        }
-
-        return TParserCallbacks::OnMapKey(key);
-    }
-
-    bool OnCloseMap() override {
-        if (!SchemaMaps.empty() && SchemaMaps.back() == ValuesStack.back()) {
-            SchemaMaps.pop_back();
-        }
-
-        return TParserCallbacks::OnCloseMap();
-    }
-
-    TString DuplicateName;
-    TString DuplicateSetting;
-    TString MapKind;
-
-private:
-    TVector<const NJson::TJsonValue*> SchemaMaps;
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
-};
-
-} // namespace
 
 static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) {
     if (!json.Has("yson")) {
@@ -196,18 +48,8 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
 }
 
 bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-<<<<<<< HEAD
-    NJson::TStringBufStreamWrapper input(body);
     NJson::TParserCallbacks parser(json);
-    TRapidJsonCallbacks callbacks(parser);
-    rapidjson::Reader reader;
-    // CDC emits enough digits to recover the original double exactly.
-    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
-    if (reader.Parse<flags>(input, callbacks) && parser.OnEnd()) {
-=======
-    TSchemaKeyParser parser(json);
     if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
         return ValidateYsonMetadata(json, error);
     }
 

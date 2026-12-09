@@ -9,22 +9,10 @@
 #include <util/generic/maybe.h>
 #include <util/string/builder.h>
 
-<<<<<<< HEAD
-=======
 namespace NJson {
 struct TJsonWriterConfig;
 } // namespace NJson
 
-namespace NYql::NUdf {
-class TUnboxedValue;
-class IValueBuilder;
-} // namespace NYql::NUdf
-
-namespace NKikimr {
-namespace NUdf = ::NYql::NUdf;
-} // namespace NKikimr
-
->>>>>>> d206ae11ec5 (Use full precision for Json and JsonDocument numbers in CDC (#62314))
 namespace NKikimr::NBinaryJson {
 
 class TContainerCursor;

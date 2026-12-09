@@ -12,6 +12,8 @@
 
 * Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
 
+* Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
+
 ## v3.28.0
 
 * Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.

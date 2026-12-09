@@ -566,9 +566,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 TStringBuilder() << "destination schema differs after the DDL transaction completed: " << error);
         }
 
-        if (RequireTargetFlush && HasTableChanges()) {
+        if (StopBeforeTableChange && HasTableChanges()) {
             auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
-            result->RequiresTargetFlush = true;
+            result->StoppedBeforeTableChange = true;
             Send(Parent, result.Release());
             return PassAway();
         }
@@ -720,7 +720,7 @@ public:
         , DesiredSchema(desiredSchema)
         , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
         , TxId(settings.TxId)
-        , RequireTargetFlush(settings.RequireTargetFlush)
+        , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
@@ -756,7 +756,7 @@ private:
 
     ui64 TxId = 0;
     ui64 AllocatedTxId = 0;
-    const bool RequireTargetFlush;
+    const bool StopBeforeTableChange;
     const bool GlobalConsistency;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;

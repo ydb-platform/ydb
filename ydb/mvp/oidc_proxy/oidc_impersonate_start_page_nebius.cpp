@@ -27,8 +27,12 @@ THandlerImpersonateStart::THandlerImpersonateStart(const NActors::TActorId& send
 {}
 
 void THandlerImpersonateStart::Bootstrap() {
+<<<<<<< HEAD
     YDB_LOG_DEBUG("Start impersonation process",
         {"logPrefix", GetLogPrefix()});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Start impersonation process");
+>>>>>>> main
 
     NHttp::TUrlParameters urlParameters(Request->URL);
     TString serviceAccountId = urlParameters["service_account_id"];
@@ -54,8 +58,12 @@ void THandlerImpersonateStart::Bootstrap() {
 }
 
 void THandlerImpersonateStart::RequestImpersonatedToken(TString& sessionToken, TString& serviceAccountId) {
+<<<<<<< HEAD
     YDB_LOG_DEBUG("Request impersonated token",
         {"logPrefix", GetLogPrefix()});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Request impersonated token");
+>>>>>>> main
     NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestPost(Settings.GetImpersonateEndpointURL());
     httpRequest->Set<&NHttp::THttpRequest::ContentType>("application/x-www-form-urlencoded");
 
@@ -95,10 +103,14 @@ void THandlerImpersonateStart::ProcessImpersonatedToken(const NJson::TJsonValue&
     expiresIn = std::min(expiresIn, static_cast<unsigned long long>(TDuration::Days(7).Seconds())); // clean cookies no less than once a week.
     TString impersonatedCookieName = CreateNameImpersonatedCookie(Settings.ClientId);
     TString impersonatedCookieValue = Base64Encode(impersonatedToken);
+<<<<<<< HEAD
     YDB_LOG_DEBUG("Set impersonated cookie",
         {"logPrefix", GetLogPrefix()},
         {"impersonatedCookieName", impersonatedCookieName},
         {"impersonatedCookieValue", NKikimr::MaskTicket(impersonatedCookieValue)});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Set impersonated cookie: (" << impersonatedCookieName << ": " << NKikimr::MaskTicket(impersonatedCookieValue) << ")");
+>>>>>>> main
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", CreateSecureCookie(impersonatedCookieName, impersonatedCookieValue, expiresIn));
@@ -110,9 +122,13 @@ void THandlerImpersonateStart::ProcessImpersonatedToken(const NJson::TJsonValue&
 void THandlerImpersonateStart::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
+<<<<<<< HEAD
         YDB_LOG_DEBUG("Incoming response from authorization",
             {"logPrefix", GetLogPrefix()},
             {"server", response->Status});
+=======
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming response from authorization server: " << response->Status);
+>>>>>>> main
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;
             NJson::TJsonReaderConfig jsonConfig;

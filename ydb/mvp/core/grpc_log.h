@@ -38,6 +38,7 @@ public:
             {"prefix", Prefix()},
             {"protocol", ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")},
             {"configLocator", config.Locator});
+
     }
 
     template<typename TRequest, typename TResponse>
@@ -69,6 +70,7 @@ public:
                     {"prefix", prefix},
                     {"statusCode", status.GRpcStatusCode},
                     {"statusMsg", status.Msg});
+
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({

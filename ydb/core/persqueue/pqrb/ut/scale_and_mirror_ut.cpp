@@ -85,6 +85,96 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
 }
 
+Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+
+    NKikimrPQ::TMirrorPartitionConfig localMirror;
+    localMirror.SetTopic("/Root/source");
+    localMirror.SetConsumer("local-replicator");
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
+        .Strategy = NKikimrPQ::TPQTabletConfig::CAN_SPLIT,
+        .MaxPartitionCount = 10,
+        .MirrorFrom = localMirror,
+    });
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    for (ui64 version = 1; version <= 3; ++version) {
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        auto* config = request->Record.MutableTabletConfig();
+        config->SetVersion(version);
+        config->AddPartitions()->SetPartitionId(0);
+        config->AddPartitions()->SetPartitionId(1);
+        if (version < 3) {
+            auto* strategy = config->MutablePartitionStrategy();
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+            strategy->SetMinPartitionCount(2);
+            strategy->SetMaxPartitionCount(version == 1 ? 20 : 5);
+        }
+        NKikimrPQ::TMirrorPartitionConfig sourceMirror;
+        if (version == 1) {
+            sourceMirror.SetEndpoint("upstream.example");
+            sourceMirror.SetEndpointPort(2135);
+            sourceMirror.SetDatabase("/Root/upstream");
+            sourceMirror.SetTopic("/Root/upstream/topic");
+            sourceMirror.SetConsumer("upstream-reader");
+            sourceMirror.SetUseSecureConnection(true);
+            sourceMirror.SetMirrorConsumerOffsets(true);
+            sourceMirror.MutableCredentials()->SetOauthTokenSecretName("upstream-token");
+            config->MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(sourceMirror);
+        }
+        // The source may itself be a replica. Its restoration metadata must not be inherited.
+        auto* inherited = config->MutableAfterReplicationConfig();
+        inherited->SetMinPartitionCount(99);
+        inherited->SetMaxPartitionCount(999);
+        inherited->MutableMirrorFrom()->SetTopic("/Root/unrelated");
+
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+        WaitProposes(tc, captured, version);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), version);
+        const auto& prepared = captured.Records.back().GetTransaction().GetModifyScheme()
+            .GetAlterPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_C(prepared.IsInitialized(), prepared.InitializationErrorString());
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), version);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMinPartitionCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMaxPartitionCount(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetMirrorFrom().SerializeAsString(), localMirror.SerializeAsString());
+        UNIT_ASSERT(prepared.HasAfterReplicationConfig());
+        const auto& after = prepared.GetAfterReplicationConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.HasMinPartitionCount(), version < 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.HasMaxPartitionCount(), version < 3);
+        if (version < 3) {
+            UNIT_ASSERT_VALUES_EQUAL(after.GetMinPartitionCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetMaxPartitionCount(), version == 1 ? 20 : 5);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(after.HasMirrorFrom(), version == 1);
+        if (version == 1) {
+            UNIT_ASSERT_VALUES_EQUAL(after.GetMirrorFrom().SerializeAsString(), sourceMirror.SerializeAsString());
+        }
+
+        // Emulate SchemeShard applying the version and restoration settings together.
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
+            .Strategy = NKikimrPQ::TPQTabletConfig::CAN_SPLIT,
+            .MaxPartitionCount = 10,
+            .MirrorFrom = localMirror,
+            .ReplicatedConfigVersion = version,
+            .AfterReplicationConfig = after,
+        });
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+        DispatchFor(tc);
+        UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), version);
+    }
+}
+
 Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
     TTestContext tc;
     tc.Prepare();
@@ -329,12 +419,16 @@ Y_UNIT_TEST_TWIN(ReplicationConfigInitializesLimitsWhenSplittingEnabled, SourceA
 
     if constexpr (!SourceAlreadySplit) {
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), 7);
+        UNIT_ASSERT(prepared.HasAfterReplicationConfig());
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetAfterReplicationConfig().GetMinPartitionCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetAfterReplicationConfig().GetMaxPartitionCount(), 8);
         UNIT_ASSERT(GetConsumer(prepared, "new-consumer"));
         return;
     }
 
     // Only the strategy is applied until the destination catches up with the source graph.
     UNIT_ASSERT(!prepared.HasReplicatedConfigVersion());
+    UNIT_ASSERT(!prepared.HasAfterReplicationConfig());
     UNIT_ASSERT(!GetConsumer(prepared, "new-consumer"));
     SendBalancerUpdate(tc, TBalancerUpdate{
         .Partitions = {{0, {tc.TabletId, 1}}, {1, {tc.TabletId, 2}}},
@@ -362,6 +456,9 @@ Y_UNIT_TEST_TWIN(ReplicationConfigInitializesLimitsWhenSplittingEnabled, SourceA
     const auto& full = captured.Records.back().GetTransaction().GetModifyScheme()
         .GetAlterPersQueueGroup().GetPQTabletConfig();
     UNIT_ASSERT_VALUES_EQUAL(full.GetReplicatedConfigVersion(), 7);
+    UNIT_ASSERT(full.HasAfterReplicationConfig());
+    UNIT_ASSERT_VALUES_EQUAL(full.GetAfterReplicationConfig().GetMinPartitionCount(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(full.GetAfterReplicationConfig().GetMaxPartitionCount(), 8);
     UNIT_ASSERT_VALUES_EQUAL(full.GetPartitionStrategy().GetMinPartitionCount(), 2);
     UNIT_ASSERT_VALUES_EQUAL(full.GetPartitionStrategy().GetMaxPartitionCount(), MAX_TOPIC_PARTITIONS);
     UNIT_ASSERT_VALUES_EQUAL(full.GetPartitionConfig().GetLifetimeSeconds(), 3600);

@@ -2,7 +2,7 @@
 
 Применяется если нужно изменить [конфигурацию подсистем распространения метаданных](../../../reference/configuration/domains_config.md#domains-state) состоящую из [State Storage](../../../concepts/glossary.md#state-storage), [Board](../../../concepts/glossary.md#board), [Scheme Board](../../../concepts/glossary.md#scheme-board), на кластере {{ ydb-short-name }}.
 
-При использовании конфигурации V2 подсистемы распространения метаданных частично поддерживаются автоматически за счёт механизма SelfHeal — см. [SelfHeal подсистем распространения метаданных](../../concepts/selfheal-metadata-distribution.md) (перенос и добавление реплик при изменениях топологии). Чтобы отключить это поведение, установите `state_storage_self_heal_config.enable` в `false`, как описано в том же разделе. Отключение не обязательно для нижеприведённых шагов: конфигурация после `ydb admin cluster config replace` применится до очередного срабатывания автоматики.
+В конфигурации V2 [SelfHeal подсистем распространения метаданных](../../concepts/selfheal-metadata-distribution.md) переносит и добавляет реплики при изменениях топологии кластера. При штатном изменении топологии SelfHeal можно оставить включённым, поскольку конфигурация, переданная командой `ydb admin cluster config replace`, применяется до следующей автоматической реконфигурации. Чтобы отключить SelfHeal для всех подсистем, установите `state_storage_self_heal_config.enable` в `false`. Перед [откатом на версию без выбора по номеру кольца](#ring-index-rollback) приостановите автоматическое управление затронутыми подсистемами.
 
 {% include [warning-configuration-error](../configuration-v1/_includes/warning-configuration-error.md) %}
 
@@ -148,3 +148,17 @@ config:
 ## Проверка результата {#verify-result}
 
 Проверить, что изменения применились, можно в разделе `CMS` в [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md) кластера (доступен на порту 8765): перейдите на вкладку `Tablets` и убедитесь по репликам таблеток подсистем метаданных, что конфигурация подхватилась.
+
+## Проверка поддержки выбора по номеру кольца {#ring-index-compatibility}
+
+Для выбора по номеру кольца требуется серверная сборка, которая включает [реализацию алгоритма и его поддержку в SelfHeal](https://github.com/ydb-platform/ydb/pull/61733). В репозитории {{ ydb-short-name }} с актуальными тегами релизов команда `git tag --contains 9b32a13904083007ce2c7dfc198c18ec5e356d06` покажет теги, содержащие это изменение. Если изменение перенесено в сборку отдельно, проверьте его наличие в исходном коде этой сборки.
+
+Перед включением `EnableStateStorageSelfHealRingIndexSelection` или ручной установкой `use_ring_index_for_node_selection` откройте [страницу Nodes в мониторинге](../../deployment-options/manual/update-executable.md#upgrade_check). Убедитесь, что на каждом статическом и динамическом узле работает сборка с поддержкой выбора по номеру кольца. Проверьте также образы и пакеты, из которых запускаются новые узлы и узлы на замену.
+
+## Откат на версию без выбора по номеру кольца {#ring-index-rollback}
+
+Выполните эти шаги, пока на всех узлах ещё работает версия с поддержкой выбора по номеру кольца.
+
+1. Выключите `EnableStateStorageSelfHealRingIndexSelection`. В секции `self_management_config` установите в `false` [параметр автоматического управления](../../concepts/selfheal-metadata-distribution.md#automatic-management) каждой затронутой подсистемы. Используйте `automatic_state_storage_management` для State Storage, `automatic_state_storage_board_management` для Board и `automatic_scheme_board_management` для Scheme Board. Дождитесь завершения уже запущенного шага реконфигурации SelfHeal.
+2. Для каждой затронутой группы выполните [миграцию групп колец](#metadata-subsystems-reconfig-rules). В конфигурации новой группы опустите `use_ring_index_for_node_selection`. Если группы используют общие узлы, задайте для новой группы отдельный `ring_group_actor_id_offset`. Дождитесь синхронизации, переведите чтение на новую группу и удалите старую.
+3. Получите действующую конфигурацию командой `ydb admin cluster config fetch --v2-internal-state`. В секции `domains_config` проверьте `explicit_state_storage_config`, `explicit_state_storage_board_config` и `explicit_scheme_board_config`. В каждой группе колец, включая группы с `write_only`, параметр `use_ring_index_for_node_selection` должен отсутствовать или иметь значение `false`. Начинайте последовательный откат, когда итоговая конфигурация распространится на все узлы.

@@ -152,7 +152,10 @@ To distribute load evenly across cluster nodes, subsystems may need a large numb
 
 #### Definition and operating principle {#ring-definition}
 
-A **ring** is a group of replicas from which at most one replica is selected for each record. The selection is deterministic. With `use_ring_index_for_node_selection` enabled for a [ring group](#ring-group), the hash uses both the record key and the zero-based index of the ring within the group. Records that map to the same replica in one ring can then map to different replicas in another. Replacing a replica in place changes the destination only for records assigned to that position. The group setting takes precedence over the per-ring `use_ring_specific_node_selection` setting.
+A **ring** is a group of replicas from which at most one replica is selected for each record. By default, the record key determines the position of the replica within the ring. Two settings in the [metadata subsystem configuration](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#metadata-subsystems-reconfig-rules) change this selection. Both default to `false`.
+
+- Set `use_ring_specific_node_selection` on an individual `ring` inside a `ring_groups` entry to include the ring's ordered list of replica identifiers in the hash. Replacing a replica can then change the selection for other records in the same ring.
+- Set `use_ring_index_for_node_selection` on the `ring_groups` entry to select replicas in every ring by the record key and the ring's zero-based index in the group. This takes precedence over the per-ring setting. Records that map to the same replica in one ring can map to different replicas in another. Replacing a replica in place changes the destination only for records assigned to that position.
 
 #### Rings and failure domains {#ring-fail-domain}
 
@@ -296,15 +299,9 @@ In clusters with V2 configuration, **Metadata Distribution SelfHeal** automatica
 - Moves replicas from failed nodes to healthy ones.
 - Can add new replicas as the cluster expands, subject to the settings and available nodes.
 
-The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. Before enabling it or setting `use_ring_index_for_node_selection` manually, upgrade all static and dynamic nodes to a version that supports selection by ring index. Update the deployment images and packages used to start or replace nodes as well. An older node uses the previous selection algorithm and can read from a different replica than the one that received the write.
+The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. When enabled, SelfHeal detects managed groups that lack `use_ring_index_for_node_selection` and enables it on their replacements during normal reconfiguration. Disabling the feature flag preserves the selection mode of existing groups.
 
-When the feature flag is enabled, SelfHeal detects managed groups that lack the option and enables it on their replacements during normal reconfiguration. Disabling the feature flag preserves the selection mode of existing groups.
-
-To roll back to a version that predates selection by ring index, complete the following steps while all nodes still run the newer version.
-
-1. Disable `EnableStateStorageSelfHealRingIndexSelection` and pause automatic reconfiguration for the affected subsystems.
-2. For each affected State Storage, Board, and SchemeBoard group, follow the [manual ring group migration procedure](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#metadata-subsystems-reconfig-rules). Omit `use_ring_index_for_node_selection` from the replacement group. If groups share nodes, use a distinct `ring_group_actor_id_offset` for the replacement. Wait for the replacement to synchronize, switch reads to it, and retire the original group.
-3. Fetch the committed configuration with `ydb admin cluster config fetch --v2-internal-state`. In the explicit configurations for all three subsystems, verify that every ring group, including any `write_only` group, has selection by ring index disabled. Once the final configuration has propagated to all nodes, you can start the rolling downgrade.
+An older node can select a different replica for a read than a newer node selected for the write. Before enabling either automatic adoption or manual selection by ring index, [check the versions of all nodes](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#ring-index-compatibility). Before downgrading, [migrate the affected groups](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#ring-index-rollback).
 
 SelfHeal works through the same ring group mechanism as manual reconfiguration, but performs all steps automatically. For more details, see [Metadata Distribution SelfHeal](../devops/concepts/selfheal-metadata-distribution.md).
 

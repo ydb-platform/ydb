@@ -2,7 +2,7 @@
 
 Applies if you need to change the [metadata distribution subsystem configuration](../../../reference/configuration/domains_config.md#domains-state) consisting of [State Storage](../../../concepts/glossary.md#state-storage), [Board](../../../concepts/glossary.md#board), and [Scheme Board](../../../concepts/glossary.md#scheme-board) on a {{ ydb-short-name }} cluster.
 
-When using configuration V2, the metadata distribution subsystems are partially supported automatically through the SelfHeal mechanism — see [Metadata Distribution SelfHeal](../../concepts/selfheal-metadata-distribution.md) (moving and adding replicas on topology changes). To disable this behavior, set `state_storage_self_heal_config.enable` to `false`, as described in the same section. Disabling is not required for the steps below: the configuration after `ydb admin cluster config replace` will be applied before the next automatic trigger.
+With configuration V2, [Metadata Distribution SelfHeal](../../concepts/selfheal-metadata-distribution.md) moves and adds replicas when the cluster topology changes. During a routine topology change, SelfHeal can stay enabled because the configuration submitted with `ydb admin cluster config replace` takes effect before the next automatic reconfiguration. To turn off SelfHeal globally, set `state_storage_self_heal_config.enable` to `false`. For a [rollback to a version without ring-index selection](#ring-index-rollback), pause automatic management for the affected subsystems first.
 
 {% include [warning-configuration-error](../configuration-v1/_includes/warning-configuration-error.md) %}
 
@@ -163,3 +163,17 @@ config:
 ## Verifying the result {#verify-result}
 
 You can verify that the changes have been applied in the `CMS` section of the cluster [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md) (available on port 8765): go to the `Tablets` tab and check the replicas of the metadata subsystem tablets to confirm that the configuration has been picked up.
+
+## Checking support for selection by ring index {#ring-index-compatibility}
+
+Selection by ring index requires a server build that includes [the implementation of ring-index selection and SelfHeal support](https://github.com/ydb-platform/ydb/pull/61733). In a {{ ydb-short-name }} source checkout with up-to-date release tags, `git tag --contains 9b32a13904083007ce2c7dfc198c18ec5e356d06` lists the tags that include this change. For a build with a backport, verify the change against the build's source revision.
+
+Before enabling `EnableStateStorageSelfHealRingIndexSelection` or setting `use_ring_index_for_node_selection` manually, open the [Nodes page in Monitoring](../../deployment-options/manual/update-executable.md#upgrade_check). Verify that every static and dynamic node runs a build with this support. Check the images and packages used to start or replace nodes as well.
+
+## Rolling back to a version without ring-index selection {#ring-index-rollback}
+
+Complete these steps while all nodes still run a version that supports selection by ring index.
+
+1. Disable `EnableStateStorageSelfHealRingIndexSelection`. In `self_management_config`, set the [automatic management option](../../concepts/selfheal-metadata-distribution.md#automatic-management) to `false` for each affected subsystem. Use `automatic_state_storage_management` for State Storage, `automatic_state_storage_board_management` for Board, and `automatic_scheme_board_management` for Scheme Board. Wait for any SelfHeal reconfiguration step already in progress to finish.
+2. For each affected group, follow the [ring group migration procedure](#metadata-subsystems-reconfig-rules). Omit `use_ring_index_for_node_selection` from the replacement group. If the groups share nodes, give the replacement a distinct `ring_group_actor_id_offset`. Wait for the replacement to synchronize, switch reads to it, and retire the original group.
+3. Fetch the committed configuration with `ydb admin cluster config fetch --v2-internal-state`. In `domains_config`, check `explicit_state_storage_config`, `explicit_state_storage_board_config`, and `explicit_scheme_board_config`. In every ring group, including those marked `write_only`, `use_ring_index_for_node_selection` must be absent or `false`. Start the rolling downgrade once the final configuration has propagated to all nodes.

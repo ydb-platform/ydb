@@ -2009,7 +2009,6 @@ namespace NKikimr {
                 {"marker", "BSVSF03"});
 
             // switch skeleton state to PDiskError
-            SkeletonFrontGroup.Regular->ResetCounters();
             VDiskMonGroup.VDiskState(NKikimrWhiteboard::EVDiskState::PDiskError);
             // send poison pill to Skeleton to shutdown it
             ctx.Send(SkeletonId, new TEvents::TEvPoisonPill());
@@ -2026,7 +2025,8 @@ namespace NKikimr {
                     &IntQueueHugePutsForeground, &IntQueueHugePutsBackground}) {
                 (*q)->DropWithError(ctx, *this);
             }
-            // Dropping queued requests still decrements the extended delayed count and byte gauges.
+            // Draining the queues decrements gauges on both roots, so reset only afterwards.
+            SkeletonFrontGroup.Regular->ResetCounters();
             SkeletonFrontGroup.Extended->ResetCounters();
             // drop external queues
             DisconnectClients(ctx);

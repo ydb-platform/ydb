@@ -1,5 +1,7 @@
 #include "target_cdc.h"
-#include "dst_creator.h"
+#include "stream_remover.h"
+
+#include <ydb/core/base/path.h>
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -10,21 +12,37 @@ namespace NKikimr::NReplication::NController {
 
 using TCdc = NKikimrReplicationController::TCdcTarget;
 
-TTargetCdc::TTargetCdc(TReplication* replication, ui64 id, const IConfig::TPtr& config)
+TTargetCdcTopic::TTargetCdcTopic(TReplication* replication, ui64 id, const IConfig::TPtr& config)
     : TTargetTopic(replication, id, config)
     , Cdc(static_cast<const TConfig&>(*config).Cdc)
 {
-    replication->RegisterCdcChild(Cdc.GetParentTargetId(), *this);
 }
 
-TCdc& TTargetCdc::GetCdc() { return Cdc; }
-const TCdc& TTargetCdc::GetCdc() const { return Cdc; }
+bool TTargetCdcTopic::IsPrepared() const {
+    switch (Cdc.GetPhase()) {
+    case TCdc::PREPARED:
+    case TCdc::FINISHED:
+        return true;
+    default:
+        return false;
+    }
+}
 
-bool TTargetCdc::ActivateOnDetach() const {
+bool TTargetCdcTopic::FinishAfterDetach() {
+    if (Cdc.GetPhase() == TCdc::FINISHED) {
+        return false;
+    }
+    Y_ABORT_UNLESS(Cdc.GetPhase() == TCdc::PREPARED);
+    Cdc.SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+    return true;
+}
+
+bool TTargetCdcTopic::ActivateOnDetach() const {
     return Cdc.GetActivateOnDetach();
 }
 
-void TTargetCdc::ApplyDstCreateResult(const TPathId& dstPathId, const TCdc& created) {
+void TTargetCdcTopic::ApplyDstCreateResult(const TPathId& dstPathId, const TCdc& created) {
     if (!dstPathId) {
         // Persist the reserved CREATE before starting destination DDL.
         *Cdc.MutableTablePathId() = created.GetTablePathId();
@@ -55,7 +73,7 @@ void TTargetCdc::ApplyDstCreateResult(const TPathId& dstPathId, const TCdc& crea
     }
 }
 
-bool TTargetCdc::PrepareForceDone(const TActorContext& ctx) {
+bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
     if (Cdc.GetPhase() != TCdc::RUNNING) {
         return false;
     }
@@ -75,7 +93,7 @@ bool TTargetCdc::PrepareForceDone(const TActorContext& ctx) {
     return true;
 }
 
-bool TTargetCdc::PrepareDirectDrop() {
+bool TTargetCdcTopic::PrepareDirectDrop() {
     if (Cdc.GetPhase() == TCdc::FINISHED) {
         return false;
     }
@@ -90,7 +108,7 @@ bool TTargetCdc::PrepareDirectDrop() {
     return true;
 }
 
-bool TTargetCdc::FinishAbsentStream(const TActorContext& ctx) {
+bool TTargetCdcTopic::FinishAbsentStream(const TActorContext& ctx) {
     const auto* replication = GetReplication();
     if (replication->GetState() != TReplication::EState::Removing
         && !(replication->GetDesiredState() == TReplication::EState::Done && Cdc.GetPhase() == TCdc::STOPPING))
@@ -105,7 +123,7 @@ bool TTargetCdc::FinishAbsentStream(const TActorContext& ctx) {
     return true;
 }
 
-bool TTargetCdc::OnDstAltered(const TActorContext& ctx) {
+bool TTargetCdcTopic::OnDstAltered(const TActorContext& ctx) {
     if (Cdc.GetPhase() != TCdc::STOPPING) {
         return false;
     }
@@ -121,15 +139,29 @@ bool TTargetCdc::OnDstAltered(const TActorContext& ctx) {
     return true;
 }
 
-bool TTargetCdc::IsExpectedDstCreator(const TActorId& actor) const {
+IActor* TTargetCdcTopic::MakeStreamRemover(const TActorContext& ctx) const {
+    const auto* replication = GetReplication();
+    const auto path = GetCanonicalSourceTopicPath();
+    return CreateCdcStreamConsumerRemover(ctx.SelfID, replication->GetYdbProxy(),
+        replication->GetId(), GetId(), TString(ExtractParent(path)), TString(ExtractBase(path)), GetStreamConsumerName());
+}
+
+bool TTargetCdcTopic::CanDetachWithoutStream() const {
+    return GetReplication()->GetState() != TReplication::EState::Removing && TBase::CanDetachWithoutStream();
+}
+
+TCdc& TTargetCdcTopic::GetCdc() { return Cdc; }
+const TCdc& TTargetCdcTopic::GetCdc() const { return Cdc; }
+
+bool TTargetCdcTopic::IsExpectedDstCreator(const TActorId& actor) const {
     return (HandoffActor && HandoffActor == actor) || TBase::IsExpectedDstCreator(actor);
 }
 
-void TTargetCdc::Progress(const TActorContext& ctx) {
+void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     auto* replication = GetReplication();
     if (GetDstState() == EDstState::Creating && Cdc.HasInitialCreateTxId()) {
         if (!HandoffActor) {
-            HandoffActor = ctx.Register(CreateDstCreator(replication, GetId(), ctx));
+            HandoffActor = ctx.Register(MakeDstCreator(ctx));
         }
         return;
     }
@@ -159,28 +191,28 @@ void TTargetCdc::Progress(const TActorContext& ctx) {
     TTargetTopic::Progress(ctx);
 }
 
-void TTargetCdc::Shutdown(const TActorContext& ctx) {
+void TTargetCdcTopic::Shutdown(const TActorContext& ctx) {
     Reset(HandoffActor);
     TTargetTopic::Shutdown(ctx);
 }
 
-TTargetCdc* TTargetCdc::Cast(TReplication::ITarget* target) {
+TTargetCdcTopic* TTargetCdcTopic::Cast(TReplication::ITarget* target) {
     return target && target->GetKind() == TReplication::ETargetKind::CdcTopic
-        ? static_cast<TTargetCdc*>(target) : nullptr;
+        ? static_cast<TTargetCdcTopic*>(target) : nullptr;
 }
 
-const TTargetCdc* TTargetCdc::Cast(const TReplication::ITarget* target) {
+const TTargetCdcTopic* TTargetCdcTopic::Cast(const TReplication::ITarget* target) {
     return target && target->GetKind() == TReplication::ETargetKind::CdcTopic
-        ? static_cast<const TTargetCdc*>(target) : nullptr;
+        ? static_cast<const TTargetCdcTopic*>(target) : nullptr;
 }
 
-bool TTargetCdc::IsUserStream(const NYdb::NTable::TChangefeedDescription& stream) {
+bool TTargetCdcTopic::IsUserStream(const NYdb::NTable::TChangefeedDescription& stream) {
     Ydb::Table::ChangefeedDescription proto;
     stream.SerializeTo(proto);
     return IsUserStream(proto);
 }
 
-bool TTargetCdc::IsUserStream(const Ydb::Table::ChangefeedDescription& stream) {
+bool TTargetCdcTopic::IsUserStream(const Ydb::Table::ChangefeedDescription& stream) {
     return stream.format() != Ydb::Table::ChangefeedFormat::FORMAT_UNSPECIFIED
         && !stream.attributes().contains("__async_replication");
 }

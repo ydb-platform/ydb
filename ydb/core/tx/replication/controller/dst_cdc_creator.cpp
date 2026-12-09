@@ -67,7 +67,7 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic, TString
     if (!EqualToOneOf(source.state(), Ydb::Table::ChangefeedDescription::STATE_ENABLED,
             Ydb::Table::ChangefeedDescription::STATE_DISABLED)
         || source.name().empty() || source.name().find('/') != TString::npos
-        || !TTargetCdc::IsUserStream(source)
+        || !TTargetCdcTopic::IsUserStream(source)
         || source.schema_changes() || source.virtual_timestamps()
         || source.has_resolved_timestamps_interval())
     {

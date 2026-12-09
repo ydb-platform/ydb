@@ -288,23 +288,6 @@ IActor* CreateCdcStreamConsumerRemover(const TActorId& parent, const TActorId& p
         streamPath, consumerName, sourceTablePath);
 }
 
-IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
-    const auto* target = replication->FindTarget(targetId);
-    Y_ABORT_UNLESS(target);
-    auto srcPath = target->GetSrcPath();
-    if (IsTopicTarget(target->GetKind())) {
-        srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
-            : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
-    }
-    if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
-        return CreateCdcStreamConsumerRemover(ctx.SelfID, replication->GetYdbProxy(),
-            replication->GetId(), targetId, TString(ExtractParent(srcPath)),
-            TString(ExtractBase(srcPath)), target->GetStreamConsumerName());
-    }
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
-}
-
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
         TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName)
 {

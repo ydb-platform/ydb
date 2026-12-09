@@ -22,7 +22,7 @@ class TController::TTxDiscoveryTargetsResult: public TTxBase {
             cdc.SetParentTargetId(parentId);
             stream.SerializeTo(*cdc.MutableSourceStream());
 
-            const auto config = std::make_shared<TTargetCdc::TConfig>(
+            const auto config = std::make_shared<TTargetCdcTopic::TConfig>(
                 childPath(table.Config->GetSrcPath()), childPath(table.Config->GetDstPath()), cdc);
             const auto id = Replication->AddTarget(TReplication::ETargetKind::CdcTopic, config);
 

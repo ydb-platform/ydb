@@ -923,6 +923,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId Sender;
         TActorId Registrar;
         ui64 ReportedCpuMaximum = 0;
+        std::function<void(NKikimrWhiteboard::TSystemStateInfo&)> AdjustSystemState;
         TVector<TPacket> Packets;
         THashSet<IEventHandle*> InjectedAcks;
         TBlockEvents<TEvLocal::TEvTabletMetricsAck> Acks;
@@ -952,6 +953,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                         for (auto& pool : *info.MutablePoolStats()) {
                             pool.set_limit(16);
                             pool.set_usage(0);
+                        }
+                        if (AdjustSystemState) {
+                            AdjustSystemState(info);
                         }
                     }
                 }
@@ -1533,6 +1537,37 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Advance(TDuration::Seconds(12));
         test.CheckCPU(200);
         UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalNodeCpuUsageDenominator) {
+        TLocalMetricsSnapshotTest test(false, 0, false);
+        auto reported = [&](ui32 numberOfCpus, ui32 coresTotal) {
+            test.AdjustSystemState = [=](NKikimrWhiteboard::TSystemStateInfo& info) {
+                info.SetNumberOfCpus(numberOfCpus);
+                info.ClearPoolStats();
+                if (coresTotal != 0) {
+                    info.SetCoresTotal(coresTotal);
+                    info.SetCoresUsed(12);
+                } else {
+                    info.ClearCoresTotal();
+                    info.ClearCoresUsed();
+                    auto* pool = info.AddPoolStats();
+                    pool->SetUsage(0.5);
+                    pool->SetLimit(24);
+                }
+            };
+            test.Advance(TDuration::Seconds(3));
+            test.Packets.clear();
+            test.Advance(TDuration::Seconds(15));
+            UNIT_ASSERT(!test.Packets.empty());
+            return test.Packets.back().Record.GetTotalNodeCpuUsage();
+        };
+        // no visible cgroup quota: the machine has far more CPUs than the actor system is configured to use
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(384, 24), 0.5, 1e-9);
+        // more threads than CPUs
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(16, 24), 0.75, 1e-9);
+        // no aggregated cores in the whiteboard
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(48, 0), 0.25, 1e-9);
     }
 
     Y_UNIT_TEST(TestLocalMetricsSnapshotKeepsNodeHeartbeat) {
@@ -8124,6 +8159,69 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.WaitFor("queue usage was not reported to hive again", [&] { return test.GetUsage() == 3 && test.HasMaximum(); });
     }
 
+    Y_UNIT_TEST(TestExcludeSharedCacheFromNodeMemoryUsage) {
+        constexpr ui64 allocated = 10ull << 30;
+        constexpr ui64 sharedCache = 4ull << 30;
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(1, false);
+        THashSet<TActorId> localActors;
+        NHive::TTestHive* liveHive = nullptr;
+        ui64 reportedMemory = 0;
+        double reportedNodeUsage = 0;
+        auto systemUsage = runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([&](auto& ev) {
+            for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                info.SetMemoryUsedInAlloc(allocated);
+                info.SetMemoryLimit(64ull << 30);
+                info.MutableSharedCacheStats()->SetUsedBytes(sharedCache);
+                for (auto& pool : *info.MutablePoolStats()) {
+                    pool.set_usage(0);
+                }
+            }
+        });
+        auto capture = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            reportedMemory = ev->Get()->Record.GetTotalResourceUsage().GetMemory();
+            reportedNodeUsage = ev->Get()->Record.GetTotalNodeUsage();
+        });
+        // see TestNamedResourcesReportedByLocal
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Setup(runtime, true, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                liveHive = new NHive::TTestHive(info, tablet);
+                return liveHive;
+            });
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        auto setExclude = [&](bool exclude) {
+            runtime.RunCall([&] {
+                liveHive->UpdateConfig([&](auto& config) { config.SetExcludeSharedCacheFromNodeMemoryUsage(exclude); });
+                return 0;
+            });
+        };
+        auto waitFor = [&](ui64 memory) {
+            for (int i = 0; i < 30 && reportedMemory != memory; ++i) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(reportedMemory, memory);
+            UNIT_ASSERT_DOUBLES_EQUAL(reportedNodeUsage, static_cast<double>(memory) / (64ull << 30), 1e-9);
+        };
+
+        waitFor(allocated);
+        setExclude(true);
+        waitFor(allocated - sharedCache);
+        setExclude(false);
+        waitFor(allocated);
+    }
+
     Y_UNIT_TEST(TestNamedResourcesIgnoredFromOtherNode) {
         const TString resource = NResourceBroker::MakeQueueResourceName("queue_cdc_initial_scan");
         TTestBasicRuntime runtime(2, false);
@@ -12679,7 +12777,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             Observer = Runtime.AddObserver<TEvNodeWardenStorageConfig>([this](auto&& ev) {
                 if (!IgnoreActors.contains(ev->Recipient)) {
                     auto pile = (ev->Sender.NodeId() - Runtime.GetNodeId(0)) % 2;
-                    ev->Get()->BridgeInfo = BridgeInfos[pile];
+                    const auto& info = BridgeInfos[pile];
+                    ev->Get()->BridgeInfo = info;
+                    if (info->Piles[1].Type == NKikimrBridge::BACKUP) {
+                        const auto& recipient = ev->GetRecipientRewrite();
+                        const auto* actor = recipient.NodeId() ? Runtime.FindActor(recipient) : nullptr;
+                        if (!actor || actor->GetActivityType() != NKikimrServices::TActivity::HIVE_ACTOR) {
+                            // Only Hive uses backup placement. The fixture has two regular physical storage piles.
+                            auto physical = std::make_shared<TBridgeInfo>();
+                            physical->Piles = info->Piles;
+                            physical->Piles[1].Type = NKikimrBridge::REGULAR;
+                            SetPilePointers(*physical, pile);
+                            ev->Get()->BridgeInfo = std::move(physical);
+                        }
+                    }
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
             });

@@ -7,6 +7,7 @@
 #include "target_cdc.h"
 #include "util.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -220,10 +221,21 @@ bool TTargetWithStreamCounters::UpdateWithSingleStatsItem(ui64, ui64 key, i64 va
     return true;
 }
 
+TString TTargetWithStream::GetCanonicalSourceTopicPath() const {
+    const auto& path = GetSrcPath();
+    return CanonizePath(IsStartWithSlash(path) ? path
+        : GetReplication()->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + path);
+}
+
+IActor* TTargetWithStream::MakeStreamRemover(const TActorContext& ctx) const {
+    const auto* replication = GetReplication();
+    const auto path = GetKind() == ETargetKind::Topic ? GetCanonicalSourceTopicPath() : GetSrcPath();
+    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
+        replication->GetId(), GetId(), GetKind(), path, GetStreamName());
+}
+
 bool TTargetWithStream::CanDetachWithoutStream() const {
-    if (GetReplication()->GetDesiredState() != TReplication::EState::Done
-        || (GetKind() == ETargetKind::CdcTopic && GetReplication()->GetState() == TReplication::EState::Removing))
-    {
+    if (GetReplication()->GetDesiredState() != TReplication::EState::Done) {
         return false;
     }
 
@@ -248,7 +260,7 @@ bool TTargetWithStream::ProgressRemoving(const TActorContext& ctx) {
         return false;
     }
 
-    const bool hasCdcChildren = !replication->GetCdcChildren(GetId()).empty();
+    const bool hasCdcChildren = GetKind() == ETargetKind::Table && !replication->GetCdcChildren(GetId()).empty();
     switch (GetDstState()) {
     case EDstState::Alter:
         if (IsTopicTarget(GetKind()) || hasCdcChildren) {
@@ -323,7 +335,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         if (HasWorkers()) {
             RemoveWorkers(ctx);
         } else if (!StreamRemover) {
-            StreamRemover = ctx.Register(CreateStreamRemover(replication, GetId(), ctx));
+            StreamRemover = ctx.Register(MakeStreamRemover(ctx));
         }
         return;
     case EStreamState::Ready:

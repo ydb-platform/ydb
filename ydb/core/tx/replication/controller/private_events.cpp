@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/string/join.h>
 
@@ -67,6 +68,8 @@ TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrSc
     : TBase(rid, tid, status, error)
 {
 }
+
+TEvPrivate::TEvCreateDstResult::~TEvCreateDstResult() = default;
 
 TString TEvPrivate::TEvCreateDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody()

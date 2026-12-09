@@ -115,7 +115,7 @@ Y_UNIT_TEST_SUITE(Replication) {
             NKikimrReplicationController::TCdcTarget cdc;
             cdc.SetParentTargetId(parentId);
             replication->AddTarget(id, TReplication::ETargetKind::CdcTopic,
-                std::make_shared<TTargetCdc::TConfig>("source", "destination", cdc));
+                std::make_shared<TTargetCdcTopic::TConfig>("source", "destination", cdc));
         };
         addFeed(3, 1);
         addFeed(4, 1);
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(Replication) {
             if (kind == TReplication::ETargetKind::CdcTopic) {
                 NKikimrReplicationController::TCdcTarget cdc;
                 cdc.SetParentTargetId(s.Target->GetId());
-                config = std::make_shared<TTargetCdc::TConfig>("source", "destination", cdc);
+                config = std::make_shared<TTargetCdcTopic::TConfig>("source", "destination", cdc);
             } else {
                 config = std::make_shared<TTargetTopic::TTopicConfig>("source", "destination");
             }

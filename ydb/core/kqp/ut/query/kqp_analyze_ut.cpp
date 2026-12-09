@@ -193,6 +193,7 @@ Y_UNIT_TEST_TWIN(AnalyzeTable, ColumnStore) {
         auto* tableService = settings.AppConfig->MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
         tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnRowTables(false);
         tableService->SetEnableFallbackToYqlOptimizer(false);
     });
 

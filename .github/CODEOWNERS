@@ -204,6 +204,7 @@
 /ydb/services/workload_manager/ @ydb-platform/fq
 /ydb/services/ydb/ydb_udf.* @ydb-platform/fq
 /ydb/tests/compatibility/federated_queries/ @ydb-platform/fq
+/ydb/tests/compatibility/fq_streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/workloads/test_workload_manager.py @ydb-platform/fq
 /ydb/tests/fq/ @ydb-platform/fq

@@ -9,6 +9,11 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+bool KeepsRemovingOnAlter(const TReplication::ITarget& target, TReplication::EState desiredState) {
+    return target.GetDstState() == TReplication::EDstState::Removing
+        && desiredState != TReplication::EState::Done;
+}
+
 bool HasRelevantTransferConfigChanges(
         const NKikimrReplication::TReplicationConfig& current,
         const NKikimrReplication::TReplicationConfig& next)
@@ -76,7 +81,7 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
 {
     if (replication.GetDesiredState() == TReplication::EState::Done
         && target.GetDstState() == TReplication::EDstState::Done
-        && (TTargetCdc::Cast(&target) || !replication.GetCdcChildren(target.GetId()).empty()))
+        && (TTargetCdcTopic::Cast(&target) || !replication.GetCdcChildren(target.GetId()).empty()))
     {
         return true;
     }
@@ -88,7 +93,7 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
         return true;
     }
 
-    const auto* child = TTargetCdc::Cast(&target);
+    const auto* child = TTargetCdcTopic::Cast(&target);
     if (!child || !child->GetCdc().HasSourceStream() || target.GetDstPathId()
         || target.GetDstState() == TReplication::EDstState::Done)
     {
@@ -352,7 +357,7 @@ public:
                 == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
         {
             for (auto* target : Replication->GetTargets()) {
-                if (auto* cdc = TTargetCdc::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
+                if (auto* cdc = TTargetCdcTopic::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
                     db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
                         NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()),
                         NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
@@ -424,7 +429,7 @@ public:
                 continue;
             }
 
-            if (KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
+            if (KeepsRemovingOnAlter(*target, desiredState) || KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
                 continue;
             }
 
@@ -548,7 +553,7 @@ public:
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())) {
                 continue;
             }
             if (KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {

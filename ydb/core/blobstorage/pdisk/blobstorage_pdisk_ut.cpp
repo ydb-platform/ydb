@@ -3104,6 +3104,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto read = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(read->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Metadata), "old");
+            UNIT_ASSERT(read->Uncertain);
             testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(read->Metadata)));
             const auto rejected = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(rejected->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
@@ -3119,6 +3120,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto recovered = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(recovered->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(recovered->Metadata), "new");
+            UNIT_ASSERT(!recovered->Uncertain);
 
             if (fault == EFault::ReadError) {
                 map.ReadErrorOffset = newestSlot;

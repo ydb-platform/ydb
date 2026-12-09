@@ -121,7 +121,7 @@ public:
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
-            auto* child = TTargetCdc::Cast(target);
+            auto* child = TTargetCdcTopic::Cast(target);
             const bool initializingCdc = child && child->GetCdc().HasSourceStream() && !target->GetDstPathId();
             const bool admittedBirth = initializingCdc && child->GetCdc().HasInitialCreateTxId();
             const bool finishBirth = admittedBirth && !record.GetCascade();

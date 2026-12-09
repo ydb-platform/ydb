@@ -67,7 +67,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             const bool removing = Replication->GetState() == TReplication::EState::Removing;
-            if (auto* cdc = TTargetCdc::Cast(target); cdc
+            if (auto* cdc = TTargetCdcTopic::Cast(target); cdc
                 && (removing || Replication->GetDesiredState() == TReplication::EState::Done))
             {
                 if (!cdc->OnDstAltered(ctx)) {
@@ -94,7 +94,13 @@ public:
                 {"tid", tid});
 
             if (target->GetDstState() == TReplication::EDstState::Done) {
-                Replication->FinishCdcChildren(tid, db);
+                for (auto* child : Replication->GetCdcChildren(tid)) {
+                    if (child->FinishAfterDetach()) {
+                        db.Table<Schema::Targets>().Key(rid, child->GetId()).Update(
+                            NIceDb::TUpdate<Schema::Targets::DstState>(child->GetDstState()),
+                            NIceDb::TUpdate<Schema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
+                    }
+                }
             }
 
             if (!removing && Replication->CheckAlterDone()) {
@@ -128,7 +134,7 @@ public:
         );
 
         const auto desiredState = Replication->GetDesiredState();
-        const bool progressCdcParent = TTargetCdc::Cast(target) && Ev->Get()->IsSuccess()
+        const bool progressCdcParent = TTargetCdcTopic::Cast(target) && Ev->Get()->IsSuccess()
             && (desiredState == TReplication::EState::Ready || desiredState == TReplication::EState::Done);
         if (!progressCdcParent && Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Removing)

@@ -12,7 +12,7 @@ bool IsSimpleConstant(const TExprBase& input) {
                data.Maybe<TCoInt32>() || data.Maybe<TCoInt64>() || data.Maybe<TCoUint8>() || data.Maybe<TCoUint16>() || data.Maybe<TCoUint32>() ||
                data.Maybe<TCoUint64>() || data.Maybe<TCoUtf8>() || data.Maybe<TCoString>() || data.Maybe<TCoDate>() || data.Maybe<TCoDate32>() ||
                data.Maybe<TCoDatetime>() || data.Maybe<TCoDatetime64>() || data.Maybe<TCoTimestamp64>() || data.Maybe<TCoInterval64>() ||
-               data.Maybe<TCoInterval>() || data.Maybe<TCoTimestamp>();
+               data.Maybe<TCoInterval>() || data.Maybe<TCoTimestamp>() || data.Maybe<TCoDecimal>();
     }
     return false;
 }

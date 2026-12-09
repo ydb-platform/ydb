@@ -24,12 +24,16 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <google/protobuf/util/message_differencer.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -568,12 +572,25 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& source = result.GetTopicDescription();
+        ui32 rootPartitions = 0;
+        for (const auto& partition : source.GetPartitions()) {
+            if (partition.GetParentPartitionIds().empty()) {
+                ++rootPartitions;
+            }
+        }
+        if (rootPartitions == 0) {
+            return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
+        }
+
         if (Switchover) {
-            TopicPartitionCount = source.GetPartitions().size();
+            SwitchoverSourceTopic.emplace(source);
             return AllocateTxId();
         }
 
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
+        // Create the source roots without triggering local splits when mirroring is activated.
+        request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
+        request.mutable_partitioning_settings()->set_max_active_partitions(Max<ui64>(source.GetPartitions().size(), source.GetPartitioningSettings().GetMaxActivePartitions()));
 
         request.set_path(CanonizePath(DstPath));
         PrepareTopic(std::move(request));
@@ -945,22 +962,53 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& topic = desc.GetPersQueueGroup();
-        const auto& config = topic.GetPQTabletConfig();
-        if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
-            || NPQ::SplitMergeEnabled(config))
-        {
-            error = "Topic switchover requires matching fixed partitions";
+        Ydb::Topic::DescribeTopicResult described;
+        auto status = Ydb::StatusIds::SUCCESS;
+        if (!FillTopicDescription(described, topic, desc.GetSelf(), Nothing(), status, error)) {
+            return false;
+        }
+        const NYdb::NTopic::TTopicDescription destination(std::move(described));
+        const auto& source = *SwitchoverSourceTopic;
+        if (source.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            != destination.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()) {
+            error = "Topic switchover requires matching auto-partitioning strategies";
             return false;
         }
 
-        for (const auto& partition : topic.GetPartitions()) {
-            if (partition.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Active
-                || partition.GetPartitionId() >= TopicPartitionCount
-                || partition.ParentPartitionIdsSize() || partition.ChildPartitionIdsSize())
-            {
-                error = "Topic switchover requires unsplit contiguous destination partitions";
+        const auto& sourcePartitions = source.GetPartitions();
+        const auto& destinationPartitions = destination.GetPartitions();
+        if (sourcePartitions.size() != destinationPartitions.size()) {
+            error = "Topic switchover partition graph mismatch: different partition counts";
+            return false;
+        }
+
+        THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
+        for (const auto& partition : sourcePartitions) {
+            if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
+                error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
+        }
+
+        for (const auto& partition : destinationPartitions) {
+            const auto it = sourceById.find(partition.GetPartitionId());
+            if (it == sourceById.end()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            const auto& expected = *it->second;
+            if (partition.GetActive() != expected.GetActive()
+                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
+                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
+                || partition.GetFromBound() != expected.GetFromBound()
+                || partition.GetToBound() != expected.GetToBound())
+            {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            sourceById.erase(it);
         }
 
         return true;
@@ -1351,7 +1399,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
         if (Cdc) {
-            auto& state = result->CdcState.emplace();
+            result->CdcState = std::make_unique<NKikimrReplicationController::TCdcTarget>();
+            auto& state = *result->CdcState;
             if (!Cdc->InitialCreateTxId) {
                 Cdc->Settings.TablePathId.ToProto(state.MutableTablePathId());
                 state.SetActivateOnDetach(Cdc->ActivateOnDetach);
@@ -1645,7 +1694,7 @@ private:
     bool PrepareCdcTable = false;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
-    ui32 TopicPartitionCount = 0;
+    std::optional<NYdb::NTopic::TTopicDescription> SwitchoverSourceTopic;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     std::unique_ptr<TCdcCreation> Cdc;
@@ -1738,45 +1787,46 @@ IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TA
     return new TDstCreator(parent, schemeShardId, proxy, database, replicationPathId, rid, tid, srcPath, consistency, std::move(settings));
 }
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
-    const auto* target = replication->FindTarget(targetId);
-    Y_ABORT_UNLESS(target);
-
-    if (const auto* cdc = TTargetCdc::Cast(target)) {
-        const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
-        if (cdc->GetCdc().HasInitialCreateTxId()) {
-            return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-                replication->GetPathId(), replication->GetId(), targetId, consistency, cdc->GetCdc(), target->GetStreamConsumerName());
-        }
-        const auto* table = replication->FindTarget(cdc->GetCdc().GetParentTargetId());
-        Y_ABORT_UNLESS(table && table->GetDstPathId());
-        TDstCdcSettings settings{
-            .TablePathId = table->GetDstPathId(),
-            .SourceStream = cdc->GetCdc().GetSourceStream(),
-            .Consumer = target->GetStreamConsumerName(),
-        };
-        return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-            replication->GetDatabase(), replication->GetPathId(), replication->GetId(), targetId,
-            target->GetSrcPath(), consistency, std::move(settings));
+IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx) const {
+    auto* replication = GetReplication();
+    const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
+    if (Cdc.HasInitialCreateTxId()) {
+        return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
+            replication->GetPathId(), replication->GetId(), GetId(), consistency, Cdc, GetStreamConsumerName());
     }
+    const auto* table = replication->FindTarget(Cdc.GetParentTargetId());
+    Y_ABORT_UNLESS(table && table->GetDstPathId());
+    TDstCdcSettings settings{
+        .TablePathId = table->GetDstPathId(),
+        .SourceStream = Cdc.GetSourceStream(),
+        .Consumer = GetStreamConsumerName(),
+    };
+    return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
+        replication->GetDatabase(), replication->GetPathId(), replication->GetId(), GetId(),
+        GetSrcPath(), consistency, std::move(settings));
+}
 
-    if (target->GetKind() == TReplication::ETargetKind::Topic) {
+IActor* TTargetBase::MakeDstCreator(const TActorContext& ctx) const {
+    auto* replication = GetReplication();
+    if (GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
-            target->GetSrcPath(), target->GetStreamConsumerName());
+            GetSrcPath(), GetStreamConsumerName());
         return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
+            replication->GetId(), GetId(), GetSrcPath(), GetDstPath(),
             std::move(topicMirror), IsSwitchover(replication->GetConfig()));
     }
 
     auto* creator = new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetPathId(), replication->GetId(), target->GetId(), target->GetKind(),
-        target->GetSrcPath(), target->GetDstPath(), EReplicationMode::ReadOnly,
+        replication->GetPathId(), replication->GetId(), GetId(), GetKind(),
+        GetSrcPath(), GetDstPath(), EReplicationMode::ReadOnly,
         ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()), replication->GetDatabase(),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()), {},
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString());
-    if (replication->GetConfig().GetInitialScan() && !replication->GetCdcChildren(targetId).empty()) {
+        GetStreamName(), GetStreamName() ? GetStreamPath() : TString());
+    if (GetKind() == ETargetKind::Table && replication->GetConfig().GetInitialScan()
+        && !replication->GetCdcChildren(GetId()).empty())
+    {
         creator->PrepareCdcChildren();
     }
     return creator;

@@ -1,21 +1,26 @@
 #pragma once
 
 #include "replication.h"
-#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
 
+#include <memory>
 #include <optional>
 #include <variant>
 #include <vector>
+
+namespace NKikimrReplicationController {
+    class TCdcTarget;
+}
 
 namespace NKikimr::NReplication::NController {
 
@@ -50,6 +55,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
 
         EvEnd,
     };
@@ -168,7 +174,9 @@ struct TEvPrivate {
         bool ManagedStreamAbsent = false;
         // An invalid DstPathId carries prepared CDC creation; persist it before local CREATE.
         // A completed creation carries the identities and reset definition to persist before START.
-        std::optional<NKikimrReplicationController::TCdcTarget> CdcState;
+        std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcState;
+
+        ~TEvCreateDstResult() override;
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
@@ -204,6 +212,23 @@ struct TEvPrivate {
     };
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
+
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            TargetFlush,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };

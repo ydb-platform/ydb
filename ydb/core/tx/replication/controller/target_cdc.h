@@ -7,7 +7,7 @@
 
 namespace NKikimr::NReplication::NController {
 
-class TTargetCdc: public TTargetTopic {
+class TTargetCdcTopic: public TTargetTopic {
     using TBase = TTargetTopic;
 
 public:
@@ -20,17 +20,20 @@ public:
         NKikimrReplicationController::TCdcTarget Cdc;
     };
 
-    static TTargetCdc* Cast(TReplication::ITarget* target);
-    static const TTargetCdc* Cast(const TReplication::ITarget* target);
+    bool IsPrepared() const;
+    void ApplyDstCreateResult(const TPathId& dstPathId, const NKikimrReplicationController::TCdcTarget& created);
+
+    static TTargetCdcTopic* Cast(TReplication::ITarget* target);
+    static const TTargetCdcTopic* Cast(const TReplication::ITarget* target);
     static bool IsUserStream(const NYdb::NTable::TChangefeedDescription& stream);
     static bool IsUserStream(const Ydb::Table::ChangefeedDescription& stream);
 
-    TTargetCdc(TReplication* replication, ui64 id, const IConfig::TPtr& config);
+    TTargetCdcTopic(TReplication* replication, ui64 id, const IConfig::TPtr& config);
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
+    bool FinishAfterDetach();
     bool ActivateOnDetach() const;
-    void ApplyDstCreateResult(const TPathId& dstPathId, const NKikimrReplicationController::TCdcTarget& created);
     bool PrepareForceDone(const TActorContext& ctx);
     bool PrepareDirectDrop();
     bool FinishAbsentStream(const TActorContext& ctx);
@@ -40,6 +43,10 @@ public:
     void Shutdown(const TActorContext& ctx) override;
 
 private:
+    bool CanDetachWithoutStream() const override;
+    IActor* MakeDstCreator(const TActorContext& ctx) const override;
+    IActor* MakeStreamRemover(const TActorContext& ctx) const override;
+
     NKikimrReplicationController::TCdcTarget Cdc;
     TActorId HandoffActor;
 };

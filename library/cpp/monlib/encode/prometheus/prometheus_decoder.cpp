@@ -353,7 +353,7 @@ namespace NMonitoring {
                         } else if (NPrometheus::IsSum(name)) {
                             // translate x_sum metric as GAUGE metric
                             ConsumeGauge(name, labels, time, value);
-                        } else if (labels.contains("quantile")) {
+                        } else if (labels.contains(NPrometheus::QUANTILE_LABEL)) {
                             auto quantileName = TStringBuilder() << name << ".quantile";
                             ConsumeGauge(quantileName, labels, time, value);
                         } else {

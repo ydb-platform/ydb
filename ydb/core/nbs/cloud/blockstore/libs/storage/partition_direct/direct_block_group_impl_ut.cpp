@@ -1857,7 +1857,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                 TPBufferKey{.Generation = 1, .Lsn = 101},
                 TBlockRange16::WithLength(3, 3))};
 
-        for (const bool sourceBroken: {true, false}) {
+        for (const bool sourceBroken : {true, false}) {
             auto transport = std::make_shared<TSyncResultTransportMock>();
             transport->SyncResult.SetStatus(
                 sourceBroken ? TReplyStatus::ERROR : TReplyStatus::BROKEN);

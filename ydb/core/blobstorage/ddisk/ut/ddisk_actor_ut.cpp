@@ -15166,6 +15166,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(results[0].GetResult().GetStatus()),
             static_cast<int>(TReplyStatus::BROKEN));
 
+        const auto readThenWriteResult = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvReadThenWritePersistentBuffers(
+                creds, 20, 1, destinations, 1000));
+        const auto& replicationResults = readThenWriteResult->Get()->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults[0].GetPersistentBufferId().GetPDiskId(), disk.PDiskId);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(replicationResults[0].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::BROKEN));
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults[1].GetPersistentBufferId().GetPDiskId(), disk.PDiskId + 1);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(replicationResults[1].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::ERROR));
+
         auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
             ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, true));
         UNIT_ASSERT_VALUES_EQUAL(info->Get()->TabletInfos.size(), 1);

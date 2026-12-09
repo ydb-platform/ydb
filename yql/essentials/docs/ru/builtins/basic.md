@@ -985,6 +985,28 @@ TableRow()->Struct
 SELECT TableRow() FROM my_table;
 ```
 
+## DynamicImport {#dynamicimport}
+
+Функция `DynamicImport("moduleName", "symbol")` возвращает символ, экспортированный библиотекой, зарегистрированной через [PRAGMA DynamicLibrary](../syntax/pragma/file.md#dynamiclibrary).
+
+Связывание откладывается до обработки импортированного выражения. Вызовы `DynamicImport` внутри библиотеки не разрешаются при её регистрации. Это относится и к импортам, созданным через `EvaluateCode` и `FuncCode`: к моменту разрешения такого импорта модуль и символ должны существовать, иначе запрос завершится ошибкой.
+
+Оба аргумента должны быть непустыми строковыми литералами. Имя модуля указывается без префикса `/dynlib/` и не должно содержать `/`. Имя символа должно точно совпадать с экспортированным, включая `$` для SQL-экспортов.
+
+Результат функции можно присвоить именованному выражению. Импортированные лямбды вызываются через `$function(...)`, действия — через `DO $action(...)`, а шаблоны подзапросов — через `SELECT ... FROM $query(...)`.
+
+#### Пример
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary("example", $content);
+$twice = DynamicImport("example", "$twice");
+SELECT $twice(21);
+```
+
 ## FileContent и FilePath {#file-content-path}
 
 #### Сигнатуры

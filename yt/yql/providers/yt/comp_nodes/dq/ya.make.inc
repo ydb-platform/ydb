@@ -5,6 +5,7 @@ PEERDIR(
     yql/essentials/minikql
     yt/yql/providers/yt/comp_nodes
     yt/yql/providers/yt/codec
+    yt/yql/providers/yt/lib/yt_rpc_helpers
     yql/essentials/providers/common/codec
     yql/essentials/utils/failure_injector
     yt/cpp/mapreduce/interface
@@ -27,7 +28,6 @@ SET(ORIG_SRC_DIR ${ARCADIA_ROOT}/yt/yql/providers/yt/comp_nodes/dq)
 IF(LINUX)
     PEERDIR(
         yt/yt/client
-        yt/yql/providers/yt/lib/yt_rpc_helpers
     )
 
     SET(ORIG_SOURCES

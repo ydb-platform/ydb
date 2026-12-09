@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shlex
 import shutil
 import tempfile
 import uuid
@@ -51,7 +52,9 @@ def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
             ["bash", "--noprofile", "--norc", "-c", complete_command, "completion", str(bash_completion), ydb_bin(), *words],
             env=dict(os.environ, BASH_ENV=""),
         )
-        assert set(result.std_out.decode("utf-8").split()) == expected, words
+        # COMPREPLY contains shell-quoted words ready to insert into the command line.
+        candidates = shlex.split(result.std_out.decode("utf-8"))
+        assert set(candidates) == expected, words
 
     zsh = yatest.common.execute([ydb_bin(), "config", "completion", "zsh"])
     script = zsh.std_out.decode("utf-8")

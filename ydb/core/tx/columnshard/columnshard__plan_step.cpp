@@ -65,7 +65,8 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
     }
 
     size_t plannedCount = 0;
-    if (step > Self->LastPlannedStep) {
+    const ui64 lastPlannedStep = Self->SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep();
+    if (step > lastPlannedStep) {
         ui64 lastTxId = 0;
         for (ui64 txId : txIds) {
             Y_ABORT_UNLESS(lastTxId < txId, "Transactions must be sorted and unique");
@@ -87,14 +88,23 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
             }
             lastTxId = txId;
         }
-        Self->LastPlannedStep = step;
-        Self->LastPlannedTxId = lastTxId;
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, Self->LastPlannedStep);
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, Self->LastPlannedTxId);
+        Self->SnapshotOrdering.SetLastPlannedSnapshot({ step, lastTxId });
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, step);
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, lastTxId);
         Self->RescheduleWaitingReads();
     } else {
+<<<<<<< HEAD
         LOG_S_ERROR(TxPrefix() << "Ignore old txIds [" << JoinStrings(txIds.begin(), txIds.end(), ", ") << "] for step " << step
                                << " last planned step " << Self->LastPlannedStep << TxSuffix());
+=======
+        YDB_LOG_ERROR("Ignore old txIds for step with known last planned step",
+            {"step", "plan"},
+            {"tabletTxNo", TabletTxNo},
+            {"txIds", JoinStrings(txIds.begin(), txIds.end(), ", ")},
+            {"step", step},
+            {"lastPlannedStep", lastPlannedStep},
+            {"tabletId", Self->TabletID()});
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
     }
 
     Result = std::make_unique<TEvTxProcessing::TEvPlanStepAccepted>(Self->TabletID(), step);

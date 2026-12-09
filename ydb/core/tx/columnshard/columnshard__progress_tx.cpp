@@ -12,12 +12,14 @@ namespace NKikimr::NColumnShard {
 
 class TColumnShard::TTxProgressTx: public TTransactionBase<TColumnShard> {
 private:
-    bool AbortedThroughRemoveExpired = false;
-    TTxController::ITransactionOperator::TPtr TxOperator;
+    struct TCompletion {
+        TTxController::ITransactionOperator::TPtr Operator;
+        NOlap::TSnapshot Snapshot;
+        TMonotonic StartedAt;
+    };
+
     const ui32 TabletTxNo;
-    std::optional<NOlap::TSnapshot> LastCompletedTx;
-    std::optional<TTxController::TPlanQueueItem> PlannedQueueItem;
-    std::optional<TMonotonic> StartExecution;
+    std::optional<TCompletion> Completion;
     const TMonotonic ConstructionInstant = TMonotonic::Now();
 
 public:
@@ -49,74 +51,89 @@ public:
         const size_t removedCount = Self->ProgressTxController->CleanExpiredTxs();
         if (removedCount > 0) {
             // We cannot continue with this transaction, start a new transaction
-            AbortedThroughRemoveExpired = true;
             Self->Execute(new TTxProgressTx(Self), ctx);
             return true;
         }
 
         Self->ProgressTxScheduled = false;
         // Process a single transaction at the front of the queue
-        const auto plannedItem = Self->ProgressTxController->GetFirstPlannedTx();
-        if (!!plannedItem) {
-            PlannedQueueItem.emplace(plannedItem->PlanStep, plannedItem->TxId);
-            const ui64 step = plannedItem->PlanStep;
+        const auto plannedItem = Self->ProgressTxController->GetNextTxToExecute();
+        if (plannedItem) {
+            const ui64 step = plannedItem->Step;
             const ui64 txId = plannedItem->TxId;
             YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
                 {"txId", txId});
-            TxOperator = Self->ProgressTxController->GetTxOperator(txId, ETxOperatorStatus::InProgress);
+            const auto txOperator = Self->ProgressTxController->GetTxOperator(txId, ETxOperatorStatus::InProgress);
             YDB_LOG_DEBUG("",
                 {"event", "PlannedItemStart"},
-                {"opType", TxOperator->GetOpType()});
-            if (auto txPrepare = TxOperator->BuildTxPrepareForProgress(Self)) {
+                {"opType", txOperator->GetOpType()});
+            if (auto txPrepare = txOperator->BuildTxPrepareForProgress(Self)) {
                 YDB_LOG_DEBUG("",
                     {"event", "PlannedItemStart"},
                     {"details", "BuildTxPrepareForProgress"},
-                    {"opType", TxOperator->GetOpType()});
-                AbortedThroughRemoveExpired = true;
+                    {"opType", txOperator->GetOpType()});
                 Self->InProgressTxId = txId;
                 Self->Execute(txPrepare.release(), ctx);
                 return true;
-            } else if (TxOperator->IsInProgress()) {
-                AbortedThroughRemoveExpired = true;
+            } else if (txOperator->IsInProgress()) {
                 YDB_LOG_DEBUG("",
                     {"event", "PlannedItemContinue"},
+<<<<<<< HEAD
                     {"opType", TxOperator->GetOpType()});
                 AFL_VERIFY(Self->InProgressTxId == txId);
+=======
+                    {"opType", txOperator->GetOpType()});
+                YDB_LOG_VERIFY(Self->InProgressTxId == txId);
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
                 return true;
             } else {
                 YDB_LOG_DEBUG("",
                     {"event", "PlannedItemStart"},
                     {"details", "PopFirstPlannedTx"},
-                    {"opType", TxOperator->GetOpType()});
+                    {"opType", txOperator->GetOpType()});
                 Self->ProgressTxController->PopFirstPlannedTx();
             }
+<<<<<<< HEAD
             StartExecution = TMonotonic::Now();
 
             LastCompletedTx = NOlap::TSnapshot(step, txId);
             AFL_VERIFY(LastCompletedTx > Self->LastCompletedTx)("self.last_completed_tx", Self->LastCompletedTx)(
                 "last_completed_step", LastCompletedTx);
+=======
+            const NOlap::TSnapshot snapshot(step, txId);
+            Completion = TCompletion{ txOperator, snapshot, TMonotonic::Now() };
+            const auto lastCompletedTx = Self->SnapshotOrdering.GetLastCompletedTx();
+            YDB_LOG_VERIFY(snapshot > lastCompletedTx,
+                {"selfLastCompletedTx", lastCompletedTx},
+                {"lastCompletedStep", snapshot});
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
             NIceDb::TNiceDb db(txc.DB);
-            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedStep, LastCompletedTx->GetPlanStep());
-            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedTxId, LastCompletedTx->GetTxId());
+            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedStep, step);
+            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedTxId, txId);
 
+<<<<<<< HEAD
             AFL_VERIFY(TxOperator->ProgressOnExecute(*Self, NOlap::TSnapshot(step, txId), txc));
+=======
+            YDB_LOG_VERIFY(txOperator->ProgressOnExecute(*Self, snapshot, txc));
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
             Self->ProgressTxController->ProgressOnExecute(txId, txc);
             Self->Counters.GetTabletCounters()->IncCounter(COUNTER_PLANNED_TX_COMPLETED);
         }
         Self->InProgressTxId = 0;
-        if (!!Self->ProgressTxController->GetPlannedTx()) {
+        if (!!Self->ProgressTxController->GetNextTxToExecute()) {
             Self->EnqueueProgressTx(ctx);
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (AbortedThroughRemoveExpired) {
+        if (!Completion) {
             return;
         }
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
             {"tabletId", Self->TabletID()},
             {"txState", "TTxProgressTx::Complete"});
+<<<<<<< HEAD
         if (TxOperator) {
             TxOperator->ProgressOnComplete(*Self, ctx);
             Self->RescheduleWaitingReads();
@@ -134,6 +151,22 @@ public:
             Self->GetProgressTxController().GetCounters().OnTxExecuteDuration(TxOperator->GetOpType(), TMonotonic::Now() - *StartExecution);
             Self->GetProgressTxController().GetCounters().OnTxLiveDuration(TxOperator->GetOpType(), TMonotonic::Now() - ConstructionInstant);
         }
+=======
+
+        const auto& [txOperator, snapshot, startedAt] = *Completion;
+        txOperator->ProgressOnComplete(*Self, ctx);
+
+        auto& controller = Self->GetProgressTxController();
+        auto& counters = controller.GetCounters();
+        const auto opType = txOperator->GetOpType();
+        counters.OnTxProgressLag(opType, TMonotonic::Now() - TMonotonic::MilliSeconds(snapshot.GetPlanStep()));
+        controller.ProgressOnComplete({ snapshot.GetPlanStep(), snapshot.GetTxId() });
+        Self->SnapshotOrdering.OnTxCompleted(snapshot);
+        Self->RescheduleWaitingReads();
+
+        counters.OnTxExecuteDuration(opType, TMonotonic::Now() - startedAt);
+        counters.OnTxLiveDuration(opType, TMonotonic::Now() - ConstructionInstant);
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
     }
 };
 
@@ -164,7 +197,8 @@ void TColumnShard::Handle(TEvColumnShard::TEvCheckPlannedTransaction::TPtr& ev, 
     ui64 txId = record.GetTxId();
     LOG_S_DEBUG("CheckTransaction planStep " << step << " txId " << txId << " at tablet " << TabletID());
 
-    auto frontTx = ProgressTxController->GetFrontTx();
+    auto frontTx = ProgressTxController->GetFirstPlannedTx().value_or(
+        TTxController::TPlanQueueItem(SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep(), 0));
     bool finished = step < frontTx.Step || (step == frontTx.Step && txId < frontTx.TxId);
     if (finished) {
         auto txKind = NKikimrTxColumnShard::ETransactionKind::TX_KIND_COMMIT;

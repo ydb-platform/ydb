@@ -25,8 +25,17 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
     if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
         TBlobGroupSelector dsGroupSelector(Self->Info());
         NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
+<<<<<<< HEAD
         AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->GetLastTxSnapshot()));
         LOG_S_DEBUG(TxPrefix() << "(" << changes->TypeString() << ") apply" << TxSuffix());
+=======
+        YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
+        YDB_LOG_DEBUG("apply",
+            {"step", "write"},
+            {"tabletTxNo", TabletTxNo},
+            {"changes", changes->TypeString()},
+            {"tabletId", Self->TabletID()});
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
         NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CurrentSnapshot);
         changes->WriteIndexOnExecute(Self, context);
 
@@ -92,7 +101,7 @@ TTxWriteIndex::TTxWriteIndex(TColumnShard* self, TEvPrivate::TEvWriteIndex::TPtr
     : TBase(self)
     , Ev(ev)
     , TabletTxNo(++Self->TabletTxCounter)
-    , CurrentSnapshot(Self->GetCurrentSnapshotForInternalModification())
+    , CurrentSnapshot(Self->SnapshotOrdering.GetSnapshotForInternalModification())
 {
     AFL_VERIFY(Ev && Ev->Get()->IndexChanges);
 

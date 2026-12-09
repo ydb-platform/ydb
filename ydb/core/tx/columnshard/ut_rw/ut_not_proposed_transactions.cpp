@@ -94,7 +94,7 @@ public:
     }
 
     void PlanCommitAfterLastPlannedStep(const ui64 txId) {
-        const ui64 lastPlannedStep = Shard().GetLastPlannedSnapshot().GetPlanStep();
+        const ui64 lastPlannedStep = Shard().GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep();
         PlanCommit(Runtime, Sender, TPlanStep{ lastPlannedStep + 1 }, txId);
     }
 

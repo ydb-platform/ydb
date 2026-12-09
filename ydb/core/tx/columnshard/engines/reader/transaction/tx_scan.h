@@ -63,4 +63,10 @@ private:
     TEvDataShard::TEvKqpScan::TPtr Ev;
 };
 
+<<<<<<< HEAD
+=======
+TConclusion<TScanTarget> BuildScanTarget(
+    NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const TSnapshot& snapshot);
+
+>>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
 }   // namespace NKikimr::NOlap::NReader

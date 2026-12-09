@@ -51,6 +51,34 @@ jobs:
         fi
         python3 "$probe"
     - name: Checkout
+      id: checkout
+      continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
+      timeout-minutes: 5
+      uses: actions/checkout@v5
+      env:
+        GIT_TRACE: "1"
+      with:
+        ref: ${{ inputs.commit_sha }}
+    - name: Switch checkout route
+      id: switch_checkout_route
+      if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
+      env:
+        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+      run: |
+        if [[ "${GH_PROXY_USED:-}" == true ]]; then
+          echo "Retrying checkout directly from GitHub"
+          echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
+        else
+          echo "Retrying checkout through the GitHub proxy"
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+            echo "GIT_CONFIG_VALUE_0=https://github.com/"
+          } >> "$GITHUB_ENV"
+        fi
+    - name: Retry checkout
+      if: steps.switch_checkout_route.outcome == 'success'
+      timeout-minutes: 5
       uses: actions/checkout@v5
       env:
         GIT_TRACE: "1"
@@ -206,6 +234,34 @@ jobs:
         fi
         python3 "$probe"
     - name: Checkout
+      id: checkout
+      continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
+      timeout-minutes: 5
+      uses: actions/checkout@v5
+      env:
+        GIT_TRACE: "1"
+      with:
+        ref: ${{ inputs.commit_sha }}
+    - name: Switch checkout route
+      id: switch_checkout_route
+      if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
+      env:
+        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+      run: |
+        if [[ "${GH_PROXY_USED:-}" == true ]]; then
+          echo "Retrying checkout directly from GitHub"
+          echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
+        else
+          echo "Retrying checkout through the GitHub proxy"
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+            echo "GIT_CONFIG_VALUE_0=https://github.com/"
+          } >> "$GITHUB_ENV"
+        fi
+    - name: Retry checkout
+      if: steps.switch_checkout_route.outcome == 'success'
+      timeout-minutes: 5
       uses: actions/checkout@v5
       env:
         GIT_TRACE: "1"

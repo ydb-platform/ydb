@@ -18,6 +18,7 @@ TEST_SRCS(
     test_public_api.py
     test_read_table.py
     test_session_grace_shutdown.py
+    test_table_over_fq.py
 )
 
 DEPENDS(

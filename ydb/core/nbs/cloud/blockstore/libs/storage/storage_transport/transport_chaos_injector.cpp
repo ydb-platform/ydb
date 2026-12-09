@@ -193,10 +193,11 @@ void TTransportChaosInjector::WriteToManyPBuffers(
     Y_ABORT_UNLESS(!persistentBufferIds.empty());
 
     if (IsNodeDisabled(connection.DDiskId.NodeId)) {
-        const auto response = MakeWritePersistentBuffersResult(
+        const auto response = MakeFailedIndirectWriteResult(
             TReplyStatus::ERROR,
             UndeliveryErrorMessage,
-            std::span(persistentBufferIds.data(), 1));
+            persistentBufferIds[0],
+            {persistentBufferIds.begin(), persistentBufferIds.end()});
         callback(response->Record, std::move(span));
         return;
     }

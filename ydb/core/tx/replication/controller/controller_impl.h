@@ -69,7 +69,6 @@ private:
         Altering = 2,
         Applied = 3,
         Error = 4,
-        FlushingTarget = 5,
         Verifying = 6,
     };
 
@@ -83,11 +82,9 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
-        // These IDs remain in AssignedTxIds after their target-only commits.
-        // The next ordinary global commit retires them across all targets.
-        TVector<ui64> TargetFlushTxIds;
-        size_t NextTargetFlushTxId = 0;
+        const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
@@ -298,8 +295,6 @@ private:
 
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
     bool IsReadingWorker(const TWorkerId& id) const;
@@ -308,7 +303,7 @@ private:
     bool AdvanceCollectingSchemaBarrier(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
     void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
-    bool HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const;
+    bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 
@@ -407,8 +402,6 @@ private:
     bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
-    THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;
-    std::optional<std::pair<ui64, ui64>> ActiveSchemaTargetFlush;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

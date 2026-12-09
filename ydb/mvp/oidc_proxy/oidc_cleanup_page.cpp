@@ -21,9 +21,13 @@ THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
 {}
 
 void THandlerCleanup::Bootstrap() {
+<<<<<<< HEAD
     YDB_LOG_DEBUG("Clear cookie",
         {"logPrefix", GetLogPrefix()},
         {"cookieName", CookieName});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Clear cookie: (" << CookieName << ")");
+>>>>>>> main
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", ClearSecureCookie(CookieName));

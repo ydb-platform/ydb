@@ -71,8 +71,12 @@ void THandlerSessionCreateYandex::ProcessSessionToken(const NJson::TJsonValue& j
 }
 
 void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessionResponse::TPtr event) {
+<<<<<<< HEAD
     YDB_LOG_DEBUG("SessionService.Create(): OK",
         {"logPrefix", GetLogPrefix()});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "SessionService.Create(): OK");
+>>>>>>> main
     auto response = event->Get()->Response;
     NHttp::THeadersBuilder responseHeaders;
     for (const auto& cookie : response.Getset_cookie_header()) {
@@ -82,9 +86,13 @@ void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessi
 }
 
 void THandlerSessionCreateYandex::HandleError(TEvPrivate::TEvErrorResponse::TPtr event) {
+<<<<<<< HEAD
     YDB_LOG_DEBUG("SessionService.Create() failed",
         {"logPrefix", GetLogPrefix()},
         {"status", event->Get()->Status});
+=======
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "SessionService.Create(): " << event->Get()->Status);
+>>>>>>> main
     if (event->Get()->Status == "400") {
         RetryRequestToProtectedResourceAndDie();
     } else {

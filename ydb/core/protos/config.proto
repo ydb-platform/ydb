@@ -396,6 +396,9 @@ message TBlobStorageConfig {
 
     // Persistent per-pile allocation rules. At most one rule may match a (pile, pool kind) or static group.
     repeated NKikimrBlobStorage.TStoragePoolPileOverride StoragePoolPileOverrides = 16;
+
+    // The first N VDisks by group order use the Fresh LogoBlob B+ tree on startup. A pool may override N.
+    optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 17 [default = 0];
 }
 
 message TSelfManagementConfig {

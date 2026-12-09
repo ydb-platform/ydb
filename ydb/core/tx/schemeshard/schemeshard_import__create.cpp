@@ -9,6 +9,8 @@
 #include "schemeshard_xxport__helpers.h"
 #include "schemeshard_xxport__tx_base.h"
 
+#include <ydb/core/tx/schemeshard/sql_backup/sql_backup.h>
+
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
@@ -16,10 +18,6 @@
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 #include <ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
-#include <ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
-#include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
-#include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
-#include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
 
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_describer.h>
@@ -27,6 +25,8 @@
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
 #include <ydb/core/backup/common/feature_flags.h>
+
+#include <yql/essentials/public/issue/yql_issue.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/maybe.h>
@@ -115,45 +115,16 @@ bool IsColumnTable(const TItem& item) {
     return item.Table && item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
 }
 
-bool IsCreateViewQuery(const TString& query) {
-    return query.Contains("CREATE VIEW");
-}
-
-bool IsCreateReplicationQuery(const TString& query) {
-    return query.Contains("CREATE ASYNC REPLICATION");
-}
-
-bool IsCreateTransferQuery(const TString& query) {
-    return query.Contains("CREATE TRANSFER");
-}
-
-bool IsCreateExternalDataSourceQuery(const TString& query) {
-    return query.Contains("CREATE EXTERNAL DATA SOURCE");
-}
-
-bool IsCreateExternalTableQuery(const TString& query) {
-    return query.Contains("CREATE EXTERNAL TABLE");
-}
-
 bool RewriteCreateQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (IsCreateViewQuery(query)) {
-        return NYdb::NDump::RewriteCreateViewQuery(query, dbRestoreRoot, true, dbPath, issues);
-    } else if (IsCreateReplicationQuery(query)) {
-        return NYdb::NDump::RewriteCreateAsyncReplicationQuery(query, dbRestoreRoot, dbPath, issues);
-    } else if (IsCreateTransferQuery(query)) {
-        return NYdb::NDump::RewriteCreateTransferQuery(query, dbRestoreRoot, dbPath, issues);
-    } else if (IsCreateExternalDataSourceQuery(query)) {
-        return NYdb::NDump::RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues);
-    } else if (IsCreateExternalTableQuery(query)) {
-        return NYdb::NDump::RewriteCreateExternalTableQuery(query, dbRestoreRoot, dbPath, issues);
+    if (const auto* provider = AppData()->SqlBackupProvider) {
+        return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, issues);
     }
-
-    issues.AddIssue(TStringBuilder() << "unsupported create query: " << query);
+    issues.AddIssue("SQL object import/export is not supported by this SchemeShard build");
     return false;
 }
 

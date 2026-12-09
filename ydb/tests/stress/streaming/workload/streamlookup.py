@@ -130,8 +130,6 @@ class StreamLookupWorkload:
         self.writers: list[TopicWriter] = []
         self.created: dict[str, list[str]] = {"STREAMING QUERY": [], "TOPIC": [], "TABLE": []}
         self.offsets: dict[int, int] = {}
-        self.counted_batch: int | None = None
-        self.result_counts: Counter[tuple[str, int]] = Counter()
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
 
     def query_path(self, scenario: Scenario) -> str:
@@ -226,14 +224,13 @@ class StreamLookupWorkload:
         message = self.reader.receive_message(timeout=1)
         result = json.loads(message.data)
         self.reader.commit(message)
-        self.offsets[message.partition_id] = message.offset + 1
-        if result["batch"] == self.counted_batch:
-            self.result_counts[result["scenario"], result["seq"]] += 1
+        # A reader reconnect can redeliver an older persisted record.
+        self.offsets[message.partition_id] = max(self.offsets.get(message.partition_id, 0), message.offset + 1)
         return result
 
     def receive_batch(self, events: Mapping[int, Event], restoring: Scenario | None = None) -> None:
-        # CREATE and population are separate requests. Only this pending batch
-        # may observe the restored table while it is still empty.
+        # CREATE and population are separate requests. This pending batch and
+        # replayed older batches may observe the temporarily empty table.
         assert restoring is None or not restoring.multi_match
         self.remember_batch(events, (self.rows,), restoring)
         scenarios = {s.name: s for s in SCENARIOS}
@@ -285,6 +282,10 @@ class StreamLookupWorkload:
             else:
                 self.probe()
             stop.wait(min(1, max(0, deadline - time.monotonic())))
+        # A slow probe can consume the remaining traffic budget. Mutation and
+        # cache refresh are mandatory coverage even when no timed iteration remains.
+        if not mutated and time.monotonic() >= deadline:
+            self.mutate()
 
     def remember_batch(
         self, events: Mapping[int, Event], versions: tuple[Rows, ...], restoring: Scenario | None = None
@@ -389,6 +390,12 @@ class StreamLookupWorkload:
 
         before = state()
         self.pool.execute_with_retries(f"DROP TABLE `{self.table_path(scenario)}`;")
+        # Consumed output does not imply checkpointed input. Recovery may
+        # replay any earlier batch during the CREATE/UPSERT gap, and its output
+        # may arrive after the table has been populated again. Scope this
+        # allowance to this query and batches sent before restoration.
+        for batch, (events, versions, _) in self.batch_history.items():
+            self.batch_history[batch] = (events, versions, scenario.name)
         try:
             events = self.send_batch()
             deadline = time.monotonic() + PROBE_TIMEOUT
@@ -434,64 +441,46 @@ class StreamLookupWorkload:
         return {row.Path: row.RetryCount for row in rows}
 
     def finish(self) -> None:
-        # No more input or table mutations. Two barriers after receiving the
-        # probe carry its whole output through the sink's checkpoint commit.
-        for attempt in range(3):
-            before = self.retry_counts()
-            assert len(before) == len(SCENARIOS), before
-            self.counted_batch = self.batch
-            self.result_counts.clear()
-            events = self.send_batch()
-            self.receive_batch(events)
-            initial = self.completed_checkpoints()
-            deadline = time.monotonic() + PROBE_TIMEOUT
-            restarted = False
-            while True:
-                current = self.completed_checkpoints()
-                # Recovery can replace the coordinator and reset its counters.
-                # Abandon this attempt before waiting for an obsolete target.
-                if self.retry_counts() != before or any(current[name] < count for name, count in initial.items()):
-                    restarted = True
-                    break
-                if all(current[s.name] >= initial[s.name] + 2 for s in SCENARIOS):
-                    break
-                assert time.monotonic() < deadline, ("SLJ final checkpoints stalled", initial, current)
-                try:
-                    self.validate_late_result(self.read_result())
-                except TimeoutError:
-                    pass
-            if restarted:
-                logger.info("SLJ final probe %s overlapped coordinator recovery; retrying", attempt)
-                continue
-            # The topic's offsets bound the drain, including extra results
-            # beyond the last expected match and SDK-prefetched messages.
-            topic = self.driver.topic_client.describe_topic(self.output_topic, include_stats=True)
-            ends = {}
-            for partition in topic.partitions:
-                assert partition.partition_stats is not None, partition
-                ends[partition.partition_id] = partition.partition_stats.partition_end
-            while any(self.offsets.get(partition, 0) < end for partition, end in ends.items()):
-                assert time.monotonic() < deadline, ("SLJ final drain stalled", self.offsets, ends)
-                try:
-                    self.validate_late_result(self.read_result())
-                except TimeoutError:
-                    pass
-            if self.retry_counts() != before:
-                logger.info("SLJ final probe %s overlapped recovery; retrying cardinality check", attempt)
-                continue
+        # At-least-once output can include repeated rows and different valid
+        # ANY matches after recovery. Validate their contents and completeness,
+        # without inferring SQL cardinality from physical topic record counts.
+        self.probe()
+        initial = self.completed_checkpoints()
+        retries = self.retry_counts()
+        assert len(retries) == len(SCENARIOS), retries
+        deadline = time.monotonic() + PROBE_TIMEOUT
+        while True:
+            current = self.completed_checkpoints()
+            current_retries = self.retry_counts()
             for scenario in SCENARIOS:
-                if scenario.any_match:
-                    for seq in events:
-                        assert self.result_counts[scenario.name, seq] == 1, (
-                            "SLJ ANY cardinality",
-                            scenario.name,
-                            seq,
-                            self.result_counts[scenario.name, seq],
-                        )
-            self.counted_batch = None
-            logger.info("SLJ final output drained and ANY cardinality verified")
-            return
-        raise AssertionError("SLJ could not complete a final probe without a query restart")
+                name, path = scenario.name, self.query_path(scenario)
+                # A replaced coordinator may reset its counters. Wait for
+                # barriers from the recovered execution within the same deadline.
+                if current_retries.get(path) != retries.get(path) or current[name] < initial[name]:
+                    initial[name] = current[name]
+            retries = current_retries
+            if all(current[s.name] >= initial[s.name] + 2 for s in SCENARIOS):
+                break
+            assert time.monotonic() < deadline, ("SLJ final checkpoints stalled", initial, current)
+            try:
+                self.validate_late_result(self.read_result())
+            except TimeoutError:
+                pass
+        # Two barriers after receiving the probe carry its output through the
+        # sink's checkpoint commit. Topic offsets include trailing extra rows
+        # and SDK-prefetched messages, all of which still need validation.
+        topic = self.driver.topic_client.describe_topic(self.output_topic, include_stats=True)
+        ends = {}
+        for partition in topic.partitions:
+            assert partition.partition_stats is not None, partition
+            ends[partition.partition_id] = partition.partition_stats.partition_end
+        while any(self.offsets.get(partition, 0) < end for partition, end in ends.items()):
+            assert time.monotonic() < deadline, ("SLJ final drain stalled", self.offsets, ends)
+            try:
+                self.validate_late_result(self.read_result())
+            except TimeoutError:
+                pass
+        logger.info("SLJ final output drained and validated")
 
     def check_sensors(self) -> None:
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}

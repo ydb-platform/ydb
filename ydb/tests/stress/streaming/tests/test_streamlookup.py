@@ -38,8 +38,6 @@ def make_workload(results: Iterable[slj.Result]) -> slj.StreamLookupWorkload:
     workload.batch = 0
     workload.batch_history = {}
     workload.offsets = {}
-    workload.counted_batch = None
-    workload.result_counts = slj.Counter()
     messages = iter(SimpleNamespace(data=json.dumps(result), partition_id=0, offset=0) for result in results)
     workload.reader = SimpleNamespace(receive_message=lambda **kwargs: next(messages), commit=lambda _: None)
     return workload
@@ -254,7 +252,8 @@ def final_workload(monkeypatch: pytest.MonkeyPatch, tail: list[slj.Result]) -> s
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("any", multi_match=True, any_match=True),))
     workload = make_workload([result("any", 1, "payload-1"), *tail])
     workload.send_batch = lambda: {1: {"key": 0, "tenant": 0}}
-    workload.retry_counts = lambda: {"any": 0}
+    workload.database, workload.prefix = "/Root", "stress"
+    workload.retry_counts = lambda: {workload.query_path(slj.SCENARIOS[0]): 0}
     checkpoints = iter([slj.Counter(any=1), slj.Counter(any=3)])
     workload.completed_checkpoints = lambda: next(checkpoints)
     # Every fake message advances offset by one.
@@ -277,8 +276,8 @@ def final_workload(monkeypatch: pytest.MonkeyPatch, tail: list[slj.Result]) -> s
 
 def test_final_probe_drains_extra_any_match(monkeypatch: pytest.MonkeyPatch):
     workload = final_workload(monkeypatch, [result("any", 0, None)])
-    with pytest.raises(AssertionError, match="ANY cardinality"):
-        workload.finish()
+    workload.finish()
+    assert workload.offsets == {0: 2}
 
 
 def test_final_probe_rejects_malformed_tail(monkeypatch: pytest.MonkeyPatch):
@@ -309,17 +308,74 @@ def test_partial_setup_cleanup_continues_after_drop_failure():
     assert dropped == ["DROP STREAMING QUERY `query`;", "DROP TOPIC `topic`;", "DROP TABLE `table`;"]
 
 
-def test_final_probe_retries_after_coordinator_counter_reset(monkeypatch: pytest.MonkeyPatch):
-    workload = final_workload(monkeypatch, [])
-    checkpoints = iter([slj.Counter(any=3), slj.Counter(any=1), slj.Counter(any=1), slj.Counter(any=3)])
+@pytest.mark.parametrize("restart", [False, True])
+def test_final_drain_tolerates_coordinator_recovery(monkeypatch: pytest.MonkeyPatch, restart: bool):
+    workload = final_workload(monkeypatch, [result("any", 0, None)])
+    path = workload.query_path(slj.SCENARIOS[0])
+    retries = iter([{path: 0}, {path: int(restart)}, {path: int(restart)}])
+    workload.retry_counts = lambda: next(retries)
+    checkpoints = iter([slj.Counter(any=3), slj.Counter(any=1), slj.Counter(any=3)])
     workload.completed_checkpoints = lambda: next(checkpoints)
+    workload.finish()
+    assert workload.batch == 1
+    assert workload.offsets == {0: 2}
+
+
+def test_reader_redelivery_does_not_move_drain_offset_backwards():
+    workload = make_workload([])
     messages = iter(
-        SimpleNamespace(data=json.dumps(dict(result("any", 1, "payload-1"), batch=batch)), partition_id=0, offset=batch)
-        for batch in range(2)
+        SimpleNamespace(data=json.dumps(result("any", 1, "payload-1")), partition_id=0, offset=offset)
+        for offset in (2, 0, 2)
     )
     workload.reader.receive_message = lambda **kwargs: next(messages)
-    workload.driver.topic_client.describe_topic = lambda *args, **kwargs: SimpleNamespace(
-        partitions=[SimpleNamespace(partition_id=0, partition_stats=SimpleNamespace(partition_end=2))]
+    for _ in range(3):
+        workload.read_result()
+        assert workload.offsets == {0: 3}
+
+
+def test_slow_probe_cannot_skip_mutation(monkeypatch: pytest.MonkeyPatch):
+    workload = make_workload([])
+    now = [0.0]
+    monkeypatch.setattr(slj.time, "monotonic", lambda: now[0])
+    stop = slj.StopEvent()
+    calls = []
+
+    def probe() -> None:
+        now[0] = 61.0
+        stop.set()  # The producer finishes while this probe is in flight.
+
+    workload.probe = probe
+    workload.mutate = lambda: calls.append("mutate")
+    workload.run(stop, 60.0)
+    assert calls == ["mutate"]
+
+
+def test_recovery_allows_empty_table_for_older_batches_only_in_error_query(monkeypatch: pytest.MonkeyPatch):
+    scenario = slj.Scenario("lookup_error", error_table=True)
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario, slj.Scenario("pk")))
+    workload = make_workload([])
+    workload.database, workload.prefix = "/Root", "stress"
+    workload.batch_history[0] = ({1: {"key": 1, "tenant": 1}}, (workload.rows,), None)
+    workload.batch = 1
+    states = iter([SimpleNamespace(RetryCount=0, Issues=""), SimpleNamespace(RetryCount=1, Issues="table missing")])
+    workload.pool = SimpleNamespace(
+        execute_with_retries=lambda sql: [SimpleNamespace(rows=[next(states)])] if sql.startswith("SELECT") else None
     )
-    workload.finish()
-    assert workload.batch == 2
+    workload.send_batch = lambda: {}
+    workload.create_table = lambda scenario: None
+    workload.receive_batch = lambda events, restoring: None
+    workload.probe = lambda: None
+    workload.check_lookup_error()
+    workload.validate_late_result(result(scenario.name, None, None))
+    with pytest.raises(AssertionError):
+        workload.validate_late_result(result("pk", None, None))
+    # Fresh post-recovery inputs retain strict validation.
+    workload.reader = SimpleNamespace(
+        receive_message=lambda **kwargs: SimpleNamespace(
+            data=json.dumps(dict(result(scenario.name, None, None), batch=1, seq=2)), partition_id=0, offset=0
+        ),
+        commit=lambda _: None,
+    )
+    del workload.receive_batch
+    with pytest.raises(AssertionError, match="SLJ lookup_error"):
+        workload.receive_batch({2: {"key": 1, "tenant": 1}})

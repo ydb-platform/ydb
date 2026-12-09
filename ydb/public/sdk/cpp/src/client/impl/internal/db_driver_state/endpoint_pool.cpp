@@ -3,8 +3,9 @@
 
 namespace NYdb::inline Dev {
 
-TEndpointPool::TEndpointPool(const IInternalClient* client)
-    : LastUpdateTime_(TInstant::Zero().MicroSeconds())
+TEndpointPool::TEndpointPool(const IInternalClient* client, TDuration closeTimeout)
+    : CloseTimeout_(closeTimeout)
+    , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
 
@@ -81,7 +82,7 @@ std::vector<std::string> TEndpointPool::Update(const Ydb::Discovery::ListEndpoin
         }
     }
     LastUpdateTime_ = TInstant::Now().MicroSeconds();
-    return Elector_.SetNewState(std::move(records));
+    return Elector_.SetNewState(std::move(records), CloseTimeout_);
 }
 
 TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
@@ -93,8 +94,8 @@ TDuration TEndpointPool::TimeSinceLastUpdate() const {
     return TDuration::MicroSeconds(now - LastUpdateTime_.load());
 }
 
-void TEndpointPool::BanEndpoint(const std::string& endpoint) {
-    Elector_.PessimizeEndpoint(endpoint);
+void TEndpointPool::BanEndpoint(const TEndpointKey& endpoint) {
+    Elector_.PessimizeEndpoint(endpoint.Endpoint, endpoint.Cancellation.get());
 }
 
 void TEndpointPool::BanNodeId(std::uint64_t nodeId) {

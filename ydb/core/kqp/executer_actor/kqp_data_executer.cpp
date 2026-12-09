@@ -367,11 +367,8 @@ public:
             ResponseEv->LockHandle = std::move(LockHandle);
         }
 
-        // A read phase can share the transaction manager with buffered writes from earlier requests.
-        if (!ReadOnlyTx || Request.LocksOp == ELocksOp::Rollback) {
-            for (const ui64 shardId : TxManager->GetShards()) {
-                Stats->AffectedShards.insert(shardId);
-            }
+        for (const ui64& shardId : TxManager->GetShards()) {
+            Stats->AffectedShards.insert(shardId);
         }
 
         auto resultSize = ResponseEv->GetByteSize();
@@ -764,12 +761,6 @@ private:
             const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
             if (stageInfo.Meta.IsSysView()) {
                 computeTasks.emplace_back(task.Id);
-            }
-            if (ReadOnlyTx && stageInfo.Meta.IsOlap() && task.Meta.Reads) {
-                // A snapshot read can scan a ColumnShard without taking a new lock.
-                for (const auto& read : *task.Meta.Reads) {
-                    Stats->AffectedShards.insert(read.ShardId);
-                }
             }
         }
 
@@ -1470,7 +1461,6 @@ private:
                 ui64 deferredVictimSpanId = info.HasDeferredVictimQuerySpanId()
                     ? info.GetDeferredVictimQuerySpanId() : 0;
                 for (const auto& lock : info.GetLocks()) {
-                    Stats->AffectedShards.insert(lock.GetDataShard());
                     const auto& task = TasksGraph.GetTask(taskId);
                     const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
                     ShardIdToTableInfo->Add(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);

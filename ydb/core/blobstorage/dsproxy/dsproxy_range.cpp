@@ -44,9 +44,9 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
         if (Info->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
             return Info->GetQuorumChecker().CheckFailModelForGroup(IncompleteScanDisks);
         }
-        using Q = TMirror3dcWriteQuorumChecker;
-        return Q::CheckFailModelForGroup(*Info, ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
-            && Q::CheckReadFailModelForGroup(*Info, IncompleteScanDisks);
+        const auto& checker = Info->GetQuorumChecker();
+        return checker.CheckStartupFailModelForGroup(*Info, ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
+            && checker.CheckReadFailModelForGroup(*Info, IncompleteScanDisks);
     }
 
     void SendReply(std::unique_ptr<TEvBlobStorage::TEvRangeResult> reply) {

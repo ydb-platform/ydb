@@ -241,7 +241,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
         }
     }
     if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, Id.Hash());
+        const auto checker = info.GetMirror3dcQuorumChecker(Id.Hash());
         return checker && checker->CheckWriteQuorumForLayout(layout);
     }
     return info.GetQuorumChecker().GetBlobState(layout, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL;

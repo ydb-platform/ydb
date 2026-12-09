@@ -331,7 +331,7 @@ private:
                 failedGroupDisks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), worker.GetVDiskId());
             }
         }
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, failedGroupDisks);
+        return Info->GetQuorumChecker().CheckStartupFailModelForGroup(*Info, failedGroupDisks);
     }
 
     bool ProcessDiscovery() {
@@ -391,7 +391,7 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            auto checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, maxId.Hash());
+            auto checker = Info->GetMirror3dcQuorumChecker(maxId.Hash());
             if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }

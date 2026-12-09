@@ -4,7 +4,7 @@
 #include "blobstorage_syncer_data.h"
 #include "syncer_job_actor.h"
 #include "syncer_job_task.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
@@ -80,9 +80,7 @@ namespace NKikimr {
         }
 
         bool HasQuorum(const TBlobStorageGroupInfo::TGroupVDisks& disks) const {
-            return GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                ? TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(*GInfo, disks)
-                : GInfo->GetQuorumChecker().CheckQuorumForGroup(disks);
+            return GInfo->GetQuorumChecker().CheckQuorumForFullSync(*GInfo, disks);
         }
 
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {

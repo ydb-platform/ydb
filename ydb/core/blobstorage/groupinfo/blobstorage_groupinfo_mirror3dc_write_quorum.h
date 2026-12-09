@@ -11,6 +11,8 @@ namespace NKikimr {
 
 // Write acknowledgement and FULL use W; absence checks use the confirmed read bound.
 class TMirror3dcWriteQuorumChecker {
+    friend class TQuorumCheckerMirror3dc;
+
     std::array<EMirror3dcFailRealmState, 3> Realms; // In subgroup part order.
     EMirror3dcGroupState State;
     EMirror3dcLayout WriteLayout;
@@ -140,50 +142,6 @@ public:
         return checker.CheckCounts(CountFailedDomainsByRealm(uncertainDisks), layouts.Ensured, EParticipants::Read);
     }
 
-    static bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) {
-        if (info.GetTopology().GetTotalFailRealmsNum() != 3 || failedDisks.GetTopology() != &info.GetTopology()) {
-            return CheckFailModelForGroup(info, failedDisks);
-        }
-        const auto& state = info.GetMirror3dcState();
-        return !CanHideEnsuredLayout({state.State, state.FailRealmStates}, failedDisks);
-    }
-
-    static bool CheckFailModelForGroup(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) {
-        const auto& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || failedDisks.GetTopology() != &topology) {
-            return false;
-        }
-        if (topology.GetTotalFailRealmsNum() != 3) {
-            return topology.GetQuorumChecker().CheckFailModelForGroup(failedDisks);
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        const TMirror3dcFailRealmStates& realms = groupState.FailRealmStates;
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, realms})) {
-            return false;
-        }
-        TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state);
-        TMirror3dcWriteQuorumChecker checker(realms, layouts.Write, GetMirror3dcReadLayout(state), state);
-        return checker.HasStartupQuorum(CountFailedDomainsByRealm(failedDisks));
-    }
-
-    static bool CheckQuorumForFullSync(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& syncedDisks) {
-        const TBlobStorageGroupInfo::TTopology& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
-                || topology.GetTotalFailRealmsNum() != 3 || syncedDisks.GetTopology() != &topology) {
-            return false;
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, groupState.FailRealmStates})) {
-            return false;
-        }
-        return CheckFailModelForGroup(info, ~syncedDisks);
-    }
-
     EMirror3dcLayout GetWriteLayout() const {
         return WriteLayout;
     }
@@ -197,28 +155,6 @@ public:
             return std::nullopt;
         }
         return TMirror3dcWriteQuorumChecker(realms, writeLayout, ensuredLayout, state);
-    }
-
-    static std::optional<TMirror3dcWriteQuorumChecker> TryCreate(const TBlobStorageGroupInfo& info, ui32 blobHash) {
-        const auto& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
-                || topology.GetTotalFailRealmsNum() != 3) {
-            return std::nullopt;
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        TMirror3dcFailRealmStates realms;
-        TBlobStorageGroupInfo::TOrderNums subgroup;
-        topology.PickSubgroup(blobHash, subgroup);
-        for (ui32 part = 0; part < 3; ++part) {
-            const ui32 physicalRealm = topology.GetVDiskId(subgroup[part]).FailRealm;
-            realms[part] = groupState.FailRealmStates[physicalRealm];
-        }
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, realms})) {
-            return std::nullopt;
-        }
-        TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state);
-        return TMirror3dcWriteQuorumChecker(realms, layouts.Write, GetMirror3dcReadLayout(state), state);
     }
 
     bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& disks) const {

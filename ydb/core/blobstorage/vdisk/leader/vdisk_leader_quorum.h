@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
@@ -23,11 +22,7 @@ inline bool HasVDiskLeaderQuorum(const TBlobStorageGroupInfo& info,
         return false;
     }
 
-    const bool hasStorageQuorum = info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-            && topology.GetTotalFailRealmsNum() == 3
-        ? TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, connected)
-        : topology.GetQuorumChecker().CheckQuorumForGroup(connected);
-    if (!hasStorageQuorum) {
+    if (!topology.GetQuorumChecker().CheckStartupFailModelForGroup(info, ~connected)) {
         return false;
     }
 

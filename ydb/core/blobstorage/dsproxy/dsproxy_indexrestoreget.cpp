@@ -46,7 +46,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
         }
 
         void Finish(TEvBlobStorage::TEvGetResult::TResponse& r, const TBlobStorageGroupInfo& info) const {
-            const auto mirror = TMirror3dcWriteQuorumChecker::TryCreate(info, r.Id.Hash());
+            const auto mirror = info.GetMirror3dcQuorumChecker(r.Id.Hash());
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
             const auto canCompleteGCWithout = [&](const TDisks& missing) {
                 return mirror ? mirror->CheckFailModelForSubgroup(missing)

@@ -1,5 +1,5 @@
 #include "group_sessions.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_PROXY
@@ -117,10 +117,7 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     if (waitForAllVDisks) {
         return connected.GetNumSetItems() == topology.GetTotalVDisksNum();
     }
-    if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        return TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, connected);
-    }
-    return topology.GetQuorumChecker().CheckQuorumForGroup(connected);
+    return topology.GetQuorumChecker().CheckQuorumForFullSync(info, connected);
 }
 
 void TGroupSessions::EnablePerPoolHugeBlobSize() {

@@ -274,6 +274,7 @@ Y_UNIT_TEST_SUITE(BridgeList) {
         UNIT_ASSERT_VALUES_EQUAL(json.Code, EXIT_FAILURE);
         UNIT_ASSERT_STRING_CONTAINS(json.Text, "NOT_PROVISIONED");
         UNIT_ASSERT_STRING_CONTAINS(json.Text, "incomplete_reason");
+        UNIT_ASSERT_STRING_CONTAINS(json.Text, "UNAUTHORIZED");
         UNIT_ASSERT_STRING_CONTAINS(json.Text, "Storage diagnostics require administrator privileges");
         UNIT_ASSERT(!json.Text.Contains("synchronization_summary"));
         const auto csv = RunList(service, {"--format", "csv"});

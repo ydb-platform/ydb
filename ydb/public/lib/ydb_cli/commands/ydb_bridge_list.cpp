@@ -696,6 +696,10 @@ namespace NYdb::NConsoleClient {
                 columnHelp << "\n  " << view << ": " << JoinSeq(", ", ColumnNames(*ColumnsForView(view)));
             }
             columnHelp << "\n  DatabasesSync counts synced databases out of those requiring synchronization on this pile (0/0 if none).";
+            columnHelp << "\n  Reading the database synchronization summary requires administrator privileges."
+                          " On a bridged cluster, --columns Pile,PileState,Generation works with regular read access."
+                          "\n  On servers without the summary RPC, the default piles view succeeds with a warning."
+                          " Explicit summary columns and --all require that RPC.";
         } else {
             columnHelp << " See -hh for column names.";
         }
@@ -842,13 +846,19 @@ namespace NYdb::NConsoleClient {
             }
             std::optional<NBridge::TListPileSynchronizationResult> summary;
             TString incompleteReason;
+            bool missingOptionalSummary = false;
             const bool needsSummary = std::any_of(Columns.begin(), Columns.end(), [](const TString& column) {
                 return column.StartsWith("Databases") || column == "PendingBackupConfigs" || column == "ClusterUnattributedStoragePools";
             });
             if (needsSummary) {
                 auto response = client.ListPileSynchronization().GetValueSync();
-                if (!response.IsSuccess()) {
-                    incompleteReason = TStringBuilder() << "Synchronization summary unavailable: " << response.GetIssues().ToString();
+                missingOptionalSummary = response.GetStatus() == EStatus::CLIENT_CALL_UNIMPLEMENTED &&
+                                         !AllColumns && !config.ParseResult->Has("columns");
+                if (missingOptionalSummary) {
+                    incompleteReason = "The server does not support database synchronization summaries.";
+                } else if (!response.IsSuccess()) {
+                    incompleteReason = TStringBuilder() << "Synchronization summary unavailable (" << response.GetStatus() << "): "
+                                                        << response.GetIssues().ToString();
                 } else if (response.GetClusterStateGeneration() != cluster.GetGeneration()) {
                     incompleteReason = TStringBuilder() << "Synchronization summary generation " << response.GetClusterStateGeneration()
                                                         << " differs from cluster-state generation " << cluster.GetGeneration() << "; retry the query";
@@ -870,8 +880,8 @@ namespace NYdb::NConsoleClient {
                 PrintPiles(cluster, state, summary ? &*summary : nullptr, Columns, csv, PileName.has_value());
             }
             if (!incompleteReason.empty()) {
-                Cerr << "Bridge diagnostics incomplete: " << incompleteReason << Endl;
-                return EXIT_FAILURE;
+                Cerr << (missingOptionalSummary ? "Warning: " : "Bridge diagnostics incomplete: ") << incompleteReason << Endl;
+                return missingOptionalSummary ? EXIT_SUCCESS : EXIT_FAILURE;
             }
             return EXIT_SUCCESS;
         }

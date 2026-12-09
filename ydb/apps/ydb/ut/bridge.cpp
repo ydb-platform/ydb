@@ -427,9 +427,11 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
                     UNIT_ASSERT_STRING_CONTAINS(help, item);
                 }
                 UNIT_ASSERT_STRING_CONTAINS(help, "0/0");
+                UNIT_ASSERT_STRING_CONTAINS(help, "Pile,PileState,Generation");
             } else {
                 UNIT_ASSERT(!help.Contains("GroupId, Pool"));
                 UNIT_ASSERT(!help.Contains("0/0"));
+                UNIT_ASSERT(!help.Contains("Pile,PileState,Generation"));
             }
         }
     }
@@ -516,23 +518,59 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         PrepareSummary().set_cluster_state_generation(43);
         ExpectFail();
         NJson::TJsonValue json;
-        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--detailed", "--format", "json"}), &json));
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--format", "json"}), &json));
         UNIT_ASSERT_VALUES_EQUAL(json["generation"].GetUInteger(), 42);
         UNIT_ASSERT_VALUES_EQUAL(json["piles"].GetArray().size(), 2);
         UNIT_ASSERT(!json.Has("synchronization_summary"));
         UNIT_ASSERT_STRING_CONTAINS(json["incomplete_reason"].GetString(), "differs from cluster-state generation");
     }
 
-    Y_UNIT_TEST_F(OlderServerKeepsBaselineStateAndFailsDetailedDiagnostics, TBridgeCliFixture) {
+    Y_UNIT_TEST_F(DefaultPileListWarnsWhenServerLacksSummaryRpc, TBridgeCliFixture) {
         PrepareSummary();
-        Service<TBridgeService>().Summary.RpcStatus = grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "old server");
-        ExpectFail();
+        auto& service = Service<TBridgeService>();
+        service.Summary.RpcStatus = grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "old server");
+        const TString reason = "The server does not support database synchronization summaries.";
+        const TString warning = "Warning: " + reason;
         TString error;
-        const auto output = RunList({"--detailed"}, &error);
+        const auto output = RunList({}, &error);
         UNIT_ASSERT_STRING_CONTAINS(output, "primary");
         UNIT_ASSERT_STRING_CONTAINS(output, "secondary");
         UNIT_ASSERT_STRING_CONTAINS(output, "Generation: 42");
-        UNIT_ASSERT_STRING_CONTAINS(error, "old server");
+        UNIT_ASSERT(!output.Contains("0/0"));
+        UNIT_ASSERT_STRING_CONTAINS(error, warning);
+
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "--pile", "secondary", "--format", "csv"}, &error),
+            "Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation\nsecondary,SYNCHRONIZED,REGULAR,,,,42\n");
+        UNIT_ASSERT_STRING_CONTAINS(error, warning);
+
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--format", "json"}, &error), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["generation"].GetUInteger(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(json["piles"].GetArray().size(), 2);
+        UNIT_ASSERT(!json.Has("synchronization_summary"));
+        UNIT_ASSERT_VALUES_EQUAL(json["incomplete_reason"].GetString(), reason);
+        UNIT_ASSERT_STRING_CONTAINS(error, warning);
+
+        UNIT_ASSERT_VALUES_EQUAL(RunList({"piles", "--columns", "Pile,PileState,Generation", "--format", "csv"}, &error),
+            "Pile,PileState,Generation\nprimary,PRIMARY,42\nsecondary,SYNCHRONIZED,42\n");
+        UNIT_ASSERT(!error.Contains(reason));
+        UNIT_ASSERT_VALUES_EQUAL(service.Summary.Calls.load(), 3);
+    }
+
+    Y_UNIT_TEST_F(ExplicitPileSummaryRequiresServerSupport, TBridgeCliFixture) {
+        PrepareSummary();
+        Service<TBridgeService>().Summary.RpcStatus = grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "old server");
+        const TVector<TList<TString>> selections = {
+            {"--detailed"}, {"piles", "-A", "--format", "json"}, {"--columns", "Pile,DatabasesSync", "--format", "csv"},
+        };
+        for (const auto& options : selections) {
+            ExpectFail();
+            TString error;
+            const auto output = RunList(options, &error);
+            UNIT_ASSERT_STRING_CONTAINS(output, "secondary");
+            UNIT_ASSERT_STRING_CONTAINS(error, "CLIENT_CALL_UNIMPLEMENTED");
+            UNIT_ASSERT_STRING_CONTAINS(error, "old server");
+        }
     }
 
     Y_UNIT_TEST_F(UnavailableDetailedCsvRetainsPileStateWithoutInventingCounters, TBridgeCliFixture) {
@@ -546,6 +584,11 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
             "PendingBackupConfigs,CurrentOperation,LastError,PileNamePresent,ClusterUnattributedStoragePools,Generation\n"
             "primary,PRIMARY,REGULAR,,,,,,,,,true,,42\nsecondary,SYNCHRONIZED,REGULAR,,,,,,,,,true,,42\n");
         UNIT_ASSERT_STRING_CONTAINS(error, "controller unavailable");
+
+        ExpectFail();
+        const auto output = RunList({}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(output, "primary");
+        UNIT_ASSERT_STRING_CONTAINS(error, "UNAVAILABLE");
     }
 
     Y_UNIT_TEST_F(DatabaseViewForwardsFiltersWithoutClusterState, TBridgeCliFixture) {

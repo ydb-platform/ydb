@@ -241,9 +241,6 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
         }
     }
     if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        if (Disks.size() < 3) {
-            return false;
-        }
         std::optional<TMirror3dcWriteQuorumChecker> checker = info.GetMirror3dcQuorumChecker(
             {Disks[0].OrderNumber, Disks[1].OrderNumber, Disks[2].OrderNumber});
         return checker && checker->CheckWriteQuorumForLayout(layout);

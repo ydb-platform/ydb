@@ -374,13 +374,18 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     }
 
     bool CheckSecretAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
+        // The gRPC request check enforces the cluster's token requirement.
+        if (!this->UserToken) {
+            return true;
+        }
+
         for (const auto& entry : request.ResultSet) {
             if (entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindSecret
                 || !ExportItems.contains(CanonizePath(entry.Path)) || !IsItemSupportedInExport(entry)
             ) {
                 continue;
             }
-            if (!this->UserToken || !entry.SecurityObject
+            if (!entry.SecurityObject
                 || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
             ) {
                 this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
@@ -394,26 +399,29 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     }
 
     bool CheckNonSecretAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
-        if (this->UserToken) {
-            for (size_t i = 0; i < request.ResultSet.size(); ++i) {
-                const auto& entry = request.ResultSet[i];
-                if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret) {
-                    continue;
+        // The gRPC request check enforces the cluster's token requirement.
+        if (!this->UserToken) {
+            return true;
+        }
+
+        for (size_t i = 0; i < request.ResultSet.size(); ++i) {
+            const auto& entry = request.ResultSet[i];
+            if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret) {
+                continue;
+            }
+            ui32 access = NACLib::SelectRow;
+            if (Stage == EStage::ResolvePaths) {
+                if (i == 0) { // database
+                    access = NACLib::GenericRead | NACLib::GenericWrite;
+                } else if (i == 1) { // common source path => don't check, it is only a prefix
+                    access = 0;
+                } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
+                    // Objects omitted during resolution are not exported. Directories still need access checks.
+                    access = 0;
                 }
-                ui32 access = NACLib::SelectRow;
-                if (Stage == EStage::ResolvePaths) {
-                    if (i == 0) { // database
-                        access = NACLib::GenericRead | NACLib::GenericWrite;
-                    } else if (i == 1) { // common source path => don't check, it is only a prefix
-                        access = 0;
-                    } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
-                        // Objects omitted during resolution are not exported. Directories still need access checks.
-                        access = 0;
-                    }
-                }
-                if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {
-                    return false;
-                }
+            }
+            if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {
+                return false;
             }
         }
 

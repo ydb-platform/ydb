@@ -478,12 +478,13 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         CheckExportUnauthorized(t, std::move(request));
     }
 
-    Y_UNIT_TEST(SecretAnonymousExportIsDenied) {
+    Y_UNIT_TEST(SecretExportSucceedsWithoutUserToken) {
         TSecretExportEnv t;
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         const auto operation = t.Call(std::move(exportRequest), /* sid */ "", /* groups */ {});
-        UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::UNAUTHORIZED);
-        UNIT_ASSERT_VALUES_EQUAL(t.CreateRequests, 0);
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
+        t.Wait();
+        CheckSecretDescription(t.Files<false>().at("/backup/secret/secret.pb"), SECRET_VALUE);
     }
 }
 

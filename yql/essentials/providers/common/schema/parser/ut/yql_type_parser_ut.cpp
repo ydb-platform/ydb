@@ -41,7 +41,7 @@ NYT::TNode SaveType(const TTestType& type, bool extendedForm, TPgCategoryProvide
 Y_UNIT_TEST_SUITE(TPgCategoryProviderTest) {
 Y_UNIT_TEST(ExtendedFormUsesProvider) {
     size_t calls = 0;
-    const auto result = SaveType({"custom"}, true, [&](TStringBuf name) {
+    const auto result = SaveType({.Name = "custom"}, /*extendedForm=*/true, [&](TStringBuf name) {
         UNIT_ASSERT_VALUES_EQUAL(name, "custom");
         ++calls;
         return 'X';
@@ -52,7 +52,7 @@ Y_UNIT_TEST(ExtendedFormUsesProvider) {
 
 Y_UNIT_TEST(CompactFormDoesNotCallProvider) {
     size_t calls = 0;
-    const auto result = SaveType({"custom"}, false, [&](TStringBuf) {
+    const auto result = SaveType({.Name = "custom"}, /*extendedForm=*/false, [&](TStringBuf) {
         ++calls;
         return 'X';
     });
@@ -62,16 +62,16 @@ Y_UNIT_TEST(CompactFormDoesNotCallProvider) {
 
 Y_UNIT_TEST(EmptyProviderOmitsCategory) {
     for (const bool extendedForm : {false, true}) {
-        UNIT_ASSERT_EQUAL(SaveType({"custom"}, extendedForm, {}),
+        UNIT_ASSERT_EQUAL(SaveType({.Name = "custom"}, extendedForm, {}),
                           NYT::TNode().Add("PgType").Add("custom"));
     }
 }
 
 Y_UNIT_TEST(NestedTypesUseProvider) {
-    const TTestType pgType{"custom"};
-    const TTestType listType{{}, &pgType};
+    const TTestType pgType{.Name = "custom"};
+    const TTestType listType{.Name = {}, .Item = &pgType};
     size_t calls = 0;
-    const auto result = SaveType({{}, &listType}, true, [&](TStringBuf name) {
+    const auto result = SaveType({.Name = {}, .Item = &listType}, /*extendedForm=*/true, [&](TStringBuf name) {
         UNIT_ASSERT_VALUES_EQUAL(name, "custom");
         ++calls;
         return 'X';

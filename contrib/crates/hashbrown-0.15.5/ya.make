@@ -55,6 +55,7 @@ CRATE_FEATURES(
     equivalent
     inline-more
     raw-entry
+    serde
 )
 
 PEERDIR(
@@ -83,5 +84,7 @@ CRATE_ENV(RUSTC_BOOTSTRAP=hashbrown)
 CRATE_PROC_MACROS(
     contrib/crates/serde_derive-1.0.229
 )
+
+PEERDIR(contrib/crates/serde-1.0.229)
 
 END()

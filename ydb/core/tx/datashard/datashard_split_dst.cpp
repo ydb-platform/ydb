@@ -9,6 +9,8 @@
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -216,10 +218,13 @@ private:
                 state.SerializedResult = protoState.GetSerializedResult();
                 if (protoState.HasGcWriteSeqNum()) {
                     state.GcWriteSeqNum = protoState.GetGcWriteSeqNum();
-                    AFL_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
-                            && *state.GcWriteSeqNum <= state.WriteSeqNum)
-                        ("owner", ancestor.TabletId)("createdOn", ancestor.CreatedOn)("writer", state.WriterIndex)
-                        ("gcWriteSeqNum", *state.GcWriteSeqNum)("writeSeqNum", state.WriteSeqNum);
+                    YDB_LOG_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
+                            && *state.GcWriteSeqNum <= state.WriteSeqNum,
+                        {"owner", ancestor.TabletId},
+                        {"createdOn", ancestor.CreatedOn},
+                        {"writer", state.WriterIndex},
+                        {"gcWriteSeqNum", *state.GcWriteSeqNum},
+                        {"writeSeqNum", state.WriteSeqNum});
                 }
                 ui64 maxBranchWriteSeqNum = 0;
                 TSet<TVector<ui64>> paths;

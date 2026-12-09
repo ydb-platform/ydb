@@ -37,7 +37,8 @@ std::shared_ptr<TSparsedArray> TSparsedArray::Make(const IChunkedArray& defaultA
                     } else if constexpr (arrow::has_c_type<typename TWrap::T>()) {
                         isDefault = scalar->value == typedArray->Value(i);
                     } else {
-                        AFL_VERIFY(false)("type", defaultArray.GetDataType()->ToString());
+                        YDB_LOG_VERIFY(false,
+                            {"type", defaultArray.GetDataType()->ToString()});
                     }
                 } else {
                     isDefault = typedArray->IsNull(i);
@@ -52,17 +53,18 @@ std::shared_ptr<TSparsedArray> TSparsedArray::Make(const IChunkedArray& defaultA
                         NArrow::TStatusValidator::Validate(builderIndexImpl->Append(pos + i));
                         ++sparsedRecordsCount;
                     } else {
-                        AFL_VERIFY(false)("type", defaultArray.GetDataType()->ToString());
+                        YDB_LOG_VERIFY(false,
+                            {"type", defaultArray.GetDataType()->ToString()});
                     }
                 }
             }
             pos = current->GetAddress().GetGlobalFinishPosition();
-            AFL_VERIFY(pos <= defaultArray.GetRecordsCount());
+            YDB_LOG_VERIFY(pos <= defaultArray.GetRecordsCount());
         }
         std::vector<std::shared_ptr<arrow::Array>> columns = { NArrow::TStatusValidator::GetValid(builderIndex->Finish()),
             NArrow::TStatusValidator::GetValid(builderValue->Finish()) };
         records = arrow::RecordBatch::Make(BuildSchema(defaultArray.GetDataType()), sparsedRecordsCount, columns);
-        AFL_VERIFY_DEBUG(records->ValidateFull().ok());
+        YDB_LOG_VERIFY_DEBUG(records->ValidateFull().ok());
         return true;
     }));
     TSparsedArrayChunk chunk(defaultArray.GetRecordsCount(), records, defaultValue);
@@ -301,7 +303,8 @@ void TSparsedArray::TBuilder::AddChunk(const ui32 recordsCount, const std::share
     YDB_LOG_VERIFY(data->column(1)->type_id() == Type->id(),
         {"type", Type->ToString()},
         {"extType", data->column(0)->type()->ToString()});
-    AFL_VERIFY_DEBUG(data->schema()->field(0)->name() == "index")("name", data->schema()->field(0)->name());
+    YDB_LOG_VERIFY_DEBUG(data->schema()->field(0)->name() == "index",
+        {"name", data->schema()->field(0)->name()});
     if (data->num_rows()) {
         auto* arr = static_cast<const arrow::UInt32Array*>(data->column(0).get());
         YDB_LOG_VERIFY(arr->Value(arr->length() - 1) < recordsCount,

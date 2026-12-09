@@ -28,6 +28,9 @@ inline bool HasReachedPrefixCacheLimits(const TBufferData& rows, const TIndexBui
     return rows.GetRows() > settings.GetMaxBatchRows() || rows.GetBufferBytes() > maxBytes;
 }
 
+bool TryAddUploadRow(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
+    TConstArrayRef<TCell> pk, TConstArrayRef<TCell> data, TConstArrayRef<TCell> originalKey = {});
+
 bool TryAddRowToLevel(TBufferData& buffer, const TIndexBuildScanSettings& scanSettings,
     TClusterId parent, TClusterId child, const TString& embedding, bool isPostingLevel);
 

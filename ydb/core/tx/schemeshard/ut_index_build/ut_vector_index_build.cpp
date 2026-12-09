@@ -562,6 +562,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
     Y_UNIT_TEST_TWIN(KMeansOverlapPostingBatches, Prefixed) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableConsistentVectorIndexBuild(true);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Vectors"
@@ -575,6 +576,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
         constexpr ui32 clusters = 128;
         const TString largePayload(512_KB, 'a');
+        const TString updatedPayload(512_KB, 'b');
         TVector<TString> embeddings(Reserve(clusters));
         TVector<TCell> cells(Reserve(4 * clusters));
         TVector<float> coordinates(clusters);
@@ -586,7 +588,10 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             cells.push_back(TCell::Make(key));
             cells.push_back(TCell::Make(ui32(0)));
             cells.emplace_back(embedding.data(), embedding.size());
-            const TStringBuf payload = key == 0 ? TStringBuf(largePayload) : TStringBuf("small");
+            // In the prefixed build, key 0 goes through border filtering and
+            // key 1 exercises a wide group handled directly by the scan.
+            const TStringBuf payload = (key == 0 || (Prefixed && key == 1))
+                ? TStringBuf(largePayload) : TStringBuf("small");
             cells.emplace_back(payload.data(), payload.size());
         }
         WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
@@ -618,7 +623,8 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         settings->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN);
         settings->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
         settings->set_vector_dimension(clusters);
-        auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/Vectors", index);
+        const ui64 buildId = ++txId;
+        auto* request = CreateBuildIndexRequest(buildId, "/MyRoot", "/MyRoot/Vectors", index);
         request->Record.MutableSettings()->MutableScanSettings()->Clear();
         ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
         runtime.WaitFor("K-means scan request", [&] { return !scan.empty(); });
@@ -630,37 +636,95 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         const ui64 outputId = output.GetPathDescription().GetSelf().GetPathId();
 
         const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
+        const auto posting = DescribePath(runtime, postingPath, true, true, true);
+        TestDescribeResult(posting, {NLs::PathExist});
+        const ui64 postingId = posting.GetPathDescription().GetSelf().GetPathId();
+
+        // The build snapshot is already fixed. Catch-up must replace the payload
+        // in all 128 postings while keeping each upload within the byte limit.
+        const TVector<TCell> updatedCells{TCell::Make(ui32(0)), TCell(updatedPayload)};
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            {1, 4}, TSerializedCellMatrix(updatedCells, 1, 2), true);
+
+        bool sawFinalFilter = false;
+        auto filterRequests = runtime.AddObserver<TEvDataShard::TEvFilterKMeansRequest>([&](const auto& ev) {
+            sawFinalFilter |= ev->Get()->Record.GetOutputName() == postingPath;
+        });
+        bool sawDelta = false;
+        auto deltaRequests = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansRequest>([&](const auto& ev) {
+            ev->Get()->Record.MutableScanSettings()->SetMaxCheckpointBytes(1);
+            sawDelta = true;
+        });
         THashSet<ui64> largeRowParents;
         THashSet<ui64> domesticParents;
+        THashSet<ui64> finalParents;
+        THashSet<ui64> otherWideRowParents;
+        THashSet<ui64> updatedParents;
         auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
             const auto& record = ev->Get()->Record;
-            if (record.GetTableId() != outputId) {
+            const bool finalPosting = record.GetTableId() == postingId;
+            if (record.GetTableId() != outputId && !finalPosting) {
                 return;
             }
+            const bool foreignLayout = withForeign && !finalPosting;
             ui64 bytes = 0;
             for (const auto& row : record.GetRows()) {
                 bytes += row.GetKeyColumns().size() + row.GetValueColumns().size();
                 const TSerializedCellVec key(row.GetKeyColumns());
-                if (key.GetCells().at(withForeign ? 0 : 1).AsValue<ui32>() == 0) {
+                const auto sourceKey = key.GetCells().at(foreignLayout ? 0 : 1).AsValue<ui32>();
+                if (Prefixed && finalPosting && sourceKey == 1) {
+                    UNIT_ASSERT(!sawDelta);
                     const TSerializedCellVec value(row.GetValueColumns());
                     UNIT_ASSERT(value.GetCells().back().AsBuf() == largePayload);
-                    const ui64 parent = key.GetCells().at(withForeign ? 1 : 0).AsValue<ui64>();
-                    largeRowParents.insert(parent);
-                    if (withForeign && !value.GetCells().at(0).AsValue<bool>()) {
+                    otherWideRowParents.insert(key.GetCells().front().AsValue<ui64>());
+                } else if (sourceKey == 0) {
+                    const TSerializedCellVec value(row.GetValueColumns());
+                    const ui64 parent = key.GetCells().at(foreignLayout ? 1 : 0).AsValue<ui64>();
+                    if (finalPosting && sawDelta) {
+                        UNIT_ASSERT(value.GetCells().back().AsBuf() == updatedPayload);
+                        updatedParents.insert(parent);
+                        continue;
+                    }
+                    UNIT_ASSERT(value.GetCells().back().AsBuf() == largePayload);
+                    if (record.GetTableId() == outputId) {
+                        largeRowParents.insert(parent);
+                    }
+                    if (finalPosting) {
+                        finalParents.insert(parent);
+                    }
+                    if (foreignLayout && !value.GetCells().at(0).AsValue<bool>()) {
                         domesticParents.insert(parent);
                     }
                 }
             }
-            UNIT_ASSERT_LE(bytes, 2_MB);
+            UNIT_ASSERT_LE_C(bytes, 2_MB, "table " << record.GetTableId() << " delta " << sawDelta);
+        });
+        bool sawDeltaCheckpoint = false;
+        auto deltaReplies = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetLastKeyAck().empty()) {
+                return;
+            }
+            const TSerializedCellVec key(record.GetLastKeyAck());
+            UNIT_ASSERT_VALUES_EQUAL(key.GetCells().front().AsValue<ui32>(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(updatedParents.size(), clusters);
+            sawDeltaCheckpoint = true;
         });
         scan.Stop().Unblock();
-        env.TestWaitNotification(runtime, txId);
+        env.TestWaitNotification(runtime, buildId);
 
-        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             build.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(largeRowParents.size(), clusters);
         UNIT_ASSERT_VALUES_EQUAL(domesticParents.size(), withForeign ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(sawFinalFilter, Prefixed);
+        UNIT_ASSERT(sawDelta);
+        UNIT_ASSERT(sawDeltaCheckpoint);
+        UNIT_ASSERT_VALUES_EQUAL(finalParents.size(), clusters);
+        UNIT_ASSERT_VALUES_EQUAL(otherWideRowParents.size(), Prefixed ? clusters : 0);
+        UNIT_ASSERT(updatedParents == finalParents);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), clusters * clusters);
     }
 

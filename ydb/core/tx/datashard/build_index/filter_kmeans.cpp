@@ -82,15 +82,27 @@ protected:
     const ui32 OverlapClusters = 0;
     const double OverlapRatio = 0;
     bool OutForeign = false;
-    NTable::TPos DistancePos = 0;
-    NTable::TPos DataPos = 0;
+    std::optional<size_t> ForeignPos;
 
-    TSerializedCellVec FirstIndexKey;
-    TSerializedCellVec LastIndexKey;
-    TVector<TSerializedCellVec> FirstKeyRows;
-    TVector<TSerializedCellVec> LastKeyRows;
-    TVector<TSerializedCellVec> LastRows;
-    ui32 KeyColumnCount = 0;
+    struct TCandidate {
+        TCell Parent;
+        TCell Distance;
+        TCell Foreign;
+        size_t DataIndex;
+    };
+
+    struct TKeyGroup {
+        TSerializedCellVec Key;
+        TVector<TOwnedCellVec> Data;
+        TVector<TCandidate> Candidates;
+    };
+
+    TKeyGroup FirstKeyRows;
+    TKeyGroup LastKeyRows;
+    TKeyGroup CurrentRows;
+    TKeyGroup PendingRows;
+    TVector<std::pair<TClusterId, double>> PendingOrder;
+    size_t PendingPos = 0;
 
     ui32 RetryCount = 0;
 
@@ -136,7 +148,6 @@ public:
 
         TTags scanTags;
         scanTags.push_back(UINT32_MAX); // Distance column will be put here
-        DataPos = 1;
 
         auto outputTypes = std::make_shared<NTxProxy::TUploadTypes>();
         Ydb::Type type;
@@ -147,7 +158,6 @@ public:
 
         for (const auto& it : table.Columns) {
             if (it.second.IsKey) {
-                KeyColumnCount++;
                 if (it.second.Name != NTableIndex::NKMeans::ParentColumn) {
                     NScheme::ProtoFromTypeInfo(it.second.Type, type);
                     outputTypes->emplace_back(it.second.Name, type);
@@ -161,10 +171,10 @@ public:
             } else if (it.second.Name == NTableIndex::NKMeans::DistanceColumn) {
                 // The only special column we need is __ydb_distance
                 scanTags[0] = it.first;
-                DistancePos = 0;
             } else if (it.second.Name == NTableIndex::NKMeans::IsForeignColumn) {
                 // __ydb_foreign is copied to data, but only in BUILD_TO_BUILD mode
                 if (OutForeign) {
+                    ForeignPos = scanTags.size() - 1;
                     scanTags.push_back(it.first);
                     NScheme::ProtoFromTypeInfo(it.second.Type, type);
                     outputTypes->emplace_back(it.second.Name, type);
@@ -207,12 +217,8 @@ public:
         record.MutableMeteringStats()->SetReadBytes(ReadBytes);
         record.MutableMeteringStats()->SetCpuTimeUs(Driver->GetTotalCpuTimeUs());
 
-        for (auto& row: FirstKeyRows) {
-            record.AddFirstKeyRows(TSerializedCellVec::Serialize(row.GetCells()));
-        }
-        for (auto& row: LastKeyRows) {
-            record.AddLastKeyRows(TSerializedCellVec::Serialize(row.GetCells()));
-        }
+        SerializeBorder(FirstKeyRows, record.MutableFirstKeyRows());
+        SerializeBorder(LastKeyRows, record.MutableLastKeyRows());
 
         Uploader.Finish(record, status);
 
@@ -277,7 +283,7 @@ public:
 
         Feed(key, *row);
 
-        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        return !PendingOrder.empty() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -286,12 +292,11 @@ public:
             {"debug", Debug()});
 
         IsExhausted = true;
-        if (LastIndexKey) {
+        if (!CurrentRows.Candidates.empty()) {
             FinishKey(true);
         }
 
-        // call Seek to wait uploads
-        return EScan::Reset;
+        return PendingOrder.empty() ? EScan::Reset : EScan::Sleep;
     }
 
 protected:
@@ -329,7 +334,9 @@ protected:
         Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
-            Driver->Touch(EScan::Feed);
+            if (WritePendingRows() && !Uploader.ShouldWaitUpload()) {
+                Driver->Touch(EScan::Feed);
+            }
             return;
         }
 
@@ -356,52 +363,108 @@ protected:
 
     void Feed(TArrayRef<const TCell> key, TArrayRef<const TCell> row)
     {
-        TVector<TCell> fullRow(key.begin(), key.end());
-        fullRow.insert(fullRow.end(), row.begin(), row.end());
-        auto pk = key.Slice(0, key.size()-1);
+        const auto pk = key.Slice(0, key.size() - 1);
         if (SkipFirstKey) {
-            if (!FirstIndexKey) {
-                FirstIndexKey = TSerializedCellVec(pk);
-                FirstKeyRows.push_back(TSerializedCellVec(fullRow));
+            if (FirstKeyRows.Candidates.empty() || TCellVectorsEquals{}(pk, FirstKeyRows.Key.GetCells())) {
+                AddCandidate(FirstKeyRows, pk, key.back(), row);
                 return;
             }
-            if (TCellVectorsEquals{}(pk, FirstIndexKey.GetCells())) {
-                FirstKeyRows.push_back(TSerializedCellVec(fullRow));
-                return;
-            } else {
-                // first key skipping is finished
-                SkipFirstKey = false;
-                FirstIndexKey = {};
-            }
+            SkipFirstKey = false;
         }
-        if (LastIndexKey && !TCellVectorsEquals{}(pk, LastIndexKey.GetCells())) {
+        if (!CurrentRows.Candidates.empty() && !TCellVectorsEquals{}(pk, CurrentRows.Key.GetCells())) {
             FinishKey(false);
         }
-        if (!LastIndexKey) {
-            LastIndexKey = TSerializedCellVec(pk);
+        AddCandidate(CurrentRows, pk, key.back(), row);
+    }
+
+    void AddCandidate(TKeyGroup& group, TConstArrayRef<TCell> pk, TCell parent, TConstArrayRef<TCell> row)
+    {
+        if (group.Candidates.empty()) {
+            group.Key = TSerializedCellVec(pk);
         }
-        LastRows.push_back(TSerializedCellVec(fullRow));
+        const auto values = row.Slice(1);
+        TVector<TCell> data(values.begin(), values.end());
+        TCell foreign;
+        if (ForeignPos) {
+            foreign = data.at(*ForeignPos);
+            data.erase(data.begin() + *ForeignPos);
+        }
+
+        // Postings for the same source key normally carry identical values.
+        // Keep the per-posting cells separate and share the repeated payload.
+        if (group.Data.empty() || !TCellVectorsEquals{}(data, group.Data.back())) {
+            group.Data.emplace_back(data);
+        }
+        group.Candidates.push_back({parent, row.front(), foreign, group.Data.size() - 1});
     }
 
     void FinishKey(bool last)
     {
         if (last && SkipLastKey) {
-            LastKeyRows = std::move(LastRows);
-        } else if (LastRows.size() > 0) {
-            NKikimr::NKMeans::FilterOverlapRows(LastRows, KeyColumnCount+DistancePos, OverlapClusters, OverlapRatio);
-            TVector<TCell> pk(KeyColumnCount);
-            for (auto& row: LastRows) {
-                const auto& cells = row.GetCells();
-                auto origKey = cells.Slice(0, KeyColumnCount);
-                pk[0] = origKey.at(KeyColumnCount-1);
-                for (size_t i = 0; i < KeyColumnCount-1; i++) {
-                    pk[i+1] = origKey.at(i);
-                }
-                OutputBuf->AddRow(pk, cells.Slice(KeyColumnCount+DataPos), origKey);
+            LastKeyRows = std::exchange(CurrentRows, {});
+            return;
+        }
+        Y_DEBUG_ABORT_UNLESS(PendingOrder.empty());
+        PendingRows = std::exchange(CurrentRows, {});
+        PendingOrder.reserve(PendingRows.Candidates.size());
+        for (size_t i = 0; i < PendingRows.Candidates.size(); ++i) {
+            PendingOrder.emplace_back(i, PendingRows.Candidates[i].Distance.AsValue<double>());
+        }
+        NKikimr::NKMeans::FilterOverlapRows(PendingOrder, OverlapClusters, OverlapRatio);
+        WritePendingRows();
+    }
+
+    bool WritePendingRows()
+    {
+        if (PendingOrder.empty()) {
+            return true;
+        }
+
+        const auto key = PendingRows.Key.GetCells();
+        TVector<TCell> pk(1, TCell{});
+        pk.insert(pk.end(), key.begin(), key.end());
+        TVector<TCell> data;
+        while (PendingPos < PendingOrder.size()) {
+            const auto& row = PendingRows.Candidates[PendingOrder[PendingPos].first];
+            pk[0] = row.Parent;
+            data.clear();
+            AppendData(PendingRows, row, data);
+            if (TryAddUploadRow(*OutputBuf, ScanSettings, pk, data)) {
+                ++PendingPos;
+            } else if (!Uploader.TryFlushRows(*OutputBuf)) {
+                return false;
             }
         }
-        LastIndexKey = {};
-        LastRows.clear();
+        PendingRows = {};
+        PendingOrder.clear();
+        PendingPos = 0;
+        return true;
+    }
+
+    void AppendData(const TKeyGroup& group, const TCandidate& row, TVector<TCell>& cells) const
+    {
+        const auto& data = group.Data[row.DataIndex];
+        const size_t start = cells.size();
+        cells.insert(cells.end(), data.begin(), data.end());
+        if (ForeignPos) {
+            cells.insert(cells.begin() + start + *ForeignPos, row.Foreign);
+        }
+    }
+
+    void SerializeBorder(const TKeyGroup& group, google::protobuf::RepeatedPtrField<TProtoStringType>* rows) const
+    {
+        if (group.Candidates.empty()) {
+            return;
+        }
+        const auto key = group.Key.GetCells();
+        TVector<TCell> cells(key.begin(), key.end());
+        for (const auto& row : group.Candidates) {
+            cells.resize(key.size());
+            cells.push_back(row.Parent);
+            cells.push_back(row.Distance);
+            AppendData(group, row, cells);
+            *rows->Add() = TSerializedCellVec::Serialize(cells);
+        }
     }
 };
 

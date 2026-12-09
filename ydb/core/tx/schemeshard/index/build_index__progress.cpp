@@ -38,6 +38,7 @@ namespace NKikimr {
 namespace NSchemeShard {
 
 ui64 gVectorIndexSeed = 0;
+static constexpr ui64 MaxKMeansBatchBytes = 2_MB;
 
 // return count, parts, step
 static std::tuple<NTableIndex::NKMeans::TClusterId, NTableIndex::NKMeans::TClusterId, NTableIndex::NKMeans::TClusterId>
@@ -66,6 +67,7 @@ protected:
     const TString TargetTable;
 
     const NKikimrIndexBuilder::TIndexBuildScanSettings ScanSettings;
+    const std::optional<ui64> MaxBatchBytes;
 
     const TActorId ResponseActorId;
     const TIndexBuildId BuildId;
@@ -76,7 +78,8 @@ protected:
 
     TActorId Uploader;
     ui32 RetryCount = 0;
-    ui32 UploadBytes = 0;
+    size_t NextRow = 0;
+    ui64 UploadBytes = 0;
 
     NDataShard::TUploadStatus UploadStatus;
 
@@ -89,10 +92,12 @@ public:
                    const TActorId& responseActorId,
                    TIndexBuildId buildId,
                    std::shared_ptr<NTxProxy::TUploadTypes> types,
-                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows)
+                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows,
+                   std::optional<ui64> maxBatchBytes = {})
         : DatabaseName(databaseName)
         , TargetTable(targetTable)
         , ScanSettings(scanSettings)
+        , MaxBatchBytes(maxBatchBytes)
         , ResponseActorId(responseActorId)
         , BuildId(buildId)
         , Types(types)
@@ -118,19 +123,34 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-
-        UploadRows = std::make_shared<NTxProxy::TUploadRows>();
-        UploadRows->reserve(InputRows.size());
-        for (const auto& row: InputRows) {
-            UploadBytes += NDataShard::CountRowCellBytes(row.first.GetCells(), row.second.GetCells());
-            UploadRows->emplace_back(TSerializedCellVec{row.first}, TSerializedCellVec::Serialize(row.second.GetCells()));
-        }
-        InputRows = {}; // release memory
-
-        Upload(false);
+        UploadNextBatch();
     }
 
 private:
+    void UploadNextBatch() {
+        UploadRows = std::make_shared<NTxProxy::TUploadRows>();
+        if (!MaxBatchBytes) {
+            UploadRows->reserve(InputRows.size());
+        }
+        ui64 batchBytes = 0;
+        while (NextRow < InputRows.size()) {
+            auto& row = InputRows[NextRow];
+            const auto rowBytes = row.first.GetBuffer().size() + row.second.GetBuffer().size();
+            if (MaxBatchBytes && !UploadRows->empty() && (UploadRows->size() > ScanSettings.GetMaxBatchRows()
+                    || batchBytes + rowBytes > *MaxBatchBytes)) {
+                break;
+            }
+            batchBytes += rowBytes;
+            UploadBytes += NDataShard::CountRowCellBytes(row.first.GetCells(), row.second.GetCells());
+            UploadRows->emplace_back(std::move(row.first), row.second.ReleaseBuffer());
+            ++NextRow;
+        }
+        if (NextRow == InputRows.size()) {
+            InputRows = {}; // release memory
+        }
+        Upload(false);
+    }
+
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxUserProxy::TEvUploadRowsResponse, Handle);
@@ -187,10 +207,14 @@ private:
             this->Schedule(NDataShard::GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
             return;
         }
+        if (UploadStatus.IsSuccess() && NextRow < InputRows.size()) {
+            UploadNextBatch();
+            return;
+        }
         TAutoPtr<TEvIndexBuilder::TEvUploadSampleKResponse> response = new TEvIndexBuilder::TEvUploadSampleKResponse;
 
         response->Record.SetId(ui64(BuildId));
-        response->Record.MutableMeteringStats()->SetUploadRows(UploadRows->size());
+        response->Record.MutableMeteringStats()->SetUploadRows(NextRow);
         response->Record.MutableMeteringStats()->SetUploadBytes(UploadBytes);
 
         UploadStatusToMessage(response->Record);
@@ -1382,7 +1406,7 @@ private:
                         || std::is_same_v<TRequest, NKikimrTxDataShard::TEvPrefixKMeansRequest>) {
                     settings.SetMaxPrefixCacheBytes(settings.GetMaxBatchBytes());
                 }
-                settings.SetMaxBatchBytes(Min<ui64>(settings.GetMaxBatchBytes(), 2_MB));
+                settings.SetMaxBatchBytes(Min<ui64>(settings.GetMaxBatchBytes(), MaxKMeansBatchBytes));
             }
         }
 
@@ -1804,13 +1828,18 @@ private:
         auto finishKey = [&]() {
             NKikimr::NKMeans::FilterOverlapRows(lastKeyRows, keyColumnCount,
                 buildInfo.KMeans.OverlapClusters, buildInfo.KMeans.OverlapRatio);
+            TSerializedCellVec data;
             for (auto& row: lastKeyRows) {
                 const auto& cells = row.GetCells();
                 pk[0] = cells.at(keyColumnCount-1);
                 for (size_t i = 0; i < keyColumnCount-1; i++) {
                     pk[i+1] = cells.at(i);
                 }
-                uploadRows.emplace_back(TSerializedCellVec(pk), TSerializedCellVec(cells.Slice(1 + keyColumnCount)));
+                const auto values = cells.Slice(1 + keyColumnCount);
+                if (!TCellVectorsEquals{}(data.GetCells(), values)) {
+                    data = TSerializedCellVec(values);
+                }
+                uploadRows.emplace_back(TSerializedCellVec(pk), data);
             }
             lastKey.clear();
             lastKeyRows.clear();
@@ -1830,8 +1859,11 @@ private:
         }
 
         auto outputPath = buildPath.Rise().Dive(buildInfo.KMeans.WriteTo());
+        const auto maxBatchBytes = buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+            ? std::optional(Min<ui64>(buildInfo.ScanSettings.GetMaxBatchBytes(), MaxKMeansBatchBytes))
+            : std::nullopt;
         auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), outputPath.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), maxBatchBytes);
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 

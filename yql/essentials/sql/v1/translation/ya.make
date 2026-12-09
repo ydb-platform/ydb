@@ -55,6 +55,7 @@ SRCS(
     sql_checksum.cpp
     sql_ddl_backup.cpp
     sql_ddl_identity.cpp
+    sql_ddl_module.cpp
     sql_ddl_resource_pool.cpp
     sql_ddl_session.cpp
     sql_ddl_streaming_query.cpp

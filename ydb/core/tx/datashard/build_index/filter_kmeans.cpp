@@ -94,6 +94,7 @@ protected:
     struct TKeyGroup {
         TSerializedCellVec Key;
         TVector<TOwnedCellVec> Data;
+        THashMap<TConstArrayRef<TCell>, size_t, TCellVectorsHash, TCellVectorsEquals> DataIndices;
         TVector<TCandidate> Candidates;
     };
 
@@ -109,6 +110,7 @@ protected:
     const TIndexBuildScanSettings ScanSettings;
     bool SkipFirstKey = false;
     bool SkipLastKey = false;
+    const bool AcceptCompactBorders;
 
     TTags ScanTags;
 
@@ -138,6 +140,7 @@ public:
         , ScanSettings(request.GetScanSettings())
         , SkipFirstKey(request.GetSkipFirstKey())
         , SkipLastKey(request.GetSkipLastKey())
+        , AcceptCompactBorders(request.GetAcceptCompactBorders())
         , ResponseActorId(responseActorId)
         , Response(std::move(response))
     {
@@ -217,12 +220,16 @@ public:
         record.MutableMeteringStats()->SetReadBytes(ReadBytes);
         record.MutableMeteringStats()->SetCpuTimeUs(Driver->GetTotalCpuTimeUs());
 
-        SerializeBorder(FirstKeyRows, record.MutableFirstKeyRows());
-        SerializeBorder(LastKeyRows, record.MutableLastKeyRows());
-
         Uploader.Finish(record, status);
 
-        if (Response->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
+        if (record.GetStatus() == NKikimrIndexBuilder::DONE) {
+            if (AcceptCompactBorders) {
+                SerializeCompactBorder(FirstKeyRows, record);
+                SerializeCompactBorder(LastKeyRows, record);
+            } else {
+                SerializeBorder(FirstKeyRows, record.MutableFirstKeyRows());
+                SerializeBorder(LastKeyRows, record.MutableLastKeyRows());
+            }
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
                 {"responseRecord", ToShortDebugString(Response->Record)});
@@ -392,10 +399,18 @@ protected:
 
         // Postings for the same source key normally carry identical values.
         // Keep the per-posting cells separate and share the repeated payload.
-        if (group.Data.empty() || !TCellVectorsEquals{}(data, group.Data.back())) {
+        size_t dataIndex;
+        if (!group.Data.empty() && TCellVectorsEquals{}(data, group.Data.back())) {
+            dataIndex = group.Data.size() - 1;
+        } else if (const auto* existing = group.DataIndices.FindPtr(data)) {
+            dataIndex = *existing;
+        } else {
+            dataIndex = group.Data.size();
             group.Data.emplace_back(data);
+            // TOwnedCellVec keeps its cell buffer stable as the vector grows.
+            group.DataIndices.emplace(group.Data.back(), dataIndex);
         }
-        group.Candidates.push_back({parent, row.front(), foreign, group.Data.size() - 1});
+        group.Candidates.push_back({parent, row.front(), foreign, dataIndex});
     }
 
     void FinishKey(bool last)
@@ -464,6 +479,29 @@ protected:
             cells.push_back(row.Distance);
             AppendData(group, row, cells);
             *rows->Add() = TSerializedCellVec::Serialize(cells);
+        }
+    }
+
+    static void SerializeCompactBorder(const TKeyGroup& group, NKikimrTxDataShard::TEvFilterKMeansResponse& record)
+    {
+        if (group.Candidates.empty()) {
+            return;
+        }
+        auto& border = *record.AddCompactBorders();
+        border.SetSourceKey(group.Key.GetBuffer());
+        for (const auto& data : group.Data) {
+            *border.AddPayloads() = TSerializedCellVec::Serialize(data);
+        }
+        for (const auto& row : group.Candidates) {
+            auto& candidate = *border.AddCandidates();
+            candidate.SetParent(row.Parent.AsValue<ui64>());
+            if (!row.Distance.IsNull()) {
+                candidate.SetDistance(row.Distance.AsValue<double>());
+            }
+            if (!row.Foreign.IsNull()) {
+                candidate.SetForeign(row.Foreign.AsValue<bool>());
+            }
+            candidate.SetPayloadIndex(row.DataIndex);
         }
     }
 };

@@ -122,7 +122,7 @@ class StreamLookupWorkload:
         self.rows = table_rows()
         self.sequence = 0
         self.batch = 0
-        self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...]]] = {}
+        self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...], str | None]] = {}
         self.reader: TopicReader | None = None
         self.writers: list[TopicWriter] = []
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
@@ -218,8 +218,11 @@ class StreamLookupWorkload:
         self.reader.commit(message)
         return result
 
-    def receive_batch(self, events: Mapping[int, Event]) -> None:
-        self.remember_batch(events, (self.rows,))
+    def receive_batch(self, events: Mapping[int, Event], restoring: Scenario | None = None) -> None:
+        # CREATE and population are separate requests. Only this pending batch
+        # may observe the restored table while it is still empty.
+        assert restoring is None or not restoring.multi_match
+        self.remember_batch(events, (self.rows,), restoring)
         scenarios = {s.name: s for s in SCENARIOS}
         remaining = {
             (s.name, seq): expected_rows(s, event, self.rows) for s in SCENARIOS for seq, event in events.items()
@@ -240,9 +243,14 @@ class StreamLookupWorkload:
             name = result["scenario"]
             assert seq in events and name in scenarios, result
             scenario = scenarios[name]
-            actual = validate_result(scenario, events[seq], result, self.rows)
+            if restoring is not None and name == restoring.name:
+                actual = (result["right_id"], result["payload"])
+                allowed = expected_rows(scenario, events[seq], self.rows) | {(None, None)}
+                assert actual in allowed, (name, events[seq], allowed, actual)
+            else:
+                actual = validate_result(scenario, events[seq], result, self.rows)
             pair = (name, seq)
-            if scenario.any_match:
+            if scenario.any_match or (restoring is not None and name == restoring.name):
                 remaining.pop(pair, None)
             elif pair in remaining:
                 remaining[pair].discard(actual)
@@ -254,20 +262,24 @@ class StreamLookupWorkload:
     def probe(self) -> None:
         self.receive_batch(self.send_batch())
 
-    def remember_batch(self, events: Mapping[int, Event], versions: tuple[Rows, ...]) -> None:
+    def remember_batch(
+        self, events: Mapping[int, Event], versions: tuple[Rows, ...], restoring: Scenario | None = None
+    ) -> None:
         # Keep compact inputs and shared table snapshots, rather than a result
         # set per scenario. Recovery may replay any previously completed batch.
-        self.batch_history[self.batch] = (events, versions)
+        self.batch_history[self.batch] = (events, versions, restoring.name if restoring is not None else None)
 
     def validate_late_result(self, result: Result) -> None:
         assert result["batch"] in self.batch_history, result
-        events, versions = self.batch_history[result["batch"]]
+        events, versions, restoring = self.batch_history[result["batch"]]
         seq, name = result["seq"], result["scenario"]
         scenarios = {s.name: s for s in SCENARIOS}
         assert seq in events and name in scenarios, result
         # A replay can perform a fresh lookup against the current RHS. Delayed
         # output can still contain values from the batch's original versions.
         allowed = set().union(*(expected_rows(scenarios[name], events[seq], rows) for rows in (*versions, self.rows)))
+        if name == restoring:
+            allowed.add((None, None))
         actual = (result["right_id"], result["payload"])
         assert actual in allowed, (name, events[seq], allowed, actual)
 
@@ -369,7 +381,7 @@ class StreamLookupWorkload:
                 raise AssertionError(f"SLJ missing table did not cause a query retry: {after}")
         finally:
             self.create_table(scenario)
-        self.receive_batch(events)
+        self.receive_batch(events, restoring=scenario)
         self.probe()
         logger.info("SLJ lookup error and recovery verified")
 

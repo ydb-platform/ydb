@@ -178,11 +178,19 @@ class Workload:
         mutated = False
         last_probe = 0
         while time.monotonic() < finished_at:
+            # Lookup validation must not consume the windowed producer's time
+            # budget: its output checks still expect self.duration of traffic.
+            paused_at = time.monotonic()
             if time.monotonic() - last_probe >= 1:
                 self.slj.probe()
                 last_probe = time.monotonic()
+            paused_for = time.monotonic() - paused_at
+            finished_at += paused_for
+            mutate_at += paused_for
             if not mutated and time.monotonic() >= mutate_at:
+                paused_at = time.monotonic()
                 self.slj.mutate()
+                finished_at += time.monotonic() - paused_at
                 mutated = True
             for writer in writers:
                 messages = []

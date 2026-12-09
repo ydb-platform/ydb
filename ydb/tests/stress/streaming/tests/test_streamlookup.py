@@ -145,6 +145,45 @@ def test_refresh_rejects_impossible_late_output(monkeypatch: pytest.MonkeyPatch)
         workload.wait_for_refresh()
 
 
+def test_recovery_batch_accepts_empty_table_and_validates_late_replay(monkeypatch: pytest.MonkeyPatch):
+    scenario = slj.Scenario("lookup_error", error_table=True)
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
+    workload = make_workload([result(scenario.name, None, None)])
+    workload.receive_batch({1: {"key": 1, "tenant": 1}}, restoring=scenario)
+    # A delayed unmatched row is still valid for the transitional batch, while
+    # the next batch must match the populated table.
+    outputs = iter([result(scenario.name, None, None), dict(result(scenario.name, 1, "payload-1"), batch=1, seq=2)])
+    workload.read_result = lambda: next(outputs)
+    workload.receive_batch({2: {"key": 1, "tenant": 1}})
+    assert workload.batch == 2
+
+
+def test_recovery_does_not_relax_other_scenarios(monkeypatch: pytest.MonkeyPatch):
+    restoring = slj.Scenario("lookup_error", error_table=True)
+    monkeypatch.setattr(slj, "SCENARIOS", (restoring, slj.Scenario("pk")))
+    workload = make_workload([result("pk", None, None)])
+    with pytest.raises(AssertionError, match="SLJ pk"):
+        workload.receive_batch({1: {"key": 1, "tenant": 1}}, restoring=restoring)
+
+
+def test_post_recovery_probe_rejects_empty_table(monkeypatch: pytest.MonkeyPatch):
+    scenario = slj.Scenario("lookup_error", error_table=True)
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
+    workload = make_workload([result(scenario.name, None, None)])
+    workload.receive_batch({1: {"key": 1, "tenant": 1}}, restoring=scenario)
+    workload.read_result = lambda: dict(result(scenario.name, None, None), batch=1, seq=2)
+    with pytest.raises(AssertionError, match="SLJ lookup_error"):
+        workload.receive_batch({2: {"key": 1, "tenant": 1}})
+
+
+def test_recovery_batch_rejects_impossible_matches(monkeypatch: pytest.MonkeyPatch):
+    scenario = slj.Scenario("lookup_error", error_table=True)
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
+    workload = make_workload([result(scenario.name, 1, "impossible")])
+    with pytest.raises(AssertionError, match="impossible"):
+        workload.receive_batch({1: {"key": 1, "tenant": 1}}, restoring=scenario)
+
+
 @pytest.mark.parametrize("fullscans,passes", [(0, True), (1, False)])
 def test_sensors_check_disabled_fullscan_on_all_nodes(monkeypatch: pytest.MonkeyPatch, fullscans: int, passes: bool):
     scenario = slj.Scenario("cache0", options="FullscanLimit 0 MaxCachedRows 0")

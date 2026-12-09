@@ -57,6 +57,7 @@ message TPileSynchronizationResult {
     // Each fully bridged storage owner is counted once, using all required copies in all piles.
     // Omitted for pool- or pile-filtered reports.
     TDatabaseSyncCounts bridge_databases_by_sync_status = 6;
+    optional uint64 non_bridge_databases = 7;
 }
 
 message TDatabaseSynchronizationResult {

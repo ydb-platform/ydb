@@ -2308,6 +2308,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         // Shared storage contributes one owner, regardless of its serverless databases.
                         const ui64 owners = 3 + options.DatabaseCountsBridgedRoot - options.DatabaseCountsMixedOwner;
                         snapshot->set_bridge_databases(owners);
+                        snapshot->set_non_bridge_databases(options.DatabaseCountsBridgedRoot ? 0 : 1);
                         auto* global = snapshot->mutable_bridge_databases_by_sync_status();
                         global->set_total(owners);
                         global->set_synced(1 + options.DatabaseCountsBridgedRoot);
@@ -2336,6 +2337,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                             row->mutable_databases()->set_not_required(counts->not_required() + 2);
                         }
                         if (options.DatabaseCountsLegacyResponse || options.DatabaseCountsLegacyPileCounts) {
+                            snapshot->clear_non_bridge_databases();
                             snapshot->clear_bridge_databases_by_sync_status();
                         }
                         if (options.DatabaseCountsLegacyResponse) {
@@ -2520,7 +2522,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         const auto& piles = bridgeInfo["Piles"].GetArraySafe();
-        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 11);
+        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 12);
         UNIT_ASSERT_VALUES_EQUAL(piles.size(), 3);
         for (const auto& pile : piles) {
             UNIT_ASSERT(!pile.Has("DatabaseCountsBySyncStatus"));
@@ -2532,12 +2534,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(piles[1]["Sync"]["SecondsLeft"].GetStringRobust(), "12");
         if (staleGeneration) {
             UNIT_ASSERT(!bridgeInfo.Has("BridgeDatabases"));
+            UNIT_ASSERT(!bridgeInfo.Has("NonBridgeDatabases"));
             UNIT_ASSERT(!bridgeInfo.Has("DatabaseCountsBySyncStatus"));
             UNIT_ASSERT(bridgeInfo.Has("BridgeDatabasesComplete"));
             UNIT_ASSERT(!bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         } else {
             UNIT_ASSERT(bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
             UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "3");
+            UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["NonBridgeDatabases"].GetStringRobust(), "1");
             const auto& counts = bridgeInfo["DatabaseCountsBySyncStatus"];
             for (const char* status : {"SYNCED", "PENDING"}) {
                 UNIT_ASSERT_VALUES_EQUAL(counts[status].GetStringRobust(), "1");
@@ -2578,6 +2582,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "4");
+        UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["NonBridgeDatabases"].GetStringRobust(), "0");
         UNIT_ASSERT(bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["DatabaseCountsBySyncStatus"]["SYNCED"].GetStringRobust(), "2");
     }
@@ -2619,6 +2624,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "3");
+        UNIT_ASSERT(!bridgeInfo.Has("NonBridgeDatabases"));
         UNIT_ASSERT(!bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         UNIT_ASSERT(!bridgeInfo.Has("DatabaseCountsBySyncStatus"));
         for (const auto& pile : bridgeInfo["Piles"].GetArraySafe()) {

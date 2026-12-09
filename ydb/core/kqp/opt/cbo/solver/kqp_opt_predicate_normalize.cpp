@@ -25,12 +25,6 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         return IsAttribute(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsAttribute(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsAttribute(child);
@@ -118,8 +112,8 @@ bool PreservesDistinctValues(const TExprBase& input) {
         return PreservesDistinctValues(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return PreservesDistinctValues(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable({"PgCast", "FromPg", "ToPg", "Exists"})) {
-        return PreservesDistinctValues(TExprBase(input.Ptr()->ChildPtr(0)));
+    } else if (auto exists = input.Maybe<TCoExists>()) {
+        return PreservesDistinctValues(exists.Cast().Optional());
     }
     return true;
 }
@@ -194,17 +188,6 @@ using namespace NPredicateTree;
 
 namespace {
 
-THashSet<TString> PgComparisonSigns = {"<", "<=", ">", ">=", "=", "<>", "!="};
-
-THashMap<TString, EInequalityPredicateType> StringToComparisonOperatorMap{
-    {"<", EInequalityPredicateType::Less},
-    {"<=", EInequalityPredicateType::LessOrEqual},
-    {">", EInequalityPredicateType::Greater},
-    {">=", EInequalityPredicateType::GreaterOrEqual},
-    {"=", EInequalityPredicateType::Equal},
-    {"<>", EInequalityPredicateType::NotEqual},
-    {"!=", EInequalityPredicateType::NotEqual}};
-
 TMaybe<TCoMember> IsMember(const TExprBase& input) {
     if (auto member = input.Maybe<TCoMember>()) {
         return member.Cast();
@@ -214,12 +197,6 @@ TMaybe<TCoMember> IsMember(const TExprBase& input) {
         return IsMember(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsMember(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsMember(child);
@@ -1104,7 +1081,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
     }
 
     else if (
-        input.Ptr()->IsCallable("FromPg") ||
         input.Ptr()->IsCallable("Exists") ||
         input.Ptr()->IsCallable("AssumeStrict") ||
         input.Ptr()->IsCallable("Apply") ||
@@ -1189,21 +1165,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         auto left = greaterOrEqual.Cast().Left();
         auto right = greaterOrEqual.Cast().Right();
         return ConvertInequalityToRange(left, right, underNot, collectMembers, EInequalityPredicateType::GreaterOrEqual);
-    }
-
-    // Process Pg operators
-    else if (input.Ptr()->IsCallable("PgResolvedOp") && PgComparisonSigns.contains(input.Ptr()->ChildPtr(0)->Content())) {
-        auto left = TExprBase(input.Ptr()->ChildPtr(2));
-        auto right = TExprBase(input.Ptr()->ChildPtr(3));
-
-        EInequalityPredicateType compareSign = StringToComparisonOperatorMap[input.Ptr()->ChildPtr(0)->Content()];
-        if (compareSign == EInequalityPredicateType::Equal) {
-            return ConvertEqualityToRange(left, right, underNot, !underNot && collectMembers);
-        } else if (compareSign == EInequalityPredicateType::NotEqual) {
-            return ConvertEqualityToRange(left, right, !underNot, underNot && collectMembers);
-        } else {
-            return ConvertInequalityToRange(left, right, underNot, collectMembers, compareSign);
-        }
     }
 
     // Process string predicates (Find, LIKE %value%)

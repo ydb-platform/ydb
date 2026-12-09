@@ -197,9 +197,6 @@ public:
                 TCreateMessageGuard::GetBuildMessage().AppendSubMessage({std::move(name)}, value.GetRef());
             }
         } else if constexpr (TNativeTypeSupport<T>::value) {
-<<<<<<< HEAD
-            TCreateMessageGuard::GetBuildMessage().AppendValue({std::move(name)}, value);
-=======
             TCreateMessageGuard::GetBuildMessage().AppendValue({std::forward<K>(name)}, value);
         } else if constexpr (TOptionalTraits<T>::HasOptionalValue) {
             // YDB uses several ways to store/pass optional values (see TOptionalTraits<T> below).
@@ -211,7 +208,6 @@ public:
                 stream << "<null>";
                 TCreateMessageGuard::GetBuildMessage().AppendValue({std::forward<K>(name)}, stream.Str());
             }
->>>>>>> fdd6a5b412d (Support native types in structured log (#52641))
         } else {
             TStringStream stream;
             OutputParam(stream, value);

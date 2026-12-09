@@ -46,6 +46,59 @@ def response_to(node, index=0):
     return response
 
 
+<<<<<<< HEAD
+=======
+@pytest.mark.parametrize('pdisk_type, expected_groups, expected_histo', [
+    (None, {101, 202, 303}, {6: 1, 5: 1, 2: 1}),
+    ('ROT', {101}, {6: 1}),
+    ('SSD', {202}, {5: 1}),
+    ('NVME', {303}, {2: 1}),
+])
+def test_pdisk_type_selection(strategy, pdisk_type, expected_groups, expected_histo):
+    info = strategy.cluster_info
+    vslots = balance.common.build_vslot_map(info.base_config)
+    for node, media_type, group_id, used_slots in (
+        (1, 'ROT', 101, 6),
+        (2, 'SSD', 202, 5),
+        (3, 'NVME', 303, 2),
+    ):
+        info.pdisk_map[node, 1].Type = balance.common.EPDiskType.Value(media_type)
+        vslots[node, 1, 1].GroupId = group_id
+        info.pdisk_usage[node, 1] = used_slots
+    strategy.groups_info.healthy_groups = {101, 202, 303}
+
+    by_type_args = SimpleNamespace(**vars(strategy.args))
+    by_type_args.pdisk_type = pdisk_type
+    by_type = balance.VSlotBalancingStrategy(by_type_args, info, strategy.groups_info)
+    by_type.calculate_extra_info()
+    candidates, _ = by_type.list_candidate_vslots()
+    assert {vslot.GroupId for vslot in candidates} == expected_groups
+    assert by_type.histo == expected_histo
+
+    by_group_ids_args = SimpleNamespace(**vars(strategy.args))
+    by_group_ids_args.group_ids = expected_groups
+    by_group_ids = balance.VSlotBalancingStrategy(by_group_ids_args, info, strategy.groups_info)
+    assert by_group_ids.list_candidate_vslots()[0] == candidates
+
+
+@pytest.mark.parametrize('pdisk_type, limit, expect_wait', [
+    (None, 2, True),
+    ('NVME', 2, False),
+    ('NVME', 1, True),
+])
+def test_replication_limit_respects_pdisk_type(strategy, pdisk_type, limit, expect_wait):
+    info = strategy.cluster_info
+    for pdisk, vslot, media_type in zip(info.base_config.PDisk, info.base_config.VSlot, ('NVME', 'NVME', 'SSD')):
+        pdisk.Type = balance.common.EPDiskType.Value(media_type)
+        vslot.Status = 'REPLICATING'
+
+    strategy.args.pdisk_type = pdisk_type
+    strategy.args.max_replicating_pdisks = limit
+    by_type = balance.VSlotBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert bool(by_type.check_waiting_conditions()) == expect_wait
+
+
+>>>>>>> 75b387f7abb (Fix dstool cluster balance --max-replicating-pdisks --pdisk-type options together (#61982))
 @pytest.fixture
 def inferred_settings_strategy(strategy, monkeypatch):
     base_config = balance.common.kikimr_bsconfig.TBaseConfig()

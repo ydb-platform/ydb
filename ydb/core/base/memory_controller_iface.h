@@ -99,7 +99,7 @@ struct TEvConsumerRegistered : public TEventLocal<TEvConsumerRegistered, EvConsu
 
 struct TEvConsumerLimit : public TEventLocal<TEvConsumerLimit, EvConsumerLimit> {
     const EMemoryConsumerKind Kind;
-    const ui64 LimitBytes;
+    ui64 LimitBytes;
     // The node zone rides on every limit; registrants that do not care ignore it
     const EMemoryZone Zone;
 

@@ -3446,6 +3446,15 @@ TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprCont
     // clang-format on
 }
 
+bool ShouldUseLPartitionsByKeysForWindowsPeepHole(const TTypeAnnotationContext& types) {
+    static const char Flag[] = "UseLPartitionsByKeysForWindowsPeepHole";
+    return IsOptimizerEnabled<Flag>(types) && !IsOptimizerDisabled<Flag>(types);
+}
+
+TExprNode::TPtr ExpandCalcOverWindowPeephole(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
+    return ExpandCalcOverWindow(node, ctx, types, ShouldUseLPartitionsByKeysForWindowsPeepHole(types));
+}
+
 bool IsExpandLMapOrShuffleByKeysPromoted(const TTypeAnnotationContext& types) {
     static const char Flag[] = "PromoteExpandLMapOrShuffleByKeys";
     return IsOptimizerEnabled<Flag>(types) && !IsOptimizerDisabled<Flag>(types);
@@ -9372,9 +9381,9 @@ struct TPeepHoleRules {
         {"MatchRecognize", &ExpandMatchRecognize},
         {"PruneAdjacentKeys", &ExpandPruneAdjacentKeys},
         {"PruneKeys", &ExpandPruneKeys},
-        {"CalcOverWindow", &ExpandCalcOverWindow},
-        {"CalcOverSessionWindow", &ExpandCalcOverWindow},
-        {"CalcOverWindowGroup", &ExpandCalcOverWindow},
+        {"CalcOverWindow", &ExpandCalcOverWindowPeephole},
+        {"CalcOverSessionWindow", &ExpandCalcOverWindowPeephole},
+        {"CalcOverWindowGroup", &ExpandCalcOverWindowPeephole},
         {"LMap", &ExpandLMapOrShuffleByKeysAtCommonStage},
         {"OrderedLMap", &ExpandLMapOrShuffleByKeysAtCommonStage},
         {"ShuffleByKeys", &ExpandLMapOrShuffleByKeysAtCommonStage},

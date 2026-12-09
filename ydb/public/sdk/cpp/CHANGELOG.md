@@ -1,3 +1,5 @@
+* Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.
@@ -9,6 +11,8 @@
 * Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again.
 
 * Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
+
+* Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
 
 ## v3.28.0
 

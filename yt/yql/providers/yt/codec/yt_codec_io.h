@@ -25,6 +25,8 @@
 #include <util/stream/holder.h>
 #include <util/system/compiler.h>
 
+#include <exception>
+
 namespace NYql {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -86,6 +88,12 @@ protected:
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 class TMkqlWriterImpl: public IMkqlWriterImpl {
+public:
+    enum class ERawWriterMode {
+        Default,
+        RpcSkiff,
+    };
+
 protected:
     struct TOutput {
         TOutput(IOutputStream& streams, size_t blockCount, size_t blockSize, NKikimr::NMiniKQL::TStatTimer& timerWrite);
@@ -103,7 +111,7 @@ public:
     TMkqlWriterImpl(IOutputStream& stream, size_t blockCount, size_t blockSize);
     // client writer
     TMkqlWriterImpl(const TVector<NYT::TRawTableWriterPtr>& streams, size_t blockSize);
-    TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize);
+    TMkqlWriterImpl(NYT::TRawTableWriterPtr stream, size_t blockSize, ERawWriterMode mode = ERawWriterMode::Default);
 
     ~TMkqlWriterImpl();
 
@@ -137,6 +145,13 @@ protected:
     NCodegen::ICodegen::TPtr Codegen_;
 #endif
     TMaybe<ui64> WriteLimit;
+
+private:
+    const NYT::TRawTableWriterPtr RpcStream_;
+    std::exception_ptr RpcWriteError_;
+
+    void CheckRpcWriteError() const;
+    void AbortFailedRpcWrite() noexcept;
 };
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////

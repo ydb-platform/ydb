@@ -618,7 +618,8 @@ namespace NKikimr::NStorage {
 
         YieldToQueuedFailover();
         if (msg.ErrorReason) {
-            throw TExError() << "Config proposition failed: " << *msg.ErrorReason;
+            const auto status = BridgeFailover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {
                 return ResumeAfterBridgeRecovery();

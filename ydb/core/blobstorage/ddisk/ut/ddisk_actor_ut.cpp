@@ -6624,41 +6624,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT(stats->Get()->TabletInfos.empty());
     }
 
-    Y_UNIT_TEST(PersistentBufferWithoutChecksumsStoresHeaderUniqueIdAndRestoresPayload) {
-        TTestContext ctx;
-        NDDisk::TPersistentBufferFormat format;
-        format.EnableChecksums = false;
-        const TDiskHandle disk = ctx.CreateDDisk(88, 1, format);
-        const NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 88, 1);
-        const NDDisk::TBlockSelector selector{1, 0, BlockSize};
-        const ui64 lsn = 1;
-        const TString payload = MakeData('P', BlockSize);
-
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
-            creds, selector, lsn, NDDisk::TWriteInstruction(0));
-        write->AddPayloadThenChecksum(TRope(payload));
-        SendToDDisk(ctx, disk.PBServiceId, write.release());
-
-        auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
-        const TString onDisk = raw->Get()->Data.ConvertToString();
-        UNIT_ASSERT_VALUES_EQUAL(onDisk.size(), 2 * BlockSize);
-        const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(onDisk.data());
-        UNIT_ASSERT(header->Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED);
-
-        ui64 storedHeaderUniqueId;
-        memcpy(&storedHeaderUniqueId, onDisk.data() + BlockSize, sizeof(storedHeaderUniqueId));
-        const ui64 expectedHeaderUniqueId = header->HeaderUniqueId;
-        UNIT_ASSERT_VALUES_EQUAL(storedHeaderUniqueId, expectedHeaderUniqueId);
-
-        ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
-        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
-
-        auto read = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
-            ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, selector, lsn, 1, {true}));
-        AssertStatus(read, TReplyStatus::OK);
-        UNIT_ASSERT_VALUES_EQUAL(read->Get()->GetPayload(0).ConvertToString(), payload);
-    }
-
     Y_UNIT_TEST(PersistentBufferReadPart) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(6, 1);
@@ -12179,13 +12144,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->PendingEvents, 8);
     }
 
-    // Helper: create a DDisk instance that simulates a restart where the PB chunks from a
-    // previous instance are passed via StartingPoints. The caller controls the unique ID and
-    // the on-disk format option, allowing migration between checksum and index formats.
-    //
-    // `preExistingChunkIds` – chunk IDs that were owned by the previous PB instance.
-    // `oldUniqueId`         – the UniqueId that was used by the previous instance.
-    // `chunkData`           – maps chunkId -> raw bytes (ChunkSize) to return during restore reads.
+    // Bootstrap a new DDisk with the previous PB instance's chunk IDs and unique ID in StartingPoints.
     TDiskHandle BootstrapDDiskToPendingRestore(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
             NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}
@@ -12301,10 +12260,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     TDiskHandle CreateDDiskWithRestoredChunkData(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
-            const std::unordered_map<ui32, TString>& chunkData,
-            NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}) {
+            const std::unordered_map<ui32, TString>& chunkData) {
         const auto disk = BootstrapDDiskToPendingRestore(ctx, pdiskId, slotId,
-            preExistingChunkIds, persistentBufferUniqueId, std::move(pbFormat));
+            preExistingChunkIds, persistentBufferUniqueId);
         // ── Step 3: TEvChunkReadRaw × preExistingChunkIds.size() ─────────────────
         // The PB actor issues a read for each pre-existing chunk to restore its contents.
         // Since the PB chunks already exist (from StartingPoints), no TEvChunkReserve is
@@ -12433,10 +12391,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     ready = pb.PersistentBufferReady;
                     pending = pb.PendingPersistentBufferEvents.size();
                     restoring = pb.PersistentBufferRestoringChunks.size();
-                    for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorsInfo) {
+                    for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorChecksums) {
                         Y_UNUSED(chunk);
-                        restored += std::any_of(sectors.begin(), sectors.end(), [](const auto& sector) {
-                            return sector.Checksum != 0 || sector.HeaderUniqueId != 0;
+                        restored += std::any_of(sectors.begin(), sectors.end(), [](ui64 checksum) {
+                            return checksum != 0;
                         });
                     }
                 }));
@@ -12568,7 +12526,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoresMixedChecksumFormatsAcrossRestarts) {
+    Y_UNIT_TEST(PersistentBufferRestoresPayloadAndEmptyRegistration) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
         constexpr ui32 PDiskId = 89;
@@ -12577,8 +12535,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ui64 persistentBufferUniqueId = 0;
         const NDDisk::TBlockSelector selector{1, 0, BlockSize};
         const TString firstPayload = MakeData('A', BlockSize);
-        const TString secondPayload = MakeData('B', BlockSize);
-        const TString thirdPayload = MakeData('C', BlockSize);
         std::unordered_map<ui32, TString> chunkData;
         std::vector<ui32> persistentBufferChunks;
 
@@ -12634,7 +12590,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}));
         };
 
-        // Write the legacy checksum-formatted record.
         const TDiskHandle disk1 = ctx.CreateDDisk(PDiskId, SlotId);
         const NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, TabletId, 1);
         // This namespace has a durable registration but no records to replay.
@@ -12647,36 +12602,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
         stopDDisk(disk1);
 
-        // Restart with index format: the old checksum-formatted record must restore.
-        NDDisk::TPersistentBufferFormat indexFormat;
-        indexFormat.EnableChecksums = false;
         const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData, indexFormat);
+            persistentBufferChunks, persistentBufferUniqueId, chunkData);
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
         readRestored(disk2, creds2, 1, firstPayload);
-        write(disk2, creds2, 2, secondPayload);
-        stopDDisk(disk2);
-
-        // Restart again with index format: both legacy and index records must restore.
-        const TDiskHandle disk3 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData, indexFormat);
-        const NDDisk::TQueryCredentials creds3 = Connect(ctx, disk3.PBServiceId, TabletId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk3)->GetCounter("RegisteredTablets", false)->Val(), 2);
-        readRestored(disk3, creds3, 1, firstPayload);
-        readRestored(disk3, creds3, 2, secondPayload);
-        write(disk3, creds3, 3, thirdPayload);
-        stopDDisk(disk3);
-
-        // Restart with checksum format: all records, including both index-formatted
-        // records, must restore using the format encoded in their own headers.
-        const TDiskHandle disk4 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
-            persistentBufferChunks, persistentBufferUniqueId, chunkData);
-        const NDDisk::TQueryCredentials creds4 = Connect(ctx, disk4.PBServiceId, TabletId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk4)->GetCounter("RegisteredTablets", false)->Val(), 2);
-        readRestored(disk4, creds4, 1, firstPayload);
-        readRestored(disk4, creds4, 2, secondPayload);
-        readRestored(disk4, creds4, 3, thirdPayload);
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {

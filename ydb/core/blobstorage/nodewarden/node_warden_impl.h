@@ -212,6 +212,7 @@ namespace NKikimr::NStorage {
         // blob_storage_config.vdisk_heap_allocator_num_leading_disks; unset is 0. Config notifications refresh it
         // and do not restart VDisks.
         ui32 VDiskHeapAllocatorNumLeadingDisks = 0;
+        ui32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 0;
 
         struct TEvPrivate {
             enum EEv {

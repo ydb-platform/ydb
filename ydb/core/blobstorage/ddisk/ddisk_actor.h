@@ -1439,6 +1439,10 @@ namespace NKikimr::NDDisk {
 
         ui64 PersistentBufferBatchWriteCookie = 0;
         ui64 NextPersistentBufferHeaderUniqueId = 0;
+        // The unique id of a header is stamped over the first bytes of its data sectors. A stamp that starts
+        // with the first signature byte is stored with that byte zeroed, which is also the stamp of another
+        // unique id, so an id with that first byte is skipped.
+        ui64 AllocatePersistentBufferHeaderUniqueId();
         absl::flat_hash_map<TPersistentBufferLocation, absl::flat_hash_set<TPersistentBufferRecordId>> PersistentBufferHeaders;
         absl::flat_hash_map<ui64, TPersistentBufferDiskOperationInFlight> PersistentBufferDiskOperationInflight;
 
@@ -1493,12 +1497,28 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferReady = false;
 
         struct TPersistentBufferDataSectorInfo {
-            ui64 Checksum;
-            ui64 HeaderUniqueId;
+            ui64 Checksum = 0;
+            ui64 HeaderUniqueId = 0;
+        };
+        // What restore knows about a sector besides its checksum and stamp. It takes one byte per sector
+        // and is kept apart from TPersistentBufferDataSectorInfo, which stays 16 bytes.
+        enum class EPersistentBufferSectorState : ui8 {
+            // The sector starts with the header signature.
+            NotData,
+            // Restore read the sector as data; no location of a live record names it.
+            Data,
+            // One location of a live record names the sector.
+            Claimed,
+            // More than one location names the sector.
+            Shared,
+        };
+        struct TPersistentBufferChunkSectorsInfo {
+            std::vector<TPersistentBufferDataSectorInfo> Sectors;
+            std::vector<EPersistentBufferSectorState> States;
         };
         // During restoration every data sector is inspected once for both
         // on-disk formats; the record header flag selects the value to validate.
-        absl::flat_hash_map<ui64, std::vector<TPersistentBufferDataSectorInfo>> PersistentBufferDataSectorsInfo;
+        absl::flat_hash_map<ui64, TPersistentBufferChunkSectorsInfo> PersistentBufferDataSectorsInfo;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 
@@ -1520,6 +1540,12 @@ namespace NKikimr::NDDisk {
         std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBufferData(TRope& data, std::vector<TPersistentBufferSectorInfo>& sectors);
         void StartRestorePersistentBuffer();
         void RestorePersistentBufferChunk(TEvPrivate::TEvReadPersistentBufferPart::TPtr ev);
+        // A data sector belongs to exactly one live record, and marking it occupied twice aborts. A record
+        // restored from a header without a checksum is dropped when another location names one of its data
+        // sectors: its location may be damaged (a sector written under the same header carries the same stamp),
+        // and the stamp check alone does not tell which claim is true. Records of checksum-verified headers
+        // are not examined here: a sector shared by two of them still aborts in MarkOccupied.
+        void DropUncheckedPersistentBufferRecordsWithSharedSectors();
         void ReplyReadPersistentBuffer(ui64 operationCookie);
         void ReplyReadPersistentBuffer(TPersistentBuffer::TRecord& pr, NKikimrBlobStorage::NDDisk::TReplyStatus::E status, std::optional<TString> errorMessage);
 

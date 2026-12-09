@@ -178,7 +178,7 @@ jobs:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
           AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
           AWS_BUCKET: ${{ vars.AWS_BUCKET }}
-          PROBE_SHA256: ${{ vars[github.ref == 'refs/heads/dev/ci-github-proxy-probe-test' && 'GH_PROXY_PROBE_TEST_SHA256' || 'GH_PROXY_PROBE_PROD_SHA256'] }}
+          PROBE_SHA256: ${{ vars.GH_PROXY_PROBE_PROD_SHA256 }}
         shell: bash
         run: |
           set -euo pipefail
@@ -187,7 +187,7 @@ jobs:
             exit 0
           fi
           if [[ ! "$PROBE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::warning::Probe SHA-256 is missing or invalid for this channel; using direct GitHub checkout"
+            echo "::warning::Probe SHA-256 is missing or invalid; using direct GitHub checkout"
             exit 0
           fi
           probe=$(mktemp)

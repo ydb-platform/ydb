@@ -65,7 +65,7 @@ void THandlerSessionServiceCheck::HandleIncompleteProxy(NHttp::TEvHttpProxy::TEv
         Send(Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(StreamResponse));
     } else {
         static constexpr size_t MAX_LOGGED_SIZE = 1024;
-        YDB_LOG_DEBUG("Can not process incomplete request to protected resource:\n",
+        YDB_LOG_DEBUG("Can not process incomplete request to protected resource",
             {"logPrefix", GetLogPrefix()},
             {"requestObfuscatedData", event->Get()->Request->GetObfuscatedData().substr(0, MAX_LOGGED_SIZE)});
         ReplyAndPassAway(CreateResponseForNotExistingResponseFromProtectedResource(Request, "Failed to process streaming response", GetRequestId()));

@@ -276,7 +276,7 @@ public:
                     OnMapDone(ctx);
                 }
             }
-            YDB_LOG_DEBUG_CTX(ctx, "",
+            YDB_LOG_DEBUG_CTX(ctx, "Handle TEvHttpIncomingResponse",
                 {"log", log});
             ++ReceivedResponses;
             if (ReceivedResponses == Peers.size()) {
@@ -304,7 +304,7 @@ public:
 
     void OnMapDone(const NActors::TActorContext& ctx) {
         --MapsToGo;
-        YDB_LOG_DEBUG_CTX(ctx, "Map done (step / maps to go)",
+        YDB_LOG_DEBUG_CTX(ctx, "Map done",
             {"stepPlus1", Step + 1},
             {"rulesSize", Rules.size()},
             {"mapsToGo", MapsToGo});
@@ -320,8 +320,8 @@ public:
         const TJsonMergePeer& peer(event->Get()->Peer);
         TPeerState& peerState(PeerState[&peer]);
         peerState.ParseTime = ctx.Now() - peerState.ParseStartTime;
-        YDB_LOG_DEBUG_CTX(ctx, "Parse done ms",
-            {"peerStateParseTimeMilliSeconds", peerState.ParseTime.MilliSeconds()},
+        YDB_LOG_DEBUG_CTX(ctx, "Parse done",
+            {"peerStateParseTimeMs", peerState.ParseTime.MilliSeconds()},
             {"peerName", peer.GetName()});
 
         if (!event->Get()->Error.empty()) {
@@ -356,8 +356,8 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.MapTime = ctx.Now() - peerState.MapStartTime;
-            YDB_LOG_DEBUG_CTX(ctx, "Map done ms",
-                {"peerStateMapTimeMilliSeconds", peerState.MapTime.MilliSeconds()},
+            YDB_LOG_DEBUG_CTX(ctx, "Map done",
+                {"peerStateMapTimeMs", peerState.MapTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
                 Error.emplace_back(event->Get()->Error);
@@ -383,8 +383,8 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.ReduceTime = ctx.Now() - peerState.ReduceStartTime;
-            YDB_LOG_DEBUG_CTX(ctx, "Reducer done ms",
-                {"peerStateReduceTimeMilliSeconds", peerState.ReduceTime.MilliSeconds()},
+            YDB_LOG_DEBUG_CTX(ctx, "Reducer done",
+                {"peerStateReduceTimeMs", peerState.ReduceTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
                 Error.emplace_back(event->Get()->Error);
@@ -399,7 +399,7 @@ public:
                 ++Requests;
             }
         } else {
-            YDB_LOG_DEBUG_CTX(ctx, "Reducer done (step ",
+            YDB_LOG_DEBUG_CTX(ctx, "Reducer done",
                 {"stepPlus1", Step + 1},
                 {"rulesSize", Rules.size()});
             TJsonMergeContextPtr filterContext = event->Get()->Context; // we reuse reducer context for filter
@@ -420,8 +420,8 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.FilterTime = ctx.Now() - peerState.FilterStartTime;
-            YDB_LOG_DEBUG_CTX(ctx, "Filter done ms",
-                {"peerStateFilterTimeMilliSeconds", peerState.FilterTime.MilliSeconds()},
+            YDB_LOG_DEBUG_CTX(ctx, "Filter done",
+                {"peerStateFilterTimeMs", peerState.FilterTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
                 Error.emplace_back(event->Get()->Error);
@@ -445,7 +445,7 @@ public:
             }
             ContextPeer.erase(itPeerState);
         } else {
-            YDB_LOG_DEBUG_CTX(ctx, "Filter done (step ",
+            YDB_LOG_DEBUG_CTX(ctx, "Filter done",
                 {"stepPlus1", Step + 1},
                 {"rulesSize", Rules.size()});
             ++Step;
@@ -517,15 +517,15 @@ public:
                     TInstant now(TInstant::Now());
                     TString body(NJson::WriteJson(Result, false));
                     Response = Request->CreateResponseOK(body, "application/json; charset=utf-8");
-                    YDB_LOG_DEBUG_CTX(ctx, "Renderer lag ms",
+                    YDB_LOG_DEBUG_CTX(ctx, "Renderer lag",
                         {"lagMs", (TInstant::Now() - now).MilliSeconds()});
                 }
             }
             ctx.Send(IncomingConnectionId, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Response));
             YDB_LOG_DEBUG_CTX(ctx, "Response",
                 {"responseBodySize", Response->Body.size()},
-                {"lagMilliSeconds", (ctx.Now() - TimeOfLastResponse).MilliSeconds()},
-                {"totalTimeMilliSeconds", (ctx.Now() - TimeOfRequest).MilliSeconds()});
+                {"lagMs", (ctx.Now() - TimeOfLastResponse).MilliSeconds()},
+                {"totalTimeMs", (ctx.Now() - TimeOfRequest).MilliSeconds()});
         }
         Die(ctx);
     }

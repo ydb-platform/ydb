@@ -108,12 +108,12 @@ bool GetCacheOwnership(const TString& id, NMeta::TGetCacheOwnershipCallback cb) 
                                             TString forward = rsParser.ColumnParser(0).GetOptionalUtf8().value();
                                             TInstant deadline = rsParser.ColumnParser(1).GetOptionalTimestamp().value();
                                             if (forward == LocalEndpoint) {
-                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( - got data (forward to myself until",
+                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership got data (forward to myself until)",
                                                     {"id", id},
                                                     {"deadline", deadline});
                                                 cb({.Deadline = deadline});
                                             } else {
-                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( - got data (forward to until",
+                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership got data (forward to until)",
                                                     {"id", id},
                                                     {"forward", forward},
                                                     {"deadline", deadline});
@@ -121,13 +121,13 @@ bool GetCacheOwnership(const TString& id, NMeta::TGetCacheOwnershipCallback cb) 
                                             }
                                         } else {
                                             // no data
-                                            YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( - failed to get data",
+                                            YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership failed to get data",
                                                 {"id", id});
                                             cb({});
                                         }
                                     } catch (const std::exception& e) {
                                         // exception
-                                        YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( -",
+                                        YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership",
                                             {"id", id},
                                             {"exception", e.what()});
                                         cb({});

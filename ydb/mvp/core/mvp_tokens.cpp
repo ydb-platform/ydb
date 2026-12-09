@@ -224,7 +224,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
     TStringBuilder requestInfo;
     requestInfo << "host " << request->Host << ", url: " << request->URL;
     if (httpRequstsIt == HttpRequestNames.end()) {
-        YDB_LOG_ERROR("Unknown http",
+        YDB_LOG_ERROR("Unknown http request",
             {"logPrefix", GetLogPrefix()},
             {"request", requestInfo});
         return;

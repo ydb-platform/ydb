@@ -1,10 +1,55 @@
 #include "run.h"
 #include "config_helpers.h"
 
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/protos/alloc.pb.h>
 #include <ydb/library/actors/util/affinity.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
 
 #include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+Y_UNIT_TEST_SUITE(TStartupArrowAllocator) {
+    class TRunner : public NKikimr::TKikimrRunner {
+    public:
+        using TKikimrRunner::InitializeAllocator;
+    };
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolOverridesDefault) {
+        NKikimrConfig::TAppConfig config;
+        auto* allocator = config.MutableAllocatorConfig();
+        allocator->SetEnableDefaultAllocator(true);
+        allocator->SetEnableArrowQuotedAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolWithoutDefault) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableAllocatorConfig()->SetEnableArrowQuotedAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolWhenAllocatorConfigIsAbsent) {
+        NKikimrConfig::TAppConfig config;
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(ExplicitFalsePreservesDefaultAllocatorSelection) {
+        NKikimrConfig::TAppConfig config;
+        auto* allocator = config.MutableAllocatorConfig();
+        allocator->SetEnableArrowQuotedAllocator(false);
+        allocator->SetEnableDefaultAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+#if defined(ALLOW_DEFAULT_ALLOCATOR)
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == arrow::default_memory_pool());
+#else
+        UNIT_ASSERT(!NKikimr::GetArrowAllocator());
+#endif
+    }
+}
 
 Y_UNIT_TEST_SUITE(XdsBootstrapConfigInitializer) {
 

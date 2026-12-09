@@ -309,6 +309,24 @@ public:
     }
 };
 
+// Leaves only the requested columns in the requested order when a read has no program to build the result:
+// service columns fetched for filtering (e.g. the deletion flag) must not leak into the result.
+class TProjectionStep: public IFetchingStep {
+private:
+    using TBase = IFetchingStep;
+    const std::vector<ui32> ColumnIds;
+
+public:
+    virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
+
+    TProjectionStep(const std::vector<ui32>& columnIds)
+        : TBase("PROJECTION")
+        , ColumnIds(columnIds)
+    {
+        YDB_LOG_VERIFY(ColumnIds.size());
+    }
+};
+
 class TShardingFilter: public IFetchingStep {
     NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
         return NCommon::BuildShardingFilterStatistics(context);

@@ -3206,7 +3206,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                 (SELECT 101 AS id) AS xx
             LEFT JOIN
                 (SELECT * FROM `/Root/Join2` AS a1 FULL JOIN (SELECT 101 AS id) AS yy ON (a1.Key1 = yy.id)) AS yy
-            ON (xx.id = Coalesce(yy.id));
+            ON (xx.id = Coalesce(yy.id))
+            ORDER BY Key2;
         )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 

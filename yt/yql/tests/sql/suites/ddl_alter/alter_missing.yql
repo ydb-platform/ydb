@@ -1,0 +1,4 @@
+/* custom error: does not exists. */
+USE plato;
+
+ALTER TABLE Missing ADD COLUMN one Datetime, ADD COLUMN two Json NULL;

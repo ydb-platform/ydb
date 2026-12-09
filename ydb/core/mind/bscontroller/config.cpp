@@ -448,6 +448,13 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->IsBackupPileMember()) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    config.SetBridgeGroupGeneration(group->Generation);
+                    group->BlobDepotConfig = config.SerializeAsString();
+                    group->NeedAlter = true;
+                }
                 for (const TVSlotInfo *slot : group->VDisksInGroup) {
                     if (slot->GroupGeneration != group->Generation) {
                         TVSlotInfo *mutableSlot = state.VSlots.FindForUpdate(slot->VSlotId);
@@ -854,8 +861,8 @@ namespace NKikimr::NBsController {
                     if (NKikimr::IsDynamicGroup(groupId)) {
                         const TNodeId nodeId = overlay->second->VSlotId.NodeId;
                         auto& node = GetNode(nodeId);
-                        if (node.ConnectedServerId && node.GroupsRequested.insert(groupId).second) {
-                            GroupToNode.emplace(groupId, nodeId);
+                        if (node.ConnectedServerId) {
+                            SubscribeNodeToGroup(nodeId, node, groupId);
                         }
                     }
                 }
@@ -1146,7 +1153,17 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::TConfigState::CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const {
-            if (!group.BridgePileId || !group.BridgeProxyGroupId || !BridgeInfo) {
+            if (!BridgeInfo) {
+                return;
+            }
+            if (!group.BridgePileId || !group.BridgeProxyGroupId) {
+                const auto& pool = StoragePools.Get().at(group.StoragePoolId);
+                // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
+                if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
+                        !group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+                    throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
+                        << "', the change would leave it unable to restore its data from its pile";
+                }
                 return;
             }
             // The part of the pile taking part in data quorum keeps its sync stage, and the pile its state, whatever
@@ -1450,6 +1467,9 @@ namespace NKikimr::NBsController {
 
             pb->SetKind(pool.Kind);
             pb->SetBridgeMode(pool.BridgeMode);
+            if (pool.BackupPileName) {
+                pb->SetBackupPileName(*pool.BackupPileName);
+            }
             pb->SetNumGroups(pool.NumGroups);
             pb->SetRandomizeGroupMapping(pool.RandomizeGroupMapping);
             if (pool.DefaultGroupSizeInUnits != 0) {

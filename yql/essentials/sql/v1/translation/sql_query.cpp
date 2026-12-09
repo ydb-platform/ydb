@@ -667,8 +667,9 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             }
 
             if (tr.Service == YtProviderName) {
-                Error() << "ALTER TABLE is not supported for " << tr.Service << " provider.";
-                return false;
+                if (!Ctx_.EnsureAvailable(Ctx_.Pos(), NYql::NFeature::YtAlterTable)) {
+                    return false;
+                }
             }
 
             TAlterTableParameters params;
@@ -2861,6 +2862,39 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
 
 THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
+        .CanonicalName = "DynamicLibrary",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::DynamicLibrary)) {
+                return {};
+            }
+            if ((values.size() != 2 && values.size() != 3) || pragmaValueDefault) {
+                query.Error() << "Expected module name, content and optional syntax for DynamicLibrary";
+                return {};
+            }
+            TString name;
+            TString syntax = "yql";
+            if (!values[0].GetLiteral(name, ctx) || (values.size() == 3 && !values[2].GetLiteral(syntax, ctx))) {
+                return {};
+            }
+            if (name.empty()) {
+                query.Error() << "Dynamic library name must not be empty";
+                return {};
+            }
+            if (name.Contains('/')) {
+                query.Error() << "Dynamic library name must not contain '/': " << name;
+                return {};
+            }
+            if (syntax != "yql" && syntax != "yqls") {
+                query.Error() << "Dynamic library syntax must be 'yql' or 'yqls'";
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "DynamicLibrary", values, /*valueDefault=*/false);
+        },
+    }),
+    TableElemExt({
         .CanonicalName = "Udf",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
@@ -3391,7 +3425,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
-            static const THashMap<TStringBuf, TStringBuf> bindings = {
+            static const THashMap<TStringBuf, TStringBuf> Bindings = {
                 {"legacy", "TestBitLegacy"},
                 {"new", "TestBitNew"},
                 {"fail", "TestBitFailOnString"},
@@ -3399,7 +3433,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             auto& ctx = query.Context();
             TString mode;
             if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
-                if (const auto* binding = bindings.FindPtr(mode)) {
+                if (const auto* binding = Bindings.FindPtr(mode)) {
                     ctx.Scoped->TestBitImplementation = *binding;
                     return TNodePtr{};
                 }
@@ -4110,7 +4144,7 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
         }
     }
 
-    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer";
+    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer" || normalizedPragma == "dynamiclibrary";
     const bool hasLexicalScope = withConfigure || LexicalScopePragmas.contains(normalizedPragma);
     const bool withFileAlias = normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "library" || normalizedPragma == "udf";
     const bool allowTopLevelPragmas = TopLevel_ || AllowTopLevelPragmas_;

@@ -799,7 +799,7 @@ class ReaderStream:
                             self._log_prefix,
                             message.server_message.partition_session_id,
                         )
-                        self._on_partition_session_stop(message.server_message)
+                        await self._on_partition_session_stop(message.server_message)
 
                     elif isinstance(
                         message.server_message,
@@ -859,7 +859,7 @@ class ReaderStream:
                     "Double start partition session: %s" % message.partition_session.partition_session_id
                 )
 
-            self._partition_sessions[message.partition_session.partition_session_id] = datatypes.PartitionSession(
+            partition_session = datatypes.PartitionSession(
                 id=message.partition_session.partition_session_id,
                 state=datatypes.PartitionSession.State.Active,
                 topic_path=message.partition_session.path,
@@ -868,32 +868,66 @@ class ReaderStream:
                 reader_reconnector_id=self._reader_reconnector_id,
                 reader_stream_id=self._id,
             )
+            self._partition_sessions[partition_session.id] = partition_session
 
-            read_offset = None
+            event = events.OnPartitionSessionStart(
+                topic=message.partition_session.path,
+                partition_id=message.partition_session.partition_id,
+                committed_offset=message.committed_offset,
+                read_offset=message.partition_offsets.start,
+                end_offset=message.partition_offsets.end,
+                _confirm_callback=lambda read_offset, commit_offset: self._confirm_partition_session_start(
+                    partition_session, read_offset, commit_offset
+                ),
+            )
 
-            if self._settings.event_handler is not None:
-                resp = await self._settings.event_handler._dispatch(
-                    events.OnPartitionGetStartOffsetRequest(
-                        message.partition_session.path,
-                        message.partition_session.partition_id,
-                    )
-                )
-                read_offset = None if resp is None else resp.start_offset
-
-            if self._stream is not None:
-                self._stream.write(
-                    StreamReadMessage.FromClient(
-                        client_message=StreamReadMessage.StartPartitionSessionResponse(
-                            partition_session_id=message.partition_session.partition_session_id,
-                            read_offset=read_offset,
-                            commit_offset=None,
-                        )
-                    ),
-                )
+            if self._settings.event_handler is None:
+                event.confirm()
+            else:
+                await self._settings.event_handler._dispatch(event)
         except YdbError as err:
             self._set_first_error(err)
 
-    def _on_partition_session_stop(self, message: StreamReadMessage.StopPartitionSessionRequest):
+    def _confirm_partition_session_start(
+        self,
+        partition_session: datatypes.PartitionSession,
+        read_offset: Optional[int],
+        commit_offset: Optional[int],
+    ):
+        try:
+            in_reader_loop = asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            in_reader_loop = False
+
+        if not in_reader_loop:
+            try:
+                self._loop.call_soon_threadsafe(
+                    self._confirm_partition_session_start, partition_session, read_offset, commit_offset
+                )
+            except RuntimeError:
+                if not self._loop.is_closed():
+                    raise
+            return
+
+        if self._closed or self._stream is None:
+            return
+
+        if self._partition_sessions.get(partition_session.id) is not partition_session:
+            return
+
+        self._stream.write(
+            StreamReadMessage.FromClient(
+                client_message=StreamReadMessage.StartPartitionSessionResponse(
+                    partition_session_id=partition_session.id,
+                    read_offset=read_offset,
+                    commit_offset=commit_offset,
+                )
+            ),
+        )
+        if commit_offset is not None:
+            partition_session._next_message_start_commit_offset = max(partition_session.committed_offset, commit_offset)
+
+    async def _on_partition_session_stop(self, message: StreamReadMessage.StopPartitionSessionRequest):
         if message.partition_session_id not in self._partition_sessions:
             # may if receive stop partition with graceful=false after response on stop partition
             # with graceful=true and remove partition from internal dictionary
@@ -908,6 +942,16 @@ class ReaderStream:
                     client_message=StreamReadMessage.StopPartitionSessionResponse(
                         partition_session_id=message.partition_session_id,
                     )
+                )
+            )
+
+        if self._settings.event_handler is not None:
+            await self._settings.event_handler._dispatch(
+                events.OnPartitionSessionStop(
+                    topic=partition.topic_path,
+                    partition_id=partition.partition_id,
+                    committed_offset=message.committed_offset,
+                    graceful=message.graceful,
                 )
             )
 

@@ -11,7 +11,7 @@ Building a type from a string with description. [Documentation for its format](.
 ### Examples
 
 ```yql
-SELECT FormatType(ParseType("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseType("List<Int32>"));  -- List<Int32>
 ```
 
 ## TypeOf {#typeof}
@@ -380,7 +380,7 @@ Building a type handle from a string with description. [Documentation for its fo
 #### Examples
 
 ```yql
-SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<Int32>
 ```
 
 ### TypeKind

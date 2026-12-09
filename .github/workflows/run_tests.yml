@@ -310,7 +310,7 @@ jobs:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
           AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
           AWS_BUCKET: ${{ vars.AWS_BUCKET }}
-          PROBE_SHA256: "f8487a84510a13019c591ba1e18b76d26f32fe706de91138ba16c358fdaece52"
+          PROBE_SHA256: "8b261288a8ace32db46eb7c90ae03824031119c2db27c3203cca3acc33975cd7"
         shell: bash
         run: |
           set -euo pipefail

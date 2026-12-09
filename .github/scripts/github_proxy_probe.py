@@ -45,7 +45,7 @@ def probe(config):
                     return peak, 0, f"git error ({status})"
                 if status == 0:
                     if sample_start is None or peak == baseline:
-                        return peak, peak / (now - started), "clone completed"
+                        return peak, None, "clone completed"
                     return peak, (peak - baseline) / (now - sample_start), "clone completed"
                 if sample_start is None:
                     if peak:
@@ -67,7 +67,8 @@ def probe(config):
 
 def report(route, result):
     size, bps, reason = result
-    print(f"git pack {route}: {size} bytes, {bps / 1e6:.2f} MB/s ({reason})")
+    speed = "speed not measured" if bps is None else f"{bps / 1e6:.2f} MB/s"
+    print(f"git pack {route}: {size} bytes, {speed} ({reason})")
 
 
 def main(export_fetch_url):
@@ -78,16 +79,19 @@ def main(export_fetch_url):
     rewrite = f"url.{proxy_url}/https://github.com/.insteadOf"
     direct = probe([])
     report("GitHub", direct)
-    proxy_probed = direct[1] < MIN_DIRECT_BPS
-    proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else (0, 0, "skipped")
+    direct_bps = direct[1]
+    proxy_probed = direct_bps is not None and direct_bps < MIN_DIRECT_BPS
+    proxy = probe(["-c", f"{rewrite}=https://github.com/"]) if proxy_probed else (0, None, "skipped")
     report("proxy", proxy)
-    use_proxy = proxy_probed and proxy[1] > direct[1]
+    proxy_bps = proxy[1]
+    # A completed but unmeasured proxy is evidence of availability, not of better speed.
+    use_proxy = proxy_probed and (direct_bps == 0 if proxy_bps is None else proxy_bps > direct_bps)
     print(f"use_proxy={str(use_proxy).lower()}")
     with open(os.environ["GITHUB_ENV"], "a") as env:
         print("GH_PROXY_MEASURED=1", file=env)
         print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
-        print(f"GH_PROXY_DIRECT_MBPS={direct[1] / 1e6:.2f}", file=env)
-        print(f"GH_PROXY_PROXY_MBPS={proxy[1] / 1e6:.2f}", file=env)
+        print(f"GH_PROXY_DIRECT_MBPS={(direct_bps or 0) / 1e6:.2f}", file=env)
+        print(f"GH_PROXY_PROXY_MBPS={(proxy_bps or 0) / 1e6:.2f}", file=env)
         if use_proxy:
             print("GIT_CONFIG_COUNT=1", file=env)
             print(f"GIT_CONFIG_KEY_0={rewrite}", file=env)

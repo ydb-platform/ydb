@@ -46,6 +46,39 @@ TOrderedIUs<> GetMapRepartitionKeys(IOperator& input) {
     return {};
 }
 
+const IOperator& SkipMapAndFilter(const IOperator& input) {
+    const IOperator* producer = &input;
+    while (producer->Kind == EOperator::Map || producer->Kind == EOperator::Filter) {
+        producer = producer->GetChild(0).Get();
+    }
+    return *producer;
+}
+
+bool IsColumnScan(const IOperator& input) {
+    const auto& producer = SkipMapAndFilter(input);
+    return producer.Kind == EOperator::Source && CastOperator<TOpRead>(producer).StorageType == NYql::EStorageType::ColumnStorage;
+}
+
+bool HasColumnScanLayout(const TStage& stage, const TStageGraph& graph) {
+    const TStage* current = &stage;
+    while (!current->IsSource()) {
+        const TStage* source = nullptr;
+        for (const auto* edge : graph.IncomingEdges(*current)) {
+            if (const auto* map = dynamic_cast<const TMapConnection*>(&edge->Connection()); map && !map->AlignScanToExistingMap) {
+                if (source || map->RepartitionKeys.Items().empty()) {
+                    return false;
+                }
+                source = &edge->Producer();
+            }
+        }
+        if (!source) {
+            return false;
+        }
+        current = source;
+    }
+    return current->StorageType() == NYql::EStorageType::ColumnStorage;
+}
+
 TIntrusivePtr<TConnection> MakePortConnection(IOperator& port, ui32 outputIndex) {
     if (IsReplicatedRead(port)) {
         return MakeIntrusive<TUnionAllConnection>(outputIndex);
@@ -222,18 +255,29 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             //
             // All other things set UseSpilling = false instead (the default in TShuffleConnection)
 
-            const auto connect = [&](ui32 index, ui32 output, TOrderedIUs<> keys, bool reuse) {
+            bool alignLeftScan = false;
+            bool alignRightScan = false;
+            if (reuseLeft && reuseRight) {
+                const bool leftScan = IsColumnScan(*join->GetLeftInput());
+                const bool rightScan = IsColumnScan(*join->GetRightInput());
+                if (leftScan != rightScan) {
+                    alignLeftScan = leftScan && HasColumnScanLayout(props.GetStage(*join->GetRightInput()), props.StageGraph);
+                    alignRightScan = rightScan && HasColumnScanLayout(props.GetStage(*join->GetLeftInput()), props.StageGraph);
+                }
+            }
+
+            const auto connect = [&](ui32 index, ui32 output, TOrderedIUs<> keys, bool reuse, bool alignScan) {
                 TIntrusivePtr<TConnection> connection;
                 if (reuse) {
-                    connection = MakeIntrusive<TMapConnection>(output, std::move(keys));
+                    connection = MakeIntrusive<TMapConnection>(output, std::move(keys), alignScan);
                 } else {
                     connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
                 }
                 const auto& producer = props.GetStage(*join->GetChild(index));
                 props.BindStageInput(*join, index, props.StageGraph.Connect(producer, newStage, std::move(connection)));
             };
-            connect(0, leftOutput, std::move(leftKeys), reuseLeft);
-            connect(1, rightOutput, std::move(rightKeys), reuseRight);
+            connect(0, leftOutput, std::move(leftKeys), reuseLeft, alignLeftScan);
+            connect(1, rightOutput, std::move(rightKeys), reuseRight, alignRightScan);
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {

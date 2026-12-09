@@ -1,5 +1,6 @@
 #include "max_tasks_graph.h"
 
+#include <util/generic/map.h>
 #include <util/generic/yexception.h>
 #include <util/string/join.h>
 
@@ -158,7 +159,7 @@ void TMaxTasksGraph::DeferPlacementGroups() {
     DeferGroups = true;
 }
 
-void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
+void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowth) {
     if (!DeferGroups) {
         return;
     }
@@ -199,6 +200,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     };
     const size_t stageCount = Drafts.size();
     std::vector<std::optional<TScanLayout>> scans(stageCount);
+    std::vector<std::vector<size_t>> shardOrdinals(stageCount);
     std::vector<bool> columnReads(stageCount);
     std::vector<bool> fixed(stageCount);
     std::vector<std::optional<size_t>> externalCapacity(stageCount);
@@ -263,6 +265,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
 
         auto& layout = scans[stage].emplace();
         layout.Buckets.resize(sharding.ColumnShardsSize());
+        shardOrdinals[stage].resize(sharding.ColumnShardsSize());
         for (const auto& column : sharding.GetHashSharding().GetColumns()) {
             layout.KeyTypes.push_back(meta.TableConstInfo->Columns.at(column).Type.GetTypeId());
         }
@@ -278,9 +281,71 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         THashMap<TNodeId, size_t> nextShard;
         for (const auto& [shard, partition] : meta.PrunedPartitions.at(0)) {
             const auto node = graph.GetMeta().ShardIdToNodeId.at(shard);
-            layout.Buckets.at(bucketByShard.at(shard)) = std::pair{node, nextShard[node]++ % slotsPerNode.at(node)};
+            const auto bucket = bucketByShard.at(shard);
+            const auto ordinal = nextShard[node]++;
+            shardOrdinals[stage][bucket] = ordinal;
+            layout.Buckets[bucket] = std::pair{node, ordinal % slotsPerNode.at(node)};
         }
     }
+
+    const auto tryAlignScan = [&](TStageIdx scan, TStageIdx anchor) {
+        if (!scans[scan] || !scans[anchor]) {
+            return false;
+        }
+        const auto& layout = *scans[scan];
+        const auto& required = *scans[anchor];
+        if (Drafts[scan].Tasks.size() == Drafts[anchor].Tasks.size() && layout == required) {
+            return true;
+        }
+        // A shared scan or an explicit task count cannot be changed to suit one consumer.
+        const auto limit = Drafts[scan].Info->Meta.Tx.Body->GetMaxTasksPerStage();
+        if (!allowScanGrowth || physicalStage(scan).GetTaskCount() || outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
+            transformGroups[transformRoots[scan]].size() != 1 || Drafts[scan].Tasks.size() >= Drafts[anchor].Tasks.size() ||
+            (limit && Drafts[anchor].Tasks.size() > limit) || layout.KeyTypes != required.KeyTypes ||
+            layout.Buckets.size() != required.Buckets.size()) {
+            return false;
+        }
+
+        THashMap<TNodeId, size_t> shardCounts;
+        THashMap<TNodeId, size_t> currentSlots;
+        TMap<TNodeId, size_t> requiredSlots;
+        for (const auto& pin : pins[scan]) {
+            ++currentSlots[*pin];
+        }
+        for (const auto& pin : pins[anchor]) {
+            ++requiredSlots[*pin];
+        }
+        for (size_t bucket = 0; bucket < layout.Buckets.size(); ++bucket) {
+            const auto& from = layout.Buckets[bucket];
+            const auto& to = required.Buckets[bucket];
+            if (from.has_value() != to.has_value()) {
+                return false;
+            }
+            if (from) {
+                const auto node = from->first;
+                if (node != to->first || shardOrdinals[scan][bucket] % requiredSlots.at(node) != to->second) {
+                    return false;
+                }
+                ++shardCounts[node];
+            }
+        }
+        for (const auto& [node, count] : requiredSlots) {
+            if (count < currentSlots[node] || count > shardCounts[node]) {
+                return false;
+            }
+        }
+
+        for (const auto& [node, count] : requiredSlots) {
+            for (size_t i = currentSlots[node]; i < count; ++i) {
+                auto& task = graph.AddTask(*Drafts[scan].Info, TTask::UNKNOWN);
+                Drafts[scan].Tasks.emplace_back(task.Id, node);
+                pins[scan].emplace_back(node);
+            }
+        }
+        std::ranges::sort(pins[scan]);
+        scans[scan] = required;
+        return true;
+    };
 
     struct TTarget {
         size_t Count = 0;
@@ -373,11 +438,50 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         Drafts[stage].Info->Meta.RepartitionedInputs.insert_or_assign(edge.GetInputIndex(), std::move(copy));
     };
 
+    // A speculative scan map can join an existing layout, but must not change its anchor.
+    // Follow only the original map at each stage, including through earlier speculative joins.
+    for (TStageIdx stage = 0; stage < stageCount; ++stage) {
+        for (const auto& edge : physicalStage(stage).GetInputs()) {
+            if (!edge.HasMap() || !edge.GetMap().GetAlignScanToExistingMap()) {
+                continue;
+            }
+            auto anchor = stage;
+            while (!scans[anchor]) {
+                std::optional<TStageIdx> upstream;
+                for (const auto& input : physicalStage(anchor).GetInputs()) {
+                    if (input.HasMap() && !input.GetMap().GetAlignScanToExistingMap()) {
+                        if (upstream) {
+                            upstream.reset();
+                            break;
+                        }
+                        upstream = producer(anchor, input);
+                    }
+                }
+                if (!upstream) {
+                    break;
+                }
+                anchor = *upstream;
+            }
+
+            const auto source = producer(stage, edge);
+            if (scans[anchor] && canResize(stage, Drafts[anchor].Tasks.size()) && tryAlignScan(source, anchor)) {
+                continue;
+            }
+            auto fallback = edge;
+            auto& shuffle = *fallback.MutableHashShuffle();
+            const auto& map = edge.GetMap();
+            *shuffle.MutableKeyColumns() = map.GetRepartitionKeyColumns();
+            *shuffle.MutableColumnShardHashV1()->MutableKeyColumnTypes() = map.GetRepartitionKeyColumnTypes();
+            shuffle.SetUseSpilling(true);
+            Drafts[stage].Info->Meta.RepartitionedInputs.emplace(edge.GetInputIndex(), std::move(fallback));
+        }
+    }
+
     // Resolve downstream consumers first. A shared producer retains the first layout
     // assigned to it, and an incompatible use gets its own shuffle.
     for (TStageIdx stage = stageCount; stage-- > 0;) {
         const auto& inputs = physicalStage(stage).GetInputs();
-        if (targets[stage] || std::ranges::count_if(inputs, [&](const auto& edge) { return edge.HasMap() || isLookupMap(edge); }) < 2) {
+        if (targets[stage] || std::ranges::count_if(inputs, [&](const auto& edge) { return mapInput(stage, edge) || isLookupMap(edge); }) < 2) {
             continue;
         }
 
@@ -457,7 +561,8 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                 if (mapInput(current, edge) || isLookupMap(edge)) {
                     const auto& members = transformGroups[transformRoots[source]];
                     const bool differentScan = target.Count && std::ranges::any_of(members, [&](TStageIdx member) {
-                        return columnReads[member] && (!scans[member] || !target.Anchor || *scans[member] != *scans[*target.Anchor]);
+                        return columnReads[member] && (!target.Anchor ||
+                            (targets[member] ? !compatibleTargets(*targets[member], target) : !tryAlignScan(member, *target.Anchor)));
                     });
                     const bool sharedConflict = std::ranges::any_of(members, [&](TStageIdx member) {
                         return targets[member] && !compatibleTargets(*targets[member], target);

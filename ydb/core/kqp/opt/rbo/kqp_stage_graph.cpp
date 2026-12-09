@@ -40,13 +40,16 @@ TExprNode::TPtr TMapConnection::BuildConnection(TExprNode::TPtr inputStage, TPos
     for (const auto key : RepartitionKeys.Items()) {
         keys.emplace_back(Build<TCoAtom>(ctx, pos).Value(names.Get(key)).Done());
     }
-    return Build<TDqCnMap>(ctx, pos)
+    auto map = Build<TDqCnMap>(ctx, pos)
         .Output()
             .Stage(inputStage)
             .Index().Build(ToString(OutputIndex))
         .Build()
-        .RepartitionKeys().Add(keys).Build()
-        .Done().Ptr();
+        .RepartitionKeys().Add(keys).Build();
+    if (AlignScanToExistingMap) {
+        map.AlignScanToExistingMap().Build("true");
+    }
+    return map.Done().Ptr();
 }
 
 TExprNode::TPtr TUnionAllConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {

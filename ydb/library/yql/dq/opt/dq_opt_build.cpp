@@ -720,13 +720,16 @@ TDqPhyStage RebuildStageInputsAsWide(const TDqPhyStage& stage, TExprContext& ctx
                 for (auto key : keys) {
                     builder.Add<TCoAtom>().Build(ToString(*outputItemType->FindItem(key.Value())));
                 }
-                newInputs.push_back(Build<TDqCnMap>(ctx, conn.Pos())
+                auto newMap = Build<TDqCnMap>(ctx, conn.Pos())
                     .Output<TDqOutput>()
                         .InitFrom(conn.Output())
                         .Stage(newStage)
                     .Build()
-                    .RepartitionKeys(builder.Build().Value())
-                    .Done().Ptr());
+                    .RepartitionKeys(builder.Build().Value());
+                if (const auto align = map.Cast().AlignScanToExistingMap()) {
+                    newMap.AlignScanToExistingMap(align.Cast());
+                }
+                newInputs.push_back(newMap.Done().Ptr());
             } else if (conn.Maybe<TDqCnMerge>()) {
                 auto merge = conn.Maybe<TDqCnMerge>().Cast();
                 auto builder = Build<TDqSortColumnList>(ctx, merge.SortColumns().Pos());

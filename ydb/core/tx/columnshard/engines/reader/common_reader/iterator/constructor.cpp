@@ -10,7 +10,8 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TBlobsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), Step, TaskCustomer);
+    Step.StartStepWait();
+    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), std::move(Step), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 
@@ -42,10 +43,10 @@ bool TBlobsFetcherTask::DoOnError(const TString& storageId, const TBlobRange& ra
 }
 
 TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsReadingAction>>& readActions,
-    std::unique_ptr<TDataSourceLease> sourceLease, const TFetchingScriptCursor& step, const TString& taskCustomer)
+    std::unique_ptr<TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const TString& taskCustomer)
     : TBase(readActions, taskCustomer, "")
     , SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
     , Context(SourceLease->GetSource().GetContext())
     , Guard(Context->GetCommonContext()->GetCounters().GetFetchBlobsGuard())
 {
@@ -53,7 +54,8 @@ TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsRea
 }
 
 void TColumnsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), Cursor, TaskCustomer);
+    Cursor.StartStepWait();
+    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), std::move(Cursor), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 

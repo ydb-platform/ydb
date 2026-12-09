@@ -77,6 +77,75 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->Request->DatabaseName, "/Root/database-path");
     }
 
+    Y_UNIT_TEST(ColumnShardScanStatsAreDeliveredOnce) {
+        using namespace NKikimr;
+        using namespace NKikimr::NKqp;
+        using NScanPrivate::TEvScanExchange;
+
+        NActors::TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipeCache);
+        const auto firstCompute = runtime.AllocateEdgeActor();
+        const auto secondCompute = runtime.AllocateEdgeActor();
+
+        constexpr ui64 firstTablet = 1001001;
+        constexpr ui64 secondTablet = 1001002;
+        NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta meta;
+        meta.MutableTable()->SetTableKind(static_cast<ui32>(ETableKind::Olap));
+        for (const auto tabletId : {firstTablet, secondTablet}) {
+            auto* read = meta.AddReads();
+            read->SetShardId(tabletId);
+            read->AddKeyRanges();
+        }
+
+        auto* actor = CreateKqpScanFetcher(NKikimrKqp::TKqpSnapshot(), {firstCompute, secondCompute}, meta,
+                                           NYql::NDq::TComputeRuntimeSettings(), "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
+                                           MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits());
+        const auto fetcher = runtime.Register(actor);
+        runtime.EnableScheduleForActor(fetcher, true);
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvRegisterFetcher>(firstCompute);
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvRegisterFetcher>(secondCompute);
+        runtime.Send(fetcher, firstCompute, new TEvScanExchange::TEvAckData(1024));
+        runtime.Send(fetcher, secondCompute, new TEvScanExchange::TEvAckData(1024));
+
+        for (size_t i = 0; i < 2; ++i) {
+            const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
+            UNIT_ASSERT(scan);
+            const auto scanActor = runtime.AllocateEdgeActor();
+            const auto tabletId = request->Get()->TabletId;
+            const auto scanId = scan->Record.GetScanId();
+            const auto generation = scan->Record.GetGeneration();
+            runtime.Send(fetcher, scanActor, new TEvKqpCompute::TEvScanInitActor(scanId, scanActor, generation, tabletId, true));
+
+            auto data = std::make_unique<TEvKqpCompute::TEvScanData>(scanId, generation);
+            data->Finished = true;
+            auto* metastep = data->CsScanStats.emplace().AddMetasteps();
+            metastep->SetKind(NColumnShard::FETCH_COLUMNS);
+            auto* step = metastep->AddSteps();
+            step->SetName("FETCHING_COLUMNS");
+            step->MutableReadBytes()->SetSum(tabletId);
+            runtime.Send(fetcher, scanActor, data.release());
+        }
+
+        const auto firstFinished = runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(firstCompute);
+        const auto secondFinished = runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(secondCompute);
+        const auto& stats = firstFinished->Get()->CsScanStats;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 2);
+        UNIT_ASSERT(secondFinished->Get()->CsScanStats.empty());
+        TSet<ui64> tablets;
+        for (const auto& entry : stats) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.Stats.MetastepsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(entry.Stats.GetMetasteps(0).StepsSize(), 1);
+            const auto& step = entry.Stats.GetMetasteps(0).GetSteps(0);
+            UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "FETCHING_COLUMNS");
+            UNIT_ASSERT_VALUES_EQUAL(step.GetReadBytes().GetSum(), entry.TabletId);
+            tablets.insert(entry.TabletId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tablets, (TSet<ui64>{firstTablet, secondTablet}));
+    }
+
     Y_UNIT_TEST_TWIN(ScanDelayedRetry, Managed) {
 
         constexpr ui64 TABLET_ID = 1001001;

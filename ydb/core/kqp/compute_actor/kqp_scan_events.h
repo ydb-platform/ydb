@@ -17,6 +17,10 @@
 namespace NKikimr::NKqp::NScanPrivate {
 
 struct TEvScanExchange {
+    struct TCsScanStats {
+        ui64 TabletId;
+        NColumnShard::TScanStats Stats;
+    };
 
     enum EEvents {
         EvSendData = EventSpaceBegin(TKikimrEvents::ES_KQP_SCAN_EXCHANGE),
@@ -36,7 +40,7 @@ struct TEvScanExchange {
 
     class TEvFetcherFinished: public NActors::TEventLocal<TEvFetcherFinished, EvFetcherFinished> {
     public:
-        std::vector<NColumnShard::TScanStats> CsScanStats;
+        std::vector<TCsScanStats> CsScanStats;
     };
 
     class TEvSendData: public NActors::TEventLocal<TEvSendData, EvSendData> {

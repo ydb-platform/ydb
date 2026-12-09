@@ -123,6 +123,7 @@ IF (KIKIMR_TABLET_BORROW_WITHOUT_META)
 ENDIF()
 
 PEERDIR(
+    contrib/libs/llvm16/lib/Support
     contrib/libs/protobuf
     contrib/libs/zstd
     library/cpp/blockcodecs

@@ -4,6 +4,7 @@ SIZE(MEDIUM)
 
 SRCS(
     memtable_allocation_ut.cpp
+    private_page_cache_ut.cpp
     util_pool_ut.cpp
     util_string_ut.cpp
 )

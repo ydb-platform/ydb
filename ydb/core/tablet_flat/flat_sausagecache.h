@@ -4,7 +4,10 @@
 #include "flat_transaction_pages.h"
 #include "shared_handle.h"
 #include "shared_cache_events.h"
-#include <ydb/core/util/page_map.h>
+#include <llvm/ADT/DenseMap.h>
+
+#include <bit>
+#include <ranges>
 
 namespace NKikimr::NSharedCache {
 class TSharedCachePages;
@@ -55,7 +58,7 @@ public:
 
         TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
             auto it = PageMap.find(offset);
-            return it != PageMap.end() ? it->Get() : nullptr;
+            return it != PageMap.end() ? it->second.Get() : nullptr;
         }
 
         EPage GetPageType(TPageId pageId) const noexcept {
@@ -66,8 +69,10 @@ public:
             return PageCollection->Page(pageId).Size;
         }
 
-        const auto& GetPageMap() const noexcept {
-            return PageMap;
+        auto GetPages() const noexcept {
+            return std::views::transform(PageMap, [](const auto& entry) -> const auto& {
+                return entry.second;
+            });
         }
 
         bool IsStickyPage(TPageId pageId) const noexcept {
@@ -85,23 +90,18 @@ public:
         // Mutable methods can be only called on a construction stage or from a Private Cache
         // Otherwise stat counters would be out of sync
 
+        TSharedPageRef TryGetPage(TPageOffset offset, ui64& sharedBodyBytes);
+        void DropPage(TPageOffset offset, ui64& sharedBodyBytes);
+
         bool AddPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
-            return PageMap.emplace(MakeHolder<TPage>(
-                offset, size, std::move(sharedBody), this)).second;
+            auto page = MakeHolder<TPage>(offset, size, std::move(sharedBody), this);
+            return PageMap.try_emplace(offset, std::move(page)).second;
         }
 
         bool AddStickyPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
             Y_ENSURE(sharedBody.IsUsed());
             AddPage(offset, size, sharedBody);
             return StickyPages.emplace(offset, std::move(sharedBody)).second;
-        }
-
-        bool DropPage(NTable::NPage::TPageOffset offset, ui64 *size = nullptr) {
-            auto it = PageMap.find(offset);
-            if (it == PageMap.end()) return false;
-            if (size) *size = it->Get()->Size;
-            PageMap.erase(it);
-            return true;
         }
 
         void Clear() {
@@ -124,19 +124,31 @@ public:
         TPageCollection(const TPageCollection &pageCollection);
 
     private:
-        struct TPageByOffsetHash {
-            size_t operator()(const THolder<TPage>& page) const { return THash<TPageOffset>()(page->Offset); }
-            size_t operator()(TPageOffset offset) const { return THash<TPageOffset>()(offset); }
+        struct TPageMapKeyInfo {
+            static constexpr TPageOffset getEmptyKey() noexcept {
+                return TPageOffset::Max();
+            }
+
+            static constexpr TPageOffset getTombstoneKey() noexcept {
+                // This tagged encoding is above the ui32 page-index range.
+                return std::bit_cast<TPageOffset>(~ui64{ 1 });
+            }
+
+            static unsigned getHashValue(TPageOffset offset) noexcept {
+                return static_cast<unsigned>(THash<TPageOffset>{}(offset));
+            }
+
+            static bool isEqual(TPageOffset lhs, TPageOffset rhs) noexcept {
+                return lhs == rhs;
+            }
         };
 
-        struct TPageByOffsetEq {
-            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const { return a->Offset == b->Offset; }
-            bool operator()(const THolder<TPage>& a, TPageOffset b) const { return a->Offset == b; }
-            bool operator()(TPageOffset a, const THolder<TPage>& b) const { return a == b->Offset; }
-        };
+        using TPageMap = llvm::DenseMap<TPageOffset, THolder<TPage>, TPageMapKeyInfo>;
+
+        void ErasePage(TPageMap::iterator it, ui64& sharedBodyBytes);
 
         // all pages in PageMap have valid unused shared body
-        THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq> PageMap;
+        TPageMap PageMap;
 
         // storing sticky pages used refs guarantees that they won't be offload from Shared Cache
         THashMap<TPageOffset, TSharedPageRef> StickyPages;

@@ -32,7 +32,7 @@ TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection &pageC
     , CacheMode(pageCollection.CacheMode)
 {
     PageMap.reserve(pageCollection.PageMap.size());
-    for (const auto& page : pageCollection.PageMap) {
+    for (const auto& page : pageCollection.GetPages()) {
         Y_ASSERT(page);
         AddPage(page->Offset, page->Size, page->SharedBody);
     }
@@ -55,7 +55,7 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
     ++Stats.PageCollections;
 
     THashMap<TLogoBlobID, THashSet<TPageOffset>> sharedCacheTouches;
-    for (const auto& page : pageCollection->GetPageMap()) {
+    for (const auto& page : pageCollection->GetPages()) {
         Y_ASSERT(page);
 
         Stats.SharedBodyBytes += page->Size;
@@ -75,7 +75,7 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
 }
 
 void TPrivatePageCache::DropPageCollection(TPageCollection *pageCollection) {
-    for (const auto& page : pageCollection->GetPageMap()) {
+    for (const auto& page : pageCollection->GetPages()) {
         Y_ASSERT(page);
 
         Stats.SharedBodyBytes -= page->Size;
@@ -94,28 +94,46 @@ void TPrivatePageCache::DropPageCollection(TPageCollection *pageCollection) {
     --Stats.PageCollections;
 }
 
-TSharedPageRef TPrivatePageCache::TryGetPage(TPageOffset offset, TPageCollection *pageCollection) {
-    auto page = pageCollection->FindPage(offset);
-    if (!page) {
+TSharedPageRef TPrivatePageCache::TPageCollection::TryGetPage(
+    TPageOffset offset,
+    ui64& sharedBodyBytes)
+{
+    auto it = PageMap.find(offset);
+    if (it == PageMap.end()) {
         return {};
     }
 
-    auto sharedBody = page->SharedBody;
+    auto sharedBody = it->second->SharedBody;
     if (!sharedBody.Use()) {
-        DropPage(offset, pageCollection);
+        ErasePage(it, sharedBodyBytes);
         return {};
     }
 
     return std::move(sharedBody);
 }
 
-void TPrivatePageCache::DropPage(TPageOffset offset, TPageCollection* pageCollection) {
-    ui64 size;
-    if (pageCollection->DropPage(offset, &size)) {
-        Y_ENSURE(!pageCollection->IsStickyPage(offset),
-            "Cannot drop sticky page " << offset << " from collection " << pageCollection->Id);
-        Stats.SharedBodyBytes -= size;
+void TPrivatePageCache::TPageCollection::DropPage(TPageOffset offset, ui64& sharedBodyBytes) {
+    auto it = PageMap.find(offset);
+    if (it != PageMap.end()) {
+        ErasePage(it, sharedBodyBytes);
     }
+}
+
+void TPrivatePageCache::TPageCollection::ErasePage(TPageMap::iterator it, ui64& sharedBodyBytes) {
+    const auto offset = it->first;
+    const auto size = it->second->Size;
+    PageMap.erase(it);
+    Y_ENSURE(
+        !IsStickyPage(offset), "Cannot drop sticky page " << offset << " from collection " << Id);
+    sharedBodyBytes -= size;
+}
+
+TSharedPageRef TPrivatePageCache::TryGetPage(TPageOffset offset, TPageCollection* pageCollection) {
+    return pageCollection->TryGetPage(offset, Stats.SharedBodyBytes);
+}
+
+void TPrivatePageCache::DropPage(TPageOffset offset, TPageCollection* pageCollection) {
+    pageCollection->DropPage(offset, Stats.SharedBodyBytes);
 }
 
 void TPrivatePageCache::AddPage(TPageOffset offset, size_t size, const TSharedPageRef& sharedBody, TPageCollection *pageCollection)

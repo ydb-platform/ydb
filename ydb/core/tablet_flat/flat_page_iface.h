@@ -44,8 +44,13 @@ namespace NPage {
         }
 
         /** Max sentinel — all bits set */
-        static TPageOffset Max() noexcept { return TPageOffset(); }
-        static TPageOffset Min() noexcept { return TPageOffset(ui64(0)); }
+        static constexpr TPageOffset Max() noexcept {
+            return TPageOffset(MaxRaw);
+        }
+
+        static constexpr TPageOffset Min() noexcept {
+            return TPageOffset(ui64(0));
+        }
 
         /** True when this is not the Max sentinel */
         explicit operator bool() const noexcept { return Raw != MaxRaw; }

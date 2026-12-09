@@ -152,7 +152,7 @@ Each row in `InputStream` must contain exactly two fields.
 | Field | Type | Effect |
 | --- | --- | --- |
 | `Text` | `String` | Text the function sends to the model. |
-| `PassThrough` | Any type `T` | Document ID or other metadata that stays in {{ ydb-short-name }} and is returned in the result. |
+| `PassThrough` | Any type `T` | Metadata stored alongside the text embedding. It typically includes a key used to join the embedding results with the source text table. |
 
 | Argument | Default | Effect |
 | --- | --- | --- |

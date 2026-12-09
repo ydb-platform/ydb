@@ -15,6 +15,7 @@ class TManager;
 namespace NKikimr::NColumnShard {
 
 class TColumnShard;
+class TSnapshotOrdering;
 
 struct TBasicTxInfo {
     const NKikimrTxColumnShard::ETransactionKind TxKind;
@@ -461,6 +462,7 @@ public:
 private:
     const TDuration MaxCommitTxDelay = TDuration::Seconds(30);
     TColumnShard& Owner;
+    const TSnapshotOrdering& SnapshotOrdering;
     std::set<TPlanQueueItem> DeadlineQueue;
     std::set<TPlanQueueItem> PlanQueue;
     std::set<TPlanQueueItem> RunningQueue;
@@ -483,8 +485,6 @@ private:
 public:
     TTxController(TColumnShard& owner);
 
-    ui64 GetAllowedStep() const;
-
     bool IsTxCompleting(const ui64 txId) const {
         return CompletingOperators.contains(txId);
     }
@@ -504,11 +504,11 @@ public:
     }
 
     void PingTimeouts(const TMonotonic now) {
-        auto txInfo = GetFirstPlannedTx();
+        auto txInfo = GetNextTxToExecute();
         if (!txInfo) {
             return;
         }
-        GetTxOperator(txInfo->GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
+        GetTxOperator(txInfo->TxId, ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
     }
 
     ui64 GetMemoryUsage() const;
@@ -531,14 +531,13 @@ public:
     bool ExecuteOnCancel(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
-    std::optional<TTxInfo> GetFirstPlannedTx() const;
+    std::optional<TPlanQueueItem> GetNextTxToExecute() const;
     std::optional<TTxInfo> PopFirstPlannedTx();
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     void ProgressOnComplete(const TPlanQueueItem& tx);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<TPlanQueueItem> GetPlannedTx() const;
-    TPlanQueueItem GetFrontTx() const;
+    std::optional<TPlanQueueItem> GetFirstPlannedTx() const;
     std::optional<TTxInfo> GetTxInfo(const ui64 txId, ETxOperatorStatus status) const;
     TTxInfo GetTxInfoVerified(const ui64 txId, ETxOperatorStatus status) const;
     NEvents::TDataEvents::TCoordinatorInfo BuildCoordinatorInfo(const TTxInfo& txInfo) const;

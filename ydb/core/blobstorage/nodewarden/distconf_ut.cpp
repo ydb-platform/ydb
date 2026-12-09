@@ -15,6 +15,7 @@
 
 #include <google/protobuf/text_format.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 
@@ -115,6 +116,64 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(serviceSet.GetPDisks(0).GetPDiskConfig().GetMaxSlots(), 4);
         UNIT_ASSERT_VALUES_EQUAL(serviceSet.VDisksSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(serviceSet.GroupsSize(), 1);
+    }
+
+    Y_UNIT_TEST_TWIN(StaticBlockGroupQuorum, block82) {
+        const TBlobStorageGroupType erasure(block82
+            ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);
+        const ui32 width = erasure.BlobSubgroupSize();
+        NKikimrBlobStorage::TStorageConfig config;
+        config.SetGeneration(1);
+        auto* bsConfig = config.MutableBlobStorageConfig();
+        auto* hostConfig = bsConfig->AddDefineHostConfig();
+        hostConfig->SetHostConfigId(1);
+        auto* drive = hostConfig->AddDrive();
+        drive->SetPath("/dev/disk1");
+        drive->SetType(NKikimrBlobStorage::SSD);
+        for (ui32 id = 1; id <= width + 1; ++id) {
+            auto* node = config.AddAllNodes();
+            node->SetNodeId(id);
+            node->SetHost("node-" + ToString(id));
+            node->MutableLocation()->SetDataCenter("dc-1");
+            node->MutableLocation()->SetRack(ToString(id));
+            auto* host = bsConfig->MutableDefineBox()->AddHost();
+            host->SetHostConfigId(1);
+            host->SetEnforcedNodeId(id);
+        }
+
+        NStorage::TDistributedConfigKeeper keeper(nullptr, config, true);
+        NKikimrBlobStorage::TGroupGeometry geometry;
+        geometry.SetNumFailRealms(1);
+        geometry.SetNumFailDomainsPerFailRealm(width);
+        geometry.SetNumVDisksPerFailDomain(1);
+        keeper.AllocateStaticGroup(&config, 0, 1, erasure, geometry, {},
+            std::make_optional(NKikimrBlobStorage::SSD), {}, {}, 0, nullptr, false, false, false);
+        UNIT_ASSERT_C(!NStorage::ValidateConfig(config), "valid block group rejected");
+
+        const auto& pdisks = config.GetBlobStorageConfig().GetServiceSet().GetPDisks();
+        UNIT_ASSERT_VALUES_EQUAL(pdisks.size(), width);
+        TNodeWardenConfig nodeWardenConfig(nullptr);
+        auto hasQuorum = [&](ui32 failures, bool includeSpare) {
+            return NStorage::HasConfigQuorum(config, [&](auto&& confirm) {
+                for (ui32 i = failures; i < width; ++i) {
+                    const auto& disk = pdisks.Get(i);
+                    confirm(NStorage::TNodeIdentifier(config.GetAllNodes(disk.GetNodeID() - 1)),
+                        disk.GetPath(), disk.GetPDiskGuid());
+                }
+                if (includeSpare) {
+                    for (const auto& node : config.GetAllNodes()) {
+                        if (std::none_of(pdisks.begin(), pdisks.end(),
+                                [&](const auto& disk) { return disk.GetNodeID() == node.GetNodeId(); })) {
+                            confirm(NStorage::TNodeIdentifier(node), "/dev/disk1", std::nullopt);
+                        }
+                    }
+                }
+            }, nodeWardenConfig);
+        };
+        for (ui32 failures = 0; failures <= 3; ++failures) {
+            UNIT_ASSERT_VALUES_EQUAL(hasQuorum(failures, false), failures <= 2);
+        }
+        UNIT_ASSERT(!hasQuorum(3, true));
     }
 
     NKikimrConfig::TDomainsConfig::TStateStorage GenerateSimpleStateStorage(ui32 nodes) {

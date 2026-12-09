@@ -5,6 +5,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/grpc_services/rpc_calls_topic.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/key.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -15,6 +16,11 @@
 #include <ydb/services/lib/actors/type_definitions.h>
 
 #include <util/generic/guid.h>
+<<<<<<< HEAD
+=======
+#include <util/generic/hash.h>
+#include <util/generic/maybe.h>
+>>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -80,6 +86,11 @@ struct TEvPQProxy {
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
+<<<<<<< HEAD
+=======
+        EvReadWindowExhausted,
+        EvDieIfAccountDisabled,
+>>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
         EvEnd,
     };
 
@@ -444,11 +455,26 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
+                NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {})
             : Reason(reason)
+            , ErrorCode(errorCode)
+            , ClustersList(std::move(clustersList))
+        { }
+
+        TString Reason;
+        PersQueue::ErrorCode::ErrorCode ErrorCode;
+        NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
+    };
+
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
             , ErrorCode(errorCode)
         { }
 
+        TString Account;
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
     };

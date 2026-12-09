@@ -420,7 +420,7 @@ void TWriteSessionActor<UseMigrationProtocol>::CheckACL(const TActorContext& ctx
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
         if (UpdateTokenInProgress && UpdateTokenAuthenticated) {
             UpdateTokenInProgress = false;
@@ -731,7 +731,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
         }
         AFL_ENSURE(FirstACLCheck);
         FirstACLCheck = false;
-        DiscoverPartition(ctx);
+        CheckAccountWriteAccess(ctx);
     } else {
         AFL_ENSURE(Request->GetYdbToken());
         Auth = *Request->GetYdbToken();
@@ -745,8 +745,49 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(TEvDescribeTopicsResponse:
     }
 }
 
+<<<<<<< HEAD
 template<bool UseMigrationProtocol>
 void TWriteSessionActor<UseMigrationProtocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
+=======
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", PersQueue::ErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
+        }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+        return;
+    }
+    DiscoverPartition(ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
+>>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
     if (const auto error = GetWriteModeError(InitialPQTabletConfig)) {
         CloseSession(error->Reason, ConvertOldCode(error->Code), ctx);
         return;
@@ -1747,6 +1788,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(typename TEvWrite::TPtr& e
     PrepareRequest(THolder<TEvWrite>(ev->Release()), ctx);
 }
 
+<<<<<<< HEAD
 template<bool UseMigrationProtocol>
 void TWriteSessionActor<UseMigrationProtocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
@@ -1754,6 +1796,67 @@ void TWriteSessionActor<UseMigrationProtocol>::HandlePoison(TEvPQProxy::TEvDieCo
 
 template<bool UseMigrationProtocol>
 void TWriteSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ctx) {
+=======
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
+            && ev->Get()->ClustersList) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(TopicsController.GetLocalCluster());
+            if (writeOverride != overrides.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
+        if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
+            // Wait for the resolved account; the service retries rebalancing on the next poll.
+            if (!FullConverter) {
+                return;
+            }
+            TString account = FullConverter->GetAccount();
+            account.to_lower();
+            if (ev->Get()->ClustersList) {
+                const auto& accounts = ev->Get()->ClustersList->Accounts;
+                const auto it = accounts.find(account);
+                if (it != accounts.end()) {
+                    const auto& overrides = it->second.ClusterClientWriteOverrides;
+                    const auto writeOverride = overrides.find(InitRequest.preferred_cluster());
+                    if (writeOverride != overrides.end() && !writeOverride->second) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
+        CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+    }
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
+>>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
     TString topic_path = [this]() {
         if constexpr (UseMigrationProtocol) {
             return InitRequest.topic();

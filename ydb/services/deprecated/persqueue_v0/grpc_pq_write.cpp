@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <util/generic/queue.h>
+#include <util/generic/vector.h>
 
 using namespace NActors;
 using namespace NKikimrClient;
@@ -96,9 +97,20 @@ ui64 TPQWriteServiceImpl::TSession::GetCookie() const {
 
 void TPQWriteServiceImpl::TSession::DestroyStream(const TString& reason, const NPersQueue::NErrorCode::EErrorCode errorCode) {
     // Send poison pill to the actor(if it is alive)
-    SendEvent(new TEvPQProxy::TEvDieCommand("write-session " + ToString<ui64>(Cookie) + ": " + reason, errorCode));
+    NotifyDieCommand("write-session " + ToString<ui64>(Cookie) + ": " + reason, errorCode);
     // Remove reference to session from "cookie -> session" map.
     Proxy->ReleaseSession(this);
+}
+
+void TPQWriteServiceImpl::TSession::NotifyAccountDisabled(const TString& account) {
+    SendEvent(new TEvPQProxy::TEvDieIfAccountDisabled(
+        account, "account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED));
+}
+
+void TPQWriteServiceImpl::TSession::NotifyDieCommand(const TString& reason, NPersQueue::NErrorCode::EErrorCode errorCode,
+        NPQ::NClusterTracker::TClustersList::TConstPtr clustersList) {
+    SendEvent(new TEvPQProxy::TEvDieCommand(reason, errorCode,
+        std::move(clustersList)));
 }
 
 bool TPQWriteServiceImpl::TSession::IsShuttingDown() const {
@@ -208,29 +220,93 @@ TMaybe<TString> TPQWriteServiceImpl::AvailableLocalCluster() {
 
 
 void TPQWriteServiceImpl::NetClassifierUpdated(NAddressClassifier::TLabeledAddressClassifier::TConstPtr classifier) {
-    auto g(Guard(Lock));
-    if (!DatacenterClassifier) {
-        for (auto it = Sessions.begin(); it != Sessions.end();) {
-            auto jt = it++;
-            jt->second->DestroyStream("datacenter classifier initialized, restart session please", NPersQueue::NErrorCode::INITIALIZING);
+    TVector<TSessionRef> sessions;
+    with_lock (Lock) {
+        if (!DatacenterClassifier) {
+            sessions.reserve(Sessions.size());
+            for (const auto& [cookie, session] : Sessions) {
+                Y_UNUSED(cookie);
+                sessions.push_back(session);
+            }
         }
+        DatacenterClassifier = classifier;
     }
-
-    DatacenterClassifier = classifier;
+    // A pending gRPC request has no actor yet; keep it registered for later updates.
+    for (const auto& session : sessions) {
+        session->NotifyDieCommand("datacenter classifier initialized, restart session please", NPersQueue::NErrorCode::INITIALIZING);
+    }
 }
 
 
 
-void TPQWriteServiceImpl::CheckClusterChange(const TString &localCluster, const bool enabled) {
+void TPQWriteServiceImpl::CheckAccountChange(const TString& account, const bool enabled) {
+    TVector<TSessionRef> sessions;
     with_lock (Lock) {
-        AvailableLocalClusterName = enabled ? localCluster : TString();
+        if (enabled) {
+            NotifiedDisabledAccounts.erase(account);
+            return;
+        }
+        if (!NotifiedDisabledAccounts.insert(account).second) {
+            return;
+        }
+        sessions.reserve(Sessions.size());
+        for (const auto& [cookie, session] : Sessions) {
+            Y_UNUSED(cookie);
+            sessions.push_back(session);
+        }
+    }
+    // CreateActor takes the session lock before the service lock. Notify without
+    // holding the service lock; intrusive references keep the sessions alive.
+    for (const auto& session : sessions) {
+        session->NotifyAccountDisabled(account);
+    }
+}
 
+void TPQWriteServiceImpl::ClustersListUpdated(NPQ::NClusterTracker::TClustersList::TConstPtr list) {
+    TString localCluster;
+    bool enabled = false;
+    for (const auto& cluster : list->Clusters) {
+        if (cluster.IsLocal) {
+            localCluster = cluster.Name;
+            enabled = cluster.IsEnabled;
+            break;
+        }
+    }
+    if (localCluster.empty()) {
+        return;
+    }
+    NPQ::NClusterTracker::TClustersList::TConstPtr clustersListWithWriteOverrides;
+    for (const auto& [accountName, accountClusters] : list->Accounts) {
+        if (!accountClusters.ClusterClientWriteOverrides.empty()) {
+            clustersListWithWriteOverrides = list;
+            break;
+        }
+    }
+    TVector<TSessionRef> sessions;
+    with_lock (Lock) {
+        AvailableLocalClusterName = enabled || clustersListWithWriteOverrides ? localCluster : TString();
         if (!enabled) {
-            for (auto it = Sessions.begin(); it != Sessions.end();) {
-                auto jt = it++;
-                jt->second->DestroyStream("cluster disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED);
+            NotifiedDisabledAccounts.clear();
+            sessions.reserve(Sessions.size());
+            for (const auto& [cookie, session] : Sessions) {
+                Y_UNUSED(cookie);
+                sessions.push_back(session);
             }
         }
+        for (auto it = NotifiedDisabledAccounts.begin(); it != NotifiedDisabledAccounts.end();) {
+            const auto account = list->Accounts.find(*it);
+            if (account != list->Accounts.end()) {
+                const auto writeOverride = account->second.ClusterClientWriteOverrides.find(localCluster);
+                if (writeOverride != account->second.ClusterClientWriteOverrides.end() && !writeOverride->second) {
+                    ++it;
+                    continue;
+                }
+            }
+            NotifiedDisabledAccounts.erase(it++);
+        }
+    }
+    for (const auto& session : sessions) {
+        session->NotifyDieCommand("cluster disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, clustersListWithWriteOverrides);
     }
 }
 

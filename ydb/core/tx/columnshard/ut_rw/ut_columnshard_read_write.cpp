@@ -2349,88 +2349,97 @@ Y_UNIT_TEST_SUITE(EvWrite) {
 Y_UNIT_TEST_SUITE(WritingBuffer) {
     const std::vector<NArrow::NTest::TTestColumn> Schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)),
         NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
-    const std::vector<ui32> ColumnIds = { 1, 2 };
     constexpr ui64 TableId = 1;
+    constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
 
-    std::shared_ptr<arrow::RecordBatch> MakeBatch(const ui64 startKey) {
-        using namespace NArrow;
-        NConstruction::IArrayBuilder::TPtr keyColumn =
-            std::make_shared<NConstruction::TSimpleArrayConstructor<NConstruction::TIntSeqFiller<arrow::UInt64Type>>>("key", startKey);
-        NConstruction::IArrayBuilder::TPtr column = std::make_shared<NConstruction::TSimpleArrayConstructor<NConstruction::TStringPoolFiller>>(
-            "field", NConstruction::TStringPoolFiller(8, 100));
-        return NConstruction::TRecordBatchConstructor({ keyColumn, column }).BuildBatch(128);
+    // Only writes without a lock reach the writing buffer.
+    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        auto& operation = write->AddOperation(
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
+        *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
+        operation.SetIsBulk(isBulk);
+        NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
+        writer.AddDataToPayload(MakeTestBlob(keys, Schema));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, write.release());
     }
 
-    void Setup(TTestBasicRuntime & runtime, const bool bufferNonBulkWrites) {
-        TTester::Setup(runtime);
-        auto& config = runtime.GetAppData().ColumnShardConfig;
-        config.SetWritingBufferDurationMs(100);
-        config.SetOnlyBulkUpsertWritingBuffer(!bufferNonBulkWrites);
-        Y_UNUSED(PrepareTablet(runtime, TableId, Schema));
+    ui32 NoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        SendNoTxWrite(runtime, sender, keys, isBulk);
+        return WaitWriteResult(runtime, TTestTxConfig::TxTablet0);
     }
+
+    class TFlushCounter {
+    public:
+        TTestBasicRuntime Runtime;
+        TActorId Sender;
+        ui32 Flushes = 0;
+
+    private:
+        TTestActorRuntimeBase::TEventObserverHolder Observer;
+        NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller;
+
+    public:
+        TFlushCounter()
+            : Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
+        {
+            TTester::Setup(Runtime);
+            Runtime.GetAppData().ColumnShardConfig.SetWritingBufferDurationMs(100);
+            // The buffer actor is not a tablet actor, so the default filter drops its scheduled flushes.
+            auto previous = Runtime.SetScheduledEventFilter(&TTestActorRuntimeBase::NopFilterFunc);
+            Runtime.SetScheduledEventFilter(
+                [previous](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+                    if (event->GetTypeRewrite() == NOlap::NWritingPortions::TEvFlushBuffer::EventType) {
+                        deadline = runtime.GetTimeProvider()->Now() + delay;
+                        return false;
+                    }
+                    return previous(runtime, event, delay, deadline);
+                });
+            Observer = Runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([this](auto&) {
+                ++Flushes;
+            });
+            Y_UNUSED(PrepareTablet(Runtime, TableId, Schema));
+            Sender = Runtime.AllocateEdgeActor();
+        }
+    };
 
     Y_UNIT_TEST(IdleShardDoesNotFlush) {
-        TTestBasicRuntime runtime;
-        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
-        ui32 flushes = 0;
-        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
-            ++flushes;
-        });
-        Setup(runtime, /*bufferNonBulkWrites=*/false);
-
-        runtime.SimulateSleep(TDuration::Seconds(5));
-        UNIT_ASSERT_VALUES_EQUAL(flushes, 0);
+        TFlushCounter test;
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
     }
 
     Y_UNIT_TEST(ImmediateWritesDoNotScheduleFlush) {
-        TTestBasicRuntime runtime;
-        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
-        ui32 flushes = 0;
-        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
-            ++flushes;
-        });
-        Setup(runtime, /*bufferNonBulkWrites=*/false);
-
-        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
+        TFlushCounter test;
         for (ui64 i = 0; i < 3; ++i) {
-            YDB_LOG_VERIFY(writer.Write(MakeBatch(i * 1000), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+            UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { i * 100, (i + 1) * 100 }, /*isBulk=*/false), Completed);
         }
-        runtime.SimulateSleep(TDuration::Seconds(5));
-        UNIT_ASSERT_VALUES_EQUAL(flushes, 0);
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
     }
 
     Y_UNIT_TEST(BufferedWriteFlushesOnce) {
-        TTestBasicRuntime runtime;
-        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
-        ui32 flushes = 0;
-        auto observer = runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([&](auto&) {
-            ++flushes;
-        });
-        Setup(runtime, /*bufferNonBulkWrites=*/true);
+        TFlushCounter test;
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
 
-        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
-        YDB_LOG_VERIFY(writer.Write(MakeBatch(0), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        UNIT_ASSERT_VALUES_EQUAL(flushes, 1);
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
 
-        runtime.SimulateSleep(TDuration::Seconds(5));
-        UNIT_ASSERT_VALUES_EQUAL(flushes, 1);
-
-        YDB_LOG_VERIFY(writer.Write(MakeBatch(1000), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        UNIT_ASSERT_VALUES_EQUAL(flushes, 2);
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 2);
     }
 
-    Y_UNIT_TEST(WriteAfterAbortedImmediateWrite) {
-        TTestBasicRuntime runtime;
-        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
-        Setup(runtime, /*bufferNonBulkWrites=*/false);
+    Y_UNIT_TEST(BufferedAndImmediateWritesFlushOnce) {
+        TFlushCounter test;
+        SendNoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
+        SendNoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
 
-        {
-            NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 222);
-            YDB_LOG_VERIFY(writer.Write(MakeBatch(0), ColumnIds, 111) == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-            YDB_LOG_VERIFY(writer.Abort() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        }
-        NTxUT::TShardWriter writer(runtime, TTestTxConfig::TxTablet0, TableId, 333);
-        UNIT_ASSERT_VALUES_EQUAL(writer.Write(MakeBatch(1000), ColumnIds, 112), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
     }
 }
 

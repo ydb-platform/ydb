@@ -919,12 +919,20 @@ std::optional<TMirror3dcWriteQuorumChecker> TBlobStorageGroupInfo::GetMirror3dcQ
             || Topology->GetTotalFailRealmsNum() != 3) {
         return std::nullopt;
     }
-    const TMirror3dcGroupState& groupState = GetMirror3dcState();
-    TMirror3dcFailRealmStates realms;
     TOrderNums subgroup;
     Topology->PickSubgroup(blobHash, subgroup);
-    for (ui32 part = 0; part < 3; ++part) {
-        ui32 physicalRealm = Topology->GetVDiskId(subgroup[part]).FailRealm;
+    return GetMirror3dcQuorumChecker({subgroup[0], subgroup[1], subgroup[2]});
+}
+
+std::optional<TMirror3dcWriteQuorumChecker> TBlobStorageGroupInfo::GetMirror3dcQuorumChecker(
+        const std::array<ui32, 3>& primaryOrderNumbers) const {
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3) {
+        return std::nullopt;
+    }
+    const TMirror3dcGroupState& groupState = GetMirror3dcState();
+    TMirror3dcFailRealmStates realms;
+    for (ui32 part = 0; part < realms.size(); ++part) {
+        ui32 physicalRealm = Topology->GetVDiskId(primaryOrderNumbers[part]).FailRealm;
         realms[part] = groupState.FailRealmStates[physicalRealm];
     }
     std::optional<TMirror3dcGroupLayouts> layouts = GetMirror3dcGroupLayouts(groupState.State);

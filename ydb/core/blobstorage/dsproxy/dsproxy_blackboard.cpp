@@ -241,7 +241,11 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
         }
     }
     if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        std::optional<TMirror3dcWriteQuorumChecker> checker = info.GetMirror3dcQuorumChecker(Id.Hash());
+        if (Disks.size() < 3) {
+            return false;
+        }
+        std::optional<TMirror3dcWriteQuorumChecker> checker = info.GetMirror3dcQuorumChecker(
+            {Disks[0].OrderNumber, Disks[1].OrderNumber, Disks[2].OrderNumber});
         return checker && checker->CheckWriteQuorumForLayout(layout);
     }
     return info.GetQuorumChecker().GetBlobState(layout, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL;

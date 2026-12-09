@@ -374,6 +374,8 @@ public:
     bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
     // Maps the current generation's realm roles into this blob's subgroup order.
     std::optional<TMirror3dcWriteQuorumChecker> GetMirror3dcQuorumChecker(ui32 blobHash) const;
+    // The first three disks represent the three realm columns in subgroup order.
+    std::optional<TMirror3dcWriteQuorumChecker> GetMirror3dcQuorumChecker(const std::array<ui32, 3>& primaryOrderNumbers) const;
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }
     TDynamicInfo::EFailRealmState GetFailRealmState(ui32 failRealmIdx) const {

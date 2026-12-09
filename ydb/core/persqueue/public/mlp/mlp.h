@@ -73,6 +73,7 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, EEv::EvRea
         std::unordered_multimap<TString, TString> Attributes;
     };
     std::vector<TMessage> Messages;
+    TDuration WaitDuration; // How long the request waited in the partition for messages to appear
 };
 
 

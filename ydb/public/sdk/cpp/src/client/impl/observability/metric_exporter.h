@@ -22,8 +22,8 @@ class TMetricExporter {
 public:
     enum class EPass {
         Done,     // what the pass took is published or stays marked for the next cycle
-        More,     // the turn budget ran out: the pass continues after the other sources this cycle took;
-                  // a source scheduled after the cycle began waits for the next cycle
+        More,     // the turn budget ran out: the pass continues after the other sources of this cycle,
+                  // including those scheduled during the turn that have had no turn in it yet
         Finished, // a retired source has nothing left: the export thread deletes it
     };
 
@@ -79,6 +79,7 @@ public:
         std::atomic<bool> Retired = false; // written under Exporter->Mutex
         bool Attached = false; // under Exporter->Mutex
         TSource* Next = nullptr; // link in the queue that holds the source
+        std::uint64_t LastCycle = 0; // export thread: the last cycle that gave the source a turn
         TSource* PrevAttached = nullptr; // links in Exporter->Sources, under Exporter->Mutex
         TSource* NextAttached = nullptr;
     };
@@ -132,6 +133,7 @@ private:
     // Export thread only.
     TQueue Ready; // sources of the cycle in progress
     TQueue Carry; // sources that need the next cycle
+    std::uint64_t Cycle = 0;
 
     std::mutex JoinMutex; // serializes Stop() callers around the join
     std::thread Thread;

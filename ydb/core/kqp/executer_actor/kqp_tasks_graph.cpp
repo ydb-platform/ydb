@@ -3812,7 +3812,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
         }
     }
 
-    MaxTasksGraph->ResolveMapInputs(*this, UseKqpTasksGraphV2);
+    MaxTasksGraph->ResolveMapInputs(*this);
     if (UseKqpTasksGraphV2) {
         MaxTasksGraph->EstimateTasksResources();
         MaxTasksGraph->DistributeTasksToNodes(placementParams);

@@ -159,7 +159,7 @@ void TMaxTasksGraph::DeferPlacementGroups() {
     DeferGroups = true;
 }
 
-void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowth) {
+void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     if (!DeferGroups) {
         return;
     }
@@ -300,7 +300,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph, bool allowScanGrowt
         // The draft already contains any scan override. Grow from that count only
         // if the scan is exclusive and the additional slots preserve its layout.
         const auto limit = Drafts[scan].Info->Meta.Tx.Body->GetMaxTasksPerStage();
-        if (!allowScanGrowth || outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
+        if (outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
             transformGroups[transformRoots[scan]].size() != 1 || Drafts[scan].Tasks.size() >= Drafts[anchor].Tasks.size() ||
             (limit && Drafts[anchor].Tasks.size() > limit) || layout.KeyTypes != required.KeyTypes ||
             layout.Buckets.size() != required.Buckets.size()) {

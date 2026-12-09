@@ -3130,6 +3130,8 @@ PRAGMA ydb.OptimizerHints = '
             CompareYson(expectedRows, FormatResultSetYson(result.GetResultSet(0)));
         };
 
+        // The inner join records partitioning on a.id. The semi join reshuffles b.k,
+        // and the final anti join reuses that partitioning.
         check(R"(
             PRAGMA ydb.OptShuffleElimination = 'true';
             PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
@@ -3138,7 +3140,7 @@ PRAGMA ydb.OptimizerHints = '
             WHERE EXISTS (SELECT * FROM `/Root/c` AS c WHERE c.id = b.k AND c.payload != b.payload)
               AND NOT EXISTS (SELECT * FROM `/Root/d` AS d WHERE d.id = b.k AND d.payload != b.payload)
             ORDER BY b.k;
-        )", UseTasksGraphV2 ? 1 : 3, "[[11]]");
+        )", 2, "[[11]]");
 
         // Only the right input is partitioned by its join key. The left outer join still keeps unmatched b rows.
         check(R"(
@@ -3152,7 +3154,7 @@ PRAGMA ydb.OptimizerHints = '
             PRAGMA ydb.OptShuffleElimination = 'true';
             PRAGMA ydb.CostBasedOptimizationLevel = '1';
             SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
-        )", UseTasksGraphV2 ? 0 : 1, "[[10];[11];[12]]");
+        )", 0, "[[10];[11];[12]]");
     }
 
     Y_UNIT_TEST_TWIN(MultipleMapInputsRepartitionColumnScan, EqualTaskCounts) {

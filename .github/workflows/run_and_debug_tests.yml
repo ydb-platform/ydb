@@ -1,56 +1,115 @@
-name: Publish GitHub proxy probe (temporary)
+name: Run and debug tests
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: read
+    inputs:
+      test_targets:
+        description: 'Paths to tests (e.g., "ydb/tests/olap/" or "ydb/tests/olap/, ydb/tests/functional/")'
+        required: false
+        type: string
+        default: 'ydb/tests/olap/'
+      build_preset:
+        description: 'Build preset types (comma-separated: "relwithdebinfo, release-asan" or single: "relwithdebinfo")'
+        required: false
+        type: string
+        default: 'relwithdebinfo, release-asan'
+      branches:
+        description: 'Branches to test (comma-separated: "main, stable-25-3" or JSON array: ["main", "stable-25-3"], empty = use branches_config_path)'
+        required: false
+        type: string
+        default: ''
+      use_branches_config:
+        description: 'If true, use branches from .github/config/stable_tests_branches.json'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
-  publish:
-    if: github.repository == 'ydb-platform/ydb' && github.ref == 'refs/heads/dev/ci-github-proxy-probe-publish'
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    outputs:
+      branches_json: ${{ steps.format-branches.outputs.branches_json }}
+      build_preset_array: ${{ steps.format-build-preset.outputs.build_preset_array }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Publish and verify the immutable object
-        shell: bash
-        env:
-          AWS_BUCKET: ${{ vars.AWS_BUCKET }}
-          AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_KEY_VALUE }}
-          AWS_DEFAULT_REGION: ru-central1
-          # Yandex Object Storage uses the S3-compatible API.
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      - name: Format branches
+        id: format-branches
         run: |
-          set -euo pipefail
-          : "${AWS_BUCKET:?Set AWS_BUCKET}"
-          : "${AWS_ENDPOINT:?Set AWS_ENDPOINT}"
-          : "${AWS_ACCESS_KEY_ID:?Set AWS_KEY_ID}"
-          : "${AWS_SECRET_ACCESS_KEY:?Set AWS_KEY_VALUE}"
-          endpoint="${AWS_ENDPOINT%/}"
-          script=.github/scripts/github_proxy_probe.py
-          python3 -m py_compile "$script"
-          sha=$(sha256sum "$script")
-          sha=${sha%% *}
-          key="ci-tools/github-proxy-probe/${sha}/probe.py"
-          url="${endpoint}/${AWS_BUCKET}/${key}"
-          # On a rerun the conditional upload can fail because the object already exists.
-          if ! aws --endpoint-url "$endpoint" s3api put-object \
-            --bucket "$AWS_BUCKET" --key "$key" --body "$script" \
-            --acl public-read --content-type text/x-python --if-none-match '*'; then
-            echo "Upload did not create an object; checking the public URL"
+          if [ -z "${{ inputs.branches }}" ]; then
+            # Empty - will use branches_config_path or default
+            echo "branches_json=" >> $GITHUB_OUTPUT
+          elif [[ "${{ inputs.branches }}" == \[* ]]; then
+            # Already JSON array
+            echo "branches_json=${{ inputs.branches }}" >> $GITHUB_OUTPUT
+          else
+            # Comma-separated format: "main, stable-25-3" -> ["main", "stable-25-3"]
+            IFS=',' read -ra BRANCHES <<< "${{ inputs.branches }}"
+            JSON_BRANCHES="["
+            FIRST=true
+            for branch in "${BRANCHES[@]}"; do
+              branch=$(echo "$branch" | xargs)  # trim whitespace
+              if [ -n "$branch" ]; then
+                if [ "$FIRST" = true ]; then
+                  FIRST=false
+                else
+                  JSON_BRANCHES+=", "
+                fi
+                JSON_BRANCHES+="\"$branch\""
+              fi
+            done
+            JSON_BRANCHES+="]"
+            echo "branches_json=$JSON_BRANCHES" >> $GITHUB_OUTPUT
+            echo "Converted '${{ inputs.branches }}' to $JSON_BRANCHES"
           fi
-          downloaded=$(mktemp)
-          trap 'rm -f -- "$downloaded"' EXIT
-          curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --retry 2 \
-            --output "$downloaded" "$url"
-          actual=$(sha256sum "$downloaded")
-          if [ "${actual%% *}" != "$sha" ]; then
-            echo "::error::Public probe does not match the published SHA-256"
-            exit 1
+
+      - name: Format build presets
+        id: format-build-preset
+        run: |
+          BUILD_PRESET_INPUT="${{ inputs.build_preset }}"
+          if [ -z "$BUILD_PRESET_INPUT" ]; then
+            BUILD_PRESET_INPUT="relwithdebinfo"
           fi
-          printf 'Published probe: %s\n\nSHA-256: `%s`\n' "$url" "$sha" >> "$GITHUB_STEP_SUMMARY"
+          
+          # Check if already JSON array
+          if [[ "$BUILD_PRESET_INPUT" == \[* ]]; then
+            echo "build_preset_array=$BUILD_PRESET_INPUT" >> $GITHUB_OUTPUT
+          else
+            # Comma-separated format: "relwithdebinfo, release-asan" -> ["relwithdebinfo", "release-asan"]
+            IFS=',' read -ra PRESETS <<< "$BUILD_PRESET_INPUT"
+            JSON_PRESETS="["
+            FIRST=true
+            for preset in "${PRESETS[@]}"; do
+              preset=$(echo "$preset" | xargs)  # trim whitespace
+              if [ -n "$preset" ]; then
+                if [ "$FIRST" = true ]; then
+                  FIRST=false
+                else
+                  JSON_PRESETS+=", "
+                fi
+                JSON_PRESETS+="\"$preset\""
+              fi
+            done
+            JSON_PRESETS+="]"
+            echo "build_preset_array=$JSON_PRESETS" >> $GITHUB_OUTPUT
+            echo "Converted '$BUILD_PRESET_INPUT' to $JSON_PRESETS"
+          fi
+
+  main:
+    name: Run and debug tests
+    needs: prepare
+    uses: ./.github/workflows/run_tests.yml
+    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix:
+        build_preset: ${{ fromJson(needs.prepare.outputs.build_preset_array) }}
+    with:
+      test_targets: ${{ inputs.test_targets }}
+      test_size: small,medium
+      build_preset: ${{ matrix.build_preset }}
+      branches: ${{ needs.prepare.outputs.branches_json || '' }}
+      branches_config_path: ${{ inputs.use_branches_config && '.github/config/stable_tests_branches.json' || '' }}
+
+  collect_combined_summary:
+    needs: main
+    if: always()
+    uses: ./.github/workflows/collect_combined_summary.yml

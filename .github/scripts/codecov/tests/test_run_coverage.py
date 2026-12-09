@@ -1028,7 +1028,7 @@ class CoverageWorkflowContractTest(unittest.TestCase):
         self.assertIn('--secret-file "$BAZEL_REMOTE_PASSWORD_FILE"', ya_step)
         self.assertIn('-- ./ya make "${params[@]}" "${TARGETS[@]}"', ya_step)
         self.assertNotIn("out_dir=", ya_step)
-        self.assertNotIn("--output", ya_step)
+        self.assertNotRegex(ya_step, r"(?:^|\s)--output(?:=|\s|$)")
         self.assertNotIn("continue-on-error:", ya_step)
 
     def test_failure_artifacts_survive_successful_retry_and_have_bounded_retention(self) -> None:

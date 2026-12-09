@@ -23,8 +23,8 @@ on:
         required: false
         type: string
         default: ''
-      build_preset:
-        description: 'Build preset type'
+      build_profile:
+        description: 'Build profile'
         required: true
         type: string
       branches:
@@ -82,16 +82,21 @@ on:
         description: 'additional args for ya make'
         required: false
         default: ''
-      build_preset:
-        description: 'Build preset type (relwithdebinfo, release-asan, release-msan, release-tsan)'
+      build_profile:
+        description: 'Build profile'
         required: true
         type: choice
         options:
-          - relwithdebinfo
-          - release-asan
-          - release-msan
-          - release-tsan
-        default: relwithdebinfo
+          - ci-tests
+          - ci-tests-asan
+          - ci-tests-msan
+          - ci-tests-tsan
+        default: ci-tests
+      build_preset:
+        description: 'Legacy build preset for previously generated Run Extra Tests links'
+        required: false
+        type: string
+        default: ''
       collect_coredumps:
         type: boolean
         default: true
@@ -106,6 +111,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       branch_array: ${{ steps.set-branches.outputs.branch_array }}
+      build_profile: ${{ steps.profile.outputs.build_profile }}
+      legacy_build_preset: ${{ steps.profile.outputs.legacy_build_preset }}
       branch_name_map: ${{ steps.set-branches.outputs.branch_name_map }}
       pr_number_map: ${{ steps.set-branches.outputs.pr_number_map }}
     steps:
@@ -115,6 +122,15 @@ jobs:
           sparse-checkout: |
             .github/config
             .github/scripts/tests
+            .github/actions/resolve_build_profile
+            ydb/ci/build_profiles
+
+      - name: Read profile metadata
+        id: profile
+        uses: ./.github/actions/resolve_build_profile
+        with:
+          build_profile: ${{ !inputs.build_preset && inputs.build_profile || '' }}
+          legacy_preset: ${{ inputs.build_preset || '' }}
 
       - name: Set branches
         id: set-branches
@@ -239,7 +255,8 @@ jobs:
         if: always()
         shell: bash
         env:
-          BUILD_PRESET: ${{ inputs.build_preset }}
+          BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
+          LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
           GITHUB_TOKEN: ${{ github.token }}
           TEST_SIZE: ${{ inputs.test_size }}
           BUILD_TARGET: ${{ inputs.test_targets }}
@@ -261,7 +278,7 @@ jobs:
           {
             echo "### $workflow_name started"
             echo ""
-            echo "- **Build Preset:** \`$BUILD_PRESET\`"
+            echo "- **Build profile:** \`$BUILD_PROFILE\`"
             echo "- **Test Size:** \`$TEST_SIZE\`"
             echo "- **Test Targets:** \`$BUILD_TARGET\`"
             if [ "$COLLECT_COREDUMPS" = "true" ]; then
@@ -274,32 +291,31 @@ jobs:
 
   run_tests:
     needs: prepare
-    name: ${{ matrix.branch }}:${{ inputs.build_preset }}
+    name: ${{ matrix.branch }}:${{ needs.prepare.outputs.legacy_build_preset }}
     timeout-minutes: 1200
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', inputs.build_preset) }}" ]
+    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.prepare.outputs.legacy_build_preset }}" ]
     strategy:
       fail-fast: false
       matrix:
         branch: ${{ fromJson(needs.prepare.outputs.branch_array) }}
     steps:
-      - name: Set variables based on build_preset
-        id: set-vars
+      - name: Set test threads and timeout
         run: |
           TEST_THREADS="${{ inputs.test_threads }}"
-          if [[ "${{ inputs.build_preset }}" == "relwithdebinfo" ]]; then
+          if [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests" ]]; then
             echo "threads_count=$TEST_THREADS" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_preset }}" == "release-asan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-asan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.38; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_preset }}" == "release-msan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-msan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_preset }}" == "release-tsan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-tsan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           else
-            echo "Unknown build_preset value."
+            echo "Unknown build_profile value."
             exit 1
           fi
 
@@ -425,6 +441,14 @@ jobs:
             echo "GIT_CONFIG_VALUE_0="
           } >> "$GITHUB_ENV"
 
+      - name: Load build CI from the workflow revision
+        shell: bash
+        run: |
+          if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+          fi
+          git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions .github/scripts
+
       - name: Setup ydb access
         uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
         with:
@@ -495,7 +519,7 @@ jobs:
         timeout-minutes: ${{ fromJson(env.timeout) }}
         uses: ./.github/actions/build_and_test_ya
         with:
-          build_preset: ${{ inputs.build_preset }}
+          build_profile: ${{ needs.prepare.outputs.build_profile }}
           increment: false
           build_target: ${{ inputs.test_targets }}
           run_tests: true
@@ -506,7 +530,7 @@ jobs:
           custom_branch_name: ${{ steps.determine-branch.outputs.branch_name }}
           put_build_results_to_cache: true
           collect_coredumps: ${{ inputs.collect_coredumps != false }}
-          additional_ya_make_args: -DDEBUGINFO_LINES_ONLY ${{ inputs.additional_ya_make_args }} ${{ steps.create-blacklist.outputs.blacklist_file && format('--test-blacklist-path {0}', steps.create-blacklist.outputs.blacklist_file) || '' }}
+          additional_ya_make_args: ${{ inputs.additional_ya_make_args }} ${{ steps.create-blacklist.outputs.blacklist_file && format('--test-blacklist-path {0}', steps.create-blacklist.outputs.blacklist_file) || '' }}
           pull_number: ${{ steps.determine-branch.outputs.pr_number || inputs.pull_number || '' }}
           secs: ${{ format('{{"AWS_KEY_ID":"{0}","AWS_KEY_VALUE":"{1}","REMOTE_CACHE_USERNAME":"{2}","REMOTE_CACHE_PASSWORD":"{3}","YDBOT_TELEGRAM_BOT_TOKEN":"{4}"}}',
             secrets.AWS_KEY_ID, secrets.AWS_KEY_VALUE, secrets.REMOTE_CACHE_USERNAME, secrets.REMOTE_CACHE_PASSWORD, secrets.YDBOT_TELEGRAM_BOT_TOKEN ) }}

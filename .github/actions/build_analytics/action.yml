@@ -1,9 +1,9 @@
 name: build_analytics
 description: Gather and send build analytics 
 inputs:
-  build_preset:
-    type: string
-    default: ""
+  legacy_build_preset:
+    description: Legacy build preset for artifact paths and analytics
+    required: true
   build_target:
     type: string
     default: ""
@@ -24,13 +24,14 @@ runs:
         s3_key_id: ${{ fromJSON( inputs.secs ).AWS_KEY_ID }}
         s3_key_secret: ${{ fromJSON( inputs.secs ).AWS_KEY_VALUE }}
         folder_prefix: ya-
-        build_preset: ${{ inputs.build_preset }}
+        legacy_build_preset: ${{ inputs.legacy_build_preset }}
 
     - name: Run analytics tools
       shell: bash
+      env:
+        build_preset: ${{ inputs.legacy_build_preset }}
       run: |
         set -ex
-        export build_preset="${{ inputs.build_preset }}" 
         export build_target="${{ inputs.build_target }}" 
         ./ya tool bloat --linker-map ydb/apps/ydbd/ydbd.map.lld --input ydb/apps/ydbd/ydbd --save-html ya_bloat_html --save-json bloat.json
         # disabled until we learn to parse new version of bloat.json

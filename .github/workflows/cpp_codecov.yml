@@ -32,6 +32,7 @@ on:
       - "ydb/public/lib/ydb_cli/**"
       - "ydb/tests/functional/ydb_cli/**"
       - "ydb/library/workload/**"
+      - "ydb/ci/build_profiles/build_profiles.py"
       - ".github/actions/run_clang_codecov/**"
       - ".github/actions/setup_ci_ydb_service_account_key_file_credentials/**"
       - ".github/scripts/codecov/**"
@@ -341,6 +342,7 @@ jobs:
             .github/actions/setup_ci_ydb_service_account_key_file_credentials
             .github/config
             .github/scripts/codecov
+            ydb/ci/build_profiles
           path: _trusted_coverage_ci
           persist-credentials: false
 

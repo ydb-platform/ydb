@@ -4,8 +4,15 @@ inputs:
     type: string
     default: "ydb/"
     description: "limit build and test to specific target"
+  build_profile:
+    description: Named build profile to use for compilation
+    required: false
   build_preset:
-    type: string
+    description: >-
+      Compatibility input for old workflows, including pull_request_target runs
+      that load this action from the PR checkout. Remove after those workflows
+      no longer call this action with build_preset.
+    required: false
   run_tests:
     type: boolean
     default: true
@@ -60,12 +67,23 @@ inputs:
     type: string
     required: false
     description: "Pull request number (for workflow_call events)"
+outputs:
+  legacy_build_preset:
+    description: Legacy build preset of the selected build profile
+    value: ${{ steps.profile.outputs.legacy_build_preset }}
 defaults:
   run:
     shell: bash
 runs:
   using: "composite"
   steps:
+    - name: Resolve GitHub CI profile name
+      id: profile
+      uses: ./.github/actions/resolve_build_profile
+      with:
+        build_profile: ${{ inputs.build_profile }}
+        legacy_preset: ${{ inputs.build_preset }}
+
     - name: Configure runner limits
       shell: bash
       run: |
@@ -115,44 +133,44 @@ runs:
         s3_key_id: ${{ fromJSON( inputs.secs ).AWS_KEY_ID }}
         s3_key_secret: ${{ fromJSON( inputs.secs ).AWS_KEY_VALUE }}
         folder_prefix: ${{ env.folder_prefix }}
-        build_preset: ${{ inputs.build_preset }}
+        legacy_build_preset: ${{ steps.profile.outputs.legacy_build_preset }}
 
     - name: comment-build-start
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       env:
-        BUILD_PRESET: ${{ inputs.build_preset }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         jobs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs"
-        # tricky: we are searching job with name that contains build_preset
-        check_url=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: Bearer ${{github.token}}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$jobs_url" | jq --arg n "$BUILD_PRESET" -r '.jobs[] | select(.name | contains($n)) | .html_url')
+        # Match the job name by its GitHub CI variant.
+        check_url=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: Bearer ${{github.token}}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$jobs_url" | jq --arg n "$LEGACY_BUILD_PRESET" -r '.jobs[] | select(.name | contains($n)) | .html_url')
 
-        platform_name="$(echo "$(uname -s)-$(uname -p)" | tr '[:upper:]' '[:lower:]')-$BUILD_PRESET"
+        platform_name="$(echo "$(uname -s)-$(uname -p)" | tr '[:upper:]' '[:lower:]')-$LEGACY_BUILD_PRESET"
         echo "Pre-commit [check]($check_url) **$platform_name** for $(git rev-parse HEAD) has started." | .github/scripts/tests/comment-pr.py --rewrite
 
         curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
           https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
-          -d '{"state":"pending","description":"The check has been started","context":"build_${{inputs.build_preset}}"}'
+          -d '{"state":"pending","description":"The check has been started","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
 
         if [[ "${{inputs.run_tests}}" == "true" ]]; then
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
-            -d '{"state":"pending","description":"The check has been started","context":"test_${{inputs.build_preset}}"}'
+            -d '{"state":"pending","description":"The check has been started","context":"test_${{steps.profile.outputs.legacy_build_preset}}"}'
         fi
 
     - name: Resolve analytics job name
       shell: bash
       env:
         WORKFLOW_NAME: ${{ github.workflow }}
-        BUILD_PRESET: ${{ inputs.build_preset }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         EVENT_NAME: ${{ github.event_name }}
         GITHUB_NUMERIC_JOB_ID: ${{ job.check_run_id }}
         GITHUB_TOKEN: ${{ github.token }}
         # Env values are not shell-parsed — safe for untrusted PR titles.
         PR_TITLE: ${{ github.event.pull_request.title || '' }}
       run: |
-        ANALYTICS_JOB_NAME=$(python3 .github/scripts/analytics/resolve_ci_job_name.py "$WORKFLOW_NAME" "$BUILD_PRESET" "$EVENT_NAME")
+        ANALYTICS_JOB_NAME=$(python3 .github/scripts/analytics/resolve_ci_job_name.py "$WORKFLOW_NAME" "$LEGACY_BUILD_PRESET" "$EVENT_NAME")
         echo "ANALYTICS_JOB_NAME=$ANALYTICS_JOB_NAME" >> "$GITHUB_ENV"
         echo "PR_NUMBER=${{ github.event.number || inputs.pull_number }}" >> "$GITHUB_ENV"
         # Random delimiter so a hostile title cannot close the GITHUB_ENV block.
@@ -200,7 +218,7 @@ runs:
 
         echo "LAST_BUILD_RESULTS_REPORT=$PUBLIC_DIR/last_report.json" >> $GITHUB_ENV
         echo "SUMMARY_LINKS=$PUBLIC_DIR/summary_links.txt" >> $GITHUB_ENV
-        echo "BUILD_PRESET=${{ inputs.build_preset }}" >> $GITHUB_ENV
+        echo "LEGACY_BUILD_PRESET=${{ steps.profile.outputs.legacy_build_preset }}" >> $GITHUB_ENV
         ANALYTICS_FILE=$TMP_DIR/analytics.jsonl
         export ANALYTICS_FILE
         echo "ANALYTICS_FILE=$ANALYTICS_FILE" >> $GITHUB_ENV
@@ -250,6 +268,8 @@ runs:
       id: build
       shell: bash
       env:
+        BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
+        YDB_BUILD_PROFILE_SNAPSHOT: ${{ steps.profile.outputs.snapshot }}
         # Python and C++ PortManager read VALID_PORT_RANGE when allocating ports
         # for tests and recipes. Keep them away from standard service ports
         # (e.g. PostgreSQL 5432) and the default Linux ephemeral port range
@@ -267,49 +287,7 @@ runs:
         trap 'trap - EXIT; analytics send --conclusion cancelled' TERM INT
         trap 'rc=$?; trap - EXIT; analytics send --rc "$rc"; exit $rc' EXIT
 
-        if [ "${COLLECT_COREDUMPS}" = "true" ]; then
-          # Bounded loop volume so a flaky suite cannot fill the runner root FS.
-          # File pattern (not a pipe): ya recovers via core_pattern and /coredumps/%p.%s.
-          # %e is the crashing thread's comm, which actor pools rename (ydbd.System),
-          # so a name-based pattern does not match the core ya looks up.
-          COREDUMP_SIZE_GB=100
-          COREDUMP_IMG=/var/lib/ydb-ci-coredumps.img
-          COREDUMP_MNT=/coredumps
-
-          if mountpoint -q "$COREDUMP_MNT"; then
-            sudo umount "$COREDUMP_MNT" || true
-          fi
-          sudo rm -f "$COREDUMP_IMG"
-          sudo mkdir -p "$COREDUMP_MNT"
-
-          avail_kb=$(df -Pk "$(dirname "$COREDUMP_IMG")" | awk 'NR==2 {print $4}')
-          need_kb=$((COREDUMP_SIZE_GB * 1024 * 1024))
-          if [ "$avail_kb" -lt "$need_kb" ]; then
-            echo "Not enough space for ${COREDUMP_SIZE_GB}G coredump volume (available ${avail_kb} KiB)"
-            exit 1
-          fi
-
-          if ! sudo fallocate -l "${COREDUMP_SIZE_GB}G" "$COREDUMP_IMG"; then
-            sudo dd if=/dev/zero of="$COREDUMP_IMG" bs=1M count=$((COREDUMP_SIZE_GB * 1024)) status=none
-          fi
-          sudo mkfs.ext4 -q -F "$COREDUMP_IMG"
-          sudo mount -o loop,rw,nosuid,nodev "$COREDUMP_IMG" "$COREDUMP_MNT"
-          sudo chmod 1777 "$COREDUMP_MNT"
-
-          echo "/coredumps/%p.%s" | sudo tee /proc/sys/kernel/core_pattern
-
-          echo "COREDUMP_IMG=$COREDUMP_IMG" >> "$GITHUB_ENV"
-          echo "COREDUMP_MNT=$COREDUMP_MNT" >> "$GITHUB_ENV"
-
-          echo "::group::coredump diagnostics"
-          echo "core_pattern=$(cat /proc/sys/kernel/core_pattern)"
-          echo "coredump_img=$COREDUMP_IMG (${COREDUMP_SIZE_GB}G)"
-          ls -la "$COREDUMP_MNT"
-          df -h "$COREDUMP_MNT" /
-          echo "::endgroup::"
-        else
-          ulimit -c 0
-        fi
+        . "$GITHUB_ACTION_PATH/setup_coredumps.sh"
 
         echo "Artifacts will be uploaded [here](${PUBLIC_DIR_URL}/index.html)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py
 
@@ -335,49 +313,13 @@ runs:
 
         TEST_RETRY_COUNT=${{ inputs.test_retry_count }}
         IS_TEST_RESULT_IGNORED=0
-        DASHBOARD_SANITIZER=""
 
-        case "$BUILD_PRESET" in
-          debug)
-            params+=(--build "debug")
-            ;;
-          relwithdebinfo)
-            params+=(--build "relwithdebinfo")
-            ;;
-          release)
-            params+=(--build "release")
-            ;;
-          release-asan)
-            params+=(
-              --build "release" --sanitize="address"
-            )
-            DASHBOARD_SANITIZER="address"
-            ;;
-          release-tsan)
-            params+=(
-              --build "release" --sanitize="thread"
-            )
-            DASHBOARD_SANITIZER="thread"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          release-msan)
-            params+=(
-              --build "release" --sanitize="memory"
-            )
-            DASHBOARD_SANITIZER="memory"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          *)
-            echo "Invalid preset: $BUILD_PRESET"
-            exit 1
-            ;;
-        esac
+        if [[ "$LEGACY_BUILD_PRESET" == release-tsan || "$LEGACY_BUILD_PRESET" == release-msan ]]; then
+          if [ -z "$TEST_RETRY_COUNT" ]; then
+            TEST_RETRY_COUNT=1
+          fi
+          IS_TEST_RESULT_IGNORED=1
+        fi
 
         echo "IS_TEST_RESULT_IGNORED=$IS_TEST_RESULT_IGNORED" >> $GITHUB_ENV
 
@@ -430,7 +372,11 @@ runs:
         if [ true = ${{ inputs.run_tests }} ]; then
             params+=(-A)
         fi
-        YA_MAKE_COMMAND="./ya make ${params[@]}"
+        mkdir -p "$TMP_DIR/build-profile"
+        python3 "$YDB_BUILD_PROFILE_SNAPSHOT" "$BUILD_PROFILE" --output-dir "$TMP_DIR/build-profile" -- "${params[@]}"
+        DASHBOARD_SANITIZER=$(cat "$TMP_DIR/build-profile/sanitize")
+        YA_MAKE_COMMAND=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' ./ya make "${params[@]}")
+        mapfile -t params < "$TMP_DIR/build-profile/args"
         GRAPH_PATH=$(realpath graph.json)
         CONTEXT_PATH=$(realpath context.json)
         if [ "${{ inputs.increment }}" = "true" ]; then
@@ -439,7 +385,7 @@ runs:
 
           analytics start graph_compare
           set +e
-          ./.github/scripts/graph_compare.py --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path=$GRAPH_PATH --result-context-path=$CONTEXT_PATH $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee $GRAPH_COMPARE_OUTPUT
+          ./.github/scripts/graph_compare.py --build-profile="$BUILD_PROFILE" --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path=$GRAPH_PATH --result-context-path=$CONTEXT_PATH $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee $GRAPH_COMPARE_OUTPUT
           RC=${PIPESTATUS[0]}
           set -e
           analytics end graph_compare --rc "$RC"
@@ -465,16 +411,16 @@ runs:
              fi
           done
           if [ true = ${{ inputs.run_tests }} ]; then
-            YA_MAKE_COMMAND+=" --retest"
+            params+=(--retest)
           fi
-          $YA_MAKE_COMMAND -k --cache-tests \
+          ./ya make "${params[@]}" -k --cache-tests \
             --save-graph-to $GRAPH_PATH --save-context-to $CONTEXT_PATH \
             $YA_MAKE_TARGET
         fi
 
         export CI_YA_ATTEMPT=1
         analytics start prepare_ya_make
-        export MUTED_YA_FILE="$(python3 .github/scripts/tests/mute/mute_helper.py resolve-path --preset "${{ inputs.build_preset }}")"
+        export MUTED_YA_FILE="$(python3 .github/scripts/tests/mute/mute_helper.py resolve-path --preset "${{ steps.profile.outputs.legacy_build_preset }}")"
         echo "Mute list: MUTED_YA_FILE=$MUTED_YA_FILE"
 
         if [ ! -z "${{ fromJSON( inputs.vars ).REMOTE_CACHE_URL || '' }}" ]; then
@@ -742,11 +688,11 @@ runs:
             export GITHUB_HEAD_SHA="$ORIGINAL_HEAD"
 
             analytics start generate_summary
-            GITHUB_TOKEN=${{ github.token }} .github/scripts/tests/generate-summary.py \
+            BUILD_REPRODUCTION_ARGS_FILE="$TMP_DIR/build-profile/reproduction-args" GITHUB_TOKEN=${{ github.token }} .github/scripts/tests/generate-summary.py \
               --summary_links "$SUMMARY_LINKS" \
               --public_dir "$PUBLIC_DIR" \
               --public_dir_url "$PUBLIC_DIR_URL" \
-              --build_preset "$BUILD_PRESET" \
+              --build_preset "$LEGACY_BUILD_PRESET" \
               --branch "$BRANCH_NAME" \
               --status_report_file statusrep.txt \
               --is_retry $IS_RETRY \
@@ -805,7 +751,7 @@ runs:
             --test-results-file "${CURRENT_REPORT}" \
             --run-timestamp "${ATTEMPT_STARTED_AT}" \
             --commit "${ORIGINAL_HEAD}" \
-            --build-type "${BUILD_PRESET}" \
+            --build-type "${LEGACY_BUILD_PRESET}" \
             --pull "${run_name}" \
             --job-name "${ANALYTICS_JOB_NAME}" \
             --job-id "${{ github.run_id }}" \
@@ -861,11 +807,11 @@ runs:
         if [ "${{ steps.build.outputs.status }}" == "failed" ]; then
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"failure","description":"The check has been failed","context":"build_${{inputs.build_preset}}"}'
+            -d '{"state":"failure","description":"The check has been failed","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
         else
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"success","description":"The check has been completed successfully","context":"build_${{inputs.build_preset}}"}'
+            -d '{"state":"success","description":"The check has been completed successfully","context":"build_${{steps.profile.outputs.legacy_build_preset}}"}'
         fi
 
     - name: analyze tests results
@@ -883,7 +829,7 @@ runs:
           fi
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
               https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-              -d '{"state":"'$teststatus'","description":"'"$testmessage"'","context":"test_${{inputs.build_preset}}"}'
+              -d '{"state":"'$teststatus'","description":"'"$testmessage"'","context":"test_${{steps.profile.outputs.legacy_build_preset}}"}'
 
           if [[ $teststatus != "success" ]]; then
             echo "status=failed" >> $GITHUB_OUTPUT
@@ -958,7 +904,7 @@ runs:
       if: always() && steps.prepare_s3cmd.outcome == 'success'
       run: |
         set -x
-        export build_preset="${{ inputs.build_preset }}"
+        export build_preset="${{ steps.profile.outputs.legacy_build_preset }}"
         export commit_git_sha="$ORIGINAL_HEAD"
 
         python3 .github/scripts/send_build_stats.py
@@ -971,7 +917,7 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -x
-        export build_preset="${{ inputs.build_preset }}"
+        export build_preset="${{ steps.profile.outputs.legacy_build_preset }}"
         export branch_to_compare="$BRANCH_NAME"
         export yellow_treshold=102400
         export commit_git_sha="$ORIGINAL_HEAD"
@@ -1001,9 +947,16 @@ runs:
       shell: bash
       if: cancelled() && steps.prepare_s3cmd.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
       env:
-        BUILD_PRESET: ${{ inputs.build_preset }}
+        LEGACY_BUILD_PRESET: ${{ steps.profile.outputs.legacy_build_preset }}
         GITHUB_TOKEN: ${{ github.token }}
       run:  echo "Check cancelled" | .github/scripts/tests/comment-pr.py --color black
+
+    - name: Remove build profile snapshot
+      if: always() && steps.profile.outputs.snapshot != ''
+      shell: bash
+      env:
+        YDB_BUILD_PROFILE_SNAPSHOT: ${{ steps.profile.outputs.snapshot }}
+      run: rm -r -- "$(dirname "$YDB_BUILD_PROFILE_SNAPSHOT")"
 
     - name: cleanup tmp
       if: always() && steps.prepare_s3cmd.outcome == 'success'

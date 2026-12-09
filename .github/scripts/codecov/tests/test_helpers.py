@@ -776,6 +776,8 @@ class WorkflowContractTest(unittest.TestCase):
         triggers = config["true"]
         pr_paths = [p for p in expected_paths if p != "!ydb/apps/ydb/experimental/**"]
         self.assertEqual(triggers["pull_request_target"]["paths"], pr_paths)
+        index = expected_paths.index("ydb/library/workload/**") + 1
+        expected_paths.insert(index, "ydb/ci/build_profiles/build_profiles.py")
         self.assertEqual(triggers["push"]["paths"], expected_paths)
         self.assertEqual(triggers["pull_request_target"]["branches"], ["main"])
         self.assertEqual(triggers["push"]["branches"], ["main"])

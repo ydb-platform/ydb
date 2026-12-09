@@ -355,7 +355,7 @@ class GithubEnvDefaultsTest(unittest.TestCase):
             "BRANCH_NAME",
             "GITHUB_BASE_REF",
             "GITHUB_REF_NAME",
-            "BUILD_PRESET",
+            "LEGACY_BUILD_PRESET",
             "ANALYTICS_JOB_NAME",
             "GITHUB_JOB_NAME",
             "GITHUB_JOB",
@@ -379,7 +379,7 @@ class GithubEnvDefaultsTest(unittest.TestCase):
                     )
                 os.environ["GITHUB_EVENT_PATH"] = path
                 os.environ["ANALYTICS_JOB_NAME"] = "Build and test relwithdebinfo"
-                os.environ["BUILD_PRESET"] = "relwithdebinfo"
+                os.environ["LEGACY_BUILD_PRESET"] = "relwithdebinfo"
                 defaults = github_env_defaults()
             self.assertEqual(defaults["pr_number"], 53660)
             self.assertEqual(defaults["commit"], "abc123def")

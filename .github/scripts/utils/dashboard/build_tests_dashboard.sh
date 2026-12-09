@@ -4,7 +4,7 @@
 # GitHub Actions 21000-char template limit. Best-effort: never fails the job.
 #
 # Expects env: CURRENT_PUBLIC_DIR, CURRENT_REPORT, RESOURCES_JSONL, RETRY, YA_MAKE_OUT_DIR,
-# DASHBOARD_SANITIZER (optional), BUILD_PRESET, RUNNER_NAME, PR_NUMBER,
+# DASHBOARD_SANITIZER (optional), LEGACY_BUILD_PRESET, RUNNER_NAME, PR_NUMBER,
 # PR_TITLE (optional), BRANCH_NAME, ORIGINAL_HEAD, PUBLIC_DIR_URL, GITHUB_REPOSITORY.
 # Optional: GITHUB_TOKEN — used to resolve PR_TITLE when missing.
 
@@ -59,7 +59,7 @@ DASHBOARD_CMD=(
   --out-trace "$TESTS_METRICS_DIR/trace.json"
   --out-stats "$TESTS_METRICS_DIR/stats.json"
   --resources-jsonl "$RESOURCES_JSONL"
-  --build-preset "$BUILD_PRESET"
+  --build-preset "${LEGACY_BUILD_PRESET:-$BUILD_PRESET}"
   --runner "${RUNNER_NAME}"
   --pr "${PR_NUMBER}"
   --branch "${BRANCH_NAME}"

@@ -27,15 +27,24 @@ jobs:
       with:
         ref: ${{ inputs.commit_sha }}
         fetch-depth: 1
+    - name: Load build CI from the workflow revision
+      shell: bash
+      run: |
+        if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+        fi
+        git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions .github/scripts
+
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
         ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
     - name: Build
+      id: build
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: "release"
+        build_profile: release
         build_target: "ydb/tests/library/compatibility/configs/dump ydb/tests/library/compatibility/configs/comparator"
         increment: false
         run_tests: false
@@ -52,10 +61,12 @@ jobs:
         s3_endpoint: ${{ vars.AWS_ENDPOINT }}
         s3_key_id: ${{ secrets.AWS_KEY_ID }}
         s3_key_secret: ${{ secrets.AWS_KEY_VALUE }}
-        build_preset: "release"
+        legacy_build_preset: ${{ steps.build.outputs.legacy_build_preset }}
     
-    - name: Comapare and publish result
+    - name: Compare and publish result
       shell: bash
+      env:
+        LEGACY_BUILD_PRESET: ${{ steps.build.outputs.legacy_build_preset }}
       run: |
         set -xe
         cd ./ydb/tests/library/compatibility/configs
@@ -75,7 +86,7 @@ jobs:
                     exit 1
                 fi
             else
-                s3cmd get s3://ydb-builds/$BRANCH/release/config-meta.json $BRANCH
+                s3cmd get "s3://ydb-builds/$BRANCH/$LEGACY_BUILD_PRESET/config-meta.json" "$BRANCH"
             fi
             if [[ $BRANCH != prestable* ]]; then
                 BRANCH_LIST_NO_PRESTABLE+=($BRANCH)

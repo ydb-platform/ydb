@@ -34,11 +34,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix: 
-        build_preset: ["relwithdebinfo", "release-asan"]
+        build_profile: ["ci-tests", "ci-tests-asan"]
     with:
       test_targets: ydb/tests/compatibility/
       branches: ${{ inputs.pull_request_input && format('pull/{0}', inputs.pull_request_input) || github.ref_name }}
-      build_preset: ${{ matrix.build_preset }}
+      build_profile: ${{ matrix.build_profile }}
       additional_ya_make_args: >-
        ${{inputs.initial_version_ref != '' && format(' -DYDB_COMPAT_INIT_REF={0} ', inputs.initial_version_ref) || ''}}${{
           inputs.inter_version_ref != '' && format(' -DYDB_COMPAT_INTER_REF={0} ', inputs.inter_version_ref) || ''}}${{

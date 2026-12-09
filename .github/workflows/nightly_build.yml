@@ -37,16 +37,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_preset: ["release", "relwithdebinfo", "release-asan"]
+        build:
+          - profile: release
+            legacy_build_preset: release
+            runner: build-preset-release
+            destinations: release relwithdebinfo
+          - profile: ci-tests-asan
+            legacy_build_preset: release-asan
+            runner: build-preset-release-asan
+            destinations: release-asan
         branch: ${{ fromJSON(needs.determine_branches.outputs.branches) }}
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}" ]
-    name: Build and test ${{ matrix.build_preset }} on ${{ matrix.branch }}
+    runs-on: [ self-hosted, auto-provisioned, "${{ matrix.build.runner }}" ]
+    name: Build and test ${{ matrix.build.legacy_build_preset }} on ${{ matrix.branch }}
     steps:
     - name: Checkout
       uses: actions/checkout@v5
       with:
         ref: ${{ matrix.branch }}
         fetch-depth: 2
+    - name: Load build CI from the workflow revision
+      shell: bash
+      run: |
+        if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+        fi
+        git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions .github/scripts
+
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:
@@ -55,12 +71,12 @@ jobs:
     - name: Build and test
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: ${{ matrix.build_preset }}
+        build_profile: ${{ matrix.build.profile }}
         build_target: "ydb/apps/ydbd ydb/tests/library/compatibility/configs/dump"
         increment: false
         run_tests: false
         put_build_results_to_cache: false
-        additional_ya_make_args: "-DDEBUGINFO_LINES_ONLY" # we don't need full symbols in CI checks
+        additional_ya_make_args: ${{ matrix.build.profile == 'release' && '-DDEBUGINFO_LINES_ONLY' || '' }}
         add_vcs_info: true
         custom_branch_name: ${{ matrix.branch }}
         secs: ${{ format('{{"AWS_KEY_ID":"{0}","AWS_KEY_VALUE":"{1}","REMOTE_CACHE_USERNAME":"{2}","REMOTE_CACHE_PASSWORD":"{3}","YDBOT_TELEGRAM_BOT_TOKEN":"{4}"}}',
@@ -77,10 +93,20 @@ jobs:
     
     - name: sync results to s3 and publish links
       shell: bash
+      env:
+        NIGHTLY_BRANCH: ${{ matrix.branch }}
+        NIGHTLY_DESTINATIONS: ${{ matrix.build.destinations }}
       run: |
-        set -x
-        s3cmd sync --follow-symlinks --acl-public --no-progress --stats --no-check-md5 --force "ydb/apps/ydbd/ydbd" "s3://ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/ydbd" -d
-        if [ -e ydb/tests/library/compatibility/configs/dump/config-meta.json ]; then
-          s3cmd sync --follow-symlinks --acl-public --no-progress --stats --check-md5 "ydb/tests/library/compatibility/configs/dump/config-meta.json" "s3://ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/config-meta.json" -d
-          echo 'Config dump uploaded to [storage](${{ vars.AWS_ENDPOINT }}/ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/config-meta.json).' >> $GITHUB_STEP_SUMMARY
-        fi
+        set -ex
+        read -r -a destinations <<< "$NIGHTLY_DESTINATIONS"
+        for destination in "${destinations[@]}"; do
+          prefix="ydb-builds/$NIGHTLY_BRANCH/$destination"
+          s3cmd sync --follow-symlinks --acl-public --no-progress --stats --no-check-md5 --force \
+            ydb/apps/ydbd/ydbd "s3://$prefix/ydbd" -d
+          config_dump=ydb/tests/library/compatibility/configs/dump/config-meta.json
+          if [[ -e "$config_dump" ]]; then
+            s3cmd sync --follow-symlinks --acl-public --no-progress --stats --check-md5 \
+              "$config_dump" "s3://$prefix/config-meta.json" -d
+            echo "Config dump uploaded to [storage](${{ vars.AWS_ENDPOINT }}/$prefix/config-meta.json)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        done

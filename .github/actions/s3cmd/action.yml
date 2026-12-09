@@ -16,9 +16,9 @@ inputs:
   folder_prefix:
     required: false
     description: "folder prefix"
-  build_preset:
+  legacy_build_preset:
     required: false
-    description: "build preset like relwithdebinfo"
+    description: "Legacy build preset, for example relwithdebinfo"
 runs:
   using: "composite"
   steps:
@@ -48,23 +48,23 @@ runs:
 
     - name: export s3 path variables
       shell: bash
-      if: inputs.build_preset
+      if: inputs.legacy_build_preset
+      env:
+        LEGACY_BUILD_PRESET: ${{ inputs.legacy_build_preset }}
       run: |
         folder="${{ runner.arch == 'X64' && 'x86-64' || runner.arch == 'ARM64' && 'arm64' || 'unknown' }}"
         
-        BUILD_PRESET="${{ inputs.build_preset }}"
-        
-        case "$BUILD_PRESET" in
+        case "$LEGACY_BUILD_PRESET" in
           relwithdebinfo)
             ;;
           debug)
             folder+="-debug"
             ;;
           release*)
-            folder+="-${BUILD_PRESET/release-/}"
+            folder+="-${LEGACY_BUILD_PRESET/release-/}"
             ;;
           *)
-            echo "Invalid preset: ${{ inputs.build_preset }}"
+            echo "Invalid GitHub CI name: $LEGACY_BUILD_PRESET"
             exit 1
             ;;
         esac

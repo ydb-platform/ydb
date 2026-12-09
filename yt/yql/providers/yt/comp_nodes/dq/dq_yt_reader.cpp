@@ -11,13 +11,13 @@ using namespace NKikimr::NMiniKQL;
 class TDqYtReadWrapperHttp : public TDqYtReadWrapperBase<TDqYtReadWrapperHttp, TFileInputState> {
 public:
 using TInputType = NYT::TRawTableReaderPtr;
-    TDqYtReadWrapperHttp(const TComputationNodeFactoryContext& ctx, const TString& clusterName,
+    TDqYtReadWrapperHttp(const TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups, TType* itemType, const TVector<TString>& tableNames,
         TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables,
         NKikimr::NMiniKQL::IStatsRegistry* jobStats, size_t inflight, size_t timeout,
         const TVector<ui64>& tableOffsets, const TString& optLLVM)
-            : TDqYtReadWrapperBase<TDqYtReadWrapperHttp, TFileInputState>(ctx, clusterName, token,
+            : TDqYtReadWrapperBase<TDqYtReadWrapperHttp, TFileInputState>(ctx, clusterUrl, token,
                 inputSpec, samplingSpec, inputGroups, itemType, tableNames, std::move(tables),
                 jobStats, inflight, timeout, tableOffsets, optLLVM) {}
 
@@ -29,7 +29,7 @@ using TInputType = NYT::TRawTableReaderPtr;
             createOpts.Token(Token);
         }
 
-        auto client = NYT::CreateClient(ClusterName, createOpts);
+        auto client = NYT::CreateClient(ClusterUrl, createOpts);
         NYT::TTableReaderOptions readerOptions;
         if (!SamplingSpec.IsUndefined()) {
             readerOptions.Config(SamplingSpec);
@@ -70,7 +70,7 @@ using TInputType = NYT::TRawTableReaderPtr;
 IComputationNode* WrapDqYtRead(TCallable& callable, NKikimr::NMiniKQL::IStatsRegistry* jobStats, const TComputationNodeFactoryContext& ctx, bool useBlocks) {
     MKQL_ENSURE(callable.GetInputsCount() == 10, "Expected 10 arguments.");
 
-    TString clusterName(AS_VALUE(TDataLiteral, callable.GetInput(0))->AsValue().AsStringRef());
+    TString clusterUrl(AS_VALUE(TDataLiteral, callable.GetInput(0))->AsValue().AsStringRef());
     TString tokenName(AS_VALUE(TDataLiteral, callable.GetInput(1))->AsValue().AsStringRef());
     TString inputSpec(AS_VALUE(TDataLiteral, callable.GetInput(2))->AsValue().AsStringRef());
     TString samplingSpec(AS_VALUE(TDataLiteral, callable.GetInput(3))->AsValue().AsStringRef());
@@ -110,26 +110,26 @@ IComputationNode* WrapDqYtRead(TCallable& callable, NKikimr::NMiniKQL::IStatsReg
     size_t inflight(AS_VALUE(TDataLiteral, callable.GetInput(6))->AsValue().Get<size_t>());
     if (inflight) {
         if (useBlocks) {
-            return CreateDqYtReadBlockWrapper(ctx, clusterName, token,
+            return CreateDqYtReadBlockWrapper(ctx, clusterUrl, token,
                 NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
                 inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats,
                 inflight, timeout, tableOffsets, optLLVM);
         } else {
-            return new TDqYtReadWrapperRPC(ctx, clusterName, token,
+            return new TDqYtReadWrapperRPC(ctx, clusterUrl, token,
                 NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
                 inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats,
                 inflight, timeout, tableOffsets, optLLVM);
         }
     } else {
         YQL_ENSURE(!useBlocks);
-        return new TDqYtReadWrapperHttp(ctx, clusterName, token,
+        return new TDqYtReadWrapperHttp(ctx, clusterUrl, token,
             NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
             inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats,
             inflight, timeout, tableOffsets, optLLVM);
     }
 #else
     YQL_ENSURE(!useBlocks);
-    return new TDqYtReadWrapperHttp(ctx, clusterName, token,
+    return new TDqYtReadWrapperHttp(ctx, clusterUrl, token,
         NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
         inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats, 0, timeout,
         tableOffsets, optLLVM);

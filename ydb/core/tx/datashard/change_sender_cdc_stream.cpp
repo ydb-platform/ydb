@@ -638,9 +638,6 @@ class TCdcChangeSenderMain
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
         const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
-        const auto partitionIds = shouldUseKeyRangePartitioning
-            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
-            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
         if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
@@ -653,7 +650,9 @@ class TCdcChangeSenderMain
         }
 
         EarliestLayoutRefresh = TMonotonic::Zero();
-        CreateSenders(partitionIds);
+        CreateSenders(shouldUseKeyRangePartitioning
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 

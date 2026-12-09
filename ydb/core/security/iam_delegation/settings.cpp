@@ -8,13 +8,13 @@
 
 namespace NKikimr::NIamDelegation {
 
-TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::TIamConfig& iamConfig) {
+TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig) {
     TIamDelegationSettings settings;
     settings.Config = iamConfig;
     return settings;
 }
 
-TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrConfig::TIamConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
+TIamDelegationSettings TIamDelegationSettings::FromConfig(const NKikimrProto::TIamDelegationConfig& iamConfig, const NKikimrReplication::TReplicationDefaults& replicationDefaults) {
     auto settings = FromConfig(iamConfig);
     ApplyIamServiceControlDefaults(replicationDefaults, settings.Config);
     return settings;
@@ -60,7 +60,7 @@ TString TIamDelegationSettings::ValidateForDelegation() const {
         missing << " ServiceControlEndpoint";
     }
     if (!missing.empty()) {
-        return TStringBuilder() << "Setting up and revoking IAM delegations is not configured, missing IamConfig fields:" << missing;
+        return TStringBuilder() << "Setting up and revoking IAM delegations is not configured, missing IAM delegation settings:" << missing;
     }
     if (!Config.GetEnableSsl() && !CanUsePlaintext(Config.GetServiceControlEndpoint())) {
         return "IAM control-plane TLS is required unless ServiceControlEndpoint is a local Unix socket and the gRPC address proxy is disabled";

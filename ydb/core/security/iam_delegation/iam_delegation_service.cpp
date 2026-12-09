@@ -163,7 +163,7 @@ std::optional<TOperation> ReadOperation(const NYdbGrpc::TGrpcStatus& status, TOp
             && !credentials.Token.empty() && credentials.Token != token;
         throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode),
                 (IsRetryableGrpcStatus(status) || retryWithNewToken) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
-            << "IAM request failed with gRPC status " << status.GRpcStatusCode << ExplainIamFailure(status, method);
+            << method << " failed with gRPC status " << status.GRpcStatusCode << ExplainIamFailure(status, method);
     }
     if (operation.id().empty() || (!operationId.empty() && operation.id() != operationId)) {
         throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM returned a missing or mismatched operation ID; outcome is unknown";
@@ -181,7 +181,7 @@ TDelegationResult CompletedResult(const TOperation& operation, EIamMutation call
         }
         result.Outcome = EDelegationOperationOutcome::Failed;
         throw TIamCallError(MapGrpcStatus(operation.error().code()))
-            << "IAM operation failed with gRPC status " << operation.error().code()
+            << MutationMethod(call) << " operation failed with gRPC status " << operation.error().code()
             << ExplainIamFailure(operation.error(), MutationMethod(call));
     }
     if (!operation.has_response()) {

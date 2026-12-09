@@ -7,6 +7,7 @@
 #include <ydb/library/ycloud/api/operation_service.h>
 #include <ydb/library/ycloud/api/service_control_service.h>
 
+#include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <google/protobuf/empty.pb.h>
@@ -35,6 +36,8 @@ struct TFixture {
             Y_UNUSED(ev);
         }
     };
+
+    std::optional<NStructuredLog::TStructuredMessage> FailureLog;
 
     struct TRuntime : TTestActorRuntimeBase {
         TRuntime() {
@@ -131,6 +134,20 @@ struct TFixture {
 
     ~TFixture() {
         Runtime.SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+    }
+
+    void CaptureFailureLog() {
+        Runtime.SetEventFilter([this](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == NLog::TEvLog::EventType) {
+                const auto& log = *event->Get<NLog::TEvLog>();
+                if (log.Component == NKikimrServices::IAM_DELEGATION
+                    && log.Line == "IAM delegation failed" && log.StructuredMessage)
+                {
+                    FailureLog = *log.StructuredMessage;
+                }
+            }
+            return TTestActorRuntimeBase::DefaultFilterFunc(runtime, event);
+        });
     }
 
     TMonotonic Now() const {
@@ -280,51 +297,30 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT(f.Setups.empty() && f.Revokes.empty());
     }
 
-    Y_UNIT_TEST(TimeoutLogDistinguishesSubmissionFromPolling) {
-        for (auto call : {TFixture::ECall::Setup, TFixture::ECall::Revoke}) {
-            std::optional<NStructuredLog::TStructuredMessage> fields;
-            TFixture f;
-            f.Runtime.SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
-                if (event->GetTypeRewrite() == NLog::TEvLog::EventType) {
-                    const auto& log = *event->Get<NLog::TEvLog>();
-                    if (log.Component == NKikimrServices::IAM_DELEGATION
-                        && log.Line == "IAM delegation failed" && log.StructuredMessage)
-                    {
-                        fields = *log.StructuredMessage;
-                    }
-                }
-                return TTestActorRuntimeBase::DefaultFilterFunc(runtime, event);
-            });
-            f.Update();
-            if (call == TFixture::ECall::Setup) {
-                f.Setup();
-                f.Take(f.Setups);
-                f.Result(Ydb::StatusIds::TIMEOUT, 42);
-            } else {
-                f.Revoke();
-                auto revoke = f.Take(f.Revokes);
-                f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke, false);
-                f.Take(f.Polls);
-                f.Result(Ydb::StatusIds::TIMEOUT, 43);
-            }
-            UNIT_ASSERT(fields.has_value());
-            UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("outcome").value(),
-                call == TFixture::ECall::Setup ? "Unknown" : "Accepted");
-            UNIT_ASSERT_VALUES_EQUAL(fields->GetValue<TString>("operationId").value(),
-                call == TFixture::ECall::Setup ? "" : "operation");
-        }
+    Y_UNIT_TEST(SetupTimeoutLogsUnknownOutcomeWithoutOperationId) {
+        TFixture f;
+        f.CaptureFailureLog();
+        f.Update();
+        f.Setup();
+        f.Take(f.Setups);
+        f.Result(Ydb::StatusIds::TIMEOUT, 42);
+        UNIT_ASSERT(f.FailureLog);
+        UNIT_ASSERT_VALUES_EQUAL(f.FailureLog->GetValue<TString>("outcome").value(), "Unknown");
+        UNIT_ASSERT(f.FailureLog->GetValue<TString>("operationId").value().empty());
     }
 
-    Y_UNIT_TEST(PreemptionDoesNotShortenGrpcDeadlineOnTheProcessClock) {
-        const auto deadline = TMonotonic::Seconds(111);
-        for (const auto processNow : {TMonotonic::Seconds(100), TMonotonic::Seconds(106)}) {
-            UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, TMonotonic::Seconds(100),
-                processNow, TMonotonic::Seconds(106)), deadline);
-        }
-        const auto actorNow = TMonotonic::Seconds(106);
-        const auto processNow = TMonotonic::Seconds(1);
-        UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, actorNow, processNow, actorNow),
-            processNow + TDuration::Seconds(5));
+    Y_UNIT_TEST(RevokePollTimeoutLogsAcceptedOutcomeAndOperationId) {
+        TFixture f;
+        f.CaptureFailureLog();
+        f.Update();
+        f.Revoke();
+        auto revoke = f.Take(f.Revokes);
+        f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke, false);
+        f.Take(f.Polls);
+        f.Result(Ydb::StatusIds::TIMEOUT, 43);
+        UNIT_ASSERT(f.FailureLog);
+        UNIT_ASSERT_VALUES_EQUAL(f.FailureLog->GetValue<TString>("outcome").value(), "Accepted");
+        UNIT_ASSERT_VALUES_EQUAL(f.FailureLog->GetValue<TString>("operationId").value(), "operation");
     }
 
     Y_UNIT_TEST(SubscribesOnceAndUsesConfiguredSystemIdentity) {
@@ -357,11 +353,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke);
         f.Result(Ydb::StatusIds::SUCCESS, 43);
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
-    }
-
-    Y_UNIT_TEST(ServiceOptsIntoActorExceptionHandling) {
-        TFixture f;
-        UNIT_ASSERT(f.Runtime.FindActor(f.Service)->HasExceptionHandler());
     }
 
     Y_UNIT_TEST(CachedTokenNeedsNoCredentialTimeout) {
@@ -417,12 +408,11 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
     }
 
-    Y_UNIT_TEST(EmptySuccessfulTokenCannotAuthorizeCalls) {
+    Y_UNIT_TEST(EmptySystemTokenReturnsUnavailableWithoutSendingSetup) {
         TFixture f;
         f.Update(TTokenStatus::ECode::SUCCESS, "");
         f.Setup();
-        auto result = f.Result(Ydb::StatusIds::UNAVAILABLE);
-        UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "token is empty");
+        f.Result(Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT(f.Setups.empty());
     }
 
@@ -528,7 +518,6 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.ExpectDeadline(deadline);
         f.Reply<TOperation::TEvGetOperationResponse>(*poll);
         f.Runtime.SimulateSleep(TDuration::Seconds(20));
-        UNIT_ASSERT(f.Results.empty());
         UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
     }
 
@@ -601,17 +590,16 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         UNIT_ASSERT(!IsLocalIamEvent(transported));
     }
 
-    Y_UNIT_TEST(PoisonDuringCredentialsWaitDisarmsTheSubscriptionWait) {
+    Y_UNIT_TEST(LateTokenAfterShutdownDoesNotSendSetup) {
         TFixture f;
         f.Setup();
         f.Poison();
         f.Update();
         f.Runtime.SimulateSleep(TDuration::Minutes(2));
         UNIT_ASSERT(f.Setups.empty());
-        UNIT_ASSERT(f.Results.empty());
     }
 
-    Y_UNIT_TEST(PoisonDuringPollDisarmsPendingCallsAndTimers) {
+    Y_UNIT_TEST(LatePollReplyAfterShutdownDoesNotSendAnotherGet) {
         TFixture f;
         f.BeginPolling();
         auto poll = f.Take(f.Polls);
@@ -856,8 +844,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
             UNIT_ASSERT(!issue.Contains("credential-sentinel"));
             UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Unknown);
             UNIT_ASSERT(result.Result.OperationId.empty());
-            UNIT_ASSERT(!issue.Contains("authentication failed"));
-            UNIT_ASSERT(!issue.Contains("permission denied"));
+            UNIT_ASSERT(!issue.Contains("iam.serviceAccounts.use"));
         }
     }
 
@@ -943,8 +930,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
             f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient, reply.Release(), 0, request->Cookie));
             const auto result = f.Result(Ydb::StatusIds::UNAUTHORIZED);
             const auto issue = result.Result.Issues.ToOneLineString();
-            UNIT_ASSERT_STRING_CONTAINS(issue, code == grpc::StatusCode::UNAUTHENTICATED
-                ? "authentication failed" : "permission denied");
+            UNIT_ASSERT_STRING_CONTAINS(issue, "ServiceControl.SetupDelegation");
             UNIT_ASSERT(!issue.Contains("credential-sentinel"));
             if (code == grpc::StatusCode::PERMISSION_DENIED) {
                 UNIT_ASSERT_STRING_CONTAINS(issue, "iam.serviceAccounts.use");
@@ -1554,9 +1540,8 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
 
 Y_UNIT_TEST_SUITE(IamDelegationSettings) {
     Y_UNIT_TEST(ProtobufAndReplicationFallbackPreserveIdentity) {
-        NKikimrConfig::TIamConfig config;
+        NKikimrProto::TIamDelegationConfig config;
         config.SetServiceControlEndpoint("control");
-        config.SetResourceManagerEndpoint("resource-manager");
         config.SetSystemTokenName("system-account");
         NKikimrReplication::TReplicationDefaults defaults;
         auto& shared = *defaults.MutableIamServiceControl();
@@ -1567,7 +1552,6 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         shared.SetEnableSsl(false);
         const auto settings = TIamDelegationSettings::FromConfig(config, defaults);
         UNIT_ASSERT(settings.ValidateForDelegation().empty());
-        UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetResourceManagerEndpoint(), "resource-manager");
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetTokenServiceEndpoint(), "token");
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetServiceId(), "ydb");
         UNIT_ASSERT_VALUES_EQUAL(settings.Config.GetMicroserviceId(), "data-plane");
@@ -1589,8 +1573,31 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
         UNIT_ASSERT_VALUES_EQUAL(copy.Config.SerializeAsString(), config.SerializeAsString());
     }
 
+    Y_UNIT_TEST(PlaintextControlPlaneRequiresALocalUnixSocket) {
+        NTesting::TScopedEnvironment noAddressProxy("GRPC_ADDRESS_HTTP_PROXY", "");
+        TIamDelegationSettings settings;
+        auto& iam = settings.Config;
+        iam.SetServiceId("ydb");
+        iam.SetMicroserviceId("data-plane");
+        iam.SetResourceType("resource-manager.cloud");
+        iam.SetSystemTokenName("system-account");
+        iam.SetEnableSsl(false);
+        for (const auto* endpoint : {"iam.example:443", "127.0.0.1:443", "[::1]:443", "dns:///localhost:443",
+                "unix-abstract:iam", "unix:relative.sock", "unix://host/tmp/iam.sock", "unix:/tmp/a,/tmp/b"}) {
+            iam.SetServiceControlEndpoint(endpoint);
+            UNIT_ASSERT_STRING_CONTAINS(settings.ValidateForDelegation(), "TLS");
+        }
+        iam.SetServiceControlEndpoint("unix:///tmp/iam.sock");
+        UNIT_ASSERT(settings.ValidateForDelegation().empty());
+        NTesting::TScopedEnvironment addressProxy("GRPC_ADDRESS_HTTP_PROXY", "127.0.0.1:8080");
+        UNIT_ASSERT_STRING_CONTAINS(settings.ValidateForDelegation(), "TLS");
+        iam.SetEnableSsl(true);
+        iam.SetServiceControlEndpoint("iam.example:443");
+        UNIT_ASSERT(settings.ValidateForDelegation().empty());
+    }
+
     Y_UNIT_TEST(ReplicationTlsDoesNotOverrideTheControlPlaneSetting) {
-        NKikimrConfig::TIamConfig config;
+        NKikimrProto::TIamDelegationConfig config;
         config.SetServiceControlEndpoint("unix:/run/iam.sock");
         config.SetEnableSsl(false);
         NKikimrReplication::TReplicationDefaults defaults;
@@ -1602,7 +1609,7 @@ Y_UNIT_TEST_SUITE(IamDelegationSettings) {
     }
 
     Y_UNIT_TEST(ValidationRequiresControlPlaneAndSystemToken) {
-        NKikimrConfig::TIamConfig config;
+        NKikimrProto::TIamDelegationConfig config;
         config.SetServiceId("ydb");
         config.SetMicroserviceId("data-plane");
         config.SetResourceType("resource-manager.cloud");

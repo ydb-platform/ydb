@@ -119,7 +119,6 @@ struct TYamlConfigs {
     std::optional<TString> Storage;
     TString MainSource;
     std::optional<TString> StorageSource;
-    TConfigItemInfo::EUpdateKind UpdateKind = TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile;
     bool LoadedFromStore = false;
     bool AllowUnknownFields = false;
 };
@@ -1271,7 +1270,6 @@ public:
                 InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
                 yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
-                yamlConfigs.UpdateKind = TConfigItemInfo::EUpdateKind::ReplaceConfigWithSeedNodes;
                 yamlConfigs.AllowUnknownFields = true;
                 if (yamlConfigs.Storage) {
                     yamlConfigs.StorageSource = "storage YAML config fetched from seed nodes";
@@ -1303,7 +1301,7 @@ public:
         PreFillLabels(CommonAppOptions);
 
         if (CommonAppOptions.IsStaticNode()) {
-            InitStaticNode(yamlConfigs.UpdateKind);
+            InitStaticNode();
         } else {
             InitDynamicNode();
         }
@@ -1354,11 +1352,11 @@ public:
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
-        Option(nullptr, TCfg::TIamConfigFieldTag{});
-        if (AppConfig.HasIamConfig() && !AppConfig.HasReplicationConfig() &&
-            NIamDelegation::ApplyIamServiceControlDefaults(BaseConfig.GetReplicationConfig(), *AppConfig.MutableIamConfig()))
+        if (AppConfig.GetAuthConfig().GetTokenManager().HasIamDelegation() &&
+            !AppConfig.HasReplicationConfig() && BaseConfig.GetReplicationConfig().HasIamServiceControl())
         {
-            ConfigUpdateTracer.AddUpdate(TCfg::kIamConfigFieldNumber, TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig);
+            NIamDelegation::ApplyIamServiceControlDefaults(BaseConfig.GetReplicationConfig(),
+                *AppConfig.MutableAuthConfig()->MutableTokenManager()->MutableIamDelegation());
         }
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
@@ -1530,12 +1528,7 @@ public:
         result->Apply(AppConfig, NodeId, ScopeId, NodeName);
     }
 
-    void ApplyConfigForNode(NKikimrConfig::TAppConfig& appConfig, TConfigItemInfo::EUpdateKind source) {
-        if (appConfig.HasIamConfig() != AppConfig.HasIamConfig() ||
-            (appConfig.HasIamConfig() && !CommonAppOptions.IsStaticNode()))
-        {
-            ConfigUpdateTracer.AddUpdate(NKikimrConfig::TAppConfig::kIamConfigFieldNumber, source);
-        }
+    void ApplyConfigForNode(NKikimrConfig::TAppConfig &appConfig) {
         AppConfig.Swap(&appConfig);
         // Dynamic node config is defined by options and Node Broker response.
         AppConfig.MutableDynamicNodeConfig()->Swap(appConfig.MutableDynamicNodeConfig());
@@ -1582,7 +1575,7 @@ public:
         std::optional<TString> StartupStorageYaml;
     };
 
-    void InitStaticNode(TConfigItemInfo::EUpdateKind yamlSource) {
+    void InitStaticNode() {
         CommonAppOptions.ValidateStaticNodeConfig();
         Labels["node_kind"] = "static";
         Labels["dynamic"] = "false";
@@ -1595,7 +1588,7 @@ public:
 
         NKikimrConfig::TAppConfig appConfig;
         NYamlConfig::ResolveAndParseYamlConfig(AppConfig.GetStartupConfigYaml(), {}, Labels, appConfig);
-        ApplyConfigForNode(appConfig, yamlSource);
+        ApplyConfigForNode(appConfig);
     }
 
     void InitDynamicNode() {
@@ -1813,9 +1806,7 @@ public:
         auto appConfig = GetActualDynConfig(yamlConfig, regularConfig, ConfigUpdateTracer);
         Logger.Out() << "Successfully applied dynamic config from "
             << (yamlConfig.GetYamlConfigEnabled() ? "YAML" : "Console protobuf") << Endl;
-        ApplyConfigForNode(appConfig, yamlConfig.GetYamlConfigEnabled()
-            ? TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleYaml
-            : TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleProto);
+        ApplyConfigForNode(appConfig);
     }
 
     void InitConfigFromSeedNodesDynamic() {
@@ -1854,7 +1845,7 @@ public:
         UpdateConfigUpdateTracer(ConfigUpdateTracer);
 
         Logger.Out() << "Successfully applied dynamic config from seed nodes" << Endl;
-        ApplyConfigForNode(yamlConfig, TConfigItemInfo::EUpdateKind::ReplaceConfigWithSeedNodes);
+        ApplyConfigForNode(yamlConfig);
     }
 
     void ValidateCertPaths() const {

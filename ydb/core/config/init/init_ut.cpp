@@ -7,7 +7,6 @@
 #include <util/stream/output.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
-#include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 using namespace NKikimr;
@@ -136,34 +135,14 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
     args.push_back(configPath);
 }
 
-struct TRegistrationResult : INodeRegistrationResult {
-    NKikimrConfig::TStaticNameserviceConfig Nameservice;
-
-    void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
-        nodeId = 50005;
-        appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
-        appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
-    }
-};
-
-struct TConsoleResult : IConfigurationResult {
-    NKikimrConfig::TAppConfig Config;
-    std::optional<TString> MainYaml;
-
-    const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
-    const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
-    TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
-    bool HasDatabaseYamlConfig() const override { return false; }
-    const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
-};
-
 NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
         NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
-        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo, TConfigClientMock seedNodes = {}) {
+        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
     auto memLogInit = NConfig::MakeNoopMemLogInitializer();
+    auto configClient = NConfig::MakeNoopConfigClient();
     auto logger = NConfig::MakeNoopInitLogger();
 
     NConfig::TInitialConfiguratorDependencies deps{
@@ -173,7 +152,7 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
         *memLogInit,
         nodeBrokerClient,
         dynConfigClient,
-        seedNodes,
+        *configClient,
         env,
         *logger,
     };
@@ -231,206 +210,35 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 
 } // namespace
 
-Y_UNIT_TEST_SUITE(IamStartupConfig) {
-    const TString PositionalConfig = R"(
-        DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
-        ChannelProfileConfig {}
-        IamConfig {
-            ServiceControlEndpoint: "iam.example:4283"
-            SystemTokenName: "system-account"
-        }
-        ReplicationConfig {
-            RetentionPeriodSeconds: 609
-            IamServiceControl {
-                Endpoint: "token.example:443"
-                ServiceId: "ydb"
-                MicroserviceId: "data-plane"
+Y_UNIT_TEST_SUITE(IamDelegationConfig) {
+    Y_UNIT_TEST(PositionalReplicationSuppliesMissingTokenManagerSettings) {
+        auto proto = CreateConfigFile(R"(
+            DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
+            ChannelProfileConfig {}
+            AuthConfig { TokenManager { IamDelegation {
+                ServiceControlEndpoint: "control:443"
+                ServiceId: "explicit-service"
+                SystemTokenName: "system-token"
+            } } }
+            ReplicationConfig { IamServiceControl {
+                Endpoint: "mint:443"
+                ServiceId: "replication-service"
+                MicroserviceId: "replication-microservice"
                 ResourceType: "resource-manager.cloud"
                 EnableSsl: false
-            }
-        }
-    )";
-
-    Y_UNIT_TEST(LoadsIamConfigFromPositionalFile) {
-        auto proto = CreateConfigFile(PositionalConfig);
+            } }
+        )");
         const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceControlEndpoint(), "iam.example:4283");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "system-account");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "ydb");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetResourceType(), "resource-manager.cloud");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetTokenServiceEndpoint(), "token.example:443");
-        UNIT_ASSERT(config.GetIamConfig().GetEnableSsl());
+        const auto& iam = config.GetAuthConfig().GetTokenManager().GetIamDelegation();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceId(), "explicit-service");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetMicroserviceId(), "replication-microservice");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetResourceType(), "resource-manager.cloud");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetTokenServiceEndpoint(), "mint:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceControlEndpoint(), "control:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetSystemTokenName(), "system-token");
+        UNIT_ASSERT(iam.GetEnableSsl());
         UNIT_ASSERT(!config.HasReplicationConfig());
     }
-
-    Y_UNIT_TEST(YamlIamConfigTakesPrecedenceOverPositionalFile) {
-        auto proto = CreateConfigFile(PositionalConfig);
-        auto yaml = CreateConfigFile(R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  domains_config:
-    domain: [{domain_id: 1, name: Root}]
-  iam_config: {system_token_name: yaml-account, service_id: yaml-service}
-)");
-        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "yaml-account");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "yaml-service");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
-        UNIT_ASSERT(!config.GetIamConfig().HasServiceControlEndpoint());
-    }
-
-    Y_UNIT_TEST(YamlReplicationSectionTakesPrecedenceOverPositionalFallback) {
-        auto proto = CreateConfigFile(PositionalConfig);
-        auto yaml = CreateConfigFile(R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  domains_config:
-    domain: [{domain_id: 1, name: Root}]
-  replication_config:
-    iam_service_control: {service_id: yaml-service}
-)");
-        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
-        UNIT_ASSERT(!config.GetIamConfig().HasServiceId());
-        UNIT_ASSERT(!config.GetIamConfig().HasMicroserviceId());
-        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationConfig().GetIamServiceControl().GetServiceId(), "yaml-service");
-        UNIT_ASSERT(!config.GetReplicationConfig().GetIamServiceControl().HasMicroserviceId());
-    }
-
-    Y_UNIT_TEST(TracesPositionalIamDefaultsOnlyWhenInherited) {
-        auto proto = CreateConfigFile(PositionalConfig);
-        for (const bool yamlProvidesServiceId : {true, false}) {
-            auto yaml = CreateConfigFile(TStringBuilder() << R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  domains_config:
-    domain: [{domain_id: 1, name: Root}]
-  iam_config:
-    token_service_endpoint: yaml-token
-    microservice_id: yaml-microservice
-    resource_type: yaml-resource
-)" << (yamlProvidesServiceId ? "    service_id: yaml-service\n" : ""));
-            TNodeBrokerClientMock nodeBroker;
-            TDynConfigClientMock console;
-            TConfigsDispatcherInitInfo dispatcher;
-            const auto config = RunConfigurator({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()},
-                *GetEnvMock(), nodeBroker, console, dispatcher);
-            UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), yamlProvidesServiceId ? "yaml-service" : "ydb");
-            UNIT_ASSERT(!config.GetIamConfig().HasEnableSsl());
-            UNIT_ASSERT(dispatcher.DebugInfo);
-            const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
-            UNIT_ASSERT_C(info && !info->Updates.empty(), "Startup YAML must record the IAM protobuf field number");
-            UNIT_ASSERT(info->Updates.front().Kind == TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile);
-            const bool inherited = AnyOf(info->Updates, [](const auto& update) {
-                return update.Kind == TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig;
-            });
-            UNIT_ASSERT_VALUES_EQUAL(inherited, !yamlProvidesServiceId);
-        }
-    }
-
-    Y_UNIT_TEST(TracesIamConfigIntroducedByAStaticNodeSelector) {
-        auto yaml = CreateConfigFile(R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  domains_config:
-    domain: [{domain_id: 1, name: Root}]
-  channel_profile_config: {}
-selector_config:
-  - description: "IAM for static nodes"
-    selector: {node_kind: static}
-    config:
-      iam_config: {service_id: selector-service}
-)");
-        TNodeBrokerClientMock nodeBroker;
-        TDynConfigClientMock console;
-        TConfigsDispatcherInitInfo dispatcher;
-        const auto config = RunConfigurator({"server", "--node", "1", "--yaml-config", yaml.Name()},
-            *GetEnvMock(), nodeBroker, console, dispatcher);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "selector-service");
-        UNIT_ASSERT(dispatcher.DebugInfo);
-        const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
-        UNIT_ASSERT(info);
-        UNIT_ASSERT_VALUES_EQUAL(info->Updates.size(), 1);
-        UNIT_ASSERT(info->Updates.front().Kind == TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile);
-    }
-
-    Y_UNIT_TEST(TracesDynamicIamReplacementsAndLocalFallback) {
-        struct TSeedResult : IStorageConfigResult {
-            std::optional<TString> MainYaml;
-
-            bool IsSuccess() const override { return true; }
-            bool IsTransportError() const override { return false; }
-            const TString& GetEndpoint() const override { return Default<TString>(); }
-            const TString& GetPrimaryIssueMessage() const override { return Default<TString>(); }
-            const TString& GetIssuesText() const override { return Default<TString>(); }
-            const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
-            const std::optional<TString>& GetStorageYamlConfig() const override { return Default<std::optional<TString>>(); }
-            const TString& GetSourceAddress() const override { return Default<TString>(); }
-            bool IsTransient() const override { return true; }
-        };
-        const auto yamlWithId = [](TStringBuf id) {
-            TString yaml = R"(
-metadata: {kind: MainConfig, cluster: test, version: 1}
-config:
-  domains_config:
-    domain: [{domain_id: 1, name: Root}]
-  channel_profile_config: {}
-)";
-            if (id) {
-                yaml += TStringBuilder() << "  iam_config: {service_id: " << id << "}\n";
-            }
-            return yaml;
-        };
-        using EKind = TConfigItemInfo::EUpdateKind;
-        const auto local = EKind::LoadYamlConfigFromFile;
-        auto seedsFile = CreateConfigFile("[seed:2135]");
-        TNodeBrokerClientMock broker;
-        broker.SavedResult = std::make_shared<TRegistrationResult>();
-        for (auto source : {EKind::ReplaceConfigWithConsoleYaml, EKind::ReplaceConfigWithConsoleProto, EKind::ReplaceConfigWithSeedNodes}) {
-            struct TCase {
-                TStringBuf LocalId;
-                TStringBuf RemoteId;
-                TVector<EKind> History;
-            };
-            for (const TCase& c : {TCase{"", "remote", {source}}, TCase{"local", "remote", {local, source}},
-                    TCase{"local", "", {local, source, local}}, TCase{"", "", {}}}) {
-                auto yaml = CreateConfigFile(yamlWithId(c.LocalId));
-                auto response = std::make_shared<TConsoleResult>();
-                TDynConfigClientMock console;
-                console.SavedResult = response;
-                TConfigClientMock seeds;
-                TVector<TString> args = {"server", "--yaml-config", yaml.Name(), "--node-broker", "seed:2135",
-                    "--ic-port", "19002", "--tenant", "/Root/db"};
-                if (source == EKind::ReplaceConfigWithSeedNodes) {
-                    auto seed = std::make_shared<TSeedResult>();
-                    seed->MainYaml = yamlWithId(c.RemoteId);
-                    seeds.SavedResult = seed;
-                    args.push_back("--seed-nodes");
-                    args.push_back(seedsFile.Name());
-                } else if (source == EKind::ReplaceConfigWithConsoleYaml) {
-                    response->MainYaml = yamlWithId(c.RemoteId);
-                    response->Config.MutableIamConfig()->SetServiceId("ignored-protobuf");
-                } else if (c.RemoteId) {
-                    response->Config.MutableIamConfig()->SetServiceId(TString(c.RemoteId));
-                }
-                TConfigsDispatcherInitInfo dispatcher;
-                const auto config = RunConfigurator(args, *GetEnvMock(), broker, console, dispatcher, seeds);
-                UNIT_ASSERT_VALUES_EQUAL(config.HasIamConfig(), c.LocalId || c.RemoteId);
-                UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), c.RemoteId ? c.RemoteId : c.LocalId);
-                UNIT_ASSERT(dispatcher.DebugInfo);
-                const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
-                TVector<EKind> actual;
-                if (info) {
-                    for (const auto& update : info->Updates) {
-                        actual.push_back(update.Kind);
-                    }
-                }
-                UNIT_ASSERT_C(actual == c.History, "Unexpected IAM startup history for source " << static_cast<int>(source)
-                    << ", local '" << c.LocalId << "', remote '" << c.RemoteId << "'");
-            }
-        }
-    }
-
 }
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
@@ -454,6 +262,27 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
 }
 
 Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
+    struct TRegistrationResult : INodeRegistrationResult {
+        NKikimrConfig::TStaticNameserviceConfig Nameservice;
+
+        void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
+            nodeId = 50005;
+            appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
+            appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
+        }
+    };
+
+    struct TConsoleResult : IConfigurationResult {
+        NKikimrConfig::TAppConfig Config;
+        std::optional<TString> MainYaml;
+
+        const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
+        const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
+        TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
+        bool HasDatabaseYamlConfig() const override { return false; }
+        const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
+    };
+
     Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
         auto registration = std::make_shared<TRegistrationResult>();
         UNIT_ASSERT(ParsePBFromString(R"(

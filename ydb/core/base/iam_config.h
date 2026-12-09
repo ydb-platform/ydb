@@ -1,7 +1,7 @@
 #pragma once
 
-namespace NKikimrConfig {
-    class TIamConfig;
+namespace NKikimrProto {
+    class TIamDelegationConfig;
 }
 
 namespace NKikimrReplication {
@@ -10,7 +10,7 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NIamDelegation {
 
-bool ApplyIamServiceControlDefaults(
-    const NKikimrReplication::TReplicationDefaults& defaults, NKikimrConfig::TIamConfig& config);
+void ApplyIamServiceControlDefaults(
+    const NKikimrReplication::TReplicationDefaults& defaults, NKikimrProto::TIamDelegationConfig& config);
 
 }

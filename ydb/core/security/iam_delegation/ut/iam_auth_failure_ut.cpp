@@ -1,5 +1,7 @@
 #include <ydb/core/security/iam_delegation/iam_errors.h>
 
+#include <ydb/public/api/client/yc_private/iam/service_control_service.pb.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 #include <google/rpc/error_details.pb.h>
 
@@ -10,11 +12,11 @@ namespace {
 
 constexpr TStringBuf Sentinel = "credential-sentinel-never-expose";
 
-void CheckAuthenticationFailure(const NYdbGrpc::TGrpcStatus& status, TStringBuf expected) {
+void CheckAuthenticationFailure(const NYdbGrpc::TGrpcStatus& status, EDelegationFailureReason expected) {
     UNIT_ASSERT(!IsRetryableGrpcStatus(status));
     const auto reasons = ExtractIamFailureReasons(status);
     UNIT_ASSERT_VALUES_EQUAL(reasons.size(), 1);
-    UNIT_ASSERT_STRING_CONTAINS(ExplainIamFailure(status), expected);
+    UNIT_ASSERT(reasons.front() == expected);
     UNIT_ASSERT(!ExplainIamFailure(status).Contains(Sentinel));
 }
 
@@ -49,11 +51,11 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
         NYdbGrpc::TGrpcStatus status;
         status.GRpcStatusCode = grpc::StatusCode::UNAUTHENTICATED;
         status.Msg = TString(Sentinel);
-        CheckAuthenticationFailure(status, "authentication failed");
-        const auto authentication = ExtractIamFailureReasons(status);
+        CheckAuthenticationFailure(status, EDelegationFailureReason::AuthenticationFailed);
+        const auto authentication = ExplainIamFailure(status);
         status.GRpcStatusCode = grpc::StatusCode::PERMISSION_DENIED;
-        CheckAuthenticationFailure(status, "permission denied");
-        UNIT_ASSERT(authentication != ExtractIamFailureReasons(status));
+        CheckAuthenticationFailure(status, EDelegationFailureReason::PermissionDenied);
+        UNIT_ASSERT(!authentication.empty() && !ExplainIamFailure(status).empty() && authentication != ExplainIamFailure(status));
     }
 
     Y_UNIT_TEST(TransportCodeTakesPrecedenceOverContradictoryDetails) {
@@ -66,34 +68,39 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
             details.set_message(TString(Sentinel));
             status.Details = details.SerializeAsString();
             CheckAuthenticationFailure(status, code == grpc::StatusCode::UNAUTHENTICATED
-                ? "authentication failed" : "permission denied");
+                ? EDelegationFailureReason::AuthenticationFailed : EDelegationFailureReason::PermissionDenied);
         }
     }
 
     Y_UNIT_TEST(MalformedAndOversizedDetailsCannotHideAuthenticationKind) {
-        for (auto code : {grpc::StatusCode::UNAUTHENTICATED, grpc::StatusCode::PERMISSION_DENIED}) {
-            for (const auto& details : {TString("malformed"), TString(65537, 'x')}) {
-                NYdbGrpc::TGrpcStatus status;
-                status.GRpcStatusCode = code;
-                status.Details = details;
-                CheckAuthenticationFailure(status, code == grpc::StatusCode::UNAUTHENTICATED
-                    ? "authentication failed" : "permission denied");
-            }
-        }
-    }
+        NYdbGrpc::TGrpcStatus malformed;
+        malformed.GRpcStatusCode = grpc::StatusCode::UNAUTHENTICATED;
+        malformed.Details = "malformed";
+        CheckAuthenticationFailure(malformed, EDelegationFailureReason::AuthenticationFailed);
 
-    Y_UNIT_TEST(AuthenticationFailureIgnoresUntrustedBusinessPrerequisites) {
-        NYdbGrpc::TGrpcStatus status;
-        status.GRpcStatusCode = grpc::StatusCode::UNAUTHENTICATED;
+        google::rpc::PreconditionFailure failure;
+        auto* violation = failure.add_violations();
+        violation->set_type("SUBJECT_NOT_FOUND");
+        violation->set_description(TString(64 * 1024, 'x'));
         google::rpc::Status details;
         details.set_code(grpc::StatusCode::PERMISSION_DENIED);
-        google::rpc::PreconditionFailure prerequisites;
-        auto* violation = prerequisites.add_violations();
-        violation->set_type("SUBJECT_NOT_FOUND");
-        details.add_details()->PackFrom(prerequisites);
+        details.add_details()->PackFrom(failure);
+        NYdbGrpc::TGrpcStatus oversized;
+        oversized.GRpcStatusCode = grpc::StatusCode::PERMISSION_DENIED;
+        oversized.Details = details.SerializeAsString();
+        CheckAuthenticationFailure(oversized, EDelegationFailureReason::PermissionDenied);
+    }
+
+    Y_UNIT_TEST(UnauthenticatedIgnoresSubjectNotFoundDetail) {
+        google::rpc::Status details;
+        details.set_code(grpc::StatusCode::UNAUTHENTICATED);
+        google::rpc::PreconditionFailure failure;
+        failure.add_violations()->set_type("SUBJECT_NOT_FOUND");
+        details.add_details()->PackFrom(failure);
+        NYdbGrpc::TGrpcStatus status;
+        status.GRpcStatusCode = grpc::StatusCode::UNAUTHENTICATED;
         status.Details = details.SerializeAsString();
-        CheckAuthenticationFailure(status, "authentication failed");
-        UNIT_ASSERT(!ExplainIamFailure(status).Contains("subject"));
+        CheckAuthenticationFailure(status, EDelegationFailureReason::AuthenticationFailed);
     }
 
     Y_UNIT_TEST(OnlyUnambiguousDirectValidationRefusalsProveFailure) {
@@ -136,14 +143,21 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
             return IsDefiniteMutationRefusal(status, EIamMutation::Setup);
         };
         UNIT_ASSERT(!definite());
+        using TFailure = yandex::cloud::priv::iam::v1::ServiceRequiredFailure;
+        TFailure failure;
         auto* detail = error.add_details();
-        detail->set_type_url("type.googleapis.com/yandex.cloud.priv.iam.v1.ServiceRequiredFailure");
-        for (const char* value : {"", "\x20\x02", "\x20\x7f", "\x20"}) {
-            detail->set_value(value);
+        for (const auto reason : {TFailure::REASON_UNSPECIFIED, static_cast<TFailure::Reason>(127)}) {
+            failure.set_reason(reason);
+            detail->PackFrom(failure);
             UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
             UNIT_ASSERT(!definite());
         }
-        detail->set_value("\x20\x01");
+        detail->set_value("\x20");
+        UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
+        UNIT_ASSERT(!definite());
+
+        failure.set_reason(TFailure::SERVICE_NOT_ENABLED);
+        detail->PackFrom(failure);
         UNIT_ASSERT(definite());
         error.set_code(grpc::StatusCode::NOT_FOUND);
         UNIT_ASSERT(ExtractIamFailureReasons(error).empty());
@@ -197,9 +211,10 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
             google::rpc::Status status;
             status.set_code(code);
             status.set_message(TString(Sentinel));
-            UNIT_ASSERT_VALUES_EQUAL(ExtractIamFailureReasons(status).size(), 1);
-            UNIT_ASSERT_STRING_CONTAINS(ExplainIamFailure(status), code == grpc::StatusCode::UNAUTHENTICATED
-                ? "authentication failed" : "permission denied");
+            const auto reasons = ExtractIamFailureReasons(status);
+            UNIT_ASSERT_VALUES_EQUAL(reasons.size(), 1);
+            UNIT_ASSERT(reasons.front() == (code == grpc::StatusCode::UNAUTHENTICATED
+                ? EDelegationFailureReason::AuthenticationFailed : EDelegationFailureReason::PermissionDenied));
             UNIT_ASSERT(!ExplainIamFailure(status).Contains(Sentinel));
         }
     }

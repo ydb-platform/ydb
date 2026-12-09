@@ -3753,17 +3753,6 @@ message TUdfStoreConfig {
     optional uint32 WasmCompileWorkerRetentionSeconds = 16 [default = 86400];
 }
 
-message TIamConfig {
-    optional string TokenServiceEndpoint = 1;
-    optional string ServiceControlEndpoint = 2;
-    optional string ServiceId = 3;
-    optional string MicroserviceId = 4;
-    optional string ResourceType = 5;
-    optional bool EnableSsl = 6 [default = true];
-    optional string ResourceManagerEndpoint = 7;
-    optional string SystemTokenName = 9;
-}
-
 // Local path-prefix aliases. Rules are ordered and take effect on node restart.
 message TPathRewriteConfig {
     message TRule {
@@ -3903,8 +3892,6 @@ message TAppConfig {
     optional TLongTxServiceConfig LongTxServiceConfig = 121;
     optional TSmallBlobsQuotaConfig SmallBlobsQuotaConfig = 122;
     optional TPathRewriteConfig ResourcePathPrefixMapping = 124;
-
-    optional TIamConfig IamConfig = 125;
 }
 
 message TYdbVersion {

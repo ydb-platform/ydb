@@ -366,6 +366,15 @@ public:
         }
     }
 
+    void Handle(TEvents::TEvWakeup::TPtr &/*ev*/) {
+        YDB_LOG_INFO("Deadline reached while waiting for EvGetResult",
+            {"marker", "KV325"},
+            {"keyValue", TabletInfo->TabletID},
+            {"sentGets", Batches.size()},
+            {"receivedGetResults", ReceivedGetResults});
+        ReplyErrorAndPassAway(NKikimrKeyValue::Statuses::RSTATUS_TIMEOUT);
+    }
+
     void SendNotify(NKikimrKeyValue::Statuses::ReplyStatus status) {
         IntermediateResult->UpdateStat();
         Send(IntermediateResult->KeyValueActorId, new TEvKeyValue::TEvNotify(
@@ -554,6 +563,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvGetResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             Y_ABORT();
         }

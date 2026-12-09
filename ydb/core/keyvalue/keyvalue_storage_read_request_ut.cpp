@@ -268,14 +268,19 @@ Y_UNIT_TEST_SUITE(KeyValueReadStorage) {
 
 void RunTest(TTestEnv &env, TReadRequestBuilder &builder,
         const std::vector<ui32> &groupIds, NKikimrKeyValue::Statuses::ReplyStatus status = NKikimrKeyValue::Statuses::RSTATUS_OK,
-        const TString &expectedError = {}) {
+        const TString &expectedError = {}, std::optional<TDuration> timeout = {},
+        decltype(TTestActorSystem::FilterFunction) filter = {}) {
     TTestActorSystem runtime(1);
+    runtime.FilterFunction = std::move(filter);
     runtime.Start();
     runtime.SetLogPriority(NKikimrServices::KEYVALUE, NLog::PRI_DEBUG);
     env.BindGroupsToChannel(runtime, groupIds);
 
     TActorId edgeActor = runtime.AllocateEdgeActor(1);
     auto [intermediate, expectedValues] = builder.Build(edgeActor, edgeActor, 1, 1);
+    if (timeout) {
+        intermediate->Deadline = runtime.GetClock() + *timeout;
+    }
 
     runtime.Register(CreateKeyValueStorageReadRequest(std::move(intermediate), env.TabletInfo.release(), 1, &env.State, env.State.GetLifetimeToken()), 1);
 
@@ -412,6 +417,21 @@ Y_UNIT_TEST(ReadErrorWithUncorrectCookie) {
     RunTest(env, builder, groupIds, NKikimrKeyValue::Statuses::RSTATUS_INTERNAL_ERROR);
 }
 
+
+Y_UNIT_TEST(ReadDeadlineTimeout) {
+    TTestEnv env;
+    std::vector<ui32> groupIds = {1, 2, 3};
+
+    TReadRequestBuilder builder("a");
+    TLogoBlobID id(1, 2, 3, 2, 1, 0);
+    builder.AddToEnd("b", id, 0, 1);
+
+    const auto dropEvGet = [](ui32, const std::unique_ptr<IEventHandle>& ev) {
+        return ev->GetTypeRewrite() != TEvBlobStorage::EvGet;
+    };
+
+    RunTest(env, builder, groupIds, NKikimrKeyValue::Statuses::RSTATUS_TIMEOUT, {}, TDuration::Seconds(1), dropEvGet);
+}
 
 Y_UNIT_TEST(ReadNoDataWithoutRefCount) {
     TTestEnv env;

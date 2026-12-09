@@ -2,9 +2,6 @@
 #include "restore_impl.h"
 #include "restore_import_data.h"
 
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
@@ -20,13 +17,20 @@
 #include <ydb/public/lib/ydb_cli/dump/util/log.h>
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/streaming_query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/util.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
+
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/threading/future/core/future.h>
+
+#include <google/protobuf/text_format.h>
 
 #include <util/folder/iterator.h>
 #include <util/generic/deque.h>
@@ -41,8 +45,6 @@
 #include <util/system/hp_timer.h>
 #include <util/system/info.h>
 #include <util/thread/pool.h>
-
-#include <google/protobuf/text_format.h>
 
 namespace NYdb::NDump {
 
@@ -70,10 +72,6 @@ TString ReadFromFile(const TFsPath& fsDirPath, const TLog* log, const NFiles::TF
     const auto fsPath = fsDirPath.Child(fileInfo.FileName);
     LOG_IMPL(log, ELogPriority::TLOG_DEBUG, "Read " << fileInfo.LogObjectType << " from " << fsPath.GetPath().Quote());
     return TFileInput(fsPath).ReadAll();
-}
-
-TString ReadViewQuery(const TFsPath& fsDirPath, const TLog* log) {
-    return ReadFromFile(fsDirPath, log, NFiles::CreateView());
 }
 
 TString ReadAsyncReplicationQuery(const TFsPath& fsDirPath, const TLog* log) {
@@ -344,7 +342,9 @@ TDelayedRestoreCall::TDelayedRestoreCall(
 int TDelayedRestoreCall::GetOrder() const {
     switch (Type) {
         case ESchemeEntryType::View:
-            return std::numeric_limits<int>::max();
+            return 1;
+        case ESchemeEntryType::StreamingQuery:
+            return 2;
         default:
             return 0;
     }
@@ -356,9 +356,10 @@ auto operator<=>(const TDelayedRestoreCall& lhs, const TDelayedRestoreCall& rhs)
 
 TRestoreResult TDelayedRestoreManager::Restore(const TDelayedRestoreCall& call) {
     switch (call.Type) {
+        case ESchemeEntryType::StreamingQuery:
         case ESchemeEntryType::View: {
             const auto& [dbRestoreRoot, dbPathRelativeToRestoreRoot] = std::get<TDelayedRestoreCall::TTwoComponentPath>(call.DbPath);
-            return Client->RestoreView(call.FsPath, dbRestoreRoot, dbPathRelativeToRestoreRoot, call.Settings);
+            return Client->RestoreQuery(call.Type, call.FsPath, dbRestoreRoot, dbPathRelativeToRestoreRoot, call.Settings);
         }
         case ESchemeEntryType::ExternalTable: {
             const auto& [dbRestoreRoot, dbPathRelativeToRestoreRoot] = std::get<TDelayedRestoreCall::TTwoComponentPath>(call.DbPath);
@@ -415,6 +416,14 @@ TRestoreResult TDelayedRestoreManager::RestoreDelayed() {
     std::sort(Calls.begin(), Calls.end());
     TVector<TDelayedRestoreCall> callsToRetry;
     for (const auto& call : Calls) {
+        if (call.Type == ESchemeEntryType::StreamingQuery && !callsToRetry.empty()) {
+            if (auto result = RestoreWithRetries(std::move(callsToRetry)); !result.IsSuccess()) {
+                return result;
+            }
+
+            callsToRetry.clear();
+        }
+
         auto result = Restore(call);
         if (!result.IsSuccess()) {
             if (!ShouldRetry(result, call.Type)) {
@@ -460,13 +469,11 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     // Restore queries and directory listings must use the same absolute paths.
     TString dbRestorePath = dbPath;
     if (!dbRestorePath.StartsWith('/')) {
-        TString databasePath(DriverConfig.GetDatabase());
-        if (!databasePath.StartsWith('/')) {
-            if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
-                return result;
-            }
-            databasePath = Join('/', ClusterRootPath, databasePath);
+        TString databasePath;
+        if (auto result = GetRestoreDatabase(/* restoreRoot */ {}, databasePath); !result.IsSuccess()) {
+            return result;
         }
+
         dbRestorePath = Join('/', databasePath, dbRestorePath);
     }
 
@@ -564,6 +571,25 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     }
 
     return restoreResult;
+}
+
+TRestoreResult TRestoreClient::GetRestoreDatabase(const TString& restoreRoot, TString& database) {
+    database = DriverConfig.GetDatabase();
+    if (restoreRoot && restoreRoot != database && IsDatabase(SchemeClient, restoreRoot)) {
+        database = restoreRoot;
+    } else if (!database.StartsWith('/')) {
+        if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+            return result;
+        }
+
+        database = Join('/', ClusterRootPath, database);
+    }
+
+    if (database != "/") {
+        database = NormalizePath(database);
+    }
+
+    return Result<TRestoreResult>();
 }
 
 TRestoreResult TRestoreClient::FindClusterRootPath() {
@@ -963,6 +989,10 @@ namespace {
             types.emplace_back(ESchemeEntryType::Table);
         }
 
+        if (IsFileExists(path.Child(NFiles::CreateStreamingQuery().FileName))) {
+            types.emplace_back(ESchemeEntryType::StreamingQuery);
+        }
+
         if (IsFileExists(path.Child(NFiles::CreateView().FileName))) {
             types.emplace_back(ESchemeEntryType::View);
         }
@@ -1179,9 +1209,10 @@ TRestoreResult TRestoreClient::Restore(NScheme::ESchemeEntryType type, const TFs
         case ESchemeEntryType::SysView:
             return RestoreSysView(fsPath, dbPath, settings);
 
+        case ESchemeEntryType::StreamingQuery:
         case ESchemeEntryType::View:
             if (!delay) {
-                return RestoreView(fsPath, dbRestoreRoot, dbPathRelativeToRestoreRoot, settings);
+                return RestoreQuery(type, fsPath, dbRestoreRoot, dbPathRelativeToRestoreRoot, settings);
             }
             [[fallthrough]];
         case ESchemeEntryType::Replication:
@@ -1346,7 +1377,6 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
 
     for (const auto& [fsPath, dbPath, type] : backupEntries) {
         const auto* existingType = ExistingEntries.FindPtr(dbPath);
-
         // verify that types are matching
         if (existingType && !TypesAreMatching(*existingType, type)) {
             return Result<TRestoreResult>(fsPath, EStatus::BAD_REQUEST,
@@ -1366,6 +1396,7 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
     TVector<size_t> directories;
     THashMap<TString, size_t> tables;
     TVector<size_t> views;
+    TVector<size_t> streamingQueries;
     TVector<size_t> systemViews;
     THashMap<TString, size_t> replications;
     TVector<size_t> transfers;
@@ -1395,6 +1426,9 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
             case ESchemeEntryType::Transfer:
                 transfers.emplace_back(i);
                 break;
+            case ESchemeEntryType::StreamingQuery:
+                streamingQueries.emplace_back(i);
+                break;
             case ESchemeEntryType::View:
                 views.emplace_back(i);
                 break;
@@ -1421,6 +1455,15 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
         }
     }
 
+    for (size_t i : streamingQueries) {
+        const auto& entry = backupEntries[i];
+        if (ExistingEntries.contains(entry.DbPath)) {
+            if (auto result = Drop(entry.Type, entry.DbPath, settings); !result.IsSuccess()) {
+                return result;
+            }
+        }
+    }
+
     if (auto result = DropAndRestoreExternals(backupEntries, externalDataSources, externalTables, dbRestoreRoot, settings); !result.IsSuccess()) {
         return result;
     }
@@ -1442,29 +1485,37 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
         }
     }
 
+    for (size_t i : streamingQueries) {
+        const auto& [fsPath, dbPath, type] = backupEntries[i];
+        DelayedRestoreManager.Add(type, fsPath, dbRestoreRoot, dbPath.substr(dbRestoreRoot.size()), settings);
+    }
+
     return Result<TRestoreResult>();
 }
 
-TRestoreResult TRestoreClient::RestoreView(
-    const TFsPath& fsPath,
-    const TString& dbRestoreRoot,
-    const TString& dbPathRelativeToRestoreRoot,
-    const TRestoreSettings& settings)
+TRestoreResult TRestoreClient::RestoreQuery(ESchemeEntryType type, const TFsPath& fsPath, const TString& dbRestoreRoot,
+    const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings)
 {
     LOG_D("Process " << fsPath.GetPath().Quote());
 
     const TString dbPath = dbRestoreRoot + dbPathRelativeToRestoreRoot;
-    LOG_I("Restore view " << fsPath.GetPath().Quote() << " to " << dbPath.Quote());
+    const bool streaming = type == ESchemeEntryType::StreamingQuery;
+    LOG_I("Restore " << type << " " << fsPath.GetPath().Quote() << " to " << dbPath.Quote());
 
     if (settings.DryRun_) {
-        return CheckExistenceAndType(dbPath, ESchemeEntryType::View);
+        return CheckExistenceAndType(dbPath, type);
     }
 
-    TString query = ReadViewQuery(fsPath, Log.get());
+    TString query = ReadFromFile(fsPath, Log.get(), streaming ? NFiles::CreateStreamingQuery() : NFiles::CreateView());
+
+    TString restoreDatabase;
+    if (auto result = GetRestoreDatabase(dbRestoreRoot, restoreDatabase); !result.IsSuccess()) {
+        return result;
+    }
 
     NYql::TIssues issues;
-    const bool isDb = IsDatabase(SchemeClient, dbRestoreRoot);
-    if (!RewriteCreateViewQuery(query, dbRestoreRoot, isDb, dbPath, issues)) {
+    const auto rewrite = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+    if (!rewrite(query, restoreDatabase, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 
@@ -1583,8 +1634,13 @@ TRestoreResult TRestoreClient::RestoreReplication(
         return result;
     }
 
+    TString restoreDatabase;
+    if (auto result = GetRestoreDatabase(dbRestoreRoot, restoreDatabase); !result.IsSuccess()) {
+        return result;
+    }
+
     NYql::TIssues issues;
-    if (!RewriteCreateAsyncReplicationQueryNoSecrets(query, dbRestoreRoot, dbPath, issues)) {
+    if (!RewriteCreateAsyncReplicationQueryNoSecrets(query, restoreDatabase, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 
@@ -1621,8 +1677,13 @@ TRestoreResult TRestoreClient::RestoreTransfer(
         return result;
     }
 
+    TString restoreDatabase;
+    if (auto result = GetRestoreDatabase(dbRestoreRoot, restoreDatabase); !result.IsSuccess()) {
+        return result;
+    }
+
     NYql::TIssues issues;
-    if (!RewriteCreateTransferQueryNoSecrets(query, dbRestoreRoot, dbPath, issues)) {
+    if (!RewriteCreateTransferQueryNoSecrets(query, restoreDatabase, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 

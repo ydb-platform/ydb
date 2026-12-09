@@ -218,50 +218,54 @@ TString BuildCreateTransferQuery(
 
 bool RewriteCreateAsyncReplicationQueryNoSecrets(
     TString& query,
+    const TString& restoreDatabase,
     const TString& dbRestoreRoot,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
+    if (!RewriteObjectRefs(query, restoreDatabase, dbRestoreRoot, issues)) {
         return false;
     }
+
     return RewriteCreateQuery(query, "CREATE ASYNC REPLICATION `{}`", dbPath, issues);
 }
 
 bool RewriteCreateTransferQueryNoSecrets(
     TString& query,
+    const TString& restoreDatabase,
     const TString& dbRestoreRoot,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
+    if (!RewriteObjectRefs(query, restoreDatabase, dbRestoreRoot, issues)) {
         return false;
     }
+
     return RewriteCreateQuery(query, "CREATE TRANSFER `{}`", dbPath, issues);
 }
 
 bool RewriteCreateAsyncReplicationQuery(
     TString& query,
-    const TString& dbRestoreRoot,
+    const TString& restoreDatabase,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    if (!RewriteQuerySecretsNoCheck(query, restoreDatabase, issues)) {
         return false;
     }
-    return RewriteCreateAsyncReplicationQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
+    return RewriteCreateAsyncReplicationQueryNoSecrets(query, restoreDatabase, restoreDatabase, dbPath, issues);
 }
 
 bool RewriteCreateTransferQuery(
     TString& query,
-    const TString& dbRestoreRoot,
+    const TString& restoreDatabase,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    if (!RewriteQuerySecretsNoCheck(query, restoreDatabase, issues)) {
         return false;
     }
-    return RewriteCreateTransferQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
+    return RewriteCreateTransferQueryNoSecrets(query, restoreDatabase, restoreDatabase, dbPath, issues);
 }
 
 } // namespace NYdb::NDump

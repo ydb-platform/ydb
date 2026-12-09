@@ -1083,7 +1083,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT(!restored.HasAfterReplicationConfig());
     }
 
-    Y_UNIT_TEST(CleanSwitchoverSkipsOwnershipLookup) {
+    Y_UNIT_TEST_TWIN(CleanSwitchoverSkipsOwnershipLookup, HasStrategy) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto parent = runtime.AllocateEdgeActor();
@@ -1112,11 +1112,26 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         response->Record.SetPath("/Root/topic");
         auto& description = *response->Record.MutablePathDescription();
         description.MutableSelf()->SetName("topic");
-        description.MutablePersQueueGroup()->MutablePQTabletConfig();
+        auto* topic = description.MutablePersQueueGroup();
+        topic->AddPartitions()->SetPartitionId(0);
+        auto* config = topic->MutablePQTabletConfig();
+        if constexpr (HasStrategy) {
+            auto* strategy = config->MutablePartitionStrategy();
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+            strategy->SetMinPartitionCount(1);
+            strategy->SetMaxPartitionCount(1);
+        }
         runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
 
         const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
+        const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
+        const auto& prepared = proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_C(prepared.IsInitialized(), prepared.InitializationErrorString());
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMinPartitionCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
+        UNIT_ASSERT(prepared.GetPartitionStrategy().GetPartitionStrategyType() == (HasStrategy
+            ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

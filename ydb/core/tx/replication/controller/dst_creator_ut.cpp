@@ -247,6 +247,30 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, test.Error);
             }
         }
+
+        // Switchover skips creation: activation must initialize limits on the existing graph.
+        const auto beforeActivation = env.GetDescription("/Root/Dst");
+        NKikimrReplication::TConnectionParams connection;
+        connection.SetEndpoint(env.GetEndpoint());
+        connection.SetDatabase("/Root");
+        runtime.Register(CreateDstTopicAlterer(env.GetSender(), schemeShard, 1, 1,
+            env.GetPathId("/Root/Dst"), TReplication::EState::Ready,
+            TTopicMirrorSettings(connection, "/Root/Source", "replicator"), true));
+        const auto activated = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
+        UNIT_ASSERT_C(activated->Get()->IsSuccess(), activated->Get()->Error);
+        const auto afterActivation = env.GetDescription("/Root/Dst");
+        const auto& activatedTopic = afterActivation.GetPathDescription().GetPersQueueGroup();
+        const auto& activatedConfig = activatedTopic.GetPQTabletConfig();
+        UNIT_ASSERT(activatedConfig.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMinPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
+        const auto& oldPartitions = beforeActivation.GetPathDescription().GetPersQueueGroup().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(activatedTopic.PartitionsSize(), oldPartitions.size());
+        for (const auto& p : activatedTopic.GetPartitions()) {
+            const auto old = FindIf(oldPartitions, [&](const auto& item) { return item.GetPartitionId() == p.GetPartitionId(); });
+            UNIT_ASSERT(old != oldPartitions.end());
+            UNIT_ASSERT_VALUES_EQUAL(p.SerializeAsString(), old->SerializeAsString());
+        }
     }
 
     void SetImportState(TEnv<>& env, const TString& path,

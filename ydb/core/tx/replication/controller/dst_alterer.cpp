@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -128,6 +129,18 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         if (startMirror) {
             updated.SetReplicationSourceConsumer(consumer);
             partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
+            ui32 rootPartitions = 0;
+            for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
+                if (p.ParentPartitionIdsSize() == 0) {
+                    ++rootPartitions;
+                }
+            }
+            auto* strategy = updated.MutablePartitionStrategy();
+            if (!strategy->HasPartitionStrategyType()) {
+                strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+            }
+            strategy->SetMinPartitionCount(rootPartitions);
+            strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
         } else if (owned) {
             partition.ClearMirrorFrom();
             if ((DesiredState == TReplication::EState::Done || DesiredState == TReplication::EState::Removing)

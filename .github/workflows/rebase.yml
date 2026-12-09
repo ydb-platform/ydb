@@ -263,7 +263,6 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print("GH_PROXY_MEASURED=1", file=env)
               print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
-              print(f"GH_PROXY_PROBED={str(proxy_probed).lower()}", file=env)
               print(f"GH_PROXY_DIRECT_MBPS={direct[1] / 1e6:.2f}", file=env)
               print(f"GH_PROXY_PROXY_MBPS={proxy[1] / 1e6:.2f}", file=env)
               if use_proxy:

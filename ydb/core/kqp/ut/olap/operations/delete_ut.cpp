@@ -138,9 +138,9 @@ public:
 
 Y_UNIT_TEST_SUITE(KqpOlapDelete) {
     Y_UNIT_TEST(UpdateRowsAroundRetainedDeleteMarkers) {
-        // As in CompactAfterDeleteOnSparseKeys, the first compaction merges the markers with the two leftmost data portions while
-        // the third one stays outside: the result holds both the live keys 50..99, 200..299 and the retained markers of 800..849.
-        // A partial upsert then restores the existing rows from that mixed portion and from the third one, which has no deletions.
+        // The first compaction merges the markers with the two leftmost data portions while the third one stays outside.
+        // This branch keeps both marker ranges, so the compacted portion holds the live keys 50..99, 200..299 and the markers of 0..49 and 800..849.
+        // A partial upsert then restores the existing rows from that mixed portion and from the third one.
         TCompactAfterDeleteTest test(true);
         auto& testHelper = test.GetTestHelper();
 
@@ -159,8 +159,8 @@ Y_UNIT_TEST_SUITE(KqpOlapDelete) {
         testHelper.ReadData("SELECT COUNT(*) FROM `/Root/ColumnTable`", "[[200u]]");
 
         test.CompactOnce();
-        // The untouched third data portion and the compacted one: 150 live rows and 50 markers.
-        test.CheckActivePortions("[[[3u];[100u];[0u]];[[5u];[200u];[1u]]]");
+        // The untouched third portion and the compacted one: 150 live rows and 100 markers.
+        test.CheckActivePortions("[[[3u];[100u];[0u]];[[5u];[250u];[1u]]]");
 
         // Without Value the upsert keeps the existing values, so the shard restores the stored rows first.
         test.ExecuteWrite("UPSERT INTO `/Root/ColumnTable` (Key) VALUES (60ul), (860ul)");

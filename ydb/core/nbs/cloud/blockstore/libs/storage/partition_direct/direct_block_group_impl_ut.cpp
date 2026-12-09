@@ -38,6 +38,28 @@ using TDDiskId = NBsController::TDDiskId;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TSyncResultTransportMock final: public TStorageTransportMock
+{
+public:
+    TEvSyncResult SyncResult;
+
+    TFuture<TEvSyncResult> SyncWithPBuffer(
+        const NTransport::THostConnection& pbufferConnection,
+        const NTransport::THostConnection& ddiskConnection,
+        TVector<NKikimr::NDDisk::TBlockSelector> selectors,
+        TVector<TPBufferKey> pBufferKeys,
+        NWilson::TSpan* span) override
+    {
+        Y_UNUSED(
+            pbufferConnection,
+            ddiskConnection,
+            selectors,
+            pBufferKeys,
+            span);
+        return MakeFuture(TEvSyncResult(SyncResult));
+    }
+};
+
 TVector<TDDiskId> MakeDDiskIds(ui32 baseNodeId, ui32 count)
 {
     TVector<TDDiskId> ids;
@@ -1820,6 +1842,85 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
         UNIT_ASSERT(service.LastBlockedReason.Contains("ReadFromDDisk"));
+    }
+
+    Y_UNIT_TEST_F(ShouldAttributeBrokenCrossNodeFlushToFailedHost, TDBGFixture)
+    {
+        using TReplyStatus = TStorageTransportMock::TReplyStatus;
+        const auto pbufferHost = THostIndex(1);
+        const auto ddiskHost = THostIndex(2);
+        const TVector<TPBufferSegment> segments = {
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 100},
+                TBlockRange16::WithLength(0, 3)),
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 101},
+                TBlockRange16::WithLength(3, 3))};
+
+        for (const bool sourceBroken: {true, false}) {
+            auto transport = std::make_shared<TSyncResultTransportMock>();
+            transport->SyncResult.SetStatus(
+                sourceBroken ? TReplyStatus::ERROR : TReplyStatus::BROKEN);
+            transport->SyncResult.AddSegmentResults()->SetStatus(
+                sourceBroken ? TReplyStatus::OK : TReplyStatus::BROKEN);
+            transport->SyncResult.AddSegmentResults()->SetStatus(
+                TReplyStatus::BROKEN);
+
+            auto executor = MakeExecutor();
+            TPartitionDirectServiceMock service(true);
+            auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+            auto initialReady = dbg->Run(TraceService.get(), &service);
+            initialReady.Wait(WaitTimeout);
+            UNIT_ASSERT(initialReady.HasValue());
+
+            auto pendingFlush = RunOnExecutor(
+                executor,
+                [&]
+                {
+                    return dbg->SyncWithPBuffer(
+                        10,
+                        pbufferHost,
+                        ddiskHost,
+                        segments,
+                        CreateTraceId());
+                });
+            const auto response = GetResponse(pendingFlush);
+            UNIT_ASSERT_VALUES_EQUAL(2, response.Errors.size());
+            UNIT_ASSERT_VALUES_EQUAL(
+                sourceBroken ? S_OK : E_INVALID_STATE,
+                response.Errors[0].GetCode());
+            UNIT_ASSERT(IsDeviceBrokenError(response.Errors[1]));
+
+            const auto failedHost = sourceBroken ? pbufferHost : ddiskHost;
+            const auto healthyHost = sourceBroken ? ddiskHost : pbufferHost;
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                service.PersistHostHealthRequests.size());
+            UNIT_ASSERT_VALUES_EQUAL(
+                failedHost,
+                service.PersistHostHealthRequests[0].HostIndex);
+            UNIT_ASSERT(
+                service.PersistHostHealthRequests[0].NewHealth ==
+                EHostHealth::Broken);
+
+            const auto& failedHostStats =
+                dbg->GetOracle()->GetHostStatistics(failedHost);
+            const auto& healthyHostStats =
+                dbg->GetOracle()->GetHostStatistics(healthyHost);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                failedHostStats.InflightCount(EOperation::FlushCrossNode));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                healthyHostStats.InflightCount(EOperation::FlushCrossNode));
+            const auto now = TInstant::Now();
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                failedHostStats.GetErrorsInfo(now).ConsecutiveErrorCount);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                healthyHostStats.GetErrorsInfo(now).ConsecutiveErrorCount);
+        }
     }
 
     // BLOCKED on SyncWithPBuffer: the DDisk receiver is stale. All segments

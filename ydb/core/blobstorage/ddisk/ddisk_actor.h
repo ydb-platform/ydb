@@ -1148,7 +1148,8 @@ namespace NKikimr::NDDisk {
 
             if (IsBroken()) {
                 using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
-                constexpr auto status = std::is_same_v<TEventType, TEvSync> ? TStatus::BROKEN : TStatus::ERROR;
+                const auto status = IsPersistentBufferActor || std::is_same_v<TEventType, TEvSync>
+                    ? TStatus::BROKEN : TStatus::ERROR;
                 SendReply(ev, std::make_unique<typename TEvent::TResult>(status, GetBrokenReason()));
                 registerError();
                 return false;

@@ -7,6 +7,11 @@ on:
       - .github/scripts/github_proxy_probe.py
       - .github/workflows/publish_github_proxy_probe.yml
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source branch, tag, or commit SHA in this repository (empty = main)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/github_proxy_probe.py
           sparse-checkout-cone-mode: false

@@ -1939,17 +1939,17 @@ Y_UNIT_TEST_SUITE(Viewer) {
             sendRequest(sender, path, token);
             return receiveJson(sender);
         };
-        auto getTenant = [&](bool general = false) {
+        auto getTenant = [&](bool general = false, const TString& database = "/Root/db") {
             const auto before = bridgeRequests;
             const auto json = getJson(general ? "/viewer/tenantinfo?storage=false&direct=true"
-                : "/viewer/tenantinfo?database=/Root/db&storage=false&direct=true");
+                : "/viewer/tenantinfo?database=" + database + "&storage=false&direct=true");
             UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, unavailable ? 0 : 1);
             const auto& tenants = json["TenantInfo"].GetArray();
             if (!general) {
                 UNIT_ASSERT_VALUES_EQUAL(tenants.size(), 1);
             }
             for (const auto& tenant : tenants) {
-                if (tenant["Name"].GetString() == "/Root/db") {
+                if (tenant["Name"].GetString() == database) {
                     return tenant;
                 }
             }
@@ -2079,6 +2079,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         } else {
             UNIT_ASSERT(tenant["BridgeMode"].GetBoolean());
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
+        }
+        if (testCase == EBridgeStorageScopeCase::EmptyPools) {
+            for (bool general : {false, true}) {
+                const auto rootTenant = getTenant(general, "/Root");
+                UNIT_ASSERT(rootTenant["BridgeMode"].GetBoolean());
+                UNIT_ASSERT(!rootTenant.Has("BridgeSyncStatus"));
+                UNIT_ASSERT(!rootTenant.Has("BridgeSync"));
+            }
         }
         if (shared && !unavailable) {
             const auto general = getTenant(true);

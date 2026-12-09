@@ -1045,6 +1045,10 @@ public:
                     if (stats.Mode != NKikimrBridge::ORDINARY) {
                         FillBridgeSync(stats.Groups, *tenant.MutableBridgeSync());
                     }
+                } else if (id == RootId && AppData()->BridgeModeEnabled && entry.DomainDescription &&
+                        entry.DomainDescription->Description.GetStoragePools().empty()) {
+                    // The root domain can use static storage without any pools of its own.
+                    tenant.SetBridgeMode(true);
                 }
                 tenant.SetCreateTime(TInstant::MicroSeconds(entry.CreateStep).MilliSeconds());
                 if (entry.SecurityObject) {

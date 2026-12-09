@@ -17,7 +17,6 @@ struct TKqpQuerySettings {
     bool DocumentApiRestricted = true;
     bool IsInternalCall = false;
     bool IsAnalyze = false;
-    bool IsStreamingQuery = false;
     i32 RuntimeParameterSizeLimit = 0;
     bool RuntimeParameterSizeLimitSatisfied = false;
 
@@ -31,9 +30,9 @@ struct TKqpQuerySettings {
     // Every field, for comparison and for the cache key. The binding names all
     // of them: a field added to the struct and not listed here does not compile.
     auto Fields() const {
-        const auto& [documentApiRestricted, isInternalCall, isAnalyze, isStreamingQuery, runtimeParameterSizeLimit,
+        const auto& [documentApiRestricted, isInternalCall, isAnalyze, runtimeParameterSizeLimit,
             runtimeParameterSizeLimitSatisfied, queryType, syntax, usePessimisticLocks] = *this;
-        return std::tie(documentApiRestricted, isInternalCall, isAnalyze, isStreamingQuery, runtimeParameterSizeLimit,
+        return std::tie(documentApiRestricted, isInternalCall, isAnalyze, runtimeParameterSizeLimit,
             runtimeParameterSizeLimitSatisfied, queryType, syntax, usePessimisticLocks);
     }
 
@@ -64,7 +63,6 @@ struct TKqpQuerySettings {
             << "DocumentApiRestricted: " << DocumentApiRestricted << ", "
             << "IsInternalCall: " << IsInternalCall << ", "
             << "IsAnalyze: " << IsAnalyze << ", "
-            << "IsStreamingQuery: " << IsStreamingQuery << ", "
             << "QueryType: " << QueryType << ", "
             << "Syntax: " << static_cast<int>(Syntax) << ", "
             << "UsePessimisticLocks: " << UsePessimisticLocks << ", "

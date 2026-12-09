@@ -257,42 +257,6 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
-    Y_UNIT_TEST_TWIN(StreamingQueryOptimizerSelection, FallbackOnStreamingQueries) {
-        NKikimrConfig::TAppConfig appConfig;
-        auto* config = appConfig.MutableTableServiceConfig();
-        config->SetEnableNewRBO(true);
-        config->SetEnableFallbackToYqlOptimizer(true);
-        config->SetEnableFallbackOnStreamingQueries(FallbackOnStreamingQueries);
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto edge = runtime.AllocateEdgeActor();
-
-        const auto prepare = [&](bool streaming, ui32 expectedNewAttempts) {
-            auto event = MakeHolder<TEvKqp::TEvQueryRequest>();
-            auto& request = *event->Record.MutableRequest();
-            request.SetDatabase("/Root");
-            request.SetQuery("SELECT 42 AS value;");
-            request.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT);
-            request.SetAction(NKikimrKqp::QUERY_ACTION_PREPARE);
-            auto context = MakeIntrusive<TUserRequestContext>("", "/Root", "");
-            context->IsStreamingQuery = streaming;
-            event->SetUserRequestContext(std::move(context));
-
-            const auto [successBefore, failBefore] = GetNewRBOCompileCounters(kikimr);
-            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edge, event.Release()));
-            auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(edge);
-            const auto& result = reply->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());
-            const auto [successAfter, failAfter] = GetNewRBOCompileCounters(kikimr);
-            UNIT_ASSERT_VALUES_EQUAL(successAfter - successBefore + failAfter - failBefore, expectedNewAttempts);
-        };
-
-        prepare(/*streaming=*/true, FallbackOnStreamingQueries ? 0 : 1);
-        prepare(/*streaming=*/false, 1);
-        prepare(/*streaming=*/true, 0);
-        prepare(/*streaming=*/false, 0);
-    }
-
     Y_UNIT_TEST_QUAD(ColumnTableDataQuery, NewRbo, AllowOlapDataQuery) {
         for (bool fallbackToYql : {false, true}) {
             NKikimrConfig::TAppConfig appConfig;

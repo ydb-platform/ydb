@@ -205,7 +205,6 @@ TMaybe<TKqpQueryId> TKqpQueryState::BuildQueryId(const TKqpEncodedGUC& encodedGU
     settings.DocumentApiRestricted = IsDocumentApiRestricted_;
     settings.IsInternalCall = IsInternalCall();
     settings.IsAnalyze = settings.IsInternalCall && IsAnalyzeRequest(GetRequestType());
-    settings.IsStreamingQuery = UserRequestContext->IsStreamingQuery;
     settings.Syntax = GetSyntax();
     settings.RuntimeParameterSizeLimit = RuntimeParameterSizeLimit;
     settings.RuntimeParameterSizeLimitSatisfied = RuntimeParameterSizeLimitSatisfied;

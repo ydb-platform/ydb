@@ -670,7 +670,4 @@ message TTableServiceConfig {
 
     // Capture and return the new RBO operator plan at the pre-CBO checkpoint.
     optional bool EnableNewRboPreCboSnapshot = 160 [default = false];
-
-    // Compile managed streaming queries with the legacy optimizer even when new RBO is enabled.
-    optional bool EnableFallbackOnStreamingQueries = 161 [default = true, (InvalidateCompileCache) = true];
 };

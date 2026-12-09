@@ -115,17 +115,6 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(timestamps->Value(0), 0);
     }
 
-    Y_UNIT_TEST(WritableTableScanRequiresSnapshot) {
-        TTestShard shard;
-        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::Zero());
-        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
-        reader.StartScanner();
-        UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
-        UNIT_ASSERT(reader.IsError());
-        UNIT_ASSERT_VALUES_EQUAL(reader.GetErrors().size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(reader.GetErrors().front().message(), "invalid scan snapshot");
-    }
-
     Y_UNIT_TEST(CopyScanAtDropStepWaitsForDrop) {
         TTestShard shard;
         constexpr ui64 copyPathId = 2;

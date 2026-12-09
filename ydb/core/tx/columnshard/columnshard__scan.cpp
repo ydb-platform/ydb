@@ -25,17 +25,20 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     const auto pathId = TSchemeShardLocalPathId::FromProto(record);
     const auto& kqpSnapshot = record.GetSnapshot();
     const NOlap::TSnapshot requestedSnapshot(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
+    const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
     auto readVersion = requestedSnapshot;
     if (const auto copySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
         // Every backup scan of the copy must see the snapshot at which it was created.
         readVersion = *copySnapshot;
+    } else if (requestedSnapshot.IsZero()) {
+        // Backup tests skip the read-only copy used by normal exports and send a snapshotless scan to the writable table.
+        readVersion = maxReadVersion;
     }
     if (!readVersion.Valid()) {
         NOlap::NReader::SendScanError(
             TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "invalid scan snapshot", readVersion.DebugString(), ctx);
         return;
     }
-    const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
 
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},

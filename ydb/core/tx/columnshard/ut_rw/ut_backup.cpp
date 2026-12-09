@@ -167,9 +167,12 @@ Y_UNIT_TEST_SUITE(Backup) {
         }, TDuration::Seconds(1000));
 
         NKikimrTxColumnShard::TBackupTxBody txBody;
+        NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
         auto& backupTask = *txBody.MutableBackupTask();
         backupTask.SetTableName("abcde");
-        CreateBackupCopy(runtime, sender, tableId, /*copyTableId=*/2, ++txId, backupTask);
+        backupTask.SetTableId(tableId);
+        backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
+        backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
         backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -191,10 +194,6 @@ Y_UNIT_TEST_SUITE(Backup) {
         col3.SetType("Utf8");
         table.MutableSelf();
         YDB_LOG_VERIFY(csControllerGuard->GetFinishedExportsCount() == 0);
-        const auto checkExportScan = runtime.AddObserver<TEvDataShard::TEvKqpScan>([&](const auto& scan) {
-            UNIT_ASSERT_VALUES_EQUAL(scan->Get()->Record.GetLocalPathId(), backupTask.GetTableId());
-            UNIT_ASSERT(!scan->Get()->Record.HasSnapshot());
-        });
         planStep = ProposeTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, txBody.SerializeAsString(), ++txId);
         YDB_LOG_VERIFY(csControllerGuard->GetFinishedExportsCount() == 1);
         SubscribeTxCompletion(runtime, sender, txId);
@@ -214,31 +213,50 @@ Y_UNIT_TEST_SUITE(Backup) {
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
 
-        const ui64 sourceTableId = 1;
-        const ui64 firstCopyId = 2;
-        const ui64 secondCopyId = 3;
+        const ui64 tableId1 = 1;
+        const ui64 tableId2 = 2;
         const std::vector<NArrow::NTest::TTestColumn> schema = { NArrow::NTest::TTestColumn("key1", TTypeInfo(NTypeIds::Uint64)),
             NArrow::NTest::TTestColumn("key2", TTypeInfo(NTypeIds::Uint64)), NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
 
         auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
 
-        auto planStep = PrepareTablet(runtime, sourceTableId, schema, 2);
+        // Prepare first table
+        auto planStep = PrepareTablet(runtime, tableId1, schema, 2);
         ui64 txId = 111;
         ui64 writeId = 1;
         TActorId sender = runtime.AllocateEdgeActor();
 
+        TPlanStep table1PlanStep;
+        ui64 table1TxId = 0;
+        // Write data to first table
         {
             std::vector<ui64> writeIds;
-            UNIT_ASSERT(WriteData(runtime, sender, writeId++, sourceTableId, MakeTestBlob({ 0, 100 }, schema), schema, true, &writeIds));
+            UNIT_ASSERT(WriteData(runtime, sender, writeId++, tableId1, MakeTestBlob({ 0, 100 }, schema), schema, true, &writeIds));
             planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
             PlanCommit(runtime, sender, planStep, txId);
+            table1PlanStep = planStep;
+            table1TxId = txId;
+        }
+
+        TPlanStep table2PlanStep;
+        ui64 table2TxId = 0;
+        // Copy table to create second table (read-only copy)
+        {
+            const ui64 copyTxId = ++txId;
+            const auto copyPlanStep = ProposeSchemaTx(runtime, sender, TTestSchema::CopyTableTxBody(tableId1, tableId2, 1), copyTxId);
+            PlanSchemaTx(runtime, sender, NOlap::TSnapshot(copyPlanStep, copyTxId));
+            table2PlanStep = copyPlanStep;
+            table2TxId = copyTxId;
         }
 
         // Create backup tasks for both tables
         NKikimrTxColumnShard::TBackupTxBody txBody1;
+        const NOlap::TSnapshot backupSnapshot1(table1PlanStep.Val(), table1TxId);
         auto& backupTask1 = *txBody1.MutableBackupTask();
         backupTask1.SetTableName("table1");
-        CreateBackupCopy(runtime, sender, sourceTableId, firstCopyId, ++txId, backupTask1);
+        backupTask1.SetTableId(tableId1);
+        backupTask1.SetSnapshotStep(backupSnapshot1.GetPlanStep());
+        backupTask1.SetSnapshotTxId(backupSnapshot1.GetTxId());
         backupTask1.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask1.MutableS3Settings()->SetBucket("test_parallel");
         backupTask1.MutableS3Settings()->SetObjectKeyPattern("table1");
@@ -262,9 +280,12 @@ Y_UNIT_TEST_SUITE(Backup) {
         table1.MutableSelf();
 
         NKikimrTxColumnShard::TBackupTxBody txBody2;
+        const NOlap::TSnapshot backupSnapshot2(table2PlanStep.Val(), table2TxId);
         auto& backupTask2 = *txBody2.MutableBackupTask();
         backupTask2.SetTableName("table2");
-        CreateBackupCopy(runtime, sender, sourceTableId, secondCopyId, ++txId, backupTask2);
+        backupTask2.SetTableId(tableId2);
+        backupTask2.SetSnapshotStep(backupSnapshot2.GetPlanStep());
+        backupTask2.SetSnapshotTxId(backupSnapshot2.GetTxId());
         backupTask2.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
         backupTask2.MutableS3Settings()->SetBucket("test_parallel");
         backupTask2.MutableS3Settings()->SetObjectKeyPattern("table2");

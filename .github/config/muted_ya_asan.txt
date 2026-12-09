@@ -12,9 +12,12 @@ ydb/core/kqp/ut/query CS_WriteAffinity.CtasGeneratedDataWithPartitionBy+EnableCs
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceBulkUpsertFail
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query unittest.[*/*] chunk
+ydb/core/kqp/ut/rbo/olap KqpRboOlap.PredicatePushdownCastErrors
 ydb/core/kqp/ut/rbo/olap KqpRboOlapDistinctPushdown.DistinctLimitSyncPoint_IncrementsScanCounter
 ydb/core/kqp/ut/rbo/olap KqpRboOlapDistinctPushdown.DistinctLimitSyncPoint_IncrementsScanCounter_TrivialReader
 ydb/core/kqp/ut/rbo/olap unittest.[*/*] chunk
+ydb/core/kqp/ut/runtime KqpScanSpilling.SpillingInRuntimeNodes+EnabledSpilling+EnableComputeSchedulerMemory
+ydb/core/kqp/ut/runtime unittest.[*/*] chunk
 ydb/core/kqp/ut/scheme GeneratedStored.ExplicitTransactionPrimaryKeyConflictIsAtomic
 ydb/core/kqp/ut/scheme GeneratedStored.ExplicitTransactionRollbackRestoresGeneratedState
 ydb/core/kqp/ut/scheme GeneratedStored.RandomGeneratedConsistentWithIndex

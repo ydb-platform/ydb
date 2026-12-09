@@ -2059,7 +2059,7 @@ public:
         const bool isBatchQuery = IsBatchQuery(QueryState->PreparedQuery->GetPhysicalQuery());
         if (isBatchQuery && (!tx || !tx->IsLiteralTx())) {
             ExecutePartitioned(tx);
-        } else if (QueryState->TxCtx->ShouldExecuteDeferredEffects()) {
+        } else if (QueryState->TxCtx->ShouldExecuteDeferredEffects(tx)) {
             ExecuteDeferredEffectsImmediately(tx);
         } else if (auto commit = QueryState->ShouldCommitWithCurrentTx(tx); commit || tx) {
             ExecutePhyTx(tx, commit);
@@ -2109,10 +2109,10 @@ public:
     }
 
     void ExecuteDeferredEffectsImmediately(const TKqpPhyTxHolder::TConstPtr& tx) {
-        YQL_ENSURE(QueryState->TxCtx->ShouldExecuteDeferredEffects());
-
         auto& txCtx = *QueryState->TxCtx;
         auto request = PrepareRequest(/* tx */ nullptr, /* literal */ false, QueryState.get());
+        request.FlushEffects = txCtx.ShouldFlushDeferredEffects();
+        YQL_ENSURE(request.FlushEffects || (tx && !txCtx.DeferredEffects.Empty()));
 
         for (const auto& effect : txCtx.DeferredEffects) {
             request.Transactions.emplace_back(effect.PhysicalTx, effect.Params, effect.QuerySpanId);
@@ -2125,8 +2125,9 @@ public:
         }
 
         request.AcquireLocksTxId = txCtx.LockHandle.GetLockId();
-        request.FlushEffects = true;
-        txCtx.HasUnflushedEffectsInBuffer = false;
+        // For write ordering it suffices to enqueue the older writes in BufferActor before starting RETURNING.
+        // Keep them visible to the next read's flush decision until they are sent to the shards.
+        txCtx.HasUnflushedEffectsInBuffer = !request.FlushEffects;
         request.PerShardKeysSizeLimitBytes = Config->_CommitPerShardKeysSizeLimitBytes.Get().GetRef();
 
         txCtx.HasImmediateEffects = true;

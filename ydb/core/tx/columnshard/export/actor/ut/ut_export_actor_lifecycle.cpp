@@ -183,13 +183,12 @@ void PlanTx(TTestBasicRuntime& runtime, TActorId& sender, NKikimrTxColumnShard::
     }
 }
 
-NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(const ui64 tableId, const NOlap::TSnapshot& backupSnapshot) {
+NKikimrTxColumnShard::TBackupTxBody PrepareBackupCopy(
+    TTestBasicRuntime& runtime, TActorId& sender, ui64& txId, ui64 sourceTableId, ui64 copyTableId = 2) {
     NKikimrTxColumnShard::TBackupTxBody txBody;
     auto& backupTask = *txBody.MutableBackupTask();
     backupTask.SetTableName("abcde");
-    backupTask.SetTableId(tableId);
-    backupTask.SetSnapshotStep(backupSnapshot.GetPlanStep());
-    backupTask.SetSnapshotTxId(backupSnapshot.GetTxId());
+    CreateBackupCopy(runtime, sender, sourceTableId, copyTableId, ++txId, backupTask);
     backupTask.MutableS3Settings()->SetEndpoint(GetEnv("S3_ENDPOINT"));
     backupTask.MutableS3Settings()->SetBucket("test");
 
@@ -213,11 +212,8 @@ NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(const ui64 tableId, const N
     return txBody;
 }
 
-void ExportFromTable(TTestBasicRuntime& runtime, TActorId& sender,
-    NYDBTest::TControllers::TGuard<NOlap::TWaitCompactionController>& csControllerGuard, ui64& txId, TPlanStep& planStep, const ui64 tableId,
-    const NOlap::TSnapshot& backupSnapshot) {
-    Y_UNUSED(csControllerGuard);
-    const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+void ExportCopy(
+    TTestBasicRuntime& runtime, TActorId& sender, ui64& txId, TPlanStep& planStep, const NKikimrTxColumnShard::TBackupTxBody& txBody) {
     planStep = ProposeTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, txBody.SerializeAsString(), ++txId);
     UNIT_ASSERT(GetExportActorsAliveCounter(runtime) >= 0);
     PlanTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, NOlap::TSnapshot(planStep, txId), true);
@@ -232,17 +228,11 @@ void RunBackupExport(TTestBasicRuntime& runtime, TActorId& sender,
     planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
     PlanCommit(runtime, sender, planStep, txId);
 
-    const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
+    const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
     UNIT_ASSERT_VALUES_EQUAL(csControllerGuard->GetFinishedExportsCount(), 0);
     UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
-    ExportFromTable(runtime, sender, csControllerGuard, txId, planStep, tableId, backupSnapshot);
+    ExportCopy(runtime, sender, txId, planStep, txBody);
     UNIT_ASSERT(csControllerGuard->GetFinishedExportsCount() >= 1);
-}
-
-void CopyTableFromMain(
-    TTestBasicRuntime& runtime, TActorId& sender, ui64& txId, TPlanStep& planStep, const ui64 srcPathId, const ui64 dstPathId) {
-    planStep = ProposeSchemaTx(runtime, sender, TTestSchema::CopyTableTxBody(srcPathId, dstPathId, 1), ++txId);
-    PlanSchemaTx(runtime, sender, NOlap::TSnapshot(planStep, txId));
 }
 
 void DropCopyTable(TTestBasicRuntime& runtime, TActorId& sender, ui64& txId, TPlanStep& planStep, const ui64 copyPathId) {
@@ -350,7 +340,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             }
         });
 
-        auto body = MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId));
+        auto body = PrepareBackupCopy(runtime, sender, txId, tableId);
         body.MutableBackupTask()->SetNumberOfRetries(1);
         body.MutableBackupTask()->MutableScanSettings()->SetBytesBatchSize(5 << 20);
         const auto backupTxId = ++txId;
@@ -426,7 +416,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         NActors::TBlockEvents<NOlap::NBackground::TEvLocalTransactionCompleted> blockSave(runtime, [&](const auto& ev) {
             return savingCursor && ev->Recipient == exportActor && saving->Val() == 1;
         });
-        const auto body = MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId));
+        const auto body = PrepareBackupCopy(runtime, sender, txId, tableId);
         const auto backupTxId = ++txId;
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
             new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, backupTxId, body.SerializeAsString()));
@@ -552,7 +542,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
 
-        const auto body = MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId));
+        const auto body = PrepareBackupCopy(runtime, sender, txId, tableId);
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
             new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, ++txId, body.SerializeAsString()));
         TestWaitCondition(runtime, "export operation in flight", [&]() {
@@ -646,15 +636,15 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = txId + 1;
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
         planStep = ProposeTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, txBody.SerializeAsString(), backupTxId);
         UNIT_ASSERT(GetExportActorsAliveCounter(runtime) >= 0);
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        ForwardToTablet(
+            runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, txBody.GetBackupTask().GetTableId()));
 
         PlanTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, NOlap::TSnapshot(planStep, backupTxId), false);
 
@@ -690,8 +680,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = txId + 1;
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
@@ -728,11 +717,9 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         constexpr ui32 kCycleCount = 3;
         ui64 copyPathId = 2;
         for (ui32 cycle = 0; cycle < kCycleCount; ++cycle) {
-            CopyTableFromMain(runtime, sender, txId, planStep, mainPathId, copyPathId);
-
-            const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
+            const auto txBody = PrepareBackupCopy(runtime, sender, txId, mainPathId, copyPathId);
             const ui64 finishedExportsBefore = csControllerGuard->GetFinishedExportsCount();
-            ExportFromTable(runtime, sender, csControllerGuard, txId, planStep, copyPathId, backupSnapshot);
+            ExportCopy(runtime, sender, txId, planStep, txBody);
 
             TestWaitCondition(runtime, Sprintf("export_cycle_%u", cycle), [&]() {
                 return csControllerGuard->GetFinishedExportsCount() > finishedExportsBefore;
@@ -777,8 +764,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = txId + 1;
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
@@ -791,7 +777,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         const TActorId cancelSender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        ForwardToTablet(
+            runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, txBody.GetBackupTask().GetTableId()));
         auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
         UNIT_ASSERT_C(cancelled, "Active backup must reply to TEvCancelBackup without a completion subscription");
         UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
@@ -844,8 +831,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = ++txId;
 
         std::atomic<int> localTxCompletedCount{ 0 };
@@ -860,7 +846,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             return !blockLocalTxCompleted.empty();
         }, TDuration::Seconds(30));
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        ForwardToTablet(
+            runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, txBody.GetBackupTask().GetTableId()));
 
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
@@ -898,8 +885,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = ++txId;
 
         TActorId exportActor;
@@ -962,7 +948,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL_C(blocked.size(), 1, dump());
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorCounter(runtime, "Value/Export/SaveCursor/Inflight")->Val(), 1);
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        ForwardToTablet(
+            runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, txBody.GetBackupTask().GetTableId()));
 
         const ui64 stateId = waitNew("cancel state save completion");
         deliver(stateId);
@@ -1021,8 +1008,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         auto commitPlanStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, commitPlanStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(commitPlanStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId, /*copyTableId=*/3);
 
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
             new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, backupTxId, txBody.SerializeAsString()));
@@ -1076,8 +1062,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         auto commitPlanStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, commitPlanStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(commitPlanStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId, /*copyTableId=*/3);
 
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
             new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, backupTxId, txBody.SerializeAsString()));
@@ -1086,7 +1071,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
 
         const TActorId cancelSender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        ForwardToTablet(
+            runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, /*originalCopyTableId=*/2));
         auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
         UNIT_ASSERT_C(cancelled, "Completed backup must reply to cancel after a duplicate propose");
         UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
@@ -1126,8 +1112,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = ++txId;
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportReadInflight(runtime), 0);
@@ -1201,8 +1186,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
         PlanCommit(runtime, sender, planStep, txId);
 
-        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
-        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const auto txBody = PrepareBackupCopy(runtime, sender, txId, tableId);
         const ui64 backupTxId = ++txId;
 
         UNIT_ASSERT_VALUES_EQUAL(NOlap::NReader::TColumnShardScan::GetCounter().Val(), 0);

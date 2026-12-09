@@ -185,15 +185,13 @@ void FillRestoreDescription(NKikimrSchemeOp::TTableDescription& description) {
     }
 }
 
-NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(const ui64 tableId, const NOlap::TSnapshot& snapshot, const TString& bucket,
-    const std::optional<ui64> bytesBatchSize = {},
+NKikimrTxColumnShard::TBackupTxBody PrepareBackupCopy(TTestBasicRuntime& runtime, TActorId& sender, ui64& txId, ui64 sourceTableId,
+    const TString& bucket, const std::optional<ui64> bytesBatchSize = {},
     const NDataShard::NBackupRestoreTraits::EDataFormat dataFormat = NDataShard::NBackupRestoreTraits::EDataFormat::YdbDump) {
     NKikimrTxColumnShard::TBackupTxBody txBody;
     auto& backupTask = *txBody.MutableBackupTask();
     backupTask.SetTableName("abcde");
-    backupTask.SetTableId(tableId);
-    backupTask.SetSnapshotStep(snapshot.GetPlanStep());
-    backupTask.SetSnapshotTxId(snapshot.GetTxId());
+    CreateBackupCopy(runtime, sender, sourceTableId, /*copyTableId=*/2, ++txId, backupTask);
     auto& s3Settings = *backupTask.MutableS3Settings();
     s3Settings.SetEndpoint(GetEnv("S3_ENDPOINT"));
     s3Settings.SetBucket(bucket);
@@ -330,10 +328,10 @@ Y_UNIT_TEST_SUITE(Restore) {
                 return true;
             }, TDuration::Seconds(1000));
 
-            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP,
-                MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId), bucketName, {}, dataFormat).SerializeAsString(), txId, [&]() {
-                    return csControllerGuard->GetFinishedExportsCount();
-                });
+            const auto backup = PrepareBackupCopy(runtime, sender, txId, tableId, bucketName, {}, dataFormat);
+            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, backup.SerializeAsString(), txId, [&]() {
+                return csControllerGuard->GetFinishedExportsCount();
+            });
             TestWaitCondition(runtime, "export", [&]() {
                 return NTestUtils::GetObjectKeys(bucketName, s3Client).size() == 3;
             });
@@ -651,10 +649,10 @@ Y_UNIT_TEST_SUITE(Restore) {
 
             ui64 writeId = 1;
             CommitBlob(runtime, sender, writeId, txId, planStep, tableId, NArrow::SerializeBatchNoCompression(batch), schema);
-            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP,
-                MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId), bucket, kWholeFileBytes).SerializeAsString(), txId, [&]() {
-                    return csControllerGuard->GetFinishedExportsCount();
-                });
+            const auto backup = PrepareBackupCopy(runtime, sender, txId, tableId, bucket, kWholeFileBytes);
+            RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, backup.SerializeAsString(), txId, [&]() {
+                return csControllerGuard->GetFinishedExportsCount();
+            });
             TestWaitCondition(runtime, "export", [&]() {
                 return NTestUtils::GetObjectKeys(bucket, s3Client).size() == 3;
             });

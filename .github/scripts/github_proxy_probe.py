@@ -39,12 +39,13 @@ def pack_size(directory):
 
 
 def receive_finished(progress):
-    # --progress emits these markers before local delta resolution/indexing ends.
+    # "Receiving objects: 100%" can precede the pack checksum. Git starts
+    # resolving deltas only after reading and verifying it.
     # Read a tail without moving the child's write offset or logging Git output.
     size = os.fstat(progress.fileno()).st_size
     offset = max(0, size - 65536)
     tail = os.pread(progress.fileno(), size - offset, offset)
-    return bool(re.search(rb"(?:^|[\r\n])(?:Receiving objects:\s+100%[^\r\n]*, done\.|Resolving deltas:)", tail))
+    return bool(re.search(rb"(?:^|[\r\n])Resolving deltas:", tail))
 
 
 def probe(config):

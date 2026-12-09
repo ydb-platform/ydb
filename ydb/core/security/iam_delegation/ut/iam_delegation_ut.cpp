@@ -58,9 +58,11 @@ struct TFixture {
     TIamDelegationSettings Settings;
 
     TFixture() {
+        Runtime.SetupNodeSubSystems = [this](ui32, TActorSystemSetup*) {
+            Runtime.AppendToLogSettings(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name<NLog::EComponent>);
+        };
         Runtime.Initialize();
-        Runtime.AppendToLogSettings(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
-            NKikimrServices::EServiceKikimr_Name<NLog::EComponent>);
         Runtime.SetLogPriority(NKikimrServices::IAM_DELEGATION, NLog::PRI_DEBUG);
         Sender = Runtime.AllocateEdgeActor();
 

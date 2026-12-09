@@ -1353,7 +1353,7 @@ public:
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
         if (AppConfig.GetAuthConfig().GetTokenManager().HasIamDelegation() &&
-            !AppConfig.HasReplicationConfig() && BaseConfig.GetReplicationConfig().HasIamServiceControl())
+            !AppConfig.HasReplicationConfig() && BaseConfig.HasReplicationConfig())
         {
             NIamDelegation::ApplyIamServiceControlDefaults(BaseConfig.GetReplicationConfig(),
                 *AppConfig.MutableAuthConfig()->MutableTokenManager()->MutableIamDelegation());

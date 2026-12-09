@@ -1584,16 +1584,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             sentIds[2].GetDDiskSlotId());
     }
 
-    Y_UNIT_TEST_F(
-        ShouldReplyForCoordinatorOnlyWhenNodeDisconnected,
-        TDBGFixture)
+    Y_UNIT_TEST_F(ShouldAnswerEveryDiskOnIndirectUndelivery, TDBGFixture)
     {
         const auto coordinatorHost = THostIndex(2);
 
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        transport->WriteToManyPBufferCoordinatorOnlyStatus =
-            NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
+        transport->WriteToManyPBuffersUndelivered = true;
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
 
         TPartitionDirectServiceMock service(true);
@@ -1639,15 +1636,19 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto writeResponse =
             pendingWrite.GetValue(WaitTimeout).GetValue(WaitTimeout);
 
-        // Only the coordinator host is present in the response with an error.
-        UNIT_ASSERT_VALUES_EQUAL(1, writeResponse.Responses.size());
-        UNIT_ASSERT_VALUES_EQUAL(
-            coordinatorHost,
-            writeResponse.Responses[0].HostIndex);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            E_FAIL,
-            writeResponse.Responses[0].Error.GetCode(),
-            FormatError(writeResponse.Responses[0].Error));
+        UNIT_ASSERT_VALUES_EQUAL(3, writeResponse.Responses.size());
+        for (const auto& hostResponse: writeResponse.Responses) {
+            if (hostResponse.HostIndex == coordinatorHost) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    E_FAIL,
+                    hostResponse.Error.GetCode(),
+                    FormatError(hostResponse.Error));
+            } else {
+                UNIT_ASSERT_C(
+                    IsCoordinatorFailedError(hostResponse.Error),
+                    FormatError(hostResponse.Error));
+            }
+        }
 
         // Coordinator host: the WriteToManyPBuffers inflight is drained and an
         // error is counted.

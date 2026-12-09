@@ -456,6 +456,9 @@ private:
 
         const auto& type = column.default_from_literal().type();
         const auto& itemType = type.has_optional_type() ? type.optional_type().item() : type;
+        if (itemType.has_pg_type()) {
+            return TYdbConclusionStatus::Fail("PostgreSQL types are not supported for STORED GENERATED columns");
+        }
         if (itemType.has_type_id()
             && (!Ydb::Type::PrimitiveTypeId_IsValid(itemType.type_id()) || !NScheme::NTypeIds::IsYqlType(itemType.type_id())))
         {
@@ -469,9 +472,6 @@ private:
         if (!ExtractColumnTypeInfo(typeInfo, typeMod, type, status, error)) {
             return TYdbConclusionStatus::Fail(TStringBuilder() << "Invalid type for STORED GENERATED column '"
                 << column.GetColumnName() << "': " << error);
-        }
-        if (typeInfo.GetTypeId() == NScheme::NTypeIds::Pg) {
-            return TYdbConclusionStatus::Fail("PostgreSQL types are not supported for STORED GENERATED columns");
         }
 
         const auto table = Self->Tables.at(tablePathId);

@@ -1580,8 +1580,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
-    // As in the old optimizer, a top-N sort over a row table read without ranges reads the table through an index
-    // whose key order matches the sort and that covers the read, so the read stops at the limit.
+    // A top-N read uses an index in sort order and only looks up payload columns for the winning keys.
     Y_UNIT_TEST(TopSortSelectsIndex) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1631,9 +1630,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             TString Expected;
             // The table the query reads, a path relative to /Root.
             TString Table;
-            // Whether the read returns the rows in the order of the sort and takes its limit, so the plan has no sort.
+            // Whether the read uses the key order and takes the limit.
             bool SortedRead;
             bool Reverse = false;
+            ui64 LookupRows = 0;
         };
 
         const std::vector<TCase> cases = {
@@ -1648,8 +1648,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, b, c from `/Root/t` order by s limit 2", "[[2;2;[4]];[2;1;[1]]]", "t/idx_s/indexImplTable", true},
             // The main table is read in the order of its key without an index.
             {"select a, b, c from `/Root/t` order by a, b limit 2", "[[0;9;[5]];[1;1;#]]", "t", true},
-            // An index that does not cover the read is not chosen, it needs a lookup into the main table.
-            {"select a, b, s from `/Root/t` order by c limit 2", "[[1;1;[\"d\"]];[2;1;[\"b\"]]]", "t", false},
+            // The index supplies the winning primary keys before the lookup fetches s.
+            {"select a, b, s from `/Root/t` order by c limit 2", "[[1;1;[\"d\"]];[2;1;[\"b\"]]]", "t/idx_c/indexImplTable", true, false, 2},
+            {"select a, b, s from `/Root/t` view idx_c order by c limit 2", "[[1;1;[\"d\"]];[2;1;[\"b\"]]]", "t/idx_c/indexImplTable", true, false, 2},
+            {"select c as x, s from `/Root/t` order by x desc limit 2 offset 1", "[[[4];[\"a\"]];[[3];[\"c\"]]]", "t/idx_c/indexImplTable", true, true, 3},
+            // The first two index entries fail this payload filter. It must run before the limit.
+            {"select s from `/Root/t` view idx_c where s = 'c' order by c limit 2", "[[[\"c\"]]]", "t/idx_c/indexImplTable", false},
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -1668,9 +1672,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'\"ItemsLimit\""), testCase.SortedRead, query << ", ast: " << ast);
             UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'\"Reverse\""), testCase.Reverse, query << ", ast: " << ast);
 
-            auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+            if (testCase.LookupRows) {
+                AssertTableStats(result, "/Root/t", {.ExpectedReads = testCase.LookupRows});
+                AssertTableStats(result, "/Root/" + testCase.Table, {.ExpectedReads = testCase.LookupRows});
+            }
         }
     }
 

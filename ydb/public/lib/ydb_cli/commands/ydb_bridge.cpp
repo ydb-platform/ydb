@@ -429,7 +429,8 @@ int TCommandBridgeConvert::Run(TConfig& config) {
 }
 
 TCommandBridgeSetBackupCredentials::TCommandBridgeSetBackupCredentials(bool allowEmptyDatabase)
-    : TYdbCommand("set-backup-credentials", {}, "Install or rotate the S3 credentials for a backup pile.")
+    : TYdbCommand("set-backup-credentials", {}, "Install or rotate the S3 credentials for a backup pile. "
+        "After acceptance, follow member revisions with admin cluster bridge list groups --pile <pile> --detailed.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {}
 

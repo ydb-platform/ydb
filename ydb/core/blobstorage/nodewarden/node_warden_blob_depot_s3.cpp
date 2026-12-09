@@ -47,7 +47,6 @@ namespace NKikimr::NStorage {
             return;
         }
         if (changed) {
-            rec.GroupId = msg.GroupId;
             const TActorId previous = rec.Router;
             if (!rec.LastEndpoint || !MessageDifferencer::Equals(
                     NBlobDepot::GetS3Route(rec.Settings), NBlobDepot::GetS3Route(msg.Settings))) {
@@ -60,10 +59,9 @@ namespace NKikimr::NStorage {
                 S3EndpointHandoffs.erase(handoff);
             }
             rec.Settings = std::move(msg.Settings);
-            IActor* routerActor = NBlobDepot::CreateBlobDepotS3Router(rec.Settings, tabletId, rec.LastEndpoint, SelfId());
+            IActor* routerActor = NBlobDepot::CreateBlobDepotS3Router(rec.Settings, tabletId, rec.LastEndpoint);
             rec.Router = Register(routerActor, TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
             as->RegisterLocalService(MakeBlobDepotS3RouterID(tabletId), rec.Router);
-            RequestBackupCredentials(tabletId, rec);
             if (previous) {
                 Send(previous, new TEvents::TEvPoison);
             }
@@ -127,41 +125,6 @@ namespace NKikimr::NStorage {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, rec.Router,
                 SelfId(), nullptr, 0));
             BlobDepotS3Routers.erase(it);
-        }
-    }
-
-    void TNodeWarden::RequestBackupCredentials(ui64 tabletId, TBlobDepotS3RouterRec& rec) {
-        if (!RegisteredController || !rec.GroupId || !rec.Settings.HasCredentialRef()) {
-            return;
-        }
-        // A tablet can start its local router before this node starts a proxy for its virtual group.
-        // Register interest in the group on the same controller pipe before requesting its credentials.
-        SendToController(std::make_unique<TEvBlobStorage::TEvControllerGetGroup>(LocalNodeId, rec.GroupId));
-        auto request = std::make_unique<TEvBlobStorage::TEvControllerGetBackupCredentials>();
-        request->Record.SetGroupId(rec.GroupId);
-        request->Record.SetTabletId(tabletId);
-        request->Record.SetSettingsDigest(NBlobDepot::BackupCredentialSettingsDigest(rec.Settings));
-        rec.CredentialCookie = ++NextBackupCredentialCookie;
-        SendToController(std::move(request), rec.CredentialCookie);
-    }
-
-    void TNodeWarden::Handle(TEvBlobStorage::TEvControllerBackupCredentials::TPtr ev) {
-        auto& record = ev->Get()->Record;
-        const auto it = BlobDepotS3Routers.find(record.GetTabletId());
-        if (RegisteredController && ev->Sender == RegisteredController && it != BlobDepotS3Routers.end() &&
-                it->second.CredentialCookie && it->second.CredentialCookie == ev->Cookie) {
-            Send(it->second.Router, new TEvNodeWardenBlobDepotS3Credentials(record.GetRevision(),
-                std::move(*record.MutableAccessKey()), std::move(*record.MutableSecretKey())));
-        }
-    }
-
-    void TNodeWarden::Handle(TEvBlobStorage::TEvControllerBackupCredentialsChanged::TPtr ev) {
-        if (RegisteredController && ev->Sender == RegisteredController) {
-            for (auto& [tabletId, rec] : BlobDepotS3Routers) {
-                if (rec.Settings.GetCredentialRef() == ev->Get()->Record.GetCredentialRef()) {
-                    RequestBackupCredentials(tabletId, rec);
-                }
-            }
         }
     }
 

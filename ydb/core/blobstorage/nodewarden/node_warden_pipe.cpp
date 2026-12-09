@@ -20,7 +20,7 @@ void TNodeWarden::EstablishPipe() {
         .MaxRetryTime = TDuration::Seconds(5),
         .DoFirstRetryInstantly = false,
     }));
-    RegisteredController = {};
+    RegisteredAtController = false;
     ++ControllerServiceSetGeneration;
     ControllerServicesDropped = false; // this registration brings full state
 

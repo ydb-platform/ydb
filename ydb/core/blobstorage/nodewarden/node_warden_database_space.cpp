@@ -16,8 +16,8 @@ namespace {
 
 } // anonymous
 
-void TNodeWarden::OnRegisteredAtController(TActorId controller) {
-    RegisteredController = controller;
+void TNodeWarden::OnRegisteredAtController() {
+    RegisteredAtController = true;
 
     // BSC drops node's subscriptions on registration, so we report the full set here
     if (!DatabaseSpaceSubscriptions.empty()) {
@@ -117,7 +117,7 @@ void TNodeWarden::RemoveDatabaseSpaceSubscriber(const TActorId& subscriber, TPat
 
 void TNodeWarden::SendDatabaseSpaceRequest(std::unique_ptr<TEvBlobStorage::TEvControllerSubscribeDatabaseSpace> request) {
     // until the registration is confirmed, the changes are kept locally; the full set is sent on confirmation
-    if (RegisteredController && (request->Record.SubscribeSize() || request->Record.UnsubscribeSize())) {
+    if (RegisteredAtController && (request->Record.SubscribeSize() || request->Record.UnsubscribeSize())) {
         SendToController(std::move(request));
     }
 }

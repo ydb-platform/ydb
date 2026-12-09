@@ -914,10 +914,6 @@ Y_UNIT_TEST_SUITE(BridgeBackupCredentials) {
         UNIT_ASSERT_VALUES_EQUAL(body.GetPileName(), "archive");
         UNIT_ASSERT(body.GetAccessKey() == request.access_key() && body.GetSecretKey() == request.secret_key());
         UNIT_ASSERT(!submission->Get()->ToString().Contains(request.secret_key()));
-        TEvBlobStorage::TEvControllerBackupCredentials delivery;
-        delivery.Record.SetAccessKey(request.access_key());
-        delivery.Record.SetSecretKey(request.secret_key());
-        UNIT_ASSERT(!delivery.ToString().Contains(request.access_key()) && !delivery.ToString().Contains(request.secret_key()));
         UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(body.GetUserToken()).GetUserSID(), "alice");
         auto result = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>();
         result->Record.SetStatus(Ydb::StatusIds::SUCCESS);

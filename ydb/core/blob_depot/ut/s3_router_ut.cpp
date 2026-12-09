@@ -406,52 +406,6 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         UNIT_ASSERT_STRING_CONTAINS(storage.GetLastRequestHeaders(), "Credential=rotated-access/");
     }
 
-    Y_UNIT_TEST(ReferencedCredentialsSignQueuedReadsAndRotateWithoutChangingRoute) {
-        TStallingS3Server storage(4, TDuration::Zero());
-        TTestActorRuntime runtime;
-        runtime.SetUseRealInterconnect();
-        runtime.Initialize(TAppPrepare().Unwrap());
-        const auto warden = runtime.AllocateEdgeActor();
-        const auto other = runtime.AllocateEdgeActor();
-
-        NKikimrBlobDepot::TS3BackendSettings settings;
-        auto* s3 = settings.MutableSettings();
-        SetStallingEndpoint(*s3, storage.GetPort());
-        s3->ClearAccessKey();
-        s3->ClearSecretKey();
-        settings.SetCredentialRef("archive");
-        const auto router = runtime.Register(CreateBlobDepotS3Router(settings, 12345, {}, warden));
-
-        auto read = [&] {
-            auto result = MakeIntrusive<TGetResult>();
-            const auto collector = runtime.Register(new TGetCollector(result));
-            SendRouterGet(runtime, router, collector, "value", TDuration::Seconds(30));
-            return result;
-        };
-        auto install = [&](TActorId sender, ui64 revision, const TString& key) {
-            runtime.Send(new IEventHandle(router, sender,
-                new NStorage::TEvNodeWardenBlobDepotS3Credentials(revision, key, "secret")), 0, true);
-        };
-        auto first = read();
-        install(other, 99, "wrong-sender");
-        install(warden, 1, "first");
-        WaitReal(runtime, [&] { return first->Done.load(); });
-        UNIT_ASSERT_C(first->Ok.load(), first->Error);
-        UNIT_ASSERT_STRING_CONTAINS(storage.GetLastRequestHeaders(), "Credential=first/");
-
-        install(warden, 2, "second");
-        install(warden, 1, "stale");
-        auto second = read();
-        WaitReal(runtime, [&] { return second->Done.load(); });
-        UNIT_ASSERT_C(second->Ok.load(), second->Error);
-        UNIT_ASSERT_STRING_CONTAINS(storage.GetLastRequestHeaders(), "Credential=second/");
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetRequestsReceived(), 2);
-
-        auto otherRef = settings;
-        otherRef.SetCredentialRef("rotated-reference");
-        UNIT_ASSERT_VALUES_EQUAL(TS3DeleteContext::MakeRouteKey(settings), TS3DeleteContext::MakeRouteKey(otherRef));
-    }
-
     Y_UNIT_TEST(BalancerPollHappyPath) {
         TTestActorRuntime runtime;
         runtime.SetUseRealInterconnect();

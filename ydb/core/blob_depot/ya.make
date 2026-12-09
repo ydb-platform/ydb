@@ -82,7 +82,6 @@ LIBRARY()
     )
 
     PEERDIR(
-        library/cpp/openssl/crypto
         ydb/core/blobstorage/base
         ydb/core/blobstorage/groupinfo
         ydb/core/blobstorage/testing/group_overseer

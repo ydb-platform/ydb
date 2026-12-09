@@ -19,23 +19,6 @@ message TSetBackupCredentialsResult {
     string Error = 2;
 }
 
-message TGetBackupCredentials {
-    uint32 GroupId = 1;
-    uint64 TabletId = 2;
-    bytes SettingsDigest = 3;
-}
-
-message TBackupCredentials {
-    uint64 TabletId = 1;
-    uint64 Revision = 2;
-    string AccessKey = 3 [(Ydb.sensitive) = true];
-    string SecretKey = 4 [(Ydb.sensitive) = true];
-}
-
-message TBackupCredentialsChanged {
-    string CredentialRef = 1;
-}
-
 // A read-only controller request. All observations are derived from existing bridge state.
 message TStorageQuery {
     enum EView {

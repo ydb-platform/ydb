@@ -26,7 +26,7 @@ namespace NKikimr::NBlobDepot {
             S3RouterGeneration = BlobDepotGeneration;
             S3WrapperId = {};
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(TabletId, S3RouterGeneration, *S3BackendSettings, VirtualGroupId),
+                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(TabletId, S3RouterGeneration, *S3BackendSettings),
                 0, ConnectionInstance);
             S3BasePath = MakeS3BasePath(settings, name);
         }

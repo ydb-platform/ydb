@@ -72,8 +72,6 @@ message TS3BackendSettings {
     optional uint32 MetricsPushIntervalMs = 9 [default = 2500];
     optional uint32 MaxRetiringWrappers = 10 [default = 8];
     optional uint32 MinRetireGracePeriodSec = 11 [default = 60];
-    // Name of the credential pair installed for a backup pile. Only the local S3 client receives its value.
-    optional string CredentialRef = 12;
 }
 
 message TBlobDepotConfig {

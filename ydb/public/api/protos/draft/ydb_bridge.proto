@@ -325,7 +325,7 @@ message ConvertToBridgeResponse {
 message ConvertToBridgeResult {
 }
 
-// Install or replace the credential pair referenced by this backup pile.
+// Install or replace S3 credentials for the named backup pile.
 message SetBackupCredentialsRequest {
     Ydb.Operations.OperationParams operation_params = 1;
     string pile_name = 2;

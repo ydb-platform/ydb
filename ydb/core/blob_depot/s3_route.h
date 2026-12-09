@@ -3,18 +3,10 @@
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 
-#include <library/cpp/openssl/crypto/sha.h>
-
 namespace NKikimr::NBlobDepot {
-
-    inline TString BackupCredentialSettingsDigest(const NKikimrBlobDepot::TS3BackendSettings& settings) {
-        const auto digest = NOpenSsl::NSha256::Calc(settings.SerializeAsString());
-        return TString(reinterpret_cast<const char*>(digest.data()), digest.size());
-    }
 
     // Keep unknown and newly introduced fields in the comparison until their routing semantics are known.
     inline NKikimrBlobDepot::TS3BackendSettings GetS3Route(NKikimrBlobDepot::TS3BackendSettings route) {
-        route.ClearCredentialRef();
         route.ClearSyncMode();
         route.ClearAsyncMode();
         route.ClearBalancerRefreshSecMin();

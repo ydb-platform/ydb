@@ -1139,7 +1139,6 @@ public:
         std::map<TString, NPDisk::TDriveData> KnownDrives;
         THashSet<TGroupId> WaitingForGroups;
         THashSet<TGroupId> GroupsRequested;
-        std::set<std::pair<TString, TString>> BackupCredentialRefs; // (pile, reference) requested on this registration
         bool DeclarativePDiskManagement = false;
         bool Registered = false;
 
@@ -1731,6 +1730,44 @@ public:
         void OnCommit() {}
         void OnClone(const THolder<TDriveSerialInfo>&) {}
     };
+
+    struct TBackupPileS3Settings {
+        using Table = Schema::BackupPileS3Settings;
+        ui64 DefinitionGeneration = 0;
+        ui64 Revision = 0;
+        TString Settings;
+
+        bool MatchesDefinition(const TBridgeInfo::TPile& pile) const {
+            return DefinitionGeneration && DefinitionGeneration == pile.BackupDefinitionGeneration;
+        }
+
+        NKikimrBlobStorage::TBlobDepotS3Update GetUpdate() const {
+            NKikimrBlobStorage::TBlobDepotS3Update update;
+            Y_ABORT_UNLESS(update.ParseFromString(Settings));
+            return update;
+        }
+
+        template<typename T>
+        static void Apply(TBlobStorageController*, T&& callback) {
+            static TTableAdapter<Table, TBackupPileS3Settings, Table::DefinitionGeneration, Table::Revision, Table::Settings> adapter(
+                &TBackupPileS3Settings::DefinitionGeneration, &TBackupPileS3Settings::Revision, &TBackupPileS3Settings::Settings);
+            callback(&adapter);
+        }
+    };
+
+    using TBackupPileSettingsMap = TMap<TString, TBackupPileS3Settings>;
+    TBackupPileSettingsMap BackupPileS3Settings;
+
+    static const TBackupPileS3Settings* FindBackupPileS3Settings(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = settings.FindPtr(pile.Name);
+        return row && row->MatchesDefinition(pile) ? row : nullptr;
+    }
+
+    // Both the bridge profile and the BSC overrides have monotonically increasing revisions.
+    static ui64 GetBackupConfigRevision(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = FindBackupPileS3Settings(pile, settings);
+        return pile.BackupConfigRevision + (row ? row->Revision : 0);
+    }
 
     struct TBlobDepotDeleteQueueInfo {
         using Table = Schema::BlobDepotDeleteQueue;
@@ -2663,7 +2700,6 @@ private:
     NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus(TGroupId groupId);
     void Handle(TEvBlobStorage::TEvControllerQueryBridgeStorage::TPtr& ev);
     void Handle(TEvBlobStorage::TEvControllerSetBackupCredentials::TPtr ev);
-    void Handle(TEvBlobStorage::TEvControllerGetBackupCredentials::TPtr ev);
     Ydb::StatusIds::StatusCode SelectBridgeStoragePools(const NKikimrBridge::TStorageQuery& query,
         std::set<TBoxStoragePoolId>& selected, NBridgeStorage::TReportBudget& budget, TString& error) const;
 
@@ -2854,7 +2890,6 @@ public:
             case TEvBlobStorage::EvControllerScrubQuantumFinished:
             case TEvBlobStorage::EvControllerScrubReportQuantumInProgress:
             case TEvBlobStorage::EvControllerUpdateNodeDrives:
-            case TEvBlobStorage::EvControllerGetBackupCredentials:
             case TEvBlobStorage::EvControllerSubscribeDatabaseSpace:
             case TEvBlobStorage::EvControllerNodeReport: {
                 if (const auto pipeIt = PipeServerToNode.find(ev.Recipient); pipeIt == PipeServerToNode.end()) {
@@ -2890,7 +2925,6 @@ public:
             hFunc(TEvBlobStorage::TEvControllerGetGroup, Handle);
             hFunc(TEvBlobStorage::TEvControllerQueryBridgeStorage, Handle);
             hFunc(TEvBlobStorage::TEvControllerSetBackupCredentials, Handle);
-            hFunc(TEvBlobStorage::TEvControllerGetBackupCredentials, Handle);
             hFunc(TEvBlobStorage::TEvControllerSelectGroups, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateGroupStat, Handle);

@@ -78,6 +78,8 @@ namespace NKikimr {
             TCowHolder<std::set<std::pair<TBoxStoragePoolId, TGroupId>>> StoragePoolGroups;
             TCowHolder<TMap<TGroupId, TBlobDepotDeleteQueueInfo>> BlobDepotDeleteQueue;
 
+            TCowHolder<TBackupPileSettingsMap> BackupPileS3Settings;
+
             // system-level configuration
             TOverlayMap<TPDiskId, TPDiskInfo> PDisks;
             TOverlayMap<TSerial, TDriveSerialInfo> DrivesSerials;
@@ -197,6 +199,7 @@ namespace NKikimr {
                 , StoragePools(&controller.StoragePools)
                 , StoragePoolGroups(&controller.StoragePoolGroups)
                 , BlobDepotDeleteQueue(&controller.BlobDepotDeleteQueue)
+                , BackupPileS3Settings(&controller.BackupPileS3Settings)
                 , PDisks(controller.PDisks)
                 , DrivesSerials(controller.DrivesSerials)
                 , Nodes(&controller.Nodes)
@@ -250,6 +253,7 @@ namespace NKikimr {
                 StoragePools.Commit();
                 StoragePoolGroups.Commit();
                 BlobDepotDeleteQueue.Commit();
+                BackupPileS3Settings.Commit();
                 PDisks.Commit();
                 DrivesSerials.Commit();
                 Nodes.Commit();
@@ -270,7 +274,7 @@ namespace NKikimr {
 
             bool Changed() const {
                 return DataCenterStates.Changed() || HostConfigs.Changed() || Boxes.Changed() || StoragePools.Changed() ||
-                    StoragePoolGroups.Changed() || BlobDepotDeleteQueue.Changed() || PDisks.Changed() ||
+                    StoragePoolGroups.Changed() || BackupPileS3Settings.Changed() || BlobDepotDeleteQueue.Changed() || PDisks.Changed() ||
                     DrivesSerials.Changed() || Nodes.Changed() || VSlots.Changed() || Groups.Changed() ||
                     IndexGroupSpeciesToGroup.Changed() || NextGroupId.Changed() || NextStoragePoolId.Changed() ||
                     SerialManagementStage.Changed() || NextVirtualGroupId.Changed();
@@ -346,6 +350,10 @@ namespace NKikimr {
                 return res;
             }
 
+            void UpdateBlobDepotS3(const NKikimrBlobStorage::TUpdateBlobDepotS3& cmd);
+            NKikimrBlobDepot::TS3BackendSettings GetBackupPileS3Backend(const TBridgeInfo::TPile& pile) const;
+            void ReconfigureVirtualGroup(const TString& name, bool confirmRouteChange,
+                const NKikimrBlobDepot::TS3BackendSettings* replacement, const NKikimrBlobStorage::TBlobDepotS3Update* update);
             void ValidateBackupPileInfrastructure(const TBridgeInfo::TPile& pile) const;
 
             TGroupId CreateVirtualGroup(const NKikimrBlobStorage::TAllocateVirtualGroup& cmd,
@@ -514,6 +522,7 @@ namespace NKikimr {
             void ExecuteStep(const NKikimrBlobStorage::TMovePDisk& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TPopulatePDisk& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TUpdateBridgeGroupInfo& cmd, TStatus& status);
+            void ExecuteStep(const NKikimrBlobStorage::TUpdateBlobDepotS3& cmd, TStatus&) { UpdateBlobDepotS3(cmd); }
             void ExecuteStep(const NKikimrBlobStorage::TReconfigureVirtualGroup& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TRecommissionGroups& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TDefineDDiskPool& cmd, TStatus& status);

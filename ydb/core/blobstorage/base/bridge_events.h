@@ -38,15 +38,4 @@ namespace NKikimr {
     struct TEvBlobStorage::TEvControllerSetBackupCredentialsResult : TEventPB<TEvControllerSetBackupCredentialsResult,
             NKikimrBridge::TSetBackupCredentialsResult, TEvBlobStorage::EvControllerSetBackupCredentialsResult> {};
 
-    struct TEvBlobStorage::TEvControllerGetBackupCredentials : TEventPB<TEvControllerGetBackupCredentials,
-            NKikimrBridge::TGetBackupCredentials, TEvBlobStorage::EvControllerGetBackupCredentials> {};
-
-    struct TEvBlobStorage::TEvControllerBackupCredentials : TEventPB<TEvControllerBackupCredentials,
-            NKikimrBridge::TBackupCredentials, TEvBlobStorage::EvControllerBackupCredentials> {
-        TString ToString() const override { return ToStringHeader(); }
-    };
-
-    struct TEvBlobStorage::TEvControllerBackupCredentialsChanged : TEventPB<TEvControllerBackupCredentialsChanged,
-            NKikimrBridge::TBackupCredentialsChanged, TEvBlobStorage::EvControllerBackupCredentialsChanged> {};
-
 } // namespace NKikimr

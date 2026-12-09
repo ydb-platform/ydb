@@ -2363,11 +2363,10 @@
         }
     },
     {
-        "TableId": 138,
-        "TableName": "BackupPileCredentials",
+        "TableId": 139,
+        "TableName": "BackupPileS3Settings",
         "TableKey": [
-            1,
-            2
+            1
         ],
         "ColumnsAdded": [
             {
@@ -2377,23 +2376,18 @@
             },
             {
                 "ColumnId": 2,
-                "ColumnName": "CredentialRef",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 3,
                 "ColumnName": "Revision",
                 "ColumnType": "Uint64"
             },
             {
-                "ColumnId": 4,
-                "ColumnName": "AccessKey",
+                "ColumnId": 3,
+                "ColumnName": "Settings",
                 "ColumnType": "String"
             },
             {
-                "ColumnId": 5,
-                "ColumnName": "SecretKey",
-                "ColumnType": "String"
+                "ColumnId": 4,
+                "ColumnName": "DefinitionGeneration",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -2403,8 +2397,7 @@
                     1,
                     2,
                     3,
-                    4,
-                    5
+                    4
                 ],
                 "RoomID": 0,
                 "Codec": 0,

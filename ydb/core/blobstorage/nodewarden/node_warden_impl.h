@@ -7,7 +7,6 @@
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
-#include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/dsproxy/group_sessions.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_nodemon.h>
 #include <ydb/core/blobstorage/dsproxy/mock/dsproxy_mock.h>
@@ -523,9 +522,9 @@ namespace NKikimr::NStorage {
         };
 
         std::map<TPathId, TDatabaseSpaceSubscription> DatabaseSpaceSubscriptions; // database's domain key -> subscription
-        TActorId RegisteredController; // BSC that confirmed registration over the current pipe
+        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
 
-        void OnRegisteredAtController(TActorId controller);
+        void OnRegisteredAtController();
         void Handle(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace::TPtr ev);
         void Handle(TEvBlobStorage::TEvControllerDatabaseSpaceState::TPtr ev);
         void Handle(TEvents::TEvUndelivered::TPtr ev);
@@ -822,10 +821,7 @@ namespace NKikimr::NStorage {
         // The router is created lazily on the first acquire and destroyed when the last
         // consumer (tablet or agent) releases it.
 
-        ui64 NextBackupCredentialCookie = 0;
         struct TBlobDepotS3RouterRec {
-            ui32 GroupId = 0;
-            ui64 CredentialCookie = 0;
             TActorId Router;
             ui32 Generation = 0;
             NKikimrBlobDepot::TS3BackendSettings Settings;
@@ -848,9 +844,6 @@ namespace NKikimr::NStorage {
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenAcquireBlobDepotS3Router>> ev);
         void Handle(TAutoPtr<TEventHandle<TEvNodeWardenReleaseBlobDepotS3Router>> ev);
         void TerminateBlobDepotS3Routers();
-        void RequestBackupCredentials(ui64 tabletId, TBlobDepotS3RouterRec& rec);
-        void Handle(TEvBlobStorage::TEvControllerBackupCredentials::TPtr ev);
-        void Handle(TEvBlobStorage::TEvControllerBackupCredentialsChanged::TPtr ev);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 

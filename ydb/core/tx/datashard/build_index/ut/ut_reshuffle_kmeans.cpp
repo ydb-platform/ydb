@@ -162,7 +162,7 @@ Y_UNIT_TEST_SUITE (TTxDataShardReshuffleKMeansScan) {
         NTableIndex::NKMeans::TClusterId parent, const std::vector<TString>& level,
         NKikimrTxDataShard::EKMeansState upload, VectorIndexSettings::VectorType type,
         VectorIndexSettings::Metric metric, ui32 maxBatchRows,
-        TVector<TString>& outInProgressKeys, ui64 maxCheckpointBytes = 0)
+        TVector<TString>& outInProgressKeys, ui64 maxCheckpointBytes = 0, ui32 overlapClusters = 0)
     {
         auto id = sId.fetch_add(1, std::memory_order_relaxed);
         auto& runtime = *server->GetRuntime();
@@ -193,6 +193,7 @@ Y_UNIT_TEST_SUITE (TTxDataShardReshuffleKMeansScan) {
         *rec.MutableClusters() = {level.begin(), level.end()};
         rec.SetParent(parent);
         rec.SetChild(parent + 1);
+        rec.SetOverlapClusters(overlapClusters);
         rec.SetEmbeddingColumn("embedding");
         rec.AddDataColumns("data");
         rec.SetDatabaseName(kDatabaseName);
@@ -934,6 +935,51 @@ Y_UNIT_TEST_SUITE (TTxDataShardReshuffleKMeansScan) {
         UNIT_ASSERT(posting.Contains("key = 3,"));
         UNIT_ASSERT(posting.Contains("key = 4,"));
         UNIT_ASSERT(posting.Contains("key = 5,"));
+    }
+
+    Y_UNIT_TEST(OverlapPostingsResumeInBatches) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateMainTable(server, sender, TShardedTableOptions().Shards(1));
+        CreatePostingTable(server, sender, TShardedTableOptions().Shards(1));
+        ExecSQL(server, sender,
+            R"(UPSERT INTO `/Root/table-main` (key, embedding, data) VALUES (1, "mm\x02", "one");)");
+
+        constexpr ui32 clusters = 6;
+        THashSet<ui64> parents;
+        size_t acknowledged = 0;
+        auto upload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
+            const TSerializedCellVec key(record.GetRows(0).GetKeyColumns());
+            UNIT_ASSERT(parents.insert(key.GetCells().at(0).AsValue<ui64>()).second);
+        });
+        auto uploadAck = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, Ydb::StatusIds::SUCCESS);
+            ++acknowledged;
+        });
+        auto progress = runtime.AddObserver<TEvDataShard::TEvReshuffleKMeansResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS || record.GetStatus() == NKikimrIndexBuilder::DONE) {
+                UNIT_ASSERT_VALUES_EQUAL(acknowledged, clusters);
+            }
+            if (record.GetStatus() == NKikimrIndexBuilder::DONE) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetMeteringStats().GetReadRows(), 1);
+            }
+        });
+
+        TVector<TString> inProgressKeys;
+        DoReshuffleKMeansCollectProgress(server, sender, 0, std::vector<TString>(clusters, "mm\2"),
+            NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING,
+            VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::DISTANCE_COSINE,
+            0 /*maxBatchRows*/, inProgressKeys, 1 /*maxCheckpointBytes*/, clusters);
+        UNIT_ASSERT_VALUES_EQUAL(parents.size(), clusters);
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged, clusters);
     }
 
     Y_UNIT_TEST(MainToPostingResumeFromLastKeyAck) {

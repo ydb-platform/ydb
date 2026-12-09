@@ -413,6 +413,16 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             UNIT_ASSERT_VALUES_EQUAL(scanSettings.GetMaxPrefixCacheBytes(), SmallBatch ? 1_MB : 8_MB);
             sawLocalScan = true;
         });
+        bool sawOversizedUpload = false;
+        auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            for (const auto& row : record.GetRows()) {
+                if (row.GetValueColumns().size() > 2_MB) {
+                    UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
+                    sawOversizedUpload = true;
+                }
+            }
+        });
         auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/KeyVectors", index);
         auto* scanSettings = request->Record.MutableSettings()->MutableScanSettings();
         scanSettings->Clear();
@@ -422,6 +432,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
         env.TestWaitNotification(runtime, txId);
         UNIT_ASSERT(sawLocalScan);
+        UNIT_ASSERT(sawOversizedUpload);
         const auto status = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
         UNIT_ASSERT_VALUES_EQUAL_C(status.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             status.DebugString());
@@ -491,18 +502,14 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             }
         });
 
-        struct TUploadBatch {
-            ui64 Bytes = 0;
-            ui64 LastRowBytes = 0;
-        };
-        THashMap<ui64, TVector<TUploadBatch>> uploadBatches;
+        THashMap<ui64, TVector<ui64>> uploadBytes;
         auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
             const auto& record = ev->Get()->Record;
-            auto& batch = uploadBatches[record.GetTableId()].emplace_back();
+            ui64 bytes = 0;
             for (const auto& row : record.GetRows()) {
-                batch.LastRowBytes = row.GetKeyColumns().size() + row.GetValueColumns().size();
-                batch.Bytes += batch.LastRowBytes;
+                bytes += row.GetKeyColumns().size() + row.GetValueColumns().size();
             }
+            uploadBytes[record.GetTableId()].push_back(bytes);
         });
 
         Ydb::Table::TableIndex index;
@@ -534,23 +541,127 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         const TString levelPath = "/MyRoot/Vectors/idx/indexImplLevelTable";
         const auto level = DescribePath(runtime, levelPath, true, true, true);
         TestDescribeResult(level, {NLs::PathExist});
-        const auto& levelBatches = uploadBatches.at(level.GetPathDescription().GetSelf().GetPathId());
+        const auto& levelBatches = uploadBytes.at(level.GetPathDescription().GetSelf().GetPathId());
         UNIT_ASSERT_GT(levelBatches.size(), 1);
-        for (const auto& batch : levelBatches) {
-            UNIT_ASSERT_LE(batch.Bytes, 2_MB);
+        for (const ui64 bytes : levelBatches) {
+            UNIT_ASSERT_LE(bytes, 2_MB);
         }
 
         const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
         const auto posting = DescribePath(runtime, postingPath, true, true, true);
         TestDescribeResult(posting, {NLs::PathExist});
-        const auto& postingBatches = uploadBatches.at(posting.GetPathDescription().GetSelf().GetPathId());
+        const auto& postingBatches = uploadBytes.at(posting.GetPathDescription().GetSelf().GetPathId());
         UNIT_ASSERT_GT(postingBatches.size(), 1);
-        for (const auto& batch : postingBatches) {
-            // Posting uploads check the limit after appending a row.
-            UNIT_ASSERT_LE(batch.Bytes - batch.LastRowBytes, 2_MB);
+        for (const ui64 bytes : postingBatches) {
+            UNIT_ASSERT_LE(bytes, 2_MB);
         }
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, levelPath), rows);
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rows);
+    }
+
+    Y_UNIT_TEST_TWIN(KMeansOverlapPostingBatches, Prefixed) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "prefix" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "payload" Type: "String" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        constexpr ui32 clusters = 128;
+        const TString largePayload(512_KB, 'a');
+        TVector<TString> embeddings(Reserve(clusters));
+        TVector<TCell> cells(Reserve(4 * clusters));
+        TVector<float> coordinates(clusters);
+        for (ui32 key = 0; key < clusters; ++key) {
+            coordinates[key] = 1.0f;
+            auto& embedding = embeddings.emplace_back(reinterpret_cast<const char*>(coordinates.data()), clusters * sizeof(float));
+            embedding.push_back(char(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT));
+            coordinates[key] = 0.0f;
+            cells.push_back(TCell::Make(key));
+            cells.push_back(TCell::Make(ui32(0)));
+            cells.emplace_back(embedding.data(), embedding.size());
+            const TStringBuf payload = key == 0 ? TStringBuf(largePayload) : TStringBuf("small");
+            cells.emplace_back(payload.data(), payload.size());
+        }
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            {1, 2, 3, 4}, TSerializedCellMatrix(cells, clusters, 4), true);
+
+        using TScanRequest = std::conditional_t<Prefixed, TEvDataShard::TEvPrefixKMeansRequest, TEvDataShard::TEvLocalKMeansRequest>;
+        TBlockEvents<TScanRequest> scan(runtime, [](const auto& ev) {
+            if constexpr (!Prefixed) {
+                // Exercise physical reads for local K-means and cached replay for the prefixed scan.
+                ev->Get()->Record.MutableScanSettings()->SetMaxPrefixCacheBytes(0);
+            }
+            return true;
+        });
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        if (Prefixed) {
+            index.add_index_columns("prefix");
+        }
+        index.add_index_columns("embedding");
+        index.add_data_columns("payload");
+        auto* tree = index.mutable_global_vector_kmeans_tree_index()->mutable_vector_settings();
+        tree->set_clusters(clusters);
+        tree->set_levels(1);
+        tree->set_overlap_clusters(clusters);
+        tree->set_overlap_ratio(0); // Keep every matching centroid.
+        auto* settings = tree->mutable_settings();
+        settings->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN);
+        settings->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
+        settings->set_vector_dimension(clusters);
+        auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", "/MyRoot/Vectors", index);
+        request->Record.MutableSettings()->MutableScanSettings()->Clear();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
+        runtime.WaitFor("K-means scan request", [&] { return !scan.empty(); });
+
+        const auto& scanRequest = scan.front()->Get()->Record;
+        const bool withForeign = scanRequest.GetOverlapOutForeign();
+        const auto output = DescribePath(runtime, scanRequest.GetOutputName(), true, true, true);
+        TestDescribeResult(output, {NLs::PathExist});
+        const ui64 outputId = output.GetPathDescription().GetSelf().GetPathId();
+
+        const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
+        THashSet<ui64> largeRowParents;
+        THashSet<ui64> domesticParents;
+        auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTableId() != outputId) {
+                return;
+            }
+            ui64 bytes = 0;
+            for (const auto& row : record.GetRows()) {
+                bytes += row.GetKeyColumns().size() + row.GetValueColumns().size();
+                const TSerializedCellVec key(row.GetKeyColumns());
+                if (key.GetCells().at(withForeign ? 0 : 1).AsValue<ui32>() == 0) {
+                    const TSerializedCellVec value(row.GetValueColumns());
+                    UNIT_ASSERT(value.GetCells().back().AsBuf() == largePayload);
+                    const ui64 parent = key.GetCells().at(withForeign ? 1 : 0).AsValue<ui64>();
+                    largeRowParents.insert(parent);
+                    if (withForeign && !value.GetCells().at(0).AsValue<bool>()) {
+                        domesticParents.insert(parent);
+                    }
+                }
+            }
+            UNIT_ASSERT_LE(bytes, 2_MB);
+        });
+        scan.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            build.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(largeRowParents.size(), clusters);
+        UNIT_ASSERT_VALUES_EQUAL(domesticParents.size(), withForeign ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), clusters * clusters);
     }
 
     Y_UNIT_TEST_TWIN(CreateAndDrop, Consistent) {

@@ -8,7 +8,7 @@ from ydb.apps.dstool.lib import dstool_cmd_cluster_balance as balance
 @pytest.fixture
 def strategy():
     args = SimpleNamespace(
-        group_ids=None, storage_pool=None, only_from_overpopulated_pdisks=False,
+        group_ids=None, storage_pool=None, pdisk_type=None, only_from_overpopulated_pdisks=False,
         max_donors_per_pdisk=0, max_replicating_pdisks=None,
         prefer_less_occupied_rack=False, with_attention_to_replication=False,
         dry_run=False, quiet=True,
@@ -46,8 +46,6 @@ def response_to(node, index=0):
     return response
 
 
-<<<<<<< HEAD
-=======
 @pytest.mark.parametrize('pdisk_type, expected_groups, expected_histo', [
     (None, {101, 202, 303}, {6: 1, 5: 1, 2: 1}),
     ('ROT', {101}, {6: 1}),
@@ -98,7 +96,6 @@ def test_replication_limit_respects_pdisk_type(strategy, pdisk_type, limit, expe
     assert bool(by_type.check_waiting_conditions()) == expect_wait
 
 
->>>>>>> 75b387f7abb (Fix dstool cluster balance --max-replicating-pdisks --pdisk-type options together (#61982))
 @pytest.fixture
 def inferred_settings_strategy(strategy, monkeypatch):
     base_config = balance.common.kikimr_bsconfig.TBaseConfig()

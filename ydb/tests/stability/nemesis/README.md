@@ -628,13 +628,19 @@ reporting. They do not deploy a real YDB cluster or stop an installed systemd un
 For ydbd processes on the orchestrator host, start with one reachable viewer URL:
 
 ```sh
-nemesis run --cluster-endpoint http://localhost:8765 --local-process-config /path/processes.yaml
+nemesis run --cluster-endpoint http://localhost:8765
 ```
 
 `CLUSTER_ENDPOINT` is also supported. This mode requires no cluster YAML and does
 not use the deployment harness. Viewer configuration and node state supply
-placement, erasure, pile membership and IC/gRPC/HTTP endpoints. The local process
-file retains executable/UID, kind, IC port and restart recipes. Node ID, slot ID,
+placement, erasure, pile membership and IC/gRPC/HTTP endpoints. For a harness cluster on Linux, use a loopback viewer and run Nemesis as the same
+user in the same PID namespace. Nemesis checks the PID reported by the viewer
+against the local process and its IC and monitoring ports. It can suspend a
+static node, resume that same process and run the supported tablet faults. If all
+local processes have been replaced, restart Nemesis to select the cluster again.
+
+To enable process termination and restart, pass `--local-process-config /path/processes.yaml`.
+The file supplies the executable, UID, kind, IC port and explicit restart recipe. Node ID, slot ID,
 rack, datacenter and pile may be omitted in discovery mode; they come from the
 cluster. Host defaults to localhost. The file is reread on refresh so new process recipes can
 be added without restarting Nemesis. Tablet kill actions use discovered gRPC
@@ -649,6 +655,7 @@ or free its budget. Dynamic node IDs are reconciled by host and IC port. Automat
 removal of retired dynamic slots is deliberately not inferred from disappearance.
 Stale discovery rejects new injections but does not prevent restoration.
 
+Automatic process discovery also reads `PID` from `/viewer/json/sysinfo`.
 The bootstrap must expose `/viewer/config` and `/viewer/json/nodes`, including
 SystemState endpoints and location. An incomplete response or unsupported erasure
 is rejected. This initial discovery mode supports local process control; existing

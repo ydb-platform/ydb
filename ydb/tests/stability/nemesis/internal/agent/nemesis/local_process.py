@@ -16,12 +16,12 @@ from dataclasses import dataclass
 import yaml
 
 
-def ic_port(argv):
+def command_port(argv, option):
     ports = []
     for i, arg in enumerate(argv):
-        if arg == "--ic-port" and i + 1 < len(argv):
+        if arg == option and i + 1 < len(argv):
             ports.append(int(argv[i + 1]))
-        elif arg.startswith("--ic-port="):
+        elif arg.startswith(option + "="):
             ports.append(int(arg.split("=", 1)[1]))
     return ports[0] if len(ports) == 1 else None
 
@@ -39,6 +39,23 @@ class ProcessSpec:
     bridge_pile_id: int | None
     uid: int
     restart: dict
+    process_identity: tuple[int, int] | None = None
+
+    @classmethod
+    def from_viewer(cls, pid, port, viewer_port, **placement):
+        path = Path("/proc") / str(pid)
+        try:
+            starttime = int((path / "stat").read_text().rsplit(")", 1)[1].split()[19])
+            uid = path.stat().st_uid
+            argv = [os.fsdecode(a) for a in (path / "cmdline").read_bytes().split(b"\0") if a]
+            executable = str((path / "exe").resolve(strict=True))
+        except OSError as error:
+            raise ValueError(f"Viewer PID {pid} is unavailable locally") from error
+        if (uid != os.geteuid() or "server" not in argv[1:] or command_port(argv, "--ic-port") != port
+                or command_port(argv, "--mon-port") != viewer_port):
+            raise ValueError(f"Viewer PID {pid} does not match the local YDB process on IC port {port}")
+        return cls(**placement, host="localhost", executable=executable, ic_port=port, uid=uid,
+                   restart={}, process_identity=(pid, starttime))
 
 
 def load_process_specs(path, *, discovery=False):
@@ -65,7 +82,7 @@ def load_process_specs(path, *, discovery=False):
         else:
             argv = restart.get("argv")
             if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv)
-                    or str(Path(argv[0]).resolve()) != executable or ic_port(argv) != port):
+                    or str(Path(argv[0]).resolve()) != executable or command_port(argv, "--ic-port") != port):
                 raise ValueError("Restart argv must name the same executable and exact ic_port")
             if not Path(restart.get("cwd", "")).is_absolute() or not Path(restart["cwd"]).is_dir():
                 raise ValueError("Restart cwd must be explicit and absolute")
@@ -128,17 +145,24 @@ class ProcessController:
     def _read(self, pid, spec):
         path = self._proc / str(pid)
         stat = (path / "stat").read_text().rsplit(")", 1)[1].split()
+        if spec.process_identity is not None and (pid, int(stat[19])) != spec.process_identity:
+            return None
         if path.stat().st_uid != spec.uid:
             return None
         expected, actual = os.stat(spec.executable), (path / "exe").stat()
         if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino):
             return None
         argv = [os.fsdecode(a) for a in (path / "cmdline").read_bytes().split(b"\0") if a]
-        if ic_port(argv) != spec.ic_port or stat[0] == "Z":
+        if command_port(argv, "--ic-port") != spec.ic_port or stat[0] == "Z":
             return None
         return ProcessRef(int(pid), int(stat[19]), stat[0])
 
     def discover(self, spec):
+        if spec.process_identity is not None:
+            try:
+                return self._read(spec.process_identity[0], spec)
+            except (FileNotFoundError, ProcessLookupError):
+                return None
         found = []
         for path in self._proc.iterdir():
             if not path.name.isdigit():
@@ -187,6 +211,8 @@ class ProcessController:
             ref = self.discover(spec)
             if ref is None or ref.state in ("T", "t"):
                 raise RuntimeError("Local process missing or already stopped")
+            if mode != "suspend" and not spec.restart:
+                raise ValueError("This process has no restart recipe")
             if mode not in ("kill", "stop", "suspend"):
                 raise ValueError("Unknown process action")
             if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -239,6 +265,10 @@ class ProcessController:
             if mode == "suspend" and self._same(spec, ref):
                 self._signal(spec, ref, signal.SIGCONT)
             elif current is None:
+                if not spec.restart:
+                    # The pinned process exited. Its suspension is gone; health still gates recovery.
+                    del self._active[spec.ic_port]
+                    return
                 self._restart(spec)
             elif mode == "stop" and self._same(spec, ref):
                 raise RuntimeError("Original process never stopped; refusing duplicate restart")
@@ -273,4 +303,5 @@ def local_definitions(definitions, controller):
              "KillSlotDaemonNemesis": "kill", "StopStartNodeNemesis": "stop",
              "SuspendNodeNemesis": "suspend"}
     return {name: {**definitions[name], "runner": LocalProcessRunner(controller, mode)}
-            for name, mode in modes.items() if name in definitions}
+            for name, mode in modes.items() if name in definitions
+            and (mode == "suspend" or all(spec.restart for spec in controller.specs))}

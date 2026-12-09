@@ -18,7 +18,7 @@ def processes(tmp_path):
     children = []
 
     def spawn(port):
-        argv = [python, "-c", "import time; time.sleep(3600)", "--ic-port", str(port)]
+        argv = [python, "-c", "import time; time.sleep(3600)", "server", "--ic-port", str(port), "--mon-port", str(port + 1000)]
         child = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         children.append(child)
         spec = ProcessSpec("localhost", "node", port, None, port, str(python),
@@ -49,3 +49,14 @@ def test_suspend_exact_process_and_idempotent_restore(processes):
     controller.restore(target(spec))
     assert controller.discover(spec).state != "T"
     assert child.poll() is None and other.poll() is None
+
+
+def test_viewer_identity_rejects_neighbor_and_restart(processes):
+    child, _ = processes(19001)
+    neighbor, _ = processes(19002)
+    placement = dict(kind="node", node_id=1, slot_idx=None, rack="1", datacenter="dc", bridge_pile_id=None)
+    with pytest.raises(ValueError, match="does not match"):
+        ProcessSpec.from_viewer(neighbor.pid, 19001, 20001, **placement)
+    spec = ProcessSpec.from_viewer(child.pid, 19001, 20001, **placement)
+    with pytest.raises(ValueError, match="restart recipe"):
+        ProcessController([spec]).inject(target(spec), "kill")

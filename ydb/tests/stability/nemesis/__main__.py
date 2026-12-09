@@ -285,6 +285,10 @@ def main():
 
     settings = get_orchestrator_settings(**argv_kwargs)
 
+    if (args.command == "run" and settings.cluster_endpoint and not settings.local_process_config
+            and args.app_host is None and not os.getenv("APP_HOST")):
+        settings.app_host = "127.0.0.1"
+
     # Check for command-line arguments
     if args.command == "install":
         # Install mode: deploy services and print orchestrator endpoint

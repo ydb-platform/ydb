@@ -113,8 +113,6 @@ def _initialize_app_body():
     snapshot = None
     if getattr(settings, "cluster_endpoint", ""):
         from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.discovery import ClusterDiscovery
-        if process_specs is None:
-            raise ValueError("Endpoint discovery currently requires local_process_config for process ownership")
         discovery = ClusterDiscovery(settings.cluster_endpoint, max_age=settings.topology_max_age_sec)
         snapshot = discovery.fetch(process_specs)
         process_specs = snapshot.specs
@@ -272,7 +270,8 @@ def _initialize_app_body():
             engine.check_topology = discovery.check
             discovery.start(engine=engine, controller=controller, service=execution_service,
                             interval=settings.topology_refresh_sec,
-                            specs_source=lambda: load_process_specs(settings.local_process_config, discovery=True))
+                            specs_source=(lambda: load_process_specs(settings.local_process_config, discovery=True))
+                            if settings.local_process_config else None)
         # Boundary scheduler, started on demand via /api/scheduler/start.
         orchestrator_router.nemesis_scheduler = BoundaryNemesisScheduler(
             engine=engine,

@@ -22,6 +22,7 @@ struct TBlobStorageMockState {
         TString ErrorReason;
         std::optional<ui32> GroupId;
         std::optional<ui32> Cookie;
+        bool Silent = false;
     };
 
     std::unordered_map<ui32, TGroup> Groups;
@@ -93,8 +94,11 @@ struct TBlobStorageMock : TActorBootstrapped<TBlobStorageMock> {
     }
 
     void Handle(TEvBlobStorage::TEvGet::TPtr &ev) {
-        std::unique_ptr<TEvBlobStorage::TEvGetResult> result = State->OnGet(GroupId, ev->Get());
         auto &group = State->Groups[GroupId];
+        if (group.Silent) {
+            return;
+        }
+        std::unique_ptr<TEvBlobStorage::TEvGetResult> result = State->OnGet(GroupId, ev->Get());
         ui64 cookie = ev->Cookie;
         if (group.Cookie) {
             cookie = *group.Cookie;
@@ -268,7 +272,7 @@ Y_UNIT_TEST_SUITE(KeyValueReadStorage) {
 
 void RunTest(TTestEnv &env, TReadRequestBuilder &builder,
         const std::vector<ui32> &groupIds, NKikimrKeyValue::Statuses::ReplyStatus status = NKikimrKeyValue::Statuses::RSTATUS_OK,
-        const TString &expectedError = {}) {
+        const TString &expectedError = {}, std::optional<TDuration> deadline = {}) {
     TTestActorSystem runtime(1);
     runtime.Start();
     runtime.SetLogPriority(NKikimrServices::KEYVALUE, NLog::PRI_DEBUG);
@@ -276,6 +280,9 @@ void RunTest(TTestEnv &env, TReadRequestBuilder &builder,
 
     TActorId edgeActor = runtime.AllocateEdgeActor(1);
     auto [intermediate, expectedValues] = builder.Build(edgeActor, edgeActor, 1, 1);
+    if (deadline) {
+        intermediate->Deadline = runtime.GetClock() + *deadline;
+    }
 
     runtime.Register(CreateKeyValueStorageReadRequest(std::move(intermediate), env.TabletInfo.release(), 1, &env.State, env.State.GetLifetimeToken()), 1);
 
@@ -412,6 +419,20 @@ Y_UNIT_TEST(ReadErrorWithUncorrectCookie) {
     RunTest(env, builder, groupIds, NKikimrKeyValue::Statuses::RSTATUS_INTERNAL_ERROR);
 }
 
+
+Y_UNIT_TEST(ReadDeadlineTimeout) {
+    TTestEnv env;
+    std::vector<ui32> groupIds = {1, 2, 3};
+
+    TReadRequestBuilder builder("a");
+    TLogoBlobID id(1, 2, 3, 2, 1, 0);
+    env.BlobStorageState.Put(groupIds[2], id, NKikimrProto::OK, "b");
+    env.BlobStorageState.Groups[groupIds[2]].Silent = true;
+    builder.AddToEnd("b", id, 0, 1);
+
+    RunTest(env, builder, groupIds, NKikimrKeyValue::Statuses::RSTATUS_TIMEOUT,
+        "deadline reached while waiting for blob storage response", TDuration::Seconds(1));
+}
 
 Y_UNIT_TEST(ReadNoDataWithoutRefCount) {
     TTestEnv env;

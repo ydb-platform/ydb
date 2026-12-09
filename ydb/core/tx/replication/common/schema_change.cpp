@@ -4,7 +4,6 @@
 
 #include <util/generic/algorithm.h>
 
-#include <iterator>
 #include <tuple>
 
 namespace NKikimr::NReplication {
@@ -35,8 +34,8 @@ auto AsSets(const TLists&... lists) {
 bool CheckValidInput(const THashSet<TString>& onColumns, const THashSet<TString>& coverColumns,
         const NKikimrReplication::TSchemaChange::TIndex& index)
 {
-    return std::ssize(onColumns) == index.IndexColumnsSize()
-        && std::ssize(coverColumns) == index.DataColumnsSize();
+    return onColumns.size() == index.IndexColumnsSize()
+        && coverColumns.size() == index.DataColumnsSize();
 }
 
 bool IsSecondaryIndex(TStringBuf type) {

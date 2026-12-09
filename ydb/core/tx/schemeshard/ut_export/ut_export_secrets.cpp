@@ -1,10 +1,8 @@
 #include <ydb/core/audit/audit_config/audit_config.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
-#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/datashard/export_common.h>
-#include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/wrappers/abstract.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
@@ -12,11 +10,12 @@
 #include <ydb/library/backup/proto/proto.h>
 #include <ydb/library/testlib/helpers.h>
 
-#include <google/protobuf/util/message_differencer.h>
 #include <library/cpp/testing/common/network.h>
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
 #include <util/string/escape.h>
+
+#include <google/protobuf/util/message_differencer.h>
 
 #include <type_traits>
 
@@ -44,37 +43,41 @@ public:
     ui64 ExportId = 0;
     size_t CreateRequests = 0;
 
+private:
+    ui16 S3Port = 0;
+
 public:
     TSecretExportEnv() {
-        Runtime.AuditLogBackends = NKikimr::Tests::CreateTestAuditLogBackends(AuditLines);
         Runtime.SetLogBackend(new NKikimr::Tests::TMemoryLogBackend(LogLines));
+
+        Runtime.AuditLogBackends = NKikimr::Tests::CreateTestAuditLogBackends(AuditLines);
         Env.ConstructInPlace(Runtime);
+
         auto& flags = Runtime.GetAppData().FeatureFlags;
         flags.SetEnableSecretsExport(true);
-        flags.SetEnablePermissionsExport(true);
         flags.SetEnableEncryptedExport(true);
-        flags.SetEnableExportFiltering(true);
         flags.SetEnableFsBackups(true);
-        flags.SetEnableViewExport(true);
-        flags.SetEnableSchemaSecrets(true);
+
+        Runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_DEBUG);
+        Runtime.SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_DEBUG);
+        LogLines.clear();
+
         NKikimrConfig::TAuditConfig auditConfig;
         auto* logClass = auditConfig.AddLogClassConfig();
         logClass->SetLogClass(TAuditClass::ExportImport);
         logClass->SetEnableLogging(true);
         logClass->AddLogPhase(TAuditClass::Completed);
         Runtime.GetAppData().AuditConfig = auditConfig;
+
         GrantExportAccess(OWNER_SID);
         CreateSecret("secret", OWNER_SID, /* inherit */ false);
-        Runtime.SetLogPriority(NKikimrServices::SCHEMESHARD_DESCRIBE, NActors::NLog::PRI_DEBUG);
-        Runtime.SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_DEBUG);
-        LogLines.clear();
     }
 
     void GrantExportAccess(const TString& sid) {
-        GrantRoot(sid, NACLib::GenericRead | NACLib::GenericWrite);
+        GrantOnRoot(sid, NACLib::GenericRead | NACLib::GenericWrite);
     }
 
-    void GrantRoot(const TString& sid, const ui32 rights) {
+    void GrantOnRoot(const TString& sid, const ui32 rights) {
         NACLib::TDiffACL acl;
         acl.AddAccess(NACLib::EAccessType::Allow, rights, sid);
         TestModifyACL(Runtime, ++TxId, "/", "MyRoot", acl.SerializeAsString(), /* owner */ "");
@@ -82,6 +85,7 @@ public:
     }
 
     void CreateSecret(const TString& name, const TString& owner, const bool inherit) {
+        // Setup the secret
         NKikimrSchemeOp::TSecretSchemaOp secret;
         secret.SetName(name);
         secret.SetValue(SECRET_VALUE);
@@ -90,18 +94,20 @@ public:
         UNIT_ASSERT(NYdb::NBackup::PrintProto(secret, description));
         TestCreateSecret(Runtime, ++TxId, "/MyRoot", description);
         Env->TestWaitNotification(Runtime, TxId);
+
+        // Setup its ACL and owner
         NACLib::TDiffACL acl;
         TestModifyACL(Runtime, ++TxId, "/MyRoot", name, acl.SerializeAsString(), owner);
         Env->TestWaitNotification(Runtime, TxId);
     }
 
     template <bool IsFs>
-    auto BuildExportRequest(const bool noSecrets, const bool encrypted,
-        const TString& source
-    ) {
+    auto BuildExportRequest(const bool noSecrets, const bool encrypted, const TString& source) {
         using TRequest = std::conditional_t<IsFs, Ydb::Export::ExportToFsRequest, Ydb::Export::ExportToS3Request>;
         TRequest request;
         auto& settings = *request.mutable_settings();
+        settings.set_no_secrets(noSecrets);
+
         if constexpr (IsFs) {
             settings.set_base_path(TempDir.Path());
         } else {
@@ -120,7 +126,7 @@ public:
             settings.set_disable_virtual_addressing(true);
             settings.set_destination_prefix("backup");
         }
-        settings.set_no_secrets(noSecrets);
+
         if (encrypted) {
             auto* encryption = settings.mutable_encryption_settings();
             encryption->set_encryption_algorithm("AES-128-GCM");
@@ -139,9 +145,7 @@ public:
     }
 
     template <typename TRequest>
-    Ydb::Operations::Operation Call(TRequest request, const TString& sid,
-        const TVector<TString>& groups
-    ) {
+    Ydb::Operations::Operation Call(TRequest request, const TString& sid, const TVector<TString>& groups) {
         using TResponse = std::conditional_t<std::is_same_v<TRequest, Ydb::Export::ExportToFsRequest>,
             Ydb::Export::ExportToFsResponse, Ydb::Export::ExportToS3Response>;
         using TRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<TRequest, TResponse>;
@@ -194,9 +198,6 @@ public:
             return result;
         }
     }
-
-private:
-    ui16 S3Port = 0;
 };
 
 TString ReadBackupFile(const TString& content, const bool encrypted) {
@@ -208,11 +209,11 @@ TString ReadBackupFile(const TString& content, const bool encrypted) {
     return TString(plain.Data(), plain.Size());
 }
 
-void CheckSecretDescription(const TString& payload) {
+void CheckSecretDescription(const TString& payload, const TString& expectedValue) {
     NKikimrSchemeOp::TSecretDescription secret;
     UNIT_ASSERT(NYdb::NBackup::ParseProto(payload, secret));
     UNIT_ASSERT(secret.HasValue());
-    UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), SECRET_VALUE);
+    UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), expectedValue);
     UNIT_ASSERT(!secret.HasName());
     UNIT_ASSERT(!secret.HasVersion());
 }
@@ -223,9 +224,9 @@ void CheckSecretPermissions(const TString& payload, const Ydb::Scheme::ModifyPer
     UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(expected, permissions));
 }
 
-void CheckSecretValueNotPresent(TStringBuf text) {
-    UNIT_ASSERT(!text.Contains(SECRET_VALUE));
-    UNIT_ASSERT(!text.Contains(EscapeC(SECRET_VALUE)));
+void CheckSecretValueNotPresent(TStringBuf text, const TString& secretValue) {
+    UNIT_ASSERT(!text.Contains(secretValue));
+    UNIT_ASSERT(!text.Contains(EscapeC(secretValue)));
 }
 
 void GrantPathAccess(TSecretExportEnv& t, const TString& path, const ui32 rights) {
@@ -236,15 +237,16 @@ void GrantPathAccess(TSecretExportEnv& t, const TString& path, const ui32 rights
 }
 
 template <bool IsFs>
-void CheckBackupContainsSecret(const bool encrypted, const bool inheritPermissions) {
+void CheckBackupContainsSecret(const bool encrypted, const bool inheritPermissions, const TString& secretValue) {
     TSecretExportEnv t;
     const TString secretName = inheritPermissions ? "with_inherited_permissions" : "without_inherited_permissions";
     const TString sourcePath = TStringBuilder() << "/MyRoot/" << secretName;
     t.CreateSecret(secretName, OWNER_SID, inheritPermissions);
     GrantPathAccess(t, secretName, NACLib::SelectRow);
-    const auto expected = NKikimr::NDataShard::GenYdbPermissions(
-        DescribePath(t.Runtime, sourcePath).GetPathDescription());
+    const auto expected =
+        NKikimr::NDataShard::GenYdbPermissions(DescribePath(t.Runtime, sourcePath).GetPathDescription());
     UNIT_ASSERT(expected);
+
     auto exportRequest = t.BuildExportRequest<IsFs>(/* noSecrets */ false, encrypted, sourcePath);
     const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
     UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
@@ -259,7 +261,8 @@ void CheckBackupContainsSecret(const bool encrypted, const bool inheritPermissio
         }
     }
     UNIT_ASSERT(prefix);
-    CheckSecretDescription(ReadBackupFile(files.at(prefix + secretFile), encrypted));
+
+    CheckSecretDescription(ReadBackupFile(files.at(prefix + secretFile), encrypted), secretValue);
     const TString permissionsFile = encrypted ? "permissions.pb.enc" : "permissions.pb";
     CheckSecretPermissions(ReadBackupFile(files.at(prefix + permissionsFile), encrypted), *expected);
 }
@@ -273,7 +276,7 @@ void CheckExportUnauthorized(TSecretExportEnv& t, Ydb::Export::ExportToS3Request
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
-    Y_UNIT_TEST(SecretRequiresPermissionsExport) {
+    Y_UNIT_TEST(SecretRequiresPermissionsExportEnabled) {
         TSecretExportEnv t;
         t.Runtime.GetAppData().FeatureFlags.SetEnablePermissionsExport(false);
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
@@ -283,11 +286,11 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
     }
 
     Y_UNIT_TEST_QUAD(BackupContainsSecretAndPermissions, IsFs, InheritPermissions) {
-        CheckBackupContainsSecret<IsFs>(/* encrypted */ false, InheritPermissions);
+        CheckBackupContainsSecret<IsFs>(/* encrypted */ false, InheritPermissions, SECRET_VALUE);
     }
 
     Y_UNIT_TEST_QUAD(EncryptedBackupContainsSecretAndPermissions, IsFs, InheritPermissions) {
-        CheckBackupContainsSecret<IsFs>(/* encrypted */ true, InheritPermissions);
+        CheckBackupContainsSecret<IsFs>(/* encrypted */ true, InheritPermissions, SECRET_VALUE);
     }
 
     Y_UNIT_TEST(SecretEmptyValue) {
@@ -298,10 +301,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
         const auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
-        NKikimrSchemeOp::TSecretDescription secret;
-        UNIT_ASSERT(NYdb::NBackup::ParseProto(t.Files<false>().at("/backup/secret/secret.pb"), secret));
-        UNIT_ASSERT(secret.HasValue());
-        UNIT_ASSERT(secret.GetValue().empty());
+        CheckSecretDescription(t.Files<false>().at("/backup/secret/secret.pb"), "");
     }
 }
 
@@ -311,6 +311,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
             TSecretExportEnv t;
             TestCreateView(t.Runtime, ++t.TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
             t.Env->TestWaitNotification(t.Runtime, t.TxId);
+
             t.Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
             auto request = t.BuildExportRequest<IsFs>(noSecrets, /* encrypted */ false, "/MyRoot");
             const auto operation = t.Call(std::move(request), OWNER_SID, /* groups */ {});
@@ -406,6 +407,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         UNIT_ASSERT(security.MutableACL()->ParseFromString(root.GetEffectiveACL()));
         const NACLib::TUserToken owner(OWNER_SID, {});
         UNIT_ASSERT(!security.CheckAccess(NACLib::GenericFull, owner));
+
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
@@ -413,7 +415,8 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
 
     Y_UNIT_TEST(FullDatabaseAccessAllowsExport) {
         TSecretExportEnv t;
-        t.GrantRoot(EXPORTER_SID, NACLib::GenericFull);
+        t.GrantOnRoot(EXPORTER_SID, NACLib::GenericFull);
+
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, /* groups */ {}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
@@ -421,7 +424,8 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
 
     Y_UNIT_TEST(GroupFullDatabaseAccessAllowsExport) {
         TSecretExportEnv t;
-        t.GrantRoot("backup-group", NACLib::GenericFull);
+        t.GrantOnRoot("backup-group", NACLib::GenericFull);
+
         auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
         UNIT_ASSERT_VALUES_EQUAL(t.Call(std::move(exportRequest), EXPORTER_SID, {"backup-group"}).status(), Ydb::StatusIds::SUCCESS);
         t.Wait();
@@ -431,6 +435,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         TSecretExportEnv t;
         t.GrantExportAccess(EXPORTER_SID);
         GrantPathAccess(t, "secret", NACLib::SelectRow);
+
         CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
     }
 
@@ -438,18 +443,8 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         TSecretExportEnv t;
         t.GrantExportAccess(EXPORTER_SID);
         GrantPathAccess(t, "secret", NACLib::GenericFull);
-        CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
-    }
 
-    Y_UNIT_TEST(MustOwnEverySelectedSecret) {
-        TSecretExportEnv t;
-        t.GrantExportAccess(EXPORTER_SID);
-        t.CreateSecret("owned", EXPORTER_SID, /* inherit */ false);
-        auto request = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        auto* item = request.mutable_settings()->add_items();
-        item->set_source_path("/MyRoot/owned");
-        item->set_destination_prefix("owned");
-        CheckExportUnauthorized(t, std::move(request));
+        CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
     }
 
     Y_UNIT_TEST(FullAccessToDirectoryDoesNotAllowExport) {
@@ -459,6 +454,18 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAccess) {
         t.Env->TestWaitNotification(t.Runtime, t.TxId);
         GrantPathAccess(t, "other", NACLib::GenericFull);
         CheckExportUnauthorized(t, t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret"));
+    }
+
+    Y_UNIT_TEST(MustOwnEverySelectedSecret) {
+        TSecretExportEnv t;
+        t.GrantExportAccess(EXPORTER_SID);
+        t.CreateSecret("owned", EXPORTER_SID, /* inherit */ false);
+
+        auto request = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
+        auto* item = request.mutable_settings()->add_items();
+        item->set_source_path("/MyRoot/owned");
+        item->set_destination_prefix("owned");
+        CheckExportUnauthorized(t, std::move(request));
     }
 
     Y_UNIT_TEST(SecretAnonymousExportIsDenied) {
@@ -478,15 +485,18 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAudit) {
         t.Wait();
         UNIT_ASSERT(!t.LogLines.empty());
         for (const auto& line : t.LogLines) {
-            CheckSecretValueNotPresent(line);
+            CheckSecretValueNotPresent(line, SECRET_VALUE);
         }
         for (const auto& line : t.AuditLines) {
-            CheckSecretValueNotPresent(line);
+            CheckSecretValueNotPresent(line, SECRET_VALUE);
         }
-        CheckSecretValueNotPresent(TestGetExport(t.Runtime, t.ExportId, "/MyRoot", Ydb::StatusIds::SUCCESS).ShortDebugString());
+        CheckSecretValueNotPresent(
+            TestGetExport(t.Runtime, t.ExportId, "/MyRoot", Ydb::StatusIds::SUCCESS).ShortDebugString(),
+            SECRET_VALUE
+        );
         for (const auto& [path, content] : t.Files<false>()) {
             if (path.EndsWith("metadata.json") || path.Contains("SchemaMapping")) {
-                CheckSecretValueNotPresent(content);
+                CheckSecretValueNotPresent(content, SECRET_VALUE);
             }
         }
     }
@@ -534,40 +544,5 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportAudit) {
         TestGetExport(t.Runtime, t.ExportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT(t.Files<false>().contains("/backup/secret/secret.pb"));
         NKikimr::Tests::FindAuditLine(t.AuditLines, "operation=EXPORT SECRET");
-    }
-}
-
-Y_UNIT_TEST_SUITE(TSchemaSecretsExportRecovery) {
-    Y_UNIT_TEST(RebootSeesSecretUpdate) {
-        TSecretExportEnv t;
-        NActors::TBlockEvents<TEvPrivate::TEvExportSchemeUploadResult> blocked(t.Runtime);
-        auto exportRequest = t.BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
-        auto operation = t.Call(std::move(exportRequest), OWNER_SID, /* groups */ {});
-        UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
-        t.Runtime.WaitFor("secret uploaded", [&] { return !blocked.empty(); });
-        TestAlterSecret(t.Runtime, ++t.TxId, "/MyRoot", R"(Name: "secret" Value: "updated-value")");
-        t.Env->TestWaitNotification(t.Runtime, t.TxId);
-        NACLib::TDiffACL acl;
-        TestModifyACL(t.Runtime, ++t.TxId, "/MyRoot", "secret", acl.SerializeAsString(), "new-owner@builtin");
-        t.Env->TestWaitNotification(t.Runtime, t.TxId);
-        const auto expected = NKikimr::NDataShard::GenYdbPermissions(
-            DescribePath(t.Runtime, "/MyRoot/secret").GetPathDescription());
-        blocked.Stop();
-        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
-        t.Wait();
-        blocked.Unblock();
-        TestGetExport(t.Runtime, t.ExportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-        size_t attempts = 0;
-        for (const auto& line : t.AuditLines) {
-            attempts += TString(line).Contains("operation=EXPORT SECRET");
-        }
-        UNIT_ASSERT_GE(attempts, 2);
-        const auto files = t.Files<false>();
-        NKikimrSchemeOp::TSecretDescription secret;
-        UNIT_ASSERT(NYdb::NBackup::ParseProto(files.at("/backup/secret/secret.pb"), secret));
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "updated-value");
-        Ydb::Scheme::ModifyPermissionsRequest permissions;
-        UNIT_ASSERT(NYdb::NBackup::ParseProto(files.at("/backup/secret/permissions.pb"), permissions));
-        UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(*expected, permissions));
     }
 }

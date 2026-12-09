@@ -6,13 +6,11 @@
 namespace NKikimr::NBackup {
 
 bool ShouldExportSecrets(const Ydb::Export::ExportToS3Settings& settings, const TAppData& appData) {
-    return appData.FeatureFlags.GetEnableSecretsExport()
-        && !settings.no_secrets();
+    return appData.FeatureFlags.GetEnableSecretsExport() && !settings.no_secrets();
 }
 
 bool ShouldExportSecrets(const Ydb::Export::ExportToFsSettings& settings, const TAppData& appData) {
-    return appData.FeatureFlags.GetEnableSecretsExport()
-        && !settings.no_secrets();
+    return appData.FeatureFlags.GetEnableSecretsExport() && !settings.no_secrets();
 }
 
 } // namespace NKikimr::NBackup

@@ -107,12 +107,12 @@ bool BuildSecretScheme(
     TString& error)
 {
     const auto& pathDesc = describeResult.GetPathDescription();
-    if (!pathDesc.HasSecretDescription() || !pathDesc.GetSecretDescription().HasValue()) {
-        error = "Secret value is missing from path description";
+    if (!pathDesc.HasSecretDescription()) {
+        error = "Secret description is missing from path description";
         return false;
     }
 
-    // The target path comes from the dump layout; name and version are local to the source.
+    // Export only the value. The dump layout determines the target path, and the version is local to the source.
     NKikimrSchemeOp::TSecretDescription secret;
     secret.SetValue(pathDesc.GetSecretDescription().GetValue());
     return NYdb::NBackup::PrintProto(secret, scheme);

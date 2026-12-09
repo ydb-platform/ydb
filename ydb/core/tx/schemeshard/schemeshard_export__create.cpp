@@ -308,7 +308,7 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
             })) {
                 if (!exportInfo->EnablePermissions) {
                     return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED,
-                        TStringBuilder() << secret->SourcePathName << ": Schema secrets export requires EnablePermissionsExport");
+                        TStringBuilder() << secret->SourcePathName << ": Secrets export requires EnablePermissionsExport");
                 }
             }
             return false;

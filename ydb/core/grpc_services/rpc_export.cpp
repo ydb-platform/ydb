@@ -381,7 +381,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 continue;
             }
             if (!this->UserToken || !entry.SecurityObject
-                || (!HasFullDatabaseAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
+                || (!UserHasFullDbAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
             ) {
                 this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
                     TStringBuilder() << "Exporting secret " << CanonizePath(entry.Path)
@@ -471,7 +471,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         if (Stage == EStage::ResolvePaths) {
             const auto& root = request->ResultSet.front();
-            HasFullDatabaseAccess = this->UserToken && root.SecurityObject
+            UserHasFullDbAccess = this->UserToken && root.SecurityObject
                 && root.SecurityObject->CheckAccess(NACLib::GenericFull, *this->UserToken);
             // All explicitly specified items must be supported in export
             for (size_t i = 2; i < request->ResultSet.size(); ++i) {
@@ -789,7 +789,7 @@ private:
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
     // Secret export requires ownership of each secret or FULL access to the database root.
-    bool HasFullDatabaseAccess = false;
+    bool UserHasFullDbAccess = false;
 }; // TExportRPC
 
 class TExportToYtRPC: public TExportRPC<TExportToYtRPC, TEvExportToYtRequest> {

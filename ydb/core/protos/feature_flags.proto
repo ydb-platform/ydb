@@ -551,4 +551,5 @@ message TFeatureFlags {
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
     optional bool EnableFulltextRegex = 428 [default = false];
     optional bool EnableSecretsExport = 429 [default = false];
+    optional bool EnableSecretsImport = 430 [default = false];
 }

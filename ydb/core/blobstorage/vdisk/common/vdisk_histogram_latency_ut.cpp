@@ -40,7 +40,7 @@ namespace NKikimr::NVDiskMon {
                 auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
                 auto asyncCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
                 auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-                THistograms histograms(counters, asyncCounters, extendedCounters, type);
+                THistograms histograms(NMonGroup::TCounterGroups{counters, extendedCounters}, asyncCounters, type);
                 const auto asyncBounds = THistograms::GetAsyncLatencyHistBounds();
                 const auto foregroundBounds = GetCommonLatencyHistBounds(type);
 
@@ -112,7 +112,8 @@ namespace NKikimr::NVDiskMon {
         Y_UNIT_TEST(CompletedAndInFlightLatencyCountersAreReportedSeparately) {
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            TLtcHisto histo(counters, extendedCounters, "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
+            TLtcHisto histo(NMonGroup::TCounterGroups{counters, extendedCounters}, "handleclass", "GetFast",
+                NPDisk::DEVICE_TYPE_ROT);
 
             histo.Collect(TDuration::MicroSeconds(123'456), 42);
             histo.AddInFlightRequest(1, TInstant::MilliSeconds(1'000));
@@ -159,8 +160,8 @@ namespace NKikimr::NVDiskMon {
         Y_UNIT_TEST(InFlightLatencyGuardRemovesRequestOnDestruction) {
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto histo = std::make_shared<TLtcHisto>(counters, extendedCounters, "handleclass", "GetFast",
-                NPDisk::DEVICE_TYPE_ROT);
+            auto histo = std::make_shared<TLtcHisto>(NMonGroup::TCounterGroups{counters, extendedCounters},
+                "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
 
             auto handleClassGroup = counters->FindSubgroup("handleclass", "GetFast");
             UNIT_ASSERT(handleClassGroup);
@@ -190,8 +191,8 @@ namespace NKikimr::NVDiskMon {
         Y_UNIT_TEST(InFlightLatencyGuardMoveTransfersOwnership) {
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto extendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            auto histo = std::make_shared<TLtcHisto>(counters, extendedCounters, "handleclass", "GetFast",
-                NPDisk::DEVICE_TYPE_ROT);
+            auto histo = std::make_shared<TLtcHisto>(NMonGroup::TCounterGroups{counters, extendedCounters},
+                "handleclass", "GetFast", NPDisk::DEVICE_TYPE_ROT);
 
             auto handleClassGroup = counters->FindSubgroup("handleclass", "GetFast");
             UNIT_ASSERT(handleClassGroup);

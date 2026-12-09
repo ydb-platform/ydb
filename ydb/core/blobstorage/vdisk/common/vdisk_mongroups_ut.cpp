@@ -256,7 +256,7 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
             TMonitoringContext context(extended);
             const auto counters = MakeCounterGroups();
             auto asyncCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            NVDiskMon::THistograms mon(counters.Regular, asyncCounters, counters.Extended, NPDisk::DEVICE_TYPE_ROT);
+            NVDiskMon::THistograms mon(counters, asyncCounters, NPDisk::DEVICE_TYPE_ROT);
             auto histogram = mon.GetHistogram(NKikimrBlobStorage::FastRead);
             histogram->Collect(TDuration::MilliSeconds(1), 123);
             histogram->Collect(TDuration::Seconds(120), 456);

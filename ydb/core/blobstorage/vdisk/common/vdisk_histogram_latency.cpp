@@ -8,22 +8,20 @@ namespace NKikimr {
     namespace NVDiskMon {
 
         TLtcHisto::TLtcHisto(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& extendedCounters,
+                const NMonGroup::TCounterGroups& counters,
                 const TString &name,
                 const TString &value,
                 NPDisk::EDeviceType type)
-            : TLtcHisto(counters, extendedCounters, name, value, GetCommonLatencyHistBounds(type))
+            : TLtcHisto(counters, name, value, GetCommonLatencyHistBounds(type))
         {}
 
         TLtcHisto::TLtcHisto(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& extendedCounters,
+                const NMonGroup::TCounterGroups& counters,
                 const TString &name,
                 const TString &value,
                 NMonitoring::TBucketBounds bounds)
         {
-            const auto group = NMonGroup::TCounterGroups{counters, extendedCounters}.GetSubgroup(name, value);
+            const auto group = counters.GetSubgroup(name, value);
             ThroughputBytes = group.Regular->GetCounter("requestBytes", true);
 
             // Set up Histo

@@ -4,11 +4,11 @@ namespace NKikimr {
     namespace NVDiskMon {
 
         THistograms::THistograms(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& regularCounters,
+                const NMonGroup::TCounterGroups& counters,
                 const TIntrusivePtr<::NMonitoring::TDynamicCounters>& asyncCounters,
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& extendedCounters,
                 NPDisk::EDeviceType type)
         {
+            const NMonGroup::TCounterGroups asyncGroups{asyncCounters, counters.Extended};
             for (const auto& item : {
                     std::make_pair(&VGetFastLatencyHistogram,      "GetFast"     ),
                     std::make_pair(&VPutTabletLogLatencyHistogram, "PutTabletLog"),
@@ -19,11 +19,10 @@ namespace NKikimr {
                     std::make_pair(&VPutAsyncBlobLatencyHistogram, "PutAsyncBlob")
                     }) {
                 if (IsAsyncHandleClass(item.second)) {
-                    *item.first = std::make_shared<TLtcHisto>(asyncCounters, extendedCounters, "handleclass", item.second,
+                    *item.first = std::make_shared<TLtcHisto>(asyncGroups, "handleclass", item.second,
                         GetAsyncLatencyHistBounds());
                 } else {
-                    *item.first = std::make_shared<TLtcHisto>(regularCounters, extendedCounters, "handleclass",
-                        item.second, type);
+                    *item.first = std::make_shared<TLtcHisto>(counters, "handleclass", item.second, type);
                 }
             }
         }

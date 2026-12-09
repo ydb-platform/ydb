@@ -478,6 +478,7 @@ message TFeatureFlags {
     optional bool EnableCdcHandoff = 412 [default = false];
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
+<<<<<<< HEAD
     optional bool EnableFulltextIndexTtl = 418 [default = false];
     optional bool DisableScriptExecutionApi = 426 [default = false];
     // When enabled, the spilling service does not create a missing spilling root recursively: the root must
@@ -489,4 +490,23 @@ message TFeatureFlags {
     optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
     optional bool EnableMLPConsumerInFlightMutateDisabled = 378 [default = false];
 >>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
+=======
+    optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
+    optional bool EnableCsDeduplicationInSsa = 416 [default = true];
+    // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
+    // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
+    optional bool EnableReplTokenPriority = 417 [default = false];
+    // Enables TTL for compact fulltext and JSON indexes (postings are deleted
+    // with negative delta segments written by the distributed erase transaction).
+    optional bool EnableFulltextIndexTtl = 418 [default = true];
+    // Logical table checksums for server-side S3 and FS export/import
+    optional bool EnableBackupTableChecksum = 419 [default = false];
+    // Enable after all static and dynamic nodes support UseRingIndexForNodeSelection.
+    // For rollback, disable adoption and automatic management for the affected subsystems.
+    // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
+    // before starting older binaries. A write-only group can already carry the new policy.
+    optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+>>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
 }

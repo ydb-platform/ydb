@@ -114,15 +114,17 @@ struct TEvPQProxy {
 
 
     struct TEvWriteInit : public NActors::TEventLocal<TEvWriteInit, EvWriteInit> {
-        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database)
+        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database, const TString& authority = {})
             : Request(req)
             , PeerName(peerName)
             , Database(database)
+            , Authority(authority)
         { }
 
         NPersQueue::TWriteRequest Request;
         TString PeerName;
         TString Database;
+        TString Authority;
     };
 
     struct TEvWrite : public NActors::TEventLocal<TEvWrite, EvWrite> {
@@ -490,6 +492,7 @@ private:
 
     TString PeerName;
     TString Database;
+    TString Authority;
     ui64 Cookie;
 
     ui32 Partition;

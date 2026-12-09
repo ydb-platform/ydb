@@ -1920,6 +1920,7 @@ void TReadSessionActor::LogSession(const TActorContext& ctx) {
         {"ipaddress", PeerName},
         {"consumerName", ClientPath},
         {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

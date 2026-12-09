@@ -64,6 +64,8 @@ TReadSessionActor<UseMigrationProtocol>::TReadSessionActor(
 {
     Y_ASSERT(Request);
 
+    Authority = Request->GetAuthority();
+
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
     }
@@ -2537,6 +2539,7 @@ void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ct
         {"consumerName", ReadWithoutConsumer ? "-" : NPersQueue::ConvertOldConsumerName(ClientId, ctx)},
         {"ipaddress", PeerName},
         {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

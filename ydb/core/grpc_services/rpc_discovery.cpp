@@ -29,8 +29,7 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
-    bool SplitClientsByBalancer = false;
-    bool UsedGoodBalancer = false;
+    bool PrefixHostnames = false;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -62,17 +61,16 @@ public:
             {"client_instance_id", Request->GetPeerMetaValues("x-client-instance-id").GetOrElse("undef")});
 
         // request endpoints
-        SplitClientsByBalancer = AppData()->FeatureFlags.GetEnableBalancerNodeSplit();
-        if (SplitClientsByBalancer) {
+        if (AppData()->FeatureFlags.GetEnableBalancerNodeSplit()) {
             const auto& goodBalancers = AppData()->PQConfig.GetGoodBalancers();
             const TString authority = Request->GetAuthority();
-            UsedGoodBalancer = std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
+            PrefixHostnames = !std::any_of(goodBalancers.begin(), goodBalancers.end(), [&authority](const auto& balancer) {
                 return balancer == authority;
             });
         }
-        // Request-specific filtering needs raw entries instead of the shared serialized response.
+        // Request-specific hostnames need raw entries instead of the shared serialized response.
         const bool unfiltered = Request->GetEndpointId().empty()
-            && Request->GetProtoRequest()->Getservice().empty() && !SplitClientsByBalancer;
+            && Request->GetProtoRequest()->Getservice().empty() && !PrefixHostnames;
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             database, unfiltered, SelfId(), CacheId));
 
@@ -167,15 +165,12 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
-            if (SplitClientsByBalancer) {
-                const ui32 nodeIdParity = UsedGoodBalancer ? 0 : 1;
-                auto& entries = LookupResponse->InfoEntries;
-                for (auto it = entries.begin(); it != entries.end();) {
+            if (PrefixHostnames) {
+                for (auto& [actorId, info] : LookupResponse->InfoEntries) {
                     NKikimrStateStorage::TEndpointBoardEntry entry;
-                    if (!entry.ParseFromString(it->second.Payload) || entry.GetNodeId() % 2 != nodeIdParity) {
-                        it = entries.erase(it);
-                    } else {
-                        ++it;
+                    if (entry.ParseFromString(info.Payload)) {
+                        entry.SetAddress(TStringBuilder() << "new-" << entry.GetAddress());
+                        info.Payload = entry.SerializeAsString();
                     }
                 }
             }

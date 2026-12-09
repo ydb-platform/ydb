@@ -1,5 +1,6 @@
 #pragma once
 #include "result.h"
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 
 #include <library/cpp/lwtrace/shuttle.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -146,6 +147,7 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
     std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
+    std::shared_ptr<const TFdwGenericPlan> CapturedGenericPlan;
     std::optional<TString> ReplayMessage;
 
     NLWTrace::TOrbit Orbit;

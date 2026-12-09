@@ -356,6 +356,11 @@ private:
                 }
                 auto mode = settings.Mode.Cast();
 
+                auto& query = SessionCtx->Query();
+                if (query.FdwPlanProgram && !key.GetView()) {
+                    RecordFdwTableKey(query, *node.Ref().Child(2), key.GetTablePath());
+                }
+
                 if (mode == "drop" || mode == "drop_if_exists") {
                     HandleDropTable(SessionCtx, settings, key, cluster);
                     return TStatus::Ok;

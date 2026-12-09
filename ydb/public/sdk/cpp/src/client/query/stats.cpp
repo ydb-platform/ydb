@@ -103,12 +103,17 @@ const std::vector<TTableAccessStats>& TQueryPhaseStats::GetTableAccess() const {
 
 TCompilationStats::TCompilationStats(const Ydb::TableStats::CompilationStats& proto)
     : FromCache_(proto.from_cache())
+    , GenericPlanReused_(proto.generic_plan_reused())
     , DurationUs_(proto.duration_us())
     , CpuTimeUs_(proto.cpu_time_us())
 {}
 
 bool TCompilationStats::IsFromCache() const {
     return FromCache_;
+}
+
+bool TCompilationStats::IsGenericPlanReused() const {
+    return GenericPlanReused_;
 }
 
 uint64_t TCompilationStats::GetDurationUs() const {

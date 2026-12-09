@@ -1,4 +1,5 @@
 #pragma once
+
 #include <memory>
 #include <library/cpp/json/json_value.h>
 #include <util/datetime/base.h>
@@ -67,6 +68,7 @@ struct TKqpCompileResult {
 
 struct TKqpStatsCompile {
     bool FromCache = false;
+    bool GenericPlanReused = false;
     ui64 DurationUs = 0;
     ui64 CpuTimeUs = 0;
     bool UsedNewRbo = false;

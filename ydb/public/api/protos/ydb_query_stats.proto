@@ -36,6 +36,9 @@ message CompilationStats {
     bool from_cache = 1;
     uint64 duration_us = 2;
     uint64 cpu_time_us = 3;
+    // True when this compilation reused a generic plan shared across FDW pool tables
+    // instead of compiling the query from scratch. Always false when from_cache is true.
+    bool generic_plan_reused = 4;
 }
 
 message QueryStats {

@@ -1353,6 +1353,7 @@ NJson::TJsonValue BuildQueryStats(const NKqpProto::TKqpStatsQuery& queryStats, c
     if (queryStats.HasCompilation()) {
         const auto& compilation = queryStats.GetCompilation();
         stats["Compilation"]["FromCache"] = compilation.GetFromCache();
+        stats["Compilation"]["GenericPlanReused"] = compilation.GetGenericPlanReused();
         stats["Compilation"]["DurationUs"] = i64(compilation.GetDurationUs());
         stats["Compilation"]["CpuTimeUs"] = i64(compilation.GetCpuTimeUs());
     }

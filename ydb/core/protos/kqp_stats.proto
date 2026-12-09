@@ -10,6 +10,8 @@ message TKqpStatsCompile {
     bool FromCache = 1;
     uint64 DurationUs = 2;
     uint64 CpuTimeUs = 3;
+    // The plan was bound from a generic plan shared across FDW pool tables instead of being compiled from scratch.
+    bool GenericPlanReused = 4;
 }
 
 // Per datashard table extra stats

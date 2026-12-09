@@ -53,10 +53,10 @@ class TestYdbWorkload(StressFixture):
             self.base_duration,
             "--partitions-count",
             "10",
-            "--prefix",
+            "--path",
             "streaming_stress",
         ]
         nodes = self.cluster.slots or self.cluster.nodes
         for node in nodes.values():
-            cmd.extend(["--monitoring-endpoint", f"http://localhost:{node.mon_port}"])
+            cmd.extend(["--mon-endpoint", f"http://localhost:{node.mon_port}"])
         yatest.common.execute(cmd, wait=True)

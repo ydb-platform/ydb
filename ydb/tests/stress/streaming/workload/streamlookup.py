@@ -120,7 +120,7 @@ class StreamLookupWorkload:
         self.consumer = "slj_validator"
         self.monitoring_endpoints = tuple(monitoring_endpoints)
         if not self.monitoring_endpoints:
-            raise ValueError("SLJ validation requires --monitoring-endpoint for all execution nodes")
+            raise ValueError("SLJ validation requires --mon-endpoint for all execution nodes")
         self.random = random.Random(seed)
         self.rows = table_rows()
         self.sequence = 0

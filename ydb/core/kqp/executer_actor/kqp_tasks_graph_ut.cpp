@@ -952,10 +952,17 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             for (ui32 i = 0; i < 5; ++i) {
                 tx.AddStages()->SetOutputsCount(1);
             }
+            tx.MutableStages(0)->SetOutputsCount(3);
             auto& shuffledStage = *tx.MutableStages(1);
             auto& shuffle = *shuffledStage.AddInputs();
             shuffle.SetStageIndex(0);
             shuffle.MutableHashShuffle()->MutableHashV2();
+            for (ui32 stage = 2; stage < 4; ++stage) {
+                auto& broadcast = *tx.MutableStages(stage)->AddInputs();
+                broadcast.SetStageIndex(0);
+                broadcast.SetOutputIndex(stage - 1);
+                broadcast.MutableBroadcast();
+            }
             for (ui32 source = 1; source < 4; ++source) {
                 auto& map = *tx.MutableStages(4)->AddInputs();
                 map.SetStageIndex(source);
@@ -967,7 +974,7 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             cfg.UseKqpTasksGraphV2 = useV2;
             cfg.ExtraNodeCount = 1;
             cfg.AggregationComputeThreads = 3;
-            cfg.MaxChannelsPerNode = 16;
+            cfg.MaxChannelsPerNode = 24;
             cfg.NodeComputeActors = 32;
             cfg.NodeTotalMemoryBytes = 256ULL << 30;
             auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
@@ -988,8 +995,12 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             for (ui32 i = 0; i < 8; ++i) {
                 tx.AddStages()->SetOutputsCount(1);
             }
-            tx.MutableStages(0)->SetOutputsCount(2);
+            tx.MutableStages(0)->SetOutputsCount(3);
             tx.MutableStages(2)->SetOutputsCount(2);
+            auto& broadcast = *tx.MutableStages(2)->AddInputs();
+            broadcast.SetStageIndex(0);
+            broadcast.SetOutputIndex(2);
+            broadcast.MutableBroadcast();
             tx.MutableStages(4)->AddSources()->MutableExternalSource();
             tx.MutableStages(5)->SetIsSinglePartition(true);
             for (const auto& [stage, count, output] : {std::tuple{1, 3, 0}, std::tuple{3, 5, 1}}) {
@@ -1085,6 +1096,51 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             }
             AssertNoCrossNodeCopyChannels(result);
         }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveInputlessProducerAndTransformChain, TKqpTasksGraphBuildFixture<4>) {
+        auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+        auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+        tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+        for (ui32 stage = 0; stage < 6; ++stage) {
+            tx.AddStages()->SetOutputsCount(1);
+        }
+        tx.MutableStages(0)->SetOutputsCount(3);
+        const auto connect = [&](ui32 source, ui32 target, ui32 output = 0) -> NKqpProto::TKqpPhyConnection& {
+            auto& stage = *tx.MutableStages(target);
+            auto& edge = *stage.AddInputs();
+            edge.SetStageIndex(source);
+            edge.SetOutputIndex(output);
+            edge.SetInputIndex(stage.InputsSize() - 1);
+            return edge;
+        };
+        tx.MutableStages(1)->SetTaskCount(2);
+        tx.MutableStages(4)->SetTaskCount(8);
+        auto& table = *tx.AddTables();
+        table.SetKind(NKqpProto::TABLE_KIND_DS);
+        table.MutableId()->SetPath("/Root/SequenceTarget");
+        table.MutableId()->SetOwnerId(1);
+        table.MutableId()->SetTableId(2);
+        connect(0, 1, 0).MutableHashShuffle()->MutableHashV1();
+        connect(1, 2).MutableSequencer()->MutableTable()->CopyFrom(table.GetId());
+        connect(2, 3).MutableSequencer()->MutableTable()->CopyFrom(table.GetId());
+        connect(0, 4, 1).MutableHashShuffle()->MutableHashV1();
+        for (const ui32 source : {0, 3, 4}) {
+            auto& map = *connect(source, 5, source == 0 ? 2 : 0).MutableMap();
+            map.AddRepartitionKeyColumns("Key");
+            map.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+        }
+
+        TBuildConfig cfg;
+        cfg.ExtraNodeCount = 1;
+        const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+        const TVector<ui32> expected{1, 2, 2, 2, 8, 8};
+        for (ui32 stage = 0; stage < expected.size(); ++stage) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+        }
+        UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, 0)).at(2) == EHashShuffleFuncType::HashV1);
+        UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, 3)).at(0) == EHashShuffleFuncType::HashV1);
+        UNIT_ASSERT(result.TasksPerStageNode.at(result.Key(0, 1)) == result.TasksPerStageNode.at(result.Key(0, 3)));
     }
 
     Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {

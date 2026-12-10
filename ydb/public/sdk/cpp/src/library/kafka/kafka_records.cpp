@@ -124,24 +124,6 @@ TString CompressRecordBatchPayload(TStringBuf data, ECompressionType compression
     }
 }
 
-TString CompressRecordBatchPayloadWithObserver(TStringBuf data, ECompressionType compressionType,
-    IKafkaBatchCompressionObserver* observer)
-{
-    if (!observer) {
-        return CompressRecordBatchPayload(data, compressionType);
-    }
-    using TClock = std::chrono::steady_clock;
-    const auto startedAt = TClock::now();
-    try {
-        auto result = CompressRecordBatchPayload(data, compressionType);
-        observer->OnCompressionFinished(TClock::now() - startedAt, true);
-        return result;
-    } catch (...) {
-        observer->OnCompressionFinished(TClock::now() - startedAt, false);
-        throw;
-    }
-}
-
 void EnsureValidRecordBatchRecordsCount(TKafkaInt32 recordsCount) {
     if (recordsCount < 0) {
         ythrow yexception() << "non-nullable field records was serialized as null";
@@ -700,12 +682,6 @@ void TKafkaRecordBatch::Read(TKafkaReadable& _readable, TKafkaVersion _version) 
 }
 
 void TKafkaRecordBatch::Write(TKafkaWritable& _writable, TKafkaVersion _version) const {
-    WriteWithCompressionObserver(_writable, _version, nullptr);
-}
-
-void TKafkaRecordBatch::WriteWithCompressionObserver(TKafkaWritable& _writable, TKafkaVersion _version,
-    IKafkaBatchCompressionObserver* observer) const
-{
     if (!NPrivate::VersionCheck<MessageMeta::PresentVersions.Min, MessageMeta::PresentVersions.Max>(_version)) {
         ythrow yexception() << "Can't write version " << _version << " of TKafkaRecordBatch";
     }
@@ -726,20 +702,14 @@ void TKafkaRecordBatch::WriteWithCompressionObserver(TKafkaWritable& _writable, 
     if (CompressionType() == ECompressionType::NONE) {
         NPrivate::Write<RecordsMeta>(_collector, _writable, _version, Records);
     } else {
-        const TString packedRecords = CompressRecordBatchPayloadWithObserver(
-            SerializeRecordBatchRecords(Records, _version, false), CompressionType(), observer);
+        const TString packedRecords = CompressRecordBatchPayload(
+            SerializeRecordBatchRecords(Records, _version, false), CompressionType());
         NPrivate::WriteArraySize<RecordsMeta>(_writable, _version, Records.size());
         _writable.write(packedRecords.data(), packedRecords.size());
     }
 }
 
 i32 TKafkaRecordBatch::Size(TKafkaVersion _version) const {
-    return SizeWithCompressionObserver(_version, nullptr);
-}
-
-i32 TKafkaRecordBatch::SizeWithCompressionObserver(TKafkaVersion _version,
-    IKafkaBatchCompressionObserver* observer) const
-{
     EnsureSupportedCompressionType(CompressionType());
     NPrivate::TSizeCollector _collector;
     NPrivate::Size<BaseOffsetMeta>(_collector, _version, BaseOffset);
@@ -757,8 +727,8 @@ i32 TKafkaRecordBatch::SizeWithCompressionObserver(TKafkaVersion _version,
     if (CompressionType() == ECompressionType::NONE) {
         NPrivate::Size<RecordsMeta>(_collector, _version, Records);
     } else {
-        const TString packedRecords = CompressRecordBatchPayloadWithObserver(
-            SerializeRecordBatchRecords(Records, _version, false), CompressionType(), observer);
+        const TString packedRecords = CompressRecordBatchPayload(
+            SerializeRecordBatchRecords(Records, _version, false), CompressionType());
         _collector.Size += NPrivate::ArraySize<RecordsMeta>(_version, Records.size()) + packedRecords.size();
     }
 
@@ -1043,15 +1013,9 @@ bool SetKafkaBatchBaseOffset(TString& data, ui64 baseOffset) {
 }
 
 TString WriteKafkaRecordBatch(const TKafkaRecordBatch& batch, TKafkaVersion version) {
-    return WriteKafkaRecordBatchWithCompressionObserver(batch, version, nullptr);
-}
-
-TString WriteKafkaRecordBatchWithCompressionObserver(const TKafkaRecordBatch& batch, TKafkaVersion version,
-    IKafkaBatchCompressionObserver* observer)
-{
     TKafkaWriteBuffer buffer(WriteBufferChunkSize);
     TKafkaWritable writable(buffer);
-    batch.WriteWithCompressionObserver(writable, version, observer);
+    batch.Write(writable, version);
     TString result = buffer.AsString();
     if (result.size() >= RecordBatchLengthOffset + sizeof(TKafkaRecordBatch::BatchLengthMeta::Type)) {
         WriteKafkaInt32(

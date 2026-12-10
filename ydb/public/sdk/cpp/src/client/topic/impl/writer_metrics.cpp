@@ -6,6 +6,7 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -35,7 +36,41 @@ TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
+    , ProcessingDuration(*this, NObs::MetricName::kTopicWriterMessageProcessingDuration,
+        NObs::MetricDescription::kTopicWriterMessageProcessingDuration)
+    , CompressionDuration(*this, NObs::MetricName::kTopicWriterCompressionDuration,
+        NObs::MetricDescription::kTopicWriterCompressionDuration)
 {
+}
+
+void TWriterMetrics::OnCompressionQueued(const void* block, size_t messageCount) {
+    std::lock_guard guard(ProcessingLock);
+    const auto end = Accepted.begin() + static_cast<std::ptrdiff_t>(messageCount);
+    Compressions[block].AcceptedAt.assign(Accepted.begin(), end);
+    Accepted.erase(Accepted.begin(), end);
+}
+
+void TWriterMetrics::OnCompressionStarted(const void* block) {
+    const auto startedAt = TClock::now();
+    std::lock_guard guard(ProcessingLock);
+    Compressions[block].StartedAt = startedAt;
+}
+
+void TWriterMetrics::OnCompressionFinished(const void* block) {
+    const auto finishedAt = TClock::now();
+    TCompression compression;
+    {
+        std::lock_guard guard(ProcessingLock);
+        compression = std::move(Compressions.extract(block).mapped());
+    }
+    const auto seconds = [finishedAt](TClock::time_point from) {
+        return std::chrono::duration<double>(finishedAt - from).count();
+    };
+    // After ProcessingLock: marking may take the exporter mutex.
+    CompressionDuration.Record(seconds(compression.StartedAt));
+    for (const auto acceptedAt : compression.AcceptedAt) {
+        ProcessingDuration.Record(seconds(acceptedAt));
+    }
 }
 
 bool TWriterMetrics::TCounts::Export(size_t& budget, bool final) {

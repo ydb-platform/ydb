@@ -145,6 +145,8 @@ inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.write
 inline constexpr std::string_view kTopicWriterSendingBytes    = "ydb.topic.writer.sending.bytes";
 inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
 inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterCompressionDuration = "ydb.topic.writer.compression.duration";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration = "ydb.topic.writer.message.processing.duration";
 
 } // namespace MetricName
 
@@ -171,6 +173,10 @@ inline constexpr std::string_view kTopicWriterSendingMessages = "Messages accept
 inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body bytes accepted by the Topic writer";
 inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
 inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
+    "Seconds from Topic writer admission to the end of SDK compression, for each message the SDK compressed.";
+inline constexpr std::string_view kTopicWriterCompressionDuration =
+    "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 
 } // namespace MetricDescription
 

@@ -1,5 +1,3 @@
-#include "kafka_batch_compression.h"
-
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
@@ -167,10 +165,6 @@ NKafka::ECompressionType ToKafkaBatchInnerCompression(std::optional<ECodec> batc
 } // namespace
 
 void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
-    CompressKafkaWriteBlock(ctx, nullptr);
-}
-
-void CompressKafkaWriteBlock(TWriteBlockCompression& ctx, NKafka::IKafkaBatchCompressionObserver* observer) {
     if (ctx.Payloads.size() == 1) {
         return;
     }
@@ -207,11 +201,11 @@ void CompressKafkaWriteBlock(TWriteBlockCompression& ctx, NKafka::IKafkaBatchCom
         kafkaBatch.Records.push_back(std::move(record));
     }
 
-    kafkaBatch.BatchLength = kafkaBatch.SizeWithCompressionObserver(2, observer)
+    kafkaBatch.BatchLength = kafkaBatch.Size(2)
         - sizeof(TKafkaRecordBatch::BaseOffsetMeta::Type)
         - sizeof(TKafkaRecordBatch::BatchLengthMeta::Type);
 
-    const TString serialized = WriteKafkaRecordBatchWithCompressionObserver(kafkaBatch, 2, observer);
+    const TString serialized = WriteKafkaRecordBatch(kafkaBatch);
     ctx.Data = TBuffer(serialized.data(), serialized.size());
     ctx.Payloads.assign(1, std::string_view(ctx.Data.data(), ctx.Data.size()));
     ctx.CodecID = static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH);

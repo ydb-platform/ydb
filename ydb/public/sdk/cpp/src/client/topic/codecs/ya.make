@@ -2,7 +2,6 @@ LIBRARY()
 
 SRCS(
     GLOBAL codecs.cpp
-    kafka_batch_compression.h
 )
 
 PEERDIR(

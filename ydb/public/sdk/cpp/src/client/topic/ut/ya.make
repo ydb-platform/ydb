@@ -20,7 +20,6 @@ PEERDIR(
     ydb/public/api/grpc
     ydb/public/api/protos
     ydb/public/sdk/cpp/adapters/executor
-    ydb/public/sdk/cpp/src/client/impl/observability
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/library/kafka
 )

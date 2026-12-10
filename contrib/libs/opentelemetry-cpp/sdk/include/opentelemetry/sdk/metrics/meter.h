@@ -78,13 +78,6 @@ public:
       nostd::string_view description = "",
       nostd::string_view unit        = "") noexcept override;
 
-  // Use these boundaries only when no application View matches the instrument.
-  nostd::unique_ptr<opentelemetry::metrics::Histogram<double>> CreateDoubleHistogramWithBoundaries(
-      nostd::string_view name,
-      nostd::string_view description,
-      nostd::string_view unit,
-      const std::vector<double> &boundaries) noexcept;
-
 #if OPENTELEMETRY_ABI_VERSION_NO >= 2
   nostd::unique_ptr<opentelemetry::metrics::Gauge<int64_t>> CreateInt64Gauge(
       nostd::string_view name,
@@ -176,15 +169,8 @@ private:
   std::shared_ptr<ObservableRegistry> observable_registry_;
   // Shared with this meter's instruments so updates reach them; atomic so recording never blocks.
   std::shared_ptr<MeterEnabledState> meter_enabled_state_{new MeterEnabledState()};
-  nostd::unique_ptr<opentelemetry::metrics::Histogram<double>> CreateDoubleHistogramImpl(
-      nostd::string_view name,
-      nostd::string_view description,
-      nostd::string_view unit,
-      const std::shared_ptr<const View> &fallback_view) noexcept;
-
   std::unique_ptr<SyncWritableMetricStorage> RegisterSyncMetricStorage(
-      InstrumentDescriptor &instrument_descriptor,
-      const std::shared_ptr<const View> &fallback_view = {});
+      InstrumentDescriptor &instrument_descriptor);
   std::unique_ptr<AsyncWritableMetricStorage> RegisterAsyncMetricStorage(
       InstrumentDescriptor &instrument_descriptor);
   std::mutex storage_lock_;

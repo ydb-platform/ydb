@@ -679,14 +679,16 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
-                auto& pbh = PersistentBufferHeaders[{chunkIdx, sectorIdx}];
                 auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
-                    pbh.insert({recordHeader->TabletId, recordHeader->Generation, recordHeader->Lsn, recordHeader->DirectBlockGroupIndex});
                     auto& buffer = PersistentBuffers[{recordHeader->TabletId, recordHeader->Generation, recordHeader->DirectBlockGroupIndex}];
                     auto [it, inserted] = buffer.Records.try_emplace(recordHeader->Lsn);
                     if (!inserted) {
+                        auto& alternatives = PersistentBufferRestoreAlternatives[{
+                            recordHeader->TabletId, recordHeader->Generation, recordHeader->Lsn,
+                            recordHeader->DirectBlockGroupIndex}];
+                        alternatives.push_back(std::move(it->second));
                         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer duplicated lsn for tablet in persistent buffer",
                             {"marker", "BSPB"},
                             {"PBufferId", SelfId()},
@@ -728,23 +730,36 @@ namespace NKikimr::NDDisk {
 
         StartRestorePersistentBuffer();
         if (PersistentBufferRestoreChunksInflight == 0) {
-            for (auto& [_, pb] : PersistentBuffers) {
-                std::erase_if(pb.Records, [this](const auto& pair) {
-                    // Sectors[0] is the header sector itself (see the push_back at chunk restore
-                    // time above), not a payload data sector - it is never populated in
-                    // PersistentBufferDataSectorChecksums (that map is only filled for sectors that do
-                    // NOT match the header signature). Validation below only applies to the actual
-                    // payload sectors, i.e. indices [1, Sectors.size()).
-                    for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
-                        const auto& sector = pair.second.Sectors[i];
-                        if (PersistentBufferDataSectorChecksums[sector.ChunkIdx][sector.SectorIdx] != sector.Checksum) {
-                            return true;
-                        }
+            const auto hasValidData = [this](const TPersistentBuffer::TRecord& record) {
+                // Sectors[0] is the header and has no entry in the data checksum table.
+                for (size_t i = 1; i < record.Sectors.size(); ++i) {
+                    const auto& sector = record.Sectors[i];
+                    const auto chunk = PersistentBufferDataSectorChecksums.find(sector.ChunkIdx);
+                    if (chunk == PersistentBufferDataSectorChecksums.end() ||
+                            sector.SectorIdx >= chunk->second.size() ||
+                            chunk->second[sector.SectorIdx] != sector.Checksum) {
+                        return false;
                     }
-                    return false;
-                });
-                for (auto [_, r] : pb.Records) {
-                    pb.Size += r.Size;
+                }
+                return true;
+            };
+
+            // Keep the last scanned candidate when valid, otherwise try the earlier copies.
+            for (auto& [id, alternatives] : PersistentBufferRestoreAlternatives) {
+                auto& record = PersistentBuffers.at({id.TabletId, id.Generation, id.DirectBlockGroupIndex}).Records.at(id.Lsn);
+                if (!hasValidData(record)) {
+                    const auto valid = std::find_if(alternatives.rbegin(), alternatives.rend(), hasValidData);
+                    if (valid != alternatives.rend()) {
+                        record = std::move(*valid);
+                    }
+                }
+            }
+            PersistentBufferRestoreAlternatives.clear();
+
+            for (auto& [_, pb] : PersistentBuffers) {
+                std::erase_if(pb.Records, [&](const auto& pair) { return !hasValidData(pair.second); });
+                for (const auto& [_, record] : pb.Records) {
+                    pb.Size += record.Size;
                 }
             }
             std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
@@ -772,13 +787,15 @@ namespace NKikimr::NDDisk {
             // When BatchSize > 1, multiple records share the same header sector (Sectors[0]).
             // MarkOccupied must be called for that sector only once; subsequent records in the
             // same batch must only mark their data sectors.
-            std::unordered_set<TPersistentBufferLocation> markedHeaderSectors;
-            for (auto& [_, pb] : PersistentBuffers) {
-                for (auto& [__, record] : pb.Records) {
+            for (const auto& [id, pb] : PersistentBuffers) {
+                for (const auto& [lsn, record] : pb.Records) {
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
                     const TPersistentBufferLocation headerLoc{.ChunkIdx = hs.ChunkIdx, .SectorIdx = hs.SectorIdx};
-                    if (markedHeaderSectors.insert(headerLoc).second) {
+                    auto& headerRecords = PersistentBufferHeaders[headerLoc];
+                    const bool firstRecord = headerRecords.empty();
+                    headerRecords.insert({id.TabletId, id.Generation, lsn, id.DirectBlockGroupIndex});
+                    if (firstRecord) {
                         // First time seeing this header sector — mark all sectors.
                         PersistentBufferSpaceAllocator.MarkOccupied(record.Sectors);
                     } else {

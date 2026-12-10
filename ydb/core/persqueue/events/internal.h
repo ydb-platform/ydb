@@ -253,6 +253,7 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused, // Reserve the same event slot as main for wire compatibility.
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
         EvEnd,

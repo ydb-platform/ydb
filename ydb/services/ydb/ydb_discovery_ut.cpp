@@ -142,16 +142,16 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
             }
         };
         // Alternating clients must not reuse the other group's response or accumulate prefixes.
-        const char* newPrefix = enabled ? "new-" : "";
-        const char* temporaryPrefix = enabled ? "temp-" : "";
+        const char* badPrefix = enabled ? "bad-" : "";
+        const char* temporaryPrefix = enabled ? "tmp-" : "";
         check(goodBalancer, "");
-        check(otherBalancer, newPrefix);
+        check(otherBalancer, badPrefix);
         check(temporaryBalancer, temporaryPrefix);
         check(goodBalancer, "");
         check(overlappingBalancer, temporaryPrefix);
-        check(otherBalancer, newPrefix);
+        check(otherBalancer, badPrefix);
         check(temporaryBalancer, temporaryPrefix);
-        check(nullptr, newPrefix);
+        check(nullptr, badPrefix);
     }
 
     Y_UNIT_TEST_TWIN(ChooseProxyBalancerHostnamePrefix, enabled) {
@@ -208,15 +208,15 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
                 const TString expectedName = TStringBuilder() << prefix << original;
                 UNIT_ASSERT_VALUES_EQUAL_C(response.GetProxyName(), expectedName, response.DebugString());
             };
-            const char* newPrefix = enabled ? "new-" : "";
-            const char* temporaryPrefix = enabled ? "temp-" : "";
+            const char* badPrefix = enabled ? "bad-" : "";
+            const char* temporaryPrefix = enabled ? "tmp-" : "";
             for (const bool preferLocal : {false, true}) {
                 check(goodBalancer, "", preferLocal);
-                check(otherBalancer, newPrefix, preferLocal);
+                check(otherBalancer, badPrefix, preferLocal);
                 check(temporaryBalancer, temporaryPrefix, preferLocal);
                 check(goodBalancer, "", preferLocal);
                 check(overlappingBalancer, temporaryPrefix, preferLocal);
-                check(nullptr, newPrefix, preferLocal);
+                check(nullptr, badPrefix, preferLocal);
             }
         }
     }

@@ -27,6 +27,7 @@ namespace NActors {
         TDynamicGroupSchema& operator=(const TDynamicGroupSchema&) = delete;
 
     private:
+        TString Format;
         TVector<TVector<TLineLabelView>> LabelViews;
         TVector<TLineFieldMeta> Metadata;
     };

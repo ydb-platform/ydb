@@ -26,6 +26,16 @@ namespace NActors {
         bool operator==(const TLabel& rhs) const noexcept;
     };
 
+    struct TMetricPoolConfig {
+        TString Name;
+        TVector<TString> Prefixes;
+        ui64 MemoryBytes = 0;
+        ui32 ChunkSizeBytes = 4096;
+        ui32 MaxLines = 0;
+        // An empty path selects heap storage. Use a private tmpfs path for shmem.
+        TString SharedMemoryPath;
+    };
+
     struct TInMemoryMetricsConfig {
         ui64 MemoryBytes = 0;
         ui32 ChunkSizeBytes = 4096;
@@ -39,6 +49,7 @@ namespace NActors {
         ui32 FreeChunkReservePercent = 5;
         TVector<TLabel> CommonLabels;
         TVector<TString> AllowedMetricPrefixes;
+        TVector<TMetricPoolConfig> Pools;
     };
 
     struct TLineKey {

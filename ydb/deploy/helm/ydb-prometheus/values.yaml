@@ -92,10 +92,8 @@ ydb:
     - counter: interconnect
     - counter: vdisks
       type: static
-    - counter: vdisks_async
-      type: static
-      scrapeInterval: 120s
-    # Opt-in: detailed VDisk counters, scraped separately from vdisks.
+    # Opt-in: detailed VDisk counters and background handle-class latency, scraped separately
+    # from vdisks.
     # - counter: vdisks_extended
     #   type: static
     #   scrapeInterval: 120s

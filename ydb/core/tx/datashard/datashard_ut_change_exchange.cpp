@@ -2659,14 +2659,14 @@ Y_UNIT_TEST_SUITE(Cdc) {
             {"id", "Uint64", true, false},
             {"doc", "Json", false, false},
         });
-        TopicRunner::Read(table, Updates(NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable), {
+        TopicRunner::Read(table, Updates(NKikimrSchemeOp::ECdcStreamFormatInteroperableJson), {
             R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, Json("null"));)",
             R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, NULL);)",
             R"(DELETE FROM `/Root/Table` WHERE id = 18446744073709551615ul;)",
         }, {
-            R"({"format":"JSON_INTEROPERABLE","key":["18446744073709551615"],"update":{"doc":"null"}})",
-            R"({"format":"JSON_INTEROPERABLE","key":["18446744073709551615"],"update":{"doc":null}})",
-            R"({"format":"JSON_INTEROPERABLE","key":["18446744073709551615"],"erase":{}})",
+            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"update":{"doc":"null"}})",
+            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"update":{"doc":null}})",
+            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"erase":{}})",
         });
     }
 

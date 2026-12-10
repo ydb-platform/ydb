@@ -19,7 +19,7 @@
    * `NEW_AND_OLD_IMAGES`: A combination of `NEW_IMAGE` and `OLD_IMAGE` modes. Any column values _prior to_ and _resulting from_ updates are written.
 * `FORMAT`: Data write format.
    * `JSON`: Write data in [JSON](../../../../concepts/cdc.md#json-record-structure) format.
-   * `JSON_INTEROPERABLE`: Preserve typed column values in [interoperable JSON](../../../../concepts/cdc.md#json-interoperable).
+   * `INTEROPERABLE_JSON`: Preserve typed column values in [interoperable JSON](../../../../concepts/cdc.md#interoperable-json).
    * `DEBEZIUM_JSON`: Write data in the [Debezium-like JSON format](../../../../concepts/cdc.md#debezium-json-record-structure).
 {% if audience == "tech" %}
    * `DYNAMODB_STREAMS_JSON`: Write data in the [JSON format compatible with Amazon DynamoDB Streams](../../../../concepts/cdc.md#dynamodb-streams-json-record-structure).

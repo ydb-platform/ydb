@@ -263,7 +263,7 @@ TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
         return record;
     }
     const auto& json = record->JsonBody;
-    if (json["format"].GetString() != NFormats::JsonInteroperableFormat || json.Has("yson")) {
+    if (json["format"].GetString() != NFormats::InteroperableJsonFormat || json.Has("yson")) {
         record->JsonParsed = false;
         record->JsonError = "invalid CDC JSON format";
         return record;

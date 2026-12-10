@@ -180,11 +180,11 @@ A barrier record contains a single field `resolved` with a virtual timestamp:
 
 {% endnote %}
 
-### Interoperable JSON format {#json-interoperable}
+### Interoperable JSON format {#interoperable-json}
 
-Set `FORMAT = 'JSON_INTEROPERABLE'` to read typed column values with an ordinary JSON parser. Each row record in this format carries `"format":"JSON_INTEROPERABLE"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal and the PostgreSQL column type.
+Set `FORMAT = 'INTEROPERABLE_JSON'` to read typed column values with an ordinary JSON parser. Each row record in this format carries `"format":"INTEROPERABLE_JSON"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal.
 
-The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2), the integer and binary conventions in [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6), and the [Spanner JSON representations](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).
+The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2) and [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6). JSON documents are sent as text, as in [Spanner](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).
 
 | Column type | JSON representation | How to recover the value |
 | --- | --- | --- |
@@ -196,21 +196,21 @@ The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](ht
 | `Datetime`, `Timestamp` | UTC RFC 3339 string, e.g. `"1970-01-02T00:00:00.000001Z"` | Parse at second or microsecond precision, respectively. |
 | `Date32` | Signed integer number | Read the exact number of days since the Unix epoch. |
 | `Datetime64`, `Timestamp64` | Signed decimal string | Parse seconds or microseconds since the Unix epoch, respectively. |
-| `Interval`, `Interval64` | Signed decimal string | Parse the duration in microseconds. |
-| `Float`, `Double` | Finite number, `"NaN"`, `"Infinity"` or `"-Infinity"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
-| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. A stored coefficient outside the declared precision uses a base64 object containing the 16 little-endian bytes. |
-| `DyNumber` | Decimal string or a base64 object | Parse the decimal string with the YDB DyNumber parser. The writer uses text only when parsing returns the original bytes. Accepted binary representations with redundant digits use a base64 object. |
+| `Interval` | Integer | Duration in microseconds. The full range is exactly representable in binary64. |
+| `Interval64` | Decimal string | Parse the duration in microseconds as a signed 64-bit integer. |
+| `Float`, `Double` | Shortest round-trip decimal for the column width, `"nan"`, `"inf"` or `"-inf"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
+| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. |
+| `DyNumber` | Decimal string, e.g. `"0.10e1"` | Canonical zero is `"0"`. Other encodings retain the sign, every pair of significand digits and the exponent, including redundant zeros in imported keys. |
 | `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | JSON-formatted string, e.g. `"null"` | Parse the inner text as a YDB JSON document. Binary layout and unused index entries may change. A base64 object preserves stored non-finite numbers, both signs of zero in one document, or object keys that repeat or are out of binary lookup order. YDB interns both signs of zero as one number when parsing JSON text. |
+| `JsonDocument` | JSON-formatted string | Parsing in YDB preserves duplicate members and signed zeros. Legacy binary documents with numeric NaNs or infinities produce the inner strings `"nan"`, `"inf"`, `"-inf"`, indistinguishable from ordinary document strings. Binary layout and unused index entries can change. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
-| PostgreSQL types | PostgreSQL text as a JSON string, or a base64 object | Read the text with the PostgreSQL input function for the declared type. The producer checks that the result matches the stored bytes. Floating-point NaNs share the spelling `"NaN"`. Other values that fail the check use the PostgreSQL binary representation. |
 
-A base64 object has exactly one field, `{"base64":"…"}`. It also carries text whose code points cannot appear in an I-JSON string, including Unicode noncharacters. Decode its payload as bytes of the declared column type. Both forms of base64 use the standard alphabet with padding.
+The format is unavailable on tables with PostgreSQL columns. Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.
 
-New table replications request `JSON_INTEROPERABLE`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
+New table replications request `INTEROPERABLE_JSON`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
 
 The interoperable representation covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 

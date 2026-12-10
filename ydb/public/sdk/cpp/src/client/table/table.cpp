@@ -3959,8 +3959,8 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         format = EChangefeedFormat::DebeziumJson;
         break;
-    case Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE:
-        format = EChangefeedFormat::JsonInteroperable;
+    case Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON:
+        format = EChangefeedFormat::InteroperableJson;
         break;
     default:
         format = EChangefeedFormat::Unknown;
@@ -4091,8 +4091,8 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     case EChangefeedFormat::DebeziumJson:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
         break;
-    case EChangefeedFormat::JsonInteroperable:
-        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE);
+    case EChangefeedFormat::InteroperableJson:
+        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON);
         break;
     case EChangefeedFormat::Unknown:
         break;

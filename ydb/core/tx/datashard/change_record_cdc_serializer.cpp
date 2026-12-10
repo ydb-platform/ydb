@@ -13,9 +13,7 @@
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
-#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/types/binary_json/read.h>
-#include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
 
@@ -31,7 +29,7 @@
 #include <util/string/printf.h>
 
 #include <cmath>
-#include <optional>
+#include <type_traits>
 
 namespace NKikimr::NDataShard {
 
@@ -216,69 +214,19 @@ protected:
         }
     }
 
-    static NJson::TJsonValue BinaryFallback(const TCell& cell) {
-        NJson::TJsonValue encoded(NJson::JSON_MAP);
-        encoded["base64"] = Base64Encode(cell.AsBuf());
-        return encoded;
-    }
-
     template <typename T>
     static NJson::TJsonValue InteroperableFloat(T value) {
         if (std::isnan(value)) {
-            return NJson::TJsonValue("NaN");
+            return NJson::TJsonValue("nan");
         }
         if (std::isinf(value)) {
-            return NJson::TJsonValue(std::signbit(value) ? "-Infinity" : "Infinity");
+            return NJson::TJsonValue(std::signbit(value) ? "-inf" : "inf");
+        }
+        if constexpr (std::is_same_v<T, float>) {
+            // TJsonValue stores doubles. Preserve the shortest binary32 decimal on the wire.
+            return NJson::TJsonValue(FromString<double>(FloatToString(value)));
         }
         return NJson::TJsonValue(value);
-    }
-
-    static bool CanEncodeJsonDocument(const NBinaryJson::TContainerCursor& cursor, std::optional<bool>& zeroSign) {
-        const auto canEncodeEntry = [&](const NBinaryJson::TEntryCursor& entry) {
-            switch (entry.GetType()) {
-            case NBinaryJson::EEntryType::Container:
-                return CanEncodeJsonDocument(entry.GetContainer(), zeroSign);
-            case NBinaryJson::EEntryType::String:
-                return IsStrictUtf8(entry.GetString(), true);
-            case NBinaryJson::EEntryType::Number: {
-                const double number = entry.GetNumber();
-                if (number == 0) {
-                    // The BinaryJson number index interns +0 and -0 as one value on input.
-                    const bool sign = std::signbit(number);
-                    if (zeroSign && *zeroSign != sign) {
-                        return false;
-                    }
-                    zeroSign = sign;
-                }
-                return std::isfinite(number);
-            }
-            default:
-                return true;
-            }
-        };
-        if (cursor.GetType() == NBinaryJson::EContainerType::TopLevelScalar) {
-            return cursor.GetSize() == 1 && canEncodeEntry(cursor.GetElement(0));
-        }
-        if (cursor.GetType() == NBinaryJson::EContainerType::Object) {
-            std::optional<TStringBuf> previous;
-            auto entries = cursor.GetObjectIterator();
-            while (entries.HasNext()) {
-                const auto [key, value] = entries.Next();
-                const auto name = key.GetString();
-                // JSON parsers can discard duplicate members. BinaryJson looks up keys in sorted order.
-                if ((previous && *previous >= name) || !IsStrictUtf8(name, true) || !canEncodeEntry(value)) {
-                    return false;
-                }
-                previous = name;
-            }
-        } else {
-            for (ui32 i = 0; i < cursor.GetSize(); ++i) {
-                if (!canEncodeEntry(cursor.GetElement(i))) {
-                    return false;
-                }
-            }
-        }
-        return true;
     }
 
     static NJson::TJsonValue ToInteroperableJson(const TCell& cell, NScheme::TTypeInfo type) {
@@ -288,7 +236,6 @@ protected:
         }
         switch (type.GetTypeId()) {
         case Int64:
-        case Interval:
         case Datetime64:
         case Timestamp64:
         case Interval64:
@@ -303,53 +250,18 @@ protected:
             return NJson::TJsonValue(TInstant::Days(cell.AsValue<ui16>()).ToString().substr(0, 10));
         case Utf8:
         case Json:
-            return IsStrictUtf8(cell.AsBuf(), true) ? NJson::TJsonValue(cell.AsBuf()) : BinaryFallback(cell);
+            return NJson::TJsonValue(cell.AsBuf());
         case JsonDocument: {
-            if (!NBinaryJson::IsStructurallyValidBinaryJson(cell.AsBuf())) {
-                return BinaryFallback(cell);
-            }
-            std::optional<bool> zeroSign;
-            if (!CanEncodeJsonDocument(NBinaryJson::TBinaryJsonReader::Make(cell.AsBuf())->GetRootCursor(), zeroSign)) {
-                return BinaryFallback(cell);
-            }
             auto config = NFormats::DefaultJsonWriterConfig();
             config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
             return NJson::TJsonValue(NBinaryJson::SerializeToJson(cell.AsBuf(), config));
         }
         case Yson:
             return NJson::TJsonValue(Base64Encode(cell.AsBuf()));
-        case Pg: {
-            const auto* pgType = type.GetPgTypeDesc();
-            const auto text = NPg::PgNativeTextFromNativeBinary(cell.AsBuf(), pgType);
-            if (!text.Error && IsStrictUtf8(text.Str, true)) {
-                if (text.Str == "NaN" && (pgType == NPg::TypeDescFromPgTypeName("pgfloat4")
-                        || pgType == NPg::TypeDescFromPgTypeName("pgfloat8"))) {
-                    return NJson::TJsonValue(text.Str);
-                }
-                const auto binary = NPg::PgNativeBinaryFromNativeText(text.Str, pgType);
-                if (!binary.Error && binary.Str == cell.AsBuf()) {
-                    return NJson::TJsonValue(text.Str);
-                }
-            }
-            return BinaryFallback(cell);
-        }
-        case Decimal: {
-            const auto value = cell.AsValue<NYql::NDecimal::TInt128>();
-            const auto& decimal = type.GetDecimalType();
-            if (const char* text = NYql::NDecimal::ToString(value, decimal.GetPrecision(), decimal.GetScale())) {
-                return NJson::TJsonValue(text);
-            }
-            return BinaryFallback(cell);
-        }
-        case DyNumber: {
-            const auto text = DyNumberToString(cell.AsBuf());
-            // Import can store noncanonical but valid binary DyNumbers.
-            const auto canonical = NDyNumber::ParseDyNumberString(text);
-            if (!canonical || *canonical != cell.AsBuf()) {
-                return BinaryFallback(cell);
-            }
-            return NJson::TJsonValue(text);
-        }
+        case Pg:
+            Y_ENSURE(false, "INTEROPERABLE_JSON does not support PostgreSQL columns");
+        case DyNumber:
+            return NJson::TJsonValue(NDyNumber::DyNumberToDecimalString(cell.AsBuf()));
         default:
             return ToJson(cell, type);
         }
@@ -374,13 +286,12 @@ protected:
         }
     }
 
-    static bool IsStrictUtf8(TStringBuf value, bool excludeNoncharacters = false) {
+    static bool IsStrictUtf8(TStringBuf value) {
         const auto* current = reinterpret_cast<const unsigned char*>(value.data());
         const auto* end = current + value.size();
         while (current != end) {
             wchar32 rune;
-            if (ReadUTF8CharAndAdvance<StrictUTF8::Yes>(rune, current, end) != RECODE_OK
-                    || (excludeNoncharacters && ((rune >= 0xfdd0 && rune <= 0xfdef) || (rune & 0xffff) >= 0xfffe))) {
+            if (ReadUTF8CharAndAdvance<StrictUTF8::Yes>(rune, current, end) != RECODE_OK) {
                 return false;
             }
         }
@@ -518,7 +429,11 @@ public:
     explicit TJsonSerializer(const TChangeRecordSerializerOpts& opts)
         : TBaseSerializer(opts)
         , JsonConfig(NFormats::DefaultJsonWriterConfig())
-    {}
+    {
+        if (opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson) {
+            JsonConfig.FloatToStringMode = PREC_AUTO;
+        }
+    }
 
     void Serialize(TCmdWrite& cmd, const TChangeRecord& record) override {
         TBaseSerializer::Serialize(cmd, record);
@@ -545,7 +460,7 @@ public:
     }
 
 protected:
-    const NJson::TJsonWriterConfig JsonConfig;
+    NJson::TJsonWriterConfig JsonConfig;
 
 }; // TJsonSerializer
 
@@ -553,7 +468,7 @@ class TYdbJsonSerializer: public TJsonSerializer {
     void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
     {
-        if (Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable) {
+        if (Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson) {
             SerializeJsonValue(schema, json[section], in, nullptr, true);
             return;
         }
@@ -573,9 +488,9 @@ protected:
         const auto& body = record.GetDataChange();
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
-            const bool interoperable = Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable;
+            const bool interoperable = Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
             if (interoperable) {
-                json["format"] = NFormats::JsonInteroperableFormat;
+                json["format"] = NFormats::InteroperableJsonFormat;
             }
             SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey(), interoperable);
         } else if (record.GetKind() == TChangeRecord::EKind::AsyncIndex) {
@@ -988,7 +903,7 @@ IChangeRecordSerializer* CreateChangeRecordSerializer(const TChangeRecordSeriali
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatProto:
         return new TProtoSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJson:
-    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJsonInteroperable:
+    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatInteroperableJson:
         return new TYdbJsonSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatDynamoDBStreamsJson:
         return new TDynamoDBStreamsJsonSerializer(opts);
@@ -1041,10 +956,20 @@ TString TChangeRecord::GetPartitionKey() const {
     NJson::TJsonValue key;
     const auto stream = Schema->CdcStreams.find(PathId);
     const bool interoperable = stream != Schema->CdcStreams.end()
-        && stream->second.Format == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable;
+        && stream->second.Format == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
     TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey(), interoperable);
 
-    PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));
+    if (interoperable) {
+        auto config = NFormats::DefaultJsonWriterConfig();
+        config.FloatToStringMode = PREC_AUTO;
+        TStringStream text;
+        NJson::TJsonWriter writer(&text, config, true);
+        TJsonSerializer::WriteJson(writer, key);
+        writer.Flush();
+        PartitionKey.ConstructInPlace(MD5::Calc(text.Str()));
+    } else {
+        PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));
+    }
     return *PartitionKey;
 }
 

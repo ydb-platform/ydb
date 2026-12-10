@@ -2,6 +2,7 @@
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
+#include <util/generic/yexception.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
 #include <util/stream/buffer.h>
@@ -288,6 +289,63 @@ TMaybe<TString> DyNumberToString(TStringBuf buffer) {
         out << 'e' << e;
     }
     return out;
+}
+
+TString DyNumberToDecimalString(TStringBuf bytes) {
+    Y_ENSURE(IsValidDyNumber(bytes));
+    if (bytes[0] == 1) {
+        return "0";
+    }
+    const bool negative = bytes[0] == 0;
+    const ui8 mask = negative ? 0xff : 0;
+    TStringBuilder result;
+    result << (negative ? "-0" : "0");
+    if (bytes.size() > 2) {
+        result << '.';
+        for (const ui8 byte : bytes.SubStr(2)) {
+            const ui8 digits = byte ^ mask;
+            result << char('0' + (digits >> 4)) << char('0' + (digits & 15));
+        }
+    }
+    result << 'e' << ((ui8(bytes[1]) ^ mask) - 129);
+    return result;
+}
+
+TMaybe<TString> DyNumberFromDecimalString(TStringBuf text) {
+    if (text == "0") {
+        return TString(1, char(1));
+    }
+    const bool negative = text.SkipPrefix("-");
+    if (!text.SkipPrefix("0")) {
+        return Nothing();
+    }
+    TStringBuf digits, exponent;
+    if (!text.TrySplit('e', digits, exponent)) {
+        return Nothing();
+    }
+    int power;
+    if (!TryFromString(exponent, power) || power < -129 || power > 126) {
+        return Nothing();
+    }
+    if (!digits.empty() && (!digits.SkipPrefix(".") || digits.empty())) {
+        return Nothing();
+    }
+    if (digits.size() > 38 || digits.size() % 2) {
+        return Nothing();
+    }
+    const ui8 mask = negative ? 0xff : 0;
+    TString bytes;
+    bytes.append(char(negative ? 0 : 2));
+    bytes.append(char((power + 129) ^ mask));
+    for (size_t i = 0; i < digits.size(); i += 2) {
+        const auto high = digits[i] - '0';
+        const auto low = digits[i + 1] - '0';
+        if (high < 0 || high > 9 || low < 0 || low > 9) {
+            return Nothing();
+        }
+        bytes.append(char(((high << 4) | low) ^ mask));
+    }
+    return bytes;
 }
 
 } // namespace NKikimr::NDyNumber

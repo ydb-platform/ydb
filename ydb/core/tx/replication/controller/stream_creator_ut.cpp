@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         const auto& stream = streams.at(0);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetMode(), NKikimrSchemeOp::ECdcStreamModeUpdate);
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatInteroperableJson);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetSchemaChanges(), schemaChanges);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetVirtualTimestamps(), resolvedTimestamps.has_value());
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), resolvedTimestamps.value_or(TDuration::Zero()).MilliSeconds());
@@ -853,11 +853,11 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
     }
 
-    Y_UNIT_TEST(JsonInteroperableFallsBackOnOlderSource) {
+    Y_UNIT_TEST(InteroperableJsonFallsBackOnOlderSource) {
         TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, true);
         setup.Allow();
         TString expected;
-        for (const auto format : {Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE, Ydb::Table::ChangefeedFormat::FORMAT_JSON}) {
+        for (const auto format : {Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON, Ydb::Table::ChangefeedFormat::FORMAT_JSON}) {
             const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(setup.Proxy);
             const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
             Ydb::Table::Changefeed proto;

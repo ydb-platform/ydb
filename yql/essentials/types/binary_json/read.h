@@ -196,8 +196,6 @@ TString SerializeToJson(TStringBuf binaryJson);
 TString SerializeToJson(TStringBuf binaryJson, const NJson::TJsonWriterConfig& config);
 
 bool IsValidBinaryJson(TStringBuf buffer);
-// Checks the binary layout, including offsets, while allowing all stored double bit patterns.
-bool IsStructurallyValidBinaryJson(TStringBuf buffer);
 
 TMaybe<TStringBuf> IsValidBinaryJsonWithError(TStringBuf buffer);
 

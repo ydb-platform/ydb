@@ -40,7 +40,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::JsonInteroperable)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::InteroperableJson)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -124,11 +124,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         if (!result.IsSuccess()) {
             // Older source servers reject unknown public format enum values.
-            if (Changefeed.GetFormat() == NYdb::NTable::EChangefeedFormat::JsonInteroperable
+            if (Changefeed.GetFormat() == NYdb::NTable::EChangefeedFormat::InteroperableJson
                     && result.GetStatus() == NYdb::EStatus::BAD_REQUEST
                     && result.GetIssues().Size() == 1
                     && result.GetIssues().begin()->GetMessage() == "Invalid changefeed format") {
-                YDB_LOG_INFO("Source does not support JSON_INTEROPERABLE, creating a JSON stream");
+                YDB_LOG_INFO("Source does not support INTEROPERABLE_JSON, creating a JSON stream");
                 Changefeed.WithFormat(NYdb::NTable::EChangefeedFormat::Json);
                 return CreateStream();
             }

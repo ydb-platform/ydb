@@ -1434,8 +1434,8 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
             del = ", ";
             break;
         }
-        case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJsonInteroperable: {
-            Stream << del << "FORMAT = \'JSON_INTEROPERABLE\'";
+        case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatInteroperableJson: {
+            Stream << del << "FORMAT = \'INTEROPERABLE_JSON\'";
             del = ", ";
             break;
         }

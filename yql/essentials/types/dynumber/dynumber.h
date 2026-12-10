@@ -32,4 +32,9 @@ TMaybe<TString> ParseDyNumberString(TStringBuf str);
  */
 TMaybe<TString> DyNumberToString(TStringBuf buffer);
 
+// Decimal scientific notation that also preserves the exponent and all stored
+// digit pairs of a noncanonical binary DyNumber. Used for CDC keys and values.
+TString DyNumberToDecimalString(TStringBuf bytes);
+TMaybe<TString> DyNumberFromDecimalString(TStringBuf text);
+
 } // namespace NKikimr::NDyNumber

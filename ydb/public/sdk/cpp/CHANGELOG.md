@@ -1,6 +1,6 @@
 * Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
 
-* Added `EChangefeedFormat::JsonInteroperable` for creating and describing `JSON_INTEROPERABLE` changefeeds.
+* Added `EChangefeedFormat::InteroperableJson` for creating and describing `INTEROPERABLE_JSON` changefeeds.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

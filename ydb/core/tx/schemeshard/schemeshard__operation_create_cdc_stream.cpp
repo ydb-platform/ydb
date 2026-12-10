@@ -242,8 +242,15 @@ public:
         switch (streamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
-        case NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable:
             break;
+        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson: {
+            TString error;
+            if (!NCdcStreamAtTable::CheckInteroperableJsonColumns(context.SS->Tables.at(tablePath.Base()->PathId)->Columns, error)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
+                return result;
+            }
+            break;
+        }
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
@@ -317,7 +324,7 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -330,7 +337,7 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -342,7 +349,7 @@ public:
         if (streamDesc.GetSchemaChanges()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,

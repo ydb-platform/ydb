@@ -22,7 +22,6 @@
 
 #include <util/datetime/base.h>
 #include <util/string/cast.h>
-#include <util/system/unaligned_mem.h>
 
 #include <cmath>
 #include <limits>
@@ -525,20 +524,8 @@ namespace {
 
 template <typename T>
 bool DecodeInteroperableFloat(TCell& cell, const NJson::TJsonValue& value) {
-    if (value.IsString()) {
-        const auto& text = value.GetString();
-        if (text == "NaN") {
-            cell = TCell::Make(std::numeric_limits<T>::quiet_NaN());
-        } else if (text == "Infinity" || text == "-Infinity") {
-            const auto inf = std::numeric_limits<T>::infinity();
-            cell = TCell::Make(text == "Infinity" ? inf : -inf);
-        } else {
-            return false;
-        }
-        return true;
-    }
     const auto number = GetFloatingPoint<T>(value);
-    if (!std::isfinite(number)) {
+    if (!value.IsString() && !std::isfinite(number)) {
         return false;
     }
     cell = TCell::Make(number);
@@ -554,39 +541,12 @@ bool DecodeSmallInteger(TCell& cell, const NJson::TJsonValue& value) {
     return true;
 }
 
-bool IsInteroperableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
-    using namespace NScheme::NTypeIds;
-    switch (type.GetTypeId()) {
-    case Utf8:
-        return NYql::IsUtf8(bytes);
-    case Json:
-        return NYql::NDom::IsValidJson(bytes);
-    case Decimal:
-        return bytes.size() == sizeof(NYql::NDecimal::TInt128)
-            && !NYql::NDecimal::IsError(ReadUnaligned<NYql::NDecimal::TInt128>(bytes.data()));
-    case DyNumber:
-        return NDyNumber::IsValidDyNumber(bytes);
-    case JsonDocument:
-        return NBinaryJson::IsStructurallyValidBinaryJson(bytes);
-    case Pg:
-        return !NPg::PgNativeBinaryValidate(bytes, type.GetPgTypeDesc());
-    case Yson:
-        return !bytes.empty() && NYql::NDom::IsValidYson(bytes);
-    case String:
-    case String4k:
-    case String2m:
-        return true;
-    default:
-        return false;
-    }
-}
-
 bool DecodeInteroperableBinary(TCell& cell, const NJson::TJsonValue& encoded, const NScheme::TTypeInfo& type, TMemoryPool& pool) {
     if (!encoded.IsString()) {
         return false;
     }
     const auto bytes = Base64StrictDecode(encoded.GetString());
-    if (!IsInteroperableBinary(bytes, type)) {
+    if (type.GetTypeId() == NScheme::NTypeIds::Yson && (bytes.empty() || !NYql::NDom::IsValidYson(bytes))) {
         return false;
     }
     const auto data = pool.AppendString(TStringBuf(bytes));
@@ -598,24 +558,15 @@ bool DecodeInteroperableBinary(TCell& cell, const NJson::TJsonValue& encoded, co
 
 bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& err) {
     using namespace NScheme::NTypeIds;
+    if (type.GetTypeId() == Pg) {
+        err = "INTEROPERABLE_JSON does not support PostgreSQL columns";
+        return false;
+    }
     if (value.IsNull()) {
         cell = TCell();
         return true;
     }
     try {
-        if (value.IsMap()) {
-            switch (type.GetTypeId()) {
-            case Utf8:
-            case Json:
-            case JsonDocument:
-            case Pg:
-            case Decimal:
-            case DyNumber:
-                return value.GetMap().size() == 1 && DecodeInteroperableBinary(cell, value["base64"], type, pool);
-            default:
-                return false;
-            }
-        }
         switch (type.GetTypeId()) {
         case Int8:
             return DecodeSmallInteger<i8>(cell, value);
@@ -633,8 +584,9 @@ bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, cons
             return DecodeSmallInteger<i32>(cell, value) && CheckCellValue(cell, type);
         case Uint64:
             return TCellMaker<ui64>::Make(cell, value.GetStringSafe(), pool, err);
-        case Int64:
         case Interval:
+            return DecodeSmallInteger<i64>(cell, value) && CheckCellValue(cell, type);
+        case Int64:
         case Datetime64:
         case Timestamp64:
         case Interval64:
@@ -647,6 +599,15 @@ bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, cons
             const auto& date = value.GetStringSafe();
             return date.size() == 10 && TCellMaker<TInstant, ui16>::Make(cell, date + "T00:00:00Z", pool, err, &Days)
                 && CheckCellValue(cell, type);
+        }
+        case Decimal: {
+            // Binary imports can contain a coefficient wider than the declared precision.
+            const NScheme::TDecimalType storageType(NYql::NDecimal::MaxPrecision, type.GetDecimalType().GetScale());
+            return MakeCell(cell, value, storageType, pool, err) && CheckCellValue(cell, type);
+        }
+        case DyNumber: {
+            const auto bytes = NDyNumber::DyNumberFromDecimalString(value.GetStringSafe());
+            return bytes && TCellMaker<TString, TStringBuf>::MakeDirect(cell, *bytes, pool, err);
         }
         case Json:
             return TCellMaker<TString, TStringBuf>::MakeDirect(cell, value.GetStringSafe(), pool, err)

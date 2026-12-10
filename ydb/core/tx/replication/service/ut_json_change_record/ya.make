@@ -8,7 +8,7 @@ PEERDIR(
     library/cpp/json/yson
     library/cpp/string_utils/base64
     yql/essentials/minikql/dom
-    yql/essentials/parser/pg_wrapper/interface
+    ydb/public/api/protos
     yql/essentials/public/decimal
     yql/essentials/types/binary_json
     yql/essentials/types/binary_json/dom

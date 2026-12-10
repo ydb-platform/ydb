@@ -338,7 +338,7 @@ struct TBinaryJsonValidator {
     {
     }
 
-    TMaybe<TStringBuf> ValidateWithError(bool allowNonFinite) && {
+    TMaybe<TStringBuf> ValidateWithError() && {
         // Validate Header
         TPODReader reader(Buffer_);
         const auto header = reader.Read<THeader>();
@@ -392,16 +392,14 @@ struct TBinaryJsonValidator {
             return "Number index cannot be split into doubles"sv;
         }
 
-        if (!allowNonFinite) {
-            TPODReader numberReader(Buffer_, /* start */ NumberIndexStart_, /* end */ Buffer_.size());
-            TMaybe<double> current;
-            while (current = numberReader.Read<double>()) {
-                if (std::isnan(*current)) {
-                    return "Number index element is NaN"sv;
-                }
-                if (std::isinf(*current)) {
-                    return "Number index element is infinite"sv;
-                }
+        TPODReader numberReader(Buffer_, /* start */ NumberIndexStart_, /* end */ Buffer_.size());
+        TMaybe<double> current;
+        while (current = numberReader.Read<double>()) {
+            if (std::isnan(*current)) {
+                return "Number index element is NaN"sv;
+            }
+            if (std::isinf(*current)) {
+                return "Number index element is infinite"sv;
             }
         }
 
@@ -526,11 +524,7 @@ private:
 } // namespace
 
 TMaybe<TStringBuf> IsValidBinaryJsonWithError(TStringBuf buffer) {
-    return TBinaryJsonValidator(buffer).ValidateWithError(/* allowNonFinite */ false);
-}
-
-bool IsStructurallyValidBinaryJson(TStringBuf buffer) {
-    return !TBinaryJsonValidator(buffer).ValidateWithError(/* allowNonFinite */ true).Defined();
+    return TBinaryJsonValidator(buffer).ValidateWithError();
 }
 
 bool IsValidBinaryJson(TStringBuf buffer) {

@@ -45,7 +45,7 @@ struct TRowProgramResult {
     NYql::TIssues Issues;
 };
 
-// Keep the row argument and scalar result in the same graph so their identities survive serialization.
+// Serialize both nodes together so references to the row argument keep the same identity.
 TString SerializeRowProgram(NMiniKQL::TRuntimeNode row, NMiniKQL::TRuntimeNode result,
     const NMiniKQL::TTypeEnvironment& env, ui32 langVersion = 0);
 

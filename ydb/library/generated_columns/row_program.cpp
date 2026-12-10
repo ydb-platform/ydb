@@ -48,6 +48,27 @@ TScopedAlloc& ConfigureAllocator(TScopedAlloc& alloc, ui64 memoryLimit) {
     return alloc;
 }
 
+struct TRowProgramNodes {
+    TRuntimeNode Argument;
+    TRuntimeNode Result;
+    ui32 LanguageVersion;
+};
+
+TRowProgramNodes DeserializeRowProgram(TStringBuf program, const TTypeEnvironment& env) {
+    const auto* tuple = AS_VALUE(TTupleLiteral, DeserializeRuntimeNode(program, env));
+    Y_ENSURE(tuple->GetValuesCount() == 3, "Invalid generated column program");
+
+    const auto argument = tuple->GetValue(0);
+    const auto result = tuple->GetValue(1);
+    const auto* version = AS_VALUE(TDataLiteral, tuple->GetValue(2));
+    Y_ENSURE(version->GetType()->GetSchemeType() == NUdf::TDataType<ui32>::Id,
+        "Invalid generated program language version");
+    const auto languageVersion = version->AsValue().Get<ui32>();
+
+    AS_CALLABLE("Arg", argument);
+    return {argument, result, languageVersion};
+}
+
 class TRowProgram final : public IRowProgram {
 public:
     TRowProgram(TStringBuf program, TConstArrayRef<TRowColumn> input, const TRowColumn& output,
@@ -58,72 +79,28 @@ public:
         , Input(input.begin(), input.end())
         , Output(output)
     {
-        auto bytecode = DeserializeRuntimeNode(program, Env);
-        const auto* tuple = AS_VALUE(TTupleLiteral, bytecode);
-        Y_ENSURE(tuple->GetValuesCount() == 3, "Invalid generated column program");
-        const auto argument = tuple->GetValue(0);
-        const auto value = tuple->GetValue(1);
-        const auto* version = AS_VALUE(TDataLiteral, tuple->GetValue(2));
-        Y_ENSURE(version->GetType()->GetSchemeType() == NUdf::TDataType<ui32>::Id, "Invalid generated program language version");
-        const auto language = version->AsValue().Get<ui32>();
-        AS_CALLABLE("Arg", argument);
-        const auto* rowType = AS_TYPE(TStructType, argument);
-        PrepareInput(rowType);
+        const auto nodes = DeserializeRowProgram(program, Env);
+        PrepareInput(AS_TYPE(TStructType, nodes.Argument));
+        PrepareOutput(nodes.Result.GetStaticType());
+        PrepareGraph(nodes);
 
-        Y_ENSURE(UnwrapOptional(value.GetStaticType())->IsSameType(*MakeValueType(Output.Type, Env)),
-            "Invalid generated column output type for '" << Output.Name << "'");
-        if (Output.Type.GetTypeId() == NScheme::NTypeIds::Pg && !Output.TypeMod.empty()) {
-            const auto typeMod = NPg::BinaryTypeModFromTextTypeMod(Output.TypeMod, Output.Type.GetPgTypeDesc());
-            Y_ENSURE(!typeMod.Error, typeMod.Error.GetOrElse(""));
-            OutputTypeMod = typeMod.Typmod;
-        }
-
-        auto factory = GetCompositeWithBuiltinFactory({GetYqlFactory(), NYql::GetPgFactory()});
-        TComputationPatternOpts options(Alloc.Ref(), Env, std::move(factory), Registry.Get(),
-            NYql::NUdf::EValidateMode::None, NYql::NUdf::EValidatePolicy::Exception, "OFF", EGraphPerProcess::Multi,
-            nullptr, nullptr, nullptr, nullptr, language);
-        TExploringNodeVisitor explorer;
-        explorer.Walk(value.GetNode(), Env);
-        Pattern = MakeComputationPattern(explorer, value, {argument.GetNode()}, options);
-        Graph = Pattern->Clone(options.ToComputationOptions(*Random, *Time));
-        Graph->Prepare();
-        RowEntry = Graph->GetEntryPoint(0, false);
         Alloc.Release();
     }
 
     ~TRowProgram() override {
-        // Keep the allocator bound while the graph and type environment are destroyed.
+        // Graph and type destruction can release allocator-owned memory.
         Alloc.Acquire();
     }
 
     TString Evaluate(TConstArrayRef<TCell> cells) override {
         Y_ENSURE(cells.size() == Input.size(), "Generated column input row does not match its schema");
+
         TThrowingBindTerminator bind;
         with_lock (Alloc) {
-            Y_DEFER {
-                if (RowEntry) {
-                    RowEntry->SetValue(Graph->GetContext(), {});
-                }
-                Graph->InvalidateCaches();
-            };
-            if (RowEntry) {
-                NYql::NUdf::TUnboxedValue* items = nullptr;
-                NYql::NUdf::TUnboxedValue row = Graph->GetHolderFactory().CreateDirectArrayHolder(Input.size(), items);
-                for (size_t i = 0; i < Input.size(); ++i) {
-                    const auto& column = Input[i];
-                    Y_ENSURE(!column.NotNull || !cells[i].IsNull(), "Generated column input '" << column.Name << "' must be non-NULL");
-                    items[InputPositions[i]] = GetCellValue(cells[i], column.Type);
-                }
-                RowEntry->SetValue(Graph->GetContext(), std::move(row));
-            }
+            Y_DEFER { ReleaseRow(); };
 
-            const auto value = Graph->GetValue();
-            Y_ENSURE(!Output.NotNull || value, "Generated column '" << Output.Name << "' must be non-NULL");
-            TMaybe<TString> error;
-            TStringProviderBackend data;
-            const auto cell = MakeCell(Output.Type, value, data, false, OutputTypeMod, &error);
-            Y_ENSURE(!error, "Failed to convert generated column '" << Output.Name << "': " << error.GetOrElse(""));
-            return TSerializedCellVec::Serialize({&cell, 1});
+            SetInputRow(cells);
+            return SerializeResult(Graph->GetValue());
         }
     }
 
@@ -131,29 +108,101 @@ private:
     void PrepareInput(const TStructType* rowType) {
         Y_ENSURE(rowType->GetMembersCount() == Input.size(), "Generated column input schema has a different number of columns");
         THashSet<TString> names;
+
         for (const auto& column : Input) {
             Y_ENSURE(names.insert(column.Name).second, "Duplicate generated column input '" << column.Name << "'");
+
             const ui32 index = rowType->GetMemberIndex(column.Name);
             const auto* memberType = rowType->GetMemberType(index);
             auto* expected = MakeValueType(column.Type, Env);
+
+            // PostgreSQL values represent NULL directly.
             if (!column.NotNull && !expected->IsPg()) {
                 expected = TOptionalType::Create(expected, Env);
             }
+
             Y_ENSURE(memberType->IsSameType(*expected), "Invalid generated column input type for '" << column.Name << "'");
             InputPositions.push_back(index);
         }
     }
 
-    // The intrusive pointer needs mutable access to the reference count.
+    void PrepareOutput(const TType* resultType) {
+        Y_ENSURE(UnwrapOptional(resultType)->IsSameType(*MakeValueType(Output.Type, Env)),
+            "Invalid generated column output type for '" << Output.Name << "'");
+
+        if (Output.Type.GetTypeId() == NScheme::NTypeIds::Pg && !Output.TypeMod.empty()) {
+            const auto typeMod = NPg::BinaryTypeModFromTextTypeMod(Output.TypeMod, Output.Type.GetPgTypeDesc());
+            Y_ENSURE(!typeMod.Error, typeMod.Error.GetOrElse(""));
+            OutputTypeMod = typeMod.Typmod;
+        }
+    }
+
+    void PrepareGraph(const TRowProgramNodes& nodes) {
+        auto factory = GetCompositeWithBuiltinFactory({GetYqlFactory(), NYql::GetPgFactory()});
+        TComputationPatternOpts options(Alloc.Ref(), Env, std::move(factory), Registry.Get(),
+            NUdf::EValidateMode::None, NUdf::EValidatePolicy::Exception, "OFF", EGraphPerProcess::Multi,
+            nullptr, nullptr, nullptr, nullptr, nodes.LanguageVersion);
+
+        TExploringNodeVisitor explorer;
+        explorer.Walk(nodes.Result.GetNode(), Env);
+        Pattern = MakeComputationPattern(explorer, nodes.Result, {nodes.Argument.GetNode()}, options);
+
+        Graph = Pattern->Clone(options.ToComputationOptions(*Random, *Time));
+        Graph->Prepare();
+        RowEntry = Graph->GetEntryPoint(0, false);
+    }
+
+    void SetInputRow(TConstArrayRef<TCell> cells) {
+        // Constant expressions may have no row entry point.
+        if (!RowEntry) {
+            return;
+        }
+
+        NUdf::TUnboxedValue* items = nullptr;
+        // Own the row while cell conversion can throw.
+        NUdf::TUnboxedValue row = Graph->GetHolderFactory().CreateDirectArrayHolder(Input.size(), items);
+
+        for (size_t i = 0; i < Input.size(); ++i) {
+            const auto& column = Input[i];
+            Y_ENSURE(!column.NotNull || !cells[i].IsNull(), "Generated column input '" << column.Name << "' must be non-NULL");
+            items[InputPositions[i]] = GetCellValue(cells[i], column.Type);
+        }
+
+        RowEntry->SetValue(Graph->GetContext(), std::move(row));
+    }
+
+    TString SerializeResult(const NUdf::TUnboxedValue& value) const {
+        Y_ENSURE(!Output.NotNull || value, "Generated column '" << Output.Name << "' must be non-NULL");
+
+        TMaybe<TString> error;
+        TStringProviderBackend data;
+        const auto cell = MakeCell(Output.Type, value, data, false, OutputTypeMod, &error);
+        Y_ENSURE(!error, "Failed to convert generated column '" << Output.Name << "': " << error.GetOrElse(""));
+
+        return TSerializedCellVec::Serialize({&cell, 1});
+    }
+
+    void ReleaseRow() {
+        if (RowEntry) {
+            RowEntry->SetValue(Graph->GetContext(), {});
+        }
+
+        // Cached intermediates can retain values from the previous row.
+        Graph->InvalidateCaches();
+    }
+
+    // The graph borrows the function registry.
     const TIntrusiveConstPtr<IFunctionRegistry> Registry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
     const TIntrusivePtr<IRandomProvider> Random = CreateDefaultRandomProvider();
     const TIntrusivePtr<ITimeProvider> Time = CreateDefaultTimeProvider();
+
     TVector<TRowColumn> Input;
     TRowColumn Output;
     TVector<ui32> InputPositions;
     i32 OutputTypeMod = -1;
+
     IComputationPattern::TPtr Pattern;
     TAutoPtr<IComputationGraph> Graph;
     IComputationExternalNode* RowEntry = nullptr;
@@ -162,11 +211,15 @@ private:
 }
 
 TString SerializeRowProgram(TRuntimeNode row, TRuntimeNode result, const TTypeEnvironment& env, ui32 langVersion) {
-    auto* version = TDataLiteral::Create(NYql::NUdf::TUnboxedValuePod(langVersion), TDataType::Create(NUdf::TDataType<ui32>::Id, env), env);
+    auto* versionType = TDataType::Create(NUdf::TDataType<ui32>::Id, env);
+    auto* version = TDataLiteral::Create(NUdf::TUnboxedValuePod(langVersion), versionType, env);
+
     const TRuntimeNode items[] = {row, result, TRuntimeNode(version, true)};
-    TType* types[] = {row.GetStaticType(), result.GetStaticType(), version->GetType()};
+    TType* types[] = {row.GetStaticType(), result.GetStaticType(), versionType};
     auto* tupleType = TTupleType::Create(3, types, env);
-    return SerializeRuntimeNode(TRuntimeNode(TTupleLiteral::Create(3, items, tupleType, env), true), env.GetNodeStack());
+    auto* tuple = TTupleLiteral::Create(3, items, tupleType, env);
+
+    return SerializeRuntimeNode(TRuntimeNode(tuple, true), env.GetNodeStack());
 }
 
 TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColumn> input, const TRowColumn& output,
@@ -181,6 +234,7 @@ TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColum
     } catch (...) {
         result.Issues.AddIssue(NYql::TIssue(TStringBuilder() << "Failed to prepare generated column program: " << CurrentExceptionMessage()));
     }
+
     return result;
 }
 

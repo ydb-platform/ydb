@@ -590,7 +590,7 @@ bool TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(const TGroupVDisks& faile
     return domains.GetNumSetItems() + 1 >= GetFailureTolerance(type);
 }
 
-TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobState(const TSubgroupPartLayout& parts,
+TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobState(const TSubgroupPartLayout& parts,
         const TSubgroupVDisks& failedDisks) {
     switch (failedDisks.GetTopology()->GType.GetErasure()) {
         case TBlobStorageGroupType::ErasureMirror3dc:
@@ -602,39 +602,32 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobState(const TSub
     }
 }
 
-TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobStateWithoutLayoutCheck(ui32 blobHash,
+TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobStateWithoutLayoutCheck(
         const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const {
     if (failedDisks.GetTopology() != Topology.get()) {
         return EBS_DISINTEGRATED;
     }
     switch (Type.GetErasure()) {
-        case TBlobStorageGroupType::ErasureMirror3dc: {
-            // Any mirror part holds a complete copy on its disk.
-            const auto replicas = parts.GetInvolvedDisks(Topology.get());
-            TSubgroupPartLayout copies;
-            for (ui32 disk = 0; disk < replicas.GetNumBits(); ++disk) {
-                if (replicas[disk]) {
-                    copies.AddItem(disk, disk % 3, Type);
-                }
-            }
-            return GetBlobState(blobHash, copies, failedDisks);
-        }
+        case TBlobStorageGroupType::ErasureMirror3dc:
+            return NQuorum::GetMirror3dcBlobState(parts, failedDisks);
         case TBlobStorageGroupType::ErasureMirror3of4:
-            return GetBlobState(parts, failedDisks);
+            return NQuorum::GetMirror3of4BlobState(parts, failedDisks);
         default:
             return NQuorum::GetOrdinaryBlobStateWithoutLayoutCheck(parts, failedDisks);
     }
 }
 
-ui32 TBlobStorageGroupInfo::GetPartsToResurrect(
-        const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) {
-    switch (topology.GType.GetErasure()) {
-        case TBlobStorageGroupType::ErasureMirror3dc:
-            return NQuorum::GetMirror3dcPartsToResurrect(parts, idxInSubgroup);
+ui32 TBlobStorageGroupInfo::GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    switch (Type.GetErasure()) {
+        case TBlobStorageGroupType::ErasureMirror3dc: {
+            const auto quorum = TryPrepareBlobQuorum(blobHash);
+            Y_ABORT_UNLESS(quorum, "Unsupported mirror-3-dc realm states");
+            return quorum->GetPartsToResurrect(parts, idxInSubgroup);
+        }
         case TBlobStorageGroupType::ErasureMirror3of4:
             return NQuorum::GetMirror3of4PartsToResurrect(parts, idxInSubgroup);
         default:
-            return NQuorum::GetOrdinaryPartsToResurrect(topology, parts, idxInSubgroup);
+            return NQuorum::GetOrdinaryPartsToResurrect(*Topology, parts, idxInSubgroup);
     }
 }
 

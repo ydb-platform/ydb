@@ -86,6 +86,9 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
             }
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, forceBlockedGeneration ? NKikimrProto::ERROR : NKikimrProto::OK);
+            if (forceBlockedGeneration) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->ErrorReason, "Failed disks check fails on OK event status");
+            }
         }
     }
 
@@ -123,7 +126,9 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
             }
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, leavingUnavailable ? NKikimrProto::ERROR : NKikimrProto::OK);
-            if (!leavingUnavailable) {
+            if (leavingUnavailable) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->ErrorReason, "Failed disks check fails on non-OK event status");
+            } else {
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses.size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses.front().Id, id);
             }

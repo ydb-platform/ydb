@@ -292,7 +292,7 @@ void RunTestLevel(const TBlobStorageGroupInfo& info, TBlackboard& blackboard,
         if (outcome == EStrategyOutcome::DONE) {
             TBlobStorageGroupInfo::TOrderNums nums;
             info.GetTopology().PickSubgroup(id.Hash(), nums);
-            UNIT_ASSERT(TBlobStorageGroupInfo::GetBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
+            UNIT_ASSERT(TBlobStorageGroupInfo::GetGeometryBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
             ++terminals;
         } else {
             RunTestLevel(info, branch, runStrategies, id, stock, myPresenceMask, nonWorkingDomain, context, terminals);

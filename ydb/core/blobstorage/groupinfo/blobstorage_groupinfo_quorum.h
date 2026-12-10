@@ -22,6 +22,5 @@ bool CheckMirror3dcFailModelForGroupDomains(const TGroupFailDomains& failedDomai
 bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& disks);
 bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks);
 EBlobState GetMirror3dcBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
-ui32 GetMirror3dcPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
 } // NKikimr::NQuorum

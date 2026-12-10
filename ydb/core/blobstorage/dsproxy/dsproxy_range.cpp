@@ -103,7 +103,8 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
                 FailedVDisks |= disk;
             }
             if (!Info->CheckFailureModelForGroup(FailedVDisks, IncompleteScanDisks)) {
-                ErrorReason = "Group failure model exceeded during range scan";
+                ErrorReason = status == NKikimrProto::OK ? "Failed disks check fails on OK event status"
+                    : "Failed disks check fails on non-OK event status";
                 return ReplyAndDie(NKikimrProto::ERROR);
             }
         } else {

@@ -110,7 +110,7 @@ bool DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::set<s
 
     if (error || doNotNeedToRestore) {
         // skip checking
-    } else if (TBlobStorageGroupInfo::GetBlobState(layout, {&info->GetTopology()}) != TBlobStorageGroupInfo::EBS_FULL) {
+    } else if (TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&info->GetTopology()}) != TBlobStorageGroupInfo::EBS_FULL) {
         error = "Blob is not in EBS_FULL state";
     } else {
         switch (info->Type.GetErasure()) {

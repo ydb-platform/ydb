@@ -238,7 +238,7 @@ public:
             bool almostWritten = false;
             bool unwritten = false;
 
-            if (TBlobStorageGroupInfo::GetBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+            if (TBlobStorageGroupInfo::GetGeometryBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                 almostWritten = false; // blob is fully written
             } else {
                 // try to add one more part to make it fully written, if possible
@@ -267,7 +267,7 @@ public:
                         if (match) {
                             TSubgroupPartLayout temp(layout);
                             temp.AddItem(idxInSubgroup, partIdx, type);
-                            if (TBlobStorageGroupInfo::GetBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+                            if (TBlobStorageGroupInfo::GetGeometryBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                                 found = true;
                             }
                         }

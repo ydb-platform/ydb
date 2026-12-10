@@ -131,12 +131,12 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        if (!info.IsQuorumConfigurationValid() || state.Disks.size() != 9) {
+        const auto quorum = info.TryPrepareBlobQuorum(state.Id.Hash());
+        if (!quorum || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }
-        const ui32 hash = state.Id.Hash();
         const auto check = [&](ui32 mask) {
-            return info.CheckQuorumForSubgroup(hash,
+            return quorum->CheckQuorumForSubgroup(
                 TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask));
         };
         TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
@@ -155,7 +155,7 @@ public:
                 sent |= situation == TSituation::Sent ? bit : 0;
             }
         }
-        if (!info.CheckFailureModelForSubgroup(hash, failed)) {
+        if (!quorum->CheckFailModelForSubgroup(failed)) {
             return EStrategyOutcome::Error("Mirror-3-dc write exceeds the ensured failure model");
         }
         if (check(present)) {
@@ -172,7 +172,7 @@ public:
         ui32 selectedDisks = available;
         if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
             const auto capacity = CountRealmsDisks(available);
-            const auto layouts = info.GetMirror3dcWriteQuorums(hash, capacity);
+            const auto layouts = quorum->GetWriteQuorums(capacity);
             Y_ABORT_UNLESS(!layouts.empty()); // An attainable W has a minimal placement above.
             const auto realmPlans = PrepareRealmPlans(available, present, sent);
             const auto plan = Tactic == TEvBlobStorage::TEvPut::TacticMinLatency

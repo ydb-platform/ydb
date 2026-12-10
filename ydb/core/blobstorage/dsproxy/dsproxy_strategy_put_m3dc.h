@@ -53,8 +53,8 @@ public:
 
             // check for failure tolerance; we issue ERROR in case when it is not possible to achieve success condition in
             // any way; also check if we have already finished writing replicas
-            if (info.CheckFailureModelForSubgroup(state.Id.Hash(), error)) {
-                if (info.CheckQuorumForSubgroup(state.Id.Hash(), success)) {
+            if (TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(error)) {
+                if (TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(success)) {
                     return EStrategyOutcome::DONE;
                 }
 
@@ -70,9 +70,9 @@ public:
 
             // check for failure tolerance; we issue ERROR in case when it is not possible to achieve success condition in
             // any way; also check if we have already finished writing replicas
-            if (!info.CheckFailureModelForSubgroup(state.Id.Hash(), error)) {
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(error)) {
                 return EStrategyOutcome::Error("TPut3dcStrategy failed the Fail Model check");
-            } else if (info.CheckQuorumForSubgroup(state.Id.Hash(), success)) {
+            } else if (TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(success)) {
                 return EStrategyOutcome::DONE;
             }
 

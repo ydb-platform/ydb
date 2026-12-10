@@ -87,6 +87,8 @@ public:
     using TVDiskIds = TStackVec<TVDiskID, 16>;
     using TServiceIds = TStackVec<TActorId, 16>;
     using TOrderNums = TStackVec<ui32, 16>;
+    // For mirror-3-dc, Read checks whether failed disks could hide an ensured layout.
+    // For existing blob placement it checks the write layout, counting Leaving realms in DC_FAILURE.
     enum class EQuorum { ReadWrite, Read };
 
     enum EBlobStateFlags {
@@ -188,6 +190,8 @@ public:
 
         EMirror3dcLayout GetWriteLayout() const { return Layouts.Write; }
         EMirror3dcLayout GetEnsuredLayout() const { return Layouts.Ensured; }
+        // Minimal write layouts that fit the available disks, in subgroup realm order.
+        TStackVec<std::array<ui32, 3>, 7> GetWriteQuorums(const std::array<ui32, 3>& capacity) const;
 
         bool CheckQuorumForSubgroup(const TSubgroupVDisks& disks) const;
         bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks) const;
@@ -377,8 +381,7 @@ public:
     static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
-    static EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
-    static ui32 GetPartsToResurrect(const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
+    static EBlobState GetGeometryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 
     bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, EQuorum quorum = EQuorum::ReadWrite) const;
     // A disk may respond successfully without returning all of the requested data.
@@ -392,13 +395,8 @@ public:
     EBlobState GetBlobState(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks,
             const TGroupVDisks* failedGroupDisks = nullptr) const;
     // Check recoverability using part presence without checking their placement.
-    EBlobState GetBlobStateWithoutLayoutCheck(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
-    bool IsQuorumConfigurationValid() const {
-        return Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum.has_value();
-    }
-    // Minimal write layouts that fit the available disks, in subgroup realm order.
-    TStackVec<std::array<ui32, 3>, 7> GetMirror3dcWriteQuorums(ui32 blobHash, const std::array<ui32, 3>& capacity) const;
-    bool CheckMirror3dcEnsuredLayout(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
+    EBlobState GetGeometryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
+    ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
@@ -433,7 +431,7 @@ public:
         return layouts && layouts->Write != EMirror3dcLayout::LAYOUT_2;
     }
     bool IsFailRealmExcluded(ui32 failRealmIdx) const {
-        return failRealmIdx < Dynamic.Mirror3dcState.FailRealmStates.size() && IsExcluded(GetFailRealmState(failRealmIdx));
+        return IsExcluded(GetFailRealmState(failRealmIdx));
     }
     bool IsFailRealmRecovering(ui32 failRealmIdx) const {
         return IsRecovering(GetFailRealmState(failRealmIdx));

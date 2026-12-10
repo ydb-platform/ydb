@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
             const ui32 numNodes = std::popcount(blob.Info.Nodes);
 
             auto isFull = [&](const TSubgroupPartLayout& layout) {
-                return TBlobStorageGroupInfo::GetBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
+                return TBlobStorageGroupInfo::GetGeometryBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
             };
 
             bool misplacedParts = false;

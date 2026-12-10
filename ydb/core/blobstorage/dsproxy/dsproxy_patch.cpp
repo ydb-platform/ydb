@@ -465,8 +465,8 @@ public:
                 {"PartId", (ui32)placement.PartId});
             layout.AddItem(placement.VDiskIdxInSubgroup, placement.PartId - 1, Info->Type);
         }
-        const bool hasQuorum = Info->GetBlobStateWithoutLayoutCheck(OriginalId.Hash(), layout,
-            {&Info->GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL;
+        const bool hasQuorum = TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&Info->GetTopology()})
+            == TBlobStorageGroupInfo::EBS_FULL;
         YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement", {"marker", "BPPA21"}, {"HasQuorum", hasQuorum});
         return hasQuorum;
     }

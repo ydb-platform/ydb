@@ -62,23 +62,16 @@ bool CheckFailModel(ui32 num1, ui32 num2) {
     return num1 <= 2 && num2 <= 1;
 }
 
-void CountSubgroupRealmStat(const auto& hasDisk, ui32 *num1, ui32 *num2) {
+void CountSubgroupRealmStat(const TBlobStorageGroupInfo::TSubgroupVDisks& disks, ui32 *num1, ui32 *num2) {
     for (ui32 realm = 0; realm < 3; ++realm) {
         ui32 num = 0;
         for (ui32 domain = 0; domain < 3; ++domain) {
             const ui32 nodeId = realm + domain * 3; // nodeId for blob must be consistent with blob mapper
-            num += hasDisk(nodeId);
+            num += disks[nodeId];
         }
         *num1 += num >= 1;
         *num2 += num >= 2;
     }
-}
-
-bool CheckSubgroupQuorum(const auto& hasDisk) {
-    ui32 num1 = 0; // number of realms with at least one fail domain set
-    ui32 num2 = 0; // number of realms with at least two fail domains set
-    CountSubgroupRealmStat(hasDisk, &num1, &num2);
-    return num1 == 3 || num2 == 2;
 }
 
 } // anonymous namespace
@@ -278,7 +271,7 @@ namespace NQuorum {
 bool CheckMirror3dcFailModelForSubgroup(const TSubgroupVDisks& failedSubgroupDisks) {
     ui32 num1 = 0; // number of realms with at least one fail domain set
     ui32 num2 = 0; // number of realms with at least two fail domains set
-    CountSubgroupRealmStat([&](ui32 disk) { return failedSubgroupDisks[disk]; }, &num1, &num2);
+    CountSubgroupRealmStat(failedSubgroupDisks, &num1, &num2);
     return CheckFailModel(num1, num2);
 }
 
@@ -297,7 +290,10 @@ bool CheckMirror3dcFailModelForGroupDomains(const TGroupFailDomains& failedDomai
 }
 
 bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) {
-    return CheckSubgroupQuorum([&](ui32 disk) { return subgroupDisks[disk]; });
+    ui32 num1 = 0; // number of realms with at least one fail domain set
+    ui32 num2 = 0; // number of realms with at least two fail domains set
+    CountSubgroupRealmStat(subgroupDisks, &num1, &num2);
+    return num1 == 3 || num2 == 2;
 }
 
 bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks) {
@@ -335,23 +331,6 @@ EBlobState GetMirror3dcBlobState(const TSubgroupPartLayout& parts, const TSubgro
     }
 }
 
-ui32 GetMirror3dcPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) {
-    const ui32 disksWithReplica = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
-    const ui32 myRing = idxInSubgroup % 3;
-    const ui32 disksWithPart = parts.GetDisksWithPart(myRing);
-    if (!disksWithReplica) {
-        return 0; // nowhere to resurrect from
-    } else if (CheckSubgroupQuorum([&](ui32 disk) { return (disksWithReplica >> disk) & 1; })) {
-        return 0; // full quorum of writes
-    } else if (parts.GetDisksWithPart(myRing) & (1 << idxInSubgroup)) {
-        return 0; // we already have a part
-    }
-    // filter out only parts on their respective disks to filter out possibly incorrectly written parts
-    const ui32 numDisksWithPartInMyRing = std::popcount((disksWithPart >> myRing) & 0x49); // binary stencil 001001001
-    // resurrect matching part if there are less than 2 parts in our datacenter
-    return numDisksWithPartInMyRing < 2 ? 1 << myRing : 0;
-}
-
 } // NQuorum
 
 std::optional<TBlobStorageGroupInfo::TBlobQuorum> TBlobStorageGroupInfo::PrepareMirror3dcGroupQuorum() const {
@@ -386,7 +365,7 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
 }
 
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
-    return IsQuorumConfigurationValid() && CheckQuorumForGroup(disks);
+    return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }
 
 std::optional<TBlobStorageGroupInfo::TBlobQuorum> TBlobStorageGroupInfo::TryPrepareBlobQuorum(ui32 blobHash) const {
@@ -425,7 +404,7 @@ bool TBlobStorageGroupInfo::CheckQuorumForSubgroup(ui32 blobHash, const TSubgrou
 
 bool TBlobStorageGroupInfo::CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum mode) const {
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return GetBlobState(parts, TSubgroupVDisks(Topology.get())) == EBS_FULL;
+        return GetGeometryBlobState(parts, TSubgroupVDisks(Topology.get())) == EBS_FULL;
     }
     const auto quorum = TryPrepareBlobQuorum(blobHash);
     return quorum && (mode == EQuorum::Read ? quorum->CheckQuorumForLayout(parts) : quorum->CheckWriteQuorumForLayout(parts));
@@ -437,7 +416,7 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobState(ui32 blobH
         return EBS_DISINTEGRATED;
     }
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return GetBlobState(parts, failedDisks);
+        return GetGeometryBlobState(parts, failedDisks);
     }
     const auto quorum = TryPrepareBlobQuorum(blobHash);
     if (!quorum) {
@@ -456,15 +435,10 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobState(ui32 blobH
     return quorum->GetBlobState(parts, uncertain);
 }
 
-TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::GetMirror3dcWriteQuorums(ui32 blobHash,
+TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQuorums(
         const std::array<ui32, 3>& capacity) const {
     TStackVec<std::array<ui32, 3>, 7> result;
-    const auto quorum = TryPrepareBlobQuorum(blobHash);
-    if (!quorum) {
-        return result;
-    }
-    const auto layout = quorum->GetWriteLayout();
-    for (const auto& [realms, copies] : GetLayoutRequirements(layout)) {
+    for (const auto& [realms, copies] : GetLayoutRequirements(Layouts.Write)) {
         if (!realms) {
             break;
         }
@@ -476,18 +450,12 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::GetMirror3dcWriteQuorum
             const std::array<ui32, 3> candidate{
                 mask & 1 ? copies : 0, mask & 2 ? copies : 0, mask & 4 ? copies : 0};
             if (candidate[0] <= capacity[0] && candidate[1] <= capacity[1] && candidate[2] <= capacity[2]
-                    && quorum->CheckCounts(candidate, layout, TBlobQuorum::EParticipants::Write)) {
+                    && CheckCounts(candidate, Layouts.Write, EParticipants::Write)) {
                 result.push_back(candidate);
             }
         }
     }
     return result;
-}
-
-bool TBlobStorageGroupInfo::CheckMirror3dcEnsuredLayout(ui32 blobHash, const TSubgroupPartLayout& parts,
-        const TSubgroupVDisks& unknownDisks) const {
-    const auto quorum = TryPrepareBlobQuorum(blobHash);
-    return quorum && unknownDisks.GetTopology() == Topology.get() && quorum->CheckEnsuredLayout(parts, unknownDisks);
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,

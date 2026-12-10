@@ -336,7 +336,7 @@ public:
         for (ui32 i = 0; i < PerVDiskInfo.size(); ++i) {
             ui32 realm = Info->GetVDiskId(i).FailRealm;
             TPerVDiskInfo& disk = PerVDiskInfo[i];
-            disk.Excluded = Info->IsFailRealmExcluded(realm);
+            disk.Excluded = realm < Info->GetMirror3dcState().FailRealmStates.size() && Info->IsFailRealmExcluded(realm);
             if (!disk.Excluded) {
                 Request(i);
             }

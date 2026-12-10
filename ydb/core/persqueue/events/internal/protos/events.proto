@@ -88,6 +88,7 @@ message TEvMLPReadRequest {
 // From PQTablet
 message TEvMLPReadResponse {
     repeated TMLPMessage Message = 1;
+    optional uint32 WaitDurationMs = 2; // How long the request waited in the consumer for messages to appear
 }
 
 // To PQTablet

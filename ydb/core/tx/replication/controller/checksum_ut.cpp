@@ -514,32 +514,39 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(healthyCookies.size(), 1);
     }
 
-    Y_UNIT_TEST_TWIN(DropSelectedFeedDuringResultFanout, DropKeyRange) {
+    Y_UNIT_TEST_QUAD(DropSelectedFeedAfterRevalidation, DropKeyRange, DuringFanout) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
         auto [client, session] = CreateChecksumSource(env, 2);
         CreateKeyRangeChecksumFeed(env, session);
-        CreateSourceFeed(env, session, "audit");
+        if (DropKeyRange) {
+            CreateKeyRangeChecksumFeed(env, session, "audit");
+        } else {
+            CreateSourceFeed(env, session, "audit");
+        }
         auto ddl = CreateTableSession(env, client);
 
-        TBlockEvents<TEvDataShard::TEvPublishChecksumResult> fanout(runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetKeyRangeFeedsOnly();
+        TBlockEvents<TEvDataShard::TEvPublishChecksumResult> enqueue(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetKeyRangeFeedsOnly() == DuringFanout;
         });
         auto query = session.ExecuteDataQuery(
             "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed', 'audit'))", NYdb::NTable::TTxControl::BeginTx().CommitTx());
-        runtime.WaitFor("second shard's result request after the first enqueue", [&] {
-            return !fanout.empty();
+        runtime.WaitFor("result enqueue after feed revalidation", [&] {
+            return !enqueue.empty();
         }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(enqueue.front()->Get()->Record.GetResult().GetStatus(), Ydb::StatusIds::SUCCESS);
 
-        const auto dropped = runtime.WaitFuture(
-            ddl.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds(DropKeyRange ? "feed" : "audit")));
+        const auto dropped =
+            runtime.WaitFuture(ddl.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds("audit")));
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
-        fanout.Stop().Unblock();
+        enqueue.Stop().Unblock();
 
         const auto published = runtime.WaitFuture(query);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            published.GetStatus(), DropKeyRange ? NYdb::EStatus::UNAVAILABLE : NYdb::EStatus::SUCCESS, published.GetIssues().ToString());
+        UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
+        NYdb::TResultSetParser row(published.GetResultSet(0));
+        UNIT_ASSERT(row.TryNextRow());
+        CheckResultOnEveryPartition(env, "/Root/source/feed", TString(row.ColumnParser("hash").GetString()), 2);
     }
 
     Y_UNIT_TEST(DroppedFeedPublishesFailureToEverySurvivingKeyRange) {
@@ -596,6 +603,58 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             response->Get()->Record.GetStatus(), NTxProxy::TResultStatus::ExecInProgress, response->Get()->Record.DebugString());
         env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(
             env.GetSchemeshardId("/Root/source"), new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(response->Get()->Record.GetTxId()));
+    }
+
+    Y_UNIT_TEST(DropSelectedFeedAfterLostAckAndSourceMerge) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        SetSplitMergePartCountLimit(&runtime, -1);
+        auto [client, session] = CreateChecksumSource(env, 2);
+        const auto allowMerge =
+            runtime.WaitFuture(session.ExecuteSchemeQuery("ALTER TABLE source SET (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1)"));
+        UNIT_ASSERT_C(allowMerge.IsSuccess(), allowMerge.GetIssues().ToString());
+        CreateKeyRangeChecksumFeed(env, session);
+        CreateKeyRangeChecksumFeed(env, session, "audit");
+        auto ddl = CreateTableSession(env, client);
+
+        const auto table = env.GetDescription("/Root/source");
+        NKikimrSchemeOp::TSplitMergeTablePartitions merge;
+        for (const auto& partition : table.GetPathDescription().GetTablePartitions()) {
+            merge.AddSourceTabletId(partition.GetDatashardId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(merge.SourceTabletIdSize(), 2);
+
+        TBlockEvents<TEvDataShard::TEvPublishChecksumResultResponse> replies(runtime);
+        auto query = session.ExecuteDataQuery(
+            "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed', 'audit'))", NYdb::NTable::TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("first shard committed the result", [&] {
+            return !replies.empty();
+        }, TDuration::Seconds(30));
+        const auto& ack = replies.Stop().front();
+        UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        const auto proxy = ack->Recipient;
+        runtime.EnableScheduleForActor(proxy);
+        TBlockEvents<TEvents::TEvWakeup> retry(runtime, [proxy](const auto& ev) {
+            return ev->Recipient == proxy && ev->Get()->Tag == 1;
+        });
+        runtime.Send(
+            new IEventHandle(proxy, ack->Sender, new TEvPipeCache::TEvDeliveryProblem(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
+        runtime.WaitFor("retry after lost first acknowledgement", [&] {
+            return !retry.empty();
+        }, TDuration::Seconds(30));
+
+        RepartitionSource(env, std::move(merge));
+        const auto dropped =
+            runtime.WaitFuture(ddl.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds("audit")));
+        UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+        retry.Stop().Unblock();
+
+        const auto published = runtime.WaitFuture(query);
+        UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
+        NYdb::TResultSetParser row(published.GetResultSet(0));
+        UNIT_ASSERT(row.TryNextRow());
+        CheckResultOnEveryPartition(env, "/Root/source/feed", TString(row.ColumnParser("hash").GetString()), 2);
     }
 
     void CheckResultRetryAfterLostReply(bool merge) {

@@ -773,11 +773,20 @@ namespace NKikimr::NDDisk {
             // MarkOccupied must be called for that sector only once; subsequent records in the
             // same batch must only mark their data sectors.
             std::unordered_set<TPersistentBufferLocation> markedHeaderSectors;
+            std::unordered_map<ui32, std::vector<bool>> claimedDataSectors;
             for (auto& [_, pb] : PersistentBuffers) {
                 for (auto& [__, record] : pb.Records) {
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
                     const TPersistentBufferLocation headerLoc{.ChunkIdx = hs.ChunkIdx, .SectorIdx = hs.SectorIdx};
+                    for (const auto& sector : std::span(record.Sectors).subspan(1)) {
+                        auto& claimed = claimedDataSectors.try_emplace(static_cast<ui32>(sector.ChunkIdx), SectorInChunk).first->second;
+                        if (claimed[sector.SectorIdx]) {
+                            EnterBroken("conflicting data sector ownership during PersistentBuffer restore");
+                            return;
+                        }
+                        claimed[sector.SectorIdx] = true;
+                    }
                     if (markedHeaderSectors.insert(headerLoc).second) {
                         // First time seeing this header sector — mark all sectors.
                         PersistentBufferSpaceAllocator.MarkOccupied(record.Sectors);

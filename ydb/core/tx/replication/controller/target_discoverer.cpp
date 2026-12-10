@@ -294,12 +294,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
         if (Config.HasConsumerName()) {
-            // Check the source's naming mode, not the destination cluster's.
-            const TString name = description.GetAttributes().contains("_federation_account")
-                ? TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(Config.GetConsumerName())))
-                : Config.GetConsumerName();
+            // Use the same canonical name as when assigning the stream name.
+            const auto name = NPersQueue::ConvertNewConsumerName(Config.GetConsumerName());
             for (const auto& consumer : description.GetConsumers()) {
-                if (consumer.GetConsumerName() == name) {
+                if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
                     error = TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
                         << "' already exists in the source topic; replication must create its own consumer";
                     return false;

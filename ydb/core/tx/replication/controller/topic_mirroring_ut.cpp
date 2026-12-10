@@ -924,11 +924,22 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
     }
 
-    Y_UNIT_TEST(NamedConsumerRejectsExistingConsumer) {
+    Y_UNIT_TEST_TWIN(NamedConsumerRejectsExistingConsumer, normalizedName) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+        const auto added = sourceClient.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("reader").EndAddConsumer()).GetValueSync();
+        UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
+        const auto before = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto* originalConsumer = NPQ::GetConsumer(before, "reader");
+        UNIT_ASSERT(originalConsumer);
+
+        const TString requestedName = normalizedName ? "/shared/reader/" : "reader";
         test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (ENDPOINT = '%s', DATABASE = '/Root', TOKEN = 'root@builtin',
-                CONSISTENCY_LEVEL = 'ROW', CONSUMER = 'application');)", test.Source.GetEndpoint().c_str()));
+                CONSISTENCY_LEVEL = 'ROW', CONSUMER = '%s');)",
+            test.Source.GetEndpoint().c_str(), requestedName.c_str()));
         NYdb::NReplication::TReplicationClient client(test.Destination.GetDriver());
         TString error;
         test.Wait([&] {
@@ -947,9 +958,10 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
         const auto source = test.Source.GetDescription("/Root/src/topic")
             .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
-        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(source.GetConsumers(0).GetName(), "application");
-        UNIT_ASSERT(source.GetConsumers(0).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING);
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), before.ConsumersSize());
+        const auto* remainingConsumer = NPQ::GetConsumer(source, "reader");
+        UNIT_ASSERT(remainingConsumer);
+        UNIT_ASSERT_VALUES_EQUAL(remainingConsumer->SerializeAsString(), originalConsumer->SerializeAsString());
     }
 
     Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {

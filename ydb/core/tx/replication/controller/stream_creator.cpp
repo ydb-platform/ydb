@@ -277,8 +277,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
 
         const auto& consumers = result.GetTopicDescription().GetConsumers();
+        const auto consumerName = NPersQueue::ConvertNewConsumerName(SrcConsumerName);
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
-            return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == SrcConsumerName;
+            return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == consumerName;
         });
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {

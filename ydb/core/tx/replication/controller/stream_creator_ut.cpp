@@ -441,6 +441,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic({}, false, false, false, true, "table-replication-reader");
     }
 
+    Y_UNIT_TEST_TWIN(NamedTableConsumerWithSlash, sharedName) {
+        Basic({}, false, false, false, true, sharedName ? "shared/reader" : "account/reader");
+    }
+
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
         Basic({}, true);
     }

@@ -788,7 +788,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(SubgroupGeometryRequiresUniformDomainsAndDisks) {
         using TTopology = TBlobStorageGroupInfo::TTopology;
-        auto hasChecker = [](TTopology topology) {
+        auto hasChecker = [](TTopology&& topology) {
             TBlobStorageGroupInfo info(std::move(topology), TBlobStorageGroupInfo::TDynamicInfo(TGroupId::Zero(), 1), "");
             return info.HasSubgroupQuorumChecker();
         };

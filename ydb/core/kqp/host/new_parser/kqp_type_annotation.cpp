@@ -166,6 +166,14 @@ public:
             Y_UNUSED(expression);
             scalars.push_back(&annotated.Lambda);
         }
+        for (auto& [source, conditions] : Result.JoinConditions) {
+            Y_UNUSED(source);
+            for (auto& condition : conditions) { scalars.push_back(&condition.Lambda); }
+        }
+        for (auto& [id, expression] : Result.JoinColumns) {
+            Y_UNUSED(id);
+            scalars.push_back(&expression.Lambda);
+        }
         for (auto& [write, columns] : Result.Writes) {
             Y_UNUSED(write);
             for (auto& [name, annotated] : columns) {
@@ -975,8 +983,8 @@ private:
         }
     }
 
-    void NormalizeJoinKeys(const TExpression& predicate, const TColumnTypes& left, const TColumnTypes& right) {
-        auto& annotated = Result.Expressions.at(&predicate);
+    void NormalizeJoinKeys(TAnnotatedExpression& annotated, const TSourceRange& range,
+        const TColumnTypes& left, const TColumnTypes& right) {
         THashMap<const TExprNode*, ui32> sides;
         std::vector<TType> argumentTypes;
         for (size_t i = 0; i < annotated.Inputs.size(); ++i) {
@@ -1015,7 +1023,7 @@ private:
                 }
             }
             const auto* common = JoinCommonDryKeyType(node->Pos(), true, aType, bType, Ctx, Types);
-            if (!common) { Unsupported(predicate.Range, "join keys without a common comparison type"); }
+            if (!common) { Unsupported(range, "join keys without a common comparison type"); }
             const auto cast = [&](TNode value) {
                 return IsSameAnnotation(*value->GetTypeAnn(), *common) ? value
                     : Call(node->Pos(), "StrictCast", {value, ExpandType(node->Pos(), *common, Ctx)});
@@ -1029,7 +1037,7 @@ private:
         if (!replacements.empty()) {
             annotated.Lambda = Ctx.ReplaceNodes(std::move(annotated.Lambda), replacements);
             UpdateLambdaAllArgumentsTypes(annotated.Lambda, argumentTypes, Ctx);
-            Annotate(annotated.Lambda, predicate.Range);
+            Annotate(annotated.Lambda, range);
         }
     }
 
@@ -1043,7 +1051,21 @@ private:
             scope.insert(right.begin(), right.end());
             if (join->On) {
                 Expression(*join->On, scope, EUse::Predicate);
-                NormalizeJoinKeys(*join->On, left, right);
+                NormalizeJoinKeys(Result.Expressions.at(join->On.get()), join->On->Range, left, right);
+            }
+            if (const auto* keys = Names.JoinUsing.FindPtr(&source)) {
+                for (const auto& key : *keys) {
+                    auto a = Ctx.NewArgument(Pos(source.Range), "left");
+                    auto b = Ctx.NewArgument(Pos(source.Range), "right");
+                    TAnnotatedExpression equality;
+                    equality.Inputs = {key.Left, key.Right};
+                    equality.Lambda = Ctx.NewLambda(Pos(source.Range), Ctx.NewArguments(Pos(source.Range), {a, b}),
+                        Call(Pos(source.Range), "==", {a, b}));
+                    UpdateLambdaAllArgumentsTypes(equality.Lambda, {left.at(key.Left), right.at(key.Right)}, Ctx);
+                    Annotate(equality.Lambda, source.Range);
+                    NormalizeJoinKeys(equality, source.Range, left, right);
+                    Result.JoinConditions[&source].push_back(std::move(equality));
+                }
             }
             const auto nullable = [&](TColumnTypes& columns) {
                 for (auto& [id, type] : columns) { Y_UNUSED(id); type = Optional(type); }
@@ -1062,6 +1084,28 @@ private:
             }
             scope = std::move(left);
             scope.insert(right.begin(), right.end());
+            if (const auto* keys = Names.JoinUsing.FindPtr(&source)) {
+                for (const auto& key : *keys) {
+                    TAnnotatedExpression merged;
+                    const bool full = join->Kind == EJoinKind::Full || join->Kind == EJoinKind::Exclusion;
+                    const bool fromRight = join->Kind == EJoinKind::Right || join->Kind == EJoinKind::RightSemi
+                        || join->Kind == EJoinKind::RightOnly;
+                    merged.Inputs = full ? TVector<TColumnId>{key.Left, key.Right}
+                        : TVector<TColumnId>{fromRight ? key.Right : key.Left};
+                    TExprNode::TListType arguments;
+                    TVector<TType> types;
+                    for (const auto id : merged.Inputs) {
+                        arguments.push_back(Ctx.NewArgument(Pos(source.Range), "key"));
+                        types.push_back(scope.at(id));
+                    }
+                    auto body = full ? Call(Pos(source.Range), "Coalesce", arguments) : arguments.front();
+                    merged.Lambda = Ctx.NewLambda(Pos(source.Range), Ctx.NewArguments(Pos(source.Range), std::move(arguments)), std::move(body));
+                    UpdateLambdaAllArgumentsTypes(merged.Lambda, types, Ctx);
+                    Annotate(merged.Lambda, source.Range);
+                    scope[key.Output] = merged.GetType();
+                    Result.JoinColumns[key.Output] = std::move(merged);
+                }
+            }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             const auto* type = Expression(*expression->Expression, {}, EUse::Value);
             if (type->GetKind() != ETypeAnnotationKind::List

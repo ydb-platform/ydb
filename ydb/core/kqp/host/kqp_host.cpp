@@ -2769,9 +2769,6 @@ private:
                     if (column.IsBuildInProgress || column.SetNotNullInProgress) {
                         ythrow TNewYqlParserFallback() << "Column schema change in progress: " << path;
                     }
-                    if (column.DefaultExpression && column.DefaultExpression->IsGenerated() && !column.DefaultExpression->Stored) {
-                        ythrow TNewYqlParserFallback() << "Native virtual generated column: " << column.Name;
-                    }
                     const auto* type = description->GetColumnType(column.Name);
                     if (!type) {
                         ythrow TNewYqlParserFallback() << "Column type is not available: " << path << "." << column.Name;
@@ -2825,6 +2822,21 @@ private:
         std::optional<TCompileTraceScope> contractTrace(std::in_place, trace, TCompileTraceLevels::Step,
             "Validate native execution contract");
         auto native = std::make_shared<TNativeQuery>();
+        // Provider annotation normally compiles generated expressions. Native
+        // reads bypass it, so prepare the same query-local lambdas here.
+        for (const auto& [source, snapshot] : NewParserNames->Tables) {
+            Y_UNUSED(source);
+            auto& description = SessionCtx->Tables().GetOrAddTable(snapshot->Cluster, SessionCtx->GetDatabase(), snapshot->Path);
+            bool hasVirtual = false;
+            for (const auto& [name, column] : description.Metadata->Columns) {
+                Y_UNUSED(name);
+                hasVirtual |= column.DefaultExpression && column.DefaultExpression->IsGenerated() && !column.DefaultExpression->Stored;
+            }
+            if (hasVirtual && CompileTableGeneratedColumnExpressions(description, snapshot->Cluster,
+                    *SessionCtx, *TypesCtx, ctx) != IGraphTransformer::TStatus::Ok) {
+                return false;
+            }
+        }
         THashMap<TString, NNewYql::TRboTable> nativeTables;
         const auto lookup = [&](const NNewYql::TTableMetadata& snapshot) -> NNewYql::TRboTable {
             if (snapshot.Cluster != Cluster) {
@@ -2851,6 +2863,11 @@ private:
             table->SetTypeAnn(ctx.MakeType<TVoidExprType>());
             NNewYql::TRboTable result{table, metadata.Kind == EKikimrTableKind::Olap
                 ? NYql::EStorageType::ColumnStorage : NYql::EStorageType::RowStorage};
+            for (const auto& [name, column] : metadata.Columns) {
+                if (column.DefaultExpression && column.DefaultExpression->IsGenerated() && !column.DefaultExpression->Stored) {
+                    result.VirtualColumns.emplace(name, description.DefaultExpressionLambdas.at(name));
+                }
+            }
             nativeTables.emplace(snapshot.Path, result);
             return result;
         };

@@ -88,6 +88,13 @@ struct TProviderPragma {
 
 using TProviderPragmas = THashMap<const TPragmaStatement*, TProviderPragma>;
 
+// A USING key retains both input occurrences and a separate merged output.
+struct TResolvedUsingColumn {
+    TColumnId Left;
+    TColumnId Right;
+    TColumnId Output;
+};
+
 // Pointer keys refer to the unchanged input AST, which must outlive this result.
 // Column IDs are local to this result; RBO lowering can allocate IUs for them.
 struct TResolvedNames {
@@ -97,6 +104,7 @@ struct TResolvedNames {
     TProviderPragmas ProviderPragmas;
     TVector<TResolvedColumn> Columns;
     THashMap<const TSource*, TTableMetadataPtr> Tables;
+    THashMap<const TSource*, TVector<TResolvedUsingColumn>> JoinUsing;
     THashMap<const TExpression*, TColumnId> ColumnReferences;
     THashMap<const TExpression*, TVector<TColumnId>> Stars;
     // SimpleColumns merges same-named equijoin keys in an unqualified star.

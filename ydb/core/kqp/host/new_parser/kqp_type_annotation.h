@@ -65,6 +65,8 @@ struct TAnnotatedAst {
     // Scalar roots of relational clauses: projections, predicates, sort keys,
     // LIMIT/OFFSET. A star projection has a tuple body in catalog column order.
     THashMap<const TExpression*, TAnnotatedExpression> Expressions;
+    THashMap<TColumnId, TAnnotatedExpression> JoinColumns; // Merged USING values.
+    THashMap<const TSource*, TVector<TAnnotatedExpression>> JoinConditions;
     // Expression substitutions are shared with operator lowering. Scalar
     // lambdas refer to their IDs exactly as they refer to stored columns.
     THashMap<const TExpression*, TColumnId> Values;

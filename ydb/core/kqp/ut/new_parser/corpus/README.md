@@ -3,12 +3,16 @@
 SQL inputs from the new-parser prototype, [PR #59891](https://github.com/ydb-platform/ydb/pull/59891),
 at commit `0ae528d9b7f8fc9c60fffd9aecc109a671b42f76`.
 
-The harness compiles every active input with both the legacy frontend and the
-native frontend imported from the prototype. Both use this branch's New RBO and
+The harness normally compiles each active input with both the legacy frontend and
+the native frontend imported from the prototype. Both use this branch's New RBO and
 its production pre-CBO cache checkpoint, after early logical rewrites and before
 range and index selection. The two independent runners use identical schemas and
 settings, with `EnableNewYqlParser` disabled for the baseline and enabled for the
 candidate. The flag defaults to false outside these tests.
+
+Fixtures marked `native_only` cover syntax unsupported by the legacy frontend.
+They require successful native EXPLAIN and pre-CBO captures, fail on frontend
+fallback or serialization failure, and do not claim legacy plan equivalence.
 
 Each query must EXPLAIN successfully and produce a physical plan. The manifest
 fixtures do not execute data effects or compare result sets; focused integration
@@ -27,11 +31,8 @@ compiling through fallback never counts as native coverage.
 - `data/manifest.json`: schema/query associations and original suite/test names.
   The same SQL file can be used with several schemas. Identical schema/query
   pairs are deduplicated while retaining their source tests.
-- `data/prototype_only.json`: successful prototype EXPLAIN cases that the current
-  frontend rejects. These are retained as inputs for the production parser and
-  are not registered by the current harness. `prototype_frontend` distinguishes
-  five cases verified through native AST-to-RBO lowering from four JOIN USING
-  write cases that explain via the prototype's legacy frontend fallback.
+- `data/prototype_only.json`: reserved for prototype inputs not yet registered
+  by the current harness. It is empty: all nine former exclusions are active.
 
 The harness registers one test per manifest entry, creates an isolated in-process
 YDB database, loads its schema, then submits each query using query-service
@@ -94,15 +95,14 @@ source information.
 
 Each fixture writes `<fixture>.rbo-coverage.json` under its test output directory
 and logs a summary. JSON is only the coverage-report format. Each query reports
-compilation counts and errors, compared-root count, source tests, and one of `matched`,
+compilation counts and errors, compared-root count, source tests, and one of `matched`, `native_only`,
 `partial`, `gap`, `mismatch`, `frontend_fallback`, or `explain_failed`. Missing or failed serialization
 captures are non-failing gaps, never matches. Unequal capture counts are reported
 with both counts as a gap; positional root pairing is skipped because it is
 ambiguous. With equal capture counts, supported roots are still compared when
 other roots cannot be serialized. Structural mismatches fail the test and include
 protobuf field differences and both complete protobuf text dumps in the report.
-EXPLAIN failures also fail the test. The nine prototype-only cases remain
-deferred.
+EXPLAIN failures also fail the test.
 
 Focused regression checks are registered under `KqpPreCboPlanComparison`,
 `KqpPreCboStructuralComparison` and `KqpPreCboPlanIntegration`. They cover allowed
@@ -125,10 +125,13 @@ tests. Direct AST-lowering
 cases were imported from their SQL literals and mock schemas. Specialized OLAP
 schema operations were copied from their original setup SQL.
 
-The active manifest contains only inputs verified to EXPLAIN successfully on this
-branch. The separate prototype-only manifest contains inputs verified to EXPLAIN
-with the prototype; its five native cases also passed the prototype's guard
-against frontend fallback.
+The active manifest contains 397 fixtures / 3,266 schema-query pairs. It includes
+the five formerly excluded native cases for CTE sharing, column aliases, nested
+correlated subqueries, aggregate aliases in HAVING, and expression grouping keys.
+These are registered in the `t_c0f6522b1b_native_only` fixture: all five compile
+natively, while the legacy frontend rejects them. The other 396 fixtures retain
+the two-frontend comparison, including the four restored JOIN USING write inputs.
+These now exercise native USING lowering as well as the legacy YqlSelect path.
 Operator-only tests have no SQL to import. Negative compilation cases, setup DDL,
 and internal statistics-service queries are omitted. Runtime-error cases are
 included when their SQL explains successfully. Performance-only repetitions and
@@ -147,8 +150,13 @@ frontend. Syntax, name-resolution and type errors remain diagnostics.
 The import retains this branch's optimizer and snapshot infrastructure. It does
 not bring over the prototype's lazy-provider, physical-optimizer or compilation
 performance refactors. Native execution respects the branch's row-table, DML and multi-statement fallback
-policies, and falls back for virtual generated columns and MIN_BY/MAX_BY traits
-not supported by this branch's RBO.
+policies, and falls back for MIN_BY/MAX_BY traits not supported by this branch's
+RBO. Native reads compute virtual generated columns from physical dependencies
+using the provider's validated expressions. Generated-column writes retain their
+frontend fallback. Native JOIN USING supports inner, outer, semi, only and
+exclusion joins, retaining qualified input keys and merged unqualified keys.
+The legacy YqlSelect path supports JOIN USING for its existing join kinds and
+IN COMPACT.
 
 The imported phase tests are in `ydb/core/kqp/host/ut`. Focused native RBO,
 parameter, write, pragma and fallback tests are in `new_parser/fallback`. POC

@@ -20,6 +20,7 @@ SRCS(
     kqp_optimizer_pragma_ut.cpp
     kqp_parameter_table_ut.cpp
     kqp_rbo_lowering_ut.cpp
+    kqp_yql_coverage_ut.cpp
 )
 
 PEERDIR(

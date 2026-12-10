@@ -117,10 +117,12 @@ public:
 };
 
 void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
+    const bool nativeOnly = fixture.Has("native_only") && fixture["native_only"].GetBooleanSafe();
     TVector<TExplainCaptureRunner::TRun> results[2];
     // Use independent runners with identical schemas and opposite frontend flags.
     // Complete one runner before constructing the other: schema caches are process-wide.
-    for (ui32 side = 0; side < 2; ++side) {
+    // Native-only fixtures exercise syntax unsupported by the legacy frontend.
+    for (ui32 side = nativeOnly ? 1 : 0; side < 2; ++side) {
         TKikimrRunner kikimr(CorpusSettings(side == 1));
         auto sessionResult = kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync(); });
         UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
@@ -142,21 +144,36 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
     TString errors;
     NJson::TJsonValue coverage(NJson::JSON_ARRAY);
     ui32 matchedQueries = 0;
+    ui32 nativeOnlyQueries = 0;
     ui32 comparedRoots = 0;
     size_t queryIndex = 0;
     for (const auto& entry : fixture["queries"].GetArraySafe()) {
         const TString path = entry["query"].GetStringSafe();
-        Cerr << "Comparing pre-CBO RBO plans for " << path << Endl;
-        const TExplainCaptureRunner::TRun runs[2] = {results[0][queryIndex], results[1][queryIndex]};
+        Cerr << (nativeOnly ? "Checking native compilation for " : "Comparing pre-CBO RBO plans for ") << path << Endl;
+        TExplainCaptureRunner::TRun runs[2] = {
+            nativeOnly ? TExplainCaptureRunner::TRun{} : results[0][queryIndex], results[1][queryIndex]};
         ++queryIndex;
+        if (nativeOnly) {
+            if (runs[1].Frontend != "native") {
+                runs[1].Error += " Native-only fixture used frontend fallback: " + runs[1].FallbackReason;
+            }
+            if (runs[1].Plans.empty()) {
+                runs[1].Error += " Missing native pre-CBO capture";
+            }
+            for (const auto& plan : runs[1].Plans) {
+                if (!plan.Snapshot) {
+                    runs[1].Error += " Native pre-CBO serialization failed: " + plan.Error;
+                }
+            }
+        }
         bool succeeded = true;
-        for (ui32 side = 0; side < 2; ++side) {
+        for (ui32 side = nativeOnly ? 1 : 0; side < 2; ++side) {
             if (!runs[side].Error.empty()) {
                 errors += TStringBuilder() << path << " (pipeline " << side << "): " << runs[side].Error << "\n";
                 succeeded = false;
             }
         }
-        auto comparison = ComparePreCboPlans(runs[0].Plans, runs[1].Plans);
+        auto comparison = nativeOnly ? TPlanComparison{} : ComparePreCboPlans(runs[0].Plans, runs[1].Plans);
         NJson::TJsonValue report(NJson::JSON_MAP);
         report["query"] = path;
         report["legacy_compilations"] = runs[0].CompileRequests;
@@ -170,7 +187,7 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
         report["fallback_reason"] = runs[1].FallbackReason;
         report["compared_roots"] = comparison.ComparedRoots;
         report["gaps"] = comparison.Gaps;
-        report["status"] = !succeeded ? "explain_failed" : !comparison.Mismatch.empty() ? "mismatch"
+        report["status"] = !succeeded ? "explain_failed" : nativeOnly ? "native_only" : !comparison.Mismatch.empty() ? "mismatch"
             : comparison.Gaps.GetArraySafe().empty() ? "matched"
             : comparison.ComparedRoots ? "partial" : "gap";
         comparedRoots += comparison.ComparedRoots;
@@ -178,6 +195,7 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
             report["status"] = "frontend_fallback";
         }
         matchedQueries += report["status"].GetStringSafe() == "matched";
+        nativeOnlyQueries += report["status"].GetStringSafe() == "native_only";
         if (!comparison.Mismatch.empty()) {
             errors += path + ": " + comparison.Mismatch + "\n";
             report["mismatch"] = comparison.Mismatch;
@@ -194,7 +212,8 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
     const auto reportPath = GetOutputPath().Child(name + ".rbo-coverage.json");
     TOFStream(reportPath).Write(WriteJson(coverage, true, true));
     Cerr << "RBO comparison: " << matchedQueries << "/" << coverage.GetArraySafe().size()
-         << " queries fully compared, " << comparedRoots << " roots; coverage: " << reportPath << Endl;
+         << " queries fully compared, " << comparedRoots << " roots, " << nativeOnlyQueries
+         << " native-only queries; coverage: " << reportPath << Endl;
     UNIT_ASSERT_C(errors.empty(), errors);
 }
 

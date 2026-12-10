@@ -201,6 +201,26 @@ Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
         }
     }
 
+    Y_UNIT_TEST(UsingKeysKeepQualifiedInputsAndMergeUnqualifiedNames) {
+        TFixture f;
+        f.Ok("SELECT id, t.id, u.id FROM t FULL JOIN u USING(id);");
+        const auto& columns = f.Select().Columns;
+        const auto merged = f.Result.Names->ColumnReferences.at(columns[0].Expression.get());
+        const auto left = f.Result.Names->ColumnReferences.at(columns[1].Expression.get());
+        const auto right = f.Result.Names->ColumnReferences.at(columns[2].Expression.get());
+        UNIT_ASSERT(merged != left && merged != right && left != right);
+        f.Ok("SELECT * FROM t FULL JOIN u USING(id);");
+        UNIT_ASSERT_VALUES_EQUAL(f.Result.Names->QueryOutputs.at(&f.Query()).size(), 3);
+        f.Ok("SELECT t.* FROM t LEFT ONLY JOIN u USING(id);");
+        UNIT_ASSERT_VALUES_EQUAL(f.Result.Names->QueryOutputs.at(&f.Query()).size(), 2);
+        for (const TString sql : {"SELECT id FROM t JOIN u USING(id, id);",
+                "SELECT value FROM t JOIN u USING(value);",
+                "SELECT u.id FROM t LEFT SEMI JOIN u USING(id);"}) {
+            f.Resolve(sql);
+            UNIT_ASSERT_C(!f.Result.IsOk(), sql);
+        }
+    }
+
     Y_UNIT_TEST(SetInputsAlignByName) {
         TFixture f;
         f.Ok("SELECT id, value FROM t UNION ALL SELECT value, id FROM t;");
@@ -468,7 +488,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
     // without publishing bindings accumulated before the unsupported construct.
     Y_UNIT_TEST(UnsupportedBindingDoesNotReturnPartialNames) {
         for (const TString query : {
-            "SELECT * FROM t JOIN u USING(id);",
+            "SELECT * FROM t NATURAL JOIN u;",
             "SELECT * FROM t WITH SCHEMA (id String);",
             "SELECT value.field FROM t;",
             "PRAGMA AnsiQuotedIdentifiers; SELECT id FROM t;",

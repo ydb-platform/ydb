@@ -23,6 +23,7 @@ struct TResolutionError {
 struct TVisibleColumn {
     TColumnId Id;
     TString Qualifier;
+    bool Unqualified = true; // USING input keys remain available through their qualifiers.
 };
 
 // Columns retain source order for star expansion. Relations are tracked
@@ -166,7 +167,7 @@ private:
                 if (SeenTables.insert(key).second) { TableReferences.push_back(std::move(key)); }
             }
         } else if (const auto* join = std::get_if<TJoin>(&source.Value)) {
-            if (join->Natural || !join->Using.empty()) { Unsupported(source.Range, "NATURAL and USING column merging"); }
+            if (join->Natural) { Unsupported(source.Range, "NATURAL column merging"); }
             CollectSource(*join->Left, ctes);
             CollectSource(*join->Right, ctes);
             if (join->On) { CollectExpression(*join->On, ctes); }
@@ -369,6 +370,7 @@ private:
         for (const TScope* current = &scope; current; current = current->Parent) {
             std::optional<TColumnId> match;
             for (const auto& column : current->Columns) {
+                if (qualifier.empty() && !column.Unqualified) { continue; }
                 if (Result.Columns[column.Id].Name == name && (qualifier.empty() || column.Qualifier == qualifier)) {
                     if (match) {
                         Error(range, TStringBuilder() << "Ambiguous column '" << name << "'");
@@ -558,7 +560,7 @@ private:
 
     // Resolve both inputs before ON so the condition can reference either side.
     // Only after binding ON is the visible scope narrowed for SEMI/ONLY joins.
-    // NATURAL/USING need different column-merging rules and cannot reuse this path.
+    // USING retains qualified input keys and exposes a separate merged key.
     TScope Source(const TSource& source, const TCtes& ctes, const TScope* parent) {
         if (!source.Hints.empty()) {
             Unsupported(source.Range, "table hints that may change the schema");
@@ -566,11 +568,24 @@ private:
         TScope scope;
         scope.Parent = parent;
         if (const auto* join = std::get_if<TJoin>(&source.Value)) {
-            if (join->Natural || !join->Using.empty()) {
-                Unsupported(source.Range, "NATURAL and USING column merging");
-            }
+            if (join->Natural) { Unsupported(source.Range, "NATURAL column merging"); }
             auto left = Source(*join->Left, ctes, parent);
             auto right = Source(*join->Right, ctes, parent);
+            if (!join->Using.empty()) {
+                if (join->Kind == EJoinKind::Cross) { Error(source.Range, "CROSS JOIN cannot have USING"); }
+                // A missing key on one side must not bind to an outer scope.
+                auto localLeft = left, localRight = right;
+                localLeft.Parent = localRight.Parent = nullptr;
+                THashSet<TString> seen;
+                for (const auto& key : join->Using) {
+                    const auto name = Name(key);
+                    if (!seen.insert(name).second) { Error(key.Range, "Duplicate USING column '" + name + "'"); }
+                    const auto l = FindColumn(localLeft, name, {}, key.Range);
+                    const auto r = FindColumn(localRight, name, {}, key.Range);
+                    const auto output = AddColumn({name, &source, {}, {}, nullptr, {}});
+                    Result.JoinUsing[&source].push_back({l, r, output});
+                }
+            }
             scope = left;
             for (const auto& relation : right.Relations) {
                 if (!scope.Relations.insert(relation).second) {
@@ -607,6 +622,19 @@ private:
                 scope = std::move(left);
             } else if (join->Kind == EJoinKind::RightSemi || join->Kind == EJoinKind::RightOnly) {
                 scope = std::move(right);
+            }
+            if (const auto* keys = Result.JoinUsing.FindPtr(&source)) {
+                TVector<TVisibleColumn> columns;
+                THashSet<TColumnId> emitted;
+                for (auto column : scope.Columns) {
+                    for (const auto& key : *keys) {
+                        if (column.Id != key.Left && column.Id != key.Right) { continue; }
+                        if (emitted.insert(key.Output).second) { columns.push_back({key.Output, {}}); }
+                        column.Unqualified = false;
+                    }
+                    columns.push_back(std::move(column));
+                }
+                scope.Columns = std::move(columns);
             }
             return scope;
         }
@@ -831,11 +859,13 @@ private:
                 auto& expansion = Result.Stars[&expression];
                 THashMap<TString, TVector<TColumnId>> byName;
                 for (const auto& column : scope.Columns) {
-                    if (qualifier.empty() || qualifier == column.Qualifier) { byName[Result.Columns[column.Id].Name].push_back(column.Id); }
+                    if ((qualifier.empty() && column.Unqualified) || (!qualifier.empty() && qualifier == column.Qualifier)) {
+                        byName[Result.Columns[column.Id].Name].push_back(column.Id);
+                    }
                 }
                 THashSet<TString> emitted;
                 for (const auto& column : scope.Columns) {
-                    if (!qualifier.empty() && qualifier != column.Qualifier) { continue; }
+                    if (qualifier.empty() ? !column.Unqualified : qualifier != column.Qualifier) { continue; }
                     const auto& name = Result.Columns[column.Id].Name;
                     if (!emitted.insert(name).second) { continue; }
                     const auto& alternatives = byName.at(name);

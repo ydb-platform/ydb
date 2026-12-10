@@ -11,6 +11,8 @@ namespace NKikimr::NKqp::NNewYql {
 struct TRboTable {
     NYql::TExprNode::TPtr Table; // TKqpTable, including path ID and schema version.
     NYql::EStorageType StorageType = NYql::EStorageType::RowStorage;
+    // Query-context lambdas over a named physical row; never physical read IUs.
+    THashMap<TString, NYql::TExprNode::TPtr> VirtualColumns = {};
 };
 
 // The callback may request frontend fallback; returning a node for a different

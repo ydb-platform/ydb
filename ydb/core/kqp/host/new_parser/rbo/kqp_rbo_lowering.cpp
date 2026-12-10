@@ -858,8 +858,8 @@ private:
     TOperatorWithColumnMappings BuildSource(const TSource& source) {
         const auto pos = Pos(source.Range);
         if (const auto* join = std::get_if<TJoin>(&source.Value)) {
-            if (join->Natural || !join->Using.empty() || join->LeftAny || join->RightAny) {
-                Unsupported(source.Range, "NATURAL, USING and ANY joins");
+            if (join->Natural || join->LeftAny || join->RightAny) {
+                Unsupported(source.Range, "NATURAL and ANY joins");
             }
             auto left = Source(*join->Left);
             auto right = Source(*join->Right);
@@ -867,8 +867,7 @@ private:
             columnMappings.insert(right.ColumnMappings.begin(), right.ColumnMappings.end());
             TJoinIUs keys;
             TVector<TRboExpression> filters;
-            if (join->On) {
-                auto predicate = Predicate(*join->On, columnMappings);
+            const auto addPredicate = [&](const TRboExpression& predicate) {
                 // The legacy importer extracts only direct column equalities.
                 // Keep computed comparisons in ON; the shared RBO rules decide
                 // whether and where to materialize their operands.
@@ -884,6 +883,40 @@ private:
                     }
                     filters.push_back(std::move(term));
                 }
+            };
+            if (join->On) { addPredicate(Predicate(*join->On, columnMappings)); }
+            if (const auto* conditions = Annotations.JoinConditions.FindPtr(&source)) {
+                TMapIUs leftKeys, rightKeys;
+                const auto keyIU = [&](TExprNode::TPtr value, IOperator& input, TMapIUs& definitions) {
+                    TRboExpression expression(std::move(value), &Ctx, &Props);
+                    Y_ENSURE(expression.GetInputIUs().IsSubsetOf(input.GetOutputIUs()));
+                    if (expression.IsColumnAccess()) { return *expression.GetRawInputIUs().begin(); }
+                    const auto id = Props.InfoUnitRegistry.AddGenerated("using_join_key");
+                    definitions.Add(id, std::move(expression));
+                    return id;
+                };
+                for (const auto& condition : *conditions) {
+                    const auto equality = AnnotatedExpression(condition, source.Range, columnMappings).GetExpressionBody();
+                    TExprNode::TPtr leftValue, rightValue;
+                    if (equality->IsCallable("==")) {
+                        leftValue = equality->HeadPtr();
+                        rightValue = equality->TailPtr();
+                    } else if (equality->IsCallable("Nothing")) {
+                        // Comparing an untyped NULL is always unknown. Unequal
+                        // constant keys preserve unmatched rows for every kind.
+                        leftValue = Ctx.NewCallable(pos, "Bool", {Ctx.NewAtom(pos, "false")});
+                        rightValue = Ctx.NewCallable(pos, "Bool", {Ctx.NewAtom(pos, "true")});
+                    } else {
+                        Unsupported(source.Range, "USING comparison without equijoin operands");
+                    }
+                    // USING is always an equijoin. Materialize normalized keys
+                    // on their own inputs, retaining the original output keys.
+                    // Nullable equalities must not become general join filters.
+                    keys.Add(keyIU(std::move(leftValue), *left.Op, leftKeys),
+                        keyIU(std::move(rightValue), *right.Op, rightKeys));
+                }
+                if (!leftKeys.Keys().Empty()) { left.Op = MakeIntrusive<TOpMap>(left.Op, pos, std::move(leftKeys)); }
+                if (!rightKeys.Keys().Empty()) { right.Op = MakeIntrusive<TOpMap>(right.Op, pos, std::move(rightKeys)); }
             }
             TString kind;
             switch (join->Kind) {
@@ -900,8 +933,18 @@ private:
             }
             if (!JoinOutputsRight(kind)) { columnMappings = std::move(left.ColumnMappings); }
             if (!JoinOutputsLeft(kind)) { columnMappings = std::move(right.ColumnMappings); }
-            return {MakeIntrusive<TOpJoin>(std::move(left.Op), std::move(right.Op), pos, kind,
-                std::move(keys), filters), std::move(columnMappings)};
+            TIntrusivePtr<IOperator> op = MakeIntrusive<TOpJoin>(std::move(left.Op), std::move(right.Op), pos, kind,
+                std::move(keys), filters);
+            if (const auto* usingColumns = Names.JoinUsing.FindPtr(&source)) {
+                TMapIUs merged;
+                for (const auto& key : *usingColumns) {
+                    const auto id = Props.InfoUnitRegistry.AddGenerated("using_key");
+                    merged.Add(id, AnnotatedExpression(Annotations.JoinColumns.at(key.Output), source.Range, columnMappings));
+                    columnMappings[key.Output] = id;
+                }
+                op = MakeIntrusive<TOpMap>(std::move(op), pos, std::move(merged));
+            }
+            return {std::move(op), std::move(columnMappings)};
         }
         const auto& columns = SourceColumns[&source];
         TOperatorWithColumnMappings result;
@@ -922,7 +965,7 @@ private:
             });
             for (const auto id : storedColumns) {
                 const auto& column = Names.Columns[id];
-                if (column.MetadataColumnId) {
+                if (column.MetadataColumnId && !table.VirtualColumns.contains(column.Name)) {
                     const auto iu = Props.InfoUnitRegistry.Add(TInfoUnit(alias, column.Name));
                     ius.Add(iu);
                     result.ColumnMappings[id] = iu;
@@ -930,6 +973,31 @@ private:
             }
             result.Op = MakeIntrusive<TOpRead>(alias, std::move(ius), table.StorageType,
                 table.Table, nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, pos);
+            if (!table.VirtualColumns.empty()) {
+                auto row = Ctx.NewArgument(pos, "row");
+                TExprNode::TListType members;
+                for (const auto id : storedColumns) {
+                    const auto* iu = result.ColumnMappings.FindPtr(id);
+                    if (!iu) { continue; }
+                    members.push_back(Ctx.NewList(pos, {Ctx.NewAtom(pos, Names.Columns[id].Name),
+                        Ctx.NewCallable(pos, "Member", {row, Ctx.NewAtom(pos, *iu)})}));
+                }
+                const auto physicalRow = Ctx.NewCallable(pos, "AsStruct", std::move(members));
+                TMapIUs generated;
+                for (const auto id : storedColumns) {
+                    const auto* lambda = table.VirtualColumns.FindPtr(Names.Columns[id].Name);
+                    if (!lambda) { continue; }
+                    auto copy = Ctx.DeepCopyLambda(**lambda);
+                    auto value = Ctx.ReplaceNode(TExprNode::TPtr(copy->TailPtr()), copy->Head().Head(), physicalRow);
+                    // Match the provider's virtual-column projection, including
+                    // declared optionality and numeric coercion.
+                    value = Ctx.NewCallable(pos, "StrictCast", {value, ExpandType(pos, *Annotations.Columns[id], Ctx)});
+                    const auto iu = Props.InfoUnitRegistry.Add(TInfoUnit(alias, Names.Columns[id].Name));
+                    generated.Add(iu, TRboExpression(Ctx.NewLambda(pos, Ctx.NewArguments(pos, {row}), std::move(value)), &Ctx, &Props));
+                    result.ColumnMappings[id] = iu;
+                }
+                result.Op = MakeIntrusive<TOpMap>(result.Op, pos, std::move(generated));
+            }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             const auto& annotated = Annotations.Expressions.at(expression->Expression.get());
             Y_ENSURE(annotated.Inputs.empty());

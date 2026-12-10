@@ -316,6 +316,7 @@ class TGRpcServersManager : public TActorBootstrapped<TGRpcServersManager> {
     std::weak_ptr<TGRpcServersWrapper> GRpcServersWrapper;
     TIntrusivePtr<NMemory::IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
     bool Started = false;
+    bool BridgeAllowsStart = true;
     bool StopScheduled = false;
     bool RetiredServersCheckScheduled = false;
     THashSet<TActorId> DisconnectRequests;
@@ -360,7 +361,8 @@ public:
 
     void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (const auto& bridgeInfo = ev->Get()->BridgeInfo) {
-            if (NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum) {
+            BridgeAllowsStart = NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum;
+            if (BridgeAllowsStart) {
                 Start();
             } else if (!StopScheduled) {
                 StopScheduled = true;
@@ -400,6 +402,9 @@ public:
     }
 
     void Start() {
+        if (!BridgeAllowsStart) {
+            return;
+        }
         StopScheduled = false;
         if (Started) {
             return;

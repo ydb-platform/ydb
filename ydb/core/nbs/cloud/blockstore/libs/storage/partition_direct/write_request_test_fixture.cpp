@@ -17,13 +17,13 @@ void TWriteClientMock::OnWriteBlocksResponse(
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask confirmed,
-    THostMask fullyAnswered)
+    TFullyAnsweredHosts hosts)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Union(confirmed);
-    BelatedConfirmed = BelatedConfirmed.Union(confirmed);
-    BelatedFullyAnswered = BelatedFullyAnswered.Union(fullyAnswered);
+    AllCompletedWrites = AllCompletedWrites.Union(hosts.Confirmed);
+    BelatedConfirmed = BelatedConfirmed.Union(hosts.Confirmed);
+    BelatedFullyAnswered =
+        BelatedFullyAnswered.Union(hosts.Confirmed).Union(hosts.Failed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

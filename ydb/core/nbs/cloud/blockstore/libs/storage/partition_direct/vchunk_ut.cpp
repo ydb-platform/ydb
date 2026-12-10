@@ -1844,8 +1844,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             {
                 vchunk->OnBelatedWriteBlocksResponse(
                     bundle,
-                    lateHost,
-                    lateHost);
+                    {.Confirmed = lateHost});
                 return true;
             })
             .GetValue(TDuration::Seconds(10));

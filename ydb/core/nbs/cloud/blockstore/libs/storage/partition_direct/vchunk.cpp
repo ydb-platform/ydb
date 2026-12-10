@@ -492,8 +492,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask confirmed,
-    THostMask fullyAnswered)
+    TFullyAnsweredHosts hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -504,10 +503,7 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         LogTitle.GetWithTime().c_str(),
         bundle->GetVChunkRange().Print().c_str());
 
-    BlocksDirtyMap->OnBelatedWrite(
-        bundle->GetPBufferKey(),
-        confirmed,
-        fullyAnswered);
+    BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     DoErase(false, TBlocksDirtyMap::EEraseType::Belated);

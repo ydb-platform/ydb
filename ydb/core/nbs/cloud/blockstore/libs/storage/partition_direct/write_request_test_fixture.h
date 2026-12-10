@@ -21,8 +21,7 @@ struct TWriteClientMock: IWriteClient
 
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask confirmed,
-        THostMask fullyAnswered) override;
+        TFullyAnsweredHosts hosts) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

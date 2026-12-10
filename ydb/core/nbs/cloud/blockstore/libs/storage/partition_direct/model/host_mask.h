@@ -76,4 +76,15 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Hosts whose last write request has just answered.
+struct TFullyAnsweredHosts
+{
+    // At least one write to the host succeeded, so the copy is there.
+    THostMask Confirmed;
+    // Every write to the host failed. That does not prove the copy is absent.
+    THostMask Failed;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

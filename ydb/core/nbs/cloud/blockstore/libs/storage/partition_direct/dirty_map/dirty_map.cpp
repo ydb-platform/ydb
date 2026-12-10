@@ -465,19 +465,18 @@ void TBlocksDirtyMap::EraseFinished(
 
 void TBlocksDirtyMap::OnBelatedWrite(
     TPBufferKey pBufferKey,
-    THostMask confirmed,
-    THostMask fullyAnswered)
+    TFullyAnsweredHosts hosts)
 {
     if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.MarkFullyAnswered(fullyAnswered);
+        item->Value.MarkFullyAnswered(hosts.Confirmed.Union(hosts.Failed));
         return;
     }
 
-    // A copy is erased only from a host whose writes have all answered.
-    const auto hostsToErase = confirmed.LogicalAnd(fullyAnswered);
-    if (!hostsToErase.Empty()) {
-        ReadyToEraseBelated.emplace(
-            TInfoEraseBelated{.PBufferKey = pBufferKey, .Hosts = hostsToErase});
+    // Only a confirmed copy of an untracked record is erased by address.
+    if (!hosts.Confirmed.Empty()) {
+        ReadyToEraseBelated.emplace(TInfoEraseBelated{
+            .PBufferKey = pBufferKey,
+            .Hosts = hosts.Confirmed});
     }
 }
 

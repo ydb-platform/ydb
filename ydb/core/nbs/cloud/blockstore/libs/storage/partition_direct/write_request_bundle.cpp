@@ -62,15 +62,10 @@ void TWriteRequestBundle::Reply(
     }
 }
 
-void TWriteRequestBundle::NotifyBelated(
-    THostMask confirmed,
-    THostMask fullyAnswered)
+void TWriteRequestBundle::NotifyBelated(TFullyAnsweredHosts hosts)
 {
     if (auto client = WriteClient.lock()) {
-        client->OnBelatedWriteBlocksResponse(
-            shared_from_this(),
-            confirmed,
-            fullyAnswered);
+        client->OnBelatedWriteBlocksResponse(shared_from_this(), hosts);
     }
 }
 

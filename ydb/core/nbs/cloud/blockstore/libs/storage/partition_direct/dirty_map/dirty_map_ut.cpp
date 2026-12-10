@@ -97,16 +97,17 @@ void EraseAll(const TEraseHints& eraseHints, TBlocksDirtyMap& dirtyMap)
 
 Y_UNIT_TEST_SUITE(TDirtyMapTest)
 {
-    Y_UNIT_TEST(ShouldEraseBelatedCopyOnlyFromFullyAnsweredHost)
+    Y_UNIT_TEST(ShouldEraseOnlyConfirmedBelatedCopy)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
 
-        // The record is not tracked. H0 and H1 hold a copy, and only H0 has
-        // no write in flight.
+        // The record is not tracked. H0 holds a copy, every write to H1
+        // failed.
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
-            THostMask::MakeMask({THostIndex{0}, THostIndex{1}}),
-            THostMask::MakeOne(THostIndex{0}));
+            TFullyAnsweredHosts{
+                .Confirmed = THostMask::MakeOne(THostIndex{0}),
+                .Failed = THostMask::MakeOne(THostIndex{1})});
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0:1:5;",
@@ -147,7 +148,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
         UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
 
-        dirtyMap->OnBelatedWrite(key, pending, pending);
+        dirtyMap->OnBelatedWrite(key, {.Confirmed = pending});
         UNIT_ASSERT(dirtyMap->MakeEraseBelatedHint().GetAllHints().empty());
         eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
@@ -181,7 +182,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
-        dirtyMap->OnBelatedWrite(key, THostMask{}, pending);
+        dirtyMap->OnBelatedWrite(key, {.Failed = pending});
         auto eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);

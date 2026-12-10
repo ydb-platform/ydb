@@ -435,16 +435,20 @@ void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
         return;
     }
 
+    const TFullyAnsweredHosts hosts{
+        .Confirmed = fullyAnsweredNow.LogicalAnd(CompletedWrites),
+        .Failed = fullyAnsweredNow.Exclude(CompletedWrites)};
+
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s NotifyBelated %s confirmed:%s fully answered now:%s",
+        "%s NotifyBelated %s confirmed:%s failed:%s",
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str(),
-        CompletedWrites.Print().c_str(),
-        fullyAnsweredNow.Print().c_str());
+        hosts.Confirmed.Print().c_str(),
+        hosts.Failed.Print().c_str());
 
-    Bundle->NotifyBelated(CompletedWrites, fullyAnsweredNow);
+    Bundle->NotifyBelated(hosts);
 }
 
 void TWriteRequestExecutor::ScheduleHedging(TDuration hedgingDelay)
@@ -565,9 +569,14 @@ THostMask TWriteRequestExecutor::GetRunningDirectWrites() const
 
 THostMask TWriteRequestExecutor::GetFullyAnsweredHosts() const
 {
+    const auto unansweredDirect =
+        RequestedDirectWrites.Exclude(AnsweredDirectWrites);
+    const auto unansweredIndirect =
+        RequestedIndirectWrites.Exclude(AnsweredIndirectWrites);
+
     return RequestedDirectWrites.Union(RequestedIndirectWrites)
-        .Exclude(RequestedDirectWrites.Exclude(AnsweredDirectWrites))
-        .Exclude(RequestedIndirectWrites.Exclude(AnsweredIndirectWrites));
+        .Exclude(unansweredDirect)
+        .Exclude(unansweredIndirect);
 }
 
 TString TWriteRequestExecutor::ExtendedDebugState() const

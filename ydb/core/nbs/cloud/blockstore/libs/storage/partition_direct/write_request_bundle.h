@@ -49,7 +49,7 @@ public:
         THostMask completedWrites,
         THostMask fullyAnswered);
     // Reports hosts whose last write request answered after the client reply.
-    void NotifyBelated(THostMask confirmed, THostMask fullyAnswered);
+    void NotifyBelated(TFullyAnsweredHosts hosts);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -86,8 +86,7 @@ struct IWriteClient
 
     virtual void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask confirmed,
-        THostMask fullyAnswered) = 0;
+        TFullyAnsweredHosts hosts) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -237,11 +237,12 @@ void TDynamicCounters::ResetCounters(bool derivOnly) {
 void TDynamicCounters::RegisterCountable(const TString& name, const TString& value, TCountablePtr countable) {
     Y_ABORT_UNLESS(countable);
     auto g = LockForUpdate("RegisterCountable", name, value);
+    const bool isExpiringCounter = IsExpiringCounter(countable);
     const bool inserted = Counters.emplace(TChildId(name, value), std::move(countable)).second;
-    Y_ABORT_UNLESS(inserted);
-    if (IsExpiringCounter(countable)) {
+    if (isExpiringCounter) {
         AtomicIncrement(ExpiringCount);
     }
+    Y_ABORT_UNLESS(inserted);
 }
 
 void TDynamicCounters::RegisterSubgroup(const TString& name, const TString& value, TIntrusivePtr<TDynamicCounters> subgroup) {

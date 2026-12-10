@@ -248,9 +248,13 @@ struct TEvPQ {
         EvTopicSqsActionMetrics,
         EvProcessBatchKeys,
         EvProcessBatchKeysResult,
+        // Reserve the same event slots as main for wire compatibility.
+        EvResetOffsetRequest,
+        EvResetOffsetResponse,
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
         EvEnd,

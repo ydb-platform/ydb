@@ -880,9 +880,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             "All sectors pre-allocated for the failed batch write must be freed");
     }
 
+    enum class EPackedRecovery {
+        NoErase,
+        EraseThroughB,
+        RewriteB,
+    };
+
     // A keeps a PDisk write in flight while B and C enter the same batch.
-    static void CheckPackedRecovery(bool eraseThroughB) {
+    static void CheckPackedRecovery(EPackedRecovery scenario) {
         TTestContext ctx;
+        const bool eraseThroughB = scenario == EPackedRecovery::EraseThroughB;
+        const bool rewriteB = scenario == EPackedRecovery::RewriteB;
+        if (rewriteB) {
+            ctx.PBFormat.EnableFastErases = false;
+        }
 
         const TDiskHandle disk1 = ctx.CreateDDisk(50, 1);
         NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, 90, 1);
@@ -982,10 +993,44 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
         }
 
+        std::optional<ui32> rewrittenChunk;
+        const TString rewrittenPayload = MakeData('D', BlockSize);
+        if (rewriteB) {
+            // Invalidating B's data leaves its metadata in the header shared with C.
+            SendToDDisk(ctx, disk1.PBServiceId,
+                new NDDisk::TEvBatchErasePersistentBuffer(creds1, {{lsnB, creds1.Generation}}));
+            auto erase = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk1);
+            UNIT_ASSERT_VALUES_EQUAL(erase->Get()->ChunkIdx, headerChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(erase->Get()->Offset, headerOffset + BlockSize);
+            UNIT_ASSERT_VALUES_EQUAL(erase->Get()->Data.size(), BlockSize);
+            captureWrite(erase);
+            ctx.SendPDiskResponse(disk1, *erase, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds1, selectorB, lsnB, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(TRope(rewrittenPayload));
+            SendToDDisk(ctx, disk1.PBServiceId, write.release());
+            auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk1);
+            rewrittenChunk = raw->Get()->ChunkIdx;
+            UNIT_ASSERT(*rewrittenChunk != headerChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(raw->Get()->Data.size(), 2 * BlockSize);
+            captureWrite(raw);
+            ctx.SendPDiskResponse(disk1, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+        }
+
         // Collect the chunk IDs owned by instance 1.
         std::vector<ui32> pbChunkIds;
         for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
             pbChunkIds.push_back(disk1.FirstChunkId + i);
+        }
+
+        if (rewrittenChunk) {
+            // Restore the valid rewrite before scanning the stale packed header.
+            const auto it = std::find(pbChunkIds.begin(), pbChunkIds.end(), *rewrittenChunk);
+            UNIT_ASSERT(it != pbChunkIds.end());
+            std::rotate(pbChunkIds.begin(), it, it + 1);
         }
 
         // ── Phase 2: restart with instance 2 (same PDiskId, same UniqueId) ───
@@ -1069,7 +1114,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             AssertStatus(readB, TReplyStatus::MISSING_RECORD);
         } else {
             AssertStatus(readB, TReplyStatus::OK);
-            UNIT_ASSERT_VALUES_EQUAL(readB->Get()->GetPayload(0).ConvertToString(), payloadB);
+            UNIT_ASSERT_VALUES_EQUAL(readB->Get()->GetPayload(0).ConvertToString(),
+                rewriteB ? rewrittenPayload : payloadB);
         }
 
         // Verify C's data — this exercises the second iteration of the BatchSize loop
@@ -1083,11 +1129,15 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
     }
 
     Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestart) {
-        CheckPackedRecovery(/*eraseThroughB=*/false);
+        CheckPackedRecovery(EPackedRecovery::NoErase);
     }
 
     Y_UNIT_TEST(BatchWritePartialCutoffSurvivesRestart) {
-        CheckPackedRecovery(/*eraseThroughB=*/true);
+        CheckPackedRecovery(EPackedRecovery::EraseThroughB);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoresRewrittenPackedRecord) {
+        CheckPackedRecovery(EPackedRecovery::RewriteB);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

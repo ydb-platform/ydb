@@ -111,6 +111,7 @@ bool TReadInitAndAuthActor::ProcessTopicSchemeCacheResponse(
     topicsIter->second.DbId = pqDescr.GetPQTabletConfig().GetYdbDatabaseId();
     topicsIter->second.FolderId = pqDescr.GetPQTabletConfig().GetYcFolderId();
     topicsIter->second.MeteringMode = pqDescr.GetPQTabletConfig().GetMeteringMode();
+    topicsIter->second.WriteMode = pqDescr.GetPQTabletConfig().GetWriteMode();
     topicsIter->second.DbPath = pqDescr.GetPQTabletConfig().GetYdbDatabasePath();
     topicsIter->second.IsServerless = entry.DomainInfo->IsServerless();
     topicsIter->second.SetPartitionGraph(entry.PQGroupInfo->PartitionGraph);
@@ -299,7 +300,8 @@ void TReadInitAndAuthActor::FinishInitialization(const TActorContext& ctx) {
             holder.Partitions,
             holder.GetPartitionGraph(),
             holder.IsAsyncReplication,
-            holder.IsReplicationConsumer
+            holder.IsReplicationConsumer,
+            holder.WriteMode
         }));
     }
     ctx.Send(ParentId, new TEvPQProxy::TEvAuthResultOk(std::move(res)));

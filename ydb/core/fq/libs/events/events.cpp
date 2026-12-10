@@ -2,9 +2,9 @@
 
 namespace NFq {
 
-    NActors::TActorId MakeYqPrivateProxyId() {
-        constexpr TStringBuf name = "YQPRIVPROXY";
-        return NActors::TActorId(0, name);
-    }
+NActors::TActorId MakeYqPrivateProxyId() {
+    constexpr TStringBuf name = "YQPRIVPROXY";
+    return NActors::TActorId(0, name);
+}
 
-} // namespace NFq
+}   // namespace NFq

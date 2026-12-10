@@ -283,6 +283,55 @@ Y_UNIT_TEST_SUITE (TTxDataShardPrefixKMeansScan) {
         UNIT_ASSERT_STRING_CONTAINS(posting, "key = 1, embedding = ab\2, data = one\n");
     }
 
+    Y_UNIT_TEST_TWIN(PrefixMappingBatches, CachePrefix) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        const auto options = TShardedTableOptions().Shards(1);
+        CreateBuildPrefixTable(server, sender, options, "table-main");
+        CreatePrefixTable(server, sender, options);
+        CreateLevelTable(server, sender, options);
+        CreatePostingTable(server, sender, options);
+        ExecSQL(server, sender, R"(
+            UPSERT INTO `/Root/table-main` (user, key, embedding, data) VALUES
+                ("user-1", 1, "mm\x02", "one"),
+                ("user-2", 2, "mm\x02", "two"),
+                ("user-3", 3, "mm\x02", "three");
+        )");
+
+        constexpr ui64 maxBatchBytes = 32; // One prefix mapping fits, two cross the cap.
+        auto scans = runtime.AddObserver<TEvDataShard::TEvPrefixKMeansRequest>([](const auto& ev) {
+            auto* settings = ev->Get()->Record.MutableScanSettings();
+            settings->SetMaxBatchBytes(maxBatchBytes);
+            settings->SetMaxPrefixCacheBytes(CachePrefix ? 1024 : 0);
+        });
+        const ui64 prefixId = ResolveTableId(server, sender, kPrefixTable).PathId.LocalPathId;
+        size_t batches = 0;
+        auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTableId() == prefixId) {
+                UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
+                const auto& row = record.GetRows(0);
+                UNIT_ASSERT_LE(row.GetKeyColumns().size() + row.GetValueColumns().size(), maxBatchBytes);
+                ++batches;
+            }
+        });
+
+        auto [prefix, level, posting] = DoPrefixKMeans(server, sender, 40, 0, 1,
+            NKikimrTxDataShard::UPLOAD_BUILD_TO_POSTING,
+            VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::DISTANCE_COSINE, 50000);
+        UNIT_ASSERT_VALUES_EQUAL(batches, 3);
+        UNIT_ASSERT_VALUES_EQUAL(prefix,
+            "user = user-1, __ydb_id = 40\n"
+            "user = user-2, __ydb_id = 42\n"
+            "user = user-3, __ydb_id = 44\n");
+    }
+
     Y_UNIT_TEST (BuildToPosting) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

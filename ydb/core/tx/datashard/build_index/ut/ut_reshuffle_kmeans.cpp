@@ -883,11 +883,9 @@ Y_UNIT_TEST_SUITE (TTxDataShardReshuffleKMeansScan) {
     }
 
     Y_UNIT_TEST(MainToPostingLastKeyAckInProgress) {
-        // Verify that IN_PROGRESS messages with LastKeyAck are sent when batches
-        // are uploaded, and that LastKeyAck in the final DONE response is set.
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
-        serverSettings.SetDomainName("Root");
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -913,28 +911,41 @@ Y_UNIT_TEST_SUITE (TTxDataShardReshuffleKMeansScan) {
 
         CreatePostingTable(server, sender, options);
 
-        std::vector<TString> level = {"mm\2", "11\2"};
+        constexpr ui32 overlapClusters = 2;
+        const std::vector<TString> level(overlapClusters, "mm\2");
+        auto scan = runtime.AddObserver<TEvDataShard::TEvReshuffleKMeansRequest>([](const auto& ev) {
+            ev->Get()->Record.MutableScanSettings()->SetMaxBatchBytes(40);
+        });
+        size_t acknowledged = 0;
+        auto uploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.RowsSize(), 1);
+        });
+        auto uploadAck = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, Ydb::StatusIds::SUCCESS);
+            ++acknowledged;
+        });
+        auto progress = runtime.AddObserver<TEvDataShard::TEvReshuffleKMeansResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS) {
+                // Each source row needs two acknowledged batches before it is safe to resume past it.
+                const TSerializedCellVec key(record.GetLastKeyAck());
+                UNIT_ASSERT_GE(acknowledged, overlapClusters * key.GetCells().front().AsValue<ui32>());
+            }
+        });
 
-        // Use MaxBatchRows=1 and MaxCheckpointBytes=1. With one row per batch, the second
-        // row arrives while the first upload is still in-flight, so ShouldWaitUpload blocks
-        // the scan. When the first upload completes, Handle() starts the next upload
-        // immediately (row 2 is already buffered), so AllFlushed() is false and no
-        // IN_PROGRESS checkpoint is emitted mid-scan. Checkpoints require AllFlushed()=true,
-        // which only happens reliably at scan end — but by then IsExhausted=true blocks it.
-        // Verify only the DONE response and that all rows were uploaded.
         TVector<TString> inProgressKeys;
-        TString lastKeyAck = DoReshuffleKMeansCollectProgress(server, sender, 0, level,
+        const TString lastKeyAck = DoReshuffleKMeansCollectProgress(server, sender, 0, level,
             NKikimrTxDataShard::EKMeansState::UPLOAD_MAIN_TO_POSTING,
             VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::DISTANCE_COSINE,
-            1 /*maxBatchRows*/, inProgressKeys, 1 /*maxCheckpointBytes*/);
+            50000 /*maxBatchRows*/, inProgressKeys, 1 /*maxCheckpointBytes*/, overlapClusters);
 
-        // All 5 rows must have been uploaded regardless of checkpointing.
-        auto posting = ReadShardedTable(server, kPostingTable);
-        UNIT_ASSERT(posting.Contains("key = 1,"));
-        UNIT_ASSERT(posting.Contains("key = 2,"));
-        UNIT_ASSERT(posting.Contains("key = 3,"));
-        UNIT_ASSERT(posting.Contains("key = 4,"));
-        UNIT_ASSERT(posting.Contains("key = 5,"));
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged, 5 * overlapClusters);
+        UNIT_ASSERT_VALUES_EQUAL(inProgressKeys.size(), 4);
+        for (ui32 i = 0; i < inProgressKeys.size(); ++i) {
+            const TSerializedCellVec key(inProgressKeys[i]);
+            UNIT_ASSERT_VALUES_EQUAL(key.GetCells().front().AsValue<ui32>(), i + 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(lastKeyAck, inProgressKeys.back());
     }
 
     Y_UNIT_TEST(OverlapPostingsResumeInBatches) {

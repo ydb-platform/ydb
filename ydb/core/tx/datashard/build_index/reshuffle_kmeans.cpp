@@ -268,7 +268,12 @@ public:
             return EScan::Final;
         }
 
-        return PostingWriter.HasPending() || Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
+        if (PostingWriter.HasPending()) {
+            return EScan::Sleep;
+        }
+        // A batch started during Feed may contain only some postings for this row.
+        Uploader.SetCurrentSourceKey(LastProcessedKey);
+        return Uploader.ShouldWaitUpload() ? EScan::Sleep : EScan::Feed;
     }
 
     EScan Exhausted() final
@@ -317,15 +322,11 @@ protected:
         bool batchUploaded = Uploader.Handle(ev);
 
         if (Uploader.GetUploadStatus().IsSuccess()) {
-            // This row cannot be checkpointed while any of its postings are pending.
-            if (!PostingWriter.Resume()) {
-                return;
-            }
-            if (batchUploaded && !IsExhausted && LastProcessedKey.GetBuffer()
-                && LastProcessedKey.GetBuffer() != LastAckedKey.GetBuffer() && Uploader.AllFlushed()
-                && Uploader.GetUploadBytes() >= NextCheckpointAtBytes) {
+            if (auto flushedKey = Uploader.GetMinFlushedKey();
+                batchUploaded && !IsExhausted && Uploader.GetUploadBytes() >= NextCheckpointAtBytes
+                && flushedKey && flushedKey->GetBuffer() && flushedKey->GetBuffer() != LastAckedKey.GetBuffer()) {
                 NextCheckpointAtBytes = Uploader.GetUploadBytes() + ScanSettings.GetMaxCheckpointBytes();
-                LastAckedKey = LastProcessedKey;
+                LastAckedKey = std::move(*flushedKey);
 
                 auto progress = MakeHolder<TEvDataShard::TEvReshuffleKMeansResponse>();
                 auto& record = progress->Record;
@@ -341,6 +342,12 @@ protected:
                     }
                 }
                 Send(ResponseActorId, progress.Release());
+            }
+            if (PostingWriter.HasPending()) {
+                if (!PostingWriter.Resume()) {
+                    return;
+                }
+                Uploader.SetCurrentSourceKey(LastProcessedKey);
             }
             Driver->Touch(EScan::Feed);
             return;

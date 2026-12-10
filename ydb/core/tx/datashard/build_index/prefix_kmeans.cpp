@@ -111,6 +111,7 @@ protected:
     bool IsPrefixRowsValid = true;
 
     bool IsExhausted = false;
+    bool PendingPrefixMapping = false;
     std::optional<size_t> NextCachedRow;
     std::optional<NTable::TPos> NextLevelRow;
 
@@ -305,7 +306,7 @@ public:
             {"seekSequence", seq},
             {"debug", Debug()});
 
-        if (PostingWriter.HasPending() || (NextCachedRow && !ReplayPrefixRows(*NextCachedRow))) {
+        if (PostingWriter.HasPending() || !WritePrefixMapping() || (NextCachedRow && !ReplayPrefixRows(*NextCachedRow))) {
             return EScan::Sleep;
         }
 
@@ -497,6 +498,11 @@ protected:
 
     bool ReplayPrefixRows(size_t pos)
     {
+        if (!WritePrefixMapping()) {
+            NextCachedRow = pos;
+            return false;
+        }
+
         const auto& rows = *PrefixRows.GetRowsData();
         for (;; pos = 0) {
             for (; pos < rows.size(); ++pos) {
@@ -543,11 +549,7 @@ protected:
                 // lets make single centroid for it
                 rows.resize(1);
             }
-            // Now we know that the prefix is correct, write {Prefix..., Parent} row to PrefixBuf
-            TVector<TCell> pk(::Reserve(Prefix.GetCells().size() + 1));
-            pk.insert(pk.end(), Prefix.GetCells().begin(), Prefix.GetCells().end());
-            pk.push_back(TCell::Make(Parent));
-            PrefixBuf->AddRow(pk, {});
+            PendingPrefixMapping = true;
             // Set clusters
             bool ok = Clusters->SetClusters(std::move(rows));
             Y_ENSURE(ok);
@@ -569,6 +571,25 @@ protected:
         }
 
         Y_ENSURE(false);
+        return true;
+    }
+
+    bool WritePrefixMapping()
+    {
+        if (!PendingPrefixMapping) {
+            return true;
+        }
+
+        const auto cells = Prefix.GetCells();
+        TVector<TCell> key(::Reserve(cells.size() + 1));
+        key.insert(key.end(), cells.begin(), cells.end());
+        key.push_back(TCell::Make(Parent));
+        while (!TryAddUploadRow(*PrefixBuf, ScanSettings, key, {})) {
+            if (!Uploader.TryFlushRows(*PrefixBuf)) {
+                return false;
+            }
+        }
+        PendingPrefixMapping = false;
         return true;
     }
 

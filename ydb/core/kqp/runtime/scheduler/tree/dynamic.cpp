@@ -330,7 +330,6 @@ NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
     const auto staticPool = GetStaticPool();
     auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
     newDatabase->MemoryUsage = MemoryUsage;
-    newDatabase->LocalMemoryDemand = MemoryDemand;
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -369,7 +368,6 @@ NSnapshot::TRoot* TRoot::TakeSnapshot() {
     const auto tree = GetStaticTree();
     auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
     newRoot->MemoryUsage = MemoryUsage;
-    newRoot->LocalMemoryDemand = MemoryDemand;
     const ui64 totalCpuLimit = tree->TotalCpuLimit;
     const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 

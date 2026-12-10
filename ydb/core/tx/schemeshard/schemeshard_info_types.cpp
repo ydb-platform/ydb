@@ -576,8 +576,8 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
         return false;
     }
 
-    if (isAlter && stored) {
-        errStr = "Adding STORED GENERATED columns is not supported";
+    if (isAlter && stored && !col.GetIsBuildInProgress()) {
+        errStr = "Adding a STORED GENERATED column requires a column build operation";
         return false;
     }
 

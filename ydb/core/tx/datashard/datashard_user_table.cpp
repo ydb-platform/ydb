@@ -111,23 +111,51 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(buildIndexId);
+    auto& column = Columns.at(columnId);
+    Y_ENSURE(column.IsBuildInProgress);
+    Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == buildIndexId);
+    column.BuildIndexId = buildIndexId;
+
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetId() == columnId) {
+            columnDescription.SetBuildIndexId(buildIndexId);
+        }
+    }
+    SetSchema(schema);
+}
+
 bool TUserTable::FinishColumnBuilding() {
+    return FinishColumnBuilding(0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
-    for (auto& column : *schema.MutableColumns()) {
-        if (column.GetIsBuildInProgress()) {
-            auto& userColumn = Columns.at(column.GetId());
-            userColumn.IsBuildInProgress = false;
-            userColumn.BuildIndexId = 0;
-            column.SetIsBuildInProgress(false);
-            column.ClearBuildIndexId();
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetBuildIndexId() != buildIndexId || (columnId && columnDescription.GetId() != columnId)) {
+            continue;
+        }
+        if (columnId) {
+            columnDescription.ClearBuildIndexId();
+            Columns.at(columnId).BuildIndexId = 0;
+        }
+        if (outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress()) {
+            auto& column = Columns.at(columnDescription.GetId());
+            column.IsBuildInProgress = false;
+            column.BuildIndexId = 0;
+            columnDescription.SetIsBuildInProgress(false);
+            columnDescription.ClearBuildIndexId();
             changed = true;
         }
     }
 
-    if (changed) {
+    if (changed || columnId) {
         SetSchema(schema);
     }
     return changed;

@@ -28,17 +28,26 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             {"prevState", buildInfo.State},
             {"nextState", state},
         );
+        NIceDb::TNiceDb db(txc.DB);
         if (state == TIndexBuildInfo::EState::Rejected ||
             state == TIndexBuildInfo::EState::Cancelled ||
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
+
+            for (ui32 i = 0; i < buildInfo.BuildColumns.size(); ++i) {
+                auto& program = buildInfo.BuildColumns[i].GeneratedProgram;
+                if (!program.empty()) {
+                    program = {};
+                    db.Table<Schema::BuildColumnOperationSettings>().Key(buildId, i).Update(
+                        NIceDb::TUpdate<Schema::BuildColumnOperationSettings::GeneratedProgram>(program));
+                }
+            }
         }
         if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
             Self->ClearHnswProbeAlias(buildInfo);
         }
         buildInfo.State = state;
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->PersistBuildIndexState(db, buildInfo);
     }
 

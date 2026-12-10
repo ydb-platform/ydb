@@ -2503,8 +2503,8 @@ namespace NKikimr::NDDisk {
             {"sender", ev->Sender},
             {"cookie", ev->Cookie});
         auto reply = std::make_unique<TEvPersistentBufferInfo>();
-        const bool restored = PersistentBufferReady && !IsBroken();
-        if (IsBroken()) {
+        const bool restored = PersistentBufferReady;
+        if (!restored && IsBroken()) {
             reply->BrokenReason = GetBrokenReason();
         }
         reply->StartedAt = StartedAt;

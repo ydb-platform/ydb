@@ -393,9 +393,9 @@ public:
                 });
             };
             if (matchesAuthority(config.GetTemporaryBalancers())) {
-                hostnamePrefix = "temp-";
+                hostnamePrefix = "tmp-";
             } else if (!matchesAuthority(config.GetGoodBalancers())) {
-                hostnamePrefix = "new-";
+                hostnamePrefix = "bad-";
             }
         }
         //choose random proxy

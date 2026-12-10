@@ -54,8 +54,7 @@ struct TOptimizerCacheOutput {
     TPreCboGraphPtr PreCboGraph;
     std::unordered_map<TPeepholeKey, TPeepholeResultPtr> NewPeephole;
 
-    // The optimizer rejected the input graph, or KQP hit a compilation error while using it.
-    // A timeout or cancellation alone preserves the graph.
+    // Set by the optimizer when it rejects the input graph, even if compilation subsequently fails.
     bool ShouldInvalidateInputGraph = false;
 
     void Clear() {

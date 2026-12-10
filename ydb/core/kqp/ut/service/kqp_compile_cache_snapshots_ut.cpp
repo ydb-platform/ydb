@@ -1,3 +1,4 @@
+#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -8,6 +9,7 @@
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_replay_test_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <yql/essentials/public/langver/yql_langver.h>
 
@@ -189,18 +191,36 @@ struct TPreCboFixture {
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
-    Y_UNIT_TEST(CompileServiceRestoresSerializedPreCboGraph) {
+    Y_UNIT_TEST(RestoresPreparedGraphAfterMetadataFailure) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
         TPreCboFixture f(settings, /*mockOptimizer=*/false);
 
-        f.Send();
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
         f.Hold();
         const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
         UNIT_ASSERT(cold->PreCboSnapshot && !cold->PreCboSnapshot->empty());
         const TString bytes = *cold->PreCboSnapshot;
         f.Release();
         const auto uid = f.Receive(false)->Uid;
+
+        {
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            bool injected = false;
+            auto failMetadata = f.Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+                auto& result = *ev->Get()->Request;
+                for (auto& entry : result.ResultSet) {
+                    if (!injected && entry.Status == TNavigate::EStatus::Ok && entry.Path == SplitPath("/Root/foo")) {
+                        injected = true;
+                        entry.Status = TNavigate::EStatus::LookupError;
+                        ++result.ErrorCount;
+                    }
+                }
+            });
+            f.SendByUid(uid);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT(injected);
+        }
 
         f.SendByUid(uid);
         f.Hold();
@@ -317,9 +337,10 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
         }
 
-        f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+        f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph) {
-                ythrow yexception() << "test compilation failure with a cached graph";
+                output.ShouldInvalidateInputGraph = true;
+                ythrow yexception() << "test compilation failure with a rejected graph";
             }
         };
         if (LegacyFallback) {
@@ -350,7 +371,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto token = response->Get()->PublishedEntry;
         UNIT_ASSERT(!token.expired());
 
-        for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::SCHEME_ERROR}) {
+        for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::SCHEME_ERROR}) {
             f.RboHook = [status](const TOptimizerInput& input, TOptimizerCacheOutput&) {
                 if (!input.PreCboGraph) {
                     ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(status)) << "test recompile from text";
@@ -628,6 +649,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto first = f.Receive(false);
         f.RboHook = [old = f.Output, &f](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph == old) {
+                output.ShouldInvalidateInputGraph = true;
                 ythrow yexception() << "test compilation failure using the old graph";
             }
             output.PreCboGraph = f.Output;

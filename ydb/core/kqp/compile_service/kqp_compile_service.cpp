@@ -931,7 +931,8 @@ private:
                 }
                 // A recompile from text skips the graph that the session already rejected.
                 const bool failedFromText = compileResult->Status != Ydb::StatusIds::SUCCESS
-                    && !IsCompileInterrupted(compileResult->Status) && attempt.StaleEntry.lock() == attempt.SourceEntry->Info;
+                    && compileResult->Status != Ydb::StatusIds::UNAVAILABLE && !IsCompileInterrupted(compileResult->Status)
+                    && attempt.StaleEntry.lock() == attempt.SourceEntry->Info;
                 if (ev->Get()->CacheOutput.ShouldInvalidateInputGraph || failedFromText) {
                     QueryCache->EraseIfCurrent(compileRequest.Uid, attempt.SourceEntry->Info);
                 }

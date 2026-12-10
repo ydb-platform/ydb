@@ -296,6 +296,7 @@ void TController::SendSchemaChangeResult(
 
 class TController::TTxSchemaChangeReport: public TTxBase {
     TEvService::TEvSchemaChangeReport::TPtr Event;
+    TChecksumCleanup ChecksumCleanup;
     enum class EReporterReply {
         None,
         Release,
@@ -801,6 +802,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         return nullptr;
     }
 
+    void HandleChecksumResultReport(
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            TInstant now)
+    {
+        ReplyToReporter(record);
+        Self->ObserveChecksumResult(key, record.GetSchema(), db, now, ChecksumCleanup);
+    }
+
     void HandleChecksumCheckpointReport(
             const TWorkerId& id,
             const std::pair<ui64, ui64>& key,
@@ -856,8 +867,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if (schema.HasChecksumResult()) {
-            Self->ObserveChecksumResult(key, schema, db, ctx.Now());
-            ReplyToReporter(record);
+            HandleChecksumResultReport(key, record, db, ctx.Now());
             return true;
         }
         if (schema.HasChecksumCheckpoint()) {
@@ -899,6 +909,7 @@ public:
             Self->SendSchemaChangeResult(id, record.GetSchema(), record.GetOffset(), applied, completed, ctx);
         }
 
+        ChecksumCleanup.Complete(*Self, ctx);
         Self->ProgressChecksumsAndAlters(ctx);
         if (ReporterReply == EReporterReply::Release) {
             return;

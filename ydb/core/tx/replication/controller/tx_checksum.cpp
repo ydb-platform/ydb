@@ -76,9 +76,69 @@ void TController::TTargetChecksums::PruneResults(const TKey& key, NIceDb::TNiceD
     }
 }
 
+void TController::TTargetChecksums::PruneCheckStates(const TKey& key, const TSchemaBarrier* barrier, NIceDb::TNiceDb& db) {
+    if (CheckStateVersions.size() < 2) {
+        return;
+    }
+    const auto latest = *CheckStateVersions.rbegin();
+    for (auto it = CheckStateVersions.begin(); it != CheckStateVersions.end();) {
+        const auto version = *it;
+        if (version == latest || Checks.at(version).IsRunning() ||
+            (barrier && barrier->Schema.HasChecksumCheckpoint() && TRowVersion::FromProto(barrier->Schema.GetVersion()) == version))
+        {
+            ++it;
+            continue;
+        }
+
+        auto row = db.Table<Schema::ChecksumResults>().Key(key.first, key.second, version.Step, version.TxId);
+        if (Results.contains(version)) {
+            row.UpdateToNull<Schema::ChecksumResults::ReplicaChecksumTable>();
+        } else {
+            row.Delete();
+            Checks.erase(version);
+        }
+        it = CheckStateVersions.erase(it);
+    }
+}
+
 TReplicaChecksumTable* TController::FindReplicaCheck(const TKey& key, TRowVersion version) {
     auto* state = ChecksumStates.FindPtr(key);
     return state ? state->Checks.FindPtr(version) : nullptr;
+}
+
+void TController::TChecksumCleanup::Complete(TController& controller, const TActorContext& ctx) const {
+    for (const auto& barrier : Barriers) {
+        barrier.Send(controller, ctx);
+    }
+    for (const auto& snapshot : Snapshots) {
+        NChecksum::DiscardSnapshot(ctx, snapshot.Database, snapshot.Path, snapshot.Version);
+    }
+}
+
+void TController::ReleaseReplicaCheckIfNeeded(
+        const TKey& key,
+        TReplicaChecksumTable& check,
+        NIceDb::TNiceDb& db,
+        TChecksumCleanup& cleanup)
+{
+    if (const auto* barrier = SchemaBarriers.FindPtr(key);
+        barrier && barrier->Schema.HasChecksumCheckpoint() &&
+        TRowVersion::FromProto(barrier->Schema.GetVersion()) == check.GetSrcVersion() &&
+        ChecksumStates.at(key).ShouldReleaseBarrier(*barrier))
+    {
+        auto& release = cleanup.Barriers.emplace_back();
+        release.Change = barrier->Schema;
+        for (const auto& [id, offset] : barrier->WorkerOffsets) {
+            release.Workers.emplace_back(id, offset);
+        }
+        EraseSchemaBarrier(db, key);
+    }
+
+    if (const auto snapshot = check.ReleaseSnapshotIfReady()) {
+        const auto replication = Find(key.first);
+        const auto* target = replication->FindTarget(key.second);
+        cleanup.Snapshots.push_back({replication->GetDatabase(), target->GetDstPath(), *snapshot});
+    }
 }
 
 void TController::SaveChecksumChanges(const TKey& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db) {
@@ -101,7 +161,13 @@ void TController::SaveChecksumChanges(const TKey& key, TReplicaChecksumTable& ch
     }
 }
 
-void TController::ObserveChecksumResult(const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
+void TController::ObserveChecksumResult(
+        const TKey& key,
+        const NKikimrReplication::TSchemaChange& schema,
+        NIceDb::TNiceDb& db,
+        TInstant now,
+        TChecksumCleanup& cleanup)
+{
     const auto version = TRowVersion::FromProto(schema.GetVersion());
     const auto& result = schema.GetChecksumResult();
     // A terminal source failure can be recorded even without a checkpoint report.
@@ -109,6 +175,7 @@ void TController::ObserveChecksumResult(const TKey& key, const NKikimrReplicatio
     if (check && check->IsRunning()) {
         CheckReplicationState(*Find(key.first), *check, now);
         check->RegisterSrcResult(TReplicaChecksumTableProtoConverter::ParseSourceResult(result), now);
+        ReleaseReplicaCheckIfNeeded(key, *check, db, cleanup);
         SaveChecksumChanges(key, *check, db);
     }
 }
@@ -355,16 +422,7 @@ void TController::Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& 
 
 class TController::TTxChecksum: public TTxBase {
     NChecksum::TEvResult::TPtr Result;
-    TVector<std::tuple<TWorkerId, NKikimrReplication::TSchemaChange, ui64>> Release;
-    TVector<std::tuple<TString, TString, TRowVersion>> Discard;
-
-    void ReleaseBarrier(const TKey& key, const TSchemaBarrier& barrier, NIceDb::TNiceDb& db) {
-        // A departed partition may never report completion. Later arrivals use the durable terminal check.
-        for (const auto& [id, offset] : barrier.WorkerOffsets) {
-            Release.emplace_back(id, barrier.Schema, offset);
-        }
-        Self->EraseSchemaBarrier(db, key);
-    }
+    TChecksumCleanup Cleanup;
 
 public:
     TTxChecksum(TController* self, NChecksum::TEvResult::TPtr result = {})
@@ -385,53 +443,29 @@ public:
             if (auto* check = Self->FindReplicaCheck(key, version); check && check->IsRunning()) {
                 auto& result = *Result->Get();
                 CheckReplicationState(*Self->Find(key.first), *check, ctx.Now());
-                // Persist the scan and the release of its snapshot together below.
                 check->RegisterDstResult(ToDstResult(result), ctx.Now());
+                Self->ReleaseReplicaCheckIfNeeded(key, *check, db, Cleanup);
+                Self->SaveChecksumChanges(key, *check, db);
             }
+            return true;
         }
 
         for (auto& [key, checksums] : Self->ChecksumStates) {
-            if (!Self->FindTarget(TWorkerId(key.first, key.second, 0))) {
+            const auto replication = Self->Find(key.first);
+            if (!replication || !replication->FindTarget(key.second)) {
                 continue;
             }
 
-            const auto replication = Self->Find(key.first);
-            checksums.PruneResults(key, db);
-            auto barrier = Self->SchemaBarriers.find(key);
-            for (auto it = checksums.CheckStateVersions.begin(); it != checksums.CheckStateVersions.end();) {
-                const auto version = *it;
+            for (const auto& version : checksums.CheckStateVersions) {
                 auto& check = checksums.Checks.at(version);
                 if (check.IsRunning()) {
                     CheckReplicationState(*replication, check, ctx.Now());
                     check.MaybeExpire(ctx.Now());
                 }
-                if (const auto snapshot = check.ReleaseSnapshotIfReady()) {
-                    const auto* target = replication->FindTarget(key.second);
-                    // If the discard is lost on restart, bounded snapshot retention cleans it up.
-                    Discard.emplace_back(replication->GetDatabase(), target->GetDstPath(), *snapshot);
-                }
+                Self->ReleaseReplicaCheckIfNeeded(key, check, db, Cleanup);
                 Self->SaveChecksumChanges(key, check, db);
-
-                bool ownsBarrier = barrier != Self->SchemaBarriers.end() && barrier->second.Schema.HasChecksumCheckpoint() &&
-                                   TRowVersion::FromProto(barrier->second.Schema.GetVersion()) == version;
-                if (ownsBarrier && checksums.ShouldReleaseBarrier(barrier->second)) {
-                    ReleaseBarrier(key, barrier->second, db);
-                    barrier = Self->SchemaBarriers.end();
-                    ownsBarrier = false;
-                }
-                if (version != *checksums.CheckStateVersions.rbegin() && !check.IsRunning() && !ownsBarrier) {
-                    auto row = db.Table<Schema::ChecksumResults>().Key(key.first, key.second, version.Step, version.TxId);
-                    if (checksums.Results.contains(version)) {
-                        row.UpdateToNull<Schema::ChecksumResults::ReplicaChecksumTable>();
-                    } else {
-                        row.Delete();
-                        checksums.Checks.erase(version);
-                    }
-                    it = checksums.CheckStateVersions.erase(it);
-                } else {
-                    ++it;
-                }
             }
+            checksums.PruneCheckStates(key, Self->SchemaBarriers.FindPtr(key), db);
         }
         return true;
     }
@@ -441,14 +475,7 @@ public:
             Self->ChecksumQueries.erase(Result->Sender);
         }
 
-        for (const auto& [id, schema, offset] : Release) {
-            Self->SendSchemaChangeResult(id, schema, offset, false, false, ctx);
-        }
-
-        for (const auto& [database, path, snapshot] : Discard) {
-            NChecksum::DiscardSnapshot(ctx, database, path, snapshot);
-        }
-
+        Cleanup.Complete(*Self, ctx);
         Self->ProgressChecksumsAndAlters(ctx);
     }
 };

@@ -1256,11 +1256,16 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(SourceFailureReleasesCollectingCheckpoint) {
-        TEnv env{ ChecksumFlags() };
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
         const auto info = StartReplication(env);
+        const auto controller = ResolveTablet(runtime, info.ControllerId);
+        TBlockEvents<TEvents::TEvWakeup> holdTimer(runtime, [&](const auto& ev) {
+            return ev->Recipient == controller;
+        });
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
+        const auto second = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
         auto control = Checkpoint();
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
         const auto pending = DescribeReplication(env, info);
@@ -1269,17 +1274,46 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(pendingStatus.status(), Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
         UNIT_ASSERT(!pendingStatus.has_finished_at());
         UNIT_ASSERT(!pendingStatus.last_results_size());
-        // A missing worker is not a failed comparison. A terminal source failure
-        // must still release the worker that has already reached the checkpoint.
+        // A failure reported by the second worker releases the first from its checkpoint.
         auto failure = control;
         SetResult(failure, Ydb::StatusIds::PRECONDITION_FAILED);
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, failure));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(second, failure));
+        const auto grabReply = [&](const TWorkerId& id) {
+            return runtime.GrabEdgeEventIf<TEvService::TEvSchemaChangeResult>(env.GetSender(), [&](const auto& ev) {
+                return TWorkerId::Parse(ev->Get()->Record.GetWorker()) == id;
+            }, TDuration::Seconds(10));
+        };
+        const auto resultReply = grabReply(second);
+        UNIT_ASSERT(resultReply);
+        UNIT_ASSERT(resultReply->Get()->Record.GetSchema().HasChecksumResult());
+        const auto checkpointReply = grabReply(worker);
+        UNIT_ASSERT(checkpointReply);
+        UNIT_ASSERT(checkpointReply->Get()->Record.GetSchema().HasChecksumCheckpoint());
         CompleteSchemaChange(env, info.ControllerId, worker, control);
         const auto described = DescribeReplication(env, info);
         const auto& result = described->Get()->Record.GetTargets(0).GetChecksumStatus();
         UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT(!result.last_results_size());
+    }
+
+    Y_UNIT_TEST(SourceFailureBeforeCheckpointReport) {
+        TEnv env{ ChecksumFlags() };
+        const auto info = StartReplication(env);
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
+
+        const auto checkpoint = Checkpoint();
+        auto failure = checkpoint;
+        SetResult(failure, Ydb::StatusIds::PRECONDITION_FAILED);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, failure);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, checkpoint);
+
+        const auto described = DescribeReplication(env, info);
+        const auto& status = described->Get()->Record.GetTargets(0).GetChecksumStatus();
+        UNIT_ASSERT(status.has_finished_at());
+        UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT(!status.last_results_size());
     }
 
     Y_UNIT_TEST(SourceFailureDuringSnapshotAcquisition) {

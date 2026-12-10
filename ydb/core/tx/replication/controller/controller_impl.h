@@ -129,6 +129,19 @@ private:
         void Send(TController& controller, const TActorContext& ctx) const;
     };
 
+    struct TChecksumCleanup {
+        struct TSnapshotToDiscard {
+            TString Database;
+            TString Path;
+            TRowVersion Version;
+        };
+
+        TVector<TSchemaBarrierRelease> Barriers;
+        TVector<TSnapshotToDiscard> Snapshots;
+
+        void Complete(TController& controller, const TActorContext& ctx) const;
+    };
+
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_ACTOR;
@@ -332,10 +345,16 @@ private:
     TReplicaChecksumTable* FindOrCreateReplicaCheck(
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void ObserveChecksumResult(
-        const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+        const std::pair<ui64, ui64>& key,
+        const NKikimrReplication::TSchemaChange& schema,
+        NIceDb::TNiceDb& db,
+        TInstant now,
+        TChecksumCleanup& cleanup);
     void StartChecksumSnapshot(
         const std::pair<ui64, ui64>& key, TRowVersion version, const TString& database, const TString& path, const TActorContext& ctx);
     TReplicaChecksumTable* FindReplicaCheck(const std::pair<ui64, ui64>& key, TRowVersion version);
+    void ReleaseReplicaCheckIfNeeded(
+        const std::pair<ui64, ui64>& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db, TChecksumCleanup& cleanup);
     void SaveChecksumChanges(const std::pair<ui64, ui64>& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
     bool AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now);
@@ -425,6 +444,7 @@ private:
         void RestoreResult(TRowVersion version, const TString& data);
         void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;
         void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);
+        void PruneCheckStates(const std::pair<ui64, ui64>& key, const TSchemaBarrier* barrier, NIceDb::TNiceDb& db);
         bool ShouldReleaseBarrier(const TSchemaBarrier& barrier) const;
     };
 

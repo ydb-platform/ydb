@@ -6650,6 +6650,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, readSelector, lsn, 1, {true}));
         AssertStatus(readResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->GetPayload(0).ConvertToString(), payload.substr(BlockSize * 3, BlockSize * 5));
+
+        const NDDisk::TBlockSelector outOfBoundsSelector{3, BlockSize * 3, BlockSize * 8};
+        auto outOfBoundsResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds, outOfBoundsSelector, lsn, 1, {true}));
+        AssertStatus(outOfBoundsResult, TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferReadThenWriteTunnel) {

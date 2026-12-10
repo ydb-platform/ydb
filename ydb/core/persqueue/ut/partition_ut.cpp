@@ -403,7 +403,7 @@ protected:
     void SendGetWriteInfo(bool skipSrcIdInfo);
     void ShadowPartitionCountersTest(bool isFirstClass);
     void TestRestoreReadSessionActor(bool hasDataRequest);
-    void TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled);
+    void TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled, bool advancingReader = false);
 
     void TestWriteSubDomainOutOfSpace(TDuration quotaWaitDuration, bool ignoreQuotaDeadline);
     void TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline);
@@ -3807,7 +3807,7 @@ Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitio
     Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
 }
 
-void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled)
+void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled, bool advancingReader)
 {
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(false);
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableClientModifications(clientModificationsEnabled);
@@ -3846,8 +3846,8 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
     UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
 
     ui64 cookie = 102;
-    auto persistUnchangedOffset = [&] {
-        SendSetOffset(cookie, "reader", 1, "");
+    auto persistOffset = [&](ui64 offset) {
+        SendSetOffset(cookie, "reader", offset, "");
         WaitCmdWrite();
         SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
         WaitProxyResponse({.Cookie = cookie});
@@ -3855,19 +3855,36 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
         Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
     };
 
-    Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
-    persistUnchangedOffset();
-    if (clientModificationsEnabled) {
-        UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+    if (advancingReader) {
+        // Every update is closer than the full-snapshot interval. The fourth update
+        // crosses that interval, including the 100 ms dispatch after each persist.
+        const auto step = clientModificationsEnabled ? TDuration::Seconds(8) : TDuration::MilliSeconds(200);
+        for (ui64 offset = 2; offset <= 5; ++offset) {
+            Ctx->Runtime->AdvanceCurrentTime(step);
+            persistOffset(offset);
+            UNIT_ASSERT_VALUES_EQUAL(payloads.size(), offset);
+            UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), offset);
+            if (offset < 5) {
+                UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+                UNIT_ASSERT(!payloads.back().HasConfig());
+            }
+        }
+    } else {
+        Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+        persistOffset(1);
+        if (clientModificationsEnabled) {
+            UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
 
-        Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(29));
-        persistUnchangedOffset();
+            Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(29));
+            persistOffset(1);
+        }
     }
 
-    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), advancingReader ? 5 : 2);
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 3);
-    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), advancingReader ? 5 : 1);
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    UNIT_ASSERT(payloads.back().HasConfig());
     Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
 }
 
@@ -3879,6 +3896,16 @@ Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesRegularInterval, TPartitionFixture)
 Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesShortIntervalWhenClientModificationsDisabled, TPartitionFixture)
 {
     TestOffsetsSnapshotSendInterval(false);
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesRegularIntervalWhileReaderAdvances, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(true, true);
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesShortIntervalWhileReaderAdvances, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(false, true);
 }
 
 void TPartitionFixture::TestReplicateOffsetClampedToStart(bool important)

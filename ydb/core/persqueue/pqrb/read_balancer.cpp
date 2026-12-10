@@ -1310,7 +1310,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
             preserveLocalFields(consumer, *local, {TConfig::TConsumer::kReplicateOffsetsFieldNumber});
         }
         const auto& dlq = consumer.GetDeadLetterQueue();
-        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty()) {
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty() && !dlq.StartsWith("sqs://")) {
             // Keep the DLQ's path within its database when moving the config to the replica.
             const auto sourceDatabase = CanonizePath(sourceConfig.GetYdbDatabasePath());
             const auto sourcePath = NormalizeDlqTopicPath(dlq, sourceDatabase);

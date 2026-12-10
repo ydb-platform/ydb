@@ -199,6 +199,7 @@ Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
         // A relative Root/dst/dlq would resolve to /Root/dst/dlq, losing the nested directories.
         {"/Root/src/Root/dst/dlq", "/Root/dst/Root/dst/dlq"},
         {"/Root/src2/dlq", "Root/src2/dlq"},
+        {"sqs://account/folder/queue", "sqs://account/folder/queue"},
         {"", ""},
     };
     for (size_t i = 0; i < paths.size(); ++i) {

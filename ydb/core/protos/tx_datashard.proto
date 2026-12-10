@@ -1060,6 +1060,7 @@ message TSplitSrcLockInfo {
 message TIndexBuildUploadFence {
     optional uint64 SchemeShardId = 1;
     optional uint64 Generation = 2;
+    optional NKikimrProto.TPathID TargetTableId = 3;
 }
 
 message TEvSplitTransferSnapshot {
@@ -1234,6 +1235,11 @@ message TSerializedRowToLoad {
     optional bytes ValueColumns = 2;
 }
 
+message TFencedRowsToLoad {
+    optional TIndexBuildUploadFence Fence = 1;
+    repeated TSerializedRowToLoad Rows = 2;
+}
+
 message TEvUploadRowsRequest {
     optional uint64 TableId = 1;
     optional TSerializedRowColumnsScheme RowScheme = 2;
@@ -1248,6 +1254,8 @@ message TEvUploadRowsRequest {
     optional TIndexBuildUploadFence IndexBuildUploadFence = 12;
     optional string DatabaseId = 13;
     optional string PoolId = 14;
+    // Older receivers see an empty upload. They must never see these rows in Rows.
+    optional TFencedRowsToLoad FencedRows = 15;
 }
 
 message TEvUploadRowsResponse {
@@ -1255,6 +1263,7 @@ message TEvUploadRowsResponse {
     optional uint32 Status = 2;
     optional string ErrorDescription = 3;
     optional uint64 OverloadSubscribed = 4;
+    optional bool FencedRowsApplied = 5;
 }
 
 message TEvReadColumnsRequest {

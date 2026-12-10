@@ -222,6 +222,19 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
             return false;
         }
         settings.Format = exprNode;
+    } else if (to_lower(id.Name) == "compression") {
+        if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
+            ctx.Context().Error() << "Literal of String type is expected for " << id.Name;
+            return false;
+        }
+
+        settings.Compression = exprNode;
+    } else if (to_lower(id.Name) == "compression_level") {
+        if (!exprNode->IsIntegerLiteral()) {
+            ctx.Context().Error() << "Literal of integer type is expected for " << id.Name;
+            return false;
+        }
+        settings.CompressionLevel = exprNode;
     } else if (to_lower(id.Name) == "initial_scan") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << id.Name;
@@ -520,7 +533,7 @@ TMaybe<TExprOrIdent> TSqlExpression::LiteralExpr(const TRule_literal_value& node
             break;
         }
         case TRule_literal_value::kAltLiteralValue10: {
-            result.Expr = BuildEmptyAction(Ctx_.Pos());
+            result.Expr = BuildEmptyAction(Ctx_.Position(node));
             break;
         }
         case TRule_literal_value::ALT_NOT_SET:

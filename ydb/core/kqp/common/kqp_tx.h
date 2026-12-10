@@ -54,20 +54,27 @@ public:
         return DeferredEffects.end();
     }
 
+    bool HasWriteConflict(const TKqpPhyTxHolder& tx) const;
+
 private:
     [[nodiscard]]
     bool Add(const TKqpPhyTxHolder::TConstPtr& physicalTx, const TQueryData::TPtr& params, ui64 querySpanId = 0) {
         DeferredEffects.emplace_back(physicalTx, querySpanId);
         DeferredEffects.back().Params = params;
+        AddWrittenTables(*physicalTx);
         return true;
     }
 
+    void AddWrittenTables(const TKqpPhyTxHolder& tx);
+
     void Clear() {
         DeferredEffects.clear();
+        WrittenTables.clear();
     }
 
 private:
     TVector<TDeferredEffect> DeferredEffects;
+    THashSet<TPathId> WrittenTables;
 
     friend class TKqpTransactionContext;
 };
@@ -255,12 +262,17 @@ public:
         };
     }
 
-    bool ShouldExecuteDeferredEffects() const {
-        if (NeedUncommittedChangesFlush || HasOlapTable) {
+    bool ShouldFlushDeferredEffects() const {
+        return NeedUncommittedChangesFlush || HasOlapTable;
+    }
+
+    bool ShouldExecuteDeferredEffects(const TKqpPhyTxHolder::TConstPtr& tx) const {
+        if (ShouldFlushDeferredEffects()) {
             return !DeferredEffects.Empty() || HasUnflushedEffectsInBuffer;
         }
 
-        return false;
+        // RETURNING executes the whole physical tx, including ordinary sinks writing to other tables.
+        return tx && tx->GetHasEffects() && tx->ResultsSize() && DeferredEffects.HasWriteConflict(*tx);
     }
 
     void OnNewExecutor(bool isLiteral) {
@@ -513,12 +525,6 @@ bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfig
 
 // Whether the mode promises that all reads of a transaction observe the same state.
 bool GuaranteesRepeatableReads(NKqpProto::EIsolationLevel isolationLevel);
-
-bool HasOlapTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOlapTableWriteInStage(const NKqpProto::TKqpPhyStage& stage);
-bool HasOlapTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableReadInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
-bool HasOltpTableWriteInTx(const NKqpProto::TKqpPhyQuery& physicalQuery);
 
 }  // namespace NKikimr::NKqp
 

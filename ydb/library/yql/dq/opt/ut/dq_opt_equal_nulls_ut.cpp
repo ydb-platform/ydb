@@ -51,25 +51,4 @@ Y_UNIT_TEST(PhyScalarHashJoinAstUsesUint32) {
     UNIT_ASSERT_C(ast.Contains(R"("EqualNulls" (Uint32 '"1"))"), ast);
 }
 
-Y_UNIT_TEST(PhyScalarHashJoinAllowsMissingSettings) {
-    TExprContext ctx;
-    const auto pos = ctx.AppendPosition({});
-    const auto dummy = Build<TCoVoid>(ctx, pos).Done();
-    const auto dummyList = Build<TCoAtomList>(ctx, pos).Done();
-
-    const auto phyJoin = Build<TDqPhyScalarHashJoin>(ctx, pos)
-        .LeftInput(dummy)
-        .RightInput(dummy)
-        .LeftLabel(ctx.NewAtom(pos, "L"))
-        .RightLabel(ctx.NewAtom(pos, "R"))
-        .JoinType().Build("Inner")
-        .JoinKeys(Build<TDqJoinKeyTupleList>(ctx, pos).Done())
-        .LeftJoinKeyNames(dummyList)
-        .RightJoinKeyNames(dummyList)
-        .Done();
-
-    UNIT_ASSERT(!phyJoin.Settings());
-    UNIT_ASSERT_VALUES_EQUAL(phyJoin.Ref().ChildrenSize(), 8U);
-}
-
 } // DqOptEqualNulls

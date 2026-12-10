@@ -65,6 +65,66 @@ void TSqlQuery::AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node) {
 
 namespace {
 
+const TRule_simple_table_ref* ModifiedTable(const TRule_sql_stmt_core& statement) {
+    switch (statement.Alt_case()) {
+        case TRule_sql_stmt_core::kAltSqlStmtCore5:
+            return &statement.GetAlt_sql_stmt_core5().GetRule_drop_table_stmt1().GetRule_simple_table_ref4();
+        case TRule_sql_stmt_core::kAltSqlStmtCore7:
+            return &statement.GetAlt_sql_stmt_core7().GetRule_into_table_stmt1().GetRule_into_simple_table_ref3().GetRule_simple_table_ref1();
+        case TRule_sql_stmt_core::kAltSqlStmtCore9:
+            return &statement.GetAlt_sql_stmt_core9().GetRule_update_stmt1().GetRule_simple_table_ref3();
+        case TRule_sql_stmt_core::kAltSqlStmtCore10:
+            return &statement.GetAlt_sql_stmt_core10().GetRule_delete_stmt1().GetRule_simple_table_ref4();
+        case TRule_sql_stmt_core::kAltSqlStmtCore69:
+            return &statement.GetAlt_sql_stmt_core69().GetRule_truncate_table_stmt1().GetRule_simple_table_ref3();
+        default:
+            return nullptr;
+    }
+}
+
+bool IsAnonymousTable(const TRule_simple_table_ref& table) {
+    const auto& core = table.GetRule_simple_table_ref_core1();
+    if (core.Alt_case() == TRule_simple_table_ref_core::kAltSimpleTableRefCore1) {
+        return core.GetAlt_simple_table_ref_core1().GetRule_object_ref1().GetRule_id_or_at2().HasBlock1();
+    }
+    return core.GetAlt_simple_table_ref_core2().HasBlock2();
+}
+
+EStatementKind GetTableStatementKind(const TRule_simple_table_ref& table, bool isDrop) {
+    if (IsAnonymousTable(table)) {
+        return EStatementKind::InnerDML;
+    }
+    return isDrop ? EStatementKind::DDL : EStatementKind::DML;
+}
+
+TMaybe<EStatementKind> GetStatementKind(const TRule_sql_stmt_core& statement) {
+    if (const auto* table = ModifiedTable(statement)) {
+        return GetTableStatementKind(*table, statement.Alt_case() == TRule_sql_stmt_core::kAltSqlStmtCore5);
+    }
+    switch (statement.Alt_case()) {
+        case TRule_sql_stmt_core::kAltSqlStmtCore1:  // pragma
+        case TRule_sql_stmt_core::kAltSqlStmtCore2:  // select, process, reduce
+        case TRule_sql_stmt_core::kAltSqlStmtCore3:  // named nodes
+        case TRule_sql_stmt_core::kAltSqlStmtCore6:  // use
+        case TRule_sql_stmt_core::kAltSqlStmtCore12: // declare
+        case TRule_sql_stmt_core::kAltSqlStmtCore13: // import
+        case TRule_sql_stmt_core::kAltSqlStmtCore14: // export
+        case TRule_sql_stmt_core::kAltSqlStmtCore17: // do
+        case TRule_sql_stmt_core::kAltSqlStmtCore18: // define action or subquery
+        case TRule_sql_stmt_core::kAltSqlStmtCore19: // if
+        case TRule_sql_stmt_core::kAltSqlStmtCore20: // for
+        case TRule_sql_stmt_core::kAltSqlStmtCore21: // values
+            return Nothing();
+        case TRule_sql_stmt_core::kAltSqlStmtCore8:  // commit
+        case TRule_sql_stmt_core::kAltSqlStmtCore11: // rollback
+            return EStatementKind::TxControl;
+        case TRule_sql_stmt_core::kAltSqlStmtCore70: // materialize
+            return EStatementKind::InnerDML;
+        default:
+            return EStatementKind::DDL;
+    }
+}
+
 TMaybe<TIssue> ParseProjectPragmaName(const TString& fullName, TString& prefix, TString& name) {
     const auto dot = fullName.find('.');
     prefix = dot == TString::npos ? TString() : to_lower(fullName.substr(0, dot));
@@ -108,7 +168,10 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
+        "consumer",
         "bootstrap",
+        "bootstrap_storage",
+        "bootstrap_prefix",
         "availability_period",
     };
 
@@ -152,6 +215,11 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
     } else if (keyName == "initial_scan") {
         if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
+            return false;
+        }
+    } else if (keyName == "consumer") {
+        if (!value->IsLiteral() || value->GetLiteralType() != "String" || value->GetLiteralValue().empty()) {
+            ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
             return false;
         }
     } else {
@@ -209,6 +277,11 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
     const size_t blocksBeforeStatement = blocks.size();
 
     const auto& altCase = core.Alt_case();
+    const auto statementKind = GetStatementKind(core);
+    if (statementKind && Ctx_.Settings.AllowedStatementKinds && !Ctx_.Settings.AllowedStatementKinds->contains(*statementKind)) {
+        Error() << statementName.Human << " statement belongs to disallowed kind " << *statementKind;
+        return false;
+    }
     if (Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW && (altCase >= TRule_sql_stmt_core::kAltSqlStmtCore4 &&
                                                              altCase != TRule_sql_stmt_core::kAltSqlStmtCore13 &&  // import
                                                              altCase != TRule_sql_stmt_core::kAltSqlStmtCore18 &&  // define_action_or_subquery
@@ -594,8 +667,9 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             }
 
             if (tr.Service == YtProviderName) {
-                Error() << "ALTER TABLE is not supported for " << tr.Service << " provider.";
-                return false;
+                if (!Ctx_.EnsureAvailable(Ctx_.Pos(), NYql::NFeature::YtAlterTable)) {
+                    return false;
+                }
             }
 
             TAlterTableParameters params;
@@ -1449,7 +1523,7 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore62: {
-            // show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE) simple_table_ref
+            // show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE | STREAMING QUERY) simple_table_ref
             Ctx_.BodyPart();
             const auto& rule = core.GetAlt_sql_stmt_core62().GetRule_show_create_table_stmt1();
 
@@ -1471,6 +1545,9 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
                     break;
                 case TRule_show_create_table_stmt_TBlock3::kAlt4:
                     type = "showCreateExternalTable"; // EXTERNAL TABLE
+                    break;
+                case TRule_show_create_table_stmt_TBlock3::kAlt5:
+                    type = "showCreateStreamingQuery";
                     break;
                 case TRule_show_create_table_stmt_TBlock3::ALT_NOT_SET:
                     YQL_ENSURE(false, "Unreachable");
@@ -2731,6 +2808,7 @@ const THashSet<TStringBuf> LexicalScopePragmas = {
     "strictjoinkeytypes",
     "disablestrictjoinkeytypes",
     "checkedops",
+    "testbitstringsemantics",
     "unicodeliterals",
     "disableunicodeliterals",
     "warnuntypedstringliterals",
@@ -2783,6 +2861,39 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
 // clang-format on
 
 THashMap<TString, TPragmaDescr> PragmaDescrs{
+    TableElemExt({
+        .CanonicalName = "DynamicLibrary",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::DynamicLibrary)) {
+                return {};
+            }
+            if ((values.size() != 2 && values.size() != 3) || pragmaValueDefault) {
+                query.Error() << "Expected module name, content and optional syntax for DynamicLibrary";
+                return {};
+            }
+            TString name;
+            TString syntax = "yql";
+            if (!values[0].GetLiteral(name, ctx) || (values.size() == 3 && !values[2].GetLiteral(syntax, ctx))) {
+                return {};
+            }
+            if (name.empty()) {
+                query.Error() << "Dynamic library name must not be empty";
+                return {};
+            }
+            if (name.Contains('/')) {
+                query.Error() << "Dynamic library name must not contain '/': " << name;
+                return {};
+            }
+            if (syntax != "yql" && syntax != "yqls") {
+                query.Error() << "Dynamic library syntax must be 'yql' or 'yqls'";
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "DynamicLibrary", values, /*valueDefault=*/false);
+        },
+    }),
     TableElemExt({
         .CanonicalName = "Udf",
         .IsYqlSelectCompatible = true,
@@ -3298,7 +3409,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     }),
     TableElemExt({
         .CanonicalName = "CheckedOps",
-        .IsYqlSelectCompatible = false,
+        .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
@@ -3307,6 +3418,29 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return {};
             }
             return TNodePtr{};
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "TestBitStringSemantics",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            static const THashMap<TStringBuf, TStringBuf> Bindings = {
+                {"legacy", "TestBitLegacy"},
+                {"new", "TestBitNew"},
+                {"fail", "TestBitFailOnString"},
+            };
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
+                if (const auto* binding = Bindings.FindPtr(mode)) {
+                    ctx.Scoped->TestBitImplementation = *binding;
+                    return TNodePtr{};
+                }
+            }
+
+            query.Error() << "Expected `legacy|new|fail' argument for: " << pragma;
+            return {};
         },
     }),
     TableElemExt({
@@ -4010,7 +4144,7 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
         }
     }
 
-    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer";
+    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer" || normalizedPragma == "dynamiclibrary";
     const bool hasLexicalScope = withConfigure || LexicalScopePragmas.contains(normalizedPragma);
     const bool withFileAlias = normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "library" || normalizedPragma == "udf";
     const bool allowTopLevelPragmas = TopLevel_ || AllowTopLevelPragmas_;
@@ -4553,7 +4687,7 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
 
     if ((Mode_ == NSQLTranslation::ESqlMode::SUBQUERY ||
          Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW) &&
-        !ValidateSubqueryOrViewBody(blocks))
+        !ValidateSubqueryOrViewBody(blocks, Ctx_.Position(query)))
     {
         return nullptr;
     }
@@ -4694,7 +4828,7 @@ TNodePtr TSqlQuery::Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_co
 
     if ((Mode_ == NSQLTranslation::ESqlMode::SUBQUERY ||
          Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW) &&
-        !ValidateSubqueryOrViewBody(blocks))
+        !ValidateSubqueryOrViewBody(blocks, statements.empty() ? TPosition(1, 1, Ctx_.Settings.File) : Ctx_.Position(statements.front())))
     {
         return nullptr;
     }

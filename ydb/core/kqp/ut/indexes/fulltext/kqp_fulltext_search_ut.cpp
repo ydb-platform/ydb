@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/datashard/datashard_impl.h>
 
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/kqp/ut/indexes/fulltext/kqp_fulltext_ut_common.h>
@@ -2045,6 +2046,31 @@ Y_UNIT_TEST_QUAD(SelectWithFulltextLikeExpressions, RELEVANCE, UTF8) {
     DoSelectWithFulltextLike(RELEVANCE, UTF8, cases, true);
 }
 
+Y_UNIT_TEST(SelectWithFulltextLikeMultisegmentUtf8Literal) {
+    auto kikimr = Kikimr();
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+
+    const auto upsert = db.ExecuteQuery(R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES
+            (0, "обучение"u),
+            (1, "переобучение"u),
+            (2, "нениеобуч"u),
+            (3, "ОБУЧЕНИЕ"u);
+    )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
+
+    AddIndexNGram(db);
+
+    const auto result = db.ExecuteQuery(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text LIKE "%обуч%ние%"u ORDER BY Key;
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text ILIKE "%обуч%ние%"u ORDER BY Key;
+    )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    CompareYson("[[[0u]];[[1u]]]", FormatResultSetYson(result.GetResultSet(0)));
+    CompareYson("[[[0u]];[[1u]];[[3u]]]", FormatResultSetYson(result.GetResultSet(1)));
+}
+
 Y_UNIT_TEST_TWIN(SelectWithFulltextLikeEscapedEdgeNgram, UTF8) {
     auto kikimr = Kikimr();
     auto db = kikimr.GetQueryClient();
@@ -3614,6 +3640,217 @@ Y_UNIT_TEST(SubstringSuggest) {
     }
 }
 
+Y_UNIT_TEST(SubstringSuggestRefs) {
+    auto kikimr = KikimrWithCompact(true);
+    auto db = kikimr.GetQueryClient();
+
+    auto create = db.ExecuteQuery(R"sql(
+        CREATE TABLE refs (
+            name Utf8,
+            commit String,
+            changed_timestamp Uint64,
+            generation Uint64,
+            `default` Bool,
+            PRIMARY KEY (name)
+        );
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), EStatus::SUCCESS, create.GetIssues().ToString());
+
+    auto upsert = db.ExecuteQuery(R"sql(
+        UPSERT INTO refs (name, commit, changed_timestamp, generation, `default`) VALUES
+            (NULL, "null-key", 9u, 0u, false),
+            ("topic/fix_1"u, "a", 10u, 1u, false),
+            ("fix_1/z"u, "b", 11u, 2u, false),
+            ("feature/prefix_1"u, "c", 12u, 3u, false),
+            ("fix_1/a"u, "d", 13u, 4u, false),
+            ("fix_1"u, "e", 14u, 5u, true),
+            ("topic/fix-1"u, "f", 15u, 6u, false),
+            ("topic/FIX_1"u, "g", 16u, 7u, false),
+            ("topic/100%"u, "h", 17u, 8u, false),
+            ("topic/100x"u, "i", 18u, 9u, false),
+            ("topic/é!_%"u, "j", 19u, 10u, false),
+            ("topic/é!XY"u, "k", 20u, 11u, false),
+            ("topic/ёж/я"u, "l", 21u, 12u, false),
+            ("topic/null-metadata"u, NULL, NULL, NULL, NULL),
+            ("topic/abcdefghijklmnopqrstu"u, "m", 22u, 13u, false),
+            -- Both 20-character grams occur, in reverse order on either side of the slash.
+            ("topic/bcdefghijklmnopqrstu/abcdefghijklmnopqrst"u, "n", 23u, 14u, false);
+
+        UPSERT INTO refs (name) VALUES
+            ("!"u), ("!!"u), ("!_%/tail"u), ("%"u), ("%/tail"u), ("_"u), ("_/tail"u),
+            ("sym%tag"u), ("sym%tag/v2"u), ("topic/sym%tag"u),
+            ("sym_tag"u), ("sym_tag/v2"u), ("topic/sym_tag"u),
+            ("sym!tag"u), ("sym!tag/v2"u), ("topic/sym!tag"u),
+            ("topic/symtag"u), ("topic/symXtag"u), ("topic/symXYZtag"u),
+            ("topic/!%tag"u), ("topic/sym!!_%%tag"u), ("topic/sym!!XYYtag"u);
+
+        -- These 64 rows sort before every gate%key, gate_key, x%q and x_q match.
+        -- All pass the four LIKE patterns and fail all four literal checks.
+        $lookalikes = ListMap(ListFromRange(0u, 64u), ($i) -> (
+            AsStruct(("a/"u || CAST($i AS Utf8) || "/gateXkey/xXq"u) AS name)
+        ));
+        UPSERT INTO refs SELECT * FROM AS_TABLE($lookalikes);
+        UPSERT INTO refs (name) VALUES
+            ("gate%key"u), ("gate%key/next"u), ("x%q/prefix"u),
+            ("z3/gate%key/x%q"u), ("z1/gate%key/x%q"u), ("z2/gate%key/x%q"u),
+            ("z2/gate_key/x_q"u), ("z1/gate_key/x_q"u);
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
+
+    auto add = db.ExecuteQuery(R"sql(
+        ALTER TABLE refs ADD INDEX name_index GLOBAL USING fulltext_plain ON (name)
+        WITH (tokenizer=keyword, use_filter_ngram=true,
+              filter_ngram_min_length=3, filter_ngram_max_length=20);
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(add.GetStatus(), EStatus::SUCCESS, add.GetIssues().ToString());
+
+    const TString query = R"__(
+        $prefixes = (
+            SELECT name, commit, changed_timestamp, generation, `default`
+            FROM refs
+            WHERE StartsWith(name, $target)
+            ORDER BY name
+            LIMIT $limit
+        );
+        -- Reuse these rows for the prefix results and the remaining-slot count.
+        $prefixRows = (SELECT AGGREGATE_LIST(TableRow()) FROM $prefixes) ?? [];
+
+        SELECT name, commit, changed_timestamp, generation, `default`
+        FROM (
+            SELECT p.*, 1 AS rank
+            FROM AS_TABLE($prefixRows) AS p
+
+            UNION ALL
+
+            SELECT name, commit, changed_timestamp, generation, `default`, 2 AS rank
+            FROM refs
+            WHERE name IN (
+                -- LIKE supplies index candidates. A positive FIND offset is a literal, non-prefix match.
+                SELECT name
+                FROM refs VIEW name_index
+                WHERE (
+                    name LIKE ('%'u || $target || '%'u) AND
+                    FIND(name, $target) > 0
+                )
+                ORDER BY name
+                LIMIT $limit - ListLength($prefixRows)
+            )
+        )
+        ORDER BY rank, name
+        LIMIT $limit;
+    )__";
+
+    const TString referenceQuery = R"sql(
+        SELECT name, commit, changed_timestamp, generation, `default`
+        FROM refs VIEW PRIMARY KEY
+        WHERE String::Contains(name, $target)
+        ORDER BY StartsWith(name, $target) DESC, name
+        LIMIT $limit;
+    )sql";
+
+    struct TCase {
+        const char* Target;
+        ui64 Limit;
+        std::vector<std::string> Names;
+        ui64 ExpectedBaseReads;
+        // Upper bound when prefixes fill the limit and can cancel the posting reads.
+        ui64 ExpectedIndexTableReads;
+    };
+    // A fallback scans the 110 keys in name order until it fills the remaining slots or reaches the end.
+    // In this compact index each search term present in the fixture fits in one posting row.
+    const TCase cases[] = {
+        {"fix_1", 0, {}, 0, 1},
+        {"fix_1", 1, {"fix_1"}, 1, 1},
+        {"fix_1", 2, {"fix_1", "fix_1/a"}, 2, 1},
+        {"fix_1", 3, {"fix_1", "fix_1/a", "fix_1/z"}, 3, 1},
+        {"fix_1", 4, {"fix_1", "fix_1/a", "fix_1/z", "feature/prefix_1"}, 4, 1},
+        {"fix_1", 10, {"fix_1", "fix_1/a", "fix_1/z", "feature/prefix_1", "topic/fix_1"}, 5, 1},
+        {"ix_1", 1, {"feature/prefix_1"}, 74, 0},
+        {"100%", 10, {"topic/100%"}, 1, 1},
+        {"0%", 10, {"topic/100%"}, 111, 0},
+        {"%", 3, {"%", "%/tail", "!_%/tail"}, 7, 0},
+        {"_", 3, {"_", "_/tail", "!_%/tail"}, 7, 0},
+        {"!", 4, {"!", "!!", "!_%/tail", "sym!tag"}, 83, 0},
+        // Each target has an exact match, a prefix and an interior match.
+        // The wildcard lookalikes also pass LIKE for the first two targets.
+        {"sym%tag", 10, {"sym%tag", "sym%tag/v2", "topic/sym%tag"}, 3, 2},
+        {"sym_tag", 10, {"sym_tag", "sym_tag/v2", "topic/sym_tag"}, 3, 2},
+        {"sym!tag", 10, {"sym!tag", "sym!tag/v2", "topic/sym!tag"}, 3, 1},
+        {"%tag", 10, {"sym%tag", "sym%tag/v2", "topic/!%tag", "topic/sym!!_%%tag", "topic/sym%tag"}, 5, 1},
+        {"_tag", 10, {"sym_tag", "sym_tag/v2", "topic/sym_tag"}, 3, 1},
+        {"!tag", 10, {"sym!tag", "sym!tag/v2", "topic/sym!tag"}, 3, 1},
+        {"!!", 10, {"!!", "topic/sym!!XYYtag", "topic/sym!!_%%tag"}, 113, 0},
+        {"%%", 10, {"topic/sym!!_%%tag"}, 111, 0},
+        {"__", 10, {}, 110, 0},
+        {"!%", 10, {"topic/!%tag"}, 111, 0},
+        {"!_%", 10, {"!_%/tail", "topic/sym!!_%%tag", "topic/é!_%"}, 113, 0},
+        {"%_", 10, {}, 110, 0},
+        {"!!_%%tag", 10, {"topic/sym!!_%%tag"}, 1, 1},
+        {R"(\_)", 10, {}, 110, 0},
+        {"é!_%", 10, {"topic/é!_%"}, 111, 0},
+        {"ёж", 10, {"topic/ёж/я"}, 111, 0},
+        {"ёж/", 10, {"topic/ёж/я"}, 1, 1},
+        {"abcdefghijklmnopqrstu", 10, {"topic/abcdefghijklmnopqrstu"}, 1, 2},
+        {"topic/null", 1, {"topic/null-metadata"}, 1, 1},
+        {"null-metadata", 1, {"topic/null-metadata"}, 1, 1},
+        {"", 2, {"!", "!!"}, 2, 0},
+        {"missing", 10, {}, 0, 0},
+        // The n-gram index supplies the gate candidates. Only winning rows need payload reads.
+        {"gate_key", 1, {"z1/gate_key/x_q"}, 1, 2},
+        {"gate_key", 2, {"z1/gate_key/x_q", "z2/gate_key/x_q"}, 2, 2},
+        {"gate%key", 2, {"gate%key", "gate%key/next"}, 2, 2},
+        {"gate%key", 3, {"gate%key", "gate%key/next", "z1/gate%key/x%q"}, 3, 2},
+        {"gate%key", 4, {"gate%key", "gate%key/next", "z1/gate%key/x%q", "z2/gate%key/x%q"}, 4, 2},
+        // With no three-character literal run, the same LIMIT boundaries exercise the scan fallback.
+        {"x_q", 1, {"z1/gate_key/x_q"}, 108, 0},
+        {"x_q", 2, {"z1/gate_key/x_q", "z2/gate_key/x_q"}, 111, 0},
+        {"x%q", 1, {"x%q/prefix"}, 1, 0},
+        {"x%q", 2, {"x%q/prefix", "z1/gate%key/x%q"}, 108, 0},
+        {"x%q", 3, {"x%q/prefix", "z1/gate%key/x%q", "z2/gate%key/x%q"}, 111, 0},
+        {"x%q", 5, {"x%q/prefix", "z1/gate%key/x%q", "z2/gate%key/x%q", "z3/gate%key/x%q"}, 114, 0},
+    };
+    for (const auto& test : cases) {
+        const auto params = TParamsBuilder()
+            .AddParam("$target").Utf8(test.Target).Build()
+            .AddParam("$limit").Uint64(test.Limit).Build()
+            .Build();
+        const auto settings = NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic);
+        auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx(), params, settings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        UNIT_ASSERT_C(!HasIssue(result.GetIssues(), NYql::TIssuesIds::YQL_S_EXPRESSIONS_CALL), result.GetIssues().ToString());
+        const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+        AssertTableStats(stats, "/Root/refs", {.ExpectedReads = test.ExpectedBaseReads});
+        ui64 indexTableReads = 0;
+        for (const auto& phase : stats.query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == "/Root/refs/name_index/indexImplTable") {
+                    indexTableReads += access.reads().rows();
+                }
+            }
+        }
+        const bool prefixesFillLimit = test.Names.size() == test.Limit &&
+            (test.Names.empty() || test.Names.back().starts_with(test.Target));
+        UNIT_ASSERT_C(prefixesFillLimit ? indexTableReads <= test.ExpectedIndexTableReads
+                                        : indexTableReads == test.ExpectedIndexTableReads,
+            "target=" << test.Target << ", limit=" << test.Limit << ", posting rows read=" << indexTableReads
+                << ", expected " << (prefixesFillLimit ? "at most " : "") << test.ExpectedIndexTableReads);
+
+        auto reference = db.ExecuteQuery(referenceQuery, NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(reference.GetStatus(), EStatus::SUCCESS, reference.GetIssues().ToString());
+        const auto expectedRows = reference.GetResultSet(0);
+        const auto actualRows = result.GetResultSet(0);
+        UNIT_ASSERT_C(actualRows.GetColumnsMeta() == expectedRows.GetColumnsMeta(), test.Target);
+        CompareYson(FormatResultSetYson(expectedRows), FormatResultSetYson(actualRows), test.Target);
+
+        std::vector<std::string> names;
+        TResultSetParser parser(actualRows);
+        while (parser.TryNextRow()) {
+            names.push_back(parser.ColumnParser("name").GetOptionalUtf8().value());
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(names, test.Names, "target=" << test.Target << ", limit=" << test.Limit);
+    }
+}
+
 Y_UNIT_TEST(FulltextMatchReadBatches) {
     const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();
@@ -3919,6 +4156,61 @@ Y_UNIT_TEST(ExplainFulltextIndexScanQuery) {
     UNIT_ASSERT(opProps.contains("Index"));
     UNIT_ASSERT(opProps.contains("Columns"));
     UNIT_ASSERT_VALUES_EQUAL(opProps.at("Index").GetStringSafe(), "fulltext_idx");
+}
+
+Y_UNIT_TEST(ScanQueryRetainsFulltextIndexSnapshot) {
+    auto kikimr = KikimrWithCompact(true, false);
+    auto& server = kikimr.GetTestServer();
+    auto& runtime = *server.GetRuntime();
+    auto& config = runtime.GetAppData(0).DataShardConfig;
+    config.SetKeepSnapshotTimeout(1000);
+    config.SetCleanupSnapshotPeriod(100);
+
+    auto db = kikimr.GetQueryClient();
+    const auto execute = [&](const TString& query) {
+        const auto result = runtime.WaitFuture(db.ExecuteQuery(query, NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    };
+    execute(R"sql(CREATE TABLE `/Root/Texts` (Key Utf8 NOT NULL, Text Utf8, PRIMARY KEY (Key));)sql");
+    execute(R"sql(UPSERT INTO `/Root/Texts` (Key, Text) VALUES ("old"u, "cats"u), ("other"u, "dogs"u);)sql");
+    kikimr.RunCall([&] { AddIndex(db, "fulltext_relevance"); });
+
+    const auto sender = runtime.AllocateEdgeActor();
+    const auto shardFor = [&](const TString& path) {
+        const auto shards = GetTableShards(&server, sender, path);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shards.front())));
+        UNIT_ASSERT(shard);
+        return shard;
+    };
+    const auto* posting = shardFor("/Root/Texts/fulltext_idx/indexImplTable");
+    const auto* rowIds = shardFor("/Root/Texts/__ydb_unique_row_id/indexImplTable");
+    NActors::TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
+        const auto* forward = ev->Get();
+        return forward->TabletId == posting->TabletID() && forward->Ev->Type() == TEvDataShard::TEvRead::EventType;
+    });
+
+    auto tableClient = kikimr.GetTableClient();
+    auto scan = tableClient.StreamExecuteScanQuery(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE FulltextScore(Text, "cats") > 0;
+    )sql");
+    runtime.WaitFor("fulltext posting read", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+    blocked.Stop();
+    const auto* read = static_cast<const TEvDataShard::TEvRead*>(blocked.front()->Get()->Ev.Get());
+    const auto& snapshot = read->Record.GetSnapshot();
+    const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
+    UNIT_ASSERT(version);
+
+    // Both shards must read the deleted document after ordinary MVCC history has expired.
+    execute(R"sql(DELETE FROM `/Root/Texts` WHERE Key = "old"u;)sql");
+    runtime.WaitFor("index shard MVCC cleanup", [&] {
+        return posting->GetSnapshotManager().GetLowWatermark() > version &&
+               rowIds->GetSnapshotManager().GetLowWatermark() > version;
+    }, TDuration::Seconds(30));
+    blocked.Unblock();
+
+    auto it = runtime.WaitFuture(scan);
+    CompareYson(R"([["old"]])", kikimr.RunCall([&] { return StreamResultToYson(it); }));
 }
 
 // Test that fulltext queries handle delivery problems gracefully
@@ -4551,6 +4843,66 @@ Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_Plain) {
     UNIT_ASSERT(seenPks.contains("pk-200"));
     UNIT_ASSERT(!seenPks.contains("pk-300"));
     UNIT_ASSERT(!seenPks.contains("pk-400"));
+}
+
+// Regression: in rowid mode the cached fulltext plan also pins the schema version of the
+// unique secondary index impl table used to resolve __ydb_row_id -> PK. That table is not
+// part of the fulltext index's own impl tables, so registering only Table + IndexTables in
+// TKqpQueryState::FillTables left it out of the cached-plan version check: bumping its
+// schema version alone (e.g. an ALTER of uniq_rowid/indexImplTable) kept replaying the
+// stale plan, whose reads the datashard rejects with SCHEME_ERROR.
+Y_UNIT_TEST(SelectAfterUniqueIndexImplTableSchemaVersionBump) {
+    auto kikimr = KikimrRowIdOptIn();
+    auto db = kikimr.GetQueryClient();
+
+    CreateRowIdTable(db);
+    AddUniqueRowIdIndex(db);
+    AddFulltextIndexPlain(db);
+    UpsertRowIdData(db);
+
+    const auto querySettings = NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30));
+    const TString sql = R"sql(
+        SELECT Pk, Text FROM `/Root/RowIdTexts` VIEW `fulltext_idx`
+        WHERE FulltextMatch(Text, "cats")
+        ORDER BY Pk;
+    )sql";
+
+    // 1. Execute once to populate the compile cache; the plan now pins the current
+    //    uniq_rowid/indexImplTable schema version.
+    TString expected;
+    {
+        auto result = db.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx(), querySettings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        expected = NYdb::FormatResultSetYson(result.GetResultSet(0));
+        UNIT_ASSERT_STRING_CONTAINS(expected, "pk-100"); // sanity: the query actually matched rows
+    }
+
+    // 2. Bump ONLY the unique index impl table's schema version, leaving the main table and
+    //    the fulltext index impl tables untouched.
+    {
+        Tests::TClient& client = kikimr.GetTestClient();
+        const TString scheme = R"(
+            Name: "indexImplTable"
+            PartitionConfig {
+                PartitioningPolicy {
+                    MinPartitionsCount: 1
+                    SizeToSplit: 100500
+                }
+            }
+        )";
+        auto result = client.AlterTable("/Root/RowIdTexts/uniq_rowid", scheme, {});
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK,
+            result->Record.ShortDebugString());
+    }
+
+    // 3. Re-execute the same query. It hits the compile cache; with the unique impl table in
+    //    the version-check set the skew is detected, the query recompiles transparently and
+    //    returns the same rows.
+    {
+        auto result = db.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx(), querySettings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        CompareYson(expected, NYdb::FormatResultSetYson(result.GetResultSet(0)));
+    }
 }
 
 Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactAutoProvision) {

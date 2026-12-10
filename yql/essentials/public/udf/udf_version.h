@@ -10,12 +10,12 @@ namespace NYql::NUdf {
 
 // The ABI of this revision: a trunk host and everything linked into it.
 #define CURRENT_UDF_ABI_VERSION_MAJOR 2
-#define CURRENT_UDF_ABI_VERSION_MINOR 48
+#define CURRENT_UDF_ABI_VERSION_MINOR 49
 #define CURRENT_UDF_ABI_VERSION_PATCH 0
 
 // The ABI every deployed host provides, and the only one a shared udf may rely on.
 #define STABLE_UDF_ABI_VERSION_MAJOR 2
-#define STABLE_UDF_ABI_VERSION_MINOR 47
+#define STABLE_UDF_ABI_VERSION_MINOR 48
 #define STABLE_UDF_ABI_VERSION_PATCH 0
 
 #ifdef USE_CURRENT_UDF_ABI_VERSION

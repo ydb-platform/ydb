@@ -28,6 +28,7 @@
 
 #include "access/commit_ts.h"
 #include "access/gin.h"
+#include "access/htup_details.h"
 #include "access/toast_compression.h"
 #include "access/twophase.h"
 #include "access/xlog_internal.h"
@@ -62,6 +63,7 @@
 #include "postmaster/startup.h"
 #include "postmaster/syslogger.h"
 #include "postmaster/walwriter.h"
+#include "replication/logical.h"
 #include "replication/logicallauncher.h"
 #include "replication/slot.h"
 #include "replication/syncrep.h"
@@ -292,6 +294,13 @@ static const const struct config_enum_entry backslash_quote_options[] = {
 	{"no", BACKSLASH_QUOTE_OFF, true},
 	{"1", BACKSLASH_QUOTE_ON, true},
 	{"0", BACKSLASH_QUOTE_OFF, true},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry composite_type_mismatch_options[] = {
+	{"error", COMPOSITE_TYPE_MISMATCH_ERROR, false},
+	{"warn", COMPOSITE_TYPE_MISMATCH_WARN, false},
+	{"disabled", COMPOSITE_TYPE_MISMATCH_DISABLED, false},
 	{NULL, 0, false}
 };
 

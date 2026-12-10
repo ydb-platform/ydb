@@ -3676,7 +3676,9 @@ Y_UNIT_TEST(NoBulkUpsertOfRowIdForFulltextTable) {
 }
 
 TTtlNotAllowedIndexTestConfig MakeFulltextTtlNotAllowedConfig(TKikimrRunner& kikimr, bool isRelevance) {
-    const bool compact = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.GetEnableCompactFulltextIndex();
+    const auto& featureFlags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
+    const bool compact = featureFlags.GetEnableCompactFulltextIndex();
+    const bool ttlAllowed = compact && featureFlags.GetEnableFulltextIndexTtl();
     const char* indexType = isRelevance ? "relevance" : "plain";
     const char* enumType = compact ? (isRelevance ? "EIndexTypeGlobalFulltextCompactRelevance" : "EIndexTypeGlobalFulltextCompact")
         : (isRelevance ? "EIndexTypeGlobalFulltextRelevance" : "EIndexTypeGlobalFulltextPlain");
@@ -3689,6 +3691,7 @@ TTtlNotAllowedIndexTestConfig MakeFulltextTtlNotAllowedConfig(TKikimrRunner& kik
                 GLOBAL USING fulltext_{} ON (Text) WITH (tokenizer=standard, use_filter_lowercase=true);
         )", indexType),
         .ExpectedError = std::format("Table with {} index doesn't support TTL", enumType),
+        .TtlAllowed = ttlAllowed,
     };
 }
 

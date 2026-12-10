@@ -97,6 +97,8 @@ struct Schema : NIceDb::Schema {
         struct BlobDepotId       : Column<109, NScheme::NTypeIds::Uint64> {}; // created blobdepot tablet id
         struct ErrorReason       : Column<110, NScheme::NTypeIds::Utf8>   {}; // creation error reason
         struct NeedAlter         : Column<111, NScheme::NTypeIds::Bool>   {}; // did the BlobDepotConfig change?
+        struct BackupDesiredRevision : Column<122, NScheme::NTypeIds::Uint64> {};
+        struct BackupAppliedRevision : Column<123, NScheme::NTypeIds::Uint64> {};
         struct Metrics           : Column<114, NScheme::NTypeIds::String> {}; // for virtual groups only
         struct BridgeGroupInfo   : Column<121, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TGroupInfo; }; // bridged group protobuf
 
@@ -104,7 +106,7 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<ID, Generation, ErasureSpecies, Owner, DesiredPDiskCategory, DesiredVDiskCategory,
               EncryptionMode, LifeCyclePhase, MainKeyId, EncryptedGroupKey, GroupKeyNonce, MainKeyVersion, Down,
               SeenOperational, DecommitStatus, GroupSizeInUnits, BridgePileId, VirtualGroupName, VirtualGroupState,
-              HiveId, Database, BlobDepotConfig, BlobDepotId, ErrorReason, NeedAlter, Metrics, BridgeGroupInfo, FailRealmStates>;
+              HiveId, Database, BlobDepotConfig, BlobDepotId, ErrorReason, NeedAlter, Metrics, BridgeGroupInfo, FailRealmStates, BackupDesiredRevision, BackupAppliedRevision>;
     };
 
     struct State : Table<1> {
@@ -353,6 +355,10 @@ struct Schema : NIceDb::Schema {
         struct VDiskHeapAllocatorNumLeadingDisks : Column<29, NScheme::NTypeIds::Uint32> {};
 
         struct PersistentBufferAllocationMode : Column<30, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
+        struct TargetInvariant : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TGroupState::ETargetInvariant; };
+
+        struct BackupPileName : Column<32, NScheme::NTypeIds::String> {};
+        struct VDiskFreshLogoBlobBTreeNumLeadingDisks : Column<33, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -360,7 +366,8 @@ struct Schema : NIceDb::Schema {
             DomainLevelBegin, DomainLevelEnd, NumFailRealms, NumFailDomainsPerFailRealm, NumVDisksPerFailDomain,
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
-            DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode>;
+            DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
+            TargetInvariant, BackupPileName, VDiskFreshLogoBlobBTreeNumLeadingDisks>;
     };
 
     struct BoxStoragePoolUser : Table<121> {
@@ -488,10 +495,11 @@ struct Schema : NIceDb::Schema {
         struct FirstErrorTimestamp : Column<5, NScheme::NTypeIds::Uint64> { using Type = TInstant; };
         struct ErrorCount : Column<6, NScheme::NTypeIds::Uint32> {};
         struct EstimatedBytesToCopy : Column<7, NScheme::NTypeIds::Uint64> {};
+        struct EstimateRound : Column<8, NScheme::NTypeIds::Uint64> {}; // BecameUnsyncedGeneration of the scan
 
         using TKey = TableKey<TargetGroupId>;
         using TColumns = TableColumns<TargetGroupId, Stage, LastError, LastErrorTimestamp, FirstErrorTimestamp,
-            ErrorCount, EstimatedBytesToCopy>;
+            ErrorCount, EstimatedBytesToCopy, EstimateRound>;
     };
 
     struct DirectBlockGroupTabletState : Table<133> {
@@ -533,6 +541,7 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<BoxId, StoragePoolId, Filter>;
     };
 
+    // Table 137 was used for retired BlobDepot S3 namespaces.
 
     using TTables = SchemaTables<
         Node,

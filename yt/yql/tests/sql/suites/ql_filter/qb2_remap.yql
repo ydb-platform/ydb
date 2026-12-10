@@ -1,0 +1,7 @@
+/* ytfile can not run QB2 premappers */
+
+PRAGMA yt.UseQLFilter;
+
+SELECT x
+FROM plato.Input
+WHERE x = "W";

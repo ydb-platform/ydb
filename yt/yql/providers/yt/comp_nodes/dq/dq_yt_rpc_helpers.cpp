@@ -2,6 +2,7 @@
 
 #include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_convert_helpers.h>
 
+#include <util/string/cast.h>
 #include <util/system/env.h>
 
 namespace NYql::NDqs {
@@ -20,6 +21,12 @@ struct TLocalJobProxySettings {
 };
 
 TMaybe<TLocalJobProxySettings> ReadLocalJobProxySettingsFromEnv() {
+    // A socket can also be provided for the writer. With no explicit read flag,
+    // retain the legacy socket/address-based selection for existing callers.
+    const auto useLocalReads = GetEnv("YQL_YT_USE_LOCAL_JOB_PROXY_FOR_TABLE_READS");
+    if (!useLocalReads.empty() && !FromString<bool>(useLocalReads)) {
+        return Nothing();
+    }
     auto proxyAddress = GetEnv("YQL_YT_JOB_PROXY_ADDRESS");
     auto socketPath = GetEnv("YT_JOB_PROXY_SOCKET_PATH");
     if (proxyAddress.empty() || socketPath.empty()) {
@@ -43,21 +50,13 @@ void TSettingsHolder::ReportReadStats(NKikimr::NMiniKQL::IStatsRegistry* stats) 
     MKQL_ADD_STAT(stats, UseLocalJobProxy_ ? LocalJobProxyPayloadBlocks : ClusterProxyPayloadBlocks, blocks);
 }
 
-NYT::NYPath::TRichYPath ConvertYPathFromOld(const NYT::TRichYPath& richYPath) {
-    TStringStream ss;
-    NYT::PathToNode(richYPath).Save(&ss);
-    NYT::NYPath::TRichYPath path;
-    NYT::NYPath::Deserialize(path, NYT::NYTree::ConvertToNode(NYT::NYson::TYsonString(ss.Str())));
-    return path;
-}
-
-std::unique_ptr<TSettingsHolder> CreateInputStreams(bool isArrow, const TString& token, const TString& clusterName, const ui64 timeout, bool unordered, const TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>& tables, NYT::TNode samplingSpec) {
+std::unique_ptr<TSettingsHolder> CreateInputStreams(bool isArrow, const TString& token, const TString& clusterUrl, const ui64 timeout, bool unordered, const TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>& tables, NYT::TNode samplingSpec) {
     auto connectionConfig = NYT::New<NYT::NApi::NRpcProxy::TConnectionConfig>();
-    connectionConfig->ClusterUrl = clusterName;
+    connectionConfig->ClusterUrl = clusterUrl;
     connectionConfig->EnableRetries = true;
     connectionConfig->DefaultPingPeriod = TDuration::MilliSeconds(5000);
     const auto localJobProxySettings = ReadLocalJobProxySettingsFromEnv();
-    if (localJobProxySettings && clusterName == localJobProxySettings->ProxyAddress) {
+    if (localJobProxySettings && clusterUrl == localJobProxySettings->ProxyAddress) {
         connectionConfig->ProxyUnixDomainSocket = localJobProxySettings->SocketPath;
         connectionConfig->EnableProxyDiscovery = false;
     }

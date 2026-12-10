@@ -105,6 +105,11 @@ message TEvGetResponse {
     optional TIndexBuild IndexBuild = 3;
 }
 
+message TEvCheckHnswBuildGate {
+    optional uint64 IndexBuildId = 1;
+    optional uint64 TableLocalId = 2;
+}
+
 message TEvCancelRequest {
     optional uint64 TxId = 1;
     optional string DatabaseName = 2;

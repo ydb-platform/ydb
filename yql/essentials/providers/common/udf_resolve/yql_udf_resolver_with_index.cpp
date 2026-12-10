@@ -82,7 +82,8 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports, const TVector<TFunction*>& functions,
-                      TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const override {
+                      TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage,
+                      const NUdf::ISecureParamsProvider* secureParamsProvider) const override {
         with_lock (Lock_) {
             bool hasErrors = false;
             THashSet<TString> requiredModules;
@@ -109,7 +110,7 @@ public:
 
             fallbackImports.insert(fallbackImports.end(), additionalImports.begin(), additionalImports.end());
 
-            return Fallback_->LoadMetadata(fallbackImports, fallbackFunctions, ctx, logLevel, storage) && !hasErrors;
+            return Fallback_->LoadMetadata(fallbackImports, fallbackFunctions, ctx, logLevel, storage, secureParamsProvider) && !hasErrors;
         }
     }
 

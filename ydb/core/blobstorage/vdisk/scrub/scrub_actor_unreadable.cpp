@@ -189,8 +189,7 @@ namespace NKikimr {
             ++it;
 
             bool keepData = false;
-            if (iter.Seek(id); iter.Valid() && iter.GetCurKey().LogoBlobID() == id) {
-                iter.PutToMerger(&merger);
+            if (iter.PutExactToMerger(id, &merger)) {
                 merger.Finish();
                 keepData = barriers.Keep(id, merger.GetMemRec(), {}, snap.HullCtx->AllowKeepFlags,
                     true /*allowGarbageCollection*/).KeepData;

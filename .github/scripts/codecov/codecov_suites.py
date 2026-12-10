@@ -6,8 +6,12 @@ from __future__ import annotations
 import json
 import sys
 
-# Product-only exclude (same idea as SDK --coverage-exclude-regexp).
-COVERAGE_EXCLUDE_REGEXP = r"/(ut|tests)/|_(ut|it)\.(c|cc|cpp|cxx|h|hh|hpp|hxx)"
+EXPERIMENTAL_CLI = "ydb/apps/ydb/experimental"
+# Match both checkout-relative and absolute LLVM source paths.
+COVERAGE_EXCLUDE_REGEXP = (
+    r"/(ut|tests)/|_(ut|it)\.(c|cc|cpp|cxx|h|hh|hpp|hxx)"
+    rf"|(^|/){EXPERIMENTAL_CLI}(/|$)"
+)
 
 # Infra changes validate the pipeline for every suite.
 SHARED_PATH_PREFIXES = [
@@ -16,8 +20,8 @@ SHARED_PATH_PREFIXES = [
     ".github/scripts/codecov/",
 ]
 
-# Unit tests validate coverage helpers but do not change the runtime pipeline.
-CHECK_ONLY_PATH_PREFIXES = [".github/scripts/codecov/tests/"]
+# Helper tests have their own workflow. The experimental CLI is a separate application.
+SKIP_PATH_PREFIXES = [".github/scripts/codecov/tests/", EXPERIMENTAL_CLI + "/"]
 
 SHARED_PATHS = {
     ".github/workflows/cpp_codecov.yml",
@@ -34,7 +38,7 @@ SUITES: dict[str, dict] = {
     },
     "cli": {
         "flag": "cli",
-        "regexp": r"^(?:ydb/apps/ydb|ydb/public/lib/ydb_cli)(?:/|$)",
+        "regexp": rf"^(?!{EXPERIMENTAL_CLI}(?:/|$))(?:ydb/apps/ydb|ydb/public/lib/ydb_cli)(?:/|$)",
         "targets": [
             "ydb/apps/ydb",
             "ydb/public/lib/ydb_cli",
@@ -71,7 +75,7 @@ def suites_from_paths(changed_files: list[str]) -> list[str]:
     found: set[str] = set()
     for path in changed_files:
         norm = _normalize_repo_path(path)
-        if _matches_prefix(norm, CHECK_ONLY_PATH_PREFIXES):
+        if _matches_prefix(norm, SKIP_PATH_PREFIXES):
             continue
         if norm in SHARED_PATHS or _matches_prefix(norm, SHARED_PATH_PREFIXES):
             found.update(SUITES.keys())

@@ -2,8 +2,6 @@
 
 #include "dsproxy_strategy_base.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -164,7 +162,7 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
+        const auto checker = info.GetQuorumChecker().TryPrepareBlobQuorum(state.Id.Hash());
         if (!checker || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }

@@ -1,7 +1,5 @@
 #include "dsproxy.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 namespace NKikimr {
 
 class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor {
@@ -452,7 +450,7 @@ public:
 
         bool hasQuorum;
         if (isMirror3dc) {
-            hasQuorum = TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, ~disksWithData);
+            hasQuorum = Info->GetQuorumChecker().CheckStartupFailModelForGroup(~disksWithData);
         } else {
             hasQuorum = Info->GetQuorumChecker().CheckQuorumForGroup(disksWithData);
         }

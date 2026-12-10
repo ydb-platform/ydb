@@ -373,7 +373,7 @@ bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage
 
 NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
         const TBlobStorageGroupInfo::TGroupVDisks& failed) {
-    auto& checker = *topology->QuorumChecker;
+    const auto& checker = topology->GetQuorumChecker();
     if (!failed.GetNumSetItems()) { // all disks of group are operational
         return NKikimrBlobStorage::TGroupStatus::FULL;
     } else if (!checker.CheckFailModelForGroup(failed)) { // fail model exceeded

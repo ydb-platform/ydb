@@ -3,8 +3,6 @@
 #include "dsproxy_blackboard.h"
 #include "dsproxy_strategy_put_mirror3dc.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -45,7 +43,7 @@ class TMirror3dcGetStrategy : public IStrategy {
     }
 
     EStrategyOutcome ProcessRead(TBlobState* state, TBlackboard* blackboard,
-            TGroupDiskRequests* groupDiskRequests, const TMirror3dcWriteQuorumChecker& checker,
+            TGroupDiskRequests* groupDiskRequests, const TBlobStorageGroupInfo::TBlobQuorum& checker,
             const TReadState& readState, const TAccelerationParams& accelerationParams) const {
         if (blackboard->AccelerationMode == TBlackboard::AccelerationModeSkipNSlowest) {
             blackboard->MarkSlowDisks(*state, false, accelerationParams);
@@ -89,7 +87,7 @@ class TMirror3dcGetStrategy : public IStrategy {
 
     EStrategyOutcome ProcessRestore(TLogContext* logCtx, TBlobState* state, const TBlobStorageGroupInfo& info,
             TBlackboard* blackboard, TGroupDiskRequests* groupDiskRequests,
-            const TMirror3dcWriteQuorumChecker& checker, const TReadState& readState,
+            const TBlobStorageGroupInfo::TBlobQuorum& checker, const TReadState& readState,
             const TAccelerationParams& accelerationParams) const {
         // On the first call, read all parts from Included and Leaving realms in parallel.
         // Requested prevents duplicate reads on subsequent calls.
@@ -157,7 +155,7 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
+        const auto checker = info.GetQuorumChecker().TryPrepareBlobQuorum(state.Id.Hash());
         if (!checker || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }

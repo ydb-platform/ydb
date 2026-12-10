@@ -3,7 +3,6 @@
 #include "defs.h"
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 
 namespace NKikimr {
 
@@ -102,7 +101,7 @@ namespace NKikimr {
         TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,
                 const TBlobStorageGroupInfo::TGroupVDisks* failedGroupDisks = nullptr) const {
             const bool mirror3dc = info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-            const auto checker = mirror3dc ? TMirror3dcWriteQuorumChecker::TryCreate(*info, FullId.Hash())
+            const auto checker = mirror3dc ? info->GetQuorumChecker().TryPrepareBlobQuorum(FullId.Hash())
                 : std::nullopt;
             auto faultyDisks = FaultyDisks;
             if (mirror3dc && failedGroupDisks) {

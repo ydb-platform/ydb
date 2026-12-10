@@ -7,6 +7,8 @@
 #include <util/digest/city.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
+
 namespace NKikimr::NInMemoryMetricsMonitoring {
 namespace {
 using namespace NActors;
@@ -59,23 +61,49 @@ private:
         page.Values.push_back(value);
     }
 
-    void OnCounter(const TString& name, const TString& value, const TCounterForPtr* counter) override {
+    TString ServiceMetric() const {
+        for (const auto& label : Labels) {
+            if (label.Name == "counters" && !label.Value.empty()) {
+                return TStringBuilder() << DynamicCountersPrefix << label.Value;
+            }
+        }
+        return {};
+    }
+
+    void PushSensor(const TString& name, const TString& value) {
+        if (name != "sensor" && std::none_of(Labels.begin(), Labels.end(),
+                [](const auto& label) { return label.Name == "sensor"; })) {
+            Labels.push_back({"sensor", value});
+        }
         Labels.push_back({name, value});
+    }
+
+    void OnCounter(const TString& name, const TString& value, const TCounterForPtr* counter) override {
+        TString fieldName = ServiceMetric();
+        if (fieldName.empty()) {
+            return;
+        }
+        const auto depth = Labels.size();
+        PushSensor(name, value);
         const auto id = HashLabel(GroupIds.back(), name, value);
-        TString fieldName = TStringBuilder() << DynamicCountersPrefix << value;
         if (counter->ForDerivative()) {
             Add(std::move(fieldName), id, EGroupValueType::Unsigned, ui64(counter->Val()));
         } else {
             Add(std::move(fieldName), id, EGroupValueType::Signed, i64(counter->Val()));
         }
-        Labels.pop_back();
+        Labels.resize(depth);
     }
 
     void OnHistogram(const TString& name, const TString& value, IHistogramSnapshotPtr snapshot, bool derivative) override {
-        Labels.push_back({name, value});
-        const auto histogram = HashLabel(GroupIds.back(), name, value);
-        const TString field = TStringBuilder() << DynamicCountersPrefix
-            << (derivative ? "histogram_rate." : "histogram.") << value;
+        const TString field = ServiceMetric();
+        if (field.empty()) {
+            return;
+        }
+        const auto depth = Labels.size();
+        PushSensor(name, value);
+        Labels.push_back({"histogram_type", derivative ? "rate" : "gauge"});
+        const auto histogram = HashLabel(HashLabel(GroupIds.back(), name, value),
+            Labels.back().Name, Labels.back().Value);
         for (ui32 i = 0; i < snapshot->Count(); ++i) {
             const double bound = snapshot->UpperBound(i);
             const TString upper = bound == Max<double>() ? TString("+Inf") : ToString(bound);
@@ -83,7 +111,7 @@ private:
             Add(field, HashLabel(histogram, field, upper), EGroupValueType::Unsigned, snapshot->Value(i));
             Labels.pop_back();
         }
-        Labels.pop_back();
+        Labels.resize(depth);
     }
 };
 

@@ -222,7 +222,7 @@ TString RenderPage() {
 </div>
 <script type='module'>
 import {createMetricChart,createMetricChartCursorGroup,seriesStats,defaultChartSettings,formatMetricValue,formatSeriesName} from '../static/metric-chart/chart.js';
-import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metric-chart/client.js';
+import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '../static/metric-chart/client.js';
 (() => {
  const $=id=>document.getElementById('imm-'+id);
  $('root').closest('.container')?.classList.add('imm-page');
@@ -313,7 +313,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   for(const row of $('conditions').children){for(const input of row.querySelectorAll('input'))fit(input,input.value||input.placeholder,6,180);const op=row.querySelector('select');fit(op,op.value,6,50);}
  }
  function updateDraft(){fitDraft();if(!textMode)$('expression').value=formatQuery(draftQuery());$('query-preview').textContent=$('expression').value;highlightQuery();}
- function labelSuggestions(label){return [...new Set(lines.flatMap(l=>l.fields.filter(f=>f.name===$('field').value).flatMap(f=>[...common,...l.labels,...f.labels].filter(v=>label===null||v.name===label).map(v=>label===null?v.name:v.value))))].sort();}
+ function labelSuggestions(label){const matchesMetric=metricMatcher($('field').value,lines);return [...new Set(lines.flatMap(l=>l.fields.filter(matchesMetric).flatMap(f=>[...common,...l.labels,...f.labels].filter(v=>label===null||v.name===label).map(v=>label===null?v.name:v.value))))].sort();}
  function addCondition(filter={label:'',op:'==',value:''}){
   if($('conditions').children.length>=12){$('query-error').textContent='At most 12 label filters are allowed.';return;}
   const row=document.createElement('div');row.className='imm-condition';

@@ -1743,7 +1743,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         commitPair(1);
         ui64 schemaTxId = 1006;
-        NKikimr::NPQ::NTest::SplitPartition(setup, schemaTxId, parentId, boundary);
+        NKikimr::NPQ::NTest::SplitPartition(setup, schemaTxId, parentId, TString(boundary));
         // Let the live producer discover the split before opening the next transaction.
         writePair(3, nullptr);
         commitPair(5);

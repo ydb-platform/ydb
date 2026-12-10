@@ -199,13 +199,13 @@ The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc
 | `Interval` | Integer | Duration in microseconds. The full range is exactly representable in binary64. |
 | `Interval64` | Decimal string | Parse the duration in microseconds as a signed 64-bit integer. |
 | `Float`, `Double` | Shortest round-trip decimal for the column width, `"nan"`, `"inf"` or `"-inf"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
-| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. |
+| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale. A binary import may store a coefficient wider than the declared precision. The replication reader accepts up to 35 digits. |
 | `DyNumber` | Decimal string, e.g. `"0.10e1"` | Canonical zero is `"0"`. Other encodings retain the sign, every pair of significand digits and the exponent, including redundant zeros in imported keys. |
 | `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | JSON-formatted string | Parsing in YDB preserves duplicate members and signed zeros. Legacy binary documents with numeric NaNs or infinities produce the inner strings `"nan"`, `"inf"`, `"-inf"`, indistinguishable from ordinary document strings. Binary layout and unused index entries can change. |
+| `JsonDocument` | JSON-formatted string | Parsing in YDB preserves duplicate members and signed zeros. To retain duplicates in another parser, read object members as a sequence of pairs. Legacy binary documents with numeric NaNs or infinities produce the inner strings `"nan"`, `"inf"`, `"-inf"`, indistinguishable from ordinary document strings. Binary layout and unused index entries can change. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
 
 The format is unavailable on tables with PostgreSQL columns. Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.

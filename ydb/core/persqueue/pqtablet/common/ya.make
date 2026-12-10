@@ -11,7 +11,6 @@ PEERDIR(
     ydb/core/base
     ydb/core/persqueue/common
     ydb/library/logger
-    ydb/public/sdk/cpp/src/client/persqueue_public
 )
 
 END()

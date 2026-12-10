@@ -400,17 +400,18 @@ namespace NKikimr {
                     return;
                 }
 
+                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
+                if (layoutRepairRequested && groupInfo->VDisksInGroup.empty()) {
+                    throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
+                }
+
                 auto reassignment = PrepareGroupReassignment(*groupInfo);
                 if (!reassignment.ReplacedSlots.empty()) {
                     CheckBridgedPartReassignment(*groupInfo, reassignment); // before looking for the place for it
                 }
-                const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested) {
                     if (groupInfo->Topology->QuorumChecker->OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
-                    }
-                    if (groupInfo->VDisksInGroup.empty()) {
-                        throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
                     }
                 }
 

@@ -1229,6 +1229,11 @@ message TSerializedRowToLoad {
 }
 
 message TEvUploadRowsRequest {
+    message TFillIfUnset {
+        optional uint64 BuildIndexId = 1;
+        optional uint32 ColumnId = 2;
+    }
+
     optional uint64 TableId = 1;
     optional TSerializedRowColumnsScheme RowScheme = 2;
     repeated TSerializedRowToLoad Rows = 3;
@@ -1239,6 +1244,9 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    // Column-build backfill: atomically fill an existing row only when the
+    // requested column has never been set. Explicit NULL is a set value.
+    optional TFillIfUnset FillIfUnset = 12;
 }
 
 message TEvUploadRowsResponse {

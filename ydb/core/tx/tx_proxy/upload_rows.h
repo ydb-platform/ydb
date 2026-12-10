@@ -19,6 +19,11 @@ enum class EUploadRowsMode {
     UpsertIfExists,
 };
 
+struct TColumnBuildTarget {
+    ui64 BuildId;
+    ui32 ColumnId;
+};
+
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;
 using TUploadRows = TVector<std::pair<TSerializedCellVec, TString>>;
 
@@ -33,5 +38,16 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  bool disableChangeCollection = false,
                                  ui64 cookie = 0,
                                  TBackoff backoff = TBackoff(0));
+
+// Fill one building column only where its value is still unset. This mode
+// updates existing rows and suppresses change collection as one operation.
+IActor* CreateUploadColumnBuild(const TActorId& sender,
+                               const TString& database,
+                               const TString& table,
+                               std::shared_ptr<const TUploadTypes> types,
+                               std::shared_ptr<const TUploadRows> rows,
+                               TColumnBuildTarget target,
+                               ui64 cookie = 0,
+                               TBackoff backoff = TBackoff(0));
 } // namespace NTxProxy
 } // namespace NKikimr

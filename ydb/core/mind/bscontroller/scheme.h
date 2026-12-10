@@ -358,6 +358,8 @@ struct Schema : NIceDb::Schema {
         struct TargetInvariant : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TGroupState::ETargetInvariant; };
 
         struct BackupPileName : Column<32, NScheme::NTypeIds::String> {};
+        struct VDiskFreshLogoBlobBTreeNumLeadingDisks : Column<33, NScheme::NTypeIds::Uint32> {};
+        struct MinHugeBlobSizeInBytes : Column<34, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -366,7 +368,7 @@ struct Schema : NIceDb::Schema {
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
             DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
-            TargetInvariant, BackupPileName>;
+            TargetInvariant, BackupPileName, VDiskFreshLogoBlobBTreeNumLeadingDisks, MinHugeBlobSizeInBytes>;
     };
 
     struct BoxStoragePoolUser : Table<121> {

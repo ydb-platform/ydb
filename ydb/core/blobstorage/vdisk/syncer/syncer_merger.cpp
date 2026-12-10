@@ -3,7 +3,7 @@
 #include "blobstorage_syncer_localwriter.h"
 #include "blobstorage_syncer_data.h"
 
-#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_generic_it.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_heap_it.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullwriteindexsst.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_appendix.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
@@ -17,142 +17,35 @@ template <class TKey, class TMemRec>
 struct TMergeBuffer {
     using TRecords = TFreshAppendix<TKey, TMemRec>::TVec;
 
-    const TVDiskID VDiskId;
-    std::queue<TRecords> Queue;
+    std::optional<TRecords> Batch;
+    size_t Source = 0;
     bool Finished = false;
 
-    explicit TMergeBuffer(const TVDiskID& vdiskId)
-        : VDiskId(vdiskId)
-    {}
-
-    bool Empty() const {
-        return Queue.empty() && Finished;
-    }
+    bool NeedsData() const { return !Batch && !Finished; }
 };
 
 template <class TKey, class TMemRec>
-class TMergeBufferIterator {
-public:
-    using TContType = TMergeBuffer<TKey, TMemRec>;
+struct TMergeBufferIterator {
+    TMergeBuffer<TKey, TMemRec>& Buffer;
+    size_t& WaitingForData;
+    size_t Position = 0;
 
-    TContType* Buffer;
-    size_t RecordIndex = 0;
+    bool Valid() const { return Buffer.Batch.has_value(); }
 
-public:
-    TMergeBufferIterator(const THullCtxPtr& /*hullCtx*/, TContType* buffer)
-        : Buffer(buffer)
-    {}
+    TKey GetCurKey() const { return (*Buffer.Batch)[Position].GetKey(); }
 
-    bool Exhausted() const {
-        return Buffer->Queue.empty();
-    }
-
-    bool Valid() const {
-        return !Exhausted() || !Buffer->Finished;
-    }
-
-    template <class TRecordMerger>
-    void PutToMerger(TRecordMerger* merger) {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        auto& record = Buffer->Queue.front()[RecordIndex];
+    template <bool Forward, class TRecordMerger>
+    void PutToMergerAndAdvance(TRecordMerger* merger) {
+        static_assert(Forward);
+        const auto& record = (*Buffer.Batch)[Position];
         merger->AddFromSegment(record.GetMemRec(), nullptr, record.GetKey(), 0, nullptr);
-    }
-
-    TKey GetCurKey() const {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        return Buffer->Queue.front()[RecordIndex].GetKey();
-    }
-
-    void Next() {
-        Y_ABORT_UNLESS(Valid() && !Exhausted());
-        ++RecordIndex;
-        if (RecordIndex >= Buffer->Queue.front().size()) {
-            Buffer->Queue.pop();
-            RecordIndex = 0;
-        }
-    }
-
-    TVDiskID GetVDiskId() const {
-        return Buffer->VDiskId;
-    }
-};
-
-template <class TKey, class TMemRec>
-class TMergeIterator : public TGenericNWayForwardIterator<TKey, TMergeBufferIterator<TKey, TMemRec>> {
-    using TBase = TGenericNWayForwardIterator<TKey, TMergeBufferIterator<TKey, TMemRec>>;
-    using TIterContType = TBase::TIterContType;
-    using TIterPtr = TBase::TIterPtr;
-    using TBase::PQueue;
-    using TBase::Iters;
-
-    std::unordered_map<TVDiskID, TIterContType*> Buffers;
-    std::unordered_map<TVDiskID, TIterPtr> ExhaustedIterators;
-
-public:
-    TMergeIterator(const THullCtxPtr& hullCtx, const TVector<TIterContType*>& elements)
-        : TBase(hullCtx, elements)
-    {
-        for (const auto& element : elements) {
-            Buffers[element->VDiskId] = element;
-        }
-        for (const auto& it : Iters) {
-            ExhaustedIterators.emplace(it->GetVDiskId(), it);
-        }
-    }
-
-    void Next() {
-        TIterPtr it = PQueue.top();
-        PQueue.pop();
-        Y_ABORT_UNLESS(it->Valid());
-        TKey curKey = it->GetCurKey();
-        it->Next();
-        if (it->Valid()) {
-            if (it->Exhausted()) {
-                ExhaustedIterators.emplace(it->GetVDiskId(), it);
-            } else {
-                PQueue.push(it);
+        if (++Position == Buffer.Batch->size()) {
+            Buffer.Batch.reset();
+            Position = 0;
+            if (!Buffer.Finished) {
+                ++WaitingForData;
             }
         }
-
-        while (!PQueue.empty() && curKey == ((it = PQueue.top())->GetCurKey())) {
-            PQueue.pop();
-            it->Next();
-            if (it->Valid()) {
-                if (it->Exhausted()) {
-                    ExhaustedIterators.emplace(it->GetVDiskId(), it);
-                } else {
-                    PQueue.push(it);
-                }
-            }
-        }
-    }
-
-    bool HasExhausted() const {
-        return !ExhaustedIterators.empty();
-    }
-
-    void IterateExhausted(const std::function<void(const TVDiskID& vDiskId)>& callback) {
-        for (const auto& [vDiskId, _] : ExhaustedIterators) {
-            callback(vDiskId);
-        }
-    }
-
-    void PushData(
-            const TVDiskID& vDiskId,
-            TMergeBuffer<TKey, TMemRec>::TRecords&& data)
-    {
-        Y_ABORT_UNLESS(Buffers.contains(vDiskId));
-        Buffers[vDiskId]->Queue.push(std::move(data));
-
-        Y_ABORT_UNLESS(ExhaustedIterators.contains(vDiskId));
-        PQueue.push(ExhaustedIterators[vDiskId]);
-        ExhaustedIterators.erase(vDiskId);
-    }
-
-    void EndOfStream(const TVDiskID& vDiskId) {
-        Y_ABORT_UNLESS(Buffers.contains(vDiskId));
-        Buffers[vDiskId]->Finished = true;
-        ExhaustedIterators.erase(vDiskId);
     }
 };
 
@@ -165,11 +58,9 @@ class TIndexMerger {
     TIndexRecordMerger<TKey, TMemRec> RecordMerger;
     TIndexSstWriter<TKey, TMemRec> SstWriter;
 
-    std::vector<std::shared_ptr<TMergeBuffer<TKey, TMemRec>>> Buffers;
-
-    using TIterator = TMergeIterator<TKey, TMemRec>;
-    std::unique_ptr<TIterator> Iterator;
-
+    std::unordered_map<TVDiskID, TMergeBuffer<TKey, TMemRec>> Buffers;
+    size_t WaitingForData;
+    THeapIterator<TKey, true, TMergeBufferIterator<TKey, TMemRec>> Iterator;
     bool Finished = false;
 
 public:
@@ -189,26 +80,31 @@ public:
         : VCtx(vCtx)
         , RecordMerger(VCtx->Top->GType)
         , SstWriter(vCtx, pDiskCtx, levelIndex, msgQueue)
+        , WaitingForData(syncStates.size())
     {
-        TVector<TMergeBuffer<TKey, TMemRec>*> buffers;
-        buffers.reserve(syncStates.size());
         for (const auto& [vDiskId, _] : syncStates) {
-            auto buffer = std::make_shared<TMergeBuffer<TKey, TMemRec>>(vDiskId);
-            Buffers.push_back(buffer);
-            buffers.push_back(buffer.get());
+            auto& buffer = Buffers[vDiskId];
+            buffer.Source = Iterator.Add(TMergeBufferIterator<TKey, TMemRec>{buffer, WaitingForData});
         }
-        Iterator = std::make_unique<TIterator>(nullptr /*hullCtx*/, buffers);
     }
 
-    void PushData(
-            const TVDiskID& vDiskId,
-            TMergeBuffer<TKey, TMemRec>::TRecords&& records)
-    {
-        Iterator->PushData(vDiskId, std::move(records));
+    TIndexMerger(const TIndexMerger&) = delete;
+    TIndexMerger& operator=(const TIndexMerger&) = delete;
+
+    void PushData(const TVDiskID& vDiskId, TMergeBuffer<TKey, TMemRec>::TRecords&& records) {
+        auto& buffer = Buffers.at(vDiskId);
+        Y_ABORT_UNLESS(buffer.NeedsData() && !records.empty());
+        buffer.Batch.emplace(std::move(records));
+        --WaitingForData;
+        Iterator.ActivateSource(buffer.Source);
     }
 
     void EndOfStream(const TVDiskID& vDiskId) {
-        Iterator->EndOfStream(vDiskId);
+        auto& buffer = Buffers.at(vDiskId);
+        if (buffer.NeedsData()) {
+            --WaitingForData;
+        }
+        buffer.Finished = true;
     }
 
     bool IsFinished() const {
@@ -219,21 +115,21 @@ public:
         if (Finished) {
             return EState::Finished;
         }
-        if (Iterator->HasExhausted()) {
+        if (WaitingForData) {
             return EState::WaitData;
         }
-        while (Iterator->Valid()) {
+        while (Iterator.Valid()) {
             RecordMerger.Clear();
-            Iterator->PutToMerger(&RecordMerger);
+            const TKey key = Iterator.GetCurKey();
+            Iterator.PutToMergerAndAdvance(&RecordMerger);
             RecordMerger.Finish();
 
-            bool pushed = SstWriter.PushRecord(Iterator->GetCurKey(), RecordMerger.GetMemRec());
-            Iterator->Next();
+            bool pushed = SstWriter.PushRecord(key, RecordMerger.GetMemRec());
 
             if (!pushed) {
                 return EState::WaitChunkReserve;
             }
-            if (Iterator->HasExhausted()) {
+            if (WaitingForData) {
                 return EState::WaitData;
             }
         }
@@ -243,7 +139,11 @@ public:
     }
 
     void IterateExhausted(const std::function<void(const TVDiskID& vDiskId)>& callback) {
-        Iterator->IterateExhausted(callback);
+        for (const auto& [vDiskId, buffer] : Buffers) {
+            if (buffer.NeedsData()) {
+                callback(vDiskId);
+            }
+        }
     }
 
     void OnChunkReserved(ui32 chunkIdx) {

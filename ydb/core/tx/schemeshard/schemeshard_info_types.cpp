@@ -1533,7 +1533,7 @@ bool TPartitionConfigMerger::ApplyChanges(
     NKikimrSchemeOp::TPartitionConfig &result,
     const NKikimrSchemeOp::TPartitionConfig &src, const NKikimrSchemeOp::TPartitionConfig &changes,
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-    const TAppData *appData, const bool isServerlessDomain, TString &errDescr)
+    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool restoringSnapshot)
 {
     for (const auto& family : changes.GetColumnFamilies()) {
         if ((family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD
@@ -1722,7 +1722,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutablePipelineConfig()->CopyFrom(changes.GetPipelineConfig());
     }
 
-    if (changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
+    // A snapshot can include prefixes added after the full-key filter was disabled.
+    if (!restoringSnapshot && changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
         changes.ByKeyFilterPrefixesSize() > 0) {
         errDescr = "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation";
         return false;

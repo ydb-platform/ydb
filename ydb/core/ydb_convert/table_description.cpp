@@ -3676,6 +3676,59 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     return true;
 }
 
+bool RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TModifyScheme& out,
+        const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    const auto& key = in.primary_key();
+    TMap<ui32, double> prefixes;
+    for (const auto& index : in.indexes()) {
+        if (!index.has_local_bloom_filter_index()) {
+            continue;
+        }
+        const auto& columns = index.index_columns();
+        if (index.name().empty()) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Index must have a name";
+            return false;
+        }
+        if (!index.data_columns().empty() || columns.empty() || columns.size() > key.size()
+                || !std::equal(columns.begin(), columns.end(), key.begin())) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "A row bloom filter must cover a non-empty primary key prefix and have no data columns";
+            return false;
+        }
+        const auto& bloom = index.local_bloom_filter_index();
+        const double fpp = bloom.has_false_positive_probability() ? bloom.false_positive_probability() : NTable::DefaultBloomFilterFpp;
+        if (!(fpp > 0.0 && fpp < 1.0)) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "false_positive_probability must be in range (0, 1)";
+            return false;
+        }
+        prefixes[columns.size()] = fpp;
+    }
+
+    auto* table = out.HasCreateIndexedTable()
+        ? out.MutableCreateIndexedTable()->MutableTableDescription() : out.MutableCreateTable();
+    auto& config = *table->MutablePartitionConfig();
+    // Describe already includes the source profile's effective full-key setting.
+    if (in.key_bloom_filter() == Ydb::FeatureFlag::STATUS_UNSPECIFIED && !in.has_profile()) {
+        config.ClearEnableFilterByKey();
+    }
+    config.ClearByKeyFilterPrefixes();
+    for (const auto& [length, fpp] : prefixes) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(fpp);
+    }
+    if (out.HasCreateIndexedTable()) {
+        auto& indexes = *out.MutableCreateIndexedTable()->MutableIndexDescription();
+        indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [](const auto& index) {
+            return index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
+        }), indexes.end());
+    }
+    return true;
+}
+
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
         const TString& sourceDatabase, const TString& targetDatabase)

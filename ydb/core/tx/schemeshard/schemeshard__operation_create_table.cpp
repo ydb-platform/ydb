@@ -650,10 +650,11 @@ public:
         const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
+        const bool restoringSnapshot = Transaction.GetInternal() && (schema.GetIsRestore() || schema.HasReplicationConfig());
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
         const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
-                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, restoringSnapshot)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

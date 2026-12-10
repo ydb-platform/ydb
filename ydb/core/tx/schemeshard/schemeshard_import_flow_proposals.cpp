@@ -262,6 +262,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
+        if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()
+            && !RestoreRowTableBloomFilterSettings(modifyScheme, *item.Table, status, error)) {
+            return nullptr;
+        }
+
         // Indexes whose materialized data in the backup does not fit the layout created in this
         // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
         // not created materialized here. Instead they are left out of the create request and built

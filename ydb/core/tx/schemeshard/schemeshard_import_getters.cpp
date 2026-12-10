@@ -1155,8 +1155,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 if (item.Table) {
                     IndexImplTablePrefixes.reserve(item.Table->indexes_size());
 
+                    const bool restoreBloomPrefixes = item.Table->store_type() != Ydb::Table::STORE_TYPE_COLUMN
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
                     for (const auto& index : item.Table->indexes()) {
-                        if (index.has_global_async_index()) {
+                        if (index.has_global_async_index() || (restoreBloomPrefixes && index.has_local_bloom_filter_index())) {
                             continue;
                         }
                         const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());

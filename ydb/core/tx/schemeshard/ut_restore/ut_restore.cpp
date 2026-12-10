@@ -9680,6 +9680,130 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         CompactFulltextImportKeepsEraseMarkers(true);
     }
 
+    // Cancelling mid-import must restore the temporary KeepEraseMarkers policy of the impl tables
+    // left in place, but must not finalize the replica destination: it has to stay IMPORTING.
+    Y_UNIT_TEST(CompactFulltextCancelRestoresEraseMarkersOnReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        CreateReplicaPlaceholder(runtime, env, 10, "Table");
+
+        auto a = GenerateTestData(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )", {{"a", 1}});
+        a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+        auto b = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}}), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        // Cancel after all data has been transferred and the finalizing ALTER has already been
+        // formed, but before it is applied: the policy has to be restored by the cancellation path
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              index_population_mode: INDEX_POPULATION_MODE_IMPORT
+              items {
+                source_prefix: "a"
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )", port));
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& implTable = implDesc.GetPathDescription().GetTable();
+        const auto& policy = implTable.GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
+        UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+        UNIT_ASSERT_VALUES_EQUAL(implTable.GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+
+        const auto tableDesc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+    }
+
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {
         ShouldSucceedOnIndexedTableImpl(Materialized, R"(
             columns {

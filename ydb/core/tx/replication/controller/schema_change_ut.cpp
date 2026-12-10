@@ -4794,6 +4794,39 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
     }
 
+    Y_UNIT_TEST(ShouldStopTableWorkersWhenIndexTargetFailsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> base;
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = worker;
+            } else {
+                base = worker;
+            }
+        }
+        UNIT_ASSERT(base && index);
+        AttachWorkers(env, info.ControllerId, {*base, *index});
+        DescribeReplication(env, info);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "index topic not found"));
+
+        // then
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "The base table worker was not stopped after its index target failed");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), *base);
+    }
+
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {
         for (const bool schemaChanges : {false, true}) {
             TFeatureFlags flags;

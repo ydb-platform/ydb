@@ -15,6 +15,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool HoldWorker = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
+    THashSet<ui64> TableTargetsToStop;
 
 public:
     explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
@@ -118,6 +119,18 @@ public:
             {"error", Error});
 
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
+        if (target->GetKind() == TReplication::ETargetKind::IndexTable
+            && replication->GetConfig().GetConsistencySettings().GetLevelCase()
+                != NKikimrReplication::TConsistencySettings::kGlobal)
+        {
+            if (const auto* table = replication->FindBaseTableTarget(*target)) {
+                for (const auto* sibling : replication->GetTargets()) {
+                    if (sibling == table || replication->FindBaseTableTarget(*sibling) == table) {
+                        TableTargetsToStop.insert(sibling->GetId());
+                    }
+                }
+            }
+        }
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
@@ -188,6 +201,18 @@ public:
                 } else {
                     Self->StopQueue.emplace(id, worker.GetSession());
                 }
+            }
+            Self->ScheduleProcessQueues();
+        }
+
+        if (TableTargetsToStop) {
+            for (const auto& [id, worker] : Self->Workers) {
+                if (id == WorkerId || id.ReplicationId() != WorkerId.ReplicationId()
+                    || !TableTargetsToStop.contains(id.TargetId()) || !worker.HasSession())
+                {
+                    continue;
+                }
+                Self->StopQueue.emplace(id, worker.GetSession());
             }
             Self->ScheduleProcessQueues();
         }

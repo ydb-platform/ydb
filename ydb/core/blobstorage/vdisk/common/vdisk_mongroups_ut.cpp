@@ -114,7 +114,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT_VALUES_EQUAL(stat.SortedLevels.DataHuge(), 0);
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[23]->NumItems(), 0);
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[0]->DataInplaced(), 5);
-
     }
 
     Y_UNIT_TEST_TWIN(StatusTotalsMatchHandleClassBreakdown, Extended) {
@@ -145,7 +144,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT(extendedError->FindCounter("GetFast")->Visibility() == ExtendedVisibility(Extended));
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 8);
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 8 * 8 : 0);
-
     }
 
     Y_UNIT_TEST_TWIN(DeepScrubbingRegistersOnlyUsedErasureOnFirstCheck, Extended) {
@@ -195,7 +193,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
                 }
             }
         }
-
     }
 
     Y_UNIT_TEST_TWIN(HugeBlobThresholdHasBoundedRegularExport, Extended) {
@@ -218,7 +215,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT_VALUES_EQUAL(old->FindCounter("count")->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(current->FindCounter("count")->Val(), 1);
         UNIT_ASSERT(current->FindCounter("count")->Visibility() == ExtendedVisibility(Extended));
-
     }
 
     Y_UNIT_TEST_TWIN(LegacyNumericStateDoesNotAffectRegularStateIndicators, Extended) {
@@ -244,7 +240,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT_STRING_CONTAINS(exported, "FreshLogoBlobIndexBTree");
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 2 + 2 + 2);
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 2 : 0);
-
     }
 
     Y_UNIT_TEST_TWIN(LatencyHistogramCountReplacesRegularCompletedCounter, Extended) {
@@ -280,7 +275,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT(asyncCompleted->Visibility() == ExtendedVisibility(Extended));
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 51 - 3);
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 7 + 7 + 52 - 4 : 52 - 4);
-
     }
 
     Y_UNIT_TEST(OutOfSpaceResponsesCountTheirSpaceColor) {
@@ -335,7 +329,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 1 + 16 + 8 + 8 + 3 : 0);
     }
 
-
     Y_UNIT_TEST(CapacityAlertRegistersEnteredColorsOnly) {
         TMonitoringContext context(false);
         const auto counters = MakeCounterGroups();
@@ -365,7 +358,6 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         UNIT_ASSERT(dryRun->Visibility() == ExtendedVisibility(Extended));
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 4);
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 8 + 1 : 0);
-
     }
 }
 

@@ -140,6 +140,14 @@ namespace NKikimr {
             return FindSubgroup(group, "subsystem", "latency_histo");
         }
 
+        TIntrusivePtr<NMonitoring::TDynamicCounters> GetSkeletonFrontGroup(
+            const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
+            const TIntrusivePtr<TVDiskConfig>& config,
+            const TIntrusivePtr<TBlobStorageGroupInfo>& info,
+            const TString& service) {
+            return GetVDiskGroup(counters, config, info, service)->FindSubgroup("subsystem", "skeletonfront");
+        }
+
         TIntrusivePtr<NMonitoring::TDynamicCounters> GetPutUserDataLatencyGroup(
             const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
             const TIntrusivePtr<TVDiskConfig>& config,
@@ -428,10 +436,8 @@ namespace NKikimr {
             auto inFlightCount = FindCounter(latencyGroup, "InFlightCount");
             auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
             auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
-            auto skeletonFrontGroup = GetVDiskGroup(env.Counters, env.Config, env.GroupInfo, "vdisks")
-                ->FindSubgroup("subsystem", "skeletonfront");
-            auto extendedFrontGroup = GetVDiskGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended")
-                ->FindSubgroup("subsystem", "skeletonfront");
+            auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks");
+            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
             auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
             auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
 
@@ -492,10 +498,8 @@ namespace NKikimr {
             auto inFlightCount = FindCounter(latencyGroup, "InFlightCount");
             auto inFlightLatencyUsSum = FindCounter(latencyGroup, "InFlightLatencyUsSum");
             auto maxLatencyUs = FindCounter(latencyGroup, "LatencyUsMax");
-            auto skeletonFrontGroup = GetVDiskGroup(env.Counters, env.Config, env.GroupInfo, "vdisks")
-                ->FindSubgroup("subsystem", "skeletonfront");
-            auto extendedFrontGroup = GetVDiskGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended")
-                ->FindSubgroup("subsystem", "skeletonfront");
+            auto skeletonFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks");
+            auto extendedFrontGroup = GetSkeletonFrontGroup(env.Counters, env.Config, env.GroupInfo, "vdisks_extended");
             auto hugePutsForegroundDelayedCount = FindCounter(extendedFrontGroup, "SkeletonFront/HugePutsForeground/DelayedCount");
             auto hugePutsForegroundInFlightCount = FindCounter(skeletonFrontGroup, "SkeletonFront/HugePutsForeground/InFlightCount");
 

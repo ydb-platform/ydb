@@ -96,7 +96,6 @@ Y_UNIT_TEST_SUITE(TVDiskRecoveryLogCounters) {
 
         UNIT_ASSERT_VALUES_EQUAL(CountSamples(counters.Regular), 2);
         UNIT_ASSERT_VALUES_EQUAL(CountSamples(counters.Extended), Extended ? 2 + 2 : 0);
-
     }
 }
 

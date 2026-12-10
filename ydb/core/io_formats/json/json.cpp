@@ -87,50 +87,70 @@ private:
 
 class TNumberTokenCallbacks : public TRapidJsonCallbacks {
 public:
-    TNumberTokenCallbacks(NJson::TJsonCallbacks& callbacks, TVector<TString>& tokens)
+    TNumberTokenCallbacks(NJson::TJsonCallbacks& callbacks, const NJson::TStringBufStreamWrapper& input,
+            TJsonNumberTokens& tokens)
         : TRapidJsonCallbacks(callbacks)
+        , Input(input)
         , Tokens(tokens)
     {}
 
-    bool RawNumber(const char* token, rapidjson::SizeType size, bool) {
-        Tokens.emplace_back(token, size);
-        return Int64(Tokens.size() - 1);
+    bool RawNumber(const char*, rapidjson::SizeType size, bool) {
+        return Int64(Tokens.Add(Input.Tell() - size, size));
     }
 
 private:
-    TVector<TString>& Tokens;
+    const NJson::TStringBufStreamWrapper& Input;
+    TJsonNumberTokens& Tokens;
 };
 
 } // namespace
 
-bool TJsonNumberTokens::Parse(TStringBuf body) {
-    Tree.SetType(NJson::JSON_UNDEFINED);
-    Tokens.clear();
+TString CompactJsonPreservingNumbers(TStringBuf body) {
     NJson::TStringBufStreamWrapper input(body);
-    NJson::TParserCallbacks parser(Tree);
-    TNumberTokenCallbacks callbacks(parser, Tokens);
+    NJson::TJsonValue tree;
+    NJson::TParserCallbacks parser(tree);
+    TJsonNumberTokens tokens;
+    TNumberTokenCallbacks callbacks(parser, input, tokens);
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
-    return reader.Parse<flags>(input, callbacks) && parser.OnEnd();
+    Y_ENSURE(reader.Parse<flags>(input, callbacks) && parser.OnEnd(), "Invalid Json column in change record");
+    return tokens.Serialize(tree, body);
 }
 
-void TJsonNumberTokens::Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node) const {
+i64 TJsonNumberTokens::Add(size_t offset, size_t length) {
+    Tokens.push_back({offset, length});
+    return Tokens.size() - 1;
+}
+
+i64 TJsonNumberTokens::AddEndingAt(TStringBuf body, size_t end) {
+    // The full-precision reader has just consumed a valid number. Its typed
+    // callbacks expose the end position but do not pass the token length.
+    size_t begin = end;
+    while (begin && TStringBuf("-+.0123456789eE").Contains(body[begin - 1])) {
+        --begin;
+    }
+    return Add(begin, end - begin);
+}
+
+void TJsonNumberTokens::Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node, TStringBuf body) const {
     switch (node.GetType()) {
-    case NJson::JSON_INTEGER:
-        writer.UnsafeWrite(Tokens.at(node.GetInteger()));
+    case NJson::JSON_INTEGER: {
+        const auto& span = Tokens.at(node.GetInteger());
+        writer.UnsafeWrite(body.SubStr(span.Offset, span.Length));
         break;
+    }
     case NJson::JSON_MAP:
         writer.OpenMap();
         for (const auto& [key, value] : node.GetMap()) {
             writer.WriteKey(key);
-            Write(writer, value);
+            Write(writer, value, body);
         }
         writer.CloseMap();
         break;
     case NJson::JSON_ARRAY:
         writer.OpenArray();
         for (const auto& value : node.GetArray()) {
-            Write(writer, value);
+            Write(writer, value, body);
         }
         writer.CloseArray();
         break;
@@ -139,16 +159,20 @@ void TJsonNumberTokens::Write(NJson::TJsonWriter& writer, const NJson::TJsonValu
     }
 }
 
-TString TJsonNumberTokens::Serialize(const NJson::TJsonValue& node) const {
+TString TJsonNumberTokens::Serialize(const NJson::TJsonValue& node, TStringBuf body) const {
     TStringStream out;
     NJson::TJsonWriter writer(&out, DefaultJsonWriterConfig(), true);
-    Write(writer, node);
+    Write(writer, node, body);
     writer.Flush();
     return out.Str();
 }
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser) {
     NJson::TStringBufStreamWrapper input(body);
+    return ReadJsonWithFullPrecision(input, parser);
+}
+
+bool ReadJsonWithFullPrecision(NJson::TStringBufStreamWrapper& input, NJson::TJsonCallbacks& parser) {
     TRapidJsonCallbacks callbacks(parser);
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;

@@ -6,17 +6,23 @@
 
 namespace NKikimr::NFormats {
 
-// The tree uses integer indices for number tokens. Only Write() may render its nodes.
+// Within a Json column, integer nodes index spans in the original input.
 class TJsonNumberTokens {
 public:
-    bool Parse(TStringBuf body);
-    void Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node) const;
-    TString Serialize(const NJson::TJsonValue& node) const;
-    const NJson::TJsonValue& Root() const { return Tree; }
+    i64 Add(size_t offset, size_t length);
+    i64 AddEndingAt(TStringBuf body, size_t end);
+    TString Serialize(const NJson::TJsonValue& node, TStringBuf body) const;
 
 private:
-    NJson::TJsonValue Tree;
-    TVector<TString> Tokens;
+    void Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node, TStringBuf body) const;
+
+    struct TSpan {
+        size_t Offset;
+        size_t Length;
+    };
+    TVector<TSpan> Tokens;
 };
+
+TString CompactJsonPreservingNumbers(TStringBuf body);
 
 } // namespace NKikimr::NFormats

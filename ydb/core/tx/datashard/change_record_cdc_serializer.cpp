@@ -121,8 +121,25 @@ class TJsonSerializer: public TBaseSerializer {
     friend class TChangeRecord; // used in GetPartitionKey()
 
 protected:
-    // Column values live in stable hash-map nodes until this record is written.
-    using TRawJsonNodes = THashMap<const NJson::TJsonValue*, NFormats::TJsonNumberTokens>;
+    struct TRawJsonNodes {
+        void Add(ui32 tag, const TCell& cell, NJson::TJsonValue& node) {
+            auto& previous = Columns[tag];
+            if (!previous.Text || previous.Cell.AsBuf() != cell.AsBuf()) {
+                node = NFormats::CompactJsonPreservingNumbers(cell.AsBuf());
+                previous = {cell, &node.GetString()};
+            }
+            TextByNode.emplace(&node, previous.Text);
+        }
+
+        // The record owns non-inline cell bytes. The JSON map nodes own the
+        // compact strings and stay in place until both row images are written.
+        struct TColumn {
+            TCell Cell;
+            const TString* Text = nullptr;
+        };
+        THashMap<ui32, TColumn> Columns;
+        THashMap<const NJson::TJsonValue*, const TString*> TextByNode;
+    };
 
     static NJson::TJsonValue StringToJson(TStringBuf in) {
         NJson::TJsonValue result;
@@ -275,21 +292,20 @@ protected:
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
         NJson::TJsonValue* ysonValues = nullptr, TRawJsonNodes* rawJson = nullptr)
     {
-        TSerializedCellVec cells;
-        Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
-        Y_ENSURE(in.TagsSize() == cells.GetCells().size());
+        TVector<TCell> cells;
+        Y_ENSURE(TSerializedCellVec::TryParseCells(in.GetData(), cells));
+        Y_ENSURE(in.TagsSize() == cells.size());
 
         for (ui32 i = 0; i < in.TagsSize(); ++i) {
             const auto tag = in.GetTags(i);
-            const auto& cell = cells.GetCells().at(i);
+            const auto& cell = cells[i];
 
             auto it = schema->Columns.find(tag);
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
             if (rawJson && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
-                auto& node = value[column.Name];
-                Y_ENSURE((*rawJson)[&node].Parse(cell.AsBuf()), "Invalid Json column in change record");
+                rawJson->Add(tag, cell, value[column.Name]);
                 continue;
             }
 
@@ -320,8 +336,8 @@ protected:
     }
 
     static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value, const TRawJsonNodes& rawJson) {
-        if (const auto* tokens = rawJson.FindPtr(&value)) {
-            tokens->Write(writer, tokens->Root());
+        if (const auto* text = rawJson.TextByNode.FindPtr(&value)) {
+            writer.UnsafeWrite(**text);
         } else if (value.IsMap()) {
             writer.OpenMap();
             for (const auto& [key, item] : value.GetMap()) {
@@ -335,7 +351,6 @@ protected:
                 WriteJson(writer, item, rawJson);
             }
             writer.CloseArray();
-
         } else if (value.GetType() == NJson::JSON_DOUBLE && value.GetDouble() == 0.0 && std::signbit(value.GetDouble())) {
             // Integer parsing of "-0" loses its sign during replication.
             writer.UnsafeWrite("-0.0");

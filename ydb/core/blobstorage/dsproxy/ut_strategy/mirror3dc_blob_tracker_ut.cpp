@@ -114,13 +114,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcBlobStatusTrackerTest) {
         CheckCase({NKikimrBlobStorage::TGroupState::DC_SOLO_INV1, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, {}, {}, {2, 0, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, true);
         CheckCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, {}, {2, 2, 0}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
     }
-
-    Y_UNIT_TEST(InvalidGroupConfigurationDoesNotFallBackToLegacy) {
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CheckCase({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}},
-            {3, 3, 3}, {}, {}, TBlobStorageGroupInfo::EBS_DISINTEGRATED), yexception, "Unsupported mirror-3-dc subgroup configuration");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CheckCase({static_cast<EMirror3dcGroupState>(-1), {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}},
-            {3, 3, 3}, {}, {}, TBlobStorageGroupInfo::EBS_DISINTEGRATED), yexception, "Unsupported mirror-3-dc subgroup configuration");
-    }
 }
 
 } // namespace NKikimr

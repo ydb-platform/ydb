@@ -16,7 +16,6 @@
 
 #include <library/cpp/digest/crc32c/crc32c.h>
 
-#include <util/generic/yexception.h>
 #include <util/string/printf.h>
 #include <util/string/escape.h>
 #include <util/stream/input.h>
@@ -971,7 +970,7 @@ const TBlobStorageGroupInfo::ISubgroupQuorumChecker& TBlobStorageGroupInfo::GetS
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
         return GetQuorumChecker();
     }
-    Y_ENSURE(Mirror3dcSubgroupCheckers, "Unsupported mirror-3-dc subgroup configuration for group "
+    Y_VERIFY_S(Mirror3dcSubgroupCheckers, "Unsupported mirror-3-dc subgroup configuration for group "
         << GroupID << " generation " << GroupGeneration);
     TVDiskIdShort firstDisk = Topology->GetVDiskInSubgroup(0, blobHash);
     return Mirror3dcSubgroupCheckers->ByFirstRealm[firstDisk.FailRealm];

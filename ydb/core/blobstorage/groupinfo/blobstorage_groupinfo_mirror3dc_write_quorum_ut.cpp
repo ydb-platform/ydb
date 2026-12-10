@@ -4,6 +4,13 @@
 
 #include <algorithm>
 
+#ifdef _unix_
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
 
 namespace NKikimr {
@@ -322,7 +329,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(info.CheckStartupFailModelForGroup(failed));
         UNIT_ASSERT(info.GetQuorumChecker().CheckReadFailModelForGroup(info, failed));
         UNIT_ASSERT(!info.CheckQuorumForFullSync(~failed));
-        UNIT_ASSERT_EXCEPTION_CONTAINS(info.GetSubgroupQuorumChecker(0), yexception, "Unsupported mirror-3-dc subgroup configuration");
+        UNIT_ASSERT(!info.HasSubgroupQuorumChecker());
     }
 
     Y_UNIT_TEST(NormalGroupFailuresMatchLegacy) {
@@ -772,19 +779,44 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                 TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}},
                 TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::RECOVERING}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {static_cast<EMirror3dcFailRealmState>(77), TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}}) {
             TBlobStorageGroupInfo info = MakeInfo(states);
-            UNIT_ASSERT_EXCEPTION_CONTAINS(info.GetSubgroupQuorumChecker(0), yexception, "Unsupported mirror-3-dc subgroup configuration");
+            UNIT_ASSERT(!info.HasSubgroupQuorumChecker());
         }
     }
 
     Y_UNIT_TEST(UnsupportedGeometryRejectsSubgroupQuorumChecks) {
         const TBlobStorageGroupInfo wide(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 4);
         const TBlobStorageGroupInfo block(TBlobStorageGroupType::Erasure4Plus2Block);
-        UNIT_ASSERT_EXCEPTION_CONTAINS(wide.GetSubgroupQuorumChecker(0), yexception, "Unsupported mirror-3-dc subgroup configuration");
+        UNIT_ASSERT(!wide.HasSubgroupQuorumChecker());
         const auto disks = ~TBlobStorageGroupInfo::TSubgroupVDisks(&block.GetTopology());
         const auto normal = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = normal.GetSubgroupQuorumChecker(0);
         UNIT_ASSERT(!checker.CheckQuorumForSubgroup(disks));
     }
+
+#ifdef _unix_
+    Y_UNIT_TEST(UnsupportedSubgroupQuorumLookupAborts) {
+        TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 4);
+        pid_t child = fork();
+        UNIT_ASSERT(child >= 0);
+        if (!child) {
+            const rlimit noCore{0, 0};
+            if (setrlimit(RLIMIT_CORE, &noCore) != 0) {
+                _exit(1);
+            }
+            signal(SIGABRT, SIG_DFL);
+            try {
+                info.GetSubgroupQuorumChecker(0);
+            } catch (...) {
+                _exit(1);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        UNIT_ASSERT_VALUES_EQUAL(waitpid(child, &status, 0), child);
+        UNIT_ASSERT(WIFSIGNALED(status));
+        UNIT_ASSERT_VALUES_EQUAL(WTERMSIG(status), SIGABRT);
+    }
+#endif
 
     Y_UNIT_TEST(GenerationStateIsNotTakenFromCachedTopology) {
         const auto oldInfo = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});

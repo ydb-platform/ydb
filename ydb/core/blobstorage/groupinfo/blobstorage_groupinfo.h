@@ -377,6 +377,9 @@ public:
     const IQuorumChecker& GetQuorumChecker() const;
     bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
     bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
+    bool HasSubgroupQuorumChecker() const {
+        return Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcSubgroupCheckers;
+    }
     // Subgroup operations require a supported configuration for this group generation.
     const ISubgroupQuorumChecker& GetSubgroupQuorumChecker(ui32 blobHash) const;
     const TTopology &GetTopology() const { return *Topology; }

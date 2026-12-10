@@ -396,12 +396,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
         partial.Expect({0, 0, 0});
     }
 
-    Y_UNIT_TEST(InvalidStateDoesNotSendWrites) {
-        TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::RECOVERING}});
-        UNIT_ASSERT_EXCEPTION_CONTAINS(t.Run(TEvBlobStorage::TEvPut::TacticMaxThroughput), yexception, "Unsupported mirror-3-dc subgroup configuration");
-        t.Expect({0, 0, 0});
-    }
-
     Y_UNIT_TEST(EveryFailureMaskTerminatesAccordingToWriteQuorumAndFailureModel) {
         // 512 binary failure masks, not a Cartesian product of all reply statuses.
         for (const auto states : {TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}},

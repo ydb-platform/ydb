@@ -131,6 +131,11 @@ struct TDSProxyEnv {
         StoragePoolCounters = new NKikimr::TStoragePoolCounters(DynCounters, "", {});
         PerDiskStatsPtr = new TDiskResponsivenessTracker::TPerDiskStats;
 
+        if (!Info->HasSubgroupQuorumChecker()) {
+            UNIT_ASSERT(!GroupQueues);
+            return;
+        }
+
         // await until DSProxy is ready by ensuring all VDisks have queues registered
         {
             const ui32 groupSize = Info->GetTotalVDisksNum();

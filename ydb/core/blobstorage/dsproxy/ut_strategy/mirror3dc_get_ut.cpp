@@ -927,12 +927,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
             }
         }
     }
-
-    Y_UNIT_TEST(InvalidStateDoesNotSendReads) {
-        TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::RECOVERING}});
-        UNIT_ASSERT_EXCEPTION_CONTAINS(t.Run(), yexception, "Unsupported mirror-3-dc subgroup configuration");
-        UNIT_ASSERT(t.Blackboard.GroupDiskRequests.GetsPending.empty());
-    }
 }
 
 } // namespace NKikimr

@@ -1299,7 +1299,7 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::Handle(TEvGetQueuesInfo::TPtr ev) {
-        ui32 groupSize = Info->GetTotalVDisksNum();
+        ui32 groupSize = Info ? Info->GetTotalVDisksNum() : 0;
         std::unique_ptr<TEvQueuesInfo> res = std::make_unique<TEvQueuesInfo>(groupSize);
         if (Sessions && Sessions->GroupQueues) {
             for (ui32 orderNum = 0; orderNum < groupSize; ++orderNum) {

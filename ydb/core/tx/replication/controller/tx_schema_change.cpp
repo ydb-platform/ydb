@@ -343,6 +343,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             NIceDb::TNiceDb& db,
             const TActorContext& ctx)
     {
+        if (!Self->CompleteWorkerSets.contains(key)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
+                {"worker", id});
+            return nullptr;
+        }
         auto it = Self->SchemaBarriers.find(key);
 
         // Keep the last completed data-plane barrier for idempotent retries;
@@ -718,58 +723,15 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
     }
 
-public:
-    TTxSchemaChangeReport(TController* self, TEvService::TEvSchemaChangeReport::TPtr& ev)
-        : TTxBase("TxSchemaChangeReport", self)
-        , Event(ev)
+    void HandleBarrierReport(
+            const TWorkerId& id,
+            TSchemaBarrier& barrier,
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
     {
-    }
-
-    TTxType GetTxType() const override {
-        return TXTYPE_SCHEMA_CHANGE_REPORT;
-    }
-
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-
-        const auto& record = Event->Get()->Record;
-        const auto id = TWorkerId::Parse(record.GetWorker());
         const auto& schema = record.GetSchema();
-        if (!IsValidSchemaChange(schema)) {
-            YDB_LOG_ERROR_CTX(ctx, "Malformed schema change report",
-                {"worker", id});
-            return true;
-        }
-
-        const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
-        auto replication = Self->Find(key.first);
-        if (!replication || !replication->FindTarget(key.second)) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication target",
-                {"worker", id});
-            return true;
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-        if (schema.HasChecksumResult()) {
-            Self->ObserveChecksumResult(key, schema, db, ctx.Now());
-            ReplyToReporter(record);
-            return true;
-        }
-        if (schema.HasChecksumCheckpoint() && Self->ObserveChecksumCheckpoint(key, schema, db, ctx.Now()) == ECheckpointReport::ReplyToWorker) {
-            ReplyToReporter(record);
-            return true;
-        }
-        if (!Self->CompleteWorkerSets.contains(key)) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
-                {"worker", id});
-            return true;
-        }
-        auto* barrierPtr = FindOrCreateBarrier(id, schema, key, db, ctx);
-        if (!barrierPtr) {
-            return true;
-        }
-
-        auto& barrier = *barrierPtr;
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
             if (schema.HasIndexes()) {
@@ -813,11 +775,12 @@ public:
             }
         }
 
-        if (RestartAlter && GetSchemaReportStage(record) != ESchemaReportStage::Observed) {
-            return true;
+        const auto stage = GetSchemaReportStage(record);
+        if (RestartAlter && stage != ESchemaReportStage::Observed) {
+            return;
         }
 
-        switch (GetSchemaReportStage(record)) {
+        switch (stage) {
         case ESchemaReportStage::Completed:
             HandleCompletedReport(id, relation, barrier, record, db, ctx);
             break;
@@ -827,6 +790,82 @@ public:
         case ESchemaReportStage::Observed:
             HandleObservedReport(id, relation, barrier, key, record, db, ctx);
             break;
+        }
+    }
+
+    TSchemaBarrier* FindChecksumBarrier(const std::pair<ui64, ui64>& key, TRowVersion version) {
+        auto* barrier = Self->SchemaBarriers.FindPtr(key);
+        if (barrier && barrier->Schema.HasChecksumCheckpoint() && TRowVersion::FromProto(barrier->Schema.GetVersion()) == version) {
+            return barrier;
+        }
+        return nullptr;
+    }
+
+    void HandleChecksumCheckpointReport(
+            const TWorkerId& id,
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
+    {
+        const auto& schema = record.GetSchema();
+        const auto* check = Self->FindOrCreateReplicaCheck(key, schema, db, ctx.Now());
+        if (check && check->IsRunning()) {
+            if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
+                HandleBarrierReport(id, *barrier, key, record, db, ctx);
+            }
+            return;
+        }
+        if (auto* barrier = FindChecksumBarrier(key, TRowVersion::FromProto(schema.GetVersion()))) {
+            HandleBarrierReport(id, *barrier, key, record, db, ctx);
+            return;
+        }
+        ReplyToReporter(record);
+    }
+
+public:
+    TTxSchemaChangeReport(TController* self, TEvService::TEvSchemaChangeReport::TPtr& ev)
+        : TTxBase("TxSchemaChangeReport", self)
+        , Event(ev)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_SCHEMA_CHANGE_REPORT;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+
+        const auto& record = Event->Get()->Record;
+        const auto id = TWorkerId::Parse(record.GetWorker());
+        const auto& schema = record.GetSchema();
+        if (!IsValidSchemaChange(schema)) {
+            YDB_LOG_ERROR_CTX(ctx, "Malformed schema change report",
+                {"worker", id});
+            return true;
+        }
+
+        const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
+        auto replication = Self->Find(key.first);
+        if (!replication || !replication->FindTarget(key.second)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication target",
+                {"worker", id});
+            return true;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        if (schema.HasChecksumResult()) {
+            Self->ObserveChecksumResult(key, schema, db, ctx.Now());
+            ReplyToReporter(record);
+            return true;
+        }
+        if (schema.HasChecksumCheckpoint()) {
+            HandleChecksumCheckpointReport(id, key, record, db, ctx);
+            return true;
+        }
+        if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
+            HandleBarrierReport(id, *barrier, key, record, db, ctx);
         }
 
         return true;

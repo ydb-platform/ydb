@@ -1372,10 +1372,19 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         // Recover an Altering barrier whose checksum attempt is already finished.
         ReadControllerQuery(env.GetRuntime(), info.ControllerId, Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'Targets key '('('SchemaBarrierPhase (Uint8 '2))))))
+            (return (AsList (UpdateRow 'Targets key '('('SchemaBarrierPhase (Uint8 '2))
+                '('WorkerSetComplete (Bool 'false))))))
         ))", first.ReplicationId(), first.TargetId()));
         RestartController(env, info.ControllerId);
         WaitForAppliedSchemaBarrier(env, info.ControllerId, first);
+
+        AttachWorkers(env, info.ControllerId, { first, second });
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, checkpoint, false, true));
+        const auto completion = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(
+            env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT(completion);
+        UNIT_ASSERT(completion->Get()->Record.GetCompleted());
+
         const auto replayed = DescribeReplication(env, info);
         UNIT_ASSERT_VALUES_EQUAL(replayed->Get()->Record.GetTargets(0).GetChecksumStatus().SerializeAsString(), saved);
     }

@@ -329,11 +329,7 @@ private:
     void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
-    enum class ECheckpointReport {
-        ProcessBarrier,
-        ReplyToWorker
-    };
-    ECheckpointReport ObserveChecksumCheckpoint(
+    TReplicaChecksumTable* FindOrCreateReplicaCheck(
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void ObserveChecksumResult(
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);

@@ -113,14 +113,11 @@ void TController::ObserveChecksumResult(const TKey& key, const NKikimrReplicatio
     }
 }
 
-TController::ECheckpointReport TController::ObserveChecksumCheckpoint(
+TReplicaChecksumTable* TController::FindOrCreateReplicaCheck(
     const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
     const auto version = TRowVersion::FromProto(schema.GetVersion());
     auto* check = ChecksumStates[key].FindOrCreateCheck(version, now, true);
-    if (!check) {
-        return ECheckpointReport::ReplyToWorker;
-    }
-    if (check->IsRunning()) {
+    if (check && check->IsRunning()) {
         CheckReplicationState(*Find(key.first), *check, now);
         const bool first = !check->HasCheckpoint();
         const auto& metadata = schema.GetChecksumCheckpoint().GetMeta();
@@ -135,13 +132,7 @@ TController::ECheckpointReport TController::ObserveChecksumCheckpoint(
         SaveChecksumChanges(key, *check, db);
     }
 
-    const auto barrier = SchemaBarriers.find(key);
-    if (check->IsRunning() || (barrier != SchemaBarriers.end() && barrier->second.Schema.HasChecksumCheckpoint() &&
-                                  TRowVersion::FromProto(barrier->second.Schema.GetVersion()) == version))
-    {
-        return ECheckpointReport::ProcessBarrier;
-    }
-    return ECheckpointReport::ReplyToWorker;
+    return check;
 }
 
 bool TController::AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now) {

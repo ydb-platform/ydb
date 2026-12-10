@@ -10,11 +10,16 @@ using namespace NBridgeTest;
 
 namespace {
 
-    TEnvironmentSetup::TSettings MakeSettings() {
+    TEnvironmentSetup::TSettings MakeSettings(ui32 nodesPerPile = 8) {
         return {
-            .NodeCount = 16,
+            .NodeCount = 2 * nodesPerPile,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-            .LocationGenerator = GetBridgedLocation,
+            .LocationGenerator = [nodesPerPile](ui32 nodeId) {
+                NActorsInterconnect::TNodeLocation location;
+                GetBridgedLocation(nodeId).Serialize(&location, false);
+                location.SetBridgePileName(TStringBuilder() << "pile_" << (nodeId - 1) / nodesPerPile + 1);
+                return TNodeLocation(location);
+            },
             .SelfManagementConfig = true,
             .NumPiles = 2,
             .AutomaticBootstrap = true,
@@ -261,7 +266,8 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
     }
 
     Y_UNIT_TEST(ResizingExplicitBridgeGroupResizesItsDonor) {
-        TEnvironmentSetup env(MakeSettings());
+        // Leave a spare node in each pile for VDisk reassignment.
+        TEnvironmentSetup env(MakeSettings(9));
         env.EnableDonorMode();
         const ui32 proxy = CreatePoolAndGetGroup(env);
         const auto parts = GetPileGroups(env, proxy);

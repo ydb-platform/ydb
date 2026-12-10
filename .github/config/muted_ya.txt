@@ -86,6 +86,7 @@ ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSession
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut unittest.sole chunk
 ydb/services/ydb/backup_ut BackupRestoreS3.OlapTieringPreservedThroughExportImport+DifferentDatabase
+ydb/services/ydb/ut YdbPathAliasingIngress.DiscoveryKeepsHeaderAndBodySeparate
 ydb/services/ydb/ut YdbRelativeDatabase.RelativeDatabaseWorksForDiscoveryAndSubsequentRequests
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_stable-26-4-1-COLUMN]
@@ -157,6 +158,8 @@ ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleBlock42.test_t
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror3DC.test_tablets_are_successfully_started_after_few_killed_nodes
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleBlock42.test_restart_single_node_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleMirror3DC.test_restart_single_node_is_ok
+ydb/tests/functional/secrets py3test.[*/*] chunk
+ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[test-value]
 ydb/tests/functional/serializable py3test.sole chunk
 ydb/tests/functional/serializable test.py.test_local
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v1]

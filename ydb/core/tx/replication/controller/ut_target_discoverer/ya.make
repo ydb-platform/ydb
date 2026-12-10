@@ -13,6 +13,7 @@ PEERDIR(
 )
 
 SRCS(
+    schema_poller_ut.cpp
     target_discoverer_ut.cpp
 )
 

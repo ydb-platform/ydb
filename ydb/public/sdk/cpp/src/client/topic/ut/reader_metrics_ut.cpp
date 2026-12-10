@@ -2,6 +2,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/error_category/error_category.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
@@ -9,7 +10,10 @@
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
+#include <library/cpp/testing/common/network.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/serialized_enum.h>
 
 #include <atomic>
 #include <chrono>
@@ -44,6 +48,8 @@ const std::vector<std::string> TopicCounterMetrics{
     CommitQueuedMetric,
     CommitAcknowledgedMetric,
 };
+const std::string ReceivedBytesMetric = "ydb.topic.reader.received.bytes";
+const std::string SessionErrorsMetric = "ydb.topic.reader.session.errors";
 
 const std::string UnitTopic = "/Root/topic";
 const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
@@ -429,6 +435,212 @@ void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) 
 } // namespace
 
 Y_UNIT_TEST_SUITE(ReaderMetrics) {
+    Y_UNIT_TEST(ReceivedBytesIgnoresNonpositiveSizes) {
+        TReaderState state;
+        state.Metrics->AddReceivedBytes(123);
+        state.Metrics->AddReceivedBytes(77);
+        state.Metrics->AddReceivedBytes(-1);
+        state.Metrics->AddReceivedBytes(0);
+        UNIT_ASSERT(!state.Registry->GetCounter(ReceivedBytesMetric));
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        auto counter = state.Registry->GetCounter(ReceivedBytesMetric);
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(ReceivedBytesNeedDeltaCounter) {
+        std::map<std::string, int> requests;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&requests](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            ++requests[name];
+            if (name == ReceivedBytesMetric) {
+                return std::make_shared<TIncOnlyCounter>(std::move(counter));
+            }
+            return counter;
+        };
+        const NMetrics::TLabels errorLabels{
+            {"retry_decision", "retry"}, {"status_code", "OVERLOADED"}, {"error.type", "ydb_error"}};
+        TReaderState state(registry);
+        state.Metrics->AddReceivedBytes(8 << 20);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, errorLabels, 1));
+        state.Metrics->AddReceivedBytes(8 << 20);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, errorLabels, 2));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(requests.at(ReceivedBytesMetric), 1);
+        const auto refused = registry->GetCounter(ReceivedBytesMetric);
+        UNIT_ASSERT_VALUES_EQUAL(refused->Get(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(refused->IncCalls(), 0u);
+    }
+
+    Y_UNIT_TEST(SessionErrorsAreCanonicalAndRecordsDuringRegistrationAreKept) {
+        using EDecision = ESessionErrorRetryDecision;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        registry->OnCounter = [metrics = state.Metrics.get(), recorded = false](const std::string& metric,
+            std::shared_ptr<NMetrics::ICounter> counter) mutable
+        {
+            if (metric == SessionErrorsMetric && !std::exchange(recorded, true)) {
+                metrics->RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+            }
+            return counter;
+        };
+
+        state.Metrics->RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        const NMetrics::TLabels retryLabels{
+            {"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"}, {"error.type", "transport_error"}};
+        UNIT_ASSERT(!registry->GetCounter(SessionErrorsMetric, retryLabels));
+        state.Exporter->Start();
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, retryLabels, 2));
+        state.Metrics->RecordSessionError(EDecision::Stop, EStatus::SUCCESS);
+        state.Metrics->RecordSessionError(EDecision::Stop, EStatus::BAD_REQUEST);
+        state.Metrics->RecordSessionError(EDecision::Stop, EStatus::BAD_REQUEST);
+        state.Metrics->RecordSessionError(EDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        state.Exporter->Stop();
+
+        const NMetrics::TLabels stopLabels{
+            {"retry_decision", "stop"}, {"status_code", "BAD_REQUEST"}, {"error.type", "ydb_error"}};
+        auto retry = registry->GetCounter(SessionErrorsMetric, retryLabels);
+        auto stop = registry->GetCounter(SessionErrorsMetric, stopLabels);
+        UNIT_ASSERT(retry);
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Get(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
+    }
+
+    Y_UNIT_TEST(UndefinedAndUnrecognizedStatusesShareTheUnknownSeries) {
+        TReaderState state;
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::STATUS_UNDEFINED);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, static_cast<EStatus>(400001));
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        auto counter = state.Registry->GetCounter(SessionErrorsMetric, {
+            {"retry_decision", "retry"}, {"status_code", "unknown"}, {"error.type", "ydb_error"}});
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 2);
+    }
+
+    Y_UNIT_TEST(BytesAndSessionErrorsKeepDeltaUntilRegistered) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        std::map<std::string, int> registrations;
+        registry->OnCounter = [&registrations](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (++registrations[name] == 1 && (name == ReceivedBytesMetric || name == SessionErrorsMetric)) {
+                throw std::runtime_error("registration failed");
+            }
+            return counter;
+        };
+        TReaderState state(registry);
+        state.Metrics->AddReceivedBytes(123);
+        state.Metrics->AddReceivedBytes(77);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        const NMetrics::TLabels errorLabels{
+            {"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"}, {"error.type", "transport_error"}};
+        state.Exporter->Start();
+
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return ExportedValue(*registry, ReceivedBytesMetric, {}) == 200
+                && ExportedValue(*registry, SessionErrorsMetric, errorLabels) == 1;
+        }));
+        state.Exporter->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(ReceivedBytesMetric), 2);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(SessionErrorsMetric), 2);
+    }
+
+    Y_UNIT_TEST(SessionCountersOfARetiredStateAreExported) {
+        TReaderState state;
+        state.Metrics->AddReceivedBytes(5);
+        state.Metrics->RecordSessionError(ESessionErrorRetryDecision::Stop, EStatus::UNAVAILABLE);
+        state.Metrics.reset();
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.WaitRegistryReleased() != std::this_thread::get_id());
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*state.Registry, ReceivedBytesMetric, {}), 5);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*state.Registry, SessionErrorsMetric,
+            {{"retry_decision", "stop"}, {"status_code", "UNAVAILABLE"}, {"error.type", "ydb_error"}}), 1);
+        state.Exporter->Stop();
+    }
+
+    Y_UNIT_TEST(NormalCloseDoesNotCountAsSessionError) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        std::atomic<bool> observedError = false;
+        registry->OnCounter = [&](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter) {
+            if (name == SessionErrorsMetric) {
+                observedError = true;
+            }
+            return counter;
+        };
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto started = NThreading::NewPromise();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.StartPartitionSessionHandler([started](TReadSessionEvent::TStartPartitionSessionEvent& event) mutable {
+            event.Confirm();
+            started.TrySetValue();
+        });
+        auto reader = TTopicClient(driver).CreateReadSession(
+            MakeReadSettings(setup, std::string(ReaderName)).EventHandlers(std::move(handlers)));
+        UNIT_ASSERT(started.GetFuture().Wait(TDuration::Seconds(10)));
+        UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+        reader.reset();
+        driver.Stop(true);
+        UNIT_ASSERT(!observedError);
+    }
+
+    Y_UNIT_TEST(SessionErrorIsExportedWithoutPolling) {
+        const auto port = NTesting::GetFreePort();
+        const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
+        TThreadLog log;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&log](const std::string&, std::shared_ptr<NMetrics::ICounter> counter) {
+            log.Record();
+            return counter;
+        };
+        TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Off).SetMetricRegistry(registry).SetExecutor(CreateSyncExecutor()));
+
+        auto closed = NThreading::NewPromise<EStatus>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.SessionClosedHandler([closed](const TSessionClosedEvent& event) mutable {
+            closed.TrySetValue(event.GetStatus());
+        });
+        auto settings = TReadSessionSettings()
+            .ConsumerName("consumer")
+            .AppendTopics(TTopicReadSettings("topic"))
+            .ReaderName(std::string(ReaderName))
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        settings.EventHandlers(handlers);
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(30)));
+        const auto status = closed.GetFuture().GetValue();
+        const NMetrics::TLabels labels{
+            {"endpoint", endpoint},
+            {"database", "/Root"},
+            {"consumer", "consumer"},
+            {"reader.name", std::string(ReaderName)},
+            {"retry_decision", "stop"},
+            {"status_code", std::string(GetEnumNames<EStatus>().at(status))},
+            {"error.type", std::string(NObservability::CategorizeErrorType(status))},
+        };
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, labels, 1));
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetCounter(SessionErrorsMetric, labels)->Get(), 1);
+        reader.reset();
+        driver.Stop(true);
+        UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
+        UNIT_ASSERT(!log.GetThreads().contains(std::this_thread::get_id()));
+    }
+
     Y_UNIT_TEST(ExportDrainsAccumulatedDeltasInOneAdd) {
         TReaderState state;
         auto topic = state.Metrics->GetTopic(UnitTopic);
@@ -649,6 +861,18 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(totals == expected);
     }
 
+    Y_UNIT_TEST(DeltaCounterTakesALargeDeltaInOneAdd) {
+        constexpr std::int64_t bytes = 3 * TMetricExporter::WorkPerTurn;
+        TReaderState state;
+        state.Metrics->AddReceivedBytes(bytes);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.Registry->WaitCounter(ReceivedBytesMetric, {}, bytes));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(state.Registry->GetCounter(ReceivedBytesMetric)->AddCalls(), 1u);
+    }
+
     Y_UNIT_TEST(FinalPassDropsDeltaOfAnUnregisteredCounter) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         registry->OnCounter = [](const std::string&, std::shared_ptr<NMetrics::ICounter>)
@@ -843,6 +1067,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader.reset();
         driver.Stop(true);
         AssertCounters(*registry, labels, 3);
+        auto readerLabels = labels;
+        readerLabels.erase("topic");
+        UNIT_ASSERT_GT(ExportedValue(*registry, ReceivedBytesMetric, readerLabels), 0);
     }
 
     Y_UNIT_TEST(ExportsWithoutPollingEvents) {

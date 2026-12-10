@@ -2241,6 +2241,37 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(!HasQuorum(config, {1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17}));
     }
 
+    Y_UNIT_TEST(ConvertStorageConfigToBridgeRequiresNormalStaticMirror3dc) {
+        using NKikimrBlobStorage::TDataCenterState;
+        using NKikimrBlobStorage::TGroupState;
+        const auto normal = MakeStorageConfig(3, 1, {1, 2, 3}, TBlobStorageGroupType::ErasureMirror3dc);
+
+        constexpr std::array cases{
+            std::pair{TGroupState::DC_FAILURE_INV1, TDataCenterState::EXCLUDED},
+            std::pair{TGroupState::DC_RECOVERY_INV1, TDataCenterState::RECOVERING},
+        };
+
+        for (const bool skipStoragePoolConversion : {false, true}) {
+            NKikimrConfig::TBridgeConfig bridgeConfig;
+            bridgeConfig.AddPiles()->SetName("pile0");
+            bridgeConfig.SetEnableNonUniformStorage(skipStoragePoolConversion);
+            for (const auto& [state, realmState] : cases) {
+                auto config = normal;
+                auto *group = config.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
+                group->SetMirror3dcState(state);
+                group->MutableRings(0)->SetState(realmState);
+                const auto before = config.SerializeAsString();
+                const auto error = NStorage::ConvertStorageConfigToBridge(&config, bridgeConfig, skipStoragePoolConversion);
+                UNIT_ASSERT(error);
+                UNIT_ASSERT_STRING_CONTAINS(*error, "must return to NORMAL with all realms included");
+                UNIT_ASSERT_VALUES_EQUAL(config.SerializeAsString(), before);
+            }
+            auto config = normal;
+            const auto error = NStorage::ConvertStorageConfigToBridge(&config, bridgeConfig, skipStoragePoolConversion);
+            UNIT_ASSERT_C(!error, *error);
+        }
+    }
+
     Y_UNIT_TEST(ConvertStorageConfigToBridge) {
         auto initial = MakeStorageConfig(17, 1, {1, 2, 3, 4, 5, 6, 7, 8}, TBlobStorageGroupType::Erasure4Plus2Block);
         auto *ring = initial.MutableStateStorageConfig()->MutableRing(); // legacy ring

@@ -56,6 +56,7 @@ $suites = SELECT
     MAX_BY(JSON_VALUE(Info, "$.ci_version"), Success) AS CiVersion,
     MAX_BY(JSON_VALUE(Info, "$.test_tools_version"), Success) AS TestToolsVersion,
     MAX_BY(JSON_VALUE(Info, "$.report_url"), Success) AS Report,
+    MAX(JSON_VALUE(Info, "$.ci_launch_url")) AS CiLaunchUrl,
     SUM_IF(MeanDuration, Success > 0 AND Test not in {"_Verification", "Sum"} AND JSON_VALUE(Stats, '$.import_time') IS NULL) / 1000. AS YdbSumMeans,
     SUM_IF(MeanDuration * CAST(JSON_VALUE(Stats, '$.SuccessCount') AS int), Success > 0 AND Test not in {"_Verification", "Sum"} AND JSON_VALUE(Stats, '$.import_time') IS NULL) / 1000. AS QuasiGrossTime,
     SUM_IF(COALESCE(CAST(JSON_VALUE(Stats, '$.time_with_compaction') AS Float)), Test not in {"_Verification", "Sum"}) AS SumImportWithCompactionTime,
@@ -182,6 +183,11 @@ SELECT
         WHEN s.Db LIKE '%static-node-1.ydb-cluster.com/Root/db%' THEN 'ansible_'
         WHEN s.Db LIKE '%ydb-vla-dev04-002%' THEN 'oltp-vla-perf1_'
         WHEN s.Db LIKE '%ydb-vla-dev04-005%' THEN 'oltp-vla-perf2_'
+        -- TPC-C acceptance and the full 2dc cluster share an endpoint.
+        WHEN s.Db LIKE '%ydb-qa-01-klg-009%' AND FIND(s.CiLaunchUrl, '&id=tpcc_acceptance&') IS NOT NULL THEN 'acceptance_klg_tpcc_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-009%' AND FIND(s.CiLaunchUrl, '&id=tpcc_regular_flow_2dc_4_2&') IS NOT NULL THEN 'nemesis_2dc_4_2_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-028%' THEN 'acceptance_klg_jepsen_'
+        WHEN s.Db LIKE '%ydb-qa-01-klg-012%' THEN 'acceptance_klg_nemesis_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-015%' THEN 'oltp-klg-perf3_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-014%' THEN 'oltp-klg-perf4_'
         WHEN s.Db LIKE '%ydb-qa-01-klg-022%' THEN 'oltp-klg-perf5_'

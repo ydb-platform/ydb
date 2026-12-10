@@ -271,6 +271,9 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         CreateAnotherPool(env, 2, [](auto& pool) { pool.SetNumGroups(0); });
 
         // Recreate the layout left by earlier versions that allowed moving a part on its own.
+        // Advance the moved group's generation so NodeWarden can replace its cached configuration.
+        const ui32 movedPart = parts.back();
+        const ui32 newGeneration = FindGroup(env.FetchBaseConfig(), movedPart).GetGroupGeneration() + 1;
         const auto edge = env.Runtime->AllocateEdgeActor(controllerNode, __FILE__, __LINE__);
         auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
         request->Record.MutableProgram()->MutableProgram()->SetText(Sprintf(R"(
@@ -278,10 +281,15 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
                 (return (AsList
                     (UpdateRow 'GroupStoragePool
                         '('('GroupId (Uint32 '%u)))
-                        '('('StoragePoolId (Uint64 '2))))
+                        '('('StoragePoolId (Uint64 '2)))
+                    )
+                    (UpdateRow 'Group
+                        '('('ID (Uint32 '%u)))
+                        '('('Generation (Uint32 '%u)))
+                    )
                 ))
             )
-        )", parts.back()));
+        )", movedPart, movedPart, newGeneration));
         env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
         const auto update = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(edge);
         UNIT_ASSERT_VALUES_EQUAL_C(update->Get()->Record.GetStatus(), NKikimrProto::OK,

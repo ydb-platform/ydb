@@ -100,7 +100,8 @@ public:
     // Topic mirroring needs sourceHost "[::1]" (see topic_mirroring_ut.cpp).
     explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
-            const TString& endpointOverride = {}, const TString& sourceHost = {})
+            const TString& endpointOverride = {}, const TString& sourceHost = {},
+            const TString& sourceToken = "root@builtin")
         : Source(flags)
         , Destination(flags)
     {
@@ -118,7 +119,7 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint);
+        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -175,12 +176,12 @@ public:
     }
 
     static NKikimrReplication::TReplicationConfig MakeConfig(const TString& endpoint, bool schemaSync,
-            const TString& srcRoot = "/Root/src") {
+            const TString& srcRoot = "/Root/src", const TString& token = "root@builtin") {
         NKikimrReplication::TReplicationConfig config;
         auto& params = *config.MutableSrcConnectionParams();
         params.SetEndpoint(endpoint);
         params.SetDatabase("/Root");
-        params.MutableOAuthToken()->SetToken("root@builtin");
+        params.MutableOAuthToken()->SetToken(token);
         config.MutableConsistencySettings()->MutableRow();
         auto& target = *config.MutableSpecific()->AddTargets();
         target.SetSrcPath(srcRoot);
@@ -394,7 +395,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint) {
+    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
         const ui64 txId = 281474976715000;
@@ -404,7 +405,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName("replication");
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot);
+        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

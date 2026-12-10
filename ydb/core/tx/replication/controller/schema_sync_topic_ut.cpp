@@ -55,8 +55,9 @@ private:
 
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
-    explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags())
-        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]")
+    explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
+            const TString& sourceToken = "root@builtin")
+        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken)
     {
     }
 
@@ -227,6 +228,34 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WriteTopic(env.Source, SrcTopic, {"new-2"});
         env.WaitMirrored({"new-1", "new-2"});
         env.CheckOneTopicTarget();
+    }
+
+    // The replication account may alter the followed topic but not its replacement: cleanup of the old
+    // consumer must not try the replacement, or the old destination is never dropped.
+    Y_UNIT_TEST(ReplacementWithoutAlterRightsDoesNotBlockCleanup) {
+        const TString user = "replicator@builtin";
+        TTopicSyncEnv env({
+            "CREATE TOPIC `/Root/src/topic`;",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/topic` TO `" << user << "`;",
+        }, TSchemaSyncEnv::TopicFlags(), user);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        const auto old = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(old.TargetsSize(), 1, old.ShortDebugString());
+        const auto oldTarget = old.GetTargets(0).GetId();
+        const auto oldId = env.Destination.GetPathId(DstTopic);
+
+        env.DropTopic(env.Source, SrcTopic);
+        env.CreateTopic(env.Source, SrcTopic);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            const bool oldTargetLeft = AnyOf(desc.GetTargets(), [&](const auto& target) {
+                return target.GetId() == oldTarget;
+            });
+            return !oldTargetLeft && (!env.DstExists(DstTopic) || env.Destination.GetPathId(DstTopic) != oldId);
+        }, "old target and destination removed");
     }
 
     Y_UNIT_TEST(RestartDuringJoinKeepsOneTarget) {

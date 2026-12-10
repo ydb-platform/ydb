@@ -532,12 +532,12 @@ private:
 
 class TConsumerRemovalFixture {
 public:
-    TConsumerRemovalFixture() {
+    explicit TConsumerRemovalFixture(const TString& identity = {}) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
         Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer"));
+            TReplication::ETargetKind::Topic, "/Root/topic", "consumer", identity));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -572,6 +572,30 @@ public:
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
+    }
+
+    // Answers the listing that precedes a drop with the topic created by the given tx.
+    void ListTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+        NYdb::NScheme::TSchemeEntry parent;
+        parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+            NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
+    }
+
+    void Deny() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+        Reply(NYdb::EStatus::UNAUTHORIZED);
+    }
+
+    void CheckFinished() {
+        const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
     }
 
     void FinishWithMissingConsumer() {
@@ -717,6 +741,15 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DenyAndWaitForRetry();
         test.CheckAmbiguousAbsence();
         test.FinishWithMissingConsumer();
+    }
+
+    // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
+    Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
+        TConsumerRemovalFixture test("20");
+        test.ListTopic(20);
+        test.Deny();
+        test.ListTopic(40);
+        test.CheckFinished();
     }
 
     Y_UNIT_TEST(ConsumerCleanupCanBeCancelledAfterFailure) {

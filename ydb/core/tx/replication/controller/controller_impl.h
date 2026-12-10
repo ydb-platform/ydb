@@ -197,6 +197,7 @@ private:
     void ScheduleProcessQueues();
     void ProcessBootQueue(const TActorContext& ctx);
     void ProcessStopQueue(const TActorContext& ctx);
+    bool CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const;
     bool IsValidWorker(const TWorkerId& id) const;
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;

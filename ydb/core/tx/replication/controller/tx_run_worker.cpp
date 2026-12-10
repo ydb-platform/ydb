@@ -216,6 +216,9 @@ public:
             // A late registrar completion must not recreate a removed target.
             return true;
         }
+        if (!Self->CanRunTargetWorkers(key.first, key.second)) {
+            return true;
+        }
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(

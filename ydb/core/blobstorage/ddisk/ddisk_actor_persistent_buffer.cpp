@@ -492,7 +492,7 @@ namespace NKikimr::NDDisk {
                 Y_ABORT_UNLESS(instr.PayloadId, "WritePersistentBuffer without a payload");
                 TRope payload = ev.Get()->GetPayload(*instr.PayloadId);
                 const auto& incomingChecksums = record.GetChecksums();
-                const bool hasIncomingPayloadChecksums = incomingChecksums.size() > 0;
+                const bool useIncomingChecksums = Config.EnableChecksums && !incomingChecksums.empty();
                 for (ui32 i = 0; i < selector.Size / SectorSize; ++i) {
                     auto it = payload.Position(SectorSize * i);
                     bool signatureCorrected = false;
@@ -500,13 +500,9 @@ namespace NKikimr::NDDisk {
                         signatureCorrected = true;
                         *it.ContiguousDataMut() = 0;
                     }
-                    // Mirror the write path: an unmodified sector may have reused the
-                    // sender-supplied checksum verbatim (never locally verified against the
-                    // bytes), so compare against that same value here instead of a freshly
-                    // computed hash. Only signature-corrected sectors, whose on-disk bytes
-                    // differ from what the sender originally hashed, are compared against a
-                    // checksum computed from the (corrected) bytes.
-                    const ui64 expected = hasIncomingPayloadChecksums && !signatureCorrected
+                    // The write path reuses sender checksums only for unmodified sectors
+                    // when checksums are enabled. Otherwise it hashes the on-disk bytes.
+                    const ui64 expected = useIncomingChecksums && !signatureCorrected
                         ? incomingChecksums[i] ^ PersistentBufferUniqueId
                         : CalculateChecksum(it);
                     if (data.Sectors[i + 1].Checksum != expected) {

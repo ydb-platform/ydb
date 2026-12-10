@@ -361,6 +361,17 @@ message TOffloadConfig {
 }
 
 message TPQTabletConfig {
+    message TTopicId {
+        // Id is the schemeshard PathId for FirstClass topics, or CM-provided OwnerId for federation topics.
+        optional uint64 Id = 1;
+        // OwnerId is the schemeshard TabletId for FirstClass topics, or CM-provided OwnerId for federation topics.
+        optional uint64 OwnerId = 2;
+        // Wall-clock ms timestamp (coordinator plan step) at which Id was stamped.
+        // 0 = Id filled at create (no legacy name-keyed fallback); non-zero = Id back-filled by an alter.
+        optional uint64 TxStep = 3;
+    }
+    optional TTopicId Id = 49;
+
     // Source service-consumer id identifying the replication that created this topic.
     optional string ReplicationSourceConsumer = 50;
 
@@ -538,6 +549,14 @@ message TPQTabletConfig {
     optional string SqsCloudId = 46 [default = ""];
     optional string SqsFolderId = 47 [default = ""];
     optional bool SqsExportMetrics = 48 [default = false];
+
+    enum EWriteMode {
+        WRITE_AVAILABLE = 0;
+        WRITE_UNAVAILABLE = 1;
+        WRITE_PROHIBITED = 2;
+    };
+
+    optional EWriteMode WriteMode = 51 [default = WRITE_AVAILABLE];
 }
 
 message THeartbeat {

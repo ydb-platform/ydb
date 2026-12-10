@@ -63,6 +63,54 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
 }
 
+Y_UNIT_TEST_TWIN(ReplicationConfigPreservesLocalIdAndWriteMode, HasLocalValues) {
+    using TConfig = NKikimrPQ::TPQTabletConfig;
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+
+    TConfig::TTopicId localId;
+    localId.SetId(10);
+    localId.SetOwnerId(20);
+    localId.SetTxStep(30);
+    TBalancerUpdate update{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+    };
+    if (HasLocalValues) {
+        update.TopicId = localId;
+        update.WriteMode = TConfig::WRITE_AVAILABLE;
+    }
+    SendBalancerUpdate(tc, std::move(update));
+    NotifyDatabasePath(tc);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+    auto* config = request->Record.MutableTabletConfig();
+    config->SetVersion(1);
+    config->AddPartitions()->SetPartitionId(0);
+    config->MutableId()->SetId(100);
+    config->MutableId()->SetOwnerId(200);
+    config->MutableId()->SetTxStep(300);
+    config->SetWriteMode(TConfig::WRITE_PROHIBITED);
+    config->MutablePartitionConfig()->SetLifetimeSeconds(3600);
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    WaitProposes(tc, captured);
+
+    const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(prepared.HasId(), HasLocalValues);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.HasWriteMode(), HasLocalValues);
+    if (HasLocalValues) {
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetId().SerializeAsString(), localId.SerializeAsString());
+    }
+    UNIT_ASSERT(prepared.GetWriteMode() == TConfig::WRITE_AVAILABLE);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
+}
+
 Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {
     TTestContext tc;
     tc.Prepare();

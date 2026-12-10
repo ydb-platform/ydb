@@ -52,93 +52,6 @@ public:
     };
 
     struct TPageCollection : public TThrRefBase {
-    private:
-        struct TPageByOffsetHash {
-            size_t operator()(const THolder<TPage>& page) const {
-                return THash<TPageOffset>()(page->Offset);
-            }
-
-            size_t operator()(TPageOffset offset) const {
-                return THash<TPageOffset>()(offset);
-            }
-        };
-
-        struct TPageByOffsetEq {
-            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const {
-                return a->Offset == b->Offset;
-            }
-
-            bool operator()(const THolder<TPage>& a, TPageOffset b) const {
-                return a->Offset == b;
-            }
-
-            bool operator()(TPageOffset a, const THolder<TPage>& b) const {
-                return a == b->Offset;
-            }
-        };
-
-        using TOffsetPages = THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq>;
-        using TIndexedPages = TPageMap<THolder<TPage>>;
-        using EPageAddressing = NPageCollection::EPageAddressing;
-
-        union TPageStorage {
-            TPageStorage() noexcept {}
-
-            ~TPageStorage() {}
-
-            TOffsetPages ByOffset;
-            TIndexedPages ByIndex;
-        };
-
-        struct TPageRange {
-            struct TIterator {
-                using value_type = THolder<TPage>;
-                using difference_type = std::ptrdiff_t;
-                using iterator_category = std::forward_iterator_tag;
-
-                const THolder<TPage>& operator*() const noexcept {
-                    if (const auto* indexed = std::get_if<TIndexedPages::TIterator>(&Position)) {
-                        return (**indexed).second;
-                    }
-                    return *std::get<TOffsetPages::const_iterator>(Position);
-                }
-
-                TIterator& operator++() {
-                    std::visit(
-                        [](auto& iterator) {
-                            ++iterator;
-                        },
-                        Position);
-                    return *this;
-                }
-
-                TIterator operator++(int) {
-                    auto copy = *this;
-                    ++*this;
-                    return copy;
-                }
-
-                bool operator==(const TIterator&) const = default;
-
-                std::variant<TOffsetPages::const_iterator, TIndexedPages::TIterator> Position;
-            };
-
-            TIterator begin() const noexcept {
-                return Collection.Addressing == EPageAddressing::PageIndex
-                    ? TIterator{ Collection.PageMap.ByIndex.begin() }
-                    : TIterator{ Collection.PageMap.ByOffset.begin() };
-            }
-
-            TIterator end() const noexcept {
-                return Collection.Addressing == EPageAddressing::PageIndex
-                    ? TIterator{ Collection.PageMap.ByIndex.end() }
-                    : TIterator{ Collection.PageMap.ByOffset.end() };
-            }
-
-            const TPageCollection& Collection;
-        };
-
-    public:
         Y_FORCE_INLINE TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
             if (Addressing == EPageAddressing::PageIndex) {
                 const auto pageId = offset.AsPageIndex();
@@ -219,6 +132,78 @@ public:
         ~TPageCollection() override;
 
     private:
+        struct TPageByOffsetHash {
+            size_t operator()(const THolder<TPage>& page) const { return THash<TPageOffset>()(page->Offset); }
+            size_t operator()(TPageOffset offset) const { return THash<TPageOffset>()(offset); }
+        };
+
+        struct TPageByOffsetEq {
+            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const { return a->Offset == b->Offset; }
+            bool operator()(const THolder<TPage>& a, TPageOffset b) const { return a->Offset == b; }
+            bool operator()(TPageOffset a, const THolder<TPage>& b) const { return a == b->Offset; }
+        };
+
+        using TOffsetPages = THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq>;
+        using TIndexedPages = TPageMap<THolder<TPage>>;
+        using EPageAddressing = NPageCollection::EPageAddressing;
+
+        union TPageStorage {
+            TPageStorage() noexcept {}
+
+            ~TPageStorage() {}
+
+            TOffsetPages ByOffset;
+            TIndexedPages ByIndex;
+        };
+
+        struct TPageRange {
+            struct TIterator {
+                using value_type = THolder<TPage>;
+                using difference_type = std::ptrdiff_t;
+                using iterator_category = std::forward_iterator_tag;
+
+                const THolder<TPage>& operator*() const noexcept {
+                    if (const auto* indexed = std::get_if<TIndexedPages::TIterator>(&Position)) {
+                        return (**indexed).second;
+                    }
+                    return *std::get<TOffsetPages::const_iterator>(Position);
+                }
+
+                TIterator& operator++() {
+                    std::visit(
+                        [](auto& iterator) {
+                            ++iterator;
+                        },
+                        Position);
+                    return *this;
+                }
+
+                TIterator operator++(int) {
+                    auto copy = *this;
+                    ++*this;
+                    return copy;
+                }
+
+                bool operator==(const TIterator&) const = default;
+
+                std::variant<TOffsetPages::const_iterator, TIndexedPages::TIterator> Position;
+            };
+
+            TIterator begin() const noexcept {
+                return Collection.Addressing == EPageAddressing::PageIndex
+                    ? TIterator{ Collection.PageMap.ByIndex.begin() }
+                    : TIterator{ Collection.PageMap.ByOffset.begin() };
+            }
+
+            TIterator end() const noexcept {
+                return Collection.Addressing == EPageAddressing::PageIndex
+                    ? TIterator{ Collection.PageMap.ByIndex.end() }
+                    : TIterator{ Collection.PageMap.ByOffset.end() };
+            }
+
+            const TPageCollection& Collection;
+        };
+
         TPage* FindPageByOffset(TPageOffset offset) const noexcept;
 
         const EPageAddressing Addressing: 1;

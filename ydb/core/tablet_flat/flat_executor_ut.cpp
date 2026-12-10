@@ -8549,7 +8549,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
                 return;
             }
             for (const auto& location : ev->Get()->Pages) {
-                v1IndexRequested |= location.Type == NTable::NPage::EPage::BTreeIndex;
+                if (location.Type == NTable::NPage::EPage::BTreeIndex) {
+                    UNIT_ASSERT(location.Offset.IsByteOffset());
+                    v1IndexRequested = true;
+                }
                 v2IndexRequested |= location.Type == NTable::NPage::EPage::BTreeIndexV2;
             }
         });

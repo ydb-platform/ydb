@@ -24,6 +24,16 @@ namespace NTabletFlatExecutor {
     };
 
     struct TSeat : public TIntrusiveListItem<TSeat> {
+    private:
+        struct TOffsetHash {
+            size_t operator()(TPageOffset offset) const noexcept {
+                return offset.IsPageIndex() ? offset.AsPageIndex() : THash<TPageOffset>{}(offset);
+            }
+        };
+
+        using TPinnedPages = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage, TOffsetHash>;
+
+    public:
         TSeat(const TSeat&) = delete;
 
         TSeat(ui64 uniqId, TAutoPtr<ITransaction> self)
@@ -71,7 +81,7 @@ namespace NTabletFlatExecutor {
         const TTxType TxType;
         NWilson::TSpan WaitingSpan;
         ui64 Retries = 0;
-        THashMap<TLogoBlobID, THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>> Pinned;
+        THashMap<TLogoBlobID, TPinnedPages> Pinned;
 
         THPTimer LatencyTimer;
         THPTimer CommitTimer;

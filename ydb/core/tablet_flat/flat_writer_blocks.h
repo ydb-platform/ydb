@@ -19,11 +19,8 @@ namespace NWriter {
         using TPageId = NTable::NPage::TPageId;
         using TPageOffset = NTable::NPage::TPageOffset;
         using TPageLocation = NTable::NPage::TPageLocation;
-<<<<<<< HEAD
         using TPageCollection = TPrivatePageCache::TPageCollection;
-=======
         using EPageAddressing = NPageCollection::EPageAddressing;
->>>>>>> 93e25076a7b (LocalDB: Use page IDs in the private cache for V1 (#62480))
 
         struct TResult : TMoveOnly {
             TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
@@ -48,7 +45,8 @@ namespace NWriter {
             , Addressing(addressing)
             , V2OnlyMode(v2Only)
             , Writer(Cone->CookieRange(1), Channel, block, V2OnlyMode)
-        {}
+        {
+        }
 
         explicit operator bool() const noexcept
         {

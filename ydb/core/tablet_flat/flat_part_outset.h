@@ -8,8 +8,6 @@ namespace NKikimr {
 namespace NTable {
 
     struct TPageCollectionComponents {
-<<<<<<< HEAD
-=======
         NPageCollection::TMeta OpenMeta() const {
             Y_ENSURE(RawMeta, "Page collection " << LargeGlobId.Lead << " has no raw metadata");
             return NPageCollection::TMeta(RawMeta, LargeGlobId.Group);
@@ -33,7 +31,6 @@ namespace NTable {
                 LargeGlobId, std::move(meta));
         }
 
->>>>>>> 93e25076a7b (LocalDB: Use page IDs in the private cache for V1 (#62480))
         // fully identified by this LargeGlobId
         NPageCollection::TLargeGlobId LargeGlobId;
         // raw serialized meta blob (parsed by StageParseMeta)

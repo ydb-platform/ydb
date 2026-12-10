@@ -8,27 +8,11 @@
 namespace NKikimr {
 namespace NPageCollection {
 
-<<<<<<< HEAD
-=======
-    // Index and data collection ids follow the part's slot layout and may differ
-    struct TBtreeSeed {
-        TLogoBlobID IndexCollectionId;
-        TLogoBlobID DataCollectionId;
-        NTable::NPage::TPageLocation Root;
-        ui32 LevelCount = 0;
-        bool QueueDataPages = true;
-        bool Sticky = false;
-        bool IndexCollectionSticky = false;
-
-        bool operator==(const TBtreeSeed&) const = default;
-    };
-
     enum class EPageAddressing : ui16 {
         ByteOffset,
         PageIndex,
     };
 
->>>>>>> 93e25076a7b (LocalDB: Use page IDs in the private cache for V1 (#62480))
     class IPageCollection : public TAtomicRefCount<IPageCollection> {
     public:
         virtual ~IPageCollection() = default;
@@ -51,6 +35,7 @@ namespace NPageCollection {
         virtual EPageAddressing GetPageAddressing() const noexcept {
             return EPageAddressing::ByteOffset;
         }
+
         /// Returns true when the collection carries both BTreeIndex and BTreeIndexV2 pages
         virtual bool SkipBTreeIndexV1Shadow() const noexcept { return false; }
         virtual void SetSkipBTreeIndexV1Shadow(bool) const noexcept { }

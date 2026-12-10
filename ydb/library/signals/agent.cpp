@@ -4,9 +4,9 @@
 namespace NKikimr::NColumnShard {
 
 TValueAggregationAgent::TValueAggregationAgent(const TString& signalName, const TCommonCountersOwner& signalsOwner)
-    : ValueSignalSum(signalsOwner.GetAggregationValue("SUM/" + signalName))
-    , ValueSignalMin(signalsOwner.GetAggregationValue("MIN/" + signalName))
-    , ValueSignalMax(signalsOwner.GetAggregationValue("MAX/" + signalName))
+    : ValueSignalSum(signalsOwner.GetLazyAggregationValue("SUM/" + signalName))
+    , ValueSignalMin(signalsOwner.GetLazyAggregationValue("MIN/" + signalName))
+    , ValueSignalMax(signalsOwner.GetLazyAggregationValue("MAX/" + signalName))
 {
 
 }
@@ -56,8 +56,16 @@ std::optional<NKikimr::NColumnShard::TSignalAggregations> TValueAggregationAgent
     return TSignalAggregations(sum, min, max);
 }
 
+void TValueAggregationAgent::DropReleasedClients() const {
+    Values.remove_if([](const auto& client) { return client.use_count() == 1; });
+}
+
 void TValueAggregationAgent::ResendStatus() const {
     TGuard<TMutex> g(Mutex);
+    if (!Written->load(std::memory_order_acquire)) {
+        DropReleasedClients();
+        return;
+    }
     std::optional<TSignalAggregations> aggr = GetAggregations();
     if (!!aggr) {
         ValueSignalMin->Set(aggr->Min);
@@ -72,7 +80,7 @@ void TValueAggregationAgent::ResendStatus() const {
 
 std::shared_ptr<NKikimr::NColumnShard::TValueAggregationClient> TValueAggregationAgent::GetClient() {
     TGuard<TMutex> g(Mutex);
-    return *Values.emplace(Values.end(), std::make_shared<TValueAggregationClient>());
+    return *Values.emplace(Values.end(), std::make_shared<TValueAggregationClient>(Written));
 }
 
 }

@@ -64,7 +64,8 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         // An existing cancellation may have been initiated by another caller or
         // an internal failure. Preserve its attribution and original issue.
         if (exportInfo->IsFinished() || exportInfo->IsCancelling() || exportInfo->IsDropping()
-            || exportInfo->IsAutoDropping() || publishingS3Completion) {
+            || exportInfo->IsAutoDropping() || publishingS3Completion)
+        {
             Send(Request->Sender, std::move(response), 0, Request->Cookie);
             return true;
         }

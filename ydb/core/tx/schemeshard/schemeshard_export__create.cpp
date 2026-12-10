@@ -1114,7 +1114,8 @@ private:
     }
 
     void PersistExportStateAndNotify(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db,
-            bool allowAutoDropping = true) {
+            bool allowAutoDropping = true)
+    {
         if (allowAutoDropping && PrepareCancelledExportDropping(Self, *exportInfo, db)) {
             ExportToResume = exportInfo->Id;
         }

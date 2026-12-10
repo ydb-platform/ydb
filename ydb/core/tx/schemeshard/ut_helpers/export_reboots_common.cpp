@@ -123,7 +123,8 @@ void Cancel(const TVector<TTypedScheme>& schemeObjects, const TString& request, 
 
             if (runtime.GetAppData().FeatureFlags.GetEnableExportAutoDropping()
                 && (response.GetResponse().GetEntry().GetStatus() == Ydb::StatusIds::SUCCESS
-                    || runtime.GetAppData().FeatureFlags.GetEnableExportCancelledAutoDropping())) {
+                    || runtime.GetAppData().FeatureFlags.GetEnableExportCancelledAutoDropping()))
+            {
                 TestDescribeResult(DescribePath(runtime, "/MyRoot/export-" + ToString(exportId)), {
                     NLs::PathNotExist,
                 });

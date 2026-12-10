@@ -471,8 +471,11 @@ void PrepareDropping(
         TExportInfo::EState droppingState,
         std::function<void(ui64)> func)
 {
-    Y_ABORT_UNLESS(IsIn({TExportInfo::EState::AutoDropping, TExportInfo::EState::AutoDroppingCancelled,
-        TExportInfo::EState::Dropping}, droppingState));
+    Y_ABORT_UNLESS(IsIn({
+        TExportInfo::EState::AutoDropping,
+        TExportInfo::EState::AutoDroppingCancelled,
+        TExportInfo::EState::Dropping,
+    }, droppingState));
 
     ss->TxIdToExport.erase(exportInfo.WaitTxId);
     exportInfo.DropIssue.clear();
@@ -506,7 +509,8 @@ void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb&
 bool PrepareCancelledExportDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db) {
     if (!exportInfo.IsCancelled()
         || !AppData()->FeatureFlags.GetEnableExportAutoDropping()
-        || !AppData()->FeatureFlags.GetEnableExportCancelledAutoDropping()) {
+        || !AppData()->FeatureFlags.GetEnableExportCancelledAutoDropping())
+    {
         return false;
     }
 

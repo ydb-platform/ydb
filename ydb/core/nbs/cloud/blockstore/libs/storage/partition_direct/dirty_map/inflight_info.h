@@ -163,6 +163,10 @@ public:
     // the host, and only then is it erased.
     void OnBelatedWrite(TWriteHostsState hosts);
 
+    // Stops waiting for the writes still in flight to these hosts. Their
+    // copies are left to the restore barrier.
+    void AbandonWrites(THostMask hosts);
+
     [[nodiscard]] EState GetState() const;
 
     // The subscription is triggered when the quorum is reached.
@@ -185,7 +189,8 @@ public:
     void EraseFailed(THostIndex host);
     // Confirmed hosts with no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
-    // Hosts whose copy is erased by address: it is there and no write failed.
+    // Hosts whose copy is erased by address: it is there, no write failed and
+    // none is abandoned.
     [[nodiscard]] THostMask GetHostsErasedByAddress() const;
     // The record still needs its PBuffer copies.
     [[nodiscard]] bool NeedsPBufferCopies() const;
@@ -251,6 +256,8 @@ private:
     THostMask Disabled;
     // What is known about the copies of the write on the PBuffer hosts.
     TWriteHostsState WriteHosts;
+    // Hosts whose unanswered writes are no longer waited for.
+    THostMask HostsWithAbandonedWrites;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

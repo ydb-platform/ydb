@@ -1,6 +1,8 @@
 #include "viewer.h"
 
 #include <library/cpp/json/json_writer.h>
+#include <ydb/library/actors/metrics/inmemory_backend.h>
+#include <util/generic/hash_set.h>
 #include <util/string/cast.h>
 #include <algorithm>
 #include <cmath>
@@ -65,7 +67,7 @@ void CapturePoint(void* opaque, TInstant timestamp, std::span<const TLineNumeric
 
 TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetricsStats& stats,
                           const TInMemoryMetricsConfig& config, TInstant now, TDuration period,
-                          bool includeHistory) {
+                          bool includeHistory, std::span<const TMetricPoolUsage> poolUsage, TStringBuf selectedPool) {
     NJson::TJsonValue root(NJson::JSON_MAP);
     root["timestamp_ms"] = now.MilliSeconds();
     const auto begin = now >= TInstant::Zero() + period ? now - period : TInstant::Zero();
@@ -105,6 +107,11 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
     usage["append_failures_total"] = stats.AppendFailuresTotal;
     auto& lines = root["lines"];
     lines.SetType(NJson::JSON_ARRAY);
+    struct TLineCounts {
+        ui64 Open = 0;
+        ui64 Closed = 0;
+    };
+    THashMap<TString, TLineCounts> counts;
     snapshot.Read([&](const TSnapshotView& view) {
         NJson::TJsonValue common(NJson::JSON_ARRAY);
         view.ForEachCommonLabel([&](const TLabel& label) {
@@ -115,6 +122,13 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
         });
         root["common_labels"] = std::move(common);
         view.ForEachLine([&](const TLineSnapshot& line) {
+            if (!poolUsage.empty()) {
+                auto& count = counts[line.PoolName];
+                ++(line.Closed ? count.Closed : count.Open);
+                if (selectedPool.empty() ? !line.Name.StartsWith("inmemory_metrics.") : line.PoolName != selectedPool) {
+                    return;
+                }
+            }
             NJson::TJsonValue item(NJson::JSON_MAP);
             item["id"] = line.LineId;
             item["pool"] = line.PoolName;
@@ -130,7 +144,19 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
             item["readable"] = frontend && frontend->ReadNumericRange;
             auto& fields = item["fields"];
             fields.SetType(NJson::JSON_ARRAY);
-            if (frontend && !frontend->Fields.empty()) {
+            if (!selectedPool.empty()) {
+                const auto fieldCount = frontend && !frontend->Fields.empty() ? frontend->Fields.size() : 1;
+                item["field_count"] = ui64(fieldCount);
+                THashSet<TStringBuf> seen;
+                for (size_t i = 0; i < fieldCount; ++i) {
+                    TStringBuf name = frontend && !frontend->Fields.empty() ? frontend->Fields[i].Name : TStringBuf(line.Name);
+                    if (seen.insert(name).second) {
+                        NJson::TJsonValue field(NJson::JSON_MAP);
+                        field["name"] = name;
+                        fields.AppendValue(std::move(field));
+                    }
+                }
+            } else if (frontend && !frontend->Fields.empty()) {
                 for (size_t i = 0; i < std::min(frontend->Fields.size(), MaxHistoryFields); ++i) {
                     NJson::TJsonValue field(NJson::JSON_MAP);
                     field["name"] = frontend->Fields[i].Name;
@@ -160,6 +186,32 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
             lines.AppendValue(std::move(item));
         });
     });
+    if (!poolUsage.empty()) {
+        auto& summaries = root["pools"];
+        summaries.SetType(NJson::JSON_ARRAY);
+        for (const auto& pool : poolUsage) {
+            const auto named = std::find_if(config.Pools.begin(), config.Pools.end(),
+                [&](const auto& entry) { return entry.Name == pool.Name; });
+            NJson::TJsonValue item(NJson::JSON_MAP);
+            item["name"] = pool.Name;
+            item["memory_bytes"] = named == config.Pools.end() ? config.MemoryBytes : named->MemoryBytes;
+            item["storage"] = named != config.Pools.end() && named->SharedMemoryPath ? "shmem" : "heap";
+            item["prefixes"].SetType(NJson::JSON_ARRAY);
+            if (named != config.Pools.end()) {
+                for (const auto& prefix : named->Prefixes) {
+                    item["prefixes"].AppendValue(prefix);
+                }
+            }
+            item["chunk_size_bytes"] = pool.ChunkSize;
+            item["total_chunks"] = pool.TotalChunks;
+            item["free_chunks"] = pool.FreeChunks;
+            item["used_chunks"] = pool.TotalChunks - pool.FreeChunks;
+            item["max_lines"] = pool.MaxLines;
+            item["open_lines"] = counts[pool.Name].Open;
+            item["closed_lines"] = counts[pool.Name].Closed;
+            summaries.AppendValue(std::move(item));
+        }
+    }
     return NJson::WriteJson(root, false);
 }
 
@@ -443,17 +495,27 @@ TString RenderOverviewPage() {
     return R"HTML(
 <link rel='stylesheet' href='../static/metric-chart/chart.css'>
 <style>
-.container.imo-page{width:100%;max-width:none;margin:0;padding:0 12px;box-sizing:border-box}.imo{font:13px/1.4 Arial,sans-serif;color:#30343b;margin:8px 0}.imo header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.imo header span{margin-left:auto;color:#707985}.imo a{color:#246da2}.imo button,.imo input,.imo select{font:inherit;padding:3px 7px;border:1px solid #cbd2dc;border-radius:4px;background:white}.imo h3{font-size:14px;margin:14px 0 6px}.imo table{width:100%;border-collapse:collapse}.imo th,.imo td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e8ee;vertical-align:top}.imo th{background:#f5f7fa}.imo-scroll{overflow:auto}.imo #imo-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.imo-summary-item{padding:8px 12px;background:#f5f7fa;border:1px solid #e3e7ed;border-radius:5px}.imo dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:8px 0}.imo dd{margin:0;overflow-wrap:anywhere}.imo td a{display:block}.imo-error{color:#a32828!important}.imo-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.imo-details section{min-width:0}.imo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.imo-card{min-width:0;border:1px solid #e3e7ed;border-radius:8px;padding:8px;background:white}.imo-card h3{margin:0 0 6px}.imo-card nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.imo-card nav a{font-size:12px}@media(max-width:1200px){.imo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:800px){.imo-grid{grid-template-columns:1fr}}@media(max-width:700px){.imo-details{grid-template-columns:1fr;gap:0}}
+.container.imo-page{width:100%;max-width:none;margin:0;padding:0 12px;box-sizing:border-box}.imo{font:13px/1.4 Arial,sans-serif;color:#30343b;margin:8px 0}.imo header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.imo #imo-status{margin-left:auto;color:#707985}.imo h2{margin:10px 0}.imo progress{display:block;width:100%;max-width:12em;height:7px;accent-color:#2678bc}.imo td{font-variant-numeric:tabular-nums}.imo a{color:#246da2}.imo button,.imo input,.imo select{font:inherit;padding:3px 7px;border:1px solid #cbd2dc;border-radius:4px;background:white}.imo h3{font-size:14px;margin:14px 0 6px}.imo table{width:100%;border-collapse:collapse}.imo th,.imo td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e8ee;vertical-align:top}.imo th{background:#f5f7fa}.imo-scroll{overflow:auto}.imo #imo-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.imo-summary-item{padding:8px 12px;background:#f5f7fa;border:1px solid #e3e7ed;border-radius:5px}.imo dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:8px 0}.imo dd{margin:0;overflow-wrap:anywhere}.imo td a,.imo td small{display:block}.imo td small{color:#626d79;margin-top:3px}.imo-error{color:#a32828!important}.imo-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.imo-details section{min-width:0}.imo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.imo-card{min-width:0;border:1px solid #e3e7ed;border-radius:8px;padding:8px;background:white}.imo-card h3{margin:0 0 6px}.imo-card nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.imo-card nav a{font-size:12px}@media(max-width:1200px){.imo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:800px){.imo-grid{grid-template-columns:1fr}}@media(max-width:700px){.imo-details{grid-template-columns:1fr;gap:0}}
 </style>
 <div class='imo' id='imo-root'>
-<header><a href='metrics'>Metric viewer</a><label>History <select id='imo-period' aria-label='History range'><option value='60'>1 min</option><option value='300' selected>5 min</option><option value='900'>15 min</option><option value='3600'>1 hour</option></select></label><button id='imo-now' type='button'>Now</button><label><input id='imo-live' type='checkbox'> Live via JSON</label><button id='imo-refresh' type='button'>Refresh</button><span id='imo-status' role='status'>Loading registry...</span></header>
+<nav><a href='metrics'>Metric viewer</a><span id='imo-back' hidden> / <a href='metrics?page=overview'>Overview</a></span></nav>
+<h2 id='imo-title'>Memory pools</h2>
+<header><span id='imo-history'><label>History <select id='imo-period' aria-label='History range'><option value='60'>1 min</option><option value='300' selected>5 min</option><option value='900'>15 min</option><option value='3600'>1 hour</option></select></label> <button id='imo-now' type='button'>Now</button></span><label><input id='imo-live' type='checkbox'> Live via JSON</label><button id='imo-refresh' type='button'>Refresh</button><span id='imo-status' role='status'>Loading...</span></header>
 <div id='imo-summary'></div>
-<div class='imo-grid' id='imo-cards'></div>
+<div id='imo-content'></div>
+<template id='imo-overview-template'>
+<section class='imo-scroll'><table aria-label='Memory pools'><thead><tr><th>Pool</th><th>Metric prefixes</th><th>Storage</th><th>Budget</th><th>Chunk size</th><th>Used / total chunks</th><th>Free chunks</th><th>Active lines</th><th>Closed lines</th></tr></thead><tbody id='imo-pools'></tbody></table></section>
+<h3>Registry history</h3><div class='imo-grid' id='imo-cards'></div>
 <div class='imo-details'><section><h3>Registry configuration</h3><dl id='imo-config'></dl></section>
 <section><h3>Storage state</h3><dl id='imo-storage'></dl></section></div>
+</template>
+<template id='imo-pool-template'>
+<section><h3>Pool configuration</h3><dl id='imo-config'></dl></section>
 <section><h3>Chunk allocation by storage line</h3><div id='imo-allocation'></div></section>
 <h3>Metric lines</h3><input id='imo-filter' type='search' aria-label='Filter metric lines' placeholder='Filter by metric or labels'>
-<div class='imo-scroll'><table><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Series</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
+<div class='imo-scroll'><table aria-label='Metric lines'><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Series</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
+<p id='imo-empty' hidden>No matching lines.</p>
+</template>
 </div>
 <script type='module' src='../static/inmemory-metrics/overview.js'></script>
 )HTML";

@@ -7124,7 +7124,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         )");
         const ui64 pinnedBytes = consumer->GetReport().Used;
         limitOverride = 0;
-        runtime.Send(new IEventHandle(cacheActor, helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(new IEventHandle(cacheActor, helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, 0)));
         runtime.WaitFor("HNSW cache eviction", [&] { return !cached(); });
         UNIT_ASSERT_GT(consumer->GetReport().Used, 0);
         UNIT_ASSERT_LE(consumer->GetReport().Used, pinnedBytes);
@@ -8082,7 +8082,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             return count;
         };
         auto setLimit = [&] {
-            runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+            runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, *limit)));
         };
         setLimit();
         runtime.WaitFor("one HNSW graph evicted", [&] { return ready() != fixture.Count; });
@@ -8130,7 +8130,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto used = consumer->GetReport().Used;
         UNIT_ASSERT_GT(used, 0u);
         limit = ZeroLimit ? 0 : used - 1;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, *limit)));
         runtime.WaitFor("HNSW graph evicted", [&] { return !fixture.Index(); });
         const auto before = rebuildRequests;
         fixture.Read();
@@ -8148,7 +8148,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(rebuildRequests, exhausted);
 
         limit = 64_MB;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, *limit)));
         fixture.Warm(); // A real grant increase may start a fresh bounded attempt.
     }
 
@@ -8700,7 +8700,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                 delayed = ev.Release();
             }
         });
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(64_MB)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, 64_MB)));
         runtime.WaitFor("HNSW memory grant", [&] { return shard->GetHnswCacheMemoryLimit() == 64_MB; });
         UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
             "ALTER TABLE `/Root/hnsw-lifecycle` ADD COLUMN extra String;"), "SUCCESS");
@@ -8859,7 +8859,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto pinned = fixture.Acquire("generation", fixture.Client)->Get()->Graph->CreateView(
             {10, 0}, std::make_shared<THnswIndexChanges>());
         graph.reset();
-        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(new IEventHandle(fixture.Cache, fixture.Client, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, 0)));
         // The owner's still-live generation remains discoverable until it
         // handles the pressure notification and invalidates its publication.
         UNIT_ASSERT(fixture.Acquire("generation", fixture.Client)->Get()->Error.empty());

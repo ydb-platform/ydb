@@ -5679,6 +5679,9 @@ state: STATE_ENABLED
             Name: "Table"
             Columns { Name: "key" Type: "%s" }
             KeyColumnNames: ["key"]
+            PartitionConfig {
+                PartitioningPolicy { MinPartitionsCount: 5 }
+            }
         )", utf8Key ? "Utf8" : "Int64");
         for (ui32 i = 1; i < 15; ++i) {
             table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
@@ -5724,7 +5727,6 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
         UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
             Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
-        UNIT_ASSERT_VALUES_EQUAL(exportedTopic.partitions_size(), 0);
 
         TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {

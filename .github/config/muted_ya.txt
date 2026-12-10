@@ -50,6 +50,8 @@ ydb/core/kqp/ut/query unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS-ColumnStore
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
+ydb/core/kqp/ut/service KqpService.PatternCache
+ydb/core/mind/hive/ut THiveTest.TestCutHistoryRetainedAcrossHiveReconnect
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrainViaMaintenanceApi
 ydb/core/mind/hive/ut THiveTestWithTenants.TestSetDown
@@ -160,6 +162,10 @@ ydb/tests/functional/serializable test.py.test_local
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v1]
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[18]
+ydb/tests/functional/tpc/medium py3test.[test_clickbench.py] chunk
+ydb/tests/functional/tpc/medium py3test.[test_clickbench_wm.py] chunk
+ydb/tests/functional/tpc/medium test_clickbench.py.TestClickbench.test_clickbench[Query00]
+ydb/tests/functional/tpc/medium test_clickbench_wm.py.TestClickbenchWM.test
 ydb/tests/functional/ydb_cli test_ydb_interactive_ai.py.TestToolsOpenAI.test_request_interrupting
 ydb/tests/functional/ydb_cli test_ydb_topic.py.TestTopicArchive.test_export_resumes_from_committed_offset
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk

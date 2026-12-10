@@ -1,6 +1,15 @@
 package NKikimrConfig;
 option java_package = "ru.yandex.kikimr.proto";
 
+message TGeneratedColumnBuildConfig {
+    optional uint64 MaxProgramBytes = 1 [default = 1048576];
+    optional uint64 ProgramMemoryLimitBytes = 2 [default = 33554432];
+    optional uint32 MaxEvaluationBatchRows = 3 [default = 5000];
+    // Byte limits cover the serialized key and cells. Each row must fit on its own.
+    optional uint64 MaxEvaluationBatchBytes = 4 [default = 33554432];
+    optional uint64 MaxResultBatchBytes = 5 [default = 33554432];
+}
+
 message TDataShardConfig {
     optional string BackupTaskName = 1 [default = "backup"];
     optional uint32 BackupTaskPriority = 2 [default = 10];
@@ -35,4 +44,5 @@ message TDataShardConfig {
     optional uint32 KeyAccessSampleCollectionMinIntervalSeconds = 27 [default = 5];
     optional uint32 KeyAccessSampleCollectionMaxIntervalSeconds = 28 [default = 60];
     optional uint32 KeyAccessSampleValidityIntervalSeconds = 29 [default = 30];
+    optional TGeneratedColumnBuildConfig GeneratedColumnBuild = 34;
 }

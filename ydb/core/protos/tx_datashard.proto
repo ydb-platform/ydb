@@ -587,6 +587,8 @@ message TInitiateBuildIndex {
     optional uint64 TableSchemaVersion = 3;
 
     optional NKikimrSchemeOp.TIndexDescription IndexDescription = 4;
+    optional uint64 BuildIndexId = 5;
+    optional uint32 BuildColumnId = 6;
 }
 
 message TPrepareIndexValidation {
@@ -610,6 +612,7 @@ message TFinalizeBuildIndex {
     // Additional snapshot to remove in the same transaction (vector index delta scan).
     optional uint64 ExtraSnapshotStep = 7;
     optional uint64 ExtraSnapshotTxId = 8;
+    optional uint32 BuildColumnId = 9;
 }
 
 message TDropIndexNotice {

@@ -28,6 +28,47 @@ owner registers lines, edits labels, builds snapshots, collects statistics,
 maintains line history and chooses chunks for reuse. There are no backend or
 per-line mutexes, and no synchronous allocation path in `Append`.
 
+## Named memory pools and process restarts
+
+The default pool serves lines without a matching rule. Configure additional
+pools in the actor system config, for example:
+
+```yaml
+actor_system_config:
+  default_metric_pool_bytes: 8388608
+  in_memory_metric_pool:
+    - name: disk
+      prefix: ["ddisk."]
+      memory_bytes: 4194304
+      chunk_size_bytes: 4096
+      shared_memory_path: /dev/shm/ydb-metrics/ddisk
+```
+
+The existing allowlist applies before routing. The longest matching prefix wins.
+Pool names and exact prefixes must be unique. Each pool has its own payload
+budget, chunk size, line limit, refill queue and eviction heap. Named budgets
+add to the default budget. A full pool can drop writes or evict its history
+independently. Catalog IDs and snapshots span the registry.
+
+Omit the path to use heap storage. For shared memory, provision a private tmpfs
+directory accessible to the node. The server appends the node ID to the path.
+An exclusive file lock covers the lifetime of the mapping, including pinned
+snapshots. Reopening requires the same chunk geometry and segment format.
+To resize or discard a pool, stop its owner and provision a fresh path.
+The payload budget excludes mapped slot headers and page alignment.
+Retention covers process restarts while the tmpfs and file survive.
+
+Each slot publishes a committed length and timestamp index after writing the
+payload. Recovery scans published slots and treats even a partially filled
+chunk as sealed. It discards the writer cache, pins and queues. A producer
+registering the same canonical key, common labels and compatible frontend
+schema makes its retained generations readable in the catalog under separate
+closed line IDs. Selection by key returns the current generation. Historical
+timestamps use the writer's saved clock conversion and codec step. A changed
+schema or compiler type signature leaves the old slots available for eviction.
+Custom frontends using shared storage must specify a stable, pointer-free chunk
+format identity and support independent reads of committed chunk prefixes.
+
 The registry is a producer-facing adapter. Registration, label updates and
 snapshot requests enter a lock-free command queue, limited by
 `MaxPendingRequests` (default 1024). Rejection is immediate if the queue is full

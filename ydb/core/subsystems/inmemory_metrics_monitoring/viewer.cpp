@@ -71,7 +71,19 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
     const auto begin = now >= TInstant::Zero() + period ? now - period : TInstant::Zero();
     root["begin_ms"] = begin.MilliSeconds();
     auto& limits = root["config"];
-    limits["memory_bytes"] = config.MemoryBytes;
+    ui64 budget = config.MemoryBytes;
+    auto& pools = limits["pools"];
+    pools.SetType(NJson::JSON_ARRAY);
+    for (const auto& pool : config.Pools) {
+        budget += pool.MemoryBytes;
+        NJson::TJsonValue item(NJson::JSON_MAP);
+        item["name"] = pool.Name;
+        item["memory_bytes"] = pool.MemoryBytes;
+        item["chunk_size_bytes"] = pool.ChunkSizeBytes;
+        item["storage"] = pool.SharedMemoryPath.empty() ? "heap" : "shmem";
+        pools.AppendValue(std::move(item));
+    }
+    limits["memory_bytes"] = budget;
     limits["chunk_size_bytes"] = config.ChunkSizeBytes;
     limits["max_lines"] = config.MaxLines;
     limits["max_pending_requests"] = config.MaxPendingRequests;
@@ -105,6 +117,7 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
         view.ForEachLine([&](const TLineSnapshot& line) {
             NJson::TJsonValue item(NJson::JSON_MAP);
             item["id"] = line.LineId;
+            item["pool"] = line.PoolName;
             item["chunks"] = line.GetChunkCount();
             item["name"] = line.Name;
             item["labels"] = Labels(line.Labels);

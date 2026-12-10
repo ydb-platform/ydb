@@ -107,7 +107,7 @@ namespace {
                 if (!TCodec::Unpack(&cursor, end, &delta, &tag) || (first && tag != 0)) return;
                 if (tag == 0) timestamp = delta;
                 else {
-                    const ui64 step = TCodec::TimestampStep();
+                    const ui64 step = snapshot.TimestampStep;
                     if (delta > (((ui64(1) << 62) - 1) - timestamp) / step) return;
                     timestamp += delta * step;
                 }
@@ -149,6 +149,13 @@ TDynamicGroupSchema::TDynamicGroupSchema(TVector<TDynamicGroupField> fields, EGr
         for (const auto& label : Definitions[i].Labels) LabelViews[i].push_back({label.Name, label.Value});
         Metadata.push_back({Definitions[i].Name, LabelViews[i]});
     }
+    StorageFormat = "dynamic-group-v1";
+    TimestampStep = TDynamicGroupFrontend::TCodec::TimestampStep();
+    Format.push_back(static_cast<char>(Mode));
+    for (const auto& field : Definitions) {
+        Format.push_back(static_cast<char>(field.Type));
+    }
+    RuntimeFormat = Format;
     Fields = Metadata;
 }
 

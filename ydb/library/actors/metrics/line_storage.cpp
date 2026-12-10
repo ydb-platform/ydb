@@ -1,4 +1,5 @@
 #include "line_storage.h"
+#include "shared_pool.h"
 
 #include <ydb/library/actors/util/datetime.h>
 #include <thread>
@@ -7,14 +8,24 @@
 
 namespace NActors {
 
-    TChunkPool::TChunkPool(ui32 chunkCount, ui32 chunkSize)
+    TChunkPool::TChunkPool(ui32 chunkCount, ui32 chunkSize, const TString& sharedPath)
     {
+        if (sharedPath) {
+            Mapping = std::make_unique<TSharedMetricMapping>(sharedPath, chunkCount, chunkSize);
+        }
         Storage.reserve(chunkCount);
         for (ui32 i = 0; i < chunkCount; ++i) {
-            Storage.push_back(std::make_unique<TChunk>(i, chunkSize));
-            Free.push_back(Storage.back().get());
+            auto chunk = std::make_unique<TChunk>(i, chunkSize, Mapping ? Mapping->Payload(i) : nullptr);
+            chunk->Pool = this;
+            chunk->SharedSlot = Mapping ? Mapping->Slot(i) : nullptr;
+            if (!chunk->SharedSlot || !chunk->SharedSlot->Publication) {
+                Free.push_back(chunk.get());
+            }
+            Storage.push_back(std::move(chunk));
         }
     }
+
+    TChunkPool::~TChunkPool() = default;
 
     TChunk* TChunkPool::TryAcquire() {
         if (Free.empty()) {
@@ -75,6 +86,9 @@ namespace NActors {
     }
 
     void TChunkPool::Return(TChunk* chunk) noexcept {
+        if (chunk->SharedSlot) {
+            chunk->SharedSlot->Invalidate();
+        }
         UnaccountedChunks.erase(chunk);
         AccountedCommittedBytes -= chunk->AccountedCommittedBytes;
         chunk->AccountedCommittedBytes = 0;
@@ -114,10 +128,14 @@ namespace NActors {
         TInstant DecodeTs(const TTimeAnchor& anchor, NHPTimer::STime ts) noexcept {
             // Quantized timestamps can precede the registry's clock anchor.
             // Convert the magnitude before constructing an unsigned duration.
+            const auto micros = [&](ui64 cycles) {
+                return TDuration::MicroSeconds(anchor.CyclesPerSecond
+                    ? double(cycles) / anchor.CyclesPerSecond * 1e6 : Ts2Us(cycles));
+            };
             if (ts < anchor.BaseCycles) {
-                return anchor.BaseWallClock - TDuration::MicroSeconds(Ts2Us(ui64(anchor.BaseCycles) - ui64(ts)));
+                return anchor.BaseWallClock - micros(ui64(anchor.BaseCycles) - ui64(ts));
             }
-            return anchor.BaseWallClock + TDuration::MicroSeconds(Ts2Us(ui64(ts) - ui64(anchor.BaseCycles)));
+            return anchor.BaseWallClock + micros(ui64(ts) - ui64(anchor.BaseCycles));
         }
 
         bool TryPinChunk(TChunk* chunk) noexcept {
@@ -137,14 +155,14 @@ namespace NActors {
     TLineSnapshot::~TLineSnapshot() = default;
 
     TInstant TLineSnapshot::DecodeTimestampTs(NHPTimer::STime ts) const noexcept {
-        return Owner ? NInMemoryMetricsPrivate::DecodeTs(Owner->Anchor, ts) : TInstant::Zero();
+        return Owner ? NInMemoryMetricsPrivate::DecodeTs(TimeAnchor, ts) : TInstant::Zero();
     }
 
     NInMemoryMetricsPrivate::TSnapshot::TSnapshot() = default;
 
     NInMemoryMetricsPrivate::TSnapshot::~TSnapshot() {
         for (const auto& chunk : SnapshotChunks) {
-            Pool->ReleasePin(chunk.Chunk);
+            chunk.Chunk->Pool->ReleasePin(chunk.Chunk);
         }
     }
 

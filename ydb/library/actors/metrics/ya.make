@@ -1,6 +1,8 @@
 LIBRARY()
 
 SRCS(
+    shared_pool.h
+    shared_pool.cpp
     chunk_reserve.h
     inmemory_backend.cpp
     inmemory_backend.h

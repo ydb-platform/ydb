@@ -666,11 +666,23 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     const ui32 systemPoolId = appData->SystemPoolId;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters = appData->Counters;
 
-    setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry({
-        .MemoryBytes = 8ull << 20,
+    NActors::TInMemoryMetricsConfig metricConfig{
+        .MemoryBytes = systemConfig.GetDefaultMetricPoolBytes(),
         .MaxLines = 4096,
         .AllowedMetricPrefixes = {"ddisk.", "harmonizer.", "actor_system.", "inmemory_metrics."},
-    }));
+    };
+    for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
+        auto& pool = metricConfig.Pools.emplace_back();
+        pool.Name = source.GetName();
+        pool.Prefixes.assign(source.GetPrefix().begin(), source.GetPrefix().end());
+        pool.MemoryBytes = source.GetMemoryBytes();
+        pool.ChunkSizeBytes = source.GetChunkSizeBytes();
+        pool.MaxLines = source.GetMaxLines();
+        if (source.GetSharedMemoryPath()) {
+            pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
+        }
+    }
+    setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry(std::move(metricConfig)));
 
     if (auto* mon = appData->Mon) {
         auto monitoring = NActorSystemMonitoring::MakeConfig(

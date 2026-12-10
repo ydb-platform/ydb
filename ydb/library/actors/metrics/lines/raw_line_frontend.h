@@ -94,6 +94,8 @@ namespace NActors {
                 .Name = "raw",
                 .ReadRange = &TRawLineFrontend<TValue, TStoragePolicy>::ReadRange,
                 .ReadNumericRange = &ReadNumericRange,
+                .StorageFormat = MetricStorageFormat<TRawLineFrontend<TValue, TStoragePolicy>>(),
+                .TimestampStep = MetricTimestampStep<TStoragePolicy>(),
             };
             return descriptor;
         }

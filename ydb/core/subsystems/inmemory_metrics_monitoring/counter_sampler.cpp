@@ -29,9 +29,15 @@ struct TPage {
 // a subset of pages when a producer adds or removes a counter.
 class TCounterVisitor final : public ICountableConsumer {
 public:
+    explicit TCounterVisitor(const THashMap<uint128, ui64>& previousTotals)
+        : PreviousTotals(previousTotals)
+    {}
+
     std::array<TVector<TPage>, 128> Buckets;
+    THashMap<uint128, ui64> CurrentTotals;
 
 private:
+    const THashMap<uint128, ui64>& PreviousTotals;
     TVector<NActors::TLabel> Labels;
     TVector<uint128> GroupIds{{0, 0}};
 
@@ -49,16 +55,26 @@ private:
         }
     }
 
-    void Add(TString fieldName, uint128 id, EGroupValueType type, TLineNumericValue value) {
+    void Add(TString fieldName, uint128 id, EGroupValueType type, TLineNumericValue value, bool delta = false) {
         auto& pages = Buckets[id.first % Buckets.size()];
         if (pages.empty() || pages.back().Fields.size() == TDynamicGroupSchema::MaxFields) {
             pages.emplace_back();
         }
         auto& page = pages.back();
-        const ui64 identity[] = {id.first, id.second, static_cast<ui64>(type)};
+        // Keep delta chunks distinct from previously stored totals for the same fields.
+        const ui64 format = static_cast<ui64>(type) | (ui64(delta) << 8);
+        const ui64 identity[] = {id.first, id.second, format};
         page.SchemaId = CityHash128WithSeed(reinterpret_cast<const char*>(identity), sizeof(identity), page.SchemaId);
         page.Fields.push_back({std::move(fieldName), Labels, type});
         page.Values.push_back(value);
+    }
+
+    void AddDelta(const TString& field, uint128 id, ui64 total) {
+        CurrentTotals.emplace(id, total);
+        auto previous = PreviousTotals.find(id);
+        if (previous != PreviousTotals.end() && total >= previous->second) {
+            Add(field, id, EGroupValueType::Unsigned, total - previous->second, /*delta=*/true);
+        }
     }
 
     TString ServiceMetric() const {
@@ -87,7 +103,10 @@ private:
         PushSensor(name, value);
         const auto id = HashLabel(GroupIds.back(), name, value);
         if (counter->ForDerivative()) {
-            Add(std::move(fieldName), id, EGroupValueType::Unsigned, ui64(counter->Val()));
+            const auto total = counter->Val();
+            if (total >= 0) {
+                AddDelta(fieldName, id, total);
+            }
         } else {
             Add(std::move(fieldName), id, EGroupValueType::Signed, i64(counter->Val()));
         }
@@ -108,7 +127,13 @@ private:
             const double bound = snapshot->UpperBound(i);
             const TString upper = bound == Max<double>() ? TString("+Inf") : ToString(bound);
             Labels.push_back({"upper_bound", upper});
-            Add(field, HashLabel(histogram, field, upper), EGroupValueType::Unsigned, snapshot->Value(i));
+            const auto id = HashLabel(histogram, field, upper);
+            const auto count = snapshot->Value(i);
+            if (derivative) {
+                AddDelta(field, id, count);
+            } else {
+                Add(field, id, EGroupValueType::Unsigned, count);
+            }
             Labels.pop_back();
         }
         Labels.resize(depth);
@@ -122,6 +147,7 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
     };
     TIntrusivePtr<TDynamicCounters> Counters;
     THashMap<uint128, TWriter> Writers;
+    THashMap<uint128, ui64> PreviousTotals;
 
     void Collect() {
         Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
@@ -129,8 +155,10 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
         if (!metrics) {
             return;
         }
-        TCounterVisitor sample;
+        TCounterVisitor sample(PreviousTotals);
         Counters->Accept({}, {}, sample);
+        // Keep only series seen on this tick. Append retries reuse the computed deltas.
+        PreviousTotals.swap(sample.CurrentTotals);
         THashMap<uint128, TWriter> next;
         bool pending = false;
         for (auto& bucket : sample.Buckets) {

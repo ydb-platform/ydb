@@ -58,6 +58,12 @@ The sampler keeps the original labels. If the tree has no `sensor` label,
 it also exposes the leaf value as `sensor`. Entries outside a named service
 are skipped. Histogram buckets carry `upper_bound` and `histogram_type`
 (`rate` or `gauge`) in addition to the sensor labels.
+For derivative counters and derivative histogram buckets, each stored point is
+the unsigned increase since the previous observation of the same labeled series.
+A steady total produces zero. The first observation, a decrease, or a return
+after an absent tick establishes a new baseline and emits no delta. Baselines
+are local to the sampler process. Gauges and gauge histograms store their
+current values. A delta is a count per sampling interval, without time normalization.
 The sampler packs up to 128 logical fields into a group line. Configure the
 named pool in the actor system config to override its budget or set a tmpfs path.
 

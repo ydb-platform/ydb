@@ -54,8 +54,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         TxId = ev->Get()->TxId;
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (CdcOperation != ECdcOperation::None) {
-            DescribeDst(DstPathId);
-            Become(&TThis::StateDescribeCdcTable);
+            DescribeCdcTable();
         } else if (IsTopicTarget(Kind)) {
             DescribeTopic(false);
         } else {
@@ -67,6 +66,11 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(pathId);
         request->Record.MutableOptions()->SetShowPrivateTable(Kind == TReplication::ETargetKind::CdcTopic);
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId));
+    }
+
+    void DescribeCdcTable() {
+        DescribeDst(DstPathId);
+        Become(&TThis::StateDescribeCdcTable);
     }
 
     STATEFN(StateDescribeCdcTable) {
@@ -340,11 +344,40 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             // An already collected path id resolves to an empty path, which
             // ALTER reports as a name conflict. Confirm that it is absent.
             AlterError = record.GetReason();
-            DescribeDst(DstPathId);
-            return Become(&TThis::StateCheckDst);
+            return CheckDst();
         default:
             return Error(record.GetStatus(), record.GetReason());
         }
+    }
+
+    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+        if (!WaitingForCompletion || ev->Get()->Record.GetTxId() != TxId) {
+            return;
+        }
+
+        CompleteAlter();
+    }
+
+    void SubscribeTx(ui64 txId) {
+        YDB_LOG_DEBUG("Subscribe tx",
+            {"txId", txId});
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
+    }
+
+    void CompleteAlter() {
+        if (ClearingCdcSetup) {
+            ClearingCdcSetup = false;
+            AllocateTxId();
+        } else {
+            Success();
+        }
+    }
+
+    void CheckDst() {
+        DescribeDst(DstPathId);
+        Become(&TThis::StateCheckDst);
     }
 
     STATEFN(StateCheckDst) {
@@ -366,48 +399,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         }
 
         return Error(NKikimrScheme::StatusNameConflict, AlterError);
-    }
-
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        if (!WaitingForCompletion || ev->Get()->Record.GetTxId() != TxId) {
-            return;
-        }
-
-        CompleteAlter();
-    }
-
-    void CompleteAlter() {
-        if (ClearingCdcSetup) {
-            ClearingCdcSetup = false;
-            AllocateTxId();
-        } else {
-            Success();
-        }
-    }
-
-    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        if (SchemeShardId != ev->Get()->TabletId) {
-            return;
-        }
-
-        Retry();
-    }
-
-    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        Retry();
     }
 
     void DestinationMissing() {
@@ -539,6 +530,23 @@ public:
     }
 
 private:
+    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        if (SchemeShardId != ev->Get()->TabletId) {
+            return;
+        }
+
+        Retry();
+    }
+
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+        Retry();
+    }
+
     const TActorId Parent;
     const ui64 SchemeShardId;
     const ui64 ReplicationId;

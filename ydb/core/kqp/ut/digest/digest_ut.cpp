@@ -599,7 +599,7 @@ Y_UNIT_TEST_SUITE(Digest) {
         UNIT_ASSERT_GT(scanTasks, 0);
     }
 
-    Y_UNIT_TEST(PublicationCancellationAbortsRunningScan) {
+    Y_UNIT_TEST_TWIN(PublicationCancellationAbortsRunningScan, CancelAfter) {
         auto settings = ChecksumTableSettings();
         settings.SetUseRealThreads(false).SetNodeCount(2);
         settings.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
@@ -614,17 +614,25 @@ Y_UNIT_TEST_SUITE(Digest) {
         )"));
         UNIT_ASSERT_C(setup.IsSuccess(), setup.GetIssues().ToString());
 
+        const auto cancelAfter = TDuration::Seconds(10);
         TActorId scanSession;
         auto scan = runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](auto& ev) {
             if (ev->Get()->IsInternalCall() && ev->Get()->GetRequestType() == NRequestTypes::ChecksumTable && ev->Get()->GetSessionId()) {
                 scanSession = ev->GetRecipientRewrite();
+                if (CancelAfter) {
+                    UNIT_ASSERT(ev->Get()->GetOperationTimeout() > cancelAfter);
+                }
             }
         });
         TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> tasks(runtime, [](const auto& ev) {
             return ev->Get()->Record.GetUseBatchPool();
         });
-        auto query =
-            session.ExecuteDataQuery("CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))", TTxControl::BeginTx().CommitTx());
+        TExecDataQuerySettings querySettings;
+        if (CancelAfter) {
+            querySettings.CancelAfter(cancelAfter).OperationTimeout(TDuration::Minutes(1));
+        }
+        auto query = session.ExecuteDataQuery("CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))",
+            TTxControl::BeginTx().CommitTx(), querySettings);
         runtime.WaitFor("checksum scan tasks", [&] {
             return scanSession && !tasks.empty();
         }, TDuration::Seconds(10));
@@ -633,14 +641,21 @@ Y_UNIT_TEST_SUITE(Digest) {
         auto abort = runtime.AddObserver<TEvKqp::TEvAbortExecution>([&](auto& ev) {
             aborted |= ev->Sender == scanSession;
         });
-        auto close = session.Close();
+        TAsyncStatus close;
+        if (CancelAfter) {
+            runtime.SimulateSleep(cancelAfter);
+        } else {
+            close = session.Close();
+        }
         runtime.WaitFor("inner session aborting its scan", [&] {
             return aborted;
         }, TDuration::Seconds(10));
         tasks.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(query).GetStatus(), EStatus::CANCELLED);
-        const auto closed = runtime.WaitFuture(close);
-        UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
+        if (!CancelAfter) {
+            const auto closed = runtime.WaitFuture(close);
+            UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
+        }
     }
 
     Y_UNIT_TEST(PublicationReportsSourceScanStatsAndRu) {

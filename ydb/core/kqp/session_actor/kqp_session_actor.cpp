@@ -1278,9 +1278,9 @@ public:
                 ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
                 co_return;
             }
-            const auto& deadlines = QueryState->QueryDeadlines;
+            // The proxy delivers CancelAfter via TEvAbortExecution. Only an operation timeout should expire the scan.
             ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
-                deadlines.CancelAt ? Min(deadlines.TimeoutAt, deadlines.CancelAt) : deadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->QueryDeadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
                 QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
             ++QueryState->CurrentTx;
             QueryState->Commited = QueryState->Commit;

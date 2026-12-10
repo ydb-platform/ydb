@@ -91,10 +91,15 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
         constexpr ui32 nodeCount = 4;
         constexpr const char* goodBalancer = "good-balancer.test";
         constexpr const char* otherBalancer = "other-balancer.test";
+        constexpr const char* temporaryBalancer = "temporary-balancer.test:2135";
+        constexpr const char* overlappingBalancer = "overlapping-balancer.test:2135";
 
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetEnableBalancerNodeSplit(enabled);
         config.MutablePQConfig()->AddGoodBalancers(goodBalancer);
+        config.MutablePQConfig()->AddTemporaryBalancers(temporaryBalancer);
+        config.MutablePQConfig()->AddGoodBalancers(overlappingBalancer);
+        config.MutablePQConfig()->AddTemporaryBalancers(overlappingBalancer);
         // All requests must go through the same discovery cache.
         config.MutableGRpcConfig()->SetGRpcProxyCount(1);
         NYdb::TKikimrWithGrpcAndRootSchema server(config, {}, {}, false, nullptr, nullptr, 0, nodeCount);
@@ -113,6 +118,7 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
         auto stub = TDiscovery::NewStub(channel);
         WaitForEndpoints(*stub, goodBalancer, allIds);
         WaitForEndpoints(*stub, otherBalancer, allIds);
+        WaitForEndpoints(*stub, temporaryBalancer, allIds);
 
         Ydb::Discovery::ListEndpointsResult baseline;
         UNIT_ASSERT(ListEndpoints(*stub, goodBalancer).operation().result().UnpackTo(&baseline));
@@ -120,7 +126,7 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
         for (const auto& endpoint : baseline.endpoints()) {
             originalEndpoints.emplace(endpoint.node_id(), endpoint);
         }
-        auto check = [&](const char* authority, bool prefixed) {
+        auto check = [&](const char* authority, const char* prefix) {
             const auto response = ListEndpoints(*stub, authority);
             // Every partition host must stay discoverable, including nodes of both parities.
             UNIT_ASSERT_C(EndpointNodeIds(response) == allIds, response.DebugString());
@@ -128,9 +134,7 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
             UNIT_ASSERT(response.operation().result().UnpackTo(&result));
             for (const auto& endpoint : result.endpoints()) {
                 const auto& original = originalEndpoints.at(endpoint.node_id());
-                const TString expectedAddress = prefixed
-                    ? TStringBuilder() << "new-" << original.address()
-                    : TString(original.address());
+                const TString expectedAddress = TStringBuilder() << prefix << original.address();
                 UNIT_ASSERT_VALUES_EQUAL(endpoint.address(), expectedAddress);
                 UNIT_ASSERT_VALUES_EQUAL(endpoint.port(), original.port());
                 UNIT_ASSERT_VALUES_EQUAL(endpoint.ssl(), original.ssl());
@@ -138,21 +142,31 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
             }
         };
         // Alternating clients must not reuse the other group's response or accumulate prefixes.
-        check(goodBalancer, false);
-        check(otherBalancer, enabled);
-        check(goodBalancer, false);
-        check(otherBalancer, enabled);
-        check(nullptr, enabled);
+        const char* newPrefix = enabled ? "new-" : "";
+        const char* temporaryPrefix = enabled ? "temp-" : "";
+        check(goodBalancer, "");
+        check(otherBalancer, newPrefix);
+        check(temporaryBalancer, temporaryPrefix);
+        check(goodBalancer, "");
+        check(overlappingBalancer, temporaryPrefix);
+        check(otherBalancer, newPrefix);
+        check(temporaryBalancer, temporaryPrefix);
+        check(nullptr, newPrefix);
     }
 
     Y_UNIT_TEST_TWIN(ChooseProxyBalancerHostnamePrefix, enabled) {
         constexpr ui32 nodeCount = 4;
         constexpr const char* goodBalancer = "good-balancer.test";
         constexpr const char* otherBalancer = "other-balancer.test";
+        constexpr const char* temporaryBalancer = "temporary-balancer.test:2135";
+        constexpr const char* overlappingBalancer = "overlapping-balancer.test:2135";
 
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetEnableBalancerNodeSplit(enabled);
         config.MutablePQConfig()->AddGoodBalancers(goodBalancer);
+        config.MutablePQConfig()->AddTemporaryBalancers(temporaryBalancer);
+        config.MutablePQConfig()->AddGoodBalancers(overlappingBalancer);
+        config.MutablePQConfig()->AddTemporaryBalancers(overlappingBalancer);
         // Test interconnect ports are allocated dynamically and may exceed the production cutoff.
         config.MutablePQConfig()->SetMaxStorageNodePort(std::numeric_limits<ui16>::max());
         NYdb::TKikimrWithGrpcAndRootSchema server(config, {}, {}, false, nullptr, nullptr, 0, nodeCount);
@@ -184,21 +198,25 @@ Y_UNIT_TEST_SUITE(YdbDiscovery) {
                 TStringBuilder() << "localhost:" << ports[node], grpc::InsecureChannelCredentials());
             auto stub = NKikimrClient::TGRpcServer::NewStub(channel);
             const ui32 localNodeId = server.GetRuntime()->GetNodeId(node);
-            auto check = [&](const char* authority, bool prefixed, bool preferLocal) {
+            auto check = [&](const char* authority, const char* prefix, bool preferLocal) {
                 const auto response = ChooseProxy(*stub, authority, preferLocal);
                 UNIT_ASSERT_C(allIds.contains(response.GetProxyCookie()), response.DebugString());
                 if (preferLocal) {
                     UNIT_ASSERT_VALUES_EQUAL_C(response.GetProxyCookie(), localNodeId, response.DebugString());
                 }
                 const auto& original = originalNames.at(response.GetProxyCookie());
-                const TString expectedName = prefixed ? TStringBuilder() << "new-" << original : original;
+                const TString expectedName = TStringBuilder() << prefix << original;
                 UNIT_ASSERT_VALUES_EQUAL_C(response.GetProxyName(), expectedName, response.DebugString());
             };
+            const char* newPrefix = enabled ? "new-" : "";
+            const char* temporaryPrefix = enabled ? "temp-" : "";
             for (const bool preferLocal : {false, true}) {
-                check(goodBalancer, false, preferLocal);
-                check(otherBalancer, enabled, preferLocal);
-                check(goodBalancer, false, preferLocal);
-                check(nullptr, enabled, preferLocal);
+                check(goodBalancer, "", preferLocal);
+                check(otherBalancer, newPrefix, preferLocal);
+                check(temporaryBalancer, temporaryPrefix, preferLocal);
+                check(goodBalancer, "", preferLocal);
+                check(overlappingBalancer, temporaryPrefix, preferLocal);
+                check(nullptr, newPrefix, preferLocal);
             }
         }
     }

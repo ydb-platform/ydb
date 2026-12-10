@@ -370,8 +370,9 @@ message TFeatureFlags {
     // the legacy zeroing behaviour that undercounted the consumed
     // write quota.
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
-    // ChooseProxy and ListEndpoints prefix hostnames with "new-" for clients whose
-    // authority is not in PQConfig.GoodBalancers. All node IDs remain available.
+    // ChooseProxy and ListEndpoints prefix hostnames with "temp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "new-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Check cluster/account write policy through cluster tracker during federated write-session init.
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];

@@ -244,6 +244,9 @@ message TPQConfig {
     optional TCdcAttributes CdcAttributes = 64;
     repeated string ClientIdsAllowCommitWhenTopicMutateDisabled = 65;
     repeated string GoodBalancers = 67;
+    // Exact incoming authority values, including the port when sent by the client.
+    // Take precedence over GoodBalancers when hostname prefixes are enabled.
+    repeated string TemporaryBalancers = 68;
 }
 
 message TChannelProfile {

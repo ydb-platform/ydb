@@ -3374,10 +3374,11 @@ public:
                 }
                 if (IsBridgeMode(TActivationContext::AsActorContext()) && it->Tag == ETags::GroupState) {
                     if (it->IssueLog.reason_size() == 1) {
-                        const auto& reason = issueById[it->IssueLog.reason(0)]->IssueLog;
-                        const auto& pile = reason.location().storage().pool().group().pile();
-                        if (!pile.name().empty() && message.find("in pile") == std::string::npos) {
-                            message = TStringBuilder() << reason.message() <<  " in pile " << reason.location().storage().pool().group().pile().name();
+                        const auto& reason = *issueById[it->IssueLog.reason(0)];
+                        const auto& pile = reason.IssueLog.location().storage().pool().group().pile();
+                        // The bridge parent summarizes all evaluated parts, even when only one reported an issue.
+                        if (reason.Tag != ETags::BridgeGroupState && !pile.name().empty() && message.find("in pile") == std::string::npos) {
+                            message = TStringBuilder() << reason.IssueLog.message() << " in pile " << pile.name();
                         }
                         if (!pile.name().empty()) {
                             it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->CopyFrom(pile);

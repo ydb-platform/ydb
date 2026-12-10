@@ -5487,6 +5487,16 @@
                 "ColumnId": 63,
                 "ColumnName": "HnswProbeRound",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 64,
+                "ColumnName": "RebuildSourceLocalId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 65,
+                "ColumnName": "RebuildSourceVersion",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5555,7 +5565,9 @@
                     60,
                     61,
                     62,
-                    63
+                    63,
+                    64,
+                    65
                 ],
                 "RoomID": 0,
                 "Codec": 0,

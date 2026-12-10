@@ -7,10 +7,8 @@
 namespace NKikimr {
 
     class TGroupQuorumTracker {
-    public:
-        enum class EQuorum { Startup, Read };
+        using EQuorum = TBlobStorageGroupInfo::EQuorum;
 
-    private:
         const TBlobStorageGroupInfo *Info;
         const EQuorum Quorum;
 
@@ -30,7 +28,7 @@ namespace NKikimr {
         ui32 NumStatusRemain;
 
     public:
-        TGroupQuorumTracker(const TBlobStorageGroupInfo *info, EQuorum quorum = EQuorum::Startup)
+        TGroupQuorumTracker(const TBlobStorageGroupInfo *info, EQuorum quorum = EQuorum::ReadWrite)
             : Info(info)
             , Quorum(quorum)
             , SuccessfulDisks(&Info->GetTopology())
@@ -39,7 +37,7 @@ namespace NKikimr {
             , NumStatusRemain(2 * Info->GetTotalVDisksNum())
         {}
 
-        // Metadata writes require a startup quorum formed entirely from their recipients.
+        // Metadata writes require a quorum of their recipients.
         void ExcludeDisk(const TVDiskID& disk) {
             ErroneousDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), disk);
         }
@@ -79,17 +77,8 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            if (Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                const auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& disks) {
-                    return Quorum == EQuorum::Read ? Info->CheckReadFailModelForGroup(disks)
-                                                  : Info->CheckStartupFailModelForGroup(disks);
-                };
-                return !check(ErroneousDisks) ? NKikimrProto::ERROR :
-                       check(~SuccessfulDisks) ? NKikimrProto::OK :
-                                                 NKikimrProto::UNKNOWN;
-            }
-            return !TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR
-                : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SuccessfulDisks) ? NKikimrProto::OK
+            return !Info->CheckFailureModelForGroup(ErroneousDisks, Quorum) ? NKikimrProto::ERROR
+                : Info->CheckQuorumForGroup(SuccessfulDisks, Quorum) ? NKikimrProto::OK
                 : NKikimrProto::UNKNOWN;
         }
 

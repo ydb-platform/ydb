@@ -87,6 +87,8 @@ public:
     using TVDiskIds = TStackVec<TVDiskID, 16>;
     using TServiceIds = TStackVec<TActorId, 16>;
     using TOrderNums = TStackVec<ui32, 16>;
+    enum class EQuorum { ReadWrite, Read };
+
     enum EBlobStateFlags {
         EBSF_DISINTEGRATED = 1, // Group is disintegrated.
         EBSF_UNRECOVERABLE = 1 << 1, // Recoverability: Blob can not be recovered. Ever.
@@ -177,7 +179,8 @@ public:
 
         TBlobQuorum(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state, TMirror3dcGroupLayouts layouts);
         bool CheckCounts(const std::array<ui32, 3>& copies, EMirror3dcLayout layout, EParticipants participants) const;
-        bool HasStartupQuorum(const std::array<ui32, 3>& failed) const;
+        bool CheckEnsuredLayout(const std::array<ui32, 3>& copies) const;
+        bool CheckFailureModel(const std::array<ui32, 3>& failed, EQuorum quorum = EQuorum::ReadWrite) const;
 
     public:
         static std::optional<TBlobQuorum> TryCreate(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state,
@@ -375,13 +378,27 @@ public:
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
     static EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
-    // Check recoverability using part presence without checking their placement.
-    static EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
     static ui32 GetPartsToResurrect(const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
-    bool CheckReadFailModelForGroup(const TGroupVDisks& failedDisks) const;
-    bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
-    bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
+    bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, EQuorum quorum = EQuorum::ReadWrite) const;
+    // A disk may respond successfully without returning all of the requested data.
+    bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, const TGroupVDisks& unreadableDisks) const;
+    bool CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum = EQuorum::ReadWrite) const;
+    // Client I/O and full sync require a supported realm configuration.
+    bool CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const;
+    bool CheckFailureModelForSubgroup(ui32 blobHash, const TSubgroupVDisks& failedDisks) const;
+    bool CheckQuorumForSubgroup(ui32 blobHash, const TSubgroupVDisks& disks) const;
+    bool CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum quorum = EQuorum::ReadWrite) const;
+    EBlobState GetBlobState(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks,
+            const TGroupVDisks* failedGroupDisks = nullptr) const;
+    // Check recoverability using part presence without checking their placement.
+    EBlobState GetBlobStateWithoutLayoutCheck(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
+    bool IsQuorumConfigurationValid() const {
+        return Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum.has_value();
+    }
+    // Minimal write layouts that fit the available disks, in subgroup realm order.
+    TStackVec<std::array<ui32, 3>, 7> GetMirror3dcWriteQuorums(ui32 blobHash, const std::array<ui32, 3>& capacity) const;
+    bool CheckMirror3dcEnsuredLayout(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
@@ -395,6 +412,10 @@ public:
     }
     const TMirror3dcGroupState& GetMirror3dcState() const {
         return Dynamic.Mirror3dcState;
+    }
+    bool IsInNormalState() const {
+        return Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+            || GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::NORMAL;
     }
     bool IsFailRealmIncluded(ui32 failRealmIdx) const {
         return IsIncluded(GetFailRealmState(failRealmIdx));
@@ -412,7 +433,7 @@ public:
         return layouts && layouts->Write != EMirror3dcLayout::LAYOUT_2;
     }
     bool IsFailRealmExcluded(ui32 failRealmIdx) const {
-        return IsExcluded(GetFailRealmState(failRealmIdx));
+        return failRealmIdx < Dynamic.Mirror3dcState.FailRealmStates.size() && IsExcluded(GetFailRealmState(failRealmIdx));
     }
     bool IsFailRealmRecovering(ui32 failRealmIdx) const {
         return IsRecovering(GetFailRealmState(failRealmIdx));

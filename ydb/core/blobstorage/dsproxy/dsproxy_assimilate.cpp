@@ -336,7 +336,7 @@ public:
         for (ui32 i = 0; i < PerVDiskInfo.size(); ++i) {
             ui32 realm = Info->GetVDiskId(i).FailRealm;
             TPerVDiskInfo& disk = PerVDiskInfo[i];
-            disk.Excluded = realm < Info->GetMirror3dcState().FailRealmStates.size() && Info->IsFailRealmExcluded(realm);
+            disk.Excluded = Info->IsFailRealmExcluded(realm);
             if (!disk.Excluded) {
                 Request(i);
             }
@@ -446,15 +446,7 @@ public:
                 disksWithData += {top, top->GetVDiskId(i)};
             }
         }
-        bool isMirror3dc = Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-
-        bool hasQuorum;
-        if (isMirror3dc) {
-            hasQuorum = Info->CheckStartupFailModelForGroup(~disksWithData);
-        } else {
-            hasQuorum = TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(disksWithData);
-        }
-        if (!hasQuorum) {
+        if (!Info->CheckQuorumForGroup(disksWithData)) {
             bool emptyResult = Result->Blocks.empty() && Result->Barriers.empty() && Result->Blobs.empty();
             if (emptyResult) {
                 // An empty successful page would signal end of scan.

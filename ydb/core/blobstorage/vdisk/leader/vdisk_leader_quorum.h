@@ -17,16 +17,7 @@ inline bool IsVDiskLeaderElectionEligible(const TBlobStorageGroupInfo& info, con
 
 inline bool HasVDiskLeaderQuorum(const TBlobStorageGroupInfo& info,
         const TBlobStorageGroupInfo::TGroupVDisks& connected) {
-    const auto& topology = info.GetTopology();
-    if (connected.GetTopology() != &topology) {
-        return false;
-    }
-
-    const bool hasStorageQuorum = info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-            && topology.GetTotalFailRealmsNum() == 3
-        ? info.CheckQuorumForFullSync(connected)
-        : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(connected);
-    if (!hasStorageQuorum) {
+    if (!info.CheckQuorumForGroup(connected)) {
         return false;
     }
 

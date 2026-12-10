@@ -59,11 +59,7 @@ namespace NKikimr {
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                        && info.GetTopology().GetTotalFailRealmsNum() == 3) {
-                    return info.CheckQuorumForFullSync(SyncedDisks);
-                }
-                return HasQuorum();
+                return info.CheckQuorumForGroup(SyncedDisks);
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {

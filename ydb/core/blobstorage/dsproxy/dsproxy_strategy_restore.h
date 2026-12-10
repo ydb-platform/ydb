@@ -121,10 +121,10 @@ public:
 
         const auto& topology = info.GetTopology();
         const TBlobStorageGroupInfo::TSubgroupVDisks failed(&topology);
-        if (TBlobStorageGroupInfo::GetBlobState(present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        if (info.GetBlobState(state.Id.Hash(), present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             state.WholeSituation = TBlobState::ESituation::Present;
             return EStrategyOutcome::DONE;
-        } else if (TBlobStorageGroupInfo::GetBlobState(presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        } else if (info.GetBlobState(state.Id.Hash(), presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             return EStrategyOutcome::IN_PROGRESS;
         }
 

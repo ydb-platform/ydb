@@ -147,7 +147,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
         const auto& topology = Info->GetTopology();
         TBlobStorageGroupInfo::TSubgroupVDisks faultyDisks(&topology); // empty set
 
-        TBlobStorageGroupInfo::EBlobState state = TBlobStorageGroupInfo::GetBlobStateWithoutLayoutCheck(
+        TBlobStorageGroupInfo::EBlobState state = Info->GetBlobStateWithoutLayoutCheck(Id.Hash(),
             PartLayout, faultyDisks);
 
         switch (state) {
@@ -163,7 +163,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_DOUBTED: {
-                TBlobStorageGroupInfo::EBlobState stateNotYet = TBlobStorageGroupInfo::GetBlobStateWithoutLayoutCheck(
+                TBlobStorageGroupInfo::EBlobState stateNotYet = Info->GetBlobStateWithoutLayoutCheck(Id.Hash(),
                     PartLayoutWithNotYet, faultyDisks);
 
                 if (stateNotYet == TBlobStorageGroupInfo::EBS_FULL) {

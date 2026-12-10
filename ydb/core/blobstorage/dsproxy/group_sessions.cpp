@@ -113,13 +113,9 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     }
 
     // check if we have quorum; in force mode we wait for all disks
-    if (waitForAllVDisks) {
-        return connected.GetNumSetItems() == topology.GetTotalVDisksNum();
-    }
-    if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        return info.CheckQuorumForFullSync(connected);
-    }
-    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(connected);
+    return waitForAllVDisks
+        ? connected.GetNumSetItems() == topology.GetTotalVDisksNum()
+        : info.CheckQuorumForConfiguredGroup(connected);
 }
 
 void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,

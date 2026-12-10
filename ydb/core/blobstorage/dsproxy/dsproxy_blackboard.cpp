@@ -238,12 +238,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        const auto checker = info.TryPrepareBlobQuorum(Id.Hash());
-        return checker && checker->CheckWriteQuorumForLayout(layout);
-    }
-    const auto& topology = info.GetTopology();
-    return TBlobStorageGroupInfo::GetBlobState(layout, {&topology}) == TBlobStorageGroupInfo::EBS_FULL;
+    return info.CheckQuorumForLayout(Id.Hash(), layout);
 }
 
 TString TBlobState::ToString() const {

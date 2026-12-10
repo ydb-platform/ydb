@@ -602,10 +602,23 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobState(const TSub
     }
 }
 
-TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobStateWithoutLayoutCheck(
-        const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) {
-    switch (failedDisks.GetTopology()->GType.GetErasure()) {
-        case TBlobStorageGroupType::ErasureMirror3dc:
+TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetBlobStateWithoutLayoutCheck(ui32 blobHash,
+        const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const {
+    if (failedDisks.GetTopology() != Topology.get()) {
+        return EBS_DISINTEGRATED;
+    }
+    switch (Type.GetErasure()) {
+        case TBlobStorageGroupType::ErasureMirror3dc: {
+            // Any mirror part holds a complete copy on its disk.
+            const auto replicas = parts.GetInvolvedDisks(Topology.get());
+            TSubgroupPartLayout copies;
+            for (ui32 disk = 0; disk < replicas.GetNumBits(); ++disk) {
+                if (replicas[disk]) {
+                    copies.AddItem(disk, disk % 3, Type);
+                }
+            }
+            return GetBlobState(blobHash, copies, failedDisks);
+        }
         case TBlobStorageGroupType::ErasureMirror3of4:
             return GetBlobState(parts, failedDisks);
         default:

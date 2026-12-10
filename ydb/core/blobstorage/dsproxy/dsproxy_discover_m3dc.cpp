@@ -330,7 +330,7 @@ private:
                 failedGroupDisks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), worker.GetVDiskId());
             }
         }
-        return Info->CheckStartupFailModelForGroup(failedGroupDisks);
+        return Info->CheckFailureModelForGroup(failedGroupDisks);
     }
 
     bool ProcessDiscovery() {
@@ -390,13 +390,13 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            auto checker = Info->TryPrepareBlobQuorum(maxId.Hash());
-            if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
+            const ui32 hash = maxId.Hash();
+            if (!Info->CheckFailureModelForSubgroup(hash, failedSubgroupDisks)) {
                 return false;
             }
             const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
-            bool mustExist = checker->CheckEnsuredLayout(layout, none);
-            if (mustExist || checker->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
+            bool mustExist = Info->CheckMirror3dcEnsuredLayout(hash, layout, none);
+            if (mustExist || Info->CheckMirror3dcEnsuredLayout(hash, layout, failedSubgroupDisks)) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});
             }
         }

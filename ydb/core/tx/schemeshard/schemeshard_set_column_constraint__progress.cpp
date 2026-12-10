@@ -258,6 +258,7 @@ public:
                 {"txId", copyTxId},
                 {"buildId", BuildId},
             );
+            Self->TxIdToSetColumnConstraintOperations.erase(txId);
             operationInfo.DependencyTxIds.insert(copyTxId);
             Self->TxIdToDependentSetColumnConstraint[copyTxId].insert(BuildId);
             Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));

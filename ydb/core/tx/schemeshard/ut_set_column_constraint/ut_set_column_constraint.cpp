@@ -3092,7 +3092,8 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
 
         // then
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
-        for (const auto& column : DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetColumns()) {
+        const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describeResult.GetPathDescription().GetTable().GetColumns()) {
             UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
         }
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(

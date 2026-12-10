@@ -30,20 +30,13 @@ namespace NKikimr {
     namespace NBridge {
 
         ui32 GetLocalGetBlockEpoch(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId) {
-            const auto& details = config.GetClusterStateDetails();
-            if (details.HasLocalGetBlock()) {
-                const auto& grants = details.GetLocalGetBlock();
-                return pileId && pileId.GetPileIndex() < grants.PileEpochSize() ? grants.GetPileEpoch(pileId.GetPileIndex()) : 0;
-            }
-            const auto& state = config.GetClusterState();
-            const auto primary = TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile);
-            const ui64 epoch = details.GetPrimaryLocalGetBlockEpoch();
-            return pileId && pileId == primary && epoch <= Max<ui32>() ? epoch : 0;
+            const auto& grants = config.GetClusterStateDetails().GetLocalGetBlock();
+            return pileId && pileId.GetPileIndex() < grants.PileEpochSize() ? grants.GetPileEpoch(pileId.GetPileIndex()) : 0;
         }
 
-        ui64 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details) {
+        ui32 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details) {
             const auto& epochs = details.GetLocalGetBlock().GetPileEpoch();
-            return epochs.empty() ? details.GetPrimaryLocalGetBlockEpoch() : std::ranges::max(epochs);
+            return epochs.empty() ? 0 : std::ranges::max(epochs);
         }
 
         static const NKikimrBridge::TGroupState& GetStaticGroupZero(const NKikimrBlobStorage::TStorageConfig& config) {
@@ -55,20 +48,24 @@ namespace NKikimr {
             return NKikimrBridge::TGroupState::default_instance();
         }
 
-        const NKikimrBridge::TGroupState::TPile* FindPileFenceGroup(const NKikimrBlobStorage::TStorageConfig& config,
+        const NKikimrBridge::TGroupState::TPile* FindPileFencePart(const NKikimrBlobStorage::TStorageConfig& config,
                 TBridgePileId pileId) {
             return GetGroupPile(GetStaticGroupZero(config), pileId);
         }
 
         std::vector<ui32> NextLocalGetBlockEpochs(const NKikimrBlobStorage::TStorageConfig& current,
-                const NKikimrBlobStorage::TStorageConfig& proposed, ui32 freshEpoch) {
+                const NKikimrBlobStorage::TStorageConfig& proposed) {
             const auto& details = proposed.GetClusterStateDetails();
             const auto& cluster = proposed.GetClusterState();
             std::vector<ui32> epochs(cluster.PerPileStateSize());
-            if ((!details.HasLocalGetBlock() && !details.GetPrimaryLocalGetBlockEpoch()) || IsRollbackPending(details)) {
+            if (!details.HasLocalGetBlock() || IsRollbackPending(details)) {
                 return epochs;
             }
 
+            // Before distconf assigns the final generation, the proposal may still carry its parent's generation.
+            // After the 32-bit block generation space is exhausted, keep surviving grants and issue no new ones.
+            const ui64 generation = Max(current.GetGeneration() + 1, proposed.GetGeneration());
+            const ui32 freshEpoch = generation <= Max<ui32>() ? generation : 0;
             THashSet<ui32> physical;
             THashMap<ui32, const NKikimrBridge::TGroupState*> bridged;
             for (const auto& group : proposed.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
@@ -85,19 +82,16 @@ namespace NKikimr {
             for (size_t i = 0; i < epochs.size(); ++i) {
                 const auto pile = TBridgePileId::FromPileIndex(i);
                 const auto *part = GetGroupPile(newWitness, pile);
-                if (details.HasLocalGetBlock()) {
-                    if (cluster.GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED ||
-                            !part || part->GetStage() != NKikimrBridge::TGroupState::SYNCED || !physical.contains(part->GetGroupId())) {
-                        continue;
-                    }
-                } else if (pile != primary) {
+                if ((details.GetLocalGetBlock().GetPrimaryOnly() && pile != primary) ||
+                        cluster.GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED ||
+                        !part || part->GetStage() != NKikimrBridge::TGroupState::SYNCED || !physical.contains(part->GetGroupId())) {
                     continue;
                 }
                 const auto *oldPart = GetGroupPile(oldWitness, pile);
                 const ui32 oldEpoch = GetLocalGetBlockEpoch(current, pile);
-                const bool sameWitness = oldPart && part ? oldPart->GetGroupId() == part->GetGroupId() : oldPart == part;
-                epochs[i] = oldEpoch && sameWitness && details.HasLocalGetBlock() == current.GetClusterStateDetails().HasLocalGetBlock()
-                    ? oldEpoch : freshEpoch;
+                const bool sameMode = details.GetLocalGetBlock().GetPrimaryOnly() ==
+                    current.GetClusterStateDetails().GetLocalGetBlock().GetPrimaryOnly();
+                epochs[i] = oldEpoch && sameMode && oldPart && oldPart->GetGroupId() == part->GetGroupId() ? oldEpoch : freshEpoch;
             }
 
             // Static groups have no separate grant. Retire a pile if any previously authorized part can lose Blocks.

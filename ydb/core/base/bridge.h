@@ -77,15 +77,18 @@ namespace NKikimr {
 
     namespace NBridge {
 
+        // Maximum duration of a tablet lease that may be renewed in an isolated pile.
+        inline constexpr TDuration MaxLocalReadLease = TDuration::Seconds(1);
+
         ui32 GetLocalGetBlockEpoch(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
-        ui64 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details);
+        ui32 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details);
 
         // The local part of static group zero stores the retirement record for this pile.
-        const NKikimrBridge::TGroupState::TPile* FindPileFenceGroup(
+        const NKikimrBridge::TGroupState::TPile* FindPileFencePart(
             const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
-        // Returns one epoch per proposed pile. Pass zero for freshEpoch to obtain only grants that survive the change.
+        // Unchanged grants keep their epoch. A new grant uses the proposed storage configuration generation.
         std::vector<ui32> NextLocalGetBlockEpochs(const NKikimrBlobStorage::TStorageConfig& current,
-            const NKikimrBlobStorage::TStorageConfig& proposed, ui32 freshEpoch);
+            const NKikimrBlobStorage::TStorageConfig& proposed);
         void RetireLocalGetBlock(TActorId sender, const NKikimrBridge::TGroupState::TPile& part,
             ui64 fenceTabletId, ui32 throughGeneration, ui64 cookie = 0);
 

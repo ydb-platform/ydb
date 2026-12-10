@@ -1512,21 +1512,21 @@ struct TEvBlobStorage {
     {
         const ui64 TabletId;
         const TInstant Deadline;
-        bool IsLeaderConfirmation = false;
+        TDuration LeaderLeaseDuration; // measured from the executor's original confirmation request
         bool ReadBridgeGroupFence = false; // physical request requiring a quorum of fence-aware VDisks
 
         TEvGetBlock(TCloneEventPolicy, const TEvGetBlock& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
             , TabletId(origin.TabletId)
             , Deadline(origin.Deadline)
-            , IsLeaderConfirmation(origin.IsLeaderConfirmation)
+            , LeaderLeaseDuration(origin.LeaderLeaseDuration)
             , ReadBridgeGroupFence(origin.ReadBridgeGroupFence)
         {}
 
-        TEvGetBlock(ui64 tabletId, TInstant deadline, bool isLeaderConfirmation = false)
+        TEvGetBlock(ui64 tabletId, TInstant deadline, TDuration leaderLeaseDuration = {})
             : TabletId(tabletId)
             , Deadline(deadline)
-            , IsLeaderConfirmation(isLeaderConfirmation)
+            , LeaderLeaseDuration(leaderLeaseDuration)
         {}
 
         TString Print(bool /*isFull*/) const {

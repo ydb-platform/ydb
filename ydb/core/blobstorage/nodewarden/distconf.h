@@ -125,6 +125,7 @@ namespace NKikimr::NStorage {
                EvUpdateBridgeFeatureRequirement,
                EvHalt,
                EvFailoverQueued,
+               EvLocalReadLeasesExpired,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -1081,7 +1082,7 @@ namespace NKikimr::NStorage {
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
     constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelPileLocalGetBlock;
 
-    inline ui32 GetBridgeConversionFeatureLevel(const NKikimrConfig::TBridgeConfig& config) {
+    inline ui32 GetBridgeConfigFeatureLevel(const NKikimrConfig::TBridgeConfig& config) {
         if (config.GetEnablePileLocalGetBlock()) {
             return BridgeFeatureLevelPileLocalGetBlock;
         }

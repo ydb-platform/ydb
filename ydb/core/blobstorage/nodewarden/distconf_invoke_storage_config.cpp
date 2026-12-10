@@ -899,15 +899,15 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
-    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
-            throw TExRace() << "Config validation interrupted by bridge failover";
+    void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
+        if (OnPilesFenced || (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER)) {
+            YieldToQueuedFailover();
         }
     }
 
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
-        YieldIfValidatingReplace();
+        HandleFailoverQueued();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),

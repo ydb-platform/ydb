@@ -1013,7 +1013,7 @@ namespace NKikimr {
                     if (ev->Status != NKikimrProto::OK || !ev->BridgeGroupFence ||
                             (payload.IsPileFence ? ev->BlockedGeneration >= local->PileEpoch :
                                 *ev->BridgeGroupFence >= Info->GroupGeneration)) {
-                        original.IsLeaderConfirmation = false;
+                        original.LeaderLeaseDuration = {};
                         RestartNeeded = true;
                         return nullptr;
                     }
@@ -1496,7 +1496,7 @@ namespace NKikimr {
                 const auto& details = StorageConfig->GetClusterStateDetails();
                 const ui32 epoch = NBridge::GetLocalGetBlockEpoch(*StorageConfig, BridgeInfo->SelfNodePile->BridgePileId);
                 if (epoch && epoch <= StorageConfig->GetGeneration() && !NBridge::IsRollbackPending(details)) {
-                    if (const auto *part = NBridge::FindPileFenceGroup(*StorageConfig, BridgeInfo->SelfNodePile->BridgePileId);
+                    if (const auto *part = NBridge::FindPileFencePart(*StorageConfig, BridgeInfo->SelfNodePile->BridgePileId);
                             part && part->GetStage() == NKikimrBridge::TGroupState::SYNCED) {
                         LocalPileFence = part;
                         LocalPileEpoch = epoch;
@@ -1785,7 +1785,8 @@ namespace NKikimr {
 
             const NKikimrBridge::TGroupState::TPile *pileFence = nullptr;
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
-                if (ev->Get()->IsLeaderConfirmation && LocalPileFence && !authorityPileId && Info->GroupGeneration
+                const auto duration = ev->Get()->LeaderLeaseDuration;
+                if (duration && duration <= NBridge::MaxLocalReadLease && LocalPileFence && !authorityPileId && Info->GroupGeneration
                         && (!IsDynamicGroup(GroupId) || LocalPileEpoch <= state.GetLocalGetBlockGrant())
                         && Info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE
                         && PartHoldsEverything(state, *BridgeInfo->SelfNodePile, authorityPileId)) {
@@ -1855,6 +1856,9 @@ namespace NKikimr {
                         // is needed even though this view still trusts another part for completeness.
                         hasTrustedPile |= PartHoldsEverything(state, *pile, authorityPileId);
                     }
+                    if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
+                        eventToSend->ReadBridgeGroupFence |= pileFence != nullptr;
+                    }
                     subrequests.emplace_back(pile->BridgePileId, std::move(eventToSend));
                     reachesAuthority |= pile->BridgePileId == authorityPileId;
                 }
@@ -1893,9 +1897,7 @@ namespace NKikimr {
                     request->State = TRequest::TLocalConfirmState{LocalPileEpoch, {}};
                     auto fence = std::make_unique<TEvent>(BridgePileFenceTabletId, originalRequest.Deadline);
                     fence->ReadBridgeGroupFence = true;
-                    auto& data = static_cast<TEvent&>(*std::get<1>(subrequests.front()));
-                    data.ReadBridgeGroupFence = true;
-                    SendQuery(request, BridgeInfo->SelfNodePile->BridgePileId, std::move(fence), {.IsPileFence = true}, {}, pileFence);
+                    SendQuery(request, BridgeInfo->SelfNodePile->BridgePileId, std::move(fence), {.IsPileFence = true});
                 }
             }
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {
@@ -1925,10 +1927,9 @@ namespace NKikimr {
         }
 
         void SendQuery(std::shared_ptr<TRequest> request, TBridgePileId bridgePileId, std::unique_ptr<IEventBase> ev,
-                TRequestPayload&& payload = {}, TActorId replyTo = {}, const NKikimrBridge::TGroupState::TPile *groupPileInfo = nullptr) {
-            if (!groupPileInfo) {
-                groupPileInfo = NBridge::GetGroupPile(request->Info->Group->GetBridgeGroupState(), bridgePileId);
-            }
+                TRequestPayload&& payload = {}, TActorId replyTo = {}) {
+            const auto *groupPileInfo = payload.IsPileFence ? LocalPileFence
+                : NBridge::GetGroupPile(request->Info->Group->GetBridgeGroupState(), bridgePileId);
             Y_ABORT_UNLESS(groupPileInfo);
             const auto groupId = TGroupId::FromProto(groupPileInfo, &NKikimrBridge::TGroupState::TPile::GetGroupId);
 
@@ -2278,7 +2279,7 @@ namespace NKikimr {
         }
 
         template<typename TEvent>
-        std::unique_ptr<IEventBase> PrepareEvent(const NKikimrBridge::TGroupState::TPile& pile, const TEvent& ev,
+        std::unique_ptr<TEvent> PrepareEvent(const NKikimrBridge::TGroupState::TPile& pile, const TEvent& ev,
                 TBridgePileId bridgePileId, bool background = false) {
             std::unique_ptr<TEvent> res;
 

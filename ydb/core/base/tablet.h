@@ -930,10 +930,12 @@ struct TEvTablet {
     struct TEvConfirmLeader : TEventLocal<TEvConfirmLeader, EvConfirmLeader> {
         ui64 TabletID;
         ui32 Generation;
+        TDuration LeaseDuration;
 
-        TEvConfirmLeader(ui64 tabletId, ui32 generation)
+        TEvConfirmLeader(ui64 tabletId, ui32 generation, TDuration leaseDuration)
             : TabletID(tabletId)
             , Generation(generation)
+            , LeaseDuration(leaseDuration)
         {}
     };
 

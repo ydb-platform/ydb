@@ -917,9 +917,9 @@ void TBlobStorageController::HandleRetryBridgePileOperation() {
 class TBlobStorageController::TTxUpdateBridgeGroupModes : public TTransactionBase<TBlobStorageController> {
     std::optional<TConfigState> State;
     const THashMap<TGroupId, ui32> ConfirmedLocalGetBlockFences;
-    ui64 LatestPileEpoch = 0;
+    ui32 LatestPileEpoch = 0;
     bool Failed = false;
-    bool RecheckLater = false; // some parts wait to be deleted
+    bool RecheckLater = false; // waiting for part deletion or a group fence
     std::vector<TGroupId> StoppedParts; // parts that have stopped getting requests now
     std::vector<TGroupId> NoticedParts; // parts that have been noticed not getting requests
     std::vector<TGroupId> DroppedParts;
@@ -955,13 +955,13 @@ public:
                 continue;
             }
             const bool hasAuthority = group->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId();
-            if (it->second.BridgeMode) {
-                if (hasAuthority) {
-                    UpdateBridgedGroup(*group);
-                }
-                UpdateLocalGetBlock(*State->Groups.Find(groupId), true);
-            } else if (UpdateLocalGetBlock(*group, false) && hasAuthority) {
-                UpdateOrdinaryGroup(*group, now);
+            const bool bridged = it->second.BridgeMode;
+            if (bridged && hasAuthority) {
+                UpdateBridgedGroup(*group);
+                group = State->Groups.Find(groupId);
+            }
+            if (UpdateLocalGetBlock(*group, bridged) && !bridged && hasAuthority) {
+                UpdateOrdinaryGroup(*State->Groups.Find(groupId), now);
             }
         }
 
@@ -1000,7 +1000,10 @@ private:
         const auto& config = *State->StorageConfig;
         const auto& details = config.GetClusterStateDetails();
         const auto& state = group.BridgeGroupInfo->GetBridgeGroupState();
-        const ui64 granted = state.GetLocalGetBlockGrant();
+        const ui32 granted = state.GetLocalGetBlockGrant();
+        if (!bridged && !granted) {
+            return true;
+        }
         if (granted > config.GetGeneration() || state.GetClusterStateGeneration() > config.GetClusterState().GetGeneration()) {
             return false; // BSC is still receiving a storage config older than this group
         }
@@ -1008,7 +1011,7 @@ private:
             !NBridge::IsRollbackPending(details) && group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
         // A later config can retire one pile without disturbing the grants in the others. A returning pile
         // gets a strictly newer epoch, which this group must explicitly cover before it can confirm there.
-        const ui64 desired = canGrant ? Max(granted, LatestPileEpoch) : 0;
+        const ui32 desired = canGrant ? Max(granted, LatestPileEpoch) : 0;
         if (granted == desired) {
             return true;
         }
@@ -1039,12 +1042,13 @@ private:
         }
         State->Groups.FindForUpdate(group.ID)->BridgeGroupInfo->MutableBridgeGroupState()->SetLocalGetBlockGrant(desired);
         State->GroupContentChanged.insert(group.ID);
-        State->Callbacks.push_back([self = Self, id = group.ID] {
-            if (const auto *group = self->FindGroup(id); group && group->VirtualGroupSetupMachineId &&
-                    group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING) {
-                self->Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
-            }
-        });
+        if (!desired && group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING) {
+            State->Callbacks.push_back([self = Self, id = group.ID] {
+                if (const auto *group = self->FindGroup(id); group && group->VirtualGroupSetupMachineId) {
+                    self->Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
+                }
+            });
+        }
         return true;
     }
 

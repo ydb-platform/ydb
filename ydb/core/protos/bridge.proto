@@ -119,14 +119,14 @@ message TClusterStateDetails {
     // 0 for conversions started by older versions
     uint64 BscConversionId = 8;
 
-    // Presence records activation so a returning pile can retire grants from before an emergency failover.
-    optional uint64 PrimaryLocalGetBlockEpoch = 9; // storage config generation granting the role, zero when disabled
+    reserved 9;
 
     message TLocalGetBlock {
         // Indexed by pile slot. A nonzero epoch grants local confirmation until this pile retires it in static group 0.
         repeated uint32 PileEpoch = 1;
+        bool PrimaryOnly = 2;
     }
-    TLocalGetBlock LocalGetBlock = 10; // present while synchronized-pile local confirmation is enabled
+    TLocalGetBlock LocalGetBlock = 10; // present while either local confirmation mode is enabled
 }
 
 // left in the storage config by the rollback of the bridged cluster to ordinary one
@@ -176,5 +176,5 @@ message TGroupState {
 
     // Dynamic group grants cover pile epochs up to this storage config generation. Before handing off blocks,
     // the group retires its generation in every physical part whose pile grant is still live.
-    uint64 LocalGetBlockGrant = 4;
+    uint32 LocalGetBlockGrant = 4;
 }

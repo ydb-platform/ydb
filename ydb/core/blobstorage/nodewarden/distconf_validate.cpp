@@ -211,9 +211,10 @@ namespace NKikimr::NStorage {
         }
         const auto& currentDetails = current.GetClusterStateDetails();
         const bool clusterStateRemoved = NBridge::IsRollbackPending(currentDetails) && !proposed.HasClusterState();
-        if (currentDetails.HasPrimaryLocalGetBlockEpoch() && !proposed.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch()
-                && !clusterStateRemoved) {
-            return "primary local GetBlock activation history was removed";
+        const ui32 currentLevel = GetRequiredBridgeFeatureLevel(current);
+        if (!clusterStateRemoved && currentLevel >= BridgeFeatureLevelPrimaryLocalGetBlock &&
+                GetRequiredBridgeFeatureLevel(proposed) < currentLevel) {
+            return "cannot lower the bridge feature level after local GetBlock activation";
         }
         if (currentDetails.GetNonUniformStorageEnabled() && !proposed.GetClusterStateDetails().GetNonUniformStorageEnabled()
                 && !clusterStateRemoved) {
@@ -574,13 +575,12 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (config.GetClusterStateDetails().HasLocalGetBlock() &&
-                (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelPileLocalGetBlock)) {
-            return "pile-local GetBlock requires a compatible bridge configuration";
-        }
-        if (config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch() &&
-                (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelPrimaryLocalGetBlock)) {
-            return "primary-local GetBlock requires a compatible bridge configuration";
+        if (const auto& details = config.GetClusterStateDetails(); details.HasLocalGetBlock()) {
+            const auto required = details.GetLocalGetBlock().GetPrimaryOnly()
+                ? BridgeFeatureLevelPrimaryLocalGetBlock : BridgeFeatureLevelPileLocalGetBlock;
+            if (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < required) {
+                return "pile-local GetBlock requires a compatible bridge configuration";
+            }
         }
         if (const auto& details = config.GetClusterStateDetails(); details.GetNonUniformStorageEnabled()) {
             if (!config.HasClusterState() || details.GetBscConversionPending()) {

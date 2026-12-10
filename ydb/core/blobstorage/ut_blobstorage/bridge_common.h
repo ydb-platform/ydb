@@ -159,6 +159,43 @@ namespace NBridgeTest {
         }
     };
 
+    // runtime has the only filter function, this one combines several filters
+    class TFilterChain {
+        using TFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
+
+        TEnvironmentSetup& Env;
+        std::deque<TFilter> Filters;
+        std::deque<TEventHold> Holds;
+
+    public:
+        TFilterChain(TEnvironmentSetup& env)
+            : Env(env)
+        {
+            Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                for (auto& filter : Filters) {
+                    if (!filter(nodeId, ev)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+        }
+
+        ~TFilterChain() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        void Add(TFilter filter) {
+            Filters.push_back(std::move(filter));
+        }
+
+        TEventHold& AddHold(std::function<bool(IEventHandle&)> predicate) {
+            TEventHold& hold = Holds.emplace_back(Env, std::move(predicate));
+            Add([&hold](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return hold.Filter(nodeId, ev); });
+            return hold;
+        }
+    };
+
     // check that the read result contains exactly one blob with the expected data
     inline void CheckGetResult(const TEvBlobStorage::TEvGetResult& m, const TString& data) {
         UNIT_ASSERT_VALUES_EQUAL_C(m.Status, NKikimrProto::OK, m.ToString());
@@ -261,13 +298,19 @@ namespace NBridgeTest {
         }
     }
 
-    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
-            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
-            TInstant deadline = TInstant::Max()) {
+    inline TActorId SendDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fill(ev->Record);
         env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        return edge;
+    }
+
+    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
+            TInstant deadline = TInstant::Max()) {
+        const auto edge = SendDistconf(env, fill, nodeId);
         auto res = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false, deadline);
         UNIT_ASSERT_C(res, "Timed out waiting for a bridge configuration command");
         return res->Get()->Record;

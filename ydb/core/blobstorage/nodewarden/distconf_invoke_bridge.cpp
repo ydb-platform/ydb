@@ -386,9 +386,7 @@ namespace NKikimr::NStorage {
             }
             const auto& old = *Self->StorageConfig;
             const auto pile = TBridgePileId::FromPileIndex(pileIndex);
-            if (BridgeFailover &&
-                    clusterState->GetPerPileState(pileIndex) == NKikimrBridge::TClusterState::DISCONNECTED &&
-                    NBridge::FindPileFenceGroup(old, pile)) {
+            if (ShouldDeferPileFence(*clusterState, pile)) {
                 epochToRetire = Max(epochToRetire, NBridge::GetLocalGetBlockEpoch(old, pile));
             }
             auto *state = details->AddPileSyncState();
@@ -616,7 +614,7 @@ namespace NKikimr::NStorage {
         // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
         // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(GetBridgeConversionFeatureLevel(*Self->Cfg->BridgeConfig), {}, {}, [this, skipStoragePoolConversion] {
+        RequireBridgeCapability(GetBridgeConfigFeatureLevel(*Self->Cfg->BridgeConfig), {}, {}, [this, skipStoragePoolConversion] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {

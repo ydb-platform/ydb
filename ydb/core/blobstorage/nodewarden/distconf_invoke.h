@@ -43,6 +43,7 @@ namespace NKikimr::NStorage {
         bool RecoveryProposition = false;
         bool BridgeFailover = false;
         size_t PendingPileFences = 0;
+        bool WaitForLeaseExpiry = false;
         std::function<void()> OnPilesFenced;
 
     public: // Error handling
@@ -216,7 +217,7 @@ namespace NKikimr::NStorage {
         void FinishConfigChange();
         void CollectCommittedConfig();
         void TryEnableDistconf();
-        void YieldIfValidatingReplace() const;
+        void HandleFailoverQueued() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);
@@ -282,8 +283,12 @@ namespace NKikimr::NStorage {
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
-                                  const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap,
-                                  bool pilesFenced = false);
+                                  const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
+        void CheckPropositionQuorum(const NKikimrBlobStorage::TStorageConfig& config) const;
+        void SubmitProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
+                               const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
+        bool ShouldDeferPileFence(const NKikimrBridge::TClusterState& proposed, TBridgePileId pile) const;
+        void ResumeAfterPileFences();
         void FenceLocalGetBlockPiles(const NKikimrBlobStorage::TStorageConfig& proposed);
         void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);

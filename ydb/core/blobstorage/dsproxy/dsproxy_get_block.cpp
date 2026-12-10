@@ -13,7 +13,7 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
     const ui64 TabletId;
     ui64 Generation = 0;
     const TInstant Deadline;
-    const bool IsLeaderConfirmation;
+    const TDuration LeaderLeaseDuration;
     const bool ReadBridgeGroupFence;
     ui32 BridgeGroupFence = 0;
     ui64 Requests = 0;
@@ -86,7 +86,7 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartGetBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline, IsLeaderConfirmation);
+        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline, LeaderLeaseDuration);
         ev->ReadBridgeGroupFence = ReadBridgeGroupFence;
         ev->RestartCounter = counter;
         return ev;
@@ -104,7 +104,7 @@ public:
         : TBlobStorageGroupRequestActor(params)
         , TabletId(params.Common.Event->TabletId)
         , Deadline(params.Common.Event->Deadline)
-        , IsLeaderConfirmation(params.Common.Event->IsLeaderConfirmation)
+        , LeaderLeaseDuration(params.Common.Event->LeaderLeaseDuration)
         , ReadBridgeGroupFence(params.Common.Event->ReadBridgeGroupFence)
         , QuorumTracker(Info.Get())
     {}

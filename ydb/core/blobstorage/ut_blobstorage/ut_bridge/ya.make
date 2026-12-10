@@ -41,6 +41,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
     PEERDIR(
         ydb/core/blobstorage/syncer
         ydb/core/blobstorage/ut_blobstorage/lib
+        ydb/core/tablet_flat/test/libs/exec
     )
 
 END()

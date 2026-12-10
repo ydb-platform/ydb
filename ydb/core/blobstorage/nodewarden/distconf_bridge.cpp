@@ -53,19 +53,15 @@ namespace NKikimr::NStorage {
         }
 
         void SetLocalGetBlockMode(const NKikimrConfig::TBridgeConfig& bridge,
-                NKikimrBridge::TClusterStateDetails *details, NKikimrBridge::TPileRegistry *registry) {
+                NKikimrBridge::TClusterStateDetails *details, NKikimrBridge::TPileRegistry *registry, bool converting = false) {
             const bool allPiles = bridge.GetEnablePileLocalGetBlock();
-            const bool primaryOnly = !allPiles && bridge.GetEnablePrimaryLocalGetBlock();
-            if (allPiles) {
-                details->MutableLocalGetBlock();
+            if (allPiles || bridge.GetEnablePrimaryLocalGetBlock()) {
+                details->MutableLocalGetBlock()->SetPrimaryOnly(!allPiles);
             } else {
                 details->ClearLocalGetBlock();
             }
-            if (primaryOnly || details->HasPrimaryLocalGetBlockEpoch()) {
-                details->SetPrimaryLocalGetBlockEpoch(primaryOnly ? Max<ui64>(1, details->GetPrimaryLocalGetBlockEpoch()) : 0);
-            }
-            if (allPiles || primaryOnly) {
-                registry->SetRequiredFeatureLevel(Max<ui32>(registry->GetRequiredFeatureLevel(), GetBridgeConversionFeatureLevel(bridge)));
+            if (details->HasLocalGetBlock() || converting) {
+                registry->SetRequiredFeatureLevel(Max(registry->GetRequiredFeatureLevel(), GetBridgeConfigFeatureLevel(bridge)));
             }
         }
 
@@ -253,17 +249,9 @@ namespace NKikimr::NStorage {
             return error;
         }
         const auto& details = config->GetClusterStateDetails();
-        if (details.HasLocalGetBlock() || details.GetPrimaryLocalGetBlockEpoch()) {
-            const ui32 fresh = config->GetGeneration() <= Max<ui32>() ? config->GetGeneration() : 0;
-            const auto epochs = NBridge::NextLocalGetBlockEpochs(prev, *config, fresh);
-            if (details.HasLocalGetBlock()) {
-                config->MutableClusterStateDetails()->MutableLocalGetBlock()->MutablePileEpoch()->Assign(epochs.begin(), epochs.end());
-            } else {
-                const auto& state = config->GetClusterState();
-                const auto primary = TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile);
-                config->MutableClusterStateDetails()->SetPrimaryLocalGetBlockEpoch(
-                    primary && primary.GetPileIndex() < epochs.size() ? epochs[primary.GetPileIndex()] : 0);
-            }
+        if (details.HasLocalGetBlock()) {
+            const auto epochs = NBridge::NextLocalGetBlockEpochs(prev, *config);
+            config->MutableClusterStateDetails()->MutableLocalGetBlock()->MutablePileEpoch()->Assign(epochs.begin(), epochs.end());
         }
         return std::nullopt;
     }
@@ -501,10 +489,7 @@ namespace NKikimr::NStorage {
             details->SetBscConversionId(config->GetGeneration() + 1); // the generation of the config being proposed
         }
         *details->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(bridgeConfig);
-        SetLocalGetBlockMode(bridgeConfig, details, details->MutablePileRegistry());
-        // nodes of older versions don't handle inline piles (their VDisks abort, their bridge proxies loop), so they
-        // must neither get the converted config nor connect to the ones having it
-        details->MutablePileRegistry()->SetRequiredFeatureLevel(GetBridgeConversionFeatureLevel(bridgeConfig));
+        SetLocalGetBlockMode(bridgeConfig, details, details->MutablePileRegistry(), /*converting=*/true);
         if (config->HasBridgeRollback()) {
             // the cluster has been bridged and rolled back before; static group ids are never reused
             details->SetNextStaticGroupId(config->GetBridgeRollback().GetNextStaticGroupId());

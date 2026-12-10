@@ -133,29 +133,19 @@ Knn::ApplyRemoteEmbedder(
 ) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
 ```
 
-#### Common parameters {#applyremoteembedder-options}
+#### Parameters {#applyremoteembedder-options}
 
 | Argument | Default | Effect |
 | --- | --- | --- |
-| `Text` | Required | Text the function sends to the model. |
+| `InputStream` | Required for batch calls | A stream with exactly two fields in each row. `Text` is a `String` containing the text for the model. `PassThrough` can have any type `T` and contains metadata that the function returns with the embedding. For example, pass a document ID to join the result with the source table. |
+| `Text` | Required for scalar calls | Text the function sends to the model. |
 | `Model` | Required | ID of a model supported by the service. |
 | `BaseUrl` | Required | Absolute HTTPS URL reachable from the database nodes. It can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. |
 | `SecretPath` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access). |
+| `BatchSize` | `32` | Maximum rows per batch request. Must be greater than zero. |
+| `MaxTokensPerSecond` | `0` | Target number of input tokens per second during batch processing. Use `0` for no limit. |
 | `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
 | `Timeout` | `60` | Timeout in seconds for each HTTP attempt. Must be greater than zero. All attempts and waits for one text or one batch share a limit of `2 × Timeout` seconds. For example, with `Timeout = 30`, one attempt can take up to 30 seconds, and all attempts and waits can take up to 60 seconds in total. |
-
-#### Batch parameters
-
-Each row in `InputStream` must contain exactly two fields: `Text` (see [common parameters](#applyremoteembedder-options)) and `PassThrough`.
-
-| Field | Type | Effect |
-| --- | --- | --- |
-| `PassThrough` | Any type `T` | Metadata stored alongside the text embedding. It typically includes a key used to join the embedding results with the source text table. |
-
-| Argument | Default | Effect |
-| --- | --- | --- |
-| `BatchSize` | `32` | Maximum rows per request. Must be greater than zero. |
-| `MaxTokensPerSecond` | `0` | Target number of input tokens per second. Value 0 means unlimited. |
 
 #### Implementation details
 

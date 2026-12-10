@@ -91,6 +91,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"cookie", cookie});
             return std::nullopt;
         }
+        if (FailedError) {
+            Inflight.erase(it);
+            MaybeReportFailure();
+            return std::nullopt;
+        }
         auto req = std::move(it->second);
         Inflight.erase(it);
         while (!Pending.empty() && Inflight.size() < Max<ui32>(Request.MaxInflight, 1)) {
@@ -404,6 +409,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (it == Inflight.end()) {
             return;
         }
+        if (FailedError) {
+            // Its SDK call ends with the same timeout.
+            Inflight.erase(it);
+            return MaybeReportFailure();
+        }
         if (it->second.Kind == EKind::DescribeDatabase) {
             // The version is an optimisation: a source that does not answer it is walked.
             YDB_LOG_INFO("Source database version timed out, walking",
@@ -411,7 +421,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return StartWalk();
         }
-        Fail(TStringBuilder() << "Request timeout: " << it->second.SrcPath);
+        const TString path = it->second.SrcPath;
+        Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
+        Fail(TStringBuilder() << "Request timeout: " << path);
     }
 
     void StartKnownChecks() {
@@ -458,11 +470,26 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         PassAway();
     }
 
+    // The round ends once no call it sent is live, so the next round never overlaps its requests.
     void Fail(const TString& error) {
+        if (FailedError) {
+            return;
+        }
         YDB_LOG_WARN("Schema round failed",
             {"roundId", RoundId},
-            {"error", error});
-        auto result = MakeHolder<TResult>(ReplicationId, RoundId, error);
+            {"error", error},
+            {"draining", Inflight.size()});
+        FailedError = error;
+        Pending.clear();
+        Waiting.clear();
+        MaybeReportFailure();
+    }
+
+    void MaybeReportFailure() {
+        if (!Inflight.empty()) {
+            return;
+        }
+        auto result = MakeHolder<TResult>(ReplicationId, RoundId, *FailedError);
         result->RootNotDirectory = RootNotDirectory;
         Send(Parent, result.Release());
         PassAway();
@@ -550,6 +577,7 @@ private:
 
     ui64 NextId = 1;
     THashMap<ui64, TRequest> Inflight;
+    std::optional<TString> FailedError; // set: the round drains its live calls before it reports
     THashMap<ui64, TRequest> Waiting;
     THashSet<TString> QueuedDirs;
     TDeque<TRequest> Pending;

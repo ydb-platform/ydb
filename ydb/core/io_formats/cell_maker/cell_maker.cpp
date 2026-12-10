@@ -554,7 +554,7 @@ bool IsPortableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
     case DyNumber:
         return NDyNumber::IsValidDyNumber(bytes);
     case JsonDocument:
-        return NBinaryJson::IsValidBinaryJson(bytes);
+        return NBinaryJson::IsStructurallyValidBinaryJson(bytes);
     case Pg:
         return !NPg::PgNativeBinaryValidate(bytes, type.GetPgTypeDesc());
     case Yson:

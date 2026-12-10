@@ -194,14 +194,14 @@ Set `FORMAT = 'PORTABLE_JSON'` to recover the stored column values after parsing
 | `Date32` | Signed integer number | Read the exact number of days since the Unix epoch. |
 | `Datetime64`, `Timestamp64` | Signed decimal string | Parse seconds or microseconds since the Unix epoch, respectively. |
 | `Interval`, `Interval64` | Signed decimal string | Parse the duration in microseconds. |
-| `Float`, `Double` | Finite JSON number, `"inf"`, `"-inf"`, `"nan"`, or a base64 object | Read finite numbers with correctly rounded binary64 conversion, then convert to the column width. The writer emits enough significant digits to recover the original value. The strings identify infinities and the canonical quiet NaN. A base64 object preserves negative zero and every other NaN bit pattern as 4 or 8 little-endian IEEE 754 bytes. |
+| `Float`, `Double` | Finite JSON number, `"inf"`, `"-inf"`, `"nan"`, or a base64 object | Read finite numbers with correctly rounded binary64 conversion, then convert to the column width. The writer emits enough significant digits to recover the original value. The strings identify infinities and the canonical quiet NaN (`0x7fc00000` for `Float`, `0x7ff8000000000000` for `Double`). A base64 object preserves negative zero and every other NaN bit pattern as 4 or 8 little-endian IEEE 754 bytes. |
 | `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. A stored coefficient outside the declared precision uses a base64 object containing the 16 little-endian bytes. |
 | `DyNumber` | Decimal string or a base64 object | Parse the decimal string with the YDB DyNumber parser. The writer uses text only when parsing returns the original bytes. Accepted binary representations with redundant digits use a base64 object. |
 | `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | Base64 string | Decode the stored YDB binary JSON document. Text conversion discards binary layout details such as unused number-index entries. |
+| `JsonDocument` | Base64 string | Decode the stored YDB binary JSON document. Text conversion discards unused number-index entries and renders a stored numeric infinity and the string `"inf"` identically. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
 | PostgreSQL types | Base64 string | Decode the PostgreSQL binary value for the declared column type. Text output can collapse distinct values, such as floating-point NaN payloads. |
 

@@ -12,6 +12,7 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
 
+#include <yql/essentials/minikql/dom/node.h>
 #include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/types/binary_json/read.h>
@@ -258,6 +259,22 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             const TCell cell(binary.Data(), binary.Size());
             check(JsonDocument, cell, Base64Encode(cell.AsBuf()));
         }
+        // A legacy numeric infinity and the string "inf" project to identical JSON text.
+        const auto infinity = std::get<NBinaryJson::TBinaryJson>(
+            NBinaryJson::SerializeToBinaryJson(TStringBuf("1e100000000"), /* allowInf */ true));
+        const auto infString = std::get<NBinaryJson::TBinaryJson>(
+            NBinaryJson::SerializeToBinaryJson(TStringBuf(R"("inf")")));
+        const TCell infinityCell(infinity.Data(), infinity.Size());
+        const TCell stringCell(infString.Data(), infString.Size());
+        UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(infinityCell.AsBuf()));
+        UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(infinityCell.AsBuf()), NBinaryJson::SerializeToJson(stringCell.AsBuf()));
+        UNIT_ASSERT(infinityCell.AsBuf() != stringCell.AsBuf());
+        check(JsonDocument, infinityCell, Base64Encode(infinityCell.AsBuf()));
+        check(JsonDocument, stringCell, Base64Encode(stringCell.AsBuf()));
+        const auto nanDoc = NBinaryJson::SerializeToBinaryJson(NYql::NDom::MakeDouble(std::numeric_limits<double>::quiet_NaN()));
+        const TCell nanDocCell(nanDoc.Data(), nanDoc.Size());
+        UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(nanDocCell.AsBuf()));
+        check(JsonDocument, nanDocCell, Base64Encode(nanDocCell.AsBuf()));
         // A valid unused number-index entry is invisible in textual JSON.
         auto extended = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf("null")));
         extended.Append("\0\0\0\0\0\0\0\0", sizeof(double));

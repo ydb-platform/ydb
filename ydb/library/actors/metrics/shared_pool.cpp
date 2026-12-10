@@ -23,9 +23,11 @@ namespace NActors {
         File.Flock(LOCK_EX | LOCK_NB);
         PayloadOffset = AlignUp(sizeof(THeader) + size_t(count) * sizeof(TSharedMetricSlot), Alignment);
         Stride = AlignUp(size_t(chunkSize), Alignment);
+        Y_ENSURE(count && Stride <= (ui64(Max<i64>()) - PayloadOffset) / count,
+            "oversized metrics segment " << path);
         const ui64 length = PayloadOffset + ui64(count) * Stride;
-        Y_ENSURE(length <= ui64(Max<i64>()), "oversized metrics segment " << path);
         if (!File.GetLength()) {
+            File.FallocateNoResize(length);
             File.Resize(length);
         }
         Y_ENSURE(ui64(File.GetLength()) == length, "metrics segment size mismatch: " << path);

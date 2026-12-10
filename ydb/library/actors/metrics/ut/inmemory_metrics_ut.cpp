@@ -71,6 +71,51 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
         UNIT_ASSERT_EXCEPTION((TInMemoryMetricsBackend(config)), yexception);
     }
 
+    Y_UNIT_TEST(SharedPoolBindsOnlyCompatibleGenerations) {
+        TTempDir dir;
+        const TInMemoryMetricsConfig config{.FreeChunkReservePercent = 0, .Pools = {
+            {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 2048, .ChunkSizeBytes = 256,
+                .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
+        }};
+        using TCompressed = TRawLineFrontend<ui64, TCompressedLineStorage<100'000, TIntegerEncoding<>>>;
+        TDeque<TGenericRecordView<ui64>> expected;
+        {
+            TInMemoryMetricsBackend backend(config);
+            auto count = backend.CreateLine<TCompressed>("shared.count", {});
+            Pump(&backend);
+            UNIT_ASSERT(count.Append(100));
+            UNIT_ASSERT(count.Append(101));
+            backend.ReadSnapshot([&](const TSnapshotView& view) {
+                expected = view.GetLine(0).ReadRecordsAs<ui64>();
+            });
+        }
+        TInMemoryMetricsBackend backend(config);
+        auto incompatible = backend.CreateLine<TRawLineFrontend<double>>("shared.count", {});
+        Pump(&backend);
+        UNIT_ASSERT(incompatible.Append(1.0));
+        backend.ReadSnapshot([](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+            UNIT_ASSERT(!view.GetLine(0).Closed);
+        });
+        incompatible.Close();
+        auto compatible = backend.CreateLine<TCompressed>("shared.count", {});
+        Pump(&backend);
+        UNIT_ASSERT(compatible.Append(102));
+        backend.ReadSnapshot([&](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 2);
+            view.ForEachLine([&](const TLineSnapshot& line) {
+                if (line.Closed) {
+                    const auto old = line.ReadRecordsAs<ui64>();
+                    UNIT_ASSERT_VALUES_EQUAL(old.size(), expected.size());
+                    for (size_t i = 0; i < old.size(); ++i) {
+                        UNIT_ASSERT_VALUES_EQUAL(old[i].Value, expected[i].Value);
+                        UNIT_ASSERT_VALUES_EQUAL(old[i].Timestamp, expected[i].Timestamp);
+                    }
+                }
+            });
+        });
+    }
+
 #ifdef _unix_
     Y_UNIT_TEST(SharedPoolRecoversCommittedPrefixAfterSigkill) {
         TTempDir dir;

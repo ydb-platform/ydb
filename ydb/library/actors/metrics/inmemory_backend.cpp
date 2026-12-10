@@ -400,7 +400,7 @@ namespace NActors {
             return;
         }
         auto& pool = Impl->SelectPool(key.Name);
-        if (pool.Mapping && meta.Frontend->StorageFormat.empty()) {
+        if (pool.Mapping && (!meta.Frontend || meta.Frontend->StorageFormat.empty() || !meta.Frontend->TimestampStep)) {
             reject();
             return;
         }
@@ -424,7 +424,7 @@ namespace NActors {
         line->Key = std::move(key);
         line->Meta = meta;
         line->TimeAnchor = Impl->TimeAnchor;
-        line->TimestampStep = meta.Frontend->TimestampStep;
+        line->TimestampStep = meta.Frontend ? meta.Frontend->TimestampStep : 1;
         line->Pool = &pool;
         if (pool.Mapping) {
             line->StorageKey = MetricStorageKey(line->Key, *meta.Frontend, Impl->CommonLabels);

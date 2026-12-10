@@ -1364,7 +1364,13 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
 
         # Create table and modify permissions on it
         create_table_with_data(session, "folder/table")
-        table_permissions = {"bob": {"ydb.generic.read", "ydb.generic.write"}}
+        table_permissions = {
+            "alice": {"ydb.generic.list"},
+            "bob": {"ydb.generic.read", "ydb.generic.write"},
+        }
+        self.execute_ydb_cli_command([
+            "scheme", "permissions", "grant", "folder/table", "alice", "-p", "ydb.generic.list",
+        ])
         self.execute_ydb_cli_command([
             "scheme", "permissions", "grant", "folder/table", "bob",
             "-p", "ydb.generic.read", "-p", "ydb.generic.write",
@@ -1379,7 +1385,7 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.execute_ydb_cli_command([
             "scheme", "permissions", "revoke", "folder/table", "bob", "-p", "ydb.generic.write",
         ])
-        table_permissions = {"bob": {"ydb.generic.read"}}
+        table_permissions["bob"] = {"ydb.generic.read"}
         self.assert_permissions(
             "/Root/folder/table", table_permissions,
             self.merge_permissions(folder_effective_permissions, table_permissions),
@@ -1387,7 +1393,7 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
         self.execute_ydb_cli_command([
             "scheme", "permissions", "set", "folder/table", "bob", "-p", "ydb.generic.list",
         ])
-        table_permissions = {"bob": {"ydb.generic.list"}}
+        table_permissions["bob"] = {"ydb.generic.list"}
         self.assert_permissions(
             "/Root/folder/table", table_permissions,
             self.merge_permissions(folder_effective_permissions, table_permissions),
@@ -1453,7 +1459,7 @@ class TestPermissionsBackupRestoreFolderWithTable(BasePermissionsBackupRestore):
             "/Root/restored/folder/table", table_permissions, table_effective_permissions,
         )
 
-        # Discard the restored table's local exception without changing its source.
+        # Clear the restored table's local permissions without changing its source.
         self.execute_ydb_cli_command(["scheme", "permissions", "clear", "restored/folder/table"])
         self.assert_permissions("/Root/restored/folder/table", {}, folder_effective_permissions, check_listing=True)
         self.assert_permissions("/Root/folder/table", table_permissions, table_effective_permissions)
@@ -2334,6 +2340,36 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             extra_feature_flags=["enable_external_data_sources"],
             query_service_config={"available_external_data_sources": ["ObjectStorage"]},
         )
+
+    def test_restore_rebinds_external_source_to_destination_secret(self, tmp_path):
+        source = "/Root/warehouse"
+        target = "/Root/recovery"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.scheme_client.make_directory(target)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries("CREATE SECRET signing_key WITH (value = 'source-credential');")
+            pool.execute_with_retries(f"""
+                CREATE EXTERNAL DATA SOURCE `{source}/archive` WITH (
+                    SOURCE_TYPE = "ObjectStorage", LOCATION = "archive-bucket",
+                    AUTH_METHOD = "SERVICE_ACCOUNT", SERVICE_ACCOUNT_ID = "archiver",
+                    SERVICE_ACCOUNT_SECRET_PATH = "/Root/signing_key"
+                );
+            """)
+            path = str(tmp_path / "archive-backup")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", path])
+            restore = ["tools", "restore", "--input", path, "--path", target]
+            missing = self.execute_ydb_cli_command(restore, check_exit_code=False)
+            assert missing.exit_code != 0
+            assert f"{target}/signing_key" in missing.stderr
+            assert "does not exist or you do not have access" in missing.stderr
+            assert not self.scheme_listdir(target)
+
+            pool.execute_with_retries(f"CREATE SECRET `{target}/signing_key` WITH (value = 'recovery-credential');")
+            self.execute_ydb_cli_command(restore)
+            result = self.execute_ydb_cli_command(["scheme", "describe", f"{target}/archive", "--format", "proto-json-base64"])
+            description = json.loads(result.stdout)
+            assert description["location"] == "archive-bucket"
+            assert description["properties"]["SERVICE_ACCOUNT_SECRET_PATH"] == f"{target}/signing_key"
 
     def test_replace_preserves_external_table_outside_backup(self):
         source = "/Root/archive_storage"

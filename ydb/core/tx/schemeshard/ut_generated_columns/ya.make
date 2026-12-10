@@ -7,7 +7,9 @@ PEERDIR(
     ydb/core/testlib/pg
     ydb/core/tx
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/library/generated_columns
     ydb/public/api/protos
+    yql/essentials/minikql
 )
 
 YQL_LAST_ABI_VERSION()

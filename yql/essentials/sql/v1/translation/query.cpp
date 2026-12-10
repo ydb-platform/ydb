@@ -399,6 +399,9 @@ INode::TPtr CreateChangefeedDesc(const TChangefeedDescription& desc, const INode
     if (desc.Settings.Format) {
         settings = node.L(settings, node.Q(node.Y(node.Q("format"), desc.Settings.Format)));
     }
+    if (desc.Settings.JsonValueEncoding) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("json_value_encoding"), desc.Settings.JsonValueEncoding)));
+    }
     if (desc.Settings.Compression) {
         settings = node.L(settings, node.Q(node.Y(node.Q("compression"), desc.Settings.Compression)));
     }

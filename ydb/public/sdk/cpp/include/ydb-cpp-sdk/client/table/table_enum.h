@@ -86,7 +86,13 @@ enum class EChangefeedFormat {
     Json /* "JSON" */,
     DynamoDBStreamsJson /* "DYNAMODB_STREAMS_JSON" */,
     DebeziumJson /* "DEBEZIUM_JSON" */,
-    PortableJson /* "PORTABLE_JSON" */,
+
+    Unknown = std::numeric_limits<int>::max()
+};
+
+enum class EChangefeedJsonValueEncoding {
+    Standard = 0 /* "standard" */,
+    Interoperable = 1 /* "interoperable" */,
 
     Unknown = std::numeric_limits<int>::max()
 };

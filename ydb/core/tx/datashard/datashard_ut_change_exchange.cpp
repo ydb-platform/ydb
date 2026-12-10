@@ -2654,19 +2654,21 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
     }
 
-    Y_UNIT_TEST(PortableJsonUpdates) {
+    Y_UNIT_TEST(InteroperableJsonUpdates) {
         const auto table = TShardedTableOptions().Columns({
             {"id", "Uint64", true, false},
             {"doc", "Json", false, false},
         });
-        TopicRunner::Read(table, Updates(NKikimrSchemeOp::ECdcStreamFormatPortableJson), {
+        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+        stream.JsonValueEncoding = NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable;
+        TopicRunner::Read(table, stream, {
             R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, Json("null"));)",
             R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, NULL);)",
             R"(DELETE FROM `/Root/Table` WHERE id = 18446744073709551615ul;)",
         }, {
-            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"update":{"doc":"null"}})",
-            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"update":{"doc":null}})",
-            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"erase":{}})",
+            R"({"jsonValueEncoding":"interoperable","key":["18446744073709551615"],"update":{"doc":"null"}})",
+            R"({"jsonValueEncoding":"interoperable","key":["18446744073709551615"],"update":{"doc":null}})",
+            R"({"jsonValueEncoding":"interoperable","key":["18446744073709551615"],"erase":{}})",
         });
     }
 

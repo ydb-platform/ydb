@@ -259,13 +259,14 @@ static bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChan
 
 TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
     auto record = TBase::Build();
-    if (!record->JsonParsed || !record->JsonBody.Has("format")) {
+    if (!record->JsonParsed || !record->JsonBody.Has("jsonValueEncoding")
+            || record->JsonBody["jsonValueEncoding"].GetString() == "standard") {
         return record;
     }
     const auto& json = record->JsonBody;
-    if (json["format"].GetString() != NFormats::PortableJsonFormat || json.Has("yson")) {
+    if (json["jsonValueEncoding"].GetString() != NFormats::InteroperableJsonValueEncoding || json.Has("yson")) {
         record->JsonParsed = false;
-        record->JsonError = "invalid portable CDC format";
+        record->JsonError = "invalid CDC JSON value encoding";
         return record;
     }
     if (record->Schema && record->GetKind() == TChangeRecord::EKind::CdcDataChange) {
@@ -277,11 +278,11 @@ TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
         }
         TMemoryPool pool(256);
         auto row = std::make_shared<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange>();
-        record->JsonParsed = DecodeKey(record->Key, json["key"], *record->Schema, NFormats::MakePortableJsonCell, pool, record->JsonError)
-            && DecodeOperation(*row, json, *record->Schema, NFormats::MakePortableJsonCell, pool, record->JsonError);
+        record->JsonParsed = DecodeKey(record->Key, json["key"], *record->Schema, NFormats::MakeInteroperableJsonCell, pool, record->JsonError)
+            && DecodeOperation(*row, json, *record->Schema, NFormats::MakeInteroperableJsonCell, pool, record->JsonError);
         if (record->JsonParsed) {
             row->SetKey(TSerializedCellVec::Serialize(*record->Key));
-            record->PortableRow = std::move(row);
+            record->InteroperableRow = std::move(row);
         }
     }
     return record;
@@ -289,8 +290,8 @@ TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
 
 void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record, TMemoryPool& pool) const {
     pool.Clear();
-    if (PortableRow) {
-        record.CopyFrom(*PortableRow);
+    if (InteroperableRow) {
+        record.CopyFrom(*InteroperableRow);
     } else {
         record.SetKey(TSerializedCellVec::Serialize(GetKey(pool)));
         TString error;

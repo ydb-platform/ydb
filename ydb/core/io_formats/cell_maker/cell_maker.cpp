@@ -524,12 +524,25 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
 namespace {
 
 template <typename T>
-bool IsPortableFloatFallback(TStringBuf bytes) {
-    if (bytes.size() != sizeof(T)) {
+bool DecodeInteroperableFloat(TCell& cell, const NJson::TJsonValue& value) {
+    if (value.IsString()) {
+        const auto& text = value.GetString();
+        if (text == "NaN") {
+            cell = TCell::Make(std::numeric_limits<T>::quiet_NaN());
+        } else if (text == "Infinity" || text == "-Infinity") {
+            const auto inf = std::numeric_limits<T>::infinity();
+            cell = TCell::Make(text == "Infinity" ? inf : -inf);
+        } else {
+            return false;
+        }
+        return true;
+    }
+    const auto number = GetFloatingPoint<T>(value);
+    if (!std::isfinite(number)) {
         return false;
     }
-    const auto value = ReadUnaligned<T>(bytes.data());
-    return std::isnan(value) || (value == 0 && std::signbit(value));
+    cell = TCell::Make(number);
+    return true;
 }
 
 template <typename T>
@@ -541,13 +554,13 @@ bool DecodeSmallInteger(TCell& cell, const NJson::TJsonValue& value) {
     return true;
 }
 
-bool IsPortableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
+bool IsInteroperableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
     using namespace NScheme::NTypeIds;
     switch (type.GetTypeId()) {
-    case Float:
-        return IsPortableFloatFallback<float>(bytes);
-    case Double:
-        return IsPortableFloatFallback<double>(bytes);
+    case Utf8:
+        return NYql::IsUtf8(bytes);
+    case Json:
+        return NYql::NDom::IsValidJson(bytes);
     case Decimal:
         return bytes.size() == sizeof(NYql::NDecimal::TInt128)
             && !NYql::NDecimal::IsError(ReadUnaligned<NYql::NDecimal::TInt128>(bytes.data()));
@@ -568,12 +581,12 @@ bool IsPortableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
     }
 }
 
-bool DecodePortableBinary(TCell& cell, const NJson::TJsonValue& encoded, const NScheme::TTypeInfo& type, TMemoryPool& pool) {
+bool DecodeInteroperableBinary(TCell& cell, const NJson::TJsonValue& encoded, const NScheme::TTypeInfo& type, TMemoryPool& pool) {
     if (!encoded.IsString()) {
         return false;
     }
     const auto bytes = Base64StrictDecode(encoded.GetString());
-    if (!IsPortableBinary(bytes, type)) {
+    if (!IsInteroperableBinary(bytes, type)) {
         return false;
     }
     const auto data = pool.AppendString(TStringBuf(bytes));
@@ -583,13 +596,26 @@ bool DecodePortableBinary(TCell& cell, const NJson::TJsonValue& encoded, const N
 
 } // namespace
 
-bool MakePortableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& err) {
+bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& err) {
     using namespace NScheme::NTypeIds;
     if (value.IsNull()) {
         cell = TCell();
         return true;
     }
     try {
+        if (value.IsMap()) {
+            switch (type.GetTypeId()) {
+            case Utf8:
+            case Json:
+            case JsonDocument:
+            case Pg:
+            case Decimal:
+            case DyNumber:
+                return value.GetMap().size() == 1 && DecodeInteroperableBinary(cell, value["base64"], type, pool);
+            default:
+                return false;
+            }
+        }
         switch (type.GetTypeId()) {
         case Int8:
             return DecodeSmallInteger<i8>(cell, value);
@@ -613,24 +639,32 @@ bool MakePortableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NSc
         case Timestamp64:
         case Interval64:
             return TCellMaker<i64>::Make(cell, value.GetStringSafe(), pool, err) && CheckCellValue(cell, type);
+        case Float:
+            return DecodeInteroperableFloat<float>(cell, value);
+        case Double:
+            return DecodeInteroperableFloat<double>(cell, value);
+        case Date: {
+            const auto& date = value.GetStringSafe();
+            return date.size() == 10 && TCellMaker<TInstant, ui16>::Make(cell, date + "T00:00:00Z", pool, err, &Days)
+                && CheckCellValue(cell, type);
+        }
         case Json:
             return TCellMaker<TString, TStringBuf>::MakeDirect(cell, value.GetStringSafe(), pool, err)
                 && CheckCellValue(cell, type);
-        case JsonDocument:
-        case Pg:
+        case JsonDocument: {
+            auto result = NBinaryJson::SerializeToBinaryJson(TStringBuf(value.GetStringSafe()));
+            if (const auto* error = std::get_if<TString>(&result)) {
+                err = *error;
+                return false;
+            }
+            return TCellMaker<TMaybe<NBinaryJson::TBinaryJson>, TStringBuf>::MakeDirect(cell,
+                std::get<NBinaryJson::TBinaryJson>(std::move(result)), pool, err, &BinaryJsonToStringBuf);
+        }
         case Yson:
         case String:
         case String4k:
         case String2m:
-            return DecodePortableBinary(cell, value, type, pool);
-        case Float:
-        case Double:
-        case Decimal:
-        case DyNumber:
-            if (value.IsMap()) {
-                return value.GetMap().size() == 1 && DecodePortableBinary(cell, value["base64"], type, pool);
-            }
-            break;
+            return DecodeInteroperableBinary(cell, value, type, pool);
         }
         return MakeCell(cell, value, type, pool, err) && CheckCellValue(cell, type);
     } catch (const yexception& e) {

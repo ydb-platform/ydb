@@ -772,6 +772,8 @@ public:
     TChangefeedDescription& WithUserSIDs();
     // Enable TraceIds
     TChangefeedDescription& WithTraceIds();
+    // Select the column value encoding for JSON records (default: Standard).
+    TChangefeedDescription& WithJsonValueEncoding(EChangefeedJsonValueEncoding encoding);
     // Attributes
     TChangefeedDescription& AddAttribute(const std::string& key, const std::string& value);
     TChangefeedDescription& SetAttributes(const std::unordered_map<std::string, std::string>& attrs);
@@ -785,6 +787,7 @@ public:
     const std::string& GetName() const;
     EChangefeedMode GetMode() const;
     EChangefeedFormat GetFormat() const;
+    EChangefeedJsonValueEncoding GetJsonValueEncoding() const;
     EChangefeedState GetState() const;
     bool GetVirtualTimestamps() const;
     bool GetSchemaChanges() const;
@@ -816,6 +819,7 @@ private:
     std::string Name_;
     EChangefeedMode Mode_;
     EChangefeedFormat Format_;
+    EChangefeedJsonValueEncoding JsonValueEncoding_ = EChangefeedJsonValueEncoding::Standard;
     EChangefeedState State_ = EChangefeedState::Unknown;
     bool VirtualTimestamps_ = false;
     bool SchemaChanges_ = false;

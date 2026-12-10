@@ -3221,13 +3221,24 @@ public:
                                         add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
                                     } else if (to_lower(format) == "dynamodb_streams_json") {
                                         add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_DYNAMODB_STREAMS_JSON);
-                                    } else if (to_lower(format) == "portable_json") {
-                                        add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
                                     } else if (to_lower(format) == "debezium_json") {
                                         add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
                                     } else {
                                         ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
                                             TStringBuilder() << "Unknown changefeed format: " << format));
+                                        return SyncError();
+                                    }
+                                } else if (name == "json_value_encoding") {
+                                    const auto encoding = to_lower(TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    ));
+                                    if (encoding == "standard") {
+                                        add_changefeed->set_json_value_encoding(Ydb::Table::ChangefeedJsonValueEncoding::STANDARD);
+                                    } else if (encoding == "interoperable") {
+                                        add_changefeed->set_json_value_encoding(Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE);
+                                    } else {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            TStringBuilder() << "Unknown changefeed JSON value encoding: " << encoding));
                                         return SyncError();
                                     }
                                 } else if (name == "compression") {

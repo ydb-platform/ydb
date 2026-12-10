@@ -1945,6 +1945,7 @@ ui64 AsyncAlterAddStream(
     desc.MutableStreamDescription()->SetSchemaChanges(streamDesc.SchemaChanges);
     desc.MutableStreamDescription()->SetUserSIDs(streamDesc.UserSIDs);
     desc.MutableStreamDescription()->SetTraceIds(streamDesc.TraceIds);
+    desc.MutableStreamDescription()->SetJsonValueEncoding(streamDesc.JsonValueEncoding);
     desc.MutableStreamDescription()->SetCompression(streamDesc.Compression);
     if (streamDesc.CompressionLevel) {
         desc.MutableStreamDescription()->SetCompressionLevel(streamDesc.CompressionLevel);

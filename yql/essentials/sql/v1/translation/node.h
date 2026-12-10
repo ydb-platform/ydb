@@ -1356,6 +1356,7 @@ struct TChangefeedSettings {
 
     TNodePtr Mode;
     TNodePtr Format;
+    TNodePtr JsonValueEncoding;
     TNodePtr Compression;
     TNodePtr CompressionLevel;
     TNodePtr InitialScan;

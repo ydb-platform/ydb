@@ -2968,6 +2968,11 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_schema_changes(in.GetSchemaChanges());
     out.set_user_sids(in.GetUserSIDs());
     out.set_trace_ids(in.GetTraceIds());
+    if (in.GetJsonValueEncoding() == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable) {
+        out.set_json_value_encoding(Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE);
+    } else {
+        out.clear_json_value_encoding();
+    }
     out.set_aws_region(in.GetAwsRegion());
 
     switch (in.GetCompression()) {
@@ -3010,9 +3015,6 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDebeziumJson:
         out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
         break;
-    case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatPortableJson:
-        out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
-        break;
     default:
         break;
     }
@@ -3054,6 +3056,23 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     out.SetAwsRegion(in.aws_region());
     out.SetUserSIDs(in.user_sids());
     out.SetTraceIds(in.trace_ids());
+    switch (in.json_value_encoding()) {
+    case Ydb::Table::ChangefeedJsonValueEncoding::STANDARD:
+        out.SetJsonValueEncoding(NKikimrSchemeOp::ECdcStreamJsonValueEncodingStandard);
+        break;
+    case Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE:
+        if (in.format() != Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Interoperable JSON value encoding requires FORMAT = JSON";
+            return false;
+        }
+        out.SetJsonValueEncoding(NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable);
+        break;
+    default:
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "Invalid changefeed JSON value encoding";
+        return false;
+    }
 
     if (in.has_compression()) {
         const auto& compression = in.compression();
@@ -3115,9 +3134,6 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
         break;
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDebeziumJson);
-        break;
-    case Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON:
-        out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatPortableJson);
         break;
     default:
         status = Ydb::StatusIds::BAD_REQUEST;

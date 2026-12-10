@@ -387,7 +387,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         const auto& stream = streams.at(0);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetMode(), NKikimrSchemeOp::ECdcStreamModeUpdate);
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatPortableJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetJsonValueEncoding(), NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetSchemaChanges(), schemaChanges);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetVirtualTimestamps(), resolvedTimestamps.has_value());
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), resolvedTimestamps.value_or(TDuration::Zero()).MilliSeconds());
@@ -783,6 +784,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
             Ydb::Table::Changefeed changefeed;
             settings.AddChangefeeds_.at(0).SerializeTo(changefeed);
+            UNIT_ASSERT_VALUES_EQUAL(changefeed.format(), Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            UNIT_ASSERT_VALUES_EQUAL(changefeed.json_value_encoding(), Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE);
             UNIT_ASSERT_VALUES_EQUAL(changefeed.retention_period().seconds(), TDuration::Days(1).Seconds());
             Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie);
             return Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
@@ -849,30 +852,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
             UNIT_ASSERT_STRING_CONTAINS(result->Get()->Status.GetIssues().ToString(), message);
         }
-    }
-
-    Y_UNIT_TEST(PortableJsonFallsBackOnOlderSource) {
-        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, true);
-        setup.Allow();
-        TString expected;
-        for (const auto format : {Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON, Ydb::Table::ChangefeedFormat::FORMAT_JSON}) {
-            const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(setup.Proxy);
-            const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
-            Ydb::Table::Changefeed proto;
-            settings.AddChangefeeds_.at(0).SerializeTo(proto);
-            UNIT_ASSERT_C(proto.format() == format, proto.ShortDebugString());
-            if (expected.empty()) {
-                proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
-                expected = proto.DebugString();
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL(proto.DebugString(), expected);
-            }
-            NYdb::NIssue::TIssues issues;
-            issues.AddIssue("Invalid changefeed format");
-            setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy,
-                new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, std::move(issues))), 0, request->Cookie));
-        }
-        setup.Finish(NYdb::EStatus::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(OmitBackupSettingIsPreservedOnRetry) {

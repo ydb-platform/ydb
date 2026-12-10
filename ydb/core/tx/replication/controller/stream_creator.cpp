@@ -9,8 +9,6 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/proto_duration.h>
-#include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
@@ -42,7 +40,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::PortableJson)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
+            .WithJsonValueEncoding(EChangefeedJsonValueEncoding::Interoperable)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -125,17 +124,6 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         auto& result = ev->Get()->Result;
 
         if (!result.IsSuccess()) {
-            // Older source servers reject unknown public format enum values.
-            if (Changefeed.GetFormat() == NYdb::NTable::EChangefeedFormat::PortableJson
-                    && result.GetStatus() == NYdb::EStatus::BAD_REQUEST
-                    && result.GetIssues().ToString().find("Invalid changefeed format") != TString::npos) {
-                YDB_LOG_INFO("Source does not support PORTABLE_JSON, creating a JSON stream");
-                Ydb::Table::Changefeed legacy;
-                Changefeed.SerializeTo(legacy);
-                legacy.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
-                Changefeed = NYdb::TProtoAccessor::FromProto(legacy);
-                return CreateStream();
-            }
             if (IsRetryableError(result)) {
                 YDB_LOG_DEBUG("Retry CreateStream");
                 return Retry();
@@ -497,7 +485,7 @@ private:
     const TString SrcPath;
     const TString SrcStreamPath;
     const TString SrcConsumerName;
-    NYdb::NTable::TChangefeedDescription Changefeed;
+    const NYdb::NTable::TChangefeedDescription Changefeed;
     const TDuration StreamRetentionPeriod;
     const TDuration ConsumerAvailabilityPeriod;
     const bool ConsumerImportant;

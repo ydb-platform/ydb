@@ -242,7 +242,6 @@ public:
         switch (streamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
-        case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
             break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
@@ -266,6 +265,12 @@ public:
         default:
             result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
                 << "Invalid stream format: " << static_cast<ui32>(streamDesc.GetFormat()));
+            return result;
+        }
+
+        if (streamDesc.GetJsonValueEncoding() == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable
+                && streamDesc.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatJson) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Interoperable JSON value encoding requires FORMAT = JSON");
             return result;
         }
 
@@ -317,7 +322,6 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -330,7 +334,6 @@ public:
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -342,7 +345,6 @@ public:
         if (streamDesc.GetSchemaChanges()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,

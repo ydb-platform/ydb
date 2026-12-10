@@ -3832,6 +3832,15 @@ TChangefeedDescription& TChangefeedDescription::WithUserSIDs() {
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithJsonValueEncoding(EChangefeedJsonValueEncoding encoding) {
+    JsonValueEncoding_ = encoding;
+    return *this;
+}
+
+EChangefeedJsonValueEncoding TChangefeedDescription::GetJsonValueEncoding() const {
+    return JsonValueEncoding_;
+}
+
 TChangefeedDescription& TChangefeedDescription::WithTraceIds() {
     TraceIds_ = true;
     return *this;
@@ -3954,23 +3963,21 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         format = EChangefeedFormat::DebeziumJson;
         break;
-    case Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON:
-        format = EChangefeedFormat::PortableJson;
-        break;
     default:
         format = EChangefeedFormat::Unknown;
         break;
     }
 
     auto ret = TChangefeedDescription(proto.name(), mode, format);
-    if constexpr (std::is_same_v<TProto, Ydb::Table::Changefeed>) {
-        if (proto.initial_scan()) {
-            ret.WithInitialScan();
-        }
-        if (proto.has_retention_period()) {
-            ret.WithRetentionPeriod(TDuration::MicroSeconds(
-                ::google::protobuf::util::TimeUtil::DurationToMicroseconds(proto.retention_period())));
-        }
+    switch (proto.json_value_encoding()) {
+    case Ydb::Table::ChangefeedJsonValueEncoding::STANDARD:
+        break;
+    case Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE:
+        ret.WithJsonValueEncoding(EChangefeedJsonValueEncoding::Interoperable);
+        break;
+    default:
+        ret.WithJsonValueEncoding(EChangefeedJsonValueEncoding::Unknown);
+        break;
     }
     if (proto.virtual_timestamps()) {
         ret.WithVirtualTimestamps();
@@ -3985,8 +3992,8 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
         ret.WithTraceIds();
     }
     if (proto.has_resolved_timestamps_interval()) {
-        ret.WithResolvedTimestamps(TDuration::MicroSeconds(
-            ::google::protobuf::util::TimeUtil::DurationToMicroseconds(proto.resolved_timestamps_interval())));
+        ret.WithResolvedTimestamps(TDuration::MilliSeconds(
+            ::google::protobuf::util::TimeUtil::DurationToMilliseconds(proto.resolved_timestamps_interval())));
     }
     if (!proto.aws_region().empty()) {
         ret.WithAwsRegion(proto.aws_region());
@@ -4049,6 +4056,7 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
+    proto.set_json_value_encoding(static_cast<Ydb::Table::ChangefeedJsonValueEncoding::Encoding>(JsonValueEncoding_));
 
     proto.clear_compression();
     if (!CompressionCodecValid_) {
@@ -4094,9 +4102,6 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
         break;
     case EChangefeedFormat::DebeziumJson:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
-        break;
-    case EChangefeedFormat::PortableJson:
-        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
         break;
     case EChangefeedFormat::Unknown:
         break;
@@ -4152,6 +4157,9 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
       << ", virtual_timestamps: " << (VirtualTimestamps_ ? "on": "off") << ""
       << ", schema_changes: " << (SchemaChanges_ ? "on": "off") << "";
 
+    if (JsonValueEncoding_ != EChangefeedJsonValueEncoding::Standard) {
+        o << ", json_value_encoding: " << JsonValueEncoding_;
+    }
     if (const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&Compression_)) {
         o << ", compression: zstd";
         if (zstd->Level) {
@@ -4182,6 +4190,7 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
     return lhs.GetName() == rhs.GetName()
         && lhs.GetMode() == rhs.GetMode()
         && lhs.GetFormat() == rhs.GetFormat()
+        && lhs.GetJsonValueEncoding() == rhs.GetJsonValueEncoding()
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()

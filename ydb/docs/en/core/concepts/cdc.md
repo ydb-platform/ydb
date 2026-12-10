@@ -180,9 +180,11 @@ A barrier record contains a single field `resolved` with a virtual timestamp:
 
 {% endnote %}
 
-### Portable JSON format {#portable-json}
+### Interoperable encoding of JSON column values {#json-value-encoding}
 
-Set `FORMAT = 'PORTABLE_JSON'` to recover the stored column values after parsing a change record. Each row record contains `"format":"PORTABLE_JSON"`. The same encoding applies to primary key components and to columns in `update`, `reset`, `oldImage` and `newImage`. Decode each value using the type of the corresponding column in the table schema, including the precision and scale of a decimal or the PostgreSQL type. Row records do not carry that schema. For each column type below, decoding the output of the encoder restores the original cell bytes. Two distinct stored values of the same type therefore cannot have the same encoding.
+With `FORMAT = 'JSON'`, set `JSON_VALUE_ENCODING = 'interoperable'` to read typed column values with an ordinary JSON parser. The default is `'standard'`. Each interoperable row record carries `"jsonValueEncoding":"interoperable"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal and the PostgreSQL column type.
+
+The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2), the integer and binary conventions in [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6), and the [Spanner JSON representations](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).
 
 | Column type | JSON representation | How to recover the value |
 | --- | --- | --- |
@@ -190,24 +192,27 @@ Set `FORMAT = 'PORTABLE_JSON'` to recover the stored column values after parsing
 | `Bool` | `true` or `false` | Read the boolean. |
 | `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32` | Integer number | Convert to the declared integer type. Every value in these ranges is exact in binary64. |
 | `Int64`, `Uint64` | Decimal string, e.g. `"18446744073709551615"` | Parse in base 10 directly into the declared integer type. |
-| `Date`, `Datetime`, `Timestamp` | UTC ISO 8601 string, e.g. `"1970-01-02T00:00:00.000000Z"` | Count days, seconds or microseconds since the Unix epoch, respectively. Six fractional digits retain the finest supported unit. |
+| `Date` | Calendar date string, e.g. `"1970-01-02"` | Read the UTC calendar date. |
+| `Datetime`, `Timestamp` | UTC RFC 3339 string, e.g. `"1970-01-02T00:00:00.000001Z"` | Parse at second or microsecond precision, respectively. |
 | `Date32` | Signed integer number | Read the exact number of days since the Unix epoch. |
 | `Datetime64`, `Timestamp64` | Signed decimal string | Parse seconds or microseconds since the Unix epoch, respectively. |
 | `Interval`, `Interval64` | Signed decimal string | Parse the duration in microseconds. |
-| `Float`, `Double` | Finite JSON number, `"inf"`, `"-inf"`, `"nan"`, or a base64 object | Read finite numbers with correctly rounded binary64 conversion, then convert to the column width. The writer emits enough significant digits to recover the original value. The strings identify infinities and the canonical quiet NaN (`0x7fc00000` for `Float`, `0x7ff8000000000000` for `Double`). A base64 object preserves negative zero and every other NaN bit pattern as 4 or 8 little-endian IEEE 754 bytes. |
+| `Float`, `Double` | Finite number, `"NaN"`, `"Infinity"` or `"-Infinity"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
 | `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. A stored coefficient outside the declared precision uses a base64 object containing the 16 little-endian bytes. |
 | `DyNumber` | Decimal string or a base64 object | Parse the decimal string with the YDB DyNumber parser. The writer uses text only when parsing returns the original bytes. Accepted binary representations with redundant digits use a base64 object. |
 | `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | Base64 string | Decode the stored YDB binary JSON document. Text conversion discards unused number-index entries and renders a stored numeric infinity and the string `"inf"` identically. |
+| `JsonDocument` | JSON-formatted string, e.g. `"null"` | Parse the inner text as a YDB JSON document. Binary layout and unused index entries may change. Stored non-finite numbers have no JSON numeric representation and use a base64 object. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
-| PostgreSQL types | Base64 string | Decode the PostgreSQL binary value for the declared column type. Text output can collapse distinct values, such as floating-point NaN payloads. |
+| PostgreSQL types | PostgreSQL text as a JSON string, or a base64 object | Read the text with the PostgreSQL input function for the declared type. The producer checks that the result matches the stored bytes. Floating-point NaNs share the spelling `"NaN"`. Other values that fail the check use the PostgreSQL binary representation. |
 
-A base64 object has exactly one field, for example `{"base64":"AAAAgA=="}` for `Float` negative zero. A regular JSON parser can forward it without interpreting the bits. New table replications request this format. When an older source explicitly rejects the format, replication creates a legacy JSON changefeed and reads it using the legacy rules.
+A base64 object has exactly one field, `{"base64":"…"}`. It also carries text whose code points cannot appear in an I-JSON string, including Unicode noncharacters. Decode its payload as bytes of the declared column type. Both forms of base64 use the standard alphabet with padding.
 
-The `ts` and `resolved` fields keep their numeric JSON representation. Consumers that use these fields for ordering must read both components as unsigned 64-bit integers.
+New table replications request the interoperable encoding. An older source reads the same `FORMAT_JSON` request and ignores the new protobuf field. Row records without the encoding marker use standard decoding. Existing streams can therefore be consumed after an upgrade.
+
+The setting covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 
 {% if audience == "tech" %}
 

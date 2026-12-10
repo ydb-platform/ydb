@@ -1944,6 +1944,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
+        struct JsonValueEncoding: Column<16, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamJsonValueEncoding; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamJsonValueEncodingStandard; };
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
@@ -1962,7 +1963,8 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            PartitioningMode
+            PartitioningMode,
+            JsonValueEncoding
         >;
     };
 
@@ -1981,6 +1983,7 @@ struct Schema : NIceDb::Schema {
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
         struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
         struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
+        struct JsonValueEncoding: Column<16, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamJsonValueEncoding; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamJsonValueEncodingStandard; };
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
@@ -1999,7 +2002,8 @@ struct Schema : NIceDb::Schema {
             TraceIds,
             Compression,
             CompressionLevel,
-            PartitioningMode
+            PartitioningMode,
+            JsonValueEncoding
         >;
     };
 

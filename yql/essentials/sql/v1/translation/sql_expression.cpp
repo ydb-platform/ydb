@@ -190,6 +190,10 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
     }
 
     const auto& setting = node.GetRule_changefeed_setting_value3();
+    std::optional<TColumnRefScope> encodingScope;
+    if (to_lower(id.Name) == "json_value_encoding") {
+        encodingScope.emplace(ctx.Context(), EColumnRefState::AsStringLiteral);
+    }
     auto exprNode = Unwrap(ctx.Build(setting.GetRule_expr1()));
 
     if (!exprNode) {
@@ -222,6 +226,17 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
             return false;
         }
         settings.Format = exprNode;
+    } else if (to_lower(id.Name) == "json_value_encoding") {
+        const auto* name = exprNode->GetColumnName();
+        const auto* source = exprNode->GetSourceName();
+        if (name && (!source || source->empty())) {
+            settings.JsonValueEncoding = BuildLiteralRawString(exprNode->GetPos(), *name);
+        } else if (exprNode->IsLiteral() && exprNode->GetLiteralType() == "String") {
+            settings.JsonValueEncoding = exprNode;
+        } else {
+            ctx.Context().Error(id.Pos) << "Expected standard or interoperable for " << id.Name;
+            return false;
+        }
     } else if (to_lower(id.Name) == "compression") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
             ctx.Context().Error() << "Literal of String type is expected for " << id.Name;

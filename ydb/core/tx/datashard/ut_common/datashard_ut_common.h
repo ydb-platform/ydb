@@ -460,6 +460,7 @@ struct TShardedTableOptions {
         bool SchemaChanges = false;
         bool UserSIDs = true;
         bool TraceIds = false;
+        NKikimrSchemeOp::ECdcStreamJsonValueEncoding JsonValueEncoding = NKikimrSchemeOp::ECdcStreamJsonValueEncodingStandard;
         ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
         i32 CompressionLevel = 0;
         ui32 TopicPartitions = 0;

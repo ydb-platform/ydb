@@ -272,7 +272,6 @@ public:
         switch (newStreamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
-        case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
             break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
@@ -296,6 +295,12 @@ public:
         default:
             result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
                 << "Invalid stream format: " << static_cast<ui32>(newStreamDesc.GetFormat()));
+            return result;
+        }
+
+        if (newStreamDesc.GetJsonValueEncoding() == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable
+                && newStreamDesc.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatJson) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Interoperable JSON value encoding requires FORMAT = JSON");
             return result;
         }
 
@@ -347,7 +352,6 @@ public:
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -360,7 +364,6 @@ public:
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -372,7 +375,6 @@ public:
         if (newStreamDesc.GetSchemaChanges()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatJson:
-            case NKikimrSchemeOp::ECdcStreamFormatPortableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,

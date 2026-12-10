@@ -56,7 +56,7 @@ private:
     ui64 WriteTxId = 0;
 
     mutable TMaybe<TOwnedCellVec> Key;
-    std::shared_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> PortableRow;
+    std::shared_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> InteroperableRow;
 
 }; // TChangeRecord
 

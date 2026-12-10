@@ -1,5 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "stream_remover.h"
 #include "util.h"
 
@@ -41,6 +42,16 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void DropStream() {
+        if (Kind == TReplication::ETargetKind::Topic && SrcIdentity) {
+            // The path may name a replacement by now: only the followed topic holds the consumer.
+            Verifying = true;
+            Become(&TThis::StateWork);
+            return CheckParentDirectory(SrcPath);
+        }
+        SendDrop();
+    }
+
+    void SendDrop() {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
@@ -167,7 +178,8 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         });
         return child == children.end()
             || (ChildPath == SrcPath
-                && !EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown));
+                && (!EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown)
+                    || (SrcIdentity && ToString(child->CreatedAt.TxId) != SrcIdentity)));
     }
 
     void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
@@ -179,6 +191,9 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         if (result.IsSuccess()) {
             if (SourceTopicIsGone(result)) {
                 return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+            if (std::exchange(Verifying, false)) {
+                return SendDrop();
             }
         } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
             return CheckParentDirectory(TString(ExtractParent(ChildPath)));
@@ -230,7 +245,8 @@ public:
             ui64 tid,
             TReplication::ETargetKind kind,
             const TString& srcPath,
-            const TString& streamName)
+            const TString& streamName,
+            const TString& srcIdentity)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -238,6 +254,7 @@ public:
         , Kind(kind)
         , SrcPath(srcPath)
         , StreamName(streamName)
+        , SrcIdentity(srcIdentity)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -272,7 +289,9 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
+    const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
     TString ChildPath;
+    bool Verifying = false; // listing the source before the drop
     std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -284,18 +303,22 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
     auto srcPath = target->GetSrcPath();
+    TString srcIdentity;
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
+        if (const auto* object = replication->GetSchemaSync().FindByTargetId(targetId)) {
+            srcIdentity = object->SrcIdentity;
+        }
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
+        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity);
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName)
+        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& srcIdentity)
 {
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName);
+    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, srcIdentity);
 }
 
 }

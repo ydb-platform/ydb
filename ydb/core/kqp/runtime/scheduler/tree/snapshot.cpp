@@ -76,9 +76,9 @@ void TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
         });
         const ui64 localMemoryUsage = IsLeaf() && MemoryUsage > childrenMemoryUsage
             ? MemoryUsage - childrenMemoryUsage : 0;
-        const ui64 localMemoryDemand = Max(LocalMemoryDemand, localMemoryUsage);
-        MemoryDemand = localMemoryDemand + Min(childrenMemoryDemand, Infinity() - localMemoryDemand);
-        HasActiveMemoryConsumer = (localMemoryDemand > 0 || hasActiveMemoryChild) && GetMemoryLimit() > 0;
+        LocalMemoryDemand = Max(LocalMemoryDemand, localMemoryUsage);
+        MemoryDemand = LocalMemoryDemand + Min(childrenMemoryDemand, Infinity() - LocalMemoryDemand);
+        HasActiveMemoryConsumer = (LocalMemoryDemand > 0 || hasActiveMemoryChild) && GetMemoryLimit() > 0;
 
         if (CpuMaxDemand > 0) {
             PreciseCpuActualDemand = Max<ui64>(PreciseCpuActualDemand, MicroCoresPerCore);
@@ -283,6 +283,11 @@ void TTreeElement::DistributeMemoryFairShare() {
         return;
     }
 
+    // Reserve pool-local demand/usage (e.g., draining removed queries) before splitting
+    // the remaining pool fair-share among live child queries.
+    const ui64 localReserved = IsLeaf() ? Min(LocalMemoryDemand, MemoryFairShare) : 0;
+    const ui64 distributableShare = MemoryFairShare - localReserved;
+
     std::vector<ui64> unsatisfiedDemand;
     unsatisfiedDemand.reserve(children.size());
     for (auto* child : children) {
@@ -290,7 +295,7 @@ void TTreeElement::DistributeMemoryFairShare() {
         unsatisfiedDemand.push_back(Min(child->MemoryDemand, child->GetMemoryLimit()));
     }
     // 1st pass: satisfy declared and live memory demand first.
-    ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, MemoryFairShare);
+    ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, distributableShare);
     if (left) {
         // 2nd pass: give headroom to active consumers first so idle pools don't lock up free memory.
         for (size_t i = 0; i < children.size(); ++i) {
@@ -313,7 +318,10 @@ void TTreeElement::DistributeMemoryFairShare() {
     // Precompute a weighted cold-start share for children left with MemoryFairShare == 0
     // (idle or out-demanded) so newly arriving queries can start before the next snapshot
     // while still respecting weights and configured MemoryLimit.
-    const ui64 startBudget = MemoryFairShare > 0 ? MemoryFairShare : MemoryStartShare;
+    ui64 startBudget = MemoryFairShare > 0 ? distributableShare : MemoryStartShare;
+    if (IsLeaf() && MemoryFairShare == 0 && startBudget != Infinity()) {
+        startBudget -= Min(LocalMemoryDemand, startBudget);
+    }
     double activeWeightSum = 0;
     for (const auto* child : children) {
         if (child->MemoryFairShare > 0) {

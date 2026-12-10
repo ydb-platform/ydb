@@ -3361,14 +3361,14 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
     Y_UNIT_TEST(UsageNeverExceedsTotalMemoryLimit) {
         /*
             Scenario:
-            - 2 databases with pools without limits - the sum of their fair-shares exceeds the total limit
+            - 2 databases with default pools without limits - the sum of their fair-shares exceeds the total limit
             - The memory is taken on the first-come basis, but never past the total limit
             - A refusal by the total limit doesn't leave anything accounted for the pool
         */
         auto scheduler = MakeScheduler(1'000);
 
-        TSchedulableMemory memory1(scheduler->GetOrCreateMemoryPool("db1", "pool1"));
-        TSchedulableMemory memory2(scheduler->GetOrCreateMemoryPool("db2", "pool2"));
+        TSchedulableMemory memory1(scheduler->GetOrCreateMemoryPool("db1", ""));
+        TSchedulableMemory memory2(scheduler->GetOrCreateMemoryPool("db2", ""));
 
         scheduler->UpdateFairShare();
 
@@ -3379,8 +3379,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(!memory2.TryIncreaseUsage(1));
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "pool1")->MemoryUsage.load(), 700);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "pool2")->MemoryUsage.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "")->MemoryUsage.load(), 700);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "")->MemoryUsage.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(memory1.GetAvailability(), 0);
 
         memory1.DecreaseUsage(700);
@@ -3391,12 +3391,15 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
     Y_UNIT_TEST(ConcurrentUsageNeverExceedsTotalMemoryLimit) {
         constexpr ui64 kTotalMemoryLimit = 1'000; // less than the sum the worker threads can hold
         auto scheduler = MakeScheduler(kTotalMemoryLimit);
-        scheduler->UpdateFairShare();
+        scheduler->AddOrUpdatePool("db1", "pool1", {});
+        scheduler->AddOrUpdatePool("db1", "pool2", {});
 
         std::vector<std::shared_ptr<TSchedulableMemory>> memories;
-        for (const auto& [databaseId, poolId] : {std::pair{"db1", "pool1"}, {"db1", "pool2"}, {"db2", ""}, {"", ""}}) {
-            memories.push_back(std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool(databaseId, poolId)));
-        }
+        memories.push_back(std::make_shared<TSchedulableMemory>(scheduler->AddOrUpdateQuery("db1", "pool1", 1)));
+        memories.push_back(std::make_shared<TSchedulableMemory>(scheduler->AddOrUpdateQuery("db1", "pool2", 2)));
+        memories.push_back(std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool("db2", "")));
+        memories.push_back(std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool("", "")));
+        scheduler->UpdateFairShare();
 
         std::atomic<bool> exceeded = false;
         std::vector<std::thread> threads;
@@ -3528,6 +3531,92 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 0);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 0);
         UNIT_ASSERT(!m2.TryIncreaseUsage(1));
+    }
+
+    Y_UNIT_TEST(PoolLocalMemoryInvariantAndChildShareReservation) {
+        /*
+            Scenario:
+            - Pool-level TSchedulableMemory without a query is only allowed for TDefaultPool;
+              constructing it on a named pool throws.
+            - When a named pool has pool-local usage/demand (e.g., a removed query still draining
+              memory), DistributeMemoryFairShare() reserves LocalMemoryDemand before splitting
+              the remaining pool fair-share among live child queries.
+            - If draining memory exhausts the pool fair-share, live queries get 0 until it is freed.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 600});
+        scheduler->AddOrUpdatePool("db1", "pool2", {.MemoryLimit = 1'000});
+
+        auto namedPool = scheduler->GetOrCreateMemoryPool("db1", "pool1");
+        auto defaultPool = scheduler->GetOrCreateMemoryPool("db1", "");
+        UNIT_ASSERT_EXCEPTION(TSchedulableMemory(namedPool), yexception);
+        {
+            TSchedulableMemory defaultMemory(defaultPool);
+            UNIT_ASSERT(defaultMemory.TryIncreaseUsage(10));
+            defaultMemory.DecreaseUsage(10);
+        }
+
+        auto draining = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
+        auto q1 = scheduler->AddOrUpdateQuery("db1", "pool1", 2);
+        auto q2 = scheduler->AddOrUpdateQuery("db1", "pool1", 3);
+        auto qOther = scheduler->AddOrUpdateQuery("db1", "pool2", 4);
+
+        TSchedulableMemory mDraining(draining);
+        TSchedulableMemory m1(q1);
+        TSchedulableMemory m2(q2);
+        TSchedulableMemory mOther(qOther);
+
+        mDraining.SetDemand(200);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT(mDraining.TryIncreaseUsage(200));
+        // Detach draining query while it still holds 200 bytes -> becomes pool-local usage on pool1.
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        mDraining.SetDemand(0);
+
+        m1.SetDemand(100);
+        m2.SetDemand(400);
+        mOther.SetDemand(400);
+        scheduler->UpdateFairShare();
+
+        // pool1 gets its full 600 limit (200 local + 400 live children); 200 is reserved for draining
+        // memory, so q1 and q2 split only the remaining 400 (100 and 300) without overpromising.
+        const auto* pool1Snap = q1->GetSnapshot()->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryFairShare, 600);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->LocalMemoryDemand, 200);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 100);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryPoolFairShare, 600);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryPoolFairShare, 600);
+
+        // Both live queries can allocate their full promised share without hitting the pool cap early.
+        UNIT_ASSERT(m1.TryIncreaseUsage(100));
+        UNIT_ASSERT(m2.TryIncreaseUsage(300));
+        UNIT_ASSERT(!m1.TryIncreaseUsage(1));
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1));
+        m1.DecreaseUsage(100);
+        m2.DecreaseUsage(300);
+
+        // If draining usage fills the entire pool fair-share (600), live queries get 0 share and 0 start share.
+        mDraining.IncreaseUsage(400);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->GetParent()->LocalMemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT(!m1.TryIncreaseUsage(1));
+
+        // Once draining memory is released, pool1 gets 550 (500 demand + 50 headroom vs pool2's 400),
+        // split among live queries as 125 / 425.
+        mDraining.DecreaseUsage(600);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->GetParent()->LocalMemoryDemand, 0);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->GetParent()->MemoryFairShare, 550);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 125);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 425);
+
+        m1.SetDemand(0);
+        m2.SetDemand(0);
+        mOther.SetDemand(0);
     }
 
     Y_UNIT_TEST(OptionalMemoryStopsAtExtendedPart) {

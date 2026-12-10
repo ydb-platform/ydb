@@ -649,7 +649,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto recorder = MakeIntrusive<TRecorder>();
         runtime.Send(new IEventHandle(service, memoryController, new NMemory::TEvConsumerRegistered(recorder)));
 
-        NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", "pool"));
+        NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", ""));
 
         memory.IncreaseUsage(10_MB);
         runtime.SimulateSleep(TDuration::Seconds(1));
@@ -760,7 +760,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Limit, 1000_MB);
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Usage, 0);
 
-        NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", "pool"));
+        NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", ""));
         memory.IncreaseUsage(10_MB);
 
         state = runtime.GrabEdgeEvent<NRm::TEvQueryMemoryState>(resourceManager);

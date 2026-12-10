@@ -612,22 +612,26 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     }
 
     if (topic.has_partitioning_settings()) {
-        const auto tableDesc = GetTableDescription(ss, dstPath->PathId);
-        Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
-        const auto keyId = tableDesc.GetKeyColumnIds()[0];
-        const auto firstKeyColumn = FindIf(tableDesc.GetColumns(),
-            [keyId](const auto& column) { return column.GetId() == keyId; });
-        Y_ABORT_UNLESS(firstKeyColumn != tableDesc.GetColumns().end());
-
         const auto& settings = topic.partitioning_settings();
-        const auto& keyType = firstKeyColumn->GetType();
-        const bool hasUniformPartitioning = keyType == "Uint32" || keyType == "Uint64";
-        const bool restoreStaticUtf8Topic = keyType == "Utf8"
+        const auto strategy = settings.auto_partitioning_settings().strategy();
+        const bool topicAutoPartitioning = settings.has_auto_partitioning_settings()
+            && strategy != Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED;
+        const bool restoreHashPartitioning = !topicAutoPartitioning
             && cdcStreamDescription.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto
-            && settings.auto_partitioning_settings().strategy() == Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED
             && settings.min_active_partitions() != 0;
 
-        if (hasUniformPartitioning || restoreStaticUtf8Topic) {
+        bool restorePartitionCount = restoreHashPartitioning;
+        if (!restoreHashPartitioning) {
+            const auto tableDesc = GetTableDescription(ss, dstPath->PathId);
+            Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
+            const auto keyId = tableDesc.GetKeyColumnIds()[0];
+            const auto keyColumn = FindIf(tableDesc.GetColumns(),
+                [keyId](const auto& column) { return column.GetId() == keyId; });
+            Y_ABORT_UNLESS(keyColumn != tableDesc.GetColumns().end());
+            restorePartitionCount = keyColumn->GetType() == "Uint32" || keyColumn->GetType() == "Uint64";
+        }
+
+        if (restorePartitionCount) {
             i64 minActivePartitions = settings.min_active_partitions();
             if (minActivePartitions < 0) {
                 error = "minActivePartitions must be >= 0";
@@ -641,11 +645,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 return nullptr;
             }
             cdcStream.SetTopicPartitions(minActivePartitions);
+            if (restoreHashPartitioning) {
+                cdcStream.SetTopicPartitionByHash(true);
+            }
         }
 
         if (settings.has_auto_partitioning_settings()) {
-            const auto& partitioningSettings = settings.auto_partitioning_settings();
-            cdcStream.SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+            cdcStream.SetTopicAutoPartitioning(topicAutoPartitioning);
 
             i64 maxActivePartitions = settings.max_active_partitions();
             if (maxActivePartitions < 0) {

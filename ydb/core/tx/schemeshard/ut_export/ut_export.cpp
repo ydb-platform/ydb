@@ -5667,7 +5667,7 @@ state: STATE_ENABLED
         gen.Check();
     }
 
-    Y_UNIT_TEST(RestoreStaticUtf8ChangefeedPartitionCount) {
+    Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
         Env();
         auto& flags = Runtime().GetAppData().FeatureFlags;
         flags.SetEnableChangefeedsExport(true);
@@ -5675,13 +5675,14 @@ state: STATE_ENABLED
 
         ui64 txId = 100;
         TStringBuilder table;
-        table << R"(
+        table << Sprintf(R"(
             Name: "Table"
-            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "key" Type: "%s" }
             KeyColumnNames: ["key"]
-        )";
+        )", utf8Key ? "Utf8" : "Int64");
         for (ui32 i = 1; i < 15; ++i) {
-            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { Text: "%02u" } } } })", i);
+            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
+                (utf8Key ? Sprintf(R"(Text: "%02u")", i) : Sprintf("Int64: %u", i)).c_str());
         }
         TestCreateTable(Runtime(), ++txId, "/MyRoot", table);
         Env().TestWaitNotification(Runtime(), txId);
@@ -5740,7 +5741,10 @@ state: STATE_ENABLED
         const auto& topic = restored.GetPathDescription().GetPersQueueGroup();
         UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 15);
         UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
-        UNIT_ASSERT(!topic.GetPQTabletConfig().HasPartitionStrategy());
+        const auto& config = topic.GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasPartitionStrategy());
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).GetTypeId(), NScheme::NTypeIds::String);
     }
 
     Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {

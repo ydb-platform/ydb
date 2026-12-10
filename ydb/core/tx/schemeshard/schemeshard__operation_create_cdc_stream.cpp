@@ -6,10 +6,11 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/services/lib/sharding/sharding.h>
 
 #include <util/generic/algorithm.h>
-#include <util/string/printf.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -741,7 +742,7 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+    if (op.GetTopicPartitionByHash() || !ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
@@ -761,7 +762,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+    if (!op.GetTopicPartitionByHash() && ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,
@@ -775,7 +776,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     params.TotalGroupCount = static_cast<ui32>(op.HasTopicPartitions() ? op.GetTopicPartitions() : tablePartitionCount);
     params.PartitionPerTablet = DirectCdcPartitionsPerTablet;
 
-    if (!IsReplicationSupport(op.GetStreamDescription(), "supports_topic_autopartitioning")) {
+    if (op.GetTopicPartitionByHash() || !IsReplicationSupport(op.GetStreamDescription(), "supports_topic_autopartitioning")) {
         return params;
     }
 
@@ -858,7 +859,18 @@ void DoCreatePqPart(
         pqConfig.SetSplitByPartitionKey(true);
     }
 
-    if (!pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
+    if (op.GetTopicPartitionByHash()) {
+        auto& hash = *pqConfig.AddPartitionKeySchema();
+        hash.SetName("hash");
+        hash.SetTypeId(NScheme::NTypeIds::String);
+
+        // These are exclusive upper bounds for the same MD5 ranges the CDC sender uses.
+        for (ui32 i = 1; i < pqParams.TotalGroupCount; ++i) {
+            const auto range = NDataStreams::V1::RangeFromShardNumber(i, pqParams.TotalGroupCount);
+            auto& boundary = *desc.AddPartitionBoundaries();
+            boundary.AddTuple()->MutableOptional()->SetBytes(NPQ::AsKeyBound(range.Start));
+        }
+    } else if (!pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
         for (const auto& tag : table->KeyColumnIds) {
             Y_ABORT_UNLESS(table->Columns.contains(tag));
             const auto& column = table->Columns.at(tag);
@@ -1015,11 +1027,7 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
     return nullptr;
 }
 
-bool FillBoundaries(const TTableInfo& table, const TTxTransaction& tx, const TPath& streamPath,
-        TVector<TString>& boundaries, TString& errStr)
-{
-    const auto& op = tx.GetCreateCdcStream();
-    const auto& partitions = table.GetPartitions();
+bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op, TVector<TString>& boundaries, TString& errStr) {
     if (op.HasTopicPartitions()) {
         const auto& keyColumns = table.KeyColumnIds;
         const auto& columns = table.Columns;
@@ -1027,43 +1035,22 @@ bool FillBoundaries(const TTableInfo& table, const TTxTransaction& tx, const TPa
         Y_ABORT_UNLESS(!keyColumns.empty());
         Y_ABORT_UNLESS(columns.contains(keyColumns.at(0)));
         const auto firstKeyColumnType = columns.at(keyColumns.at(0)).PType;
-        const bool restoreStaticUtf8Topic = tx.GetInternal()
-            && firstKeyColumnType.GetTypeId() == NScheme::NTypeIds::Utf8
-            && !op.GetTopicAutoPartitioning()
-            && op.GetStreamDescription().GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto;
 
-        if (!restoreStaticUtf8Topic) {
-            return TSchemeShard::FillUniformPartitioning(boundaries, keyColumns.size(), firstKeyColumnType,
-                op.GetTopicPartitions(), AppData()->TypeRegistry, errStr);
+        if (!TSchemeShard::FillUniformPartitioning(boundaries, keyColumns.size(), firstKeyColumnType, op.GetTopicPartitions(), AppData()->TypeRegistry, errStr)) {
+            return false;
         }
+    } else {
+        const auto& partitions = table.GetPartitions();
+        boundaries.reserve(partitions.size() - 1);
 
-        const ui64 partitionCount = op.GetTopicPartitions();
-        if (partitionCount != partitions.size()) {
-            const ui64 shards = (partitionCount + DirectCdcPartitionsPerTablet - 1) / DirectCdcPartitionsPerTablet + 1;
-            const auto checks = streamPath.Check().PathShardsLimit(shards);
-            if (!checks) {
-                errStr = checks.GetError();
-                return false;
+        for (ui32 i = 0; i < partitions.size(); ++i) {
+            const auto* partition = partitions.at(i);
+            if (i != partitions.size() - 1) {
+                boundaries.push_back(partition->EndOfRange);
             }
-
-            // Static JSON CDC routes by a hash of the key and only uses the partition count.
-            // Legacy backups omit the ranges, so supply ordered Utf8 bounds for the topic schema.
-            const ui64 step = (ui64{1} << 32) / partitionCount;
-            TVector<TCell> endKey(keyColumns.size());
-            boundaries.reserve(partitionCount - 1);
-            for (ui64 i = 1; i < partitionCount; ++i) {
-                const auto bound = Sprintf("%08" PRIx64, i * step);
-                endKey[0] = TCell(bound.data(), bound.size());
-                boundaries.push_back(TSerializedCellVec::Serialize(endKey));
-            }
-            return true;
         }
     }
 
-    boundaries.reserve(partitions.size() - 1);
-    for (ui32 i = 0; i + 1 < partitions.size(); ++i) {
-        boundaries.push_back(partitions[i]->EndOfRange);
-    }
     return true;
 }
 
@@ -1226,6 +1213,22 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
     }
 
+    if (op.GetTopicPartitionByHash()) {
+        if (!tx.GetInternal() || !op.HasTopicPartitions() || op.GetTopicAutoPartitioning()
+            || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto)
+        {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+                "Hash partitioning requires an internal static JSON CDC topic with an explicit partition count")};
+        }
+
+        const ui64 partitions = op.GetTopicPartitions();
+        const ui64 shards = (partitions + DirectCdcPartitionsPerTablet - 1) / DirectCdcPartitionsPerTablet + 1;
+        const auto checks = streamPath.Check().PathShardsLimit(shards);
+        if (!checks) {
+            return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
+        }
+    }
+
     // Validate the uint64 request before DoCreatePqPart narrows it to an int32 lifetime.
     const ui64 retentionPeriodSeconds = op.GetRetentionPeriodSeconds();
     if (retentionPeriodSeconds == 0 || retentionPeriodSeconds > TSchemeShard::MaxPQLifetimeSeconds) {
@@ -1255,7 +1258,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
     TVector<TString> boundaries;
-    if (!FillBoundaries(*table, tx, streamPath, boundaries, errStr)) {
+    if (!op.GetTopicPartitionByHash() && !FillBoundaries(*table, op, boundaries, errStr)) {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
     }
 

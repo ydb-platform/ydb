@@ -1311,6 +1311,9 @@ message TCreateCdcStream {
     // Topic autopartitioning settings
     optional bool TopicAutoPartitioning = 5 [default = false]; // we always can split and merge of topic partitions
     optional uint32 MaxPartitionCount = 6;
+
+    // Restore a static CDC topic partitioned by the MD5 digest of the record key.
+    optional bool TopicPartitionByHash = 7;
 }
 
 message TAlterCdcStream {

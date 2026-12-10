@@ -723,9 +723,16 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.SetVDiskReadOnly(nodeId, pdiskId, vslotId, disk, false);
         env.Sim(TDuration::Minutes(1));
         const NKikimrBlobStorage::TSyncGuidInfo restored = readPeerGuid(diskSlot);
-        env.Runtime->FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(restored.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
         UNIT_ASSERT_VALUES_EQUAL(restored.GetGuid(), original.GetGuid());
+
+        // A publication from the peer can replace the imported Final GUID.
+        const ui64 replacementGuid = original.GetGuid() + 1;
+        const auto writeResult = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
+            info->GetActorId(diskSlot), peer, disk, replacementGuid, NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(writeResult->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetGuid(), replacementGuid);
+        env.Runtime->FilterFunction = {};
     }
 
     Y_UNIT_TEST(ForeignFinalGuidConflictsDoNotBlockRestart) {
@@ -762,7 +769,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
                     UNIT_ASSERT_VALUES_EQUAL(guids.size(), info->GetTotalVDisksNum());
                     const ui64 guid = guids.Get(conflictingOrder);
                     UNIT_ASSERT(guid);
-                    guids.Set(conflictingOrder, guid == 1 ? 2 : 1);
+                    guids.Set(conflictingOrder, guid + 1);
                     changedSurveyReply = true;
                     break;
                 }

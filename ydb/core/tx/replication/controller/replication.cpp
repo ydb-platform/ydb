@@ -10,6 +10,7 @@
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
+#include "topic_mirror.h"
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -218,7 +219,10 @@ class TReplication::TImpl: public TLagProvider {
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
-        request.ConnectionParams = Config.GetSrcConnectionParams();
+        if (request.FollowTopics) {
+            // The consumer name does not affect the check.
+            request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;

@@ -271,16 +271,10 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " RoundId: " << RoundId
         << " Success: " << Success
         << " Error: " << Error
-        << " Objects [";
-    for (const auto& t : Objects) {
-        out << " " << t.SrcPath << " (" << t.Kind << ", " << t.Identity << (t.Finished ? "" : ", unfinished")
-            << ", targets: " << t.Targets.size() << (t.Issue ? ", issue: " + t.Issue : TString()) << ")";
-    }
-    out << " ] ListedDirs: " << ListedDirs.size() << " Absent [";
-    for (const auto& a : Absent) {
-        out << " " << a.SrcPath << (a.Gone ? " (gone)" : "");
-    }
-    out << " ] NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " Objects [" << JoinSeq(", ", Objects) << "]"
+        << " ListedDirs: " << ListedDirs.size()
+        << " Absent [" << JoinSeq(", ", Absent) << "]"
+        << " NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
         << " Walked: " << Walked
     << " }";
     return out;
@@ -290,6 +284,15 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry, stream, value) {
     stream << value.Config->GetSrcPath() << " (" << value.Kind << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TSeenObject, stream, value) {
+    stream << value.SrcPath << " (" << value.Kind << ", " << value.Identity << (value.Finished ? "" : ", unfinished")
+        << ", targets: " << value.Targets.size() << (value.Issue ? ", issue: " + value.Issue : TString()) << ")";
+}
+
+Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TGoneCheck, stream, value) {
+    stream << value.SrcPath << (value.Gone ? " (gone)" : "");
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry, stream, value) {

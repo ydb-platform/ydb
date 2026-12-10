@@ -3,7 +3,6 @@
 #include "schema_poller.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
-#include "topic_mirror.h"
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -628,8 +627,7 @@ public:
             KnownKinds.emplace(CanonizePath(known.SrcPath), known.Kind);
         }
         if (Request.FollowTopics) {
-            // The consumer name does not affect the check.
-            MirrorError = TTopicMirrorSettings(Request.ConnectionParams, "/", "replication").Error;
+            MirrorError = Request.TopicMirrorError;
         }
     }
 

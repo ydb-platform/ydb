@@ -258,6 +258,32 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         }, "old target and destination removed");
     }
 
+    // Losing the directory grant does not stall a replication drop: the topic itself tells its identity.
+    Y_UNIT_TEST(DropWithoutDirectoryAccessRemovesConsumer) {
+        const TString user = "replicator@builtin";
+        TTopicSyncEnv env({
+            "CREATE TOPIC `/Root/src/topic`;",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/topic` TO `" << user << "`;",
+        }, TSchemaSyncEnv::TopicFlags(), user);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        UNIT_ASSERT_VALUES_EQUAL(env.Consumers(SrcTopic).size(), 1);
+        env.Exec(env.Source, TStringBuilder() << "REVOKE 'ydb.generic.list' ON `/Root/src` FROM `" << user << "`;");
+
+        auto& runtime = env.Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.ReplicationPathId.ToProto(drop->Record.MutablePathId());
+        ForwardToTablet(runtime, env.ControllerId, edge, drop.Release());
+        auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
+        UNIT_ASSERT_C(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS,
+            result->Get()->Record.ShortDebugString());
+        UNIT_ASSERT(env.Consumers(SrcTopic).empty());
+    }
+
     Y_UNIT_TEST(RestartDuringJoinKeepsOneTarget) {
         TTopicSyncEnv env;
         env.WaitInitialRound();

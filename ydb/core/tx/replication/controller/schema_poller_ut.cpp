@@ -1,5 +1,6 @@
 #include "private_events.h"
 #include "schema_poller.h"
+#include "topic_mirror.h"
 
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -261,8 +262,6 @@ struct TFixture {
     TSchemaRoundRequest TopicRequest(TVector<TSchemaRoundRequest::TKnown> known = {}) const {
         auto request = Request(std::move(known));
         request.FollowTopics = true;
-        request.ConnectionParams.SetEndpoint("source:2135");
-        request.ConnectionParams.SetDatabase("/Root");
         return request;
     }
 
@@ -911,26 +910,42 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicated.size(), 4);
     }
 
-    Y_UNIT_TEST(TopicNotMirrorableIsNotReplicated) {
+    // Connections a topic mirror cannot use; the round gets the reason from the replication.
+    Y_UNIT_TEST(TopicMirrorSettingsRefuseUnusableConnections) {
         for (const auto* kind : {"static", "ca", "endpoint"}) {
+            NKikimrReplication::TConnectionParams params;
+            params.SetEndpoint("source:2135");
+            params.SetDatabase("/Root");
+            if (TStringBuf(kind) == "static") {
+                params.MutableStaticCredentials()->SetUser("user");
+                params.MutableStaticCredentials()->SetPassword("password");
+            } else if (TStringBuf(kind) == "ca") {
+                params.SetCaCert("cert");
+            } else {
+                params.ClearEndpoint();
+            }
+            UNIT_ASSERT_C(TTopicMirrorSettings(params, "/", "replication").Error, kind);
+        }
+        NKikimrReplication::TConnectionParams params;
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Root");
+        params.MutableOAuthToken()->SetToken("token");
+        UNIT_ASSERT_VALUES_EQUAL(TTopicMirrorSettings(params, "/", "replication").Error, "");
+    }
+
+    Y_UNIT_TEST(TopicNotMirrorableIsNotReplicated) {
+        {
             TFixture f;
             f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("t", EType::Table, 10, 21)};
             f.State->Topics["/Root/app/topic"] = TopicProto(1);
             f.State->Tables["/Root/app/t"] = TableProto(false);
 
             auto request = f.TopicRequest();
-            if (TStringBuf(kind) == "static") {
-                request.ConnectionParams.MutableStaticCredentials()->SetUser("user");
-                request.ConnectionParams.MutableStaticCredentials()->SetPassword("password");
-            } else if (TStringBuf(kind) == "ca") {
-                request.ConnectionParams.SetCaCert("cert");
-            } else {
-                request.ConnectionParams.ClearEndpoint();
-            }
+            request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}), kind);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Objects.size(), 1, kind);
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
         }
@@ -938,9 +953,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
         f.State->Topics["/Root/app/topic"] = TopicProto(1);
-        auto request = f.TopicRequest();
-        request.ConnectionParams.MutableOAuthToken()->SetToken("token");
-        auto result = f.Run(std::move(request));
+        auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->NotReplicated.empty());
         UNIT_ASSERT(FindSeen(*result, "/Root/app/topic"));

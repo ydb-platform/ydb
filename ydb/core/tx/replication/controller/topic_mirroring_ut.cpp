@@ -574,7 +574,24 @@ public:
         }
     }
 
-    // Answers the listing that precedes a drop with the topic created by the given tx.
+    // Answers the describe that precedes a drop with the topic created by the given tx.
+    void DescribeTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        Ydb::Topic::DescribeTopicResult proto;
+        proto.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        proto.mutable_self()->mutable_created_at()->set_plan_step(1);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
+    }
+
+    void DenyDescribe() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), {})));
+    }
+
+    // Answers the listing that confirms a topic with the one created by the given tx.
     void ListTopic(ui64 txId) {
         const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
@@ -746,8 +763,16 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
     Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
         TConsumerRemovalFixture test("20");
-        test.ListTopic(20);
+        test.DescribeTopic(20);
         test.Deny();
+        test.DescribeTopic(40);
+        test.CheckFinished();
+    }
+
+    // A replacement this account cannot describe is told apart by the listing.
+    Y_UNIT_TEST(ConsumerCleanupListsWhenTopicCannotBeDescribed) {
+        TConsumerRemovalFixture test("20");
+        test.DenyDescribe();
         test.ListTopic(40);
         test.CheckFinished();
     }

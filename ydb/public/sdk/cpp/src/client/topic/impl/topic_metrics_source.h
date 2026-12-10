@@ -12,12 +12,13 @@
 #include <mutex>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
 enum class ESessionErrorRetryDecision { Retry, Stop };
 
-// Counter export core of the Topic reader and writer metrics.
+// Export core of the Topic reader and writer metrics.
 //
 // SDK and user threads only record into this state and mark what changed. The export thread
 // of the driver publishes it, so registry code never runs under an SDK lock, on a gRPC or
@@ -112,6 +113,39 @@ public:
         std::shared_ptr<NMetrics::ICounter> Instrument; // export thread only
         bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
         bool Delta = false; // export thread only: Instrument is an IDeltaCounter
+    };
+
+    // One histogram series in seconds under the owner's base labels. Any thread records completed
+    // intervals; the export thread publishes them through IHistogram::RecordMany.
+    class TDurationHistogram final : public TNode {
+    public:
+        // `name` and `description` have static lifetime.
+        TDurationHistogram(TTopicMetricsSource& owner, std::string_view name, std::string_view description) noexcept
+            : TNode(owner)
+            , Name(name)
+            , Description(description)
+        {
+            Enlist();
+        }
+
+        // Any thread, any lock. A sample beyond MaxPendingSamples unpublished ones is dropped.
+        void Record(double seconds) noexcept;
+
+    private:
+        static constexpr size_t MaxPendingSamples = 16'384;
+
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+
+        const std::string_view Name;
+        const std::string_view Description;
+        std::mutex Lock; // Record() and the hand-over in Export() only; never held across a registry call
+        std::vector<double> Pending; // under Lock
+
+        // Export thread only.
+        std::vector<double> Batch; // taken from Pending, not offered to the registry yet
+        std::shared_ptr<NMetrics::IHistogram> Instrument;
+        bool Refused = false; // Histogram() returned null, so it is never asked again
     };
 
     // Any thread, any lock.

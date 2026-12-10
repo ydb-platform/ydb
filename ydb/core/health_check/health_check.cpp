@@ -3376,11 +3376,13 @@ public:
                     if (it->IssueLog.reason_size() == 1) {
                         const auto& reason = *issueById[it->IssueLog.reason(0)];
                         const auto& pile = reason.IssueLog.location().storage().pool().group().pile();
-                        // The bridge parent summarizes all evaluated parts, even when only one reported an issue.
-                        if (reason.Tag != ETags::BridgeGroupState && !pile.name().empty() && message.find("in pile") == std::string::npos) {
-                            message = TStringBuilder() << reason.IssueLog.message() << " in pile " << pile.name();
-                        }
                         if (!pile.name().empty()) {
+                            if (reason.Tag == ETags::BridgeGroupState) {
+                                // Keep both the aggregate diagnosis and the affected pile in the metric message.
+                                message = TStringBuilder() << message << " (affected pile: " << pile.name() << ')';
+                            } else if (message.find("in pile") == std::string::npos) {
+                                message = TStringBuilder() << reason.IssueLog.message() << " in pile " << pile.name();
+                            }
                             it->IssueLog.mutable_location()->mutable_storage()->mutable_pool()->mutable_group()->mutable_pile()->CopyFrom(pile);
                         }
                     }
@@ -3786,11 +3788,11 @@ public:
                         issue << "Group dead";
                         break;
                 }
-                if (minStatus == maxStatus) {
-                    issue << " in all piles";
-                } else {
-                    issue << " in some piles";
+                issue << (minStatus == maxStatus ? " in all" : " in some");
+                if (evaluated.size() < parts.size()) {
+                    issue << " participating";
                 }
+                issue << " piles";
                 context.ReportStatus(status, issue, ETags::GroupState, {ETags::BridgeGroupState});
             }
         }

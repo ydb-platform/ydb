@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdisk_error.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/monlib/consumers/collecting_consumer.h>
 #include <library/cpp/monlib/dynamic_counters/page.h>
@@ -380,22 +381,20 @@ namespace NKikimr {
 
     Y_UNIT_TEST_SUITE(TSkeletonFrontLatency) {
 
-        Y_UNIT_TEST(ExtendedCountersHaveTheirOwnSpackPage) {
-            for (bool enabled : {false, true}) {
-                TTestEnv env(0, enabled);
-                const auto regular = ScrapeSensors(env.Counters, "vdisks");
-                const auto async = ScrapeSensors(env.Counters, "vdisks_async");
-                const auto extended = ScrapeSensors(env.Counters, "vdisks_extended");
-                UNIT_ASSERT(regular.contains("LatencyMs"));
-                UNIT_ASSERT(async.contains("LatencyMs"));
-                UNIT_ASSERT(!extended.contains("LatencyMs"));
-                UNIT_ASSERT(!regular.contains("LatencyCompletedCount"));
-                UNIT_ASSERT(!async.contains("LatencyCompletedCount"));
-                UNIT_ASSERT_VALUES_EQUAL(extended.contains("LatencyCompletedCount"), enabled);
-                UNIT_ASSERT(!regular.contains("SkeletonFront/HugePutsForeground/DelayedCount"));
-                UNIT_ASSERT_VALUES_EQUAL(extended.contains("SkeletonFront/HugePutsForeground/DelayedCount"), enabled);
-                UNIT_ASSERT_VALUES_EQUAL(extended.empty(), !enabled);
-            }
+        Y_UNIT_TEST_TWIN(ExtendedCountersHaveTheirOwnSpackPage, Enabled) {
+            TTestEnv env(0, Enabled);
+            const auto regular = ScrapeSensors(env.Counters, "vdisks");
+            const auto async = ScrapeSensors(env.Counters, "vdisks_async");
+            const auto extended = ScrapeSensors(env.Counters, "vdisks_extended");
+            UNIT_ASSERT(regular.contains("LatencyMs"));
+            UNIT_ASSERT(async.contains("LatencyMs"));
+            UNIT_ASSERT(!extended.contains("LatencyMs"));
+            UNIT_ASSERT(!regular.contains("LatencyCompletedCount"));
+            UNIT_ASSERT(!async.contains("LatencyCompletedCount"));
+            UNIT_ASSERT_VALUES_EQUAL(extended.contains("LatencyCompletedCount"), Enabled);
+            UNIT_ASSERT(!regular.contains("SkeletonFront/HugePutsForeground/DelayedCount"));
+            UNIT_ASSERT_VALUES_EQUAL(extended.contains("SkeletonFront/HugePutsForeground/DelayedCount"), Enabled);
+            UNIT_ASSERT_VALUES_EQUAL(extended.empty(), !Enabled);
         }
 
         Y_UNIT_TEST(CountersAreRemovedWhenSkeletonFrontStops) {

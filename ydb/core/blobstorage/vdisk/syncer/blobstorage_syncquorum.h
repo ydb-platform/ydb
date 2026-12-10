@@ -60,7 +60,11 @@ namespace NKikimr {
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                return info.CheckStartupFailModelForGroup(~SyncedDisks);
+                if (Erasure == TBlobStorageGroupType::ErasureMirror3dc && Top->GetTotalFailRealmsNum() == 3) {
+                    return info.CheckQuorumForFullSync(SyncedDisks);
+                }
+                // Other groups keep the current GUID survey across a generation change.
+                return HasQuorum();
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {

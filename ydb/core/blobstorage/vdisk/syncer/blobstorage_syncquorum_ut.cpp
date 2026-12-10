@@ -86,6 +86,19 @@ namespace NKikimr {
             }
         }
 
+        Y_UNIT_TEST(BlockQuorumSurvivesGenerationChangeDuringGuidSurvey) {
+            TBlobStorageGroupInfo initial(TBlobStorageGroupType::Erasure4Plus2Block, 1, 8);
+            TBlobStorageGroupInfo next(TBlobStorageGroupInfo::TTopology(initial.Type, 1, 8, 1),
+                TBlobStorageGroupInfo::TDynamicInfo(initial.GroupID, initial.GroupGeneration + 1), "");
+            TQuorumTracker tracker(initial.GetVDiskId(0), initial.PickTopology(), true);
+            for (ui32 i = 0; i < 5; ++i) {
+                tracker.Update(initial.GetVDiskId(i));
+            }
+            UNIT_ASSERT(!tracker.HasQuorum(next));
+            tracker.Update(next.GetVDiskId(5));
+            UNIT_ASSERT(tracker.HasQuorum(next));
+        }
+
         Y_UNIT_TEST(Erasure4Plus2BlockNotIncludingMyFailDomain_8_2) {
             TBlobStorageGroupInfo groupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 8);
 

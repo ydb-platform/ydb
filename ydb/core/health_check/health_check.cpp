@@ -3157,7 +3157,7 @@ public:
             return GetVerdict(FailedDisks + UnknownDisks, realms);
         }
 
-        void ReportStatus(TSelfCheckContext& context) const {
+        Ydb::Monitoring::StatusFlag::Status ReportStatus(TSelfCheckContext& context) const {
             context.OverallStatus = Ydb::Monitoring::StatusFlag::GREEN;
             if (!LayoutCorrect) {
                 context.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Group layout is incorrect", Tag);
@@ -3172,6 +3172,7 @@ public:
                     context.ReportNoData("Group has disks with no data", Tag, {ETags::VDiskNoData});
                 }
             }
+            return known.Status;
         }
     };
 
@@ -3718,6 +3719,7 @@ public:
             if (itGroup->second.BridgePileId) { // inline pile: group converted from non-bridged one is also its own part
                 parts.insert(parts.begin(), &itGroup->second);
             }
+            size_t partsWithoutRedundancy = 0;
             auto getStatus = [&](const TGroupState* group) {
                 TGroupChecker checker(group->ErasureSpecies, group->LayoutCorrect, ETags::BridgeGroupState);
                 TSelfCheckContext pileContext(&context, "BRIDGE_GROUP");
@@ -3729,7 +3731,9 @@ public:
                 }
                 pileContext.Location.mutable_storage()->mutable_pool()->mutable_group()->set_id(0, ToString(group->Id));
                 CheckGroupVSlots(checker, group->VSlots, storageGroupStatus, pileContext);
-                checker.ReportStatus(pileContext);
+                if (checker.ReportStatus(pileContext) == Ydb::Monitoring::StatusFlag::ORANGE) {
+                    ++partsWithoutRedundancy;
+                }
                 return pileContext.GetOverallStatus();
             };
             auto isSyncPile = [&](const TGroupState* group) {
@@ -3773,6 +3777,7 @@ public:
             context.OverallStatus = status;
             if (status != Ydb::Monitoring::StatusFlag::GREEN) {
                 TStringBuilder issue;
+                bool allPilesAffected = minStatus == maxStatus;
                 switch (maxStatus) {
                     default:
                     case Ydb::Monitoring::StatusFlag::BLUE:
@@ -3782,13 +3787,18 @@ public:
                         issue << "Group degraded";
                         break;
                     case Ydb::Monitoring::StatusFlag::ORANGE:
-                        issue << "Group has no redundancy";
+                        if (partsWithoutRedundancy > 0) {
+                            issue << "Group has no redundancy";
+                            allPilesAffected = partsWithoutRedundancy == evaluated.size();
+                        } else {
+                            issue << "Group layout is incorrect";
+                        }
                         break;
                     case Ydb::Monitoring::StatusFlag::RED:
                         issue << "Group dead";
                         break;
                 }
-                issue << (minStatus == maxStatus ? " in all" : " in some");
+                issue << (allPilesAffected ? " in all" : " in some");
                 if (evaluated.size() < parts.size()) {
                     issue << " participating";
                 }

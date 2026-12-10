@@ -841,7 +841,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             size_t bridgeGroupCount = 1, bool ordinary = false,
             std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates = {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
             bool inlinePile = false, bool bridgeModeEnabled = false, EBridgePileRegistry registry = EBridgePileRegistry::Current,
-            std::optional<NKikimrBlobStorage::EVDiskStatus> ordinaryGroupStatus = {}, bool separateOrdinaryPool = false)
+            std::optional<NKikimrBlobStorage::EVDiskStatus> ordinaryGroupStatus = {}, bool separateOrdinaryPool = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
@@ -923,6 +924,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     } else {
                         AddBridgeGroupsToSysViewResponse(x, bridgeGroupCount, 2, inlinePile);
                     }
+                    if (incorrectLayoutPile) {
+                        for (auto& entry : *(*x)->Get()->Record.mutable_entries()) {
+                            if (entry.info().bridgepileid() == *incorrectLayoutPile + 1) {
+                                entry.mutable_info()->set_layoutcorrect(false);
+                            }
+                        }
+                    }
                     if (ordinaryGroupStatus) {
                         auto sample = (*x)->Get()->Record.entries(0);
                         auto* group = (*x)->Get()->Record.add_entries();
@@ -979,9 +987,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Ydb::Monitoring::SelfCheckResult RequestHcInBridgeMode(const TVector<TVDisks>& groupVdisks,
-            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false)
+            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
-        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true);
+        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true,
+            EBridgePileRegistry::Current, {}, false, incorrectLayoutPile);
     }
 
     struct TLocationFilter {
@@ -1663,6 +1673,27 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0, TLocationFilter().Pool("/Root:test").Pile("pile1"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
+    }
+
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutInOnePile) {
+        const auto result = RequestHcInBridgeMode({2, TVDisks{8, NKikimrBlobStorage::READY}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group layout is incorrect in some piles (affected pile: pile0)");
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0,
+            TLocationFilter().Pool("/Root:test").Pile("pile1"));
+        CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP"});
+    }
+
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutAndLostRedundancy) {
+        const auto result = RequestHcInBridgeMode({TVDisks{8, NKikimrBlobStorage::READY}, TVDisks{2, NKikimrBlobStorage::ERROR}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group has no redundancy in some piles");
     }
 
     Y_UNIT_TEST(BridgeGroupDeadInOnePile) {

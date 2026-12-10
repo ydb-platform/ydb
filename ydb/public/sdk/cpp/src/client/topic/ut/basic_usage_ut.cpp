@@ -1635,14 +1635,14 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         auto client = setup.MakeClient();
         const auto topicPath = setup.GetTopicPath(TEST_TOPIC);
-        auto sessionResult = setup.MakeTableClient().CreateSession().GetValueSync();
+        auto tableClient = setup.MakeTableClient();
+        auto sessionResult = tableClient.CreateSession().GetValueSync();
         UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
         auto session = sessionResult.GetSession();
 
         TProducerSettings writeSettings;
-        writeSettings.Path(topicPath)
-            .Codec(ECodec::RAW)
-            .ProducerIdPrefix("transactional_split_producer")
+        writeSettings.Path(topicPath).Codec(ECodec::RAW);
+        writeSettings.ProducerIdPrefix("transactional_split_producer")
             .PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::Bound)
             .PartitioningKeyHasher([](std::string_view key) { return std::string(key); })
             .MaxBlockTimeout(TDuration::Seconds(30));
@@ -1689,7 +1689,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             UNIT_ASSERT_VALUES_EQUAL_C(stats->GetEndOffset(), receivesRetry ? 2u : 0u,
                 "Unexpected end offset in partition " << partition.GetPartitionId());
         }
-        ReadMessagesAndAssertOrderedBySeqNo(client, topicPath, TEST_CONSUMER, payload, 2);
+        ReadMessagesAndAssertOrderedBySeqNo(client, topicPath, setup.GetConsumerName(), payload, 2);
     }
 
     Y_UNIT_TEST(Producer_CloseTimeout) {

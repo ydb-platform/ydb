@@ -135,7 +135,11 @@ struct TStageInfoMeta {
     THashMap<ui32, NKqpProto::TKqpPhyConnection> RepartitionedInputs;
     // Map inputs routed by bucket, outside the co-located copy group. The inner map counts channels per destination node.
     THashMap<ui32, THashMap<ui64, size_t>> PartitionMappedInputs;
-    THashMap<ui64, size_t> ScanTaskSlotsByShard;
+    struct TScanTaskSlot {
+        ui64 NodeId;
+        size_t Slot;
+    };
+    THashMap<ui64, TScanTaskSlot> ScanTaskSlotsByShard;
     std::optional<NYql::NDq::TStageId> MapAlignmentAnchor;
 
     TColumnShardHashV1Params& GetColumnShardHashV1Params(ui32 outputIdx) {
@@ -438,7 +442,8 @@ public:
         const TKqpRequestCounters::TPtr& counters,
         TActorId bufferActorId,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken,
-        bool useKqpTasksGraphV2
+        bool useKqpTasksGraphV2,
+        bool enableRemoteColumnShardReadsForMap = true
     );
     ~TKqpTasksGraph();
 

@@ -2,11 +2,18 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/core/facade/yql_facade.h>
+#include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+#include <yql/essentials/providers/result/provider/yql_result_provider.h>
 #include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
+#include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/public/result_format/yql_result_format_response.h>
 
 #include <library/cpp/yson/node/node_io.h>
@@ -14,13 +21,75 @@
 #include <util/system/user.h>
 #include <util/stream/file.h>
 #include <util/string/strip.h>
+#include <util/string/builder.h>
 
 namespace NYql {
 
 namespace {
 
+void EnableFixedPartitionsByKeysBehavior(TTypeAnnotationContext& types) {
+    types.FixedPartitionsByKeysBehavior = true;
+}
+
+struct TParseAndAnnotateSettings {
+    void (*ConfigureTypes)(TTypeAnnotationContext&) = nullptr;
+    bool EnablePeephole = false;
+    TStringBuf ExpectedError;
+};
+
+TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx, const TParseAndAnnotateSettings& settings = {}) {
+    TAstParseResult astRes = ParseAst(program);
+    UNIT_ASSERT_C(astRes.IsOk(), astRes.Issues.ToString());
+    TExprNode::TPtr exprRoot;
+    UNIT_ASSERT_C(CompileExpr(*astRes.Root, exprRoot, exprCtx, nullptr, nullptr), exprCtx.IssueManager.GetIssues().ToString());
+
+    auto functionRegistry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->RandomProvider = CreateDeterministicRandomProvider(1);
+    if (settings.ConfigureTypes) {
+        settings.ConfigureTypes(*typeAnnotationContext);
+    }
+
+    auto writerFactory = []() { return CreateYsonResultWriter(NYson::EYsonFormat::Binary); };
+    auto resultProviderConfig = MakeIntrusive<TResultProviderConfig>(*typeAnnotationContext,
+                                                                     *functionRegistry, IDataProvider::EResultFormat::Yson, ToString((ui32)NYson::EYsonFormat::Binary), writerFactory);
+    resultProviderConfig->SupportsResultPosition = true;
+    auto resultProvider = CreateResultProvider(resultProviderConfig);
+    typeAnnotationContext->AddDataSink(ResultProviderName, resultProvider);
+
+    auto pipeline = TTransformationPipeline(typeAnnotationContext);
+    pipeline
+        .AddServiceTransformers()
+        .AddPreTypeAnnotation()
+        .AddExpressionEvaluation(*functionRegistry)
+        .AddIOAnnotation()
+        .AddTypeAnnotation()
+        .AddPostTypeAnnotation();
+    if (settings.EnablePeephole) {
+        pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+                         bool hasNonDeterministicFunctions = false;
+                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, nullptr,
+                                                     hasNonDeterministicFunctions, {.WithFinalStageRules = false});
+                     }), "Peephole");
+    }
+    auto transformer = pipeline.Build();
+
+    const auto status = SyncTransform(*transformer, exprRoot, exprCtx);
+
+    if (settings.ExpectedError) {
+        const auto issuesStr = exprCtx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_VALUES_EQUAL_C(status, IGraphTransformer::TStatus::Error, issuesStr);
+        UNIT_ASSERT_STRING_CONTAINS(issuesStr, settings.ExpectedError);
+    } else {
+        UNIT_ASSERT_VALUES_EQUAL_C(status, IGraphTransformer::TStatus::Ok, exprCtx.IssueManager.GetIssues().ToString());
+    }
+
+    return exprRoot;
+}
+
 struct TSettings {
     bool SExpr = false;
+    TVector<TString> EnabledFlags;
     bool Pretty = false;
     TQContext QContext;
     TUserDataTable UserData;
@@ -34,6 +103,13 @@ TString Run(const TString& query, TSettings settings = {}, TString* statistics =
     TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, functionRegistry.Get(), 0ULL, dataProvidersInit, "ut");
     factory.AddUserDataTable(settings.UserData);
     factory.SetFileStorage(settings.FileStorage);
+    TGatewaysConfig config;
+    for (const auto& name : settings.EnabledFlags) {
+        auto* flag = config.MutableYqlCore()->AddFlags();
+        flag->SetName(name);
+        flag->AddArgs("true");
+    }
+    factory.SetGatewaysConfig(&config);
     TProgramPtr program = factory.Create("-stdin-", query, {}, EHiddenMode::Disable, settings.QContext);
     program->ConfigureYsonResultFormat(settings.Pretty ? NYson::EYsonFormat::Pretty : NYson::EYsonFormat::Text);
     bool parseRes;
@@ -74,6 +150,349 @@ TString Run(const TString& query, TSettings settings = {}, TString* statistics =
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPureProviderTests) {
+Y_UNIT_TEST(ToFlowScopeDependenciesDoNotRestartInput) {
+    // A third row detects a restarted flow without letting the regression loop forever.
+    for (const ui64 count : {0ULL, 1ULL, 2ULL}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (Take (Unpickle (ListType (DataType 'Uint32)) (Pickle (AsList (Uint32 '1) (Uint32 '2)))) (Uint64 ')"
+                                               << count << R"()))
+            (let condition (Unpickle (DataType 'Bool) (Pickle (Bool 'true))))
+            (let input (ToFlow (Ensure (ForwardList (Iterator list)) condition (String 'input))))
+            (let one (Unpickle (ListType (DataType 'Uint32)) (Pickle (AsList (Uint32 '0)))))
+            (let outer (ToFlow one (DependsOn input)))
+            (let inner (ToFlow one (DependsOn input)))
+            (let result (FlatMap outer (lambda '(first) (FlatMap inner (lambda '(second) input)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect (Take result (Uint64 '3))) '()))
+            (return (Commit! world sink))
+        ))";
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true}))[0]["Write"][0]["Data"];
+        UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), count, NYT::NodeToYsonString(result));
+        for (ui64 index = 0; index < count; ++index) {
+            UNIT_ASSERT_VALUES_EQUAL(result[index].AsString(), ToString(index + 1));
+        }
+    }
+}
+
+/* TODO(YQL-21101): Re-enable when ToFlow scope dependencies are preserved.
+Y_UNIT_TEST(ToFlowPreservesTransitiveScopeCaptures) {
+    const TString query = R"((
+        (let list (Unpickle (ListType (DataType 'Uint32)) (Pickle (AsList (Uint32 '1) (Uint32 '2)))))
+        (let zero (Unpickle (ListType (DataType 'Uint32)) (Pickle (AsList (Uint32 '0)))))
+        (let result (Map list (lambda '(left) (block '(
+            (let scope (Map (ToFlow zero (DependsOn left)) (lambda '(item) (+ item left))))
+            (let tagged (ToFlow zero (DependsOn scope)))
+            (let actual (ToFlow (AsList left)))
+            (return (Collect (OrderedExtend tagged actual)))
+        )))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_C(result == NYT::NodeFromYsonString("[[\"0\";\"1\"];[\"0\";\"2\"]]"), NYT::NodeToYsonString(result));
+}
+
+*/
+
+Y_UNIT_TEST(ChopperSingleGroupEmptyInput) {
+    for (const TStringBuf adapter : {"Iterator", "ToFlow"}) {
+        for (const bool empty : {true, false}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (Unpickle (ListType (DataType 'Int32)) (Pickle )"
+                                                   << (empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))") << R"()))
+                (let result (Chopper ()" << adapter << R"( list) (lambda '(item) (Int32 '0))
+                    (lambda '(key item) (Bool 'false))
+                    (lambda '(key items) ()" << adapter
+                                                   << R"( (AsList (Length (Collect items)))))))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))";
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0 : 1, query);
+            if (!empty) {
+                UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "1");
+            }
+        }
+    }
+}
+
+void CheckPartitionsByKeysEmptyInput(TStringBuf input, TStringBuf output, bool empty, bool constantKey, bool sorted, bool consuming) {
+    const TString query = TStringBuilder() << R"((
+        (let list (Unpickle (ListType (DataType 'Int32)) (Pickle )"
+                                           << (empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '2) (Int32 '1))") << R"()))
+        (let result (PartitionsByKeys )" << input
+                                           << " (lambda '(item) " << (constantKey ? "(Int32 '0)" : "item") << ") "
+                                           << (sorted ? "(Bool 'true) (lambda '(item) item)" : "(Void) (Void)")
+                                           << " (lambda '(items) (Apply (lambda '(rows) " << output << ") "
+                                           << (consuming ? "(Extend (Collect (Map items (lambda '(item) (String 'result)))) (AsList (String 'result)))" : "(AsList (String 'result))")
+                                           << R"())))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0 : (consuming ? 3 : 1), query);
+    for (const auto& item : result.AsList()) {
+        UNIT_ASSERT_VALUES_EQUAL(item.AsString(), "result");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysChopperKind) {
+    for (const auto& [input, inputKind] : {std::pair{"list", ETypeAnnotationKind::List},
+                                           std::pair{"(Iterator list)", ETypeAnnotationKind::Stream},
+                                           std::pair{"(ToFlow list)", ETypeAnnotationKind::Flow}}) {
+        for (const bool consuming : {false, true}) {
+            const TString query = TStringBuilder() << R"((
+            (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let result (PartitionsByKeys )" << input
+                                                   << R"( (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) (Map )" << (consuming ? "items" : "list")
+                                                   << R"( (lambda '(item) (+ item (Int32 '1)))))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = true});
+            const auto partition = FindNode(root, [consuming](const TExprNode::TPtr& node) {
+                return consuming ? node->IsCallable("Chopper") : node->IsCallable("OrderedFlatMap") && node->Head().IsCallable("Take");
+            });
+            UNIT_ASSERT_C(partition, query);
+            if (!consuming) {
+                UNIT_ASSERT(partition->Head().Tail().IsCallable("Uint64"));
+                UNIT_ASSERT_VALUES_EQUAL(partition->Head().Tail().Head().Content(), "1");
+            }
+            const auto expectedKind = consuming && inputKind == ETypeAnnotationKind::List ? ETypeAnnotationKind::Stream : inputKind;
+            UNIT_ASSERT_VALUES_EQUAL(partition->Head().GetTypeAnn()->GetKind(), expectedKind);
+            UNIT_ASSERT_VALUES_EQUAL(partition->GetTypeAnn()->GetKind(), expectedKind);
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysResultType) {
+    for (const TStringBuf input : {"list", "(Iterator list)", "(ToFlow list)"}) {
+        for (const TStringBuf output : {"rows", "(Iterator rows)", "(ToFlow rows)"}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1)))))
+                (let rows (AsList (String 'result)))
+                (let result (PartitionsByKeys )" << input
+                                                   << R"( (lambda '(item) (Int32 '0)) (Void) (Void)
+                    (lambda '(items) )" << output << R"()))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            if (input == "list" && output != "rows") {
+                ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
+                continue;
+            }
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior});
+            const auto partition = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("PartitionsByKeys"); });
+            UNIT_ASSERT(partition);
+            UNIT_ASSERT_VALUES_EQUAL(partition->GetTypeAnn()->GetKind(), partition->Head().GetTypeAnn()->GetKind());
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysRejectsStreamingListHandler) {
+    for (const TStringBuf rows : {"(List (ListType (DataType 'Int32)))", "(AsList (Int32 '1))"}) {
+        for (const TStringBuf output : {"(Iterator items)", "(ToFlow items)", "(Iterator list)", "(ToFlow list)"}) {
+            const TString query = TStringBuilder() << R"((
+                (let list )" << rows << R"()
+                (let result (PartitionsByKeys list (lambda '(item) (Int32 '0)) (Void) (Void)
+                    (lambda '(items) )" << output << R"()))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysEmptyInput) {
+    for (const TStringBuf input : {"list", "(Iterator list)", "(ToFlow list)",
+                                   "(ForwardList (Filter (ToFlow list) (lambda '(item) (> item (Int32 '0)))))"}) {
+        for (const TStringBuf output : {"rows", "(Iterator rows)", "(ToFlow rows)"}) {
+            if ((input == "list" || input.StartsWith("(ForwardList")) && output != "rows") {
+                continue;
+            }
+            for (const bool empty : {true, false}) {
+                for (const bool constantKey : {true, false}) {
+                    for (const bool sorted : {true, false}) {
+                        for (const bool consuming : {true, false}) {
+                            CheckPartitionsByKeysEmptyInput(input, output, empty, constantKey, sorted, consuming);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysRepeatableList) {
+    const TString query = R"((
+        (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+        (let result (PartitionsByKeys list (lambda '(item) (Int32 '0)) (Void) (Void)
+            (lambda '(items) (Map (AsList (Int32 '1) (Int32 '2))
+                (lambda '(initial) (Fold items initial (lambda '(item state) (+ item state))))))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "4");
+    UNIT_ASSERT_VALUES_EQUAL(result[1].AsString(), "5");
+}
+
+Y_UNIT_TEST(PartitionsByKeysListResult) {
+    const TString query = R"((
+        (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+        (let checked (OrderedMap (LazyList list) (lambda '(item)
+            (+ item (Int32 '1)))))
+        (let result (PartitionsByKeys checked (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) items)))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Take result (Uint64 '1)) '()))
+        (return (Commit! world sink))
+    ))";
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "2");
+}
+
+Y_UNIT_TEST(PartitionsByKeysHandlerLength) {
+    for (const ui64 count : {0ULL, 1ULL, 2ULL}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (Take (AsList (Int32 '1) (Int32 '2)) (Uint64 ')"
+                                               << count << R"()))
+            (let filtered (Filter (LazyList list) (lambda '(item) (> item (Int32 '0)))))
+            (let checked (OrderedMap filtered (lambda '(item)
+                (+ item (Int32 '1)))))
+            (let result (PartitionsByKeys checked (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) (AsList (Length items)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), count ? 1 : 0);
+        if (count) {
+            UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), ToString(count));
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysStreamingHandlerStaysLazy) {
+    for (const TStringBuf output : {"items", "(ToFlow items)"}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let checked (OrderedMap (LazyList list) (lambda '(item)
+                (Ensure item (== item (Int32 '1)) (String 'must_not_read_second_row)))))
+            (let result (PartitionsByKeys (Iterator checked) (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) )" << output << R"()))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect (Take result (Uint64 '1))) '()))
+            (return (Commit! world sink))
+        ))";
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "1");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysIndependentStreamingHandlerStaysLazy) {
+    for (const TStringBuf adapter : {"Iterator", "ToFlow"}) {
+        for (const ui64 count : {0ULL, 1ULL, 2ULL}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (Take (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))) (Uint64 ')"
+                                                   << count << R"()))
+                (let input (Filter ()" << adapter << R"( list) (lambda '(item)
+                    (Ensure (Bool 'true) (== item (Int32 '1)) (String 'second_row_evaluated)))))
+                (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void)
+                    (lambda '(items) (AsList (Int32 '42)))))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect (Take result (Uint64 '1))) '()))
+                (return (Commit! world sink))
+            ))";
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            UNIT_ASSERT_C(result == NYT::NodeFromYsonString(count ? "[\"42\"]" : "[]"), NYT::NodeToYsonString(result));
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysRepeatedForwardListArgument) {
+    for (const ui64 count : {0ULL, 1ULL, 2ULL}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let limited (Take list (Uint64 ')" << count
+                                               << ")))" << R"(
+            (let input (ForwardList (ToFlow limited)))
+            (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) (Extend items items))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Extend result result) '()))
+            (return (Commit! world sink))
+        ))";
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 4 * count);
+        for (ui64 index = 0; index < 4 * count; ++index) {
+            UNIT_ASSERT_VALUES_EQUAL(result[index].AsString(), ToString(index % count + 1));
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysHandlerRepeatedAccess) {
+    for (const TStringBuf output : {"(Collect (Iterator items))", "(Collect (ToFlow items))", "(ForwardList (Iterator items))"}) {
+        for (const bool empty : {false, true}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+                (let result (PartitionsByKeys (Take list (Uint64 ')"
+                                                   << (empty ? 0 : 2) << R"())
+                    (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) )"
+                                                   << output << R"()))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (AsList '((Length result) result)) '()))
+                (return (Commit! world sink))
+            ))";
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            const auto expected = empty ? "[[\"0\";[]]]" : "[[\"2\";[\"1\";\"2\"]]]";
+            UNIT_ASSERT(result == NYT::NodeFromYsonString(expected));
+        }
+    }
+}
+
+/* TODO(YQL-21101): Re-enable when ToFlow scope dependencies are preserved.
+Y_UNIT_TEST(PartitionsByKeysRepeatedInvocation) {
+    for (const TStringBuf input : {"list", "(Iterator list (DependsOn offset))", "(ToFlow list (DependsOn offset))"}) {
+        for (const bool consuming : {false, true}) {
+            for (const bool empty : {false, true}) {
+                const TString query = TStringBuilder() << R"((
+                    (let list (Unpickle (ListType (DataType 'Int32)) (Pickle )"
+                                                       << (empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1) (Int32 '2))") << R"()))
+                    (let result (Map (AsList (Int32 '10) (Int32 '20)) (lambda '(offset)
+                        (Collect (PartitionsByKeys )" << input
+                                                       << R"( (lambda '(item) (Int32 '0)) (Void) (Void)
+                            (lambda '(items) )" << (consuming ? "(Map items (lambda '(item) (+ item offset)))" : "(AsList offset)")
+                                                       << R"())))))
+                    (let sink (DataSink 'result))
+                    (let world (Write! world sink (Key) result '()))
+                    (return (Commit! world sink))
+                ))";
+                const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+                const auto expected = empty ? "[[];[]]" : (consuming ? "[[\"11\";\"12\"];[\"21\";\"22\"]]" : "[[\"10\"];[\"20\"]]");
+                UNIT_ASSERT_C(result == NYT::NodeFromYsonString(expected), query);
+            }
+        }
+    }
+}
+
+*/
+
 Y_UNIT_TEST(FolderPathWithEmbeddedFiles) {
     auto storage = CreateAsyncFileStorage(TFileStorageConfig());
     auto local = storage->PutInline("local");

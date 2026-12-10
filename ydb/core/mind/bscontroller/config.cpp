@@ -1494,6 +1494,9 @@ namespace NKikimr::NBsController {
             if (pool.TargetInvariant) {
                 pb->SetTargetInvariant(*pool.TargetInvariant);
             }
+            if (pool.MinHugeBlobSizeInBytes) {
+                pb->SetMinHugeBlobSizeInBytes(*pool.MinHugeBlobSizeInBytes);
+            }
         }
 
         bool TBlobStorageController::TStoragePoolInfo::LoadPDiskFilters(NIceDb::TNiceDb& db,
@@ -1797,6 +1800,9 @@ namespace NKikimr::NBsController {
             group->SetGroupID(groupInfo.ID.GetRawId());
             group->SetGroupGeneration(groupInfo.Generation);
             group->SetStoragePoolName(poolInfo.Name);
+            if (poolInfo.MinHugeBlobSizeInBytes) {
+                group->SetMinHugeBlobSizeInBytes(*poolInfo.MinHugeBlobSizeInBytes);
+            }
 
             group->SetEncryptionMode(groupInfo.EncryptionMode.GetOrElse(0));
             group->SetLifeCyclePhase(groupInfo.LifeCyclePhase.GetOrElse(0));

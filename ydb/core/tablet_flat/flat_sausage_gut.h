@@ -21,6 +21,11 @@ namespace NPageCollection {
         bool operator==(const TBtreeSeed&) const = default;
     };
 
+    enum class EPageAddressing : ui16 {
+        ByteOffset,
+        PageIndex,
+    };
+
     class IPageCollection : public TAtomicRefCount<IPageCollection> {
     public:
         virtual ~IPageCollection() = default;
@@ -45,6 +50,10 @@ namespace NPageCollection {
             return empty;
         }
         virtual NTable::NPage::TPageLocation GetLocation(ui32 pageId) const = 0;
+
+        virtual EPageAddressing GetPageAddressing() const noexcept {
+            return EPageAddressing::ByteOffset;
+        }
         /// Returns true when the collection carries both BTreeIndex and BTreeIndexV2 pages
         virtual bool SkipBTreeIndexV1Shadow() const noexcept { return false; }
         virtual void SetSkipBTreeIndexV1Shadow(bool) const noexcept { }

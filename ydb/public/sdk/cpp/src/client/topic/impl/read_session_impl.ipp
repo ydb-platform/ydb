@@ -56,6 +56,25 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 } // namespace
 
+inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
+    const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
+    if (const auto& metricsTopic = partitionStream.GetMetricsTopic()) {
+        metricsTopic->DeliveredMessages.Add(event.GetLogicalMessagesCount());
+    }
+}
+
+inline void CountDeliveredMessages(const TReadSessionEvent::TEvent& event) {
+    if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+        CountDeliveredMessages(*data);
+    }
+}
+
+inline void CountDeliveredMessages(const std::vector<TReadSessionEvent::TEvent>& events) {
+    for (const auto& event : events) {
+        CountDeliveredMessages(event);
+    }
+}
+
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
 static const bool DecompressEverything = !std::string{std::getenv("PQ_DECOMPRESS_EVERYTHING") ? std::getenv("PQ_DECOMPRESS_EVERYTHING") : ""}.empty();
@@ -88,6 +107,10 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
             std::lock_guard guard(sessionShared->Lock);
             if (!AddToCommitRanges(startOffset, endOffset, true)) // Add range for real commit always.
                 return;
+
+            if (MetricsTopic && !sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
+                OnUserCommitQueued(startOffset, endOffset);
+            }
 
             Y_ABORT_UNLESS(!Commits.Empty());
             for (auto c : Commits) {
@@ -1488,6 +1511,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
         Y_ABORT_UNLESS(decompressionInfo);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+            metricsTopic->ReceivedMessages.Add(static_cast<ui64>(decompressionInfo->GetMessagesInflight()));
+        }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
                                                        partitionStream,
@@ -1687,6 +1713,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         msg.committed_offset(),
         msg.has_partition_location() ? std::optional<TPartitionLocation>(msg.partition_location()) : std::nullopt,
         SelfContext);
+    if (ReaderMetrics) {
+        partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
+    }
 
     NextPartitionStreamId += PartitionStreamIdStep;
     PartitionStreams.insert_or_assign(partitionSessionId, partitionStream);
@@ -1836,6 +1865,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         auto partitionStreamIt = PartitionStreams.find(rangeProto.partition_session_id());
         if (partitionStreamIt != PartitionStreams.end()) {
             auto partitionStream = partitionStreamIt->second;
+            if (rangeProto.committed_offset() > 0) {
+                partitionStream->OnCommitAcknowledged(static_cast<ui64>(rangeProto.committed_offset()));
+            }
             partitionStream->UpdateMaxCommittedOffset(rangeProto.committed_offset());
             bool pushRes = EventsQueue->PushEvent(partitionStream,
                                     TReadSessionEvent::TCommitOffsetAcknowledgementEvent(
@@ -3018,6 +3050,9 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.DataReceivedHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
+            if constexpr (!UseMigrationProtocol) {
+                CountDeliveredMessages(data);
+            }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
         };
@@ -3027,6 +3062,9 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.CommonHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
+            if constexpr (!UseMigrationProtocol) {
+                CountDeliveredMessages(data);
+            }
             typename TParent::TEvent event(std::move(data));
 
             func(event);

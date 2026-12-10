@@ -92,7 +92,7 @@ namespace NWriter {
 
         NPageCollection::TLargeGlobId WriteExtra(TArrayRef<const char> body)
         {
-            return Put(/* data cookieRange */ 1, ExtraChannel, body, Groups[0].MaxBlobSize);
+            return Put(RawCookieRange, ExtraChannel, body, Groups[0].MaxBlobSize);
         }
 
     private:
@@ -151,9 +151,9 @@ namespace NWriter {
 
         NPageCollection::TCookieAllocator& CookieRange(ui32 cookieRange) override
         {
-            Y_ENSURE(cookieRange == 0 || cookieRange == 1, "Invalid cookieRange requested");
+            Y_ENSURE(cookieRange == PackCookieRange || cookieRange == RawCookieRange, "Invalid cookieRange requested");
 
-            return cookieRange == 0 ? BanksPtr->Meta : BanksPtr->Data;
+            return cookieRange == PackCookieRange ? BanksPtr->Meta : BanksPtr->Data;
         }
 
         void Put(NPageCollection::TGlob&& glob) override

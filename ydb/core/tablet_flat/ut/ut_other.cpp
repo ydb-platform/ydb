@@ -7,6 +7,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
@@ -87,6 +89,58 @@ Y_UNIT_TEST_SUITE(NOther) {
         /*_ Ensure external blob references are accounted correctly */
         UNIT_ASSERT_VALUES_EQUAL(results[0].Growth.size(), 1);
         UNIT_ASSERT(results[0].Growth[0] == NTable::TScreen::THole(0, 3));
+    }
+
+    Y_UNIT_TEST(RedirectedPageTablesShareRawCookiesAcrossOutputs)
+    {
+        constexpr ui8 hotChannel = 1;
+        constexpr ui32 tiers = 12;
+        constexpr ui32 groupsPerTier = 180;
+        TVector<NPageCollection::TSlot> slots{{hotChannel, 11}};
+        for (ui32 tier : xrange(tiers)) {
+            slots.emplace_back(tier + 2, TGroupID(EGroupConfigurationType::Virtual, 1, tier + 1).GetRaw());
+        }
+        NWriter::TBanks banks(TLogoBlobID(1, 3, 7, 0, 0, 0), slots);
+        THashSet<ui32> hotCookies;
+        const auto page = TSharedData::Copy("x", 1);
+        for (ui32 tier : xrange(tiers)) {
+            const auto coldChannel = slots[tier + 1].Channel;
+            NWriter::TConf conf;
+            conf.VirtualGroupPageTableChannel = hotChannel;
+            conf.OuterChannel = coldChannel;
+            conf.Groups.resize(1 + groupsPerTier);
+            for (auto& group : conf.Groups) {
+                group.Channel = coldChannel;
+                group.MaxBlobSize = 256;
+            }
+            conf.Groups.front().Channel = hotChannel; // descriptor
+
+            NWriter::TBundle bundle(&banks, conf);
+            NTable::IPageWriter& writer = bundle;
+            for (ui32 slot : xrange(conf.Groups.size())) {
+                writer.Write(page, NTable::EPage::Opaque, slot);
+            }
+            writer.WriteOuter(page);
+            writer.Finish({});
+
+            const auto results = bundle.Results();
+            UNIT_ASSERT_VALUES_EQUAL(results.size(), 1u);
+            const auto& collections = results.front().PageCollections;
+            UNIT_ASSERT_VALUES_EQUAL(collections.size(), groupsPerTier + 2); // descriptor, data groups, outer
+            for (ui32 slot : xrange(collections.size())) {
+                const auto& id = collections[slot].PageCollection->Label();
+                UNIT_ASSERT_VALUES_EQUAL(id.Channel(), hotChannel);
+                const auto& range = slot == 0 ? banks.Meta.CookieRange : banks.Data.CookieRange;
+                UNIT_ASSERT(range.Has(id.Cookie()));
+            }
+            for (const auto& blob : bundle.GetBlobsToSave()) {
+                if (blob.GId.Logo.Channel() == hotChannel) {
+                    UNIT_ASSERT(hotCookies.insert(blob.GId.Logo.Cookie()).second);
+                }
+            }
+        }
+        // The hot channel holds all page tables and the descriptor payload of each tier.
+        UNIT_ASSERT_VALUES_EQUAL(hotCookies.size(), tiers * (groupsPerTier + 3));
     }
 }
 

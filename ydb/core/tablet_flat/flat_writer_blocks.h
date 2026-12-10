@@ -35,7 +35,7 @@ namespace NWriter {
             , StickyFlatIndex(stickyFlatIndex)
             , IsOuter(isOuter)
             , V2OnlyMode(v2Only && !isOuter)
-            , Writer(Cone->CookieRange(1), channel, block, V2OnlyMode)
+            , Writer(Cone->CookieRange(ICone::RawCookieRange), channel, block, V2OnlyMode)
         {
         }
 
@@ -48,12 +48,15 @@ namespace NWriter {
         {
             Writer.PushSkipEntry();
 
-            if (auto meta = Writer.Finish(false /* omit empty page collection */, Cone->CookieRange(0).GroupBy(PageTableChannel))) {
+            // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
+            const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
+            const ui32 pageTableGroup = Cone->CookieRange(cookieRange).GroupBy(PageTableChannel);
+            if (auto meta = Writer.Finish(false /* omit empty page collection */, pageTableGroup)) {
                 for (auto &glob : Writer.Grab()) {
                     Cone->Put(std::move(glob));
                 }
 
-                auto largeGlobId = CutToChunks(meta);
+                auto largeGlobId = Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize);
 
                 if (IsOuter) {
                     Result.PageCollection = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(largeGlobId, std::move(meta));
@@ -119,12 +122,6 @@ namespace NWriter {
         void WriteInplace(TPageId page, TArrayRef<const char> body)
         {
             Writer.AddInplace(page, body);
-        }
-
-    private:
-        NPageCollection::TLargeGlobId CutToChunks(TArrayRef<const char> body)
-        {
-            return Cone->Put(0, PageTableChannel, body, Writer.MaxBlobSize);
         }
 
     private:

@@ -351,7 +351,7 @@ public:
 
     void FindClustersImpl(ui32 clusterCount, std::function<TStringBuf(ui32)> getCentroid,
         const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio,
-        bool preferLastOnTie = true, bool* foundTie = nullptr)
+        bool* foundTie = nullptr)
     {
         clusters.clear();
         if (!IsExpectedFormat(embedding)) {
@@ -362,11 +362,8 @@ public:
             const auto less = [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
             };
-            // Stable-26-3-1 prefers the last cluster on ties. TTL also
-            // follows the first-on-tie assignments made by newer releases.
-            const auto it = preferLastOnTie
-                ? std::lower_bound(clusters.begin(), clusters.end(), cl, less)
-                : std::upper_bound(clusters.begin(), clusters.end(), cl, less);
+            // Keep the first centroid at equal distances, as in FindCluster().
+            const auto it = std::upper_bound(clusters.begin(), clusters.end(), cl, less);
             if (foundTie && !*foundTie && it != clusters.begin() && !less(*(it - 1), cl)) {
                 *foundTie = true;
             }
@@ -397,10 +394,10 @@ public:
     }
 
     void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters,
-        size_t n, double skipRatio, bool preferLastOnTie, bool* foundTie) override
+        size_t n, double skipRatio, bool* foundTie) override
     {
         FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n).AsBuf(); },
-            embedding, clusters, n, skipRatio, preferLastOnTie, foundTie);
+            embedding, clusters, n, skipRatio, foundTie);
     }
 
     std::optional<ui32> FindCluster(const TStringBuf embedding) override {

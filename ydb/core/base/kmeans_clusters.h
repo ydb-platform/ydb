@@ -44,7 +44,7 @@ public:
     virtual void FindClusters(TConstArrayRef<TStringBuf> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) = 0;
 
     virtual void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters,
-        size_t n, double skipRatio, bool preferLastOnTie = true, bool* foundTie = nullptr) = 0;
+        size_t n, double skipRatio, bool* foundTie = nullptr) = 0;
 
     virtual std::optional<ui32> FindCluster(const TStringBuf embedding) = 0;
 

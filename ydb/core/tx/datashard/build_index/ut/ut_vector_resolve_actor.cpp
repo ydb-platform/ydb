@@ -199,10 +199,10 @@ Y_UNIT_TEST_SUITE(TVectorResolveActor) {
         }));
 
         auto settings = MakeSettings(false);
-        const auto stableResponse = env.Resolve(env.CreateResolver(settings), 1, {equidistant});
-        UNIT_ASSERT_VALUES_EQUAL(stableResponse->Clusters.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(stableResponse->Clusters[0].size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(stableResponse->Clusters[0][0], SetPostingParentFlag(21));
+        const auto ordinaryResponse = env.Resolve(env.CreateResolver(settings), 1, {equidistant});
+        UNIT_ASSERT_VALUES_EQUAL(ordinaryResponse->Clusters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ordinaryResponse->Clusters[0].size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ordinaryResponse->Clusters[0][0], SetPostingParentFlag(11));
 
         settings.CheckPostingKeys = true;
         auto resolver = env.CreateResolver(std::move(settings));

@@ -443,7 +443,7 @@ private:
 
                     bool foundTie = false;
                     Clusters->FindClusters(request.CurCentroids, embedding, TmpClusters, OverlapClusters, OverlapRatio,
-                        !Settings.CheckPostingKeys, Settings.CheckPostingKeys ? &foundTie : nullptr);
+                        Settings.CheckPostingKeys ? &foundTie : nullptr);
                     if (Settings.CheckPostingKeys &&
                         (foundTie || request.NextClusters[row].size() + TmpClusters.size() > MaxOverlapCandidates
                             || std::any_of(TmpClusters.begin(), TmpClusters.end(), [](const auto& cluster) {

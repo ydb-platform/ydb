@@ -674,13 +674,9 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-=======
     Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
         // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
-        TTopicMirroringFixture test("localhost", true, nullptr, {},
+        TTopicMirroringFixture test("localhost", true, nullptr,
             TTopicMirroringFixture::EStart::Deferred, 3);
         NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
 
@@ -756,9 +752,8 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         checkRoots(destination.GetTopicDescription(), 3, NPQ::MAX_TOPIC_PARTITIONS);
     }
 
->>>>>>> 38f13c0ab00 (set total groups count as the number of root partitions & allow autopartitioned topics replication (#61740))
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
-        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", false, nullptr, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
             new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested"));
         UNIT_ASSERT_VALUES_EQUAL(parent->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
@@ -777,24 +772,6 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         }, "nested destination topic creation and mirroring setup");
     }
 
-    Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
-        for (const auto* mode : {"unavailable", "prohibited"}) {
-            TTopicMirroringFixture test("localhost", false, nullptr, mode);
-            const auto config = test.Config();
-            UNIT_ASSERT(!config.HasWriteMode());
-            UNIT_ASSERT(config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
-
-            NYdb::NTopic::TTopicClient client(test.Destination.GetDriver());
-            const auto description = client.DescribeTopic("/Root/topic").GetValueSync();
-            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
-            UNIT_ASSERT(!description.GetTopicDescription().GetAttributes().contains("_write_mode"));
-
-            test.SetSourceWriteMode("available");
-            test.WriteAndReadBack("after-reopening-source", 0);
-        }
-    }
-
->>>>>>> 29d9e04dd11 (LOGBROKER-10877 Fix replication for federated topics (#61503))
     Y_UNIT_TEST(ConsumerCleanupRetriesUnauthorizedAndAcceptsMissing) {
         TConsumerRemovalFixture test;
         test.DenyAndWaitForRetry();

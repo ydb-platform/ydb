@@ -164,7 +164,7 @@ namespace NKikimr::NBsController {
         }
 
         void ProcessResult() {
-            if (!Topology->CheckFailModelForGroup(FailedGroupDisks)) {
+            if (!TBlobStorageGroupInfo::CheckFailModelForGroup(FailedGroupDisks)) {
                 YDB_LOG_DEBUG("Reassigner ProcessResult quorum checker failed",
                     {"marker", "BSSH06"},
                     {"groupId", GroupId});
@@ -659,12 +659,12 @@ namespace NKikimr::NBsController {
                 const TGroupVDisks candidateMask = TGroupVDisks(topology, vdiskId);
                 const TGroupVDisks newNonReady = nonReady | candidateMask;
 
-                if (topology->IsDegraded(nonReady) < topology->IsDegraded(newNonReady)) {
+                if (TBlobStorageGroupInfo::IsDegraded(nonReady) < TBlobStorageGroupInfo::IsDegraded(newNonReady)) {
                     // failure model degradation
                     continue;
                 }
 
-                if (!topology->CheckFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
+                if (!TBlobStorageGroupInfo::CheckFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
                     // risk of disintegration
                     continue;
                 }
@@ -675,7 +675,7 @@ namespace NKikimr::NBsController {
                 }
 
                 *isSelfHealReasonDecommit = priority == ESelfHealReassignmentPriority::DecommitStatus;
-                *ignoreDegradedGroupsChecks = topology->IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
+                *ignoreDegradedGroupsChecks = TBlobStorageGroupInfo::IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
                 return vdiskId;
             }
 

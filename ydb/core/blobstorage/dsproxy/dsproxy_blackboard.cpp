@@ -243,7 +243,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
         return checker && checker->CheckWriteQuorumForLayout(layout);
     }
     const auto& topology = info.GetTopology();
-    return topology.GetBlobState(layout, {&topology}) == TBlobStorageGroupInfo::EBS_FULL;
+    return TBlobStorageGroupInfo::GetBlobState(layout, {&topology}) == TBlobStorageGroupInfo::EBS_FULL;
 }
 
 TString TBlobState::ToString() const {

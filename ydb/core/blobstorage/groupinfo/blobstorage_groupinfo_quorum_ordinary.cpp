@@ -3,24 +3,25 @@
 
 namespace NKikimr::NQuorum {
 
-TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobState(const TBlobStorageGroupInfo::TTopology& topology,
-        const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!topology.CheckFailModelForSubgroup(failedDisks)) {
+TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobState(const TSubgroupPartLayout& parts,
+        const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
+    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     }
-    const ui32 effectiveReplicas = parts.CountEffectiveReplicas(topology.GType);
-    return failedDisks.GetTopology()->BlobState(effectiveReplicas, failedDisks.GetNumSetItems());
+    const TBlobStorageGroupType type = failedDisks.GetTopology()->GType;
+    const ui32 effectiveReplicas = parts.CountEffectiveReplicas(type);
+    return TBlobStorageGroupInfo::BlobState(type, effectiveReplicas, failedDisks.GetNumSetItems());
 }
 
-TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TBlobStorageGroupInfo::TTopology& topology,
-        const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!topology.CheckFailModelForSubgroup(failedDisks)) {
+TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts,
+        const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
+    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     }
 
-    const TBlobStorageGroupType type = topology.GType;
+    const TBlobStorageGroupType type = failedDisks.GetTopology()->GType;
     const ui32 effectiveReplicas = parts.CountEffectiveReplicas(type);
-    const auto state = failedDisks.GetTopology()->BlobState(effectiveReplicas, failedDisks.GetNumSetItems());
+    const auto state = TBlobStorageGroupInfo::BlobState(type, effectiveReplicas, failedDisks.GetNumSetItems());
     if (state == TBlobStorageGroupInfo::EBS_FULL) {
         return state;
     }

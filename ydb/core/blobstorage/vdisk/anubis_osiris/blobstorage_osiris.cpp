@@ -108,7 +108,7 @@ namespace NKikimr {
                 Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported mirror-3-dc realm states");
                 partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
             } else {
-                partsMask = topology.GetPartsToResurrect(layout, idxInSubgroup);
+                partsMask = TBlobStorageGroupInfo::GetPartsToResurrect(topology, layout, idxInSubgroup);
             }
             if (!partsMask) {
                 return false;

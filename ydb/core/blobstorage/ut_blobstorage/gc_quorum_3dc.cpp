@@ -161,8 +161,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (currentMap.count(id)) {
                     UNIT_ASSERT_EQUAL(currentMap[id], partMap[id]); // blob is still inplace
                 } else {
-                    UNIT_ASSERT(!topology.CheckQuorumForGroup(prev));
-                    UNIT_ASSERT(topology.CheckQuorumForGroup(collected));
+                    UNIT_ASSERT(!TBlobStorageGroupInfo::CheckQuorumForGroup(prev));
+                    UNIT_ASSERT(TBlobStorageGroupInfo::CheckQuorumForGroup(collected));
                     Cerr << "empty@ " << i <<  " " << j << Endl;
                 }
             }

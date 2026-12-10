@@ -79,7 +79,7 @@ public:
                         lostDisks |= {&Info->GetTopology(), Info->GetVDiskId(diskIdx)};
                     }
                 }
-                const bool fitsFailModel = Info->GetTopology().CheckFailModelForGroup(failedDisks);
+                const bool fitsFailModel = TBlobStorageGroupInfo::CheckFailModelForGroup(failedDisks);
 
                 TString data;
                 const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data,
@@ -133,7 +133,7 @@ public:
                     if (!blobInfo.AlmostWritten && !blobInfo.Unwritten) {
                         // it's okay if proxy returns DATA for fully written blob with excessive failures, but it
                         // must reply with ERROR in phantom check mode
-                        if (Info->GetTopology().CheckFailModelForGroup(lostDisks)) {
+                        if (TBlobStorageGroupInfo::CheckFailModelForGroup(lostDisks)) {
                             failure = true;
                             UNIT_ASSERT(restorable);
                         } else if (const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data, true); status == NKikimrProto::NODATA) {
@@ -238,7 +238,7 @@ public:
             bool almostWritten = false;
             bool unwritten = false;
 
-            if (topology->GetBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+            if (TBlobStorageGroupInfo::GetBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                 almostWritten = false; // blob is fully written
             } else {
                 // try to add one more part to make it fully written, if possible
@@ -267,7 +267,7 @@ public:
                         if (match) {
                             TSubgroupPartLayout temp(layout);
                             temp.AddItem(idxInSubgroup, partIdx, type);
-                            if (topology->GetBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+                            if (TBlobStorageGroupInfo::GetBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                                 found = true;
                             }
                         }

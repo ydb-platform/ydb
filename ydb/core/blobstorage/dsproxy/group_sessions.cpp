@@ -119,7 +119,7 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
         return info.CheckQuorumForFullSync(connected);
     }
-    return topology.CheckQuorumForGroup(connected);
+    return TBlobStorageGroupInfo::CheckQuorumForGroup(connected);
 }
 
 void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,

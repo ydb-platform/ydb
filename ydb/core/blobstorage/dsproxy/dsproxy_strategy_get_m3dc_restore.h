@@ -104,7 +104,7 @@ namespace NKikimr {
                 }
             }
             // If the fail model is exceeded, we should wait for more responses
-            return info.GetTopology().CheckFailModelForSubgroup(beingWaitedFor);
+            return TBlobStorageGroupInfo::CheckFailModelForSubgroup(beingWaitedFor);
         }
 
         static bool BlobIsPresentAtMainOr2x2(const TBlobState& state) {
@@ -162,7 +162,7 @@ namespace NKikimr {
                 << " state# " << state.ToString());
 
             // check if we do not excess the fail model
-            if (!info.GetTopology().CheckFailModelForSubgroup(failed)) {
+            if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failed)) {
                 return EStrategyOutcome::Error("TMirror3dcGetWithRestoreStrategy failed the Fail Model check");
             }
 
@@ -173,7 +173,7 @@ namespace NKikimr {
             // if we got here, the blob is definitely absent
 
             possiblyWritten |= failed; // they may have been written too
-            state.WholeSituation = info.GetTopology().CheckQuorumForSubgroup(possiblyWritten)
+            state.WholeSituation = TBlobStorageGroupInfo::CheckQuorumForSubgroup(possiblyWritten)
                 ? TBlobState::ESituation::Error // this blob was probably written, but we can't reach it
                 : TBlobState::ESituation::Absent; // this blob definitely wasn't written
             return EStrategyOutcome::DONE;

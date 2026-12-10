@@ -118,7 +118,7 @@ namespace NKikimr {
                 if (mirror3dc) {
                     return checker ? checker->GetBlobState(parts, failed) : TBlobStorageGroupInfo::EBS_DISINTEGRATED;
                 }
-                return info->GetTopology().GetBlobState(parts, failed);
+                return TBlobStorageGroupInfo::GetBlobState(parts, failed);
             };
             TBlobStorageGroupInfo::EBlobState state = getBlobState(PresentParts, faultyDisks);
 

@@ -982,7 +982,7 @@ public:
                     failed |= {Topology.get(), {(ui8)slot->RingIdx, (ui8)slot->FailDomainIdx, (ui8)slot->VDiskIdx}};
                 }
             }
-            if (Topology->CheckFailModelForGroupDomains(failed)) {
+            if (TBlobStorageGroupInfo::CheckFailModelForGroupDomains(failed)) {
                 SeenOperational = true;
             }
         }
@@ -3341,8 +3341,7 @@ public:
 
     void SerializeSettings(NKikimrBlobStorage::TUpdateSettings *settings);
 
-    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
-        const TBlobStorageGroupInfo::TGroupVDisks& failed);
+    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TGroupVDisks& failed);
 
     static bool CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev, const NKikimrBlobStorage::TPDiskMetrics& cur,
         bool committedAtLeastOnce);

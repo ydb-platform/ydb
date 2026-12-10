@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
             const ui32 numNodes = std::popcount(blob.Info.Nodes);
 
             auto isFull = [&](const TSubgroupPartLayout& layout) {
-                return topology.GetBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
+                return TBlobStorageGroupInfo::GetBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
             };
 
             bool misplacedParts = false;
@@ -644,7 +644,7 @@ int main(int argc, char **argv) {
             const bool phantomLike = seenDisks != blob.Info.Nodes;
 
             if (phantomLike || numParts < type.MinimalRestorablePartCount() || numLocalParts < type.MinimalRestorablePartCount() ||
-                    !topology.CheckFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
+                    !TBlobStorageGroupInfo::CheckFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
                     &topology, blob.Info.Nodes))) {
                 // looks like phantom blob -- count found parts as trash
                 for (ui32 partIdx = 0; partIdx < TotalPartCount; ++partIdx) {

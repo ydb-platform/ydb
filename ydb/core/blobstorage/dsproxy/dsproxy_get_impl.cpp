@@ -142,7 +142,7 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     const auto mirror3dcChecker = Info->TryPrepareBlobQuorum(query.Id.Hash());
                     const auto state = mirror3dcChecker
                         ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
-                        : Info->GetTopology().GetBlobState(possiblyPresent, zero);
+                        : TBlobStorageGroupInfo::GetBlobState(possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {
                         okay = false; // there is a slight chance that we can restore that blob

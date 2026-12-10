@@ -55,7 +55,7 @@ namespace NKikimr {
             }
 
             bool HasQuorum() const {
-                return Top->CheckQuorumForGroup(SyncedDisks);
+                return TBlobStorageGroupInfo::CheckQuorumForGroup(SyncedDisks);
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {

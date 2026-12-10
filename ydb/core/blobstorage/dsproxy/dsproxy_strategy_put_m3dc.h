@@ -53,9 +53,8 @@ public:
 
             // check for failure tolerance; we issue ERROR in case when it is not possible to achieve success condition in
             // any way; also check if we have already finished writing replicas
-            const auto& topology = info.GetTopology();
-            if (topology.CheckFailModelForSubgroup(error)) {
-                if (topology.CheckQuorumForSubgroup(success)) {
+            if (TBlobStorageGroupInfo::CheckFailModelForSubgroup(error)) {
+                if (TBlobStorageGroupInfo::CheckQuorumForSubgroup(success)) {
                     return EStrategyOutcome::DONE;
                 }
 
@@ -71,10 +70,9 @@ public:
 
             // check for failure tolerance; we issue ERROR in case when it is not possible to achieve success condition in
             // any way; also check if we have already finished writing replicas
-            const auto& topology = info.GetTopology();
-            if (!topology.CheckFailModelForSubgroup(error)) {
+            if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(error)) {
                 return EStrategyOutcome::Error("TPut3dcStrategy failed the Fail Model check");
-            } else if (topology.CheckQuorumForSubgroup(success)) {
+            } else if (TBlobStorageGroupInfo::CheckQuorumForSubgroup(success)) {
                 return EStrategyOutcome::DONE;
             }
 

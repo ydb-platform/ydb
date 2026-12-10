@@ -121,8 +121,7 @@ namespace NKikimr {
 
         // we need to run Anubis because we may miss important updates
         bool HasQuorum() const {
-            const TBlobStorageGroupInfo::TTopology *top = Group.GetTopology();
-            return !top->CheckQuorumForGroup(~Group);
+            return !TBlobStorageGroupInfo::CheckQuorumForGroup(~Group);
         }
 
         TString ToString() const {

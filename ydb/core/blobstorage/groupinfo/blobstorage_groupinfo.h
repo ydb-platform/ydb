@@ -296,20 +296,6 @@ public:
         ui32 GetNumVDisksPerFailDomain() const { return FailRealms[0].FailDomains[0].VDisks.size(); }
         // get number of fail domains per fail realm
         ui32 GetNumFailDomainsPerFailRealm() const { return FailRealms[0].FailDomains.size(); }
-        // Geometry checks.
-        bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks) const;
-        bool CheckFailModelForGroup(const TGroupVDisks& failedDisks) const;
-        bool CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains) const;
-        bool CheckQuorumForSubgroup(const TSubgroupVDisks& disks) const;
-        bool CheckQuorumForGroup(const TGroupVDisks& disks) const;
-        bool CheckQuorumForGroupDomains(const TGroupFailDomains& domains) const;
-        bool IsDegraded(const TGroupVDisks& failedDisks) const;
-        bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks) const;
-        EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
-        // Check recoverability using part presence without checking their placement.
-        EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
-        ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
-
         // get data integrity checker
         const IDataIntegrityChecker& GetDataIntegrityChecker() const { return *DataIntegrityChecker; }
 
@@ -347,7 +333,6 @@ public:
         // get all VDisks of this group info (or for specific ring)
         TVDiskRange GetVDisks() const;
 
-        EBlobState BlobState(ui32 effectiveReplicas, ui32 errorDomains) const;
         TString ToString() const;
 
     private:
@@ -379,6 +364,20 @@ public:
             ServiceIdForOrderNumber.push_back(aid);
         }
     };
+
+    // Geometry checks use the topology of the supplied disk or domain set.
+    static bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
+    static bool CheckFailModelForGroup(const TGroupVDisks& failedDisks);
+    static bool CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
+    static bool CheckQuorumForSubgroup(const TSubgroupVDisks& disks);
+    static bool CheckQuorumForGroup(const TGroupVDisks& disks);
+    static bool CheckQuorumForGroupDomains(const TGroupFailDomains& domains);
+    static bool IsDegraded(const TGroupVDisks& failedDisks);
+    static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
+    static EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+    // Check recoverability using part presence without checking their placement.
+    static EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+    static ui32 GetPartsToResurrect(const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
     bool CheckReadFailModelForGroup(const TGroupVDisks& failedDisks) const;
     bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
@@ -482,6 +481,7 @@ public:
     TVDiskID CreateVDiskID(const TVDiskIdShort &id) const;
 
     static TString BlobStateToString(EBlobState);
+    static EBlobState BlobState(TBlobStorageGroupType type, ui32 effectiveReplicas, ui32 errorDomains);
     EBlobState BlobState(ui32 effectiveReplicas, ui32 errorDomains) const;
     void PickSubgroup(ui32 hash, TVDiskIds *outVDisk, TServiceIds *outServiceIds) const;
     bool BelongsToSubgroup(const TVDiskID &vdisk, ui32 hash) const;

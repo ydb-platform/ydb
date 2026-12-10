@@ -633,9 +633,9 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
                 nonOperational |= {&topology, topology.GetVDiskId(orderNumber)};
             }
         }
-        if (!topology.CheckFailModelForGroup(nonOperational)) {
+        if (!TBlobStorageGroupInfo::CheckFailModelForGroup(nonOperational)) {
             return EExpectedResult::FitDisintegrated;
-        } else if (topology.IsDegraded(nonOperational)) {
+        } else if (TBlobStorageGroupInfo::IsDegraded(nonOperational)) {
             return EExpectedResult::FitDegraded;
         }
 
@@ -648,7 +648,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
         }
         failed |= {&topology, topology.GetVDiskId(targetOrderNumber)}; // new VDisk is not ready yet
 
-        if (!topology.CheckFailModelForGroup(failed)) {
+        if (!TBlobStorageGroupInfo::CheckFailModelForGroup(failed)) {
             return EExpectedResult::Disintegrated;
         }
 
@@ -660,7 +660,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
                 }
             }
         }
-        return topology.IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
+        return TBlobStorageGroupInfo::IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
     }
 
     void AssertReassignResult(const NKikimrBlobStorage::TConfigResponse& response, EExpectedResult expected,

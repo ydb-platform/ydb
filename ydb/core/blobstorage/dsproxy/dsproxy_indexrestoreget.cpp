@@ -51,7 +51,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
             const auto canCompleteGCWithout = [&](const TDisks& missing) {
                 return mirror ? mirror->CheckFailModelForSubgroup(missing)
-                    : topology.CheckFailModelForSubgroup(missing);
+                    : TBlobStorageGroupInfo::CheckFailModelForSubgroup(missing);
             };
             if (canCompleteGCWithout(~TDisks::CreateFromMask(&topology, DoNotKeep))) {
                 r.Status = NKikimrProto::OK;

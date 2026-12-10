@@ -119,11 +119,11 @@ namespace NKikimr {
     //    if (set) { ... }
     //
     // 10. Check if the group fail model allows failure of provided disks set:
-    //     if (Top->CheckFailModelForGroup(failedDisksSet)) { ... }
+    //     if (TBlobStorageGroupInfo::CheckFailModelForGroup(failedDisksSet)) { ... }
     //
     // 11. Check for quorum of disks in the group (providing set of successfully answered disks; quorum is obtained when
     //     all disks answer except those who may fail):
-    //     if (Top->CheckQuorumForGroup(successfulDisksSet)) { ... }
+    //     if (TBlobStorageGroupInfo::CheckQuorumForGroup(successfulDisksSet)) { ... }
 
     template<typename TDerived>
     class TBlobStorageGroupInfo::TDomainSetBase {

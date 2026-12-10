@@ -27,7 +27,7 @@ void RunCheckFailModel(TBlobStorageGroupType::EErasureSpecies erasure) {
             status = tracker.ProcessReply(vdiskId, diskStatus);
         }
 
-        NKikimrProto::EReplyStatus expectedStatus = info.GetTopology().CheckFailModelForGroup(
+        NKikimrProto::EReplyStatus expectedStatus = TBlobStorageGroupInfo::CheckFailModelForGroup(
                 TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), failedMask))
             ? NKikimrProto::OK
             : NKikimrProto::ERROR;
@@ -49,7 +49,6 @@ TBlobStorageGroupInfo MakeMirror3dcInfo(const TMirror3dcGroupState& realms) {
 Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
     Y_UNIT_TEST(NormalMatchesLegacyAfterEveryReply) {
         const auto info = MakeMirror3dcInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        const auto& topology = info.GetTopology();
         for (ui32 mask = 0; mask < (1u << 12); ++mask) {
             TGroupQuorumTracker tracker(&info);
             TBlobStorageGroupInfo::TGroupVDisks failed(&info.GetTopology());
@@ -59,8 +58,8 @@ Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
                 const auto vd = info.GetVDiskId(disk.OrderNumber);
                 const bool error = mask & (1u << disk.OrderNumber);
                 (error ? failed : successful) += TBlobStorageGroupInfo::TGroupVDisks(&info.GetTopology(), vd);
-                const auto expected = !topology.CheckFailModelForGroup(failed) ? NKikimrProto::ERROR
-                    : topology.CheckQuorumForGroup(successful) ? NKikimrProto::OK : NKikimrProto::UNKNOWN;
+                const auto expected = !TBlobStorageGroupInfo::CheckFailModelForGroup(failed) ? NKikimrProto::ERROR
+                    : TBlobStorageGroupInfo::CheckQuorumForGroup(successful) ? NKikimrProto::OK : NKikimrProto::UNKNOWN;
                 UNIT_ASSERT_VALUES_EQUAL(tracker.ProcessReply(vd, error ? NKikimrProto::ERROR : NKikimrProto::OK),
                     expected);
             }

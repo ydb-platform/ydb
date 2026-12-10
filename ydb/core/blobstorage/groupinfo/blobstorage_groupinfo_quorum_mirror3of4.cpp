@@ -3,9 +3,9 @@
 
 namespace NKikimr::NQuorum {
 
-TBlobStorageGroupInfo::EBlobState GetMirror3of4BlobState(const TBlobStorageGroupInfo::TTopology& topology,
-        const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!topology.CheckFailModelForSubgroup(failedDisks)) {
+TBlobStorageGroupInfo::EBlobState GetMirror3of4BlobState(const TSubgroupPartLayout& parts,
+        const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
+    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     } else if (auto [data, any] = parts.GetMirror3of4State(); data >= 3 && any >= 5) {
         return TBlobStorageGroupInfo::EBS_FULL;

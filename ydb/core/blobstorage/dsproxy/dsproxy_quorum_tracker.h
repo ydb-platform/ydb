@@ -88,10 +88,9 @@ namespace NKikimr {
                        check(~SuccessfulDisks) ? NKikimrProto::OK :
                                                  NKikimrProto::UNKNOWN;
             }
-            const auto& topology = Info->GetTopology();
-            return !topology.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR :
-                   topology.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK :
-                                                                      NKikimrProto::UNKNOWN;
+            return !TBlobStorageGroupInfo::CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR
+                : TBlobStorageGroupInfo::CheckQuorumForGroup(SuccessfulDisks) ? NKikimrProto::OK
+                : NKikimrProto::UNKNOWN;
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,

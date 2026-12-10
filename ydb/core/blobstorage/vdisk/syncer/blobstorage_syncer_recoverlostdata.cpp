@@ -82,7 +82,7 @@ namespace NKikimr {
         bool HasQuorum(const TBlobStorageGroupInfo::TGroupVDisks& disks) const {
             return GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                 ? GInfo->CheckQuorumForFullSync(disks)
-                : GInfo->GetTopology().CheckQuorumForGroup(disks);
+                : TBlobStorageGroupInfo::CheckQuorumForGroup(disks);
         }
 
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {

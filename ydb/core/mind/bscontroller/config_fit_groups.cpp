@@ -406,7 +406,7 @@ namespace NKikimr {
                 }
                 const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested) {
-                    if (groupInfo->Topology->OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
+                    if (TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
                     }
                     if (groupInfo->VDisksInGroup.empty()) {
@@ -691,10 +691,9 @@ namespace NKikimr {
                     throw TExGroupLayoutIncorrect(groupInfo.ID.GetRawId());
                 }
                 if (!IgnoreGroupFailModelChecks) {
-                    const auto& topology = *groupInfo.Topology;
-                    if (!topology.CheckFailModelForGroup(nonOperationalVDisks)) {
+                    if (!TBlobStorageGroupInfo::CheckFailModelForGroup(nonOperationalVDisks)) {
                         throw TExMayLoseData(groupInfo.ID.GetRawId());
-                    } else if (!IgnoreDegradedGroupsChecks && topology.IsDegraded(nonOperationalVDisks)) {
+                    } else if (!IgnoreDegradedGroupsChecks && TBlobStorageGroupInfo::IsDegraded(nonOperationalVDisks)) {
                         throw TExMayGetDegraded(groupInfo.ID.GetRawId());
                     }
                 }

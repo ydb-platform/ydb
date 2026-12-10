@@ -25,7 +25,7 @@ inline bool HasVDiskLeaderQuorum(const TBlobStorageGroupInfo& info,
     const bool hasStorageQuorum = info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
             && topology.GetTotalFailRealmsNum() == 3
         ? info.CheckQuorumForFullSync(connected)
-        : topology.CheckQuorumForGroup(connected);
+        : TBlobStorageGroupInfo::CheckQuorumForGroup(connected);
     if (!hasStorageQuorum) {
         return false;
     }

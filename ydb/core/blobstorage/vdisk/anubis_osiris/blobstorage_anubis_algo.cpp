@@ -60,7 +60,7 @@ namespace NKikimr {
         for (const auto &x : BlobsStatus) {
             const TBlobStorageGroupInfo::TSubgroupVDisks &subgroupDisks = x.second;
             const TBlobStorageGroupInfo::TSubgroupVDisks noneNodata = ~subgroupDisks;
-            bool haveQuorum = Top->CheckQuorumForSubgroup(noneNodata);
+            bool haveQuorum = TBlobStorageGroupInfo::CheckQuorumForSubgroup(noneNodata);
             if (!haveQuorum) {
                 // e don't have quorum of 'POSSIBLY HAVE' (Ok, Error, etc) answers;
                 // it means we can't have this blob! Remove it.

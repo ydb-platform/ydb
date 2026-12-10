@@ -10,12 +10,11 @@ using TGroupVDisks = TBlobStorageGroupInfo::TGroupVDisks;
 using TGroupFailDomains = TBlobStorageGroupInfo::TGroupFailDomains;
 using EBlobState = TBlobStorageGroupInfo::EBlobState;
 
-EBlobState GetOrdinaryBlobState(const TTopology& topology, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
-EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TTopology& topology, const TSubgroupPartLayout& parts,
-    const TSubgroupVDisks& failedDisks);
+EBlobState GetOrdinaryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 ui32 GetOrdinaryPartsToResurrect(const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
-EBlobState GetMirror3of4BlobState(const TTopology& topology, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+EBlobState GetMirror3of4BlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 ui32 GetMirror3of4PartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
 bool CheckMirror3dcFailModelForSubgroup(const TSubgroupVDisks& failedDisks);

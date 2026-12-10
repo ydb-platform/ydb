@@ -45,7 +45,7 @@ namespace NKikimr {
                     }
                 }
             }
-            return info.GetTopology().CheckFailModelForSubgroup(error);
+            return TBlobStorageGroupInfo::CheckFailModelForSubgroup(error);
         }
     };
 

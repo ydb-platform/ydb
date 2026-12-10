@@ -561,12 +561,13 @@ namespace NKikimr::NBsController {
                             }
                         }
                         // check the failure model
-                        if (!topology.CheckFailModelForGroup(failed)) {
+                        if (!TBlobStorageGroupInfo::CheckFailModelForGroup(failed)) {
                             disintegrated.push_back(groupId);
                             errors = true;
                         } else {
                             TBlobStorageGroupInfo::TGroupVDisks failedWithSkip = failed - allowedNonReady;
-                            if (!parameters.SuppressDegradedGroupsChecking && topology.IsDegraded(failedWithSkip)) {
+                            if (!parameters.SuppressDegradedGroupsChecking
+                                    && TBlobStorageGroupInfo::IsDegraded(failedWithSkip)) {
                                 degraded.push_back(groupId);
                                 errors = true;
                             }
@@ -1159,7 +1160,7 @@ namespace NKikimr::NBsController {
                 const auto& pool = StoragePools.Get().at(group.StoragePoolId);
                 // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
                 if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
-                        !group.Topology->CheckFailModelForGroup(dataless)) {
+                        !TBlobStorageGroupInfo::CheckFailModelForGroup(dataless)) {
                     throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
                         << "', the change would leave it unable to restore its data from its pile";
                 }
@@ -1185,7 +1186,7 @@ namespace NKikimr::NBsController {
                     })) {
                 return;
             }
-            if (!group.Topology->CheckFailModelForGroup(dataless)) {
+            if (!TBlobStorageGroupInfo::CheckFailModelForGroup(dataless)) {
                 throw TExError() << "GroupId# " << group.ID << " is the part of the bridged group in the '" << pile->Name
                     << "' pile being " << NKikimrBridge::TClusterState::EPileState_Name(pile->State)
                     << ", the change would leave it unable to restore its data from its pile."

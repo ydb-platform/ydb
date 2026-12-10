@@ -93,8 +93,9 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .NotUnderDeleting()
-                .IsTable()
+                .Or(&TPath::TChecker::IsTable, &TPath::TChecker::IsColumnTable)
                 .NotAsyncReplicaTable()
+                .NotReadOnlyColumnTable()
                 .IsCommonSensePath()
                 .IsTheSameDomain(domainPath);
 
@@ -117,7 +118,7 @@ public:
             return Reply(Ydb::StatusIds::BAD_REQUEST, std::move(error));
         }
 
-        {
+        if (tablePath->IsTable()) {
             Y_ABORT_UNLESS(Self->Tables.contains(tablePath.Base()->PathId));
             const auto& tableInfo = Self->Tables.at(tablePath.Base()->PathId);
             Y_ABORT_UNLESS(tableInfo);
@@ -127,9 +128,26 @@ public:
                 if (id == TTableInfo::InvalidColumnId) {
                     return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: Column '" << columnName << "' does not exist");
                 }
+
                 if (tableInfo->Columns.at(id).IsGenerated()) {
                     return Reply(Ydb::StatusIds::BAD_REQUEST,
                         TStringBuilder() << "Cannot SET NOT NULL on GENERATED column '" << columnName << "'");
+                }
+            }
+        } else {
+            if (!AppData()->FeatureFlags.GetEnableColumnShardSetNotNull()) {
+                return Reply(Ydb::StatusIds::UNSUPPORTED, "SET NOT NULL for column tables is disabled");
+            }
+
+            const auto table = Self->ColumnTables.GetVerifiedPtr(tablePath.Base()->PathId);
+            if (!table->IsStandalone()) {
+                return Reply(Ydb::StatusIds::UNSUPPORTED, "Cannot modify schema for a table in a column store");
+            }
+
+            for (const auto& name : sortedSetNotNullColumns) {
+                const auto& columns = table->Description.GetSchema().GetColumns();
+                if (std::none_of(columns.begin(), columns.end(), [&](const auto& column) { return column.GetName() == name; })) {
+                    return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Column '" << name << "' does not exist");
                 }
             }
         }

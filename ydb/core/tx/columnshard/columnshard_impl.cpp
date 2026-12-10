@@ -334,6 +334,15 @@ void TColumnShard::RunAlterTable(
     NIceDb::TNiceDb db(txc.DB);
 
     const auto& schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(alterProto);
+    for (auto it = ColumnConstraintValidators.begin(); it != ColumnConstraintValidators.end();) {
+        if (it->second.PathId == schemeShardLocalPathId) {
+            it->second.Stop(*this);
+            ColumnConstraintValidators.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+
     const auto& internalPathId = TablesManager.ResolveInternalPathIdVerified(schemeShardLocalPathId, false);
     Y_ABORT_UNLESS(TablesManager.HasTable(internalPathId), "AlterTable on a dropped or non-existent table");
     const auto& pathId = TUnifiedPathId::BuildValid(internalPathId, schemeShardLocalPathId);
@@ -1951,6 +1960,8 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvDataShard::TEvCancelTransactionProposal, Handle);
         HFunc(TEvColumnShard::TEvNotifyTxCompletion, Handle);
         HFunc(TEvDataShard::TEvKqpScan, Handle);
+        HFunc(TEvColumnShard::TEvValidateRowConditionRequest, Handle);
+        HFunc(TEvPrivate::TEvColumnConstraintValidationFinished, Handle);
         HFunc(TEvColumnShard::TEvInternalScan, Handle);
         HFunc(TEvTxProcessing::TEvPlanStep, Handle);
         HFunc(TEvPrivate::TEvWriteBlobsResult, Handle);

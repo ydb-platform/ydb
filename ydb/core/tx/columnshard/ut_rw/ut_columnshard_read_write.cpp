@@ -6,7 +6,12 @@
 =======
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/testlib/actors/block_events.h>
+<<<<<<< HEAD
 >>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
+=======
+#include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
+>>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
@@ -2373,6 +2378,65 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         }
     };
 
+    Y_UNIT_TEST(CompactionPublishesAfterScanSnapshot) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        const auto scanSnapshot = NOlap::TSnapshot::MaxForPlanStep(t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep());
+        const auto visiblePortions = [&](const NOlap::TSnapshot& snapshot) {
+            std::set<ui64> ids;
+            const auto& tables = t.Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+            UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+            for (const auto& [id, portion] : tables.begin()->second->GetPortions()) {
+                if (portion->IsVisible(snapshot)) {
+                    ids.insert(id);
+                }
+            }
+            return ids;
+        };
+        const auto inputs = visiblePortions(scanSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(inputs.size(), 2);
+
+        TBlockEvents<NColumnShard::TEvPrivate::TEvWriteIndex> publication(t.Runtime, [](const auto& ev) {
+            return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
+                   dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        t.Runtime.WaitFor("compaction ready to publish", [&] {
+            return !publication.empty();
+        }, TDuration::Seconds(10));
+        publication.Stop();
+        const auto shardId = t.Controller->GetTheOnlyShard()->SelfId();
+        auto* shard = dynamic_cast<TColumnShard*>(t.Runtime.FindActor(shardId));
+        UNIT_ASSERT(shard);
+        UNIT_ASSERT(shard->GetSnapshotOrdering().GetSnapshotForInternalModification(shard->GetProgressTxController()) <= scanSnapshot);
+        auto compactTx = std::make_unique<TTxWriteIndex>(shard, publication.front());
+        publication.pop_front();
+
+        const auto read = [&] {
+            TShardReader reader(t.Runtime, TTestTxConfig::TxTablet0, /*tableId=*/1, scanSnapshot);
+            reader.SetReplyColumnIds(TTestSchema::GetColumnIds(TTestSchema::YdbSchema(), { "timestamp" }));
+            reader.ReadAll();
+            UNIT_ASSERT(reader.IsCorrectlyFinished());
+            UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 10);
+        };
+        read();
+        t.Runtime.Send(shardId, t.Sender, new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::move(compactTx)));
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        t.Reboot();
+        read();
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        const auto replacements = visiblePortions({ scanSnapshot.GetPlanStep() + 1, 1 });
+        UNIT_ASSERT(!replacements.empty());
+        for (const auto id : inputs) {
+            UNIT_ASSERT(!replacements.contains(id));
+        }
+    }
+
     Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
         TForcedCompactionTest t("tiling++");
         t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
@@ -3780,6 +3844,15 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         const auto dropPlanStep = ProposeSchemaTx(runtime, sender, dropTxBody, ++txId);
         PlanSchemaTx(runtime, sender, NOlap::TSnapshot(dropPlanStep, txId));
 
+<<<<<<< HEAD
+=======
+        for (ui32 i = 0; i < 10; ++i) {
+            AdvanceMediatorTime(runtime, sender, dropPlanStep.Val() + i + 1);
+            Wakeup(runtime, sender, TTestTxConfig::TxTablet0);
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+
+>>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
         for (ui32 i = 0; i < 120 && droppedPathCleanupBatches < 2; ++i) {
             runtime.SimulateSleep(TDuration::Seconds(1));
             Wakeup(runtime, sender, TTestTxConfig::TxTablet0);

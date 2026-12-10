@@ -26,17 +26,27 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         TBlobGroupSelector dsGroupSelector(Self->Info());
         NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
 <<<<<<< HEAD
+<<<<<<< HEAD
         AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->GetLastTxSnapshot()));
         LOG_S_DEBUG(TxPrefix() << "(" << changes->TypeString() << ") apply" << TxSuffix());
 =======
         YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(dbWrap, changes, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
+=======
+        CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
+        YDB_LOG_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
+            dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
+>>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
         YDB_LOG_DEBUG("apply",
             {"step", "write"},
             {"tabletTxNo", TabletTxNo},
             {"changes", changes->TypeString()},
             {"tabletId", Self->TabletID()});
+<<<<<<< HEAD
 >>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
         NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CurrentSnapshot);
+=======
+        NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
+>>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
         changes->WriteIndexOnExecute(Self, context);
 
         NOlap::TBlobManagerDb blobManagerDb(txc.DB);
@@ -79,7 +89,7 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
 
     if (!Ev->Get()->IndexChanges->IsAborted()) {
         NOlap::TWriteIndexCompleteContext context(
-            ctx, blobsWritten, bytesWritten, Ev->Get()->Duration, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CurrentSnapshot);
+            ctx, blobsWritten, bytesWritten, Ev->Get()->Duration, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
         Ev->Get()->IndexChanges->WriteIndexOnComplete(Self, context);
     }
 
@@ -101,14 +111,17 @@ TTxWriteIndex::TTxWriteIndex(TColumnShard* self, TEvPrivate::TEvWriteIndex::TPtr
     : TBase(self)
     , Ev(ev)
     , TabletTxNo(++Self->TabletTxCounter)
-    , CurrentSnapshot(Self->SnapshotOrdering.GetSnapshotForInternalModification())
 {
+<<<<<<< HEAD
     AFL_VERIFY(Ev && Ev->Get()->IndexChanges);
 
     auto changes = Ev->Get()->IndexChanges;
     if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
         AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnTxCreate(changes, CurrentSnapshot));
     }
+=======
+    YDB_LOG_VERIFY(Ev && Ev->Get()->IndexChanges);
+>>>>>>> 2fd01ff6f5b (CS: Snapshot ordering: internal operation snapshots (#62445))
 }
 
 void TTxWriteIndex::Describe(IOutputStream& out) const noexcept {

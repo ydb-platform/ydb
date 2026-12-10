@@ -6973,6 +6973,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
             .GetTable().TableIndexesSize(), 0);
         AssertDestinationWritable(env);
+        AddSyncIndex(session, "/Root/replica1", "after_done");
     }
 
     struct TStartedWorkers {

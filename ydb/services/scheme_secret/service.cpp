@@ -209,7 +209,18 @@ TString ListSecrets(const TVector<TString>& paths) {
 
 constexpr TDuration ShortRetryBudget = TDuration::Seconds(10);
 constexpr TDuration LongRetryBudget = TDuration::Minutes(60);
-constexpr TDuration SchemeShardAttemptTimeout = TDuration::Seconds(5);
+
+TMonotonic SchemeShardDeadline(ERetryPolicy policy, TMonotonic now) {
+    switch (policy) {
+        case ERetryPolicy::ShortRetries:
+            return now + ShortRetryBudget;
+        case ERetryPolicy::LongRetries:
+            return now + LongRetryBudget;
+        case ERetryPolicy::NoRetries:
+            return TMonotonic::Max();
+    }
+    Y_UNREACHABLE();
+}
 
 IRetryPolicy<>::TPtr MakeShortRetryPolicy() {
     return IRetryPolicy<>::GetExponentialBackoffPolicy(
@@ -285,25 +296,20 @@ void TDescribeSchemaSecretsService::HandleIncomingSchemeCacheRetryRequest(TEvRes
 }
 
 void TDescribeSchemaSecretsService::HandleSchemeShardWakeup(TEvSchemeShardWakeup::TPtr& ev) {
-    const ui64 attemptId = ev->Get()->AttemptId;
-    const auto it = SchemeShardAttempts.find(attemptId);
-    if (it == SchemeShardAttempts.end() || it->second->CurrentAttemptId != attemptId) {
+    const auto group = ev->Get()->Group.lock();
+    const auto now = TActivationContext::Monotonic();
+    if (!group || now < group->WakeupAt) {
         return;
     }
 
-    const auto group = it->second;
-    const auto now = TActivationContext::Monotonic();
-    RemoveFinishedWaitersFromFront(*group, now);
-    if (group->Waiters.empty() || HasCachedSecret(group->Path, group->Revision)) {
+    group->WakeupAt = TMonotonic::Max();
+    ExpireSchemeShardWaiters(*group, now);
+    if (group->Waiters.Empty() || HasCachedSecret(group->Path, group->Revision)) {
         FinishSchemeShardGroup(*group, NKikimrScheme::StatusSuccess, now);
-    } else if (now < group->ActionAt) {
-        // Only a waiter's deadline elapsed. Others keep the original backoff or timeout.
-        ScheduleSchemeShardWakeup(*group);
-    } else if (group->AwaitingReply) {
-        // Keep the cookie registered. This send can still succeed after a retry is scheduled.
-        HandleSchemeShardFailure(group, NKikimrScheme::StatusNotAvailable, now);
+    } else if (now >= group->RetryAt) {
+        SendSchemeShardRequest(group);
     } else {
-        SendSchemeShardRequest(*group);
+        ScheduleSchemeShardWakeup(group);
     }
 }
 
@@ -324,7 +330,11 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
         return;
     }
 
-    const auto& initial = *RequestsInFlight.at(requestId).Request;
+    auto& context = RequestsInFlight.at(requestId);
+    const auto& initial = *context.Request;
+    const auto policy = initial.Settings.RetryPolicy;
+    const auto now = TActivationContext::Monotonic();
+    const auto deadline = SchemeShardDeadline(policy, now);
     for (const auto& entry: request->ResultSet) {
         const auto& secretDescription = entry.SecretInfo->Description;
         Y_ENSURE(!secretDescription.HasValue(), "SchemeCache must never contain secret values");
@@ -336,26 +346,39 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
             continue;
         }
 
-        const auto policy = initial.Settings.RetryPolicy;
         const auto [first, last] = SchemeShardGroups.equal_range(revision);
         const auto it = std::find_if(first, last, [&](const auto& item) {
             const auto& group = *item.second;
             return group.Database == initial.Database && group.Path == path && group.Policy == policy;
         });
+        TSchemeShardGroup::TPtr group;
         if (it != last) {
-            it->second->Waiters.push({requestId, nullptr});
-            continue;
+            group = it->second;
+            ExpireSchemeShardWaiters(*group, now);
+            if (group->Waiters.Empty()) {
+                ForgetSchemeShardGroup(*group);
+                group.reset();
+            } else if (auto* waiter = group->Waiters.Back(); waiter->RequestId == requestId) {
+                // A repeated path in the same batch uses the read already sent by this client.
+                ++waiter->PositionCount;
+                continue;
+            }
         }
-
-        auto group = std::make_shared<TSchemeShardGroup>();
-        group->Revision = revision;
-        group->Policy = policy;
-        group->Database = initial.Database;
-        group->Path = path;
-        group->Waiters.push({requestId, nullptr});
-        SchemeShardGroups.emplace(revision, group);
-        RegisterSchemeShardAttempt(group);
-        SendSchemeShardRequest(*group);
+        if (!group) {
+            group = std::make_shared<TSchemeShardGroup>();
+            group->Revision = revision;
+            group->Policy = policy;
+            group->Database = initial.Database;
+            group->Path = path;
+            SchemeShardGroups.emplace(revision, group);
+        }
+        if (context.SchemeShardWaiters.empty()) {
+            // Linked waiters keep their addresses for the lifetime of the request.
+            context.SchemeShardWaiters.reserve(request->ResultSet.size());
+        }
+        context.SchemeShardWaiters.emplace_back(requestId, deadline, group);
+        group->Waiters.PushBack(&context.SchemeShardWaiters.back());
+        SendSchemeShardRequest(group);
     }
 
     FillResponseIfFinished(requestId, respIt->second);
@@ -367,28 +390,28 @@ bool TDescribeSchemaSecretsService::HasCachedSecret(const TString& path, const T
         && cached->SecretVersion == revision.Version;
 }
 
-void TDescribeSchemaSecretsService::RegisterSchemeShardAttempt(const TSchemeShardGroup::TPtr& group) {
+void TDescribeSchemaSecretsService::SendSchemeShardRequest(const TSchemeShardGroup::TPtr& group) {
     group->CurrentAttemptId = NextSchemeShardAttemptId++;
     group->AttemptIds.insert(group->CurrentAttemptId);
     SchemeShardAttempts.emplace(group->CurrentAttemptId, group);
-}
+    group->RetryAt = TMonotonic::Max();
 
-void TDescribeSchemaSecretsService::SendSchemeShardRequest(TSchemeShardGroup& group) {
     auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
-    request->Record.SetDatabaseName(group.Database);
+    request->Record.SetDatabaseName(group->Database);
     auto* describe = request->Record.MutableDescribePath();
-    describe->SetPath(group.Path);
+    describe->SetPath(group->Path);
     describe->MutableOptions()->SetReturnSecretValue(true);
 
-    group.AwaitingReply = true;
-    group.ActionAt = TActivationContext::Monotonic() + SchemeShardAttemptTimeout;
-    Send(MakeTxProxyID(), request.Release(), 0, group.CurrentAttemptId);
+    Send(MakeTxProxyID(), request.Release(), 0, group->CurrentAttemptId);
     ScheduleSchemeShardWakeup(group);
 }
 
-void TDescribeSchemaSecretsService::ScheduleSchemeShardWakeup(const TSchemeShardGroup& group) {
-    const auto next = Min(group.ActionAt, group.Waiters.front().Deadline);
-    Schedule(next, new TEvSchemeShardWakeup(group.CurrentAttemptId));
+void TDescribeSchemaSecretsService::ScheduleSchemeShardWakeup(const TSchemeShardGroup::TPtr& group) {
+    const auto next = Min(group->RetryAt, group->Waiters.Front()->Deadline);
+    if (next < group->WakeupAt) {
+        group->WakeupAt = next;
+        Schedule(next, new TEvSchemeShardWakeup(group));
+    }
 }
 
 void TDescribeSchemaSecretsService::HandleSchemeShardResponse(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -399,9 +422,6 @@ void TDescribeSchemaSecretsService::HandleSchemeShardResponse(NSchemeShard::TEvS
     }
     const auto group = it->second;
     const bool current = group->CurrentAttemptId == attemptId;
-    if (current && !group->AwaitingReply) {
-        return;
-    }
     SchemeShardAttempts.erase(it);
     group->AttemptIds.erase(attemptId);
 
@@ -438,9 +458,8 @@ void TDescribeSchemaSecretsService::HandleSchemeShardFailure(const TSchemeShardG
     FinishSchemeShardGroup(*group, status, now);
 }
 
-void TDescribeSchemaSecretsService::FinishSchemeShardGroup(TSchemeShardGroup& group, NKikimrScheme::EStatus status,
-    TMonotonic now)
-{
+void TDescribeSchemaSecretsService::ForgetSchemeShardGroup(TSchemeShardGroup& group) {
+    group.WakeupAt = TMonotonic::Max();
     for (ui64 attemptId : group.AttemptIds) {
         SchemeShardAttempts.erase(attemptId);
     }
@@ -451,18 +470,20 @@ void TDescribeSchemaSecretsService::FinishSchemeShardGroup(TSchemeShardGroup& gr
             break;
         }
     }
+}
 
-    RemoveFinishedWaitersFromFront(group, now);
-    while (!group.Waiters.empty()) {
-        const ui64 requestId = group.Waiters.front().RequestId;
-        group.Waiters.pop();
-        auto* response = ResolveInFlight.FindPtr(requestId);
-        if (!response) {
-            continue;
-        }
+void TDescribeSchemaSecretsService::FinishSchemeShardGroup(TSchemeShardGroup& group, NKikimrScheme::EStatus status,
+    TMonotonic now)
+{
+    ForgetSchemeShardGroup(group);
+    ExpireSchemeShardWaiters(group, now);
+    while (!group.Waiters.Empty()) {
+        const auto* waiter = group.Waiters.PopFront();
+        const ui64 requestId = waiter->RequestId;
+        auto& response = ResolveInFlight.at(requestId);
         if (status == NKikimrScheme::StatusSuccess) {
-            ++response->FilledSecretsCnt;
-            FillResponseIfFinished(requestId, *response);
+            response.FilledSecretsCnt += waiter->PositionCount;
+            FillResponseIfFinished(requestId, response);
         } else {
             FillResponse(requestId, NKqp::TEvDescribeSecretsResponse::TDescription(
                 MapSchemeShardStatus(status), { NYql::TIssue(MakeSchemeShardErrorMessage(status, group.Path)) }));
@@ -471,9 +492,9 @@ void TDescribeSchemaSecretsService::FinishSchemeShardGroup(TSchemeShardGroup& gr
 }
 
 void TDescribeSchemaSecretsService::PublishSchemeShardResult(TSchemeShardGroup& source, const TString& value, TMonotonic now) {
-    RemoveFinishedWaitersFromFront(source, now);
-    if (source.Waiters.empty()) {
-        FinishSchemeShardGroup(source, NKikimrScheme::StatusSuccess, now);
+    ExpireSchemeShardWaiters(source, now);
+    if (source.Waiters.Empty()) {
+        ForgetSchemeShardGroup(source);
         return;
     }
 
@@ -490,12 +511,15 @@ void TDescribeSchemaSecretsService::PublishSchemeShardResult(TSchemeShardGroup& 
 
     FinishSchemeShardGroup(source, NKikimrScheme::StatusSuccess, now);
     auto [it, end] = SchemeShardGroups.equal_range(source.Revision);
-    while (it != end) {
-        // Finishing a group erases its entry from this range.
-        auto peer = (it++)->second;
-        if (peer->Database == source.Database && peer->Path == source.Path) {
-            FinishSchemeShardGroup(*peer, NKikimrScheme::StatusSuccess, now);
+    TVector<TSchemeShardGroup::TPtr> peers;
+    for (; it != end; ++it) {
+        if (it->second->Database == source.Database && it->second->Path == source.Path) {
+            peers.push_back(it->second);
         }
+    }
+    // Expiring a batch in one group may unregister its other groups.
+    for (const auto& peer : peers) {
+        FinishSchemeShardGroup(*peer, NKikimrScheme::StatusSuccess, now);
     }
 }
 
@@ -506,6 +530,15 @@ void TDescribeSchemaSecretsService::FillResponse(const ui64& requestId,
     Y_ENSURE(respIt != ResolveInFlight.end(), "Unregistered requestId: " << ToString(requestId));
     respIt->second.Result.SetValue(response);
     ResolveInFlight.erase(respIt);
+    // A batch can fail on another path while this read is still in flight.
+    for (auto& waiter : RequestsInFlight.at(requestId).SchemeShardWaiters) {
+        if (!waiter.Empty()) {
+            waiter.Unlink();
+            if (auto group = waiter.Group.lock(); group && group->Waiters.Empty()) {
+                ForgetSchemeShardGroup(*group);
+            }
+        }
+    }
     RequestsInFlight.erase(requestId);
 }
 
@@ -668,57 +701,44 @@ void TDescribeSchemaSecretsService::FailRetryLimit(ui64 requestId, const TString
         Ydb::StatusIds::UNAVAILABLE, { NYql::TIssue(TStringBuilder() << "Retry limit exceeded for secret `" << path << "`") }));
 }
 
-void TDescribeSchemaSecretsService::RemoveFinishedWaitersFromFront(TSchemeShardGroup& group, TMonotonic now) {
-    while (!group.Waiters.empty()) {
-        const auto& waiter = group.Waiters.front();
-        if (RequestsInFlight.contains(waiter.RequestId)) {
-            if (waiter.Deadline > now) {
-                break;
-            }
-            FailRetryLimit(waiter.RequestId, group.Path);
-        }
-        group.Waiters.pop();
+void TDescribeSchemaSecretsService::ExpireSchemeShardWaiters(TSchemeShardGroup& group, TMonotonic now) {
+    while (!group.Waiters.Empty() && group.Waiters.Front()->Deadline <= now) {
+        const ui64 requestId = group.Waiters.PopFront()->RequestId;
+        FailRetryLimit(requestId, group.Path);
     }
 }
 
 void TDescribeSchemaSecretsService::RetrySchemeShardGroup(const TSchemeShardGroup::TPtr& group, TMonotonic now) {
-    RemoveFinishedWaitersFromFront(*group, now);
+    ExpireSchemeShardWaiters(*group, now);
     std::optional<TDuration> delay;
-    for (size_t remaining = group->Waiters.size(); remaining > 0; --remaining) {
-        auto waiter = std::move(group->Waiters.front());
-        group->Waiters.pop();
-        if (!RequestsInFlight.contains(waiter.RequestId)) {
-            continue;
-        }
+    size_t waiterCount = 0;
+    for (auto it = group->Waiters.begin(); it != group->Waiters.end();) {
+        auto& waiter = *it++;
         if (!waiter.RetryState) {
             waiter.RetryState = ConvertEnumToRetryPolicy(group->Policy)->CreateRetryState();
-            waiter.Deadline = now + (group->Policy == ERetryPolicy::ShortRetries ? ShortRetryBudget : LongRetryBudget);
         }
         const auto next = waiter.RetryState->GetNextRetryDelay();
         if (!next) {
+            waiter.Unlink();
             FailRetryLimit(waiter.RequestId, group->Path);
             continue;
         }
-        // The oldest remaining waiter sets the group's backoff. Joining never resets it.
+        // The oldest remaining waiter sets the group's backoff.
         if (!delay) {
             delay = *next;
         }
-        group->Waiters.push(std::move(waiter));
+        ++waiterCount;
     }
 
-    // A later waiter for the same batch may have failed the whole request.
-    RemoveFinishedWaitersFromFront(*group, now);
-    if (group->Waiters.empty()) {
-        FinishSchemeShardGroup(*group, NKikimrScheme::StatusNotAvailable, now);
+    if (group->Waiters.Empty()) {
+        ForgetSchemeShardGroup(*group);
         return;
     }
 
-    group->AwaitingReply = false;
-    RegisterSchemeShardAttempt(group);
-    group->ActionAt = now + *delay;
+    group->RetryAt = now + *delay;
     YDB_LOG_NOTICE("Secret is unavailable. Scheduling a shared retry",
-        {"secret", group->Path}, {"attemptId", group->CurrentAttemptId}, {"waiters", group->Waiters.size()}, {"retryDelay", *delay});
-    ScheduleSchemeShardWakeup(*group);
+        {"secret", group->Path}, {"failedAttemptId", group->CurrentAttemptId}, {"waiters", waiterCount}, {"retryDelay", *delay});
+    ScheduleSchemeShardWakeup(group);
 }
 
 void TDescribeSchemaSecretsService::FillResponseIfFinished(const ui64& requestId, const TResponseContext& responseCtx) {

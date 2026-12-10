@@ -13,10 +13,11 @@
 #include <util/digest/multi.h>
 #include <util/generic/hash_multi_map.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/intrlist.h>
 #include <util/generic/strbuf.h>
+#include <util/generic/vector.h>
 
 #include <memory>
-#include <queue>
 
 namespace NKikimr::NSecret {
 
@@ -26,6 +27,8 @@ inline NActors::TActorId MakeDescribeSchemaSecretServiceId(ui32 nodeId) {
 }
 
 class TDescribeSchemaSecretsService: public NActors::TActorBootstrapped<TDescribeSchemaSecretsService> {
+    struct TSchemeShardGroup;
+
 public:
     using TRetryPolicy = IRetryPolicy<>;
 
@@ -80,11 +83,11 @@ public:
     struct TEvSchemeShardWakeup :
         public NActors::TEventLocal<TEvSchemeShardWakeup, EvSchemeShardWakeup>
     {
-        explicit TEvSchemeShardWakeup(ui64 attemptId)
-            : AttemptId(attemptId)
+        explicit TEvSchemeShardWakeup(const std::shared_ptr<TSchemeShardGroup>& group)
+            : Group(group)
         {}
 
-        const ui64 AttemptId;
+        const std::weak_ptr<TSchemeShardGroup> Group;
     };
 
 private:
@@ -101,10 +104,19 @@ private:
         };
     };
 
-    struct TSchemeShardWaiter {
+    struct TSchemeShardWaiter : TIntrusiveListItem<TSchemeShardWaiter> {
+        TSchemeShardWaiter(ui64 requestId, TMonotonic deadline, const std::shared_ptr<TSchemeShardGroup>& group)
+            : RequestId(requestId)
+            , Deadline(deadline)
+            , Group(group)
+        {
+        }
+
         ui64 RequestId;
+        TMonotonic Deadline;
+        std::weak_ptr<TSchemeShardGroup> Group;
+        size_t PositionCount = 1;
         TRetryPolicy::IRetryState::TPtr RetryState;
-        TMonotonic Deadline = TMonotonic::Max();
     };
 
     struct TSchemeShardGroup {
@@ -114,13 +126,12 @@ private:
         ERetryPolicy Policy;
         TString Database;
         TString Path;
-        // Deadlines follow FIFO order. New waiters have no deadline until their first retryable failure.
-        std::queue<TSchemeShardWaiter> Waiters;
-        // Includes the current attempt (also during backoff) and sends still awaiting a reply.
+        // FIFO by deadline. Each request owns its waiter and unlinks it when it finishes.
+        TIntrusiveList<TSchemeShardWaiter> Waiters;
         THashSet<ui64> AttemptIds;
         ui64 CurrentAttemptId = 0;
-        TMonotonic ActionAt;
-        bool AwaitingReply = false;
+        TMonotonic RetryAt = TMonotonic::Max();
+        TMonotonic WakeupAt = TMonotonic::Max();
     };
 
     struct TVersionedSecret {
@@ -142,6 +153,7 @@ private:
         THolder<TEvResolveSecret> Request;
         // SchemeCache support batch requests, so there's a single retry state for the whole batch
         TRetryPolicy::IRetryState::TPtr SchemeCacheRetryState;
+        TVector<TSchemeShardWaiter> SchemeShardWaiters;
 
         TRequestContext(THolder<TEvResolveSecret> request)
             : Request(std::move(request))
@@ -173,13 +185,13 @@ private:
     void SaveIncomingRequestInfo(const TEvResolveSecret& ev);
     void SendSchemeCacheRequests(const TEvResolveSecret& ev, const ui64 requestId);
     bool HasCachedSecret(const TString& path, const TSecretRevision& revision) const;
-    void RegisterSchemeShardAttempt(const TSchemeShardGroup::TPtr& group);
-    void SendSchemeShardRequest(TSchemeShardGroup& group);
-    void ScheduleSchemeShardWakeup(const TSchemeShardGroup& group);
+    void SendSchemeShardRequest(const TSchemeShardGroup::TPtr& group);
+    void ScheduleSchemeShardWakeup(const TSchemeShardGroup::TPtr& group);
     void HandleSchemeShardFailure(const TSchemeShardGroup::TPtr& group, NKikimrScheme::EStatus status, TMonotonic now);
+    void ForgetSchemeShardGroup(TSchemeShardGroup& group);
     void FinishSchemeShardGroup(TSchemeShardGroup& group, NKikimrScheme::EStatus status, TMonotonic now);
     void RetrySchemeShardGroup(const TSchemeShardGroup::TPtr& group, TMonotonic now);
-    void RemoveFinishedWaitersFromFront(TSchemeShardGroup& group, TMonotonic now);
+    void ExpireSchemeShardWaiters(TSchemeShardGroup& group, TMonotonic now);
     void FailRetryLimit(ui64 requestId, const TString& path);
     void PublishSchemeShardResult(TSchemeShardGroup& source, const TString& value, TMonotonic now);
     bool HandleSchemeCacheErrorsIfAny(const ui64& requestId, NSchemeCache::TSchemeCacheNavigate& result);

@@ -82,22 +82,24 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
     Y_UNIT_TEST(JoinDuringFirstReadBackoffAndRetry) {
         TRetryTest t;
         auto batch = t.Start({"/Root/s", "/Root/s"});
-        auto early = t.Start({"/Root/s"});
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 1);
+        auto early = t.Start({"/Root/s"});
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
 
-        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
         t.Advance(1);
         auto duringBackoff = t.Start({"/Root/s"});
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
         t.Advance(150);
-        auto duringRetry = t.Start({"/Root/s"});
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
-        t.Reply(1, NKikimrScheme::StatusNotAvailable);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+        t.Reply(2, NKikimrScheme::StatusNotAvailable);
         t.Advance(250);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
-        t.Reply(2, NKikimrScheme::StatusSuccess, "shared");
-        t.Advance(200);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+        auto duringRetry = t.Start({"/Root/s"});
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+        t.Reply(0, NKikimrScheme::StatusSuccess, "shared");
+        t.Advance(1000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
         UNIT_ASSERT(batch.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(batch.GetValue().SecretValues, (std::vector<TString>{"shared", "shared"}));
         for (const auto& result : {early, duringBackoff, duringRetry}) {
@@ -110,7 +112,7 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         TRetryTest t;
         auto batch = t.Start({"/Root/a", "/Root/b"});
         auto single = t.Start({"/Root/a"});
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
         const size_t a = t.Reads.front().Path == "/Root/a" ? 0 : 1;
         t.Reply(1 - a, NKikimrScheme::StatusPathDoesNotExist);
         t.Advance(1);
@@ -120,7 +122,7 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         t.Advance(1);
         UNIT_ASSERT(single.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(single.GetValue().SecretValues, (std::vector<TString>{"a"}));
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
     }
 
     Y_UNIT_TEST(FirstReadsInDifferentDatabases) {
@@ -135,6 +137,26 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         t.Advance(1);
         UNIT_ASSERT(other.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(other.GetValue().Status, Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(FailedBatchDropsOrphanedNoRetriesRead) {
+        TRetryTest t;
+        auto batch = t.Start({"/Root/a", "/Root/b"}, {1, 2}, 0, ERetryPolicy::NoRetries);
+        const size_t a = t.Reads.front().Path == "/Root/a" ? 0 : 1;
+        t.Reply(1 - a, NKikimrScheme::StatusPathDoesNotExist);
+        t.Advance(1);
+        UNIT_ASSERT(batch.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetValue().Status, Ydb::StatusIds::BAD_REQUEST);
+
+        auto next = t.Start({"/Root/a"}, {1, 2}, 0, ERetryPolicy::NoRetries);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+        t.Reply(a, NKikimrScheme::StatusSuccess, "orphaned");
+        t.Advance(1);
+        UNIT_ASSERT(!next.HasValue());
+        t.Reply(2, NKikimrScheme::StatusSuccess, "fresh");
+        t.Advance(1);
+        UNIT_ASSERT(next.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(next.GetValue().SecretValues.front(), "fresh");
     }
 
     Y_UNIT_TEST(LostRetryAndLateReplies) {
@@ -153,6 +175,8 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(second.GetValue().SecretValues.front(), "b");
 
         t.Advance(5300);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+        auto joined = t.Start({"/Root/a"});
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.back().Path, "/Root/a");
         UNIT_ASSERT_UNEQUAL(t.Reads[a].Cookie, t.Reads.back().Cookie);
@@ -164,7 +188,8 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
         t.Reply(4, NKikimrScheme::StatusSuccess, "a");
         t.Advance(1);
-        UNIT_ASSERT(first.HasValue());
+        UNIT_ASSERT(first.HasValue() && joined.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(joined.GetValue().SecretValues.front(), "a");
         UNIT_ASSERT_VALUES_EQUAL(first.GetValue().SecretValues.front(), "a");
         auto cached = t.Start({"/Root/a"});
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
@@ -190,20 +215,8 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         TRetryTest t;
         auto first = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
         auto second = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
-        auto noRetries = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::NoRetries);
-        t.Advance(4000);
-        auto lateNoRetries = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::NoRetries);
-        t.Advance(2000);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
-        for (const auto& result : {noRetries, lateNoRetries}) {
-            UNIT_ASSERT(result.HasValue());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
-        }
-        t.Reply(1, NKikimrScheme::StatusSuccess, "unrelated", {1, 2}, 7);
+        t.Reply(1, NKikimrScheme::StatusNotAvailable);
         t.Advance(1);
-        UNIT_ASSERT(!first.HasValue() && !second.HasValue());
-
-        // The shared first send timed out. Its reply can still complete both clients.
         t.Reply(0, NKikimrScheme::StatusSuccess, "late", {1, 2}, 7);
         t.Advance(1);
         for (const auto& result : {first, second}) {
@@ -214,29 +227,35 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
     }
 
+    Y_UNIT_TEST(NoRetriesJoinSendsAgainAfterLostRead) {
+        TRetryTest t;
+        auto first = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::NoRetries);
+        t.Advance(12000);
+        UNIT_ASSERT(!first.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 1);
+        auto second = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::NoRetries);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+        t.Advance(6000);
+        UNIT_ASSERT(!first.HasValue() && !second.HasValue());
+        t.Reply(1, NKikimrScheme::StatusSuccess, "shared", {1, 2}, 7);
+        t.Advance(1);
+        for (const auto& result : {first, second}) {
+            UNIT_ASSERT(result.HasValue());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues.front(), "shared");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+    }
+
     Y_UNIT_TEST(LateSuccessWhileRetryInFlight) {
         TRetryTest t;
         auto first = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
         auto second = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
         auto third = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 1);
-        // Wait for each retry without replying to the previous sends.
-        while (t.Reads.size() < 4) {
-            auto ev = t.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvNavigate>(t.Proxy, TDuration::Seconds(40));
-            UNIT_ASSERT(ev);
-            t.Reads.push_back({ev->Cookie, ev->Get()->Record.GetDescribePath().GetPath()});
-        }
-
-        // Delay the current timer past its due time, then deliver an old timer instead.
-        using TWakeup = TDescribeSchemaSecretsService::TEvSchemeShardWakeup;
-        const ui64 current = t.Reads.back().Cookie;
-        TBlockEvents<TWakeup> currentTimer(t.Runtime, [&](const auto& ev) {
-            return ev->GetRecipientRewrite() == t.Service && ev->Get()->AttemptId == current;
-        });
-        t.Advance(5000);
-        t.Runtime.Send(t.Service, t.Proxy, new TWakeup(t.Reads[0].Cookie), 0, /* viaActorSystem */ true);
-        t.Advance(31000); // Longer than any backoff a stale wakeup could trigger.
+        auto fourth = t.Start({"/Root/s"}, {1, 2}, 7, ERetryPolicy::LongRetries);
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+        t.Reply(3, NKikimrScheme::StatusNotAvailable);
+        t.Advance(11000);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
 
         t.Reply(0, NKikimrScheme::StatusSuccess, "recreated", {1, 3}, 7);
         t.Reply(1, NKikimrScheme::StatusSuccess, "rotated", {1, 2}, 8);
@@ -245,35 +264,33 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
 
         t.Reply(2, NKikimrScheme::StatusSuccess, "matching", {1, 2}, 7);
         t.Advance(1);
-        for (const auto& result : {first, second, third}) {
+        for (const auto& result : {first, second, third, fourth}) {
             UNIT_ASSERT(result.HasValue());
             UNIT_ASSERT_VALUES_EQUAL(result.GetValue().SecretValues, (std::vector<TString>{"matching"}));
         }
-        t.Reply(3, NKikimrScheme::StatusSuccess, "duplicate", {1, 2}, 7);
+        t.Reply(4, NKikimrScheme::StatusSuccess, "duplicate", {1, 2}, 7);
         t.Advance(6000);
         auto cached = t.Start({"/Root/s"}, {1, 2}, 7);
         UNIT_ASSERT(cached.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(cached.GetValue().SecretValues, (std::vector<TString>{"matching"}));
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
     }
 
     Y_UNIT_TEST(LateRetrySuccessRespectsWaiterDeadlines) {
         TRetryTest t;
         auto oldest = t.Start({"/Root/s"});
-        t.Advance(5500); // The first send timed out and its retry is in flight.
+        t.Reply(0, NKikimrScheme::StatusNotAvailable);
+        t.Advance(5500);
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
 
         auto later = t.Start({"/Root/s"});
-        t.Reply(0, NKikimrScheme::StatusNotAvailable); // This stale error must not start the new waiter's budget.
-        t.Advance(3000);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
-        t.Reply(1, NKikimrScheme::StatusNotAvailable);
-        t.Advance(8000); // 11s since joining, but only 8s since the current send failed.
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 3);
+        t.Advance(5000);
         UNIT_ASSERT(oldest.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT(!later.HasValue());
 
-        t.Reply(2, NKikimrScheme::StatusSuccess, "late");
+        t.Reply(1, NKikimrScheme::StatusSuccess, "late");
         t.Advance(1);
         UNIT_ASSERT(later.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(later.GetValue().SecretValues, (std::vector<TString>{"late"}));
@@ -292,14 +309,14 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         auto later = t.Start({"/Root/s"});
         auto longPolicy = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::LongRetries);
         auto otherVersion = t.Start({"/Root/s"}, {1, 2}, 1);
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 4);
-        t.Reply(2, NKikimrScheme::StatusNotAvailable);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
         t.Reply(3, NKikimrScheme::StatusNotAvailable);
-        t.Advance(10500); // The later waiter has spent over 10s in the queue without a retryable failure.
+        t.Reply(4, NKikimrScheme::StatusNotAvailable);
+        t.Advance(8500); // Only the oldest waiter's deadline has passed.
         UNIT_ASSERT(!oldest.HasValue() && !later.HasValue());
 
         auto publisher = t.Start({"/Root/s"}, {1, 2}, 0, ERetryPolicy::NoRetries);
-        t.Reply(4, NKikimrScheme::StatusSuccess, "cached");
+        t.Reply(5, NKikimrScheme::StatusSuccess, "cached");
         t.Advance(1);
         UNIT_ASSERT(oldest.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
@@ -333,17 +350,38 @@ Y_UNIT_TEST_SUITE(SchemeShardSharedRetries) {
         UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5); // two independent short retries
         t.Advance(4150);
         auto late = t.Start({"/Root/s"});
-        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 6);
         t.Advance(6000);
         UNIT_ASSERT(oldest.HasValue() && newerRevision.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(newerRevision.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT(!late.HasValue() && !longPolicy.HasValue());
-        t.Advance(4500); // Over 10s since joining, but under 10s since the shared retry timed out.
-        UNIT_ASSERT(!late.HasValue());
-        t.Advance(1000);
+        t.Advance(4500);
         UNIT_ASSERT(late.HasValue() && !longPolicy.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(late.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(JoinExpiresLostFirstReadBeforeItsWakeup) {
+        TRetryTest t;
+        auto oldest = t.Start({"/Root/s"});
+        TBlockEvents<TDescribeSchemaSecretsService::TEvSchemeShardWakeup> wakeups(t.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == t.Service; });
+        t.Advance(11000);
+        UNIT_ASSERT(!oldest.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 1);
+        auto next = t.Start({"/Root/s"});
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
+        UNIT_ASSERT(oldest.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(oldest.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+
+        wakeups.Stop().Unblock();
+        t.Reply(0, NKikimrScheme::StatusSuccess, "old");
+        t.Advance(1);
+        UNIT_ASSERT(!next.HasValue());
+        t.Advance(10500);
+        UNIT_ASSERT(next.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(next.GetValue().Status, Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(t.Reads.size(), 2);
     }
 }
 

@@ -123,13 +123,13 @@ namespace NKikimr {
                 }
             }
 
-            // check if the blob was completely written according to returned Ingress information
-            const bool fullByIngress = HasIngress &&
-                checker.GetBlobState(TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type),
-                TBlobStorageGroupInfo::TSubgroupVDisks(&info->GetTopology())) == TBlobStorageGroupInfo::EBS_FULL;
+            bool fullByIngress = false;
+            if (HasIngress) {
+                TSubgroupPartLayout ingressLayout = TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type);
+                TBlobStorageGroupInfo::TSubgroupVDisks noFailedDisks(&info->GetTopology());
+                fullByIngress = checker.GetBlobState(ingressLayout, noFailedDisks) == TBlobStorageGroupInfo::EBS_FULL;
+            }
 
-            // in case we have an ingress and we don't have all the replicas, we can update the state accoring to ingress
-            // by finding out if the blob was seen on all disks
             if (state == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY && !fullByIngress) {
                 state = TBlobStorageGroupInfo::EBS_RECOVERABLE_DOUBTED;
             }

@@ -34,6 +34,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeTable,
         DescribeTopic,
         CheckKnown,
+        ConfirmListed, // a topic describe failed with SCHEME_ERROR: is it still listed?
     };
 
     struct TRequest {
@@ -43,6 +44,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         size_t ObjectIdx = 0;
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
+        TString Error; // ConfirmListed: the failed describe
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -65,6 +67,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         case EKind::CheckKnown:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath,
                 NYdb::NScheme::TDescribePathSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::ConfirmListed:
+            Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(TString(ExtractParent(req.SrcPath)),
+                NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::List:
             Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath,
@@ -225,6 +231,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::ConfirmListed) {
+            return ConfirmListed(*req, result);
+        }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
                 return;
@@ -325,7 +334,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         const auto& result = ev->Get()->Result;
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-            return Vanished(*req);
+            // Gone, or not describable by this account: the listing tells the two apart.
+            auto confirm = std::move(*req);
+            confirm.Kind = EKind::ConfirmListed;
+            confirm.Error = StatusString(result);
+            return SendRequest(std::move(confirm));
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -335,17 +348,22 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& description = result.GetTopicDescription();
-        // The path may hold a replacement created after the listing: judge the topic this describe is about.
-        if (const auto& created = description.GetCreationTimestamp(); created.TxId) {
-            auto& topic = Result->Objects[req->ObjectIdx];
-            if (const auto identity = ToString(created.TxId); identity != topic.Identity) {
-                YDB_LOG_INFO("Topic replaced after listing",
-                    {"path", req->SrcPath},
-                    {"listed", topic.Identity},
-                    {"described", identity});
-                topic.Identity = identity;
-                topic.Finished = created.PlanStep != 0;
+        // The listing and the describe disagree on which topic is at the path: either may be the stale one.
+        if (const auto& created = description.GetCreationTimestamp();
+            created.TxId && ToString(created.TxId) != Result->Objects[req->ObjectIdx].Identity)
+        {
+            YDB_LOG_INFO("Topic identity differs between listing and describe",
+                {"path", req->SrcPath},
+                {"listed", Result->Objects[req->ObjectIdx].Identity},
+                {"described", created.TxId});
+            if (req->Backoff.HasMore()) {
+                const ui64 id = NextId++;
+                Schedule(req->Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Waiting.emplace(id, std::move(*req));
+                return;
             }
+            // Left out of this round; the round is not a full walk, so the next poll walks again.
+            return Vanished(*req);
         }
         if (auto error = CheckTopic(Request.RowConsistency, description)) {
             YDB_LOG_INFO("Topic not replicated",
@@ -355,7 +373,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
                 // PQ carries splits and partition changes of a followed topic itself, when it can replay them.
                 const auto& flags = AppData()->FeatureFlags;
-                if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
+                const bool merged = AnyOf(description.GetPartitions(), [](const auto& partition) {
+                    return partition.GetParentPartitionIds().size() > 1;
+                });
+                if (merged) {
+                    // PQ replays splits only: a merged partition is never created at the destination.
+                    topic.Issue = "Topic replication does not follow partition merges";
+                } else if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
                     topic.Issue = error;
                 }
                 return MaybeDone();
@@ -389,6 +413,35 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         seen.Identity = ToString(entry.CreatedAt.TxId);
         seen.Finished = entry.CreatedAt.PlanStep != 0;
         return seen;
+    }
+
+    void ConfirmListed(TRequest& req, const NYdb::NScheme::TListDirectoryResult& result) {
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot list " << ExtractParent(req.SrcPath) << ": " << StatusString(result));
+        }
+        const auto name = ExtractBase(req.SrcPath);
+        const bool listed = AnyOf(result.GetChildren(), [&](const auto& child) {
+            return TStringBuf(child.Name) == name;
+        });
+        if (!listed) {
+            return Vanished(req);
+        }
+        // Still listed: this account cannot describe it.
+        auto& topic = Result->Objects[req.ObjectIdx];
+        YDB_LOG_WARN("Topic cannot be described",
+            {"path", req.SrcPath},
+            {"error", req.Error});
+        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+            topic.Issue = TStringBuilder() << "Cannot describe topic: " << req.Error;
+            return MaybeDone();
+        }
+        Ineligible.insert(req.ObjectIdx);
+        SeenObjects.erase(req.SrcPath);
+        Result->NotReplicated.push_back(req.SrcPath);
+        MaybeDone();
     }
 
     void Vanished(const TRequest& req) {

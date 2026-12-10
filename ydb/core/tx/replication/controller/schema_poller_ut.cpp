@@ -75,6 +75,7 @@ struct TProxyState {
     THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
+    THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
     THashMap<TString, ui32> Calls; // "<op>:<path>"
     THashMap<TString, TInstant> CallTimes; // "<op>:<path>", the last call
     TVector<TDuration> ClientTimeouts;
@@ -166,6 +167,11 @@ class TMockProxy: public TActor<TMockProxy> {
                 NYdb::NScheme::TSchemeEntry(), std::vector<NYdb::NScheme::TSchemeEntry>());
         }
         auto children = State->Dirs.at(path);
+        if (State->Calls[key] > 1) {
+            EraseIf(children, [&](const auto& child) {
+                return State->ListedOnce.contains(TString(path) + "/" + TString(child.Name));
+            });
+        }
         Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS),
             Entry(path, EType::Directory), std::move(children));
     }
@@ -977,6 +983,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             f.State->Paths["/Root"] = EType::Directory;
             f.State->Versions["/Root"] = 42;
             f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+            f.State->ListedOnce.insert("/Root/app/topic"); // dropped right after the walk listed it
 
             auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
             UNIT_ASSERT_C(result->Success, result->Error);
@@ -1065,18 +1072,76 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
 
-    // The listing still shows the known topic, the describe a split replacement: the split is not the known one's.
-    Y_UNIT_TEST(DescribeOfReplacementIsNotBlamedOnKnownTopic) {
+    // Listing and describe disagree on the topic at a path: neither side is trusted and the next poll walks again.
+    void CheckIdentityMismatch(const TString& listed, const TString& described) {
         TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
         f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, FromString<ui64>(listed))};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), FromString<ui64>(described));
+
+        auto request = f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}});
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_C(result->Objects.empty(), "neither topic is decided on this round");
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 1);
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
+    // A replacement created after the listing: its split is not the known topic's.
+    Y_UNIT_TEST(DescribeOfReplacementIsNotBlamedOnKnownTopic) {
+        CheckIdentityMismatch("20", "40");
+    }
+
+    // The scheme cache still describes the old topic after a re-create: the new one is not matched to the old target.
+    Y_UNIT_TEST(StaleDescribeIsNotTakenForTheListedTopic) {
+        CheckIdentityMismatch("40", "20");
+    }
+
+    Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
-        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), 40);
+        auto merged = TopicProto(3);
+        for (ui32 i : {0, 1}) {
+            merged.mutable_partitions(i)->set_active(false);
+            merged.mutable_partitions(i)->add_child_partition_ids(2);
+        }
+        merged.mutable_partitions(2)->add_parent_partition_ids(0);
+        merged.mutable_partitions(2)->add_parent_partition_ids(1);
+        f.State->Topics["/Root/app/topic"] = merged;
 
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_C(result->Objects.empty(), "the split must not reach the known topic as an issue");
-        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
-        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
+
+        f.State->Topics["/Root/app/topic"] = SplitTopicProto();
+        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Issue, "");
+    }
+
+    // Listed but not describable: a known topic gets the error, a new one is not replicated; neither forces a walk.
+    Y_UNIT_TEST(InaccessibleTopicIsSurfaced) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20), Entry("fresh", EType::Topic, 10, 30)};
+        for (const auto* path : {"topic:/Root/app/known", "topic:/Root/app/fresh"}) {
+            f.State->Errors[path] = {NYdb::EStatus::SCHEME_ERROR};
+        }
+
+        auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
+        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/fresh"));
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
     }
 
     Y_UNIT_TEST(PathScopedRoundIsRefused) {

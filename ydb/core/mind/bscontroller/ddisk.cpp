@@ -31,11 +31,11 @@ namespace NKikimr::NBsController {
 
             THashMap<TNodeId, std::set<std::tuple<ui32, TDDiskId>>> PersistentBuffersPerNode;
             const bool SpreadPersistentBuffersAcrossPDisks;
-            THashMap<TPDiskId, ui32> PersistentBufferPDiskClaims;
 
             struct TNodeClaim {
                 struct TPDiskClaim {
                     ui32 Count;
+                    ui32 PersistentBufferClaims = 0;
                     THashMap<TDDiskId, ui32> DDisks;
                 };
                 ui32 Count;
@@ -236,8 +236,19 @@ namespace NKikimr::NBsController {
                         // Prefer a slot that is not used for data by this group. In
                         // BALANCED mode, spread new PBs across physical disks in
                         // this request, then use the existing per-slot reference order.
-                        const bool spreadAcrossPDisks = SpreadPersistentBuffersAcrossPDisks
-                            && NodeClaims.at(nodeId).PDisks.size() > 1;
+                        auto& pdisks = NodeClaims.at(nodeId).PDisks;
+                        const bool spreadAcrossPDisks = SpreadPersistentBuffersAcrossPDisks && pdisks.size() > 1;
+                        // Even with excluded slots, the minimum over all PDisks is a lower bound.
+                        ui32 minClaims = 0;
+                        if (spreadAcrossPDisks) {
+                            minClaims = Max<ui32>();
+                            for (const auto& [_, pdisk] : pdisks) {
+                                minClaims = Min(minClaims, pdisk.PersistentBufferClaims);
+                                if (!minClaims) {
+                                    break;
+                                }
+                            }
+                        }
                         auto candidatePbIt = it->second.end();
                         ui32 bestClaims = Max<ui32>();
                         for (auto pbIt = it->second.begin(); pbIt != it->second.end(); ++pbIt) {
@@ -245,17 +256,13 @@ namespace NKikimr::NBsController {
                             if (ddisks.contains(candidate)) {
                                 continue;
                             }
-                            ui32 claims = 0;
-                            if (spreadAcrossPDisks) {
-                                const auto claim = PersistentBufferPDiskClaims.find(candidate.ComprisingPDiskId());
-                                if (claim != PersistentBufferPDiskClaims.end()) {
-                                    claims = claim->second;
-                                }
-                            }
+                            const ui32 claims = spreadAcrossPDisks
+                                ? pdisks.at(candidate.ComprisingPDiskId()).PersistentBufferClaims
+                                : 0;
                             if (claims < bestClaims) {
                                 candidatePbIt = pbIt;
                                 bestClaims = claims;
-                                if (!claims) {
+                                if (claims == minClaims) {
                                     break;
                                 }
                             }
@@ -269,7 +276,7 @@ namespace NKikimr::NBsController {
                         cnt++;
                         it->second.insert(std::move(nh));
                         if (spreadAcrossPDisks) {
-                            ++PersistentBufferPDiskClaims[ddiskId.ComprisingPDiskId()];
+                            ++pdisks.at(ddiskId.ComprisingPDiskId()).PersistentBufferClaims;
                             chargedBuffers.insert(ddiskId);
                         }
                         return std::make_optional(ddiskId);
@@ -299,11 +306,9 @@ namespace NKikimr::NBsController {
 
             void ReleasePersistentBuffer(TDDiskId ddiskId, THashSet<TDDiskId>& chargedBuffers) {
                 if (chargedBuffers.erase(ddiskId)) {
-                    const auto it = PersistentBufferPDiskClaims.find(ddiskId.ComprisingPDiskId());
-                    Y_ABORT_UNLESS(it != PersistentBufferPDiskClaims.end() && it->second);
-                    if (--it->second == 0) {
-                        PersistentBufferPDiskClaims.erase(it);
-                    }
+                    auto& pdisk = NodeClaims.at(ddiskId.NodeId).PDisks.at(ddiskId.ComprisingPDiskId());
+                    Y_ABORT_UNLESS(pdisk.PersistentBufferClaims);
+                    --pdisk.PersistentBufferClaims;
                 }
             }
 

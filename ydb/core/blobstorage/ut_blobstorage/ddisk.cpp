@@ -101,6 +101,19 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
         }
 
+        std::map<ui32, std::map<ui32, ui32>> CountDDiskSlotsPerPDisk() {
+            std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
+            const auto baseConfig = Env.FetchBaseConfig();
+            for (const auto& group : baseConfig.GetGroup()) {
+                if (group.GetDDisk()) {
+                    for (const auto& slot : group.GetVSlotId()) {
+                        ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
+                    }
+                }
+            }
+            return slotsPerPDisk;
+        }
+
         auto AllocateDDiskBlockGroup(ui32 count = 8) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
             auto& r = ev->Record;
@@ -802,15 +815,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
             true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
 
-        std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
-        const auto baseConfig = f.Env.FetchBaseConfig();
-        for (const auto& group : baseConfig.GetGroup()) {
-            if (group.GetDDisk()) {
-                for (const auto& slot : group.GetVSlotId()) {
-                    ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
-                }
-            }
-        }
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
 
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
         auto& r = ev->Record;
@@ -854,15 +859,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // then release those references before sending the batch.
         const auto original = f.DefineDirectBlockGroup(1, 0, 0, 5);
         UNIT_ASSERT_VALUES_EQUAL(original.PersistentBufferDDiskIdSize(), 5);
-        std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
-        const auto baseConfig = f.Env.FetchBaseConfig();
-        for (const auto& group : baseConfig.GetGroup()) {
-            if (group.GetDDisk()) {
-                for (const auto& slot : group.GetVSlotId()) {
-                    ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
-                }
-            }
-        }
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
         const auto& initialBuffers = original.GetPersistentBufferDDiskId();
         const auto removed = std::ranges::find_if(initialBuffers, [&](const auto& pb) {
             const auto& disks = slotsPerPDisk.at(pb.GetNodeId());

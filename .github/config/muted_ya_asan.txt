@@ -38,6 +38,7 @@ ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fu
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId.test_compact_json_row_id_across_rolls[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/olap test_tiering.py.TestTieringPrefixActualization.test_prefix_actualization_survives_restart[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]

@@ -1,4 +1,5 @@
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/subsystem.h>
+#include <ydb/core/subsystems/inmemory_metrics_monitoring/counter_sampler.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/viewer.h>
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
 #include <ydb/library/actors/metrics/inmemory_backend.h>
@@ -115,6 +116,53 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 4096, .MaxLines = 2});
         const auto json = Json(backend.CaptureSnapshot(123), backend);
         UNIT_ASSERT(json["lines"].GetArray().empty());
+    }
+
+    Y_UNIT_TEST(SamplerKeepsLeafAndGroupLabelsAcrossTicks) {
+        TTestActorRuntimeBase runtime;
+        runtime.SetScheduledEventFilter([](auto&&, auto&&, auto&&, auto&&) { return false; });
+        runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem(MakeInMemoryMetricsRegistry({.Pools = {
+                {.Name = "dynamic_counters", .Prefixes = {"dynamic_counters."}, .MemoryBytes = 1 << 20},
+            }}));
+        };
+        runtime.Initialize();
+        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        auto group = counters->GetSubgroup("service", "storage");
+        auto gauge = group->GetNamedCounter("sensor", "depth");
+        gauge->Set(-42);
+        auto sampler = runtime.Register(CreateCounterSampler(counters));
+        auto edge = runtime.AllocateEdgeActor();
+        auto* registry = GetInMemoryMetrics(*runtime.GetActorSystem(0));
+        auto capture = [&] {
+            UNIT_ASSERT(registry->RequestSnapshot(edge));
+            auto ev = runtime.GrabEdgeEventRethrow<TEvInMemoryMetricsSnapshot>(edge, TDuration::Seconds(5));
+            return ev->Get()->Snapshot;
+        };
+        capture(); // Dispatch bootstrap and the pending line registration.
+        runtime.Send(sampler, edge, new TEvents::TEvWakeup(1));
+        capture();
+        gauge->Set(13);
+        runtime.Send(sampler, edge, new TEvents::TEvWakeup());
+        auto snapshot = capture();
+        snapshot.Read([](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+            const auto& line = view.GetLine(0);
+            UNIT_ASSERT_VALUES_EQUAL(line.PoolName, "dynamic_counters");
+            const auto& field = line.Meta.Frontend->Fields[0];
+            UNIT_ASSERT_VALUES_EQUAL(field.Name, "dynamic_counters.depth");
+            UNIT_ASSERT_VALUES_EQUAL(field.Labels.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(field.Labels[0].Name, "service");
+            UNIT_ASSERT_VALUES_EQUAL(field.Labels[0].Value, "storage");
+            UNIT_ASSERT_VALUES_EQUAL(field.Labels[1].Name, "sensor");
+            UNIT_ASSERT_VALUES_EQUAL(field.Labels[1].Value, "depth");
+            TVector<i64> values;
+            line.Meta.Frontend->ReadNumericRange(line, TInstant::Zero(), TInstant::Max(), &values,
+                [](void* out, TInstant, std::span<const TLineNumericValue> point) {
+                    static_cast<TVector<i64>*>(out)->push_back(std::get<i64>(point[0]));
+                });
+            UNIT_ASSERT_VALUES_EQUAL(values, (TVector<i64>{-42, 13}));
+        });
     }
 
     Y_UNIT_TEST(SubsystemStartsAndStopsWithRuntime) {

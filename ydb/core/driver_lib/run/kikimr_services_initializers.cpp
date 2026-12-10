@@ -1,5 +1,6 @@
 #include <ydb/core/subsystems/actor_system_monitoring/subsystem.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/subsystem.h>
+#include <ydb/core/subsystems/inmemory_metrics_monitoring/counter_sampler.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart/resources.h>
 #include <library/cpp/monlib/service/pages/resource_mon_page.h>
 #include "auto_config_initializer.h"
@@ -669,7 +670,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     NActors::TInMemoryMetricsConfig metricConfig{
         .MemoryBytes = systemConfig.GetDefaultMetricPoolBytes(),
         .MaxLines = 4096,
-        .AllowedMetricPrefixes = {"ddisk.", "harmonizer.", "actor_system.", "inmemory_metrics."},
+        .AllowedMetricPrefixes = {"ddisk.", "harmonizer.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
     };
     for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
         auto& pool = metricConfig.Pools.emplace_back();
@@ -682,7 +683,26 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
         }
     }
+    const auto counterPrefix = NInMemoryMetricsMonitoring::DynamicCountersPrefix;
+    bool counterPoolConfigured = false;
+    for (auto& pool : metricConfig.Pools) {
+        if (pool.Name == "dynamic_counters") {
+            if (!IsIn(pool.Prefixes, counterPrefix)) {
+                pool.Prefixes.emplace_back(counterPrefix);
+            }
+        }
+        counterPoolConfigured |= IsIn(pool.Prefixes, counterPrefix);
+    }
+    if (!counterPoolConfigured) {
+        metricConfig.Pools.push_back({
+            .Name = "dynamic_counters", .Prefixes = {TString(counterPrefix)}, .MemoryBytes = 32ull << 20,
+        });
+    }
     setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry(std::move(metricConfig)));
+
+    NInMemoryMetricsMonitoring::TConfig metricsViewer;
+    metricsViewer.Counters = counters;
+    metricsViewer.ExecutorPool = appData->BatchPoolId;
 
     if (auto* mon = appData->Mon) {
         auto monitoring = NActorSystemMonitoring::MakeConfig(
@@ -696,14 +716,12 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         NMetricChart::RegisterResources(mon);
         mon->Register(new NMonitoring::TResourceMonPage("static/inmemory-metrics/overview.js",
             "inmemory-metrics/overview.js", NMonitoring::TResourceMonPage::JAVASCRIPT));
-        NInMemoryMetricsMonitoring::TConfig metricsViewer;
-        metricsViewer.ExecutorPool = appData->BatchPoolId;
         metricsViewer.RegisterPage = [mon](NActors::TActorSystem& system, const NActors::TActorId& actor) {
             auto* actors = mon->RegisterIndexPage("actors", "Actors");
             mon->RegisterActorPage(actors, "metrics", "In-memory metrics", false, &system, actor, /*useAuth=*/true);
         };
-        setup->RegisterSubSystem(NInMemoryMetricsMonitoring::MakeInMemoryMetricsMonitoring(std::move(metricsViewer)));
     }
+    setup->RegisterSubSystem(NInMemoryMetricsMonitoring::MakeInMemoryMetricsMonitoring(std::move(metricsViewer)));
 
     setup->NodeId = NodeId;
     setup->CpuManager = CreateCpuManagerConfig(systemConfig, appData);

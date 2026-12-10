@@ -129,6 +129,16 @@ public:
                 Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
                 YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
                     {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
+                // This target may have been the last one a PAUSE or resume waited for.
+                const auto desired = Replication->GetDesiredState();
+                if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
+                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                    db.Table<Schema::Replications>().Key(rid).Update(
+                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                }
                 return true;
             }
 

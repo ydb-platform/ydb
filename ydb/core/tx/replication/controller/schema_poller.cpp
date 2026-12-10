@@ -58,15 +58,19 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         case EKind::DescribeDatabase:
         case EKind::DescribeRoot:
         case EKind::CheckKnown:
-            Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath, {}), 0, id);
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath,
+                NYdb::NScheme::TDescribePathSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::List:
-            Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath, {}), 0, id);
+            Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath,
+                NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::DescribeTable:
-            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath, {}), 0, id);
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
+                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         }
+        // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.
         Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(id << 1));
         Inflight.emplace(id, std::move(req));
     }

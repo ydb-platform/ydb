@@ -102,6 +102,8 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).issues_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(0).issues(0).message(), "occupied");
         UNIT_ASSERT_EQUAL(sync.objects(1).state(), TObject::STATE_DROPPING);
+        UNIT_ASSERT_EQUAL(sync.objects(0).kind(), TObject::KIND_TABLE);
+        UNIT_ASSERT_EQUAL(sync.objects(1).kind(), TObject::KIND_TABLE);
         UNIT_ASSERT_VALUES_EQUAL(sync.objects(1).issues_size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated(0), "/src/a/by_vector");

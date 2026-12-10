@@ -3,6 +3,7 @@
 #include "target_topic.h"
 #include "target_transfer.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #include <util/string/split.h>
@@ -472,9 +473,21 @@ class TController::TTxInit: public TTxBase {
             if (!IsSchemaSync(replication->GetConfig())) {
                 continue;
             }
+            // One pass: a catalog object owns its table target and the index targets under that table.
+            THashSet<ui64> tables;
+            THashSet<TString> tablePaths;
             for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
-                for (const auto tid : Self->CollectSchemaObjectTargets(*replication, object)) {
-                    replication->MarkLateTarget(tid);
+                if (const auto* table = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr) {
+                    tables.insert(table->GetId());
+                    tablePaths.insert(CanonizePath(table->GetSrcPath()));
+                }
+            }
+            for (const auto* target : replication->GetTargets()) {
+                const bool owned = target->GetKind() == TReplication::ETargetKind::IndexTable
+                    ? tablePaths.contains(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))))
+                    : tables.contains(target->GetId());
+                if (owned) {
+                    replication->MarkLateTarget(target->GetId());
                 }
             }
         }

@@ -1201,9 +1201,11 @@ private:
     bool ShouldUseGenericQuery(const TKiDataQueryBlocks& queryBlocks) {
         // The legacy script gateway serializes data-query blocks. Recompile the original SQL
         // through Query Service so the publication command reaches its executor.
-        const auto& physical = SessionCtx->Query().PreparingQuery->GetPhysicalQuery();
-        if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
-            return true;
+        if (const auto& preparingQuery = SessionCtx->Query().PreparingQuery) {
+            const auto& physical = preparingQuery->GetPhysicalQuery();
+            if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
+                return true;
+            }
         }
         const auto& queryBlock = queryBlocks.Arg(0);
 

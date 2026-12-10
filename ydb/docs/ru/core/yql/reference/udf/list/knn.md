@@ -466,7 +466,7 @@ LIMIT $K;
 
 {% if backend_name == "YDB" %}
 
-## Примеры расчёта векторов {#applyremoteembedder-examples}
+## Примеры вызова удаленного эмбеддера {#applyremoteembedder-examples}
 
 ### Вектор для поисковой фразы
 

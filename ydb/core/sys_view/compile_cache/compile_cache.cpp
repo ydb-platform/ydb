@@ -183,6 +183,11 @@ public:
         }
     }
 
+    void Bootstrap(const TActorContext& ctx) {
+        ScanDeadline = ctx.Monotonic() + Timeout;
+        TBase::Bootstrap(ctx);
+    }
+
     STFUNC(StateScan) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, Handle);
@@ -190,7 +195,7 @@ public:
             hFunc(NActors::TEvInterconnect::TEvNodeConnected, Connected);
             hFunc(NActors::TEvInterconnect::TEvNodeDisconnected, Disconnected);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleAbortExecution);
-            cFunc(TEvents::TEvWakeup::EventType, HandleTimeout);
+            cFunc(TEvents::TEvWakeup::EventType, HandleScanTimeout);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(NKqp::TEvKqp::TEvListQueryCacheQueriesResponse, Handle);
             hFunc(NKqp::TEvKqp::TEvListProxyNodesResponse, Handle);
@@ -202,6 +207,20 @@ public:
     }
 
 private:
+    void HandleScanTimeout() {
+        if (WaitingForAckSince && *WaitingForAckSince < ScanDeadline) {
+            // No timer is needed while the reader is paused. The next positive ACK rearms it.
+            RearmTimeoutOnAck = true;
+            return;
+        }
+        const auto now = TActivationContext::Monotonic();
+        if (now < ScanDeadline) {
+            Schedule(ScanDeadline - now, new TEvents::TEvWakeup());
+        } else {
+            HandleTimeout();
+        }
+    }
+
     void OnEmptyScan() override {
         ProceedToScan();
     }
@@ -309,18 +328,17 @@ private:
     }
 
     void MaybeSendPartialScanWarning() {
-        if (PartialWarningSent || NodesFailed == 0 || !HadNodesToScan) {
+        if (PartialWarningSent || NodesFailed == 0) {
             return;
         }
         PartialWarningSent = true;
 
-        const ui32 nodesTotal = NodesTotal > 0 ? NodesTotal : (NodesSucceeded + NodesFailed);
         YDB_LOG_WARN("TCompileCacheQueriesScan::FinishScan: compile cache scan skipped on some nodes",
             {"nodesFailed", NodesFailed},
-            {"nodesTotal", nodesTotal});
+            {"nodesTotal", NodesTotal});
 
         NYql::TIssue summary(TStringBuilder()
-            << "compile cache scan: skipped " << NodesFailed << " of " << nodesTotal << " nodes");
+            << "compile cache scan: skipped " << NodesFailed << " of " << NodesTotal << " nodes");
         for (const auto& issue : PartialIssues) {
             summary.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
         }
@@ -331,7 +349,7 @@ private:
     }
 
     void FinishScanOrReplyEmpty() {
-        if (HadNodesToScan && NodesSucceeded == 0 && NodesFailed > 0) {
+        if (NodesSucceeded == 0 && NodesFailed > 0) {
             ReplyErrorAndDie(
                 Ydb::StatusIds::UNAVAILABLE,
                 "Failed to read compile cache from all nodes");
@@ -371,7 +389,6 @@ private:
     void AddNodeIfInRange(ui32 nodeId) {
         if (IsNodeInRange(nodeId)) {
             PendingNodes.push_back(nodeId);
-            HadNodesToScan = true;
         }
     }
 
@@ -437,6 +454,11 @@ private:
             for (ui32 nodeId : proxies) {
                 AddNodeIfInRange(nodeId);
             }
+            if (PendingNodes.empty()) {
+                // Pruning every node still requires checking the local database type.
+                SetEmptyScan();
+                PendingNodes.push_back(SelfId().NodeId());
+            }
             NodesTotal = PendingNodes.size();
         }
         PendingNodesInitialized = true;
@@ -445,6 +467,14 @@ private:
 
     void Handle(NKqp::TEvKqpCompute::TEvScanDataAck::TPtr& ev) {
         FreeSpace = ev->Get()->FreeSpace;
+        if (FreeSpace && WaitingForAckSince) {
+            const auto now = TActivationContext::Monotonic();
+            ScanDeadline += now - *WaitingForAckSince;
+            WaitingForAckSince.reset();
+            if (std::exchange(RearmTimeoutOnAck, false)) {
+                Schedule(ScanDeadline - now, new TEvents::TEvWakeup());
+            }
+        }
         StartScan();
     }
 
@@ -575,6 +605,8 @@ private:
         FreeSpace = 0;
         if (batch->Finished) {
             MaybeSendPartialScanWarning();
+        } else {
+            WaitingForAckSince = TActivationContext::Monotonic();
         }
         SendBatch(std::move(batch));
     }
@@ -610,7 +642,9 @@ private:
 
     static constexpr TDuration NodeRequestTimeout = TDuration::Seconds(10);
 
-    bool HadNodesToScan = false;
+    TMonotonic ScanDeadline;
+    std::optional<TMonotonic> WaitingForAckSince;
+    bool RearmTimeoutOnAck = false;
     ui32 NodesTotal = 0;
     ui32 NodesSucceeded = 0;
     ui32 NodesFailed = 0;

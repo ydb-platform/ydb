@@ -385,10 +385,11 @@ def test_backup_credentials_audit(ydb_cluster):
     request = SetBackupCredentialsRequest(
         pile_name='archive', access_key='audit-test-access', secret_key='audit-test-secret')
     capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, components=['grpc-proxy'])
-    with closing(BridgeClient(node.host, node.grpc_port)) as client, capture:
+    with closing(BridgeClient(node.host, node.grpc_port)) as client:
         client.set_auth_token(TOKEN)
         client.set_database(DATABASE)
-        response = client.invoke(request, 'SetBackupCredentials')
+        with capture:
+            response = client.invoke(request, 'SetBackupCredentials')
     # This cluster has no bridge configuration.
     assert response.operation.status == StatusIds.PRECONDITION_FAILED
     records = (json.loads(line) for line in capture.captured.splitlines())

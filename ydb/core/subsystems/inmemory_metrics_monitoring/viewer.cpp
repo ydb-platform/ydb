@@ -269,7 +269,7 @@ TString RenderPage() {
 </fieldset></div></details></div>
 <div id='imm-notes' role='status'></div>
 <p id='imm-count' class='imm-muted'></p>
-<div class='imm-scroll' id='imm-legend-panel'><table><thead><tr><th><input id='imm-all' type='checkbox' checked aria-label='Show all series'></th><th><button class='imm-sort' data-sort='name' type='button'>Series</button></th><th><button class='imm-sort' data-sort='last' type='button'>Last</button></th><th><button class='imm-sort' data-sort='min' type='button'>Min</button></th><th><button class='imm-sort' data-sort='max' type='button'>Max</button></th><th><button class='imm-sort' data-sort='avg' type='button'>Avg</button></th><th>Samples / state</th></tr></thead><tbody id='imm-legend'></tbody></table></div>
+<div class='imm-scroll' id='imm-legend-panel'><table><thead><tr><th><input id='imm-all' type='checkbox' checked aria-label='Show all series'></th><th id='imm-series-heading'><button class='imm-sort' data-sort='name' type='button'>Series</button></th><th><button class='imm-sort' data-sort='last' type='button'>Last</button></th><th><button class='imm-sort' data-sort='min' type='button'>Min</button></th><th><button class='imm-sort' data-sort='max' type='button'>Max</button></th><th><button class='imm-sort' data-sort='avg' type='button'>Avg</button></th><th>Samples / state</th></tr></thead><tbody id='imm-legend'></tbody></table></div>
 
 </div>
 <script type='module'>
@@ -398,10 +398,19 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '
   const list=visible().filter(s=>settingsFor(s.queryId).legend).map(s=>({...s,stat:stats(s)}));
   $('legend-panel').hidden=!list.length;$('toggle-legend').setAttribute('aria-pressed',String(list.length>0));
   list.sort((a,b)=>{if(sort==='name')return direction*a.display.localeCompare(b.display);const x=numeric(a.stat[sort]),y=numeric(b.stat[sort]);return x===null?y===null?0:1:y===null?-1:direction*(x-y);});
+  const labelNames=[...new Set(list.flatMap(s=>s.labelValues.map(label=>label.name)))].sort();
+  const heading=$('series-heading');
+  for(const column of heading.parentElement.querySelectorAll('.imm-label-heading'))column.remove();
+  heading.after(...labelNames.map(name=>text('th',name,'imm-label-heading')));
   $('legend').replaceChildren();$('count').textContent=list.length+' / '+series.length+' series'+(limited?' (matching series limited)':'');
   list.forEach((s,index)=>{const r=document.createElement('tr');if(hidden.has(s.key))r.className='imm-legend-hidden';const c=document.createElement('td'),check=document.createElement('input');check.type='checkbox';check.checked=!hidden.has(s.key);check.setAttribute('aria-label','Show '+(s.display));
    check.addEventListener('click',e=>{const anchor=list.findIndex(line=>line.key===lastToggle);if(e.shiftKey&&anchor!==-1){for(let i=Math.min(index,anchor);i<=Math.max(index,anchor);i++)check.checked?hidden.delete(list[i].key):hidden.add(list[i].key);}else check.checked?hidden.delete(s.key):hidden.add(s.key);lastToggle=s.key;draw();});c.append(check);r.append(c);
-   const name=text('td',s.display,'imm-legend-name'),dot=text('span','','imm-dot');dot.style.background=s.color;name.prepend(dot);r.append(name);
+   const seriesName=(s.format??settingsFor(s.queryId).format)?s.display:s.queryLabel+' · '+s.metric;
+   const name=text('td',seriesName,'imm-legend-name'),dot=text('span','','imm-dot');dot.style.background=s.color;name.prepend(dot);r.append(name);
+   for(const labelName of labelNames){
+    const values=s.labelValues.filter(label=>label.name===labelName).map(label=>label.value);
+    r.append(text('td',values.length?values.join(', '):'—'));
+   }
    for(const f of ['last','min','max','avg'])r.append(text('td',formatMetricValue(s.stat[f],settingsFor(s.queryId))));
    r.append(text('td',s.stat.count+' / '+(!s.readable?'Unsupported':s.closed?'Closed':s.points.length?'Active':'No retained samples')+(s.truncated?' / truncated':'')));$('legend').append(r);
   });$('all').checked=list.length>0&&list.every(s=>!hidden.has(s.key));$('all').indeterminate=list.some(s=>hidden.has(s.key))&&list.some(s=>!hidden.has(s.key));

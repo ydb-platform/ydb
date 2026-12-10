@@ -46,3 +46,5 @@ def do(args):
         cmd.Update.Route.SetInParent()
     response = common.invoke_bsc_request(request)
     common.print_request_result(args, request, response)
+    if not common.is_successful_bsc_response(response):
+        raise SystemExit(1)

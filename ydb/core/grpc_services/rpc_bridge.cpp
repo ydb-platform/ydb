@@ -584,10 +584,12 @@ public:
     using TBase::TBase;
 
     bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) {
+        const auto& request = *GetProtoRequest();
+        Request_->AddAuditLogPart("pile_name", request.pile_name());
         if (!CheckAdministrator(status, issues)) {
             return false;
         }
-        if (GetProtoRequest()->access_key().empty() || GetProtoRequest()->secret_key().empty()) {
+        if (request.access_key().empty() || request.secret_key().empty()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             issues.AddIssue("Both S3 credential fields are required");
             return false;

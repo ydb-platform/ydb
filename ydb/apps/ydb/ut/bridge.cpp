@@ -1163,10 +1163,19 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 3);
     }
     Y_UNIT_TEST_F(BackupCredentialsAreReadFromStdin, TBridgeCliFixture) {
-        const TList<TString> args{"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge",
-            "set-backup-credentials", "archive", "--from-stdin"};
+        TList<TString> args{"-e", GetEndpoint(), "-d", GetDatabase(), "admin", "cluster", "bridge",
+            "set-s3-keys", "--pile", "archive", "--from-stdin"};
         const THashMap<TString, TString> env{{"YDB_TOKEN", "bridge-admin-token"}};
-        const auto output = RunCliWithInput(args, R"({"access_key":"test-access","secret_key":"test-secret"})", env);
+        const TString keys = R"({"access_key":"test-access","secret_key":"test-secret"})";
+        TString error;
+        ExpectFail();
+        UNIT_ASSERT(RunCliWithInput(args, keys, env, {}, &error).empty());
+        UNIT_ASSERT_STRING_CONTAINS(error, "global -y (--assume-yes)");
+        UNIT_ASSERT(!error.Contains("test-access") && !error.Contains("test-secret"));
+        UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().BackupCredentialsCalls.load(), 0);
+
+        args.push_front("-y");
+        const auto output = RunCliWithInput(args, keys, env);
         UNIT_ASSERT_VALUES_EQUAL(output, "Backup pile credentials updated.\n");
         for (const char* invalid : {"test-secret", R"({"access_key":"test-access"})",
                 R"({"access_key":"test-access","secret_key":""})"}) {

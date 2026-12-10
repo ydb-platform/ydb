@@ -54,7 +54,7 @@ TCommandBridge::TCommandBridge(bool allowEmptyDatabase)
     AddCommand(std::make_unique<TCommandBridgeTakedown>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeJoinPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeConvert>(allowEmptyDatabase));
-    AddCommand(std::make_unique<TCommandBridgeSetBackupCredentials>(allowEmptyDatabase));
+    AddCommand(std::make_unique<TCommandBridgeSetS3Keys>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeProvisionPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeDestroyPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeRollback>(allowEmptyDatabase));
@@ -428,23 +428,31 @@ int TCommandBridgeConvert::Run(TConfig& config) {
     return EXIT_SUCCESS;
 }
 
-TCommandBridgeSetBackupCredentials::TCommandBridgeSetBackupCredentials(bool allowEmptyDatabase)
-    : TYdbCommand("set-backup-credentials", {}, "Install or rotate the S3 credentials for a backup pile. "
+TCommandBridgeSetS3Keys::TCommandBridgeSetS3Keys(bool allowEmptyDatabase)
+    : TYdbCommand("set-s3-keys", {}, "Install or rotate the S3 credentials for a backup pile. "
         "After acceptance, follow member revisions with admin cluster bridge list groups --pile <pile> --detailed.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {}
 
-void TCommandBridgeSetBackupCredentials::Config(TConfig& config) {
+void TCommandBridgeSetS3Keys::Config(TConfig& config) {
     TYdbCommand::Config(config);
     config.AllowEmptyDatabase = AllowEmptyDatabase;
-    config.SetFreeArgsNum(1);
-    SetFreeArgTitle(0, "<pile>", "Name of the backup pile.");
+    config.SetFreeArgsNum(0);
+    config.Opts->AddLongOption("pile", "Name of the backup pile.")
+        .Required().RequiredArgument("PILE_NAME").StoreResult(&Pile);
     config.Opts->AddLongOption("from-stdin", "Read a JSON object with access_key and secret_key from standard input. "
-        "Use the global -y option to confirm the operation non-interactively.")
+        "Requires the global -y (--assume-yes) option.")
         .Required().NoArgument();
 }
 
-int TCommandBridgeSetBackupCredentials::Run(TConfig& config) {
+bool TCommandBridgeSetS3Keys::Prompt(TConfig& config) {
+    if (!config.AssumeYes) {
+        ythrow TMisuseException() << "--from-stdin requires the global -y (--assume-yes) option.";
+    }
+    return true;
+}
+
+int TCommandBridgeSetS3Keys::Run(TConfig& config) {
     if (IsStdinInteractive()) {
         ythrow TMisuseException() << "Redirect a credential file or pipe to --from-stdin.";
     }
@@ -457,7 +465,7 @@ int TCommandBridgeSetBackupCredentials::Run(TConfig& config) {
 
     auto driver = CreateDriver(config);
     NBridge::TBridgeClient client(driver);
-    const auto result = client.SetBackupCredentials(config.ParseResult->GetFreeArgs()[0],
+    const auto result = client.SetBackupCredentials(Pile,
         keys["access_key"].GetString(), keys["secret_key"].GetString()).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
     Cout << "Backup pile credentials updated." << Endl;

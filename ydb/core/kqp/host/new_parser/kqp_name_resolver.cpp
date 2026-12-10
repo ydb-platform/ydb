@@ -10,6 +10,8 @@
 #include <util/stream/str.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
+#include <util/string/cast.h>
+#include <yql/essentials/public/issue/yql_warning.h>
 
 #include <type_traits>
 
@@ -61,9 +63,14 @@ public:
                 if (!declarationsAllowed) { Unsupported(statement.Range, "DECLARE outside the script heading"); }
                 if (name == "$_") { Error(statement.Range, "Cannot use anonymous name in DECLARE statement"); }
                 if (DeclaredTypes.contains(name)) {
-                    // The legacy frontend retains the first declaration and
-                    // applies the configured duplicate-declaration warning policy.
-                    Unsupported(statement.Range, "duplicate declaration warning policy");
+                    const auto action = WarningPolicy.GetAction(NYql::TIssuesIds::YQL_DUPLICATE_DECLARE);
+                    NYql::TIssue issue(NYql::TPosition(statement.Range.Column + 1, statement.Range.Line, Script.File),
+                        "Duplicate declaration of '" + name + "' will be ignored");
+                    issue.SetCode(NYql::TIssuesIds::YQL_DUPLICATE_DECLARE,
+                        action == NYql::EWarningAction::ERROR ? NYql::TSeverityIds::S_ERROR : NYql::TSeverityIds::S_WARNING);
+                    if (action == NYql::EWarningAction::ERROR) { throw TResolutionError{issue}; }
+                    if (action != NYql::EWarningAction::DISABLE) { Result.Warnings.AddIssue(issue); }
+                    continue;
                 }
                 DeclaredTypes[name] = &declaration->Type;
                 Result.DeclarationNames[declaration] = name;
@@ -79,7 +86,9 @@ public:
                 auto& returning = Result.ReturningColumns[write];
                 for (const auto& column : write->Returning) { returning.push_back(Name(column)); }
                 if (write->ReturningAll) {
-                    for (const auto& column : Result.Tables.at(write->Target.get())->Columns) { returning.push_back(column.Name); }
+                    for (const auto& column : Result.Tables.at(write->Target.get())->Columns) {
+                        if (!column.System) { returning.push_back(column.Name); }
+                    }
                 }
                 if (write->Where) { Expression(*write->Where, scope, {}, {}); }
                 for (const auto& assignment : write->Assignments) {
@@ -319,6 +328,52 @@ private:
             Result.ProviderPragmas.emplace(&pragma, std::move(decoded));
             return;
         }
+        if (!pragma.Namespace) {
+            auto name = to_lower(Name(pragma.Name));
+            static const THashMap<TString, TString> flags = {
+                {"orderedcolumns", "OrderedColumns"}, {"disableorderedcolumns", "DisableOrderedColumns"},
+                {"useblocks", "UseBlocks"}, {"disableuseblocks", "DisableUseBlocks"}};
+            if (const auto* flag = flags.FindPtr(name)) {
+                if (pragma.ValueForm != EPragmaValueForm::None) { Error(pragma.Name.Range, "Expected no pragma arguments"); }
+                Result.ProviderPragmas.emplace(&pragma, TProviderPragma{"config", "flags", {*flag}, false});
+                return;
+            }
+            if (name == "warning") {
+                if (pragma.Values.size() != 2) { Error(pragma.Name.Range, "Warning pragma requires action and issue code"); }
+                TVector<TString> values;
+                for (const auto& argument : pragma.Values) {
+                    const auto* literal = std::get_if<TLiteral>(&argument.Value);
+                    if (!literal || literal->Kind != ELiteralKind::String) { Error(argument.Range, "Expected literal warning policy"); }
+                    values.push_back(Decode(literal->Spelling, argument.Range));
+                }
+                NYql::TWarningRule rule;
+                TString error;
+                if (NYql::TWarningRule::ParseFrom(values[1], values[0], rule, error) != NYql::TWarningRule::EParseResult::PARSE_OK) {
+                    Error(pragma.Name.Range, error);
+                }
+                WarningPolicy.AddRule(rule);
+                Result.ProviderPragmas.emplace(&pragma, TProviderPragma{"config", "flags", {"Warning", values[1], values[0]}, false});
+                return;
+            }
+            static const THashSet<TString> switches = {"ansiinforemptyornullableitemscollections", "ansilike",
+                "optimizesimpleilike", "unicodeliterals", "flexibletypes"};
+            bool enabled = true;
+            if (name.StartsWith("disable")) { enabled = false; name = name.substr(7); }
+            if (switches.contains(name)) {
+                if (pragma.ValueForm != EPragmaValueForm::None) { Error(pragma.Name.Range, "Expected no pragma arguments"); }
+                Result.ExpressionPragmas.emplace(&pragma, std::make_pair(name, enabled));
+                return;
+            }
+            if (name == "classicdivision" || name == "checkedops") {
+                const auto* literal = pragma.Values.size() == 1 ? std::get_if<TLiteral>(&pragma.Values[0].Value) : nullptr;
+                if (!literal || literal->Kind != ELiteralKind::String
+                    || !TryFromString(Decode(literal->Spelling, pragma.Values[0].Range), enabled)) {
+                    Error(pragma.Name.Range, "Expected one boolean string pragma argument");
+                }
+                Result.ExpressionPragmas.emplace(&pragma, std::make_pair(name, enabled));
+                return;
+            }
+        }
         if (!pragma.Namespace && AsciiEqualsIgnoreCase(Name(pragma.Name), "YqlSelect")) {
             const auto* value = pragma.Values.size() == 1 ? std::get_if<TLiteral>(&pragma.Values[0].Value) : nullptr;
             if (!value || value->Kind != ELiteralKind::String) {
@@ -458,7 +513,7 @@ private:
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, TName>) {
                 if (value.Module) {
-                    Unsupported(expression.Range, "module-valued expressions");
+                    return; // A callable value is resolved by the UDF registry.
                 }
                 Result.ColumnReferences[&expression] = FindColumn(scope, Name(value.Name), {}, expression.Range);
             } else if constexpr (std::is_same_v<T, TMember>) {
@@ -467,7 +522,7 @@ private:
                     Result.ColumnReferences[&expression] = FindColumn(scope, Name(value.Member), *object, expression.Range);
                 } else {
                     visit(value.Object);
-                    Unsupported(expression.Range, "typed struct member resolution");
+                    // Scalar struct access is validated by shared type annotation.
                 }
             } else if constexpr (std::is_same_v<T, TCall>) {
                 if (const auto* name = std::get_if<TName>(&value.Callable->Value); name && !name->Module) {
@@ -475,10 +530,14 @@ private:
                         "dicttype", "tupletype", "structtype", "varianttype", "callabletype", "resourcetype",
                         "taggedtype", "streamtype", "flowtype", "voidtype", "nulltype", "emptylisttype", "emptydicttype"};
                     if (typeConstructors.contains(to_lower(Name(name->Name)))) {
-                        // These arguments belong to the type namespace. Until
-                        // type-valued expressions are lowered, use the legacy
-                        // frontend instead of reporting their names as columns.
-                        Unsupported(expression.Range, "type-valued expressions");
+                        for (const auto& argument : value.Arguments) {
+                            if (const auto* type = std::get_if<TName>(&argument.Expression->Value); type && !type->Module) {
+                                Result.TypeReferences.insert(argument.Expression.get());
+                            } else {
+                                visit(argument.Expression);
+                            }
+                        }
+                        return;
                     }
                 }
                 // Function names are not column references. Function overload
@@ -543,6 +602,10 @@ private:
                 visit(value.Value); visit(value.Collection);
             } else if constexpr (std::is_same_v<T, TPatternMatch>) {
                 visit(value.Value); visit(value.Pattern); visit(value.Escape);
+            } else if constexpr (std::is_same_v<T, TJson>) {
+                visit(value.Input);
+                for (const auto& variable : value.Variables) { visit(variable.Expression); }
+                for (const auto& handler : value.Handlers) { visit(handler.Value); }
             } else if constexpr (std::is_same_v<T, TStar>) {
                 Unsupported(expression.Range, "stars outside projections");
             } else if constexpr (std::is_same_v<T, TLiteral>) {
@@ -582,7 +645,8 @@ private:
                     if (!seen.insert(name).second) { Error(key.Range, "Duplicate USING column '" + name + "'"); }
                     const auto l = FindColumn(localLeft, name, {}, key.Range);
                     const auto r = FindColumn(localRight, name, {}, key.Range);
-                    const auto output = AddColumn({name, &source, {}, {}, nullptr, {}});
+                    const auto output = AddColumn({name, &source, {}, {}, nullptr, {},
+                        Result.Columns[l].System && Result.Columns[r].System});
                     Result.JoinUsing[&source].push_back({l, r, output});
                 }
             }
@@ -670,8 +734,14 @@ private:
                     Error(table->Name.Range, TStringBuilder() << "Table '" << cluster << "." << path << "' does not exist");
                 }
                 Result.Tables[&source] = metadata;
+                // Views have catalog identity but their output schema belongs to
+                // expansion of the stored query, not Metadata.Columns. Until
+                // that execution path is native, preserve provider expansion.
+                if (metadata->Kind == ETableKind::View) {
+                    Unsupported(source.Range, "SQL view expansion");
+                }
                 for (const auto& column : metadata->Columns) {
-                    inputs.push_back(AddColumn({column.Name, &source, metadata, column.Id, nullptr, {}}));
+                    inputs.push_back(AddColumn({column.Name, &source, metadata, column.Id, nullptr, {}, column.System}));
                 }
             }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
@@ -729,18 +799,20 @@ private:
         if (!qualifier.empty()) {
             scope.Relations.insert(qualifier);
         }
-        if (!source.ColumnAliases.empty() && source.ColumnAliases.size() != inputs.size()) {
+        const size_t visibleColumns = std::count_if(inputs.begin(), inputs.end(), [&](auto id) { return !Result.Columns[id].System; });
+        if (!source.ColumnAliases.empty() && source.ColumnAliases.size() != visibleColumns) {
             Error(source.Range, "Column alias count does not match source column count");
         }
+        size_t aliasIndex = 0;
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto id = inputs[i];
             const auto& input = Result.Columns[id];
-            const TString name = source.ColumnAliases.empty() ? input.Name : Name(source.ColumnAliases[i]);
+            const TString name = source.ColumnAliases.empty() || input.System ? input.Name : Name(source.ColumnAliases[aliasIndex++]);
             // Each derived/CTE use gets fresh visible IDs. Keep Input provenance so
             // types and later RBO bindings can follow the rename without conflating
             // independent references to the same producer.
             if (input.Source != &source || !source.ColumnAliases.empty()) {
-                id = AddColumn({name, &source, {}, {}, nullptr, id});
+                id = AddColumn({name, &source, {}, {}, nullptr, id, input.System});
             }
             scope.Columns.push_back({id, qualifier});
         }
@@ -859,12 +931,14 @@ private:
                 auto& expansion = Result.Stars[&expression];
                 THashMap<TString, TVector<TColumnId>> byName;
                 for (const auto& column : scope.Columns) {
+                    if (Result.Columns[column.Id].System) { continue; }
                     if ((qualifier.empty() && column.Unqualified) || (!qualifier.empty() && qualifier == column.Qualifier)) {
                         byName[Result.Columns[column.Id].Name].push_back(column.Id);
                     }
                 }
                 THashSet<TString> emitted;
                 for (const auto& column : scope.Columns) {
+                    if (Result.Columns[column.Id].System) { continue; }
                     if (qualifier.empty() ? !column.Unqualified : qualifier != column.Qualifier) { continue; }
                     const auto& name = Result.Columns[column.Id].Name;
                     if (!emitted.insert(name).second) { continue; }
@@ -937,6 +1011,7 @@ private:
 
     const TScriptAST& Script;
     TNameResolutionSettings Settings;
+    NYql::TWarningPolicy WarningPolicy;
     const TTableLookup& Lookup;
     TResolvedNames Result;
     THashMap<TString, const TParameter*> NamedValues;

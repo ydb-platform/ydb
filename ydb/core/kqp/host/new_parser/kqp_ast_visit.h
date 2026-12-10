@@ -24,6 +24,10 @@ void VisitScalar(const TExpression& expression, const TVisitor& visitor) {
                     for (const auto& key : window->OrderBy) { visit(key.Expression); }
                 }
             }
+        } else if constexpr (std::is_same_v<T, TJson>) {
+            visit(value.Input);
+            for (const auto& variable : value.Variables) { visit(variable.Expression); }
+            for (const auto& handler : value.Handlers) { visit(handler.Value); }
         } else if constexpr (std::is_same_v<T, TUnary>) { visit(value.Operand);
         } else if constexpr (std::is_same_v<T, TBinary>) { visit(value.Left); visit(value.Right);
         } else if constexpr (std::is_same_v<T, TMember>) { visit(value.Object);

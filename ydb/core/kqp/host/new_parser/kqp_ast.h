@@ -259,10 +259,28 @@ struct TPatternMatch {
     bool Negated = false;
 };
 
+enum class EJsonKind { Value, Exists, Query };
+struct TJsonHandler {
+    bool OnEmpty = false;
+    TString Action; // ERROR, NULL, DEFAULT, EMPTYARRAY, EMPTYOBJECT.
+    TExpressionPtr Value;
+};
+
+struct TJson {
+    EJsonKind Kind;
+    TExpressionPtr Input;
+    TString Path; // Quoted SQL string, decoded during lowering.
+    TVector<TNamedExpression> Variables;
+    std::optional<TTypeSyntax> Returning;
+    TString Wrapper; // Empty, WITHOUT, WITH, or CONDITIONAL.
+    TString ExistsHandler; // Empty, TRUE, FALSE, UNKNOWN, or ERROR.
+    TVector<TJsonHandler> Handlers;
+};
+
 struct TExpression {
     TSourceRange Range;
     std::variant<TLiteral, TName, TParameter, TStar, TUnary, TBinary, TCall, TMember, TIndex,
-        TTuple, TList, TCase, TCast, TSubquery, TExists, TBetween, TIn, TPatternMatch, TLambda> Value;
+        TTuple, TList, TCase, TCast, TSubquery, TExists, TBetween, TIn, TPatternMatch, TLambda, TJson> Value;
 };
 
 struct TTable {

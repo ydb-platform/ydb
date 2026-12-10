@@ -172,13 +172,13 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         TKikimrRunner kikimr(Settings(Native, 4, logs));
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const auto start = logs.Snapshot().size();
-        // Shared scalar calls request fallback during annotation, after the
+        // Shared volatile calls request fallback during annotation, after the
         // native configuration pass has already applied all provider pragmas.
         const auto result = session.ExecuteQuery(
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'without_common_type_fixup'); "
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'with_common_type_fixup'); "
             "PRAGMA ydb.OptDisableTopSort = 'true'; "
-            "$x = Abs(-1); SELECT $x;", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            "$x = RandomNumber(1); SELECT 1;", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1]]");
         if (Native) {

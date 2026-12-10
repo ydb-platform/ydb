@@ -6412,32 +6412,6 @@
       }
     ]
   },
-  "TestTable_a0084877b9": {
-    "schema": "schemas/TestTable_a0084877b9.sql",
-    "queries": [
-      {
-        "query": "queries/effects/KqpRboGeneratedEffects_RandomGeneratedConsistentWithIndex_NewRbo_001.sql",
-        "sources": [
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
-        ]
-      },
-      {
-        "query": "queries/effects/KqpRboGeneratedEffects_RandomGeneratedConsistentWithIndex_NewRbo_002.sql",
-        "sources": [
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
-        ]
-      },
-      {
-        "query": "queries/effects/KqpRboGeneratedEffects_UniqueIndexOnGeneratedColumnRejectsCollisionsAtomically_NewRbo_006.sql",
-        "sources": [
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
-          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
-        ]
-      }
-    ]
-  },
   "TestTable_a58581cee3": {
     "schema": "schemas/TestTable_a58581cee3.sql",
     "queries": [

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kqp_ast.h"
+#include <util/generic/hash_set.h>
 
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <util/generic/hash.h>
@@ -22,7 +23,10 @@ struct TColumnMetadata {
     TString Type;
     bool NotNull = false;
     bool HasDefault = false;
+    bool System = false; // Explicitly addressable, excluded from implicit columns.
 };
+
+enum class ETableKind { Row, Column, External, View, SysView };
 
 struct TWriteIndexMetadata {
     TVector<TString> KeyColumns;
@@ -44,6 +48,9 @@ struct TTableMetadata {
     bool HasComplexWriteIndexes = false;
     bool HasDefaults = false;
     bool HasGeneratedColumns = false;
+    ETableKind Kind = ETableKind::Row;
+    TString SysView;
+    bool Temporary = false;
 };
 
 using TTableMetadataPtr = std::shared_ptr<const TTableMetadata>;
@@ -75,6 +82,7 @@ struct TResolvedColumn {
     std::optional<ui32> MetadataColumnId;
     const TExpression* Expression = nullptr;
     std::optional<TColumnId> Input; // Projection or derived-table column.
+    bool System = false;
 };
 
 // Provider configuration is applied before metadata loading and scalar typing.
@@ -102,6 +110,9 @@ struct TResolvedNames {
     THashMap<const TWriteStatement*, TVector<TString>> WriteColumns;
     THashMap<const TWriteStatement*, TVector<TString>> ReturningColumns;
     TProviderPragmas ProviderPragmas;
+    THashMap<const TPragmaStatement*, std::pair<TString, bool>> ExpressionPragmas;
+    THashSet<const TExpression*> TypeReferences;
+    NYql::TIssues Warnings;
     TVector<TResolvedColumn> Columns;
     THashMap<const TSource*, TTableMetadataPtr> Tables;
     THashMap<const TSource*, TVector<TResolvedUsingColumn>> JoinUsing;

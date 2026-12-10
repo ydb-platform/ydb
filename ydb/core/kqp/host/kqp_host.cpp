@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_native_query.h>
 #include <ydb/library/yql/providers/ydb_external/common/provider_names.h>
 #include "kqp_host_impl.h"
+#include "kqp_native_metadata.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include "new_parser/kqp_new_parser.h"
@@ -2461,6 +2462,7 @@ private:
                 || settingName == "DisableOrderedColumns"
                 || settingName == "Warning"
                 || settingName == "UseBlocks"
+                || settingName == "DisableUseBlocks"
                 || settingName == "BlockEngine"
                 || settingName == "DecimalCommonTypeConversionMode"
                 || settingName == "FilterPushdownOverJoinOptionalSide"
@@ -2698,15 +2700,11 @@ private:
                     ythrow TNewYqlParserFallback() << "Forced fallback to legacy optimizer";
                 }
                 for (const auto& [cluster, path] : references.Tables) {
-                    const auto* description = SessionCtx->Tables().GetTables().FindPtr(std::make_pair(cluster, path));
-                    if (description && description->Metadata) { continue; }
                     if (cluster != Cluster) {
                         ythrow TNewYqlParserFallback() << "Cross-cluster catalog lookup";
                     }
                     auto& table = SessionCtx->Tables().GetOrAddTable(cluster, SessionCtx->GetDatabase(), path);
-                    if (table.Metadata) {
-                        ythrow TNewYqlParserFallback() << "Catalog path was rewritten: " << path;
-                    }
+                    if (table.Metadata) { continue; }
                     table.RequireStats();
                     pending = true;
                 }
@@ -2722,77 +2720,29 @@ private:
                 if (const auto* snapshot = snapshots.FindPtr(key)) {
                     return *snapshot;
                 }
-                const auto* description = SessionCtx->Tables().GetTables().FindPtr(key);
-                // A missing catalog entry can mean a rewritten path, a view
-                // or a different provider, not necessarily a missing table.
-                if (!description || !description->Metadata) {
-                    if (cluster != Cluster) {
-                        ythrow TNewYqlParserFallback() << "Cross-cluster catalog lookup";
-                    }
-                    auto& table = SessionCtx->Tables().GetOrAddTable(cluster, SessionCtx->GetDatabase(), path);
-                    if (table.Metadata) {
-                        ythrow TNewYqlParserFallback() << "Catalog path was rewritten: " << path;
-                    }
-                    table.RequireStats();
+                if (cluster != Cluster) {
+                    ythrow TNewYqlParserFallback() << "Cross-cluster catalog lookup";
+                }
+                // The provider owns session-local temporary-table aliases. A
+                // raw lookup by SQL path would miss their physical descriptor.
+                auto& description = SessionCtx->Tables().GetOrAddTable(cluster, SessionCtx->GetDatabase(), path);
+                if (!description.Metadata) {
+                    description.RequireStats();
                     throw TNativeMetadataPending{};
                 }
-                const auto& metadata = *description->Metadata;
+                const auto& metadata = *description.Metadata;
                 if (!metadata.DoesExist) {
                     return {};
-                }
-                if (metadata.Temporary || metadata.Kind == EKikimrTableKind::External
-                    || metadata.Kind == EKikimrTableKind::View || metadata.Kind == EKikimrTableKind::SysView
-                    || SessionCtx->Config().SystemColumnsEnabled()) {
-                    ythrow TNewYqlParserFallback() << "Unsupported catalog schema in new name resolution: " << path;
                 }
                 if (metadata.Kind == EKikimrTableKind::Datashard && SessionCtx->Config().GetEnableFallbackOnRowTables()) {
                     ythrow TNewYqlParserFallback() << "Configured row-table optimizer fallback";
                 }
-                auto snapshot = std::make_shared<NNewYql::TTableMetadata>();
-                snapshot->Cluster = metadata.Cluster;
-                snapshot->Path = metadata.Name;
-                snapshot->OwnerId = metadata.PathId.OwnerId();
-                snapshot->TableId = metadata.PathId.TableId();
-                snapshot->SchemaVersion = metadata.SchemaVersion;
-                snapshot->KeyColumns = metadata.KeyColumnNames;
-                for (const auto& index : metadata.Indexes) {
-                    if (!index.ItUsedForWrite()) { continue; }
-                    snapshot->HasWriteIndexes = true;
-                    snapshot->WriteIndexes.push_back({index.KeyColumns, index.DataColumns,
-                        index.Type == TIndexDescription::EType::GlobalSync});
-                    snapshot->NeedsWritePrecompute |= TIndexDescription::NeedsWritePrecompute(index.Type);
-                    snapshot->HasComplexWriteIndexes |= index.Type != TIndexDescription::EType::GlobalSync
-                        && index.Type != TIndexDescription::EType::GlobalAsync;
-                }
-                const auto addColumn = [&](const TKikimrColumnMetadata& column) {
-                    if (column.IsBuildInProgress || column.SetNotNullInProgress) {
-                        ythrow TNewYqlParserFallback() << "Column schema change in progress: " << path;
-                    }
-                    const auto* type = description->GetColumnType(column.Name);
-                    if (!type) {
-                        ythrow TNewYqlParserFallback() << "Column type is not available: " << path << "." << column.Name;
-                    }
-                    const bool hasDefault = column.DefaultKind != NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_UNSPECIFIED
-                        || bool(column.DefaultExpression);
-                    snapshot->Columns.push_back({column.Name, column.Id, FormatType(type), column.NotNull, hasDefault});
-                    snapshot->HasDefaults |= hasDefault;
-                    snapshot->HasGeneratedColumns |= bool(column.DefaultExpression);
-                };
-                // Catalog order determines native star expansion and result columns.
-                if (metadata.ColumnOrder.empty()) {
-                    for (const auto& [name, column] : metadata.Columns) {
-                        Y_UNUSED(name);
-                        addColumn(column);
-                    }
-                } else {
-                    for (const auto& name : metadata.ColumnOrder) {
-                        addColumn(metadata.Columns.at(name));
-                    }
-                }
+                auto snapshot = MakeNativeTableMetadata(description, SessionCtx->Config().SystemColumnsEnabled());
                 snapshots.emplace(key, snapshot);
                 return snapshot;
             };
             auto resolved = NNewYql::ResolveNames(*NewParserAst, NewParserSettings, lookup);
+            if (resolved.Names) { ctx.IssueManager.AddIssues(resolved.Names->Warnings); }
             namesTrace.SetSuccess(resolved.IsOk());
             if (!resolved.IsOk()) {
                 ctx.IssueManager.AddIssues(resolved.Issues);
@@ -2843,10 +2793,16 @@ private:
             }
             const auto& description = SessionCtx->Tables().ExistingTable(snapshot.Cluster, snapshot.Path);
             const auto& metadata = *description.Metadata;
-            if (metadata.PathId.OwnerId() != snapshot.OwnerId || metadata.PathId.TableId() != snapshot.TableId
-                || metadata.SchemaVersion != snapshot.SchemaVersion
-                || (metadata.Kind != EKikimrTableKind::Datashard && metadata.Kind != EKikimrTableKind::Olap)) {
+            if (!IsSameNativeTableMetadata(snapshot, metadata)) {
                 ythrow TNewYqlParserFallback() << "Table metadata changed before RBO lowering";
+            }
+            // Metadata resolution is independent of provider execution. Never
+            // encode an external object or SQL view as an ordinary row-table read.
+            if (snapshot.Kind == NNewYql::ETableKind::External) {
+                ythrow TNewYqlParserFallback() << "Native external-table source lowering";
+            }
+            if (snapshot.Kind == NNewYql::ETableKind::View) {
+                ythrow TNewYqlParserFallback() << "Native SQL view expansion";
             }
             // The cluster is fixed and every lookup revalidates the snapshot.
             // Reuse the descriptor across reads and effects in this compilation.
@@ -2854,7 +2810,7 @@ private:
             auto table = Build<TKqpTable>(ctx, TPositionHandle())
                 .Path().Build(snapshot.Path)
                 .PathId().Build(TStringBuilder() << snapshot.OwnerId << ':' << snapshot.TableId)
-                .SysView().Build("").Version().Build(ToString(snapshot.SchemaVersion)).Done().Ptr();
+                .SysView().Build(snapshot.SysView).Version().Build(ToString(snapshot.SchemaVersion)).Done().Ptr();
             // The metadata checks above validate this table. Annotate its atom
             // children before marking the parent typed: later annotation skips
             // typed parents, while constraint inference still visits children.

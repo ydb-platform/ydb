@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <library/cpp/time_provider/monotonic.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
+#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_constraint.h>
@@ -114,10 +115,9 @@ public:
                 if (const auto* query = Names.NamedQueries.FindPtr(&binding->Name)) {
                     Query(**query);
                 } else if (!std::holds_alternative<TLambda>(binding->Value->Value)) {
-                    // Inlining a value into separate scalar annotation jobs
-                    // loses single evaluation (e.g. $x = RandomUuid(1)). Keep
-                    // literals/parameters and pure syntax substitutions native;
-                    // calls need a shared value binding, not polymorphic cloning.
+                    // Resolve closed scalar definitions once. Volatile values
+                    // still require materialization across relational roots;
+                    // deterministic definitions can reuse their typed body.
                     bool needsSharedValue = false;
                     VisitScalar(*binding->Value, [&](const TExpression& expression) {
                         needsSharedValue |= std::holds_alternative<TCall>(expression.Value)
@@ -126,9 +126,30 @@ public:
                             || std::holds_alternative<TExists>(expression.Value);
                         return !needsSharedValue;
                     });
-                    if (needsSharedValue) { Unsupported(binding->Range, "shared scalar value bindings"); }
+                    if (needsSharedValue) {
+                        bool relational = false;
+                        VisitScalar(*binding->Value, [&](const TExpression& expression) {
+                            relational |= std::holds_alternative<TSubquery>(expression.Value)
+                                || std::holds_alternative<TExists>(expression.Value);
+                            return !relational;
+                        });
+                        if (relational) { Unsupported(binding->Range, "shared relational value bindings"); }
+                        Expression(*binding->Value, {});
+                        const auto& annotated = Result.Expressions.at(binding->Value.get());
+                        const auto& body = annotated.Lambda->TailPtr();
+                        const auto unsafe = FindNode(body, [](const TExprNode::TPtr& node) {
+                            return node->IsWorld() || !node->IsCseeSafe()
+                                || NNodes::TCoNonDeterministicBase::Match(node.Get())
+                                || node->IsCallable({"Udf", "ScriptUdf", "SqlCall", "KqlSequencer"});
+                        });
+                        if (unsafe || !annotated.Inputs.empty()) { Unsupported(binding->Range, "shared scalar value bindings"); }
+                        // Retain the typed definition, including settings at its
+                        // declaration, for every subsequent scalar use.
+                        ScalarDefinitions.emplace(binding->Value.get(), body);
+                    }
                 }
             } else if (const auto* declaration = std::get_if<TDeclareStatement>(&statement.Value)) {
+                if (!Names.DeclarationNames.contains(declaration)) { continue; }
                 auto type = LowerType(declaration->Type, Script, Ctx, Settings.Expressions);
                 if (!type) { throw TAnnotationError{}; }
                 Annotate(type, statement.Range);
@@ -137,6 +158,17 @@ public:
                 Write(*write);
             } else {
                 const auto& pragma = std::get<TPragmaStatement>(statement.Value);
+                if (const auto* setting = Names.ExpressionPragmas.FindPtr(&pragma)) {
+                    const auto& [name, enabled] = *setting;
+                    if (name == "ansiinforemptyornullableitemscollections") { Settings.Expressions.AnsiIn = enabled; }
+                    else if (name == "ansilike") { Settings.Expressions.AnsiLike = enabled; }
+                    else if (name == "optimizesimpleilike") { Settings.Expressions.OptimizeSimpleIlike = enabled; }
+                    else if (name == "unicodeliterals") { Settings.Expressions.UnicodeLiterals = enabled; }
+                    else if (name == "flexibletypes") { Settings.Expressions.FlexibleTypes = enabled; }
+                    else if (name == "classicdivision") { Settings.Expressions.ClassicDivision = enabled; }
+                    else if (name == "checkedops") { Settings.Expressions.CheckedOps = enabled; }
+                    continue;
+                }
                 // The caller applies provider settings before annotation.
                 if (Names.ProviderPragmas.contains(&pragma)) {
                     continue;
@@ -339,6 +371,7 @@ private:
         const auto pos = Pos(expression.Range);
         TExpressionBindings bindings;
         bindings.Names = &Names;
+        bindings.Expressions = ScalarDefinitions;
         TAnnotatedExpression annotated;
         const auto bindColumn = [&](TColumnId id) -> TNode {
             if (const auto* bound = bindings.Columns.FindPtr(id)) { return *bound; }
@@ -475,6 +508,7 @@ private:
             Y_UNUSED(type);
             GroupBindings.Parameters[name] = Ctx.NewAtom(Pos(expression.Range), name);
         }
+        GroupBindings.Expressions = ScalarDefinitions;
         auto lowered = LowerExpression(expression, Script, GroupBindings, Ctx, Settings.Expressions);
         if (!lowered) { throw TAnnotationError{}; }
         GroupExpressions.emplace(&expression, lowered);
@@ -515,19 +549,26 @@ private:
         return CompareExprTrees(x, y);
     }
 
+    const TQuery* ScalarQuery(const TExpression& expression) const {
+        if (const auto* subquery = std::get_if<TSubquery>(&expression.Value)) { return subquery->Query.get(); }
+        if (const auto* binding = Names.BindingReferences.FindPtr(&expression)) {
+            if (const auto* query = Names.NamedQueries.FindPtr(*binding)) { return *query; }
+        }
+        return nullptr;
+    }
+
     // Subquery results are local scalar inputs, not part of the lexical scope
     // captured by sibling subqueries. Keep them separate from the shared map.
     void PrepareSubqueries(const TExpression& expression, const TColumnTypes& scope, TColumnTypes& subqueryTypes) {
         VisitScalar(expression, [&](const TExpression& node) {
             if (const auto* id = Result.Values.FindPtr(&node); id && (scope.contains(*id) || subqueryTypes.contains(*id))) { return false; }
-            const TQuery* query = nullptr;
+            const TQuery* query = ScalarQuery(node);
             EAstSubquery kind = EAstSubquery::Scalar;
             const TExpression* comparison = nullptr;
-            if (const auto* subquery = std::get_if<TSubquery>(&node.Value)) { query = subquery->Query.get(); }
             if (const auto* exists = std::get_if<TExists>(&node.Value)) { query = exists->Query.get(); kind = EAstSubquery::Exists; }
             if (const auto* in = std::get_if<TIn>(&node.Value)) {
-                if (const auto* subquery = std::get_if<TSubquery>(&in->Collection->Value)) {
-                    query = subquery->Query.get(); kind = EAstSubquery::In; comparison = in->Value.get();
+                if (const auto* collection = ScalarQuery(*in->Collection)) {
+                    query = collection; kind = EAstSubquery::In; comparison = in->Value.get();
                 }
             }
             if (!query) { return true; }
@@ -844,6 +885,9 @@ private:
         const auto pos = Pos(range);
         const auto scope = Source(*write.Target);
         const auto& table = *Names.Tables.at(write.Target.get());
+        if (table.Kind == ETableKind::External || table.Kind == ETableKind::SysView || !table.SysView.empty()) {
+            Unsupported(range, "provider-specific write targets");
+        }
         // Generated expressions must be evaluated from the final written row.
         // Until native writes carry that contract, retain the legacy frontend's
         // generated-column validation and recomputation (including indexes).
@@ -851,7 +895,10 @@ private:
             Unsupported(range, "writes with generated columns");
         }
         THashMap<TString, TColumnId> targetColumns;
-        for (const auto& [id, type] : scope) { Y_UNUSED(type); targetColumns[Names.Columns[id].Name] = id; }
+        for (const auto& [id, type] : scope) {
+            Y_UNUSED(type);
+            if (!Names.Columns[id].System) { targetColumns[Names.Columns[id].Name] = id; }
+        }
         THashSet<TString> returned;
         for (const auto& name : Names.ReturningColumns.at(&write)) {
             if (!targetColumns.contains(name)) { Error(range, "Column not found: " + name); }
@@ -947,6 +994,7 @@ private:
             // non-nullable columns must have an explicitly supplied value.
             if (write.Kind == EWriteKind::Insert || write.Kind == EWriteKind::Replace) {
                 for (const auto& column : table.Columns) {
+                    if (column.System) { continue; }
                     if (written.contains(column.Name)) { continue; }
                     if (column.HasDefault) { Unsupported(range, "omitted default expressions in writes"); }
                     const auto* type = scope.at(targetColumns.at(column.Name));
@@ -965,6 +1013,7 @@ private:
                 }
             } else if (write.Kind == EWriteKind::Upsert) {
                 for (const auto& column : table.Columns) {
+                    if (column.System) { continue; }
                     if (!written.contains(column.Name) && column.HasDefault) {
                         Unsupported(range, "omitted default expressions in UPSERT");
                     }
@@ -1222,6 +1271,7 @@ private:
 
     TAnnotationProfile Profile;
     TExpressionBindings GroupBindings;
+    THashMap<const TExpression*, TNode> ScalarDefinitions;
     THashMap<TString, TType> Parameters;
     // Parameter identity must be shared across independently annotated scalars;
     // DQ collects stage parameters by node identity.
@@ -1232,7 +1282,7 @@ private:
     const TResolvedNames& Names;
     TExprContext& Ctx;
     TTypeAnnotationContext& Types;
-    const TAstTypeAnnotationSettings& Settings;
+    TAstTypeAnnotationSettings Settings;
     TAnnotatedAst Result;
     const TQuery* CurrentQuery = nullptr;
     TColumnTypes Outer;

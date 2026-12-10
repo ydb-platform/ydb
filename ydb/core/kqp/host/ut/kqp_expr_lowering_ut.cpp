@@ -63,6 +63,55 @@ void CheckType(const TString& expression, TStringBuf expected) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlExpressionLowering) {
+    Y_UNIT_TEST(ScalarConstructorsAndJsonShapes) {
+        CheckType("Int8('12')", "Int8");
+        CheckType("Int16('-17')", "Int16");
+        CheckType("Int32('123')", "Int32");
+        CheckType("ListFromRange(1, 4)", "List<Int32>");
+        TFixture f;
+        f.Parse(R"(SELECT JSON_VALUE(NULL, '$.x' RETURNING Int64 DEFAULT 7 ON EMPTY ERROR ON ERROR),
+            JSON_EXISTS(NULL, '$.x' UNKNOWN ON ERROR),
+            JSON_QUERY(NULL, '$.x' WITH CONDITIONAL ARRAY WRAPPER),
+            JSON_VALUE(NULL, '$v' PASSING 3 AS v), AsAtom('x'), String::Contains;)" );
+        const auto value = f.Lower(0);
+        UNIT_ASSERT(value->IsCallable("JsonValue"));
+        UNIT_ASSERT_VALUES_EQUAL(value->ChildrenSize(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(value->Child(3)->Content(), "DefaultValue");
+        UNIT_ASSERT_VALUES_EQUAL(value->Child(5)->Content(), "Error");
+        UNIT_ASSERT(value->Head().IsCallable("Nothing"));
+        const auto exists = f.Lower(1);
+        UNIT_ASSERT(exists->IsCallable("JsonExists"));
+        UNIT_ASSERT(exists->Tail().IsCallable("Nothing"));
+        UNIT_ASSERT_VALUES_EQUAL(f.Lower(2)->Child(3)->Content(), "ConditionalWrap");
+        UNIT_ASSERT_VALUES_EQUAL(f.Lower(3)->Child(2)->Head().Head().Content(), "v");
+        UNIT_ASSERT(f.Lower(4)->IsAtom("x"));
+        UNIT_ASSERT_VALUES_EQUAL(f.Lower(5)->Head().Content(), "String.Contains");
+    }
+
+    Y_UNIT_TEST(UdfValuesUseNamedApplication) {
+        TFixture f;
+        f.Parse("SELECT Udf(String::Contains)('abc', 'b');");
+        const auto call = f.Lower();
+        UNIT_ASSERT(call->IsCallable("NamedApply"));
+        UNIT_ASSERT(call->Head().IsCallable("Udf"));
+        UNIT_ASSERT_VALUES_EQUAL(call->Child(1)->ChildrenSize(), 2);
+        UNIT_ASSERT(call->Tail().IsCallable("AsStruct"));
+        f.Parse("SELECT Re2::Match('a.*')('abc');");
+        UNIT_ASSERT(f.Lower()->IsCallable("Apply"));
+    }
+
+    Y_UNIT_TEST(JsonHandlerErrorsRemainDiagnostics) {
+        for (const TString sql : {
+            "JSON_VALUE(NULL, '$' NULL ON EMPTY ERROR ON EMPTY)",
+            "JSON_VALUE(NULL, '$' NULL ON ERROR NULL ON EMPTY)",
+            "JSON_QUERY(NULL, '$' WITH WRAPPER NULL ON EMPTY)"}) {
+            TFixture f;
+            f.Parse("SELECT " + sql + ";");
+            UNIT_ASSERT(!f.Lower());
+            UNIT_ASSERT(!f.Ctx.IssueManager.GetIssues().Empty());
+        }
+    }
+
     Y_UNIT_TEST(LiteralLikePatternsRetainLegacyPredicates) {
         TFixture f;
         f.Parse("SELECT 'abxxcd' LIKE 'ab%cd', 'a_b' LIKE 'a!_%' ESCAPE '!', "

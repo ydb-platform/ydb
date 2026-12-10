@@ -62,6 +62,16 @@ public:
             if constexpr (std::is_same_v<T, TLiteral>) {
                 return Literal(value, expression.Range);
             } else if constexpr (std::is_same_v<T, TName>) {
+                if (value.Module) {
+                    auto module = Identifier(*value.Module);
+                    if (AsciiEqualsIgnoreCase(module, "DateTime")) { module = "DateTime2"; }
+                    return Call(pos, "Udf", {Atom(pos, module + "." + Identifier(value.Name))});
+                }
+                if (Bindings.Names && Bindings.Names->TypeReferences.contains(&expression)) {
+                    TTypeSyntax type;
+                    type.Name = value.Name;
+                    return Type(type);
+                }
                 Error(expression.Range, "Unresolved column reference");
             } else if constexpr (std::is_same_v<T, TParameter>) {
                 if (Bindings.Names) {
@@ -200,6 +210,8 @@ public:
                 return value.Negated ? Call(pos, "Not", {result}) : result;
             } else if constexpr (std::is_same_v<T, TPatternMatch>) {
                 return Pattern(value, expression.Range);
+            } else if constexpr (std::is_same_v<T, TJson>) {
+                return Json(value, expression.Range);
             } else if constexpr (std::is_same_v<T, TSubquery> || std::is_same_v<T, TExists>) {
                 Unsupported(expression.Range, "relational subquery lowering");
             } else {
@@ -229,11 +241,67 @@ private:
         return Ctx.NewCallable(pos, name, std::move(args));
     }
 
+    TNode Json(const TJson& json, const TSourceRange& range) {
+        const auto pos = Pos(range);
+        auto input = Expression(*json.Input);
+        if (input->IsCallable("Null")) {
+            input = Call(pos, "Nothing", {Call(pos, "OptionalType", {Call(pos, "DataType", {Atom(pos, "Json")})})});
+        }
+        TExprNode::TListType variables;
+        for (const auto& variable : json.Variables) {
+            const auto& alias = *variable.Alias;
+            const auto name = alias.Spelling.StartsWith('\'') || alias.Spelling.StartsWith('"')
+                ? Decode(alias.Spelling, alias.Range) : Identifier(alias);
+            variables.push_back(Ctx.NewList(pos, {Atom(pos, name), Expression(*variable.Expression)}));
+        }
+        TExprNode::TListType args = {input, Call(pos, "Utf8", {Atom(pos, Decode(json.Path, range))}),
+            Call(pos, "JsonVariables", std::move(variables))};
+        if (json.Kind == EJsonKind::Exists) {
+            if (json.ExistsHandler == "UNKNOWN") {
+                args.push_back(Call(pos, "Nothing", {Call(pos, "OptionalType", {Call(pos, "DataType", {Atom(pos, "Bool")})})}));
+            } else if (json.ExistsHandler != "ERROR") {
+                args.push_back(Call(pos, "Just", {Call(pos, "Bool", {Atom(pos, json.ExistsHandler == "TRUE" ? "true" : "false")})}));
+            }
+            return Call(pos, "JsonExists", std::move(args));
+        }
+        const TJsonHandler* onEmpty = nullptr;
+        const TJsonHandler* onError = nullptr;
+        for (const auto& handler : json.Handlers) {
+            auto& target = handler.OnEmpty ? onEmpty : onError;
+            if (target) { Error(range, "Only one ON EMPTY and one ON ERROR clause are allowed"); }
+            if (handler.OnEmpty && onError) { Error(range, "ON EMPTY clause must be before ON ERROR clause"); }
+            target = &handler;
+        }
+        if (json.Kind == EJsonKind::Value) {
+            for (const auto* handler : {onEmpty, onError}) {
+                args.push_back(Atom(pos, handler && handler->Action == "ERROR" ? "Error" : "DefaultValue"));
+                args.push_back(handler && handler->Value ? Expression(*handler->Value) : Call(pos, "Null", {}));
+            }
+            if (json.Returning) { args.push_back(Type(*json.Returning)); }
+            return Call(pos, "JsonValue", std::move(args));
+        }
+        const auto wrap = json.Wrapper == "WITH" ? "Wrap" : json.Wrapper == "CONDITIONAL" ? "ConditionalWrap" : "NoWrap";
+        if (onEmpty && TStringBuf(wrap) != "NoWrap") { Error(range, "ON EMPTY is prohibited with WRAPPER"); }
+        args.push_back(Atom(pos, wrap));
+        for (const auto* handler : {onEmpty, onError}) {
+            args.push_back(Atom(pos, !handler || handler->Action == "NULL" ? "Null"
+                : handler->Action == "ERROR" ? "Error" : handler->Action == "EMPTYARRAY" ? "EmptyArray" : "EmptyObject"));
+        }
+        return Call(pos, "JsonQuery", std::move(args));
+    }
+
     TNode Pattern(const TPatternMatch& value, const TSourceRange& range) {
         const auto pos = Pos(range);
-        if (value.Op != EPatternOp::Like && value.Op != EPatternOp::ILike) { Unsupported(range, "non-LIKE pattern operators"); }
         auto input = Expression(*value.Value);
         auto pattern = Expression(*value.Pattern);
+        if (value.Op != EPatternOp::Like && value.Op != EPatternOp::ILike) {
+            if (value.Op == EPatternOp::Glob) { Unsupported(range, "GLOB patterns"); }
+            if (value.Escape) { Error(range, "ESCAPE is only supported for LIKE and ILIKE"); }
+            auto matcher = Call(pos, "Udf", {Atom(pos, value.Op == EPatternOp::Match ? "Re2.Match" : "Re2.Grep"),
+                Ctx.NewList(pos, {pattern, Call(pos, "Null", {})})});
+            auto result = Call(pos, "Apply", {matcher, input});
+            return value.Negated ? Call(pos, "Not", {result}) : result;
+        }
         TNode escape;
         if (value.Escape) {
             escape = Expression(*value.Escape);
@@ -526,6 +594,8 @@ private:
                 } else {
                     result = Call(pos, canonical + "Type", {});
                 }
+            } else if (name.StartsWith("pg") && name.size() > 2) {
+                result = Call(pos, "PgType", {Atom(pos, name.substr(2))});
             } else {
                 Unsupported(type.Name.Range, "this type expression");
             }
@@ -549,7 +619,13 @@ private:
             args.push_back(Expression(*arg.Expression));
         }
         if (!std::holds_alternative<TName>(call.Callable->Value)) {
-            args.insert(args.begin(), Expression(*call.Callable));
+            auto callable = Expression(*call.Callable);
+            if (callable->IsCallable("Udf") && callable->ChildrenSize() == 1) {
+                // Unconfigured SQL UDF values use named application. Configured
+                // factories such as Re2::Match(pattern) retain ordinary Apply.
+                return Call(pos, "NamedApply", {callable, Ctx.NewList(pos, std::move(args)), Call(pos, "AsStruct", {})});
+            }
+            args.insert(args.begin(), std::move(callable));
             return Call(pos, "Apply", std::move(args));
         }
         const auto* name = std::get_if<TName>(&call.Callable->Value);
@@ -585,6 +661,17 @@ private:
         if (const auto issue = NormalizeName(Ctx.GetPosition(pos), spelling)) {
             Error(range, issue->GetMessage());
         }
+        if (spelling == "udf") {
+            if (args.size() != 1 || !args.front()->IsCallable("Udf")) { Unsupported(range, "Udf type configuration"); }
+            return args.front();
+        }
+        static const THashMap<TString, TString> clocks = {
+            {"currentutcdate", "CurrentUtcDate"}, {"currentutcdatetime", "CurrentUtcDatetime"},
+            {"currentutctimestamp", "CurrentUtcTimestamp"}};
+        if (const auto* clock = clocks.FindPtr(spelling)) {
+            for (auto& argument : args) { argument = Call(pos, "DependsOn", {argument}); }
+            return Call(pos, *clock, std::move(args));
+        }
         if (spelling == "decimal") {
             if (args.size() != 3 || !args[0]->IsCallable("String")
                 || !args[1]->IsCallable("Int32") || !args[2]->IsCallable("Int32")) {
@@ -616,6 +703,22 @@ private:
             }
             return Call(pos, *type, {Atom(pos, encoded)});
         }
+        if (spelling == "asatom" || spelling == "datatype" || spelling == "resourcetype") {
+            if (args.size() != 1 || !args.front()->IsCallable("String")) { Error(range, "Expected one String literal"); }
+            if (spelling == "asatom") { return args.front()->HeadPtr(); }
+            return Call(pos, spelling == "datatype" ? "DataType" : "ResourceType", {args.front()->HeadPtr()});
+        }
+        if (spelling.StartsWith("pg") && spelling.size() > 2) {
+            if (args.size() != 1 || !args.front()->IsCallable() || args.front()->ChildrenSize() != 1 || !args.front()->Head().IsAtom()) {
+                Error(range, "PostgreSQL constructor requires one literal");
+            }
+            return Call(pos, "PgConst", {args.front()->HeadPtr(), Call(pos, "PgType", {Atom(pos, spelling.substr(2))})});
+        }
+        if (auto simple = LookupSimpleTypeBySqlAlias(std::string_view(spelling.data(), spelling.size()), Settings.FlexibleTypes);
+            simple && NUdf::FindDataSlot(TString(*simple))) {
+            if (args.size() != 1 || !args.front()->IsCallable("String")) { Error(range, "Data constructor requires one String literal"); }
+            return Call(pos, TString(*simple), {args.front()->HeadPtr()});
+        }
         if (spelling == "astuple") {
             return Ctx.NewList(pos, std::move(args));
         }
@@ -628,12 +731,18 @@ private:
         }
         // Only direct scalar builtins belong here. SQL aggregate names (e.g.
         // MIN/MAX/SUM) must not become similarly named scalar YQL callables.
-        if (spelling == "randomuuid") {
-            if (args.empty()) { Error(range, "RandomUuid requires at least one dependency argument"); }
+        if (spelling == "randomuuid" || spelling == "randomnumber") {
+            if (args.empty()) { Error(range, "Random function requires at least one dependency argument"); }
             for (auto& argument : args) { argument = Call(pos, "DependsOn", {argument}); }
-            return Call(pos, "RandomUuid", std::move(args));
+            return Call(pos, spelling == "randomuuid" ? "RandomUuid" : "RandomNumber", std::move(args));
         }
         static const THashMap<TString, TString> builtins = {
+            {"nothing", "Nothing"}, {"listfromrange", "ListFromRange"}, {"listconcat", "ListConcat"},
+            {"optionaltype", "OptionalType"}, {"listtype", "ListType"}, {"dicttype", "DictType"},
+            {"tupletype", "TupleType"}, {"structtype", "StructType"}, {"varianttype", "VariantType"},
+            {"callabletype", "CallableType"}, {"taggedtype", "TaggedType"}, {"streamtype", "StreamType"},
+            {"flowtype", "FlowType"}, {"voidtype", "VoidType"}, {"nulltype", "NullType"},
+            {"emptylisttype", "EmptyListType"}, {"emptydicttype", "EmptyDictType"},
             {"abs", "Abs"}, {"coalesce", "Coalesce"}, {"if", "If"}, {"ifstrict", "IfStrict"}, {"just", "Just"},
             {"unwrap", "Unwrap"}, {"ensure", "EnsureWarn"}, {"exists", "Exists"}, {"length", "Size"}, {"len", "Size"},
             {"charlength", "Size"}, {"characterlength", "Size"},

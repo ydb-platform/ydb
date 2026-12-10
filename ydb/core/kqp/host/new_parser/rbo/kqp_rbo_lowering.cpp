@@ -347,7 +347,9 @@ private:
             // The index sink can delete directly when supplied the old row.
             auto columns = metadata.Columns;
             std::sort(columns.begin(), columns.end(), [](const auto& a, const auto& b) { return a.Name < b.Name; });
-            for (const auto& column : columns) { add(column.Name, storedValue(column.Name)); }
+            for (const auto& column : columns) {
+                if (!column.System) { add(column.Name, storedValue(column.Name)); }
+            }
         } else if (searched && write.Kind == EWriteKind::Update) {
             THashSet<TString> updated;
             TExprNode::TListType assignments;
@@ -606,11 +608,11 @@ private:
             const auto column = annotated.Inputs[i];
             const auto* subquery = Annotations.Subqueries.FindPtr(column);
             if (!subquery || columnMappings.contains(column)) { continue; }
-            // Each scalar/IN/EXISTS sublink owns its imported producer in the
-            // legacy pipeline. Sharing enclosing derived queries is separate;
-            // do not merge independent sublink producers across those scopes.
-            // Retain ORDER BY through decorrelation; RBO removes redundant sorts.
-            auto producer = Query(*subquery->Query, columnMappings, true);
+            // A named query retains one producer across scalar and relational
+            // uses, including volatile values. Independent inline sublinks keep
+            // separate producers. Preserve their order through decorrelation.
+            auto producer = NamedQueries.contains(subquery->Query)
+                ? Reference(*subquery->Query) : Query(*subquery->Query, columnMappings, true);
             const auto id = Props.InfoUnitRegistry.AddGenerated("subquery");
             TOrderedIUs<> tuple;
             std::optional<TInfoUnitId> result;

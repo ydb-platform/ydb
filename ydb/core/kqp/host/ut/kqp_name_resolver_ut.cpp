@@ -68,6 +68,39 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
+    Y_UNIT_TEST(SystemColumnsAreExplicitAndDoNotConsumeAliases) {
+        TFixture f;
+        f.AddTable("local", "/Root/t", {{"id", 1, "Int64", true}, {"value", 2, "String", false},
+            {"_yql_partition_id", 1000, "Uint64?", false, false, true}});
+        for (const TString sql : {"SELECT * FROM t;", "SELECT t.* FROM t;",
+                "SELECT a.* FROM t AS a (k, v);"}) {
+            f.Ok(sql);
+            UNIT_ASSERT_VALUES_EQUAL(f.Result.Names->QueryOutputs.at(&f.Query()).size(), 2);
+        }
+        f.Ok("SELECT a._yql_partition_id, a.k FROM t AS a (k, v);");
+        UNIT_ASSERT(f.Column(*f.Select().Columns[0].Expression).System);
+        f.Ok("SELECT * FROM (SELECT _yql_partition_id FROM t) AS s;");
+        UNIT_ASSERT_VALUES_EQUAL(f.Result.Names->QueryOutputs.at(&f.Query()).size(), 1);
+        f.Ok("SELECT * FROM t AS a JOIN u AS b ON a.id = b.id;");
+        UNIT_ASSERT_VALUES_EQUAL(f.Result.Names->QueryOutputs.at(&f.Query()).size(), 3);
+    }
+
+    Y_UNIT_TEST(ExternalSchemasResolveAndViewsRequireExpansion) {
+        TFixture f;
+        auto external = std::make_shared<TTableMetadata>();
+        external->Kind = ETableKind::External;
+        external->Columns = {{"key", 1, "Int64", true}};
+        f.Catalog[{"local", "/Root/external"}] = external;
+        f.Ok("SELECT e.key FROM `/Root/external` AS e;");
+        UNIT_ASSERT_VALUES_EQUAL(f.Column(*f.Select().Columns[0].Expression).Table.get(), external.get());
+
+        auto view = std::make_shared<TTableMetadata>();
+        view->Kind = ETableKind::View;
+        f.Catalog[{"local", "/Root/view"}] = view;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Resolve("SELECT key FROM `/Root/view`;"), TNewYqlParserFallback, "SQL view expansion");
+        UNIT_ASSERT_VALUES_EQUAL(f.Lookups.back().second, "/Root/view");
+    }
+
     Y_UNIT_TEST(AsTableSdkParameterSchema) {
         NYql::TExprContext ctx;
         const auto* row = ctx.MakeType<NYql::TStructExprType>(TVector<const NYql::TItemExprType*>{
@@ -486,11 +519,27 @@ Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
 
     // Representable syntax with unimplemented binding rules requests fallback
     // without publishing bindings accumulated before the unsupported construct.
+    Y_UNIT_TEST(WarningPolicyAndScalarNamespaces) {
+        TFixture warning;
+        warning.Ok("DECLARE $x AS Int32; DECLARE $x AS String; SELECT $x;");
+        UNIT_ASSERT_VALUES_EQUAL(warning.Result.Names->DeclarationNames.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(warning.Result.Names->Warnings.Size(), 1);
+        TFixture disabled;
+        disabled.Ok("PRAGMA Warning('disable', '*'); DECLARE $x AS Int32; DECLARE $x AS String; SELECT $x;");
+        UNIT_ASSERT(disabled.Result.Names->Warnings.Empty());
+        TFixture error;
+        error.Resolve("PRAGMA Warning('error', '*'); DECLARE $x AS Int32; DECLARE $x AS String; SELECT $x;");
+        UNIT_ASSERT(!error.Result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(error.Result.Issues.ToString(), "Duplicate declaration");
+        TFixture scalar;
+        scalar.Ok("SELECT Nothing(OptionalType(Int64)), String::Contains, value.field FROM t;");
+        UNIT_ASSERT_VALUES_EQUAL(scalar.Result.Names->TypeReferences.size(), 1);
+    }
+
     Y_UNIT_TEST(UnsupportedBindingDoesNotReturnPartialNames) {
         for (const TString query : {
             "SELECT * FROM t NATURAL JOIN u;",
             "SELECT * FROM t WITH SCHEMA (id String);",
-            "SELECT value.field FROM t;",
             "PRAGMA AnsiQuotedIdentifiers; SELECT id FROM t;",
             "PRAGMA AnsiImplicitCrossJoin = 'false'; SELECT id FROM t;",
         }) {

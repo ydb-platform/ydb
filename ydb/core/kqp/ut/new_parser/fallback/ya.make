@@ -16,6 +16,7 @@ SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 
 SRCS(
+    kqp_native_metadata_ut.cpp
     kqp_new_parser_fallback_ut.cpp
     kqp_optimizer_pragma_ut.cpp
     kqp_parameter_table_ut.cpp
@@ -36,6 +37,10 @@ PEERDIR(
     yql/essentials/udfs/common/url_base
 )
 
+DATA(
+    arcadia/ydb/core/kqp/ut/new_parser/fallback/data
+    arcadia/ydb/core/kqp/ut/new_parser/corpus/data
+)
 
 YQL_LAST_ABI_VERSION()
 

@@ -4,6 +4,7 @@ SRCS(
     kqp_explain_prepared.cpp
     kqp_gateway_proxy.cpp
     kqp_host.cpp
+    kqp_native_metadata.cpp
     kqp_runner.cpp
     kqp_transform.cpp
     kqp_translate.cpp

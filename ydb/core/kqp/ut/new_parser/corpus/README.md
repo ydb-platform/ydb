@@ -33,6 +33,14 @@ compiling through fallback never counts as native coverage.
   pairs are deduplicated while retaining their source tests.
 - `data/prototype_only.json`: reserved for prototype inputs not yet registered
   by the current harness. It is empty: all nine former exclusions are active.
+- `../fallback/data/schema_fallback.json`: schema/query associations covered by
+  fallback rejection tests instead of successful-plan comparison. The three
+  queries associated with `TestTable_a0084877b9` require a stored generated
+  column using `RandomNumber`. Shared schema validation rejects it in both
+  frontends, before any query can run. Their SQL and original source references
+  are retained; `KqpYqlCoverage::StoredRandomGeneratedSchemaUsesFallback` checks
+  the legacy route and expected rejection with the native parser on and off.
+  These cases do not count as native coverage or successful fallback EXPLAINs.
 
 The harness registers one test per manifest entry, creates an isolated in-process
 YDB database, loads its schema, then submits each query using query-service
@@ -158,6 +166,21 @@ frontend fallback. Native JOIN USING supports inner, outer, semi, only and
 exclusion joins, retaining qualified input keys and merged unqualified keys.
 The legacy YqlSelect path supports IN COMPACT; JOIN USING remains unsupported
 in that path.
+
+Native metadata resolution uses the provider's session-local temporary-table
+aliases and preserves catalog kind, system-view identity and hidden system
+columns. Temporary tables and system views use native reads; enabled system
+columns are available explicitly but are excluded from stars, aliases and write
+defaults. External-table schemas resolve natively, with source lowering still
+requesting fallback. SQL views are recognized before requesting fallback for
+view expansion.
+
+The frontend also handles SQL/JSON expressions, scalar data constructors,
+PostgreSQL literals/types, module callable values, regex predicates and closed
+deterministic scalar definitions. Supported query pragmas include column order,
+block execution, warning policy, nullable IN semantics, LIKE optimization,
+literal modes and arithmetic modes. Volatile scalar definitions retain the
+explicit fallback that protects single evaluation across relational roots.
 
 The imported phase tests are in `ydb/core/kqp/host/ut`. Focused native RBO,
 parameter, write, pragma and fallback tests are in `new_parser/fallback`. POC

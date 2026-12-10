@@ -737,6 +737,40 @@ private:
     // Dispatch on generated grammar rules rather than reparsing token text.
     // Every accepted alternative must preserve all of its semantic modifiers;
     // otherwise Require/Unsupported hands the complete script to the old frontend.
+    TExpressionPtr Json(TContext* context) {
+        TJson json;
+        json.Kind = context->getRuleIndex() == P::RuleJson_value ? EJsonKind::Value
+            : context->getRuleIndex() == P::RuleJson_exists ? EJsonKind::Exists : EJsonKind::Query;
+        auto* common = Child(context, P::RuleJson_common_args);
+        json.Input = Expression(Child(common, P::RuleExpr));
+        json.Path = TString(Child(common, P::RuleJsonpath_spec)->getText());
+        if (auto* variables = Child(common, P::RuleJson_variables)) {
+            for (auto* variable : Children(variables, P::RuleJson_variable)) {
+                json.Variables.push_back({Expression(Child(variable, P::RuleExpr)),
+                    Identifier(Child(variable, P::RuleJson_variable_name))});
+            }
+        }
+        if (auto* type = Child(context, P::RuleType_name_simple)) { json.Returning = Type(type); }
+        if (auto* wrapper = Child(context, P::RuleJson_query_wrapper)) {
+            json.Wrapper = Token(wrapper, P::TOKEN_WITHOUT) ? "WITHOUT"
+                : Token(wrapper, P::TOKEN_CONDITIONAL) ? "CONDITIONAL" : "WITH";
+        }
+        if (auto* handler = Child(context, P::RuleJson_exists_handler)) {
+            json.ExistsHandler = Upper(handler->children.front());
+        }
+        for (size_t i = 0; i < context->children.size(); ++i) {
+            auto* child = dynamic_cast<TContext*>(context->children[i]);
+            if (!child || (child->getRuleIndex() != P::RuleJson_case_handler
+                && child->getRuleIndex() != P::RuleJson_query_handler)) { continue; }
+            TJsonHandler handler;
+            handler.OnEmpty = Upper(context->children.at(i + 2)) == "EMPTY";
+            handler.Action = Token(child, P::TOKEN_DEFAULT) ? "DEFAULT" : Upper(child);
+            if (auto* value = Child(child, P::RuleExpr)) { handler.Value = Expression(value); }
+            json.Handlers.push_back(std::move(handler));
+        }
+        return MakeExpression(context, std::move(json));
+    }
+
     TExpressionPtr Expression(TContext* context) {
         Y_ENSURE(context);
         TExpressionPtr result;
@@ -793,6 +827,7 @@ private:
                 return result;
             }
             case P::RuleIn_expr:
+            case P::RuleJson_api_expr:
             case P::RuleUnary_subexpr:
             case P::RuleIn_unary_subexpr:
                 return Expression(dynamic_cast<TContext*>(context->children.front()));
@@ -855,6 +890,10 @@ private:
                 Require(query, context, "EXISTS VALUES");
                 return MakeExpression(context, TExists{Query(query)});
             }
+            case P::RuleJson_value:
+            case P::RuleJson_exists:
+            case P::RuleJson_query:
+                return Json(context);
             default:
                 Unsupported(context, "this expression");
         }

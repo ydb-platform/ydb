@@ -66,6 +66,43 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlTypeAnnotation) {
+    Y_UNIT_TEST(NamedScalarQueriesUseSubqueryInputs) {
+        TFixture f;
+        f.Ok("$max_key = (SELECT id FROM t ORDER BY id DESC LIMIT 1); SELECT $max_key ?? 0;");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 1), "Int64");
+        UNIT_ASSERT_VALUES_EQUAL(f.Result->Subqueries.size(), 1);
+        UNIT_ASSERT(f.Result->Subqueries.begin()->second.Kind == EAstSubquery::Scalar);
+        TFixture invalid;
+        invalid.Run("$row = SELECT id, value FROM t; SELECT $row ?? 0;");
+        UNIT_ASSERT(!invalid.Result);
+        UNIT_ASSERT_STRING_CONTAINS(invalid.Ctx.IssueManager.GetIssues().ToString(), "must return one column");
+    }
+
+    Y_UNIT_TEST(ClosedScalarDefinitionsRetainTypesAndVolatilityBoundary) {
+        TFixture f;
+        f.Ok("$t = Timestamp('2000-01-10T08:00:00Z'); SELECT $t, $t; "
+            "PRAGMA ClassicDivision='false'; $v = 3 / Int32('2'); "
+            "PRAGMA ClassicDivision='true'; SELECT $v;");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 1), "Timestamp");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(1, 1), "Timestamp");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 5), "Double");
+        TFixture volatileValue;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(volatileValue.Run("$x = RandomUuid(1); SELECT $x, $x;"),
+            TNewYqlParserFallback, "shared scalar value bindings");
+    }
+
+    Y_UNIT_TEST(ExpressionPragmasApplyInStatementOrder) {
+        TFixture f;
+        f.Ok("PRAGMA ClassicDivision='false'; SELECT 3 / 2; PRAGMA ClassicDivision='true'; SELECT 3 / 2; "
+            "PRAGMA UnicodeLiterals; SELECT 'x'; PRAGMA DisableUnicodeLiterals; SELECT 'x'; "
+            "SELECT Nothing(OptionalType(Int64));");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 1), "Double");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 3), "Optional<Int32>");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 5), "Utf8");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 7), "String");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 8), "Optional<Int64>");
+    }
+
     Y_UNIT_TEST(QuerySharingRequiresExactBindingsAndRepeatability) {
         TFixture f;
         f.Ok("SELECT SUM(id) AS s FROM t WHERE score > 0; SELECT SUM(id) AS s FROM t WHERE score > 0; "

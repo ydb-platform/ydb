@@ -1406,8 +1406,8 @@ namespace NKikimr::NBsController {
                 throw TExGroupNotFound(definition.GetGroupId());
             }
             if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
-                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()
-                    || group->Topology->GetTotalFailRealmsNum() != 3) {
+                    || group->VDisksInGroup.empty() || group->Topology->GetTotalFailRealmsNum() != 3
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 throw TExError() << "GroupId# " << groupId << " is not an ordinary mirror-3-dc group";
             }
             if (definition.HasExpectedGroupGeneration() && definition.GetExpectedGroupGeneration() != group->Generation) {
@@ -1451,9 +1451,8 @@ namespace NKikimr::NBsController {
         }
         for (TGroupId groupId : groups) {
             const TGroupInfo* group = Groups.Find(groupId);
-            bool isBridge = StoragePools.Get().at(group->StoragePoolId).BridgeMode;
-            bool isVirtualGroup = group->VDisksInGroup.empty();
-            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || isBridge || isVirtualGroup) {
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || group->VDisksInGroup.empty()
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 continue;
             }
             if (group->Topology->GetTotalFailRealmsNum() != 3) {

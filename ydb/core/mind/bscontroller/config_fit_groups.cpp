@@ -299,7 +299,7 @@ namespace NKikimr {
                         NKikimrBlobStorage::TAllocateVirtualGroup cmd;
                         cmd.SetHiveId(AppData()->DomainsInfo->GetHive());
                         cmd.MutableChannelProfiles()->CopyFrom(pile->Backup.GetChannelProfiles());
-                        cmd.MutableS3BackendSettings()->CopyFrom(pile->Backup.GetS3());
+                        *cmd.MutableS3BackendSettings() = State.GetBackupPileS3Backend(*pile);
                         return State.CreateVirtualGroup(cmd, StoragePoolId, bridgePileId, bridgeProxyGroupId,
                             groupSizeInUnitsOverride.value_or(StoragePool.DefaultGroupSizeInUnits));
                     }

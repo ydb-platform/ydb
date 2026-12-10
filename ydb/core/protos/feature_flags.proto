@@ -547,6 +547,7 @@ message TFeatureFlags {
     optional bool EnableResourcePoolsForBulkUpsert = 424 [default = false];
     // Include resource pools and classifiers in server-side S3 and FS backup/restore.
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
+    optional bool DisableScriptExecutionApi = 426 [default = false];
     // Allows starting rebuilds of synchronous non-vector global indexes.
-    optional bool EnableRebuildGlobalSyncIndexes = 426 [default = false];
+    optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
 }

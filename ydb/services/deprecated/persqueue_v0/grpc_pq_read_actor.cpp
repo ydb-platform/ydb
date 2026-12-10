@@ -809,6 +809,17 @@ void TReadSessionActor::SendAuthRequest(const TActorContext& ctx) {
 
 
 void TReadSessionActor::HandleDescribeTopicsResponse(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
+    for (const auto& entry : ev->Get()->Result->ResultSet) {
+        if (!entry.PQGroupInfo) {
+            continue;
+        }
+        const auto& pqDescr = entry.PQGroupInfo->Description;
+        if (const auto error = NPQ::GetWriteModeError(pqDescr.GetPQTabletConfig())) {
+            CloseSession(error->Reason, error->Code, ctx);
+            return;
+        }
+    }
+
     TString dbId, folderId;
     for (const auto& entry : ev->Get()->Result->ResultSet) {
         if (!entry.PQGroupInfo)

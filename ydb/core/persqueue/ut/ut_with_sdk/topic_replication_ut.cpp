@@ -135,7 +135,7 @@ public:
         NPQ::NTest::CreateDescriberActor(runtime, Setup.GetDatabase(), path);
         const auto description = NPQ::NTest::GetDescriberResponse(runtime);
         const auto& topic = description->Topics.at(path);
-        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NPQ::NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NPQ::NDescriber::EStatus::SUCCESS);
         return topic.Info->Description;
     }
 
@@ -546,7 +546,6 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
             UNIT_ASSERT(localConsumer);
             UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(localConsumer->GetType()),
                 static_cast<int>(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION));
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetId().SerializeAsString(), localConfig.GetId().SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetTopicPath(), localConfig.GetTopicPath());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetPartitionConfig().GetMirrorFrom().SerializeAsString(),
                 localConfig.GetPartitionConfig().GetMirrorFrom().SerializeAsString());

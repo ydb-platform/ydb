@@ -1,5 +1,7 @@
 #include "build_index_scan_manager.h"
 #include "common_helper.h"
+#include "generated_column.h"
+
 #include "../datashard_impl.h"
 #include "../range_ops.h"
 #include "../scan_common.h"
@@ -145,6 +147,7 @@ protected:
     TUploadStatus UploadStatus;
 
     const bool DisableChangeCollection;
+    std::optional<NTxProxy::TColumnBuildTarget> ColumnBuild;
 
     TBuildScanUpload(ui64 buildIndexId,
                      const TString& databaseName,
@@ -172,7 +175,7 @@ protected:
     }
 
     template <typename TAddRow>
-    EScan FeedImpl([[maybe_unused]] TArrayRef<const TCell> key, const TRow& /*row*/, TAddRow&& addRow) {
+    EScan FeedImpl(TAddRow&& addRow) {
         addRow();
 
         if (!ReadBuf.HasReachedLimits(ScanSettings)) {
@@ -342,6 +345,10 @@ protected:
         }
     }
 
+    virtual void OnUploadSuccess() {
+        Driver->Touch(EScan::Feed);
+    }
+
     virtual void HandleWakeup(const NActors::TActorContext& /*ctx*/) {
         YDB_LOG_DEBUG("Retrying row upload",
             {"debug", Debug()});
@@ -398,7 +405,7 @@ protected:
                 Upload();
             }
 
-            Driver->Touch(EScan::Feed);
+            OnUploadSuccess();
             return;
         }
 
@@ -442,16 +449,13 @@ protected:
             {"lastKey", DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry)},
             {"debug", Debug()});
 
-        auto actor = NTxProxy::CreateUploadRowsInternal(
-            this->SelfId(),
-            DatabaseName,
-            TargetTable,
-            UploadColumnsTypes,
-            WriteBuf.GetRowsData(),
-            UploadMode,
-            true /*writeToPrivateTable*/,
-            true /*writeToIndexImplTable*/,
-            DisableChangeCollection);
+        auto actor = ColumnBuild
+            ? NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *ColumnBuild)
+            : NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
+                UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
+                true /*writeToPrivateTable*/, true /*writeToIndexImplTable*/,
+                DisableChangeCollection);
 
         Uploader = this->Register(actor, TMailboxType::HTSwap, AppData()->BatchPoolId);
     }
@@ -480,7 +484,7 @@ public:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
-        return FeedImpl(key, row, [&] {
+        return FeedImpl([&] {
             const auto rowCells = *row;
 
             ReadBuf.AddRow(
@@ -492,6 +496,17 @@ public:
 };
 
 class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR> {
+    THolder<IActor> GeneratedWorker;
+    TActorId GeneratedWorkerId;
+    NKikimrConfig::TGeneratedColumnBuildConfig GeneratedConfig;
+    THolder<TEvGeneratedColumn::TEvEvaluateBatch> GeneratedInput;
+    THolder<TEvGeneratedColumn::TEvResultBatch> GeneratedResult;
+    NMonitoring::TDynamicCounters::TCounterPtr GeneratedWorkerMessages;
+    ui64 GeneratedInputBytes = 0;
+    size_t GeneratedResultPos = 0;
+    bool GeneratedWorkerReady = false;
+    bool GeneratedBatchInFlight = false;
+    bool GeneratedExhausted = false;
     TVector<TCell> Value;
     TString ValueSerialized;
     ui32 SequenceRetryCount = 0;
@@ -542,6 +557,15 @@ public:
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
 
+        const auto& firstColumn = columnBuildSettings.column(0);
+        if (firstColumn.has_default_from_expression()) {
+            Y_ENSURE(columnBuildSettings.columnSize() == 1);
+            GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
+            GeneratedWorker.Reset(CreateGeneratedColumnWorker(tableInfo, firstColumn, GeneratedConfig, ScanTags));
+            ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, firstColumn.GetColumnId()};
+            return;
+        }
+
         TMemoryPool valueDataPool(256);
         TString err;
         Y_ENSURE(BuildExtraColumns(Value, columnBuildSettings, err, valueDataPool));
@@ -564,17 +588,35 @@ public:
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
         auto state = TBuildScanUpload::Prepare(driver, scheme);
+        if (GeneratedWorker) {
+            auto counters = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
+            const auto bufferBytes = counters->GetCounter("UploadBufferBytes");
+            ReadBuf.TrackBufferBytes(bufferBytes);
+            WriteBuf.TrackBufferBytes(bufferBytes);
+
+            GeneratedWorkerMessages = counters->GetCounter("WorkerMessages", true);
+            this->Become(&TBuildColumnsScan::StateBuildColumns);
+            GeneratedWorkerId = this->Register(GeneratedWorker.Release(), TMailboxType::HTSwap, AppData()->BatchPoolId);
+            return {EScan::Sleep, {}};
+        }
+
         if (SequenceColumns.empty()) {
             return state;
         }
-        // Switch to a StateWork that also handles TEvNextValResult.
-        this->Become(&TBuildColumnsScan::SequenceStateFunc);
+
+        this->Become(&TBuildColumnsScan::StateBuildColumns);
         ScanWaitingForSequences = true;
         TopUpSequenceRequests();
         return {EScan::Sleep, {}};
     }
 
     EScan Exhausted() override {
+        if (GeneratedInput) {
+            GeneratedExhausted = true;
+            SendGeneratedBatch();
+            return EScan::Sleep;
+        }
+
         // If Feed had to defer rows because the sequence buffer was empty, the
         // iterator may exhaust before those rows are written. Returning Reset
         // here (the default) would land in Seek(seq > 0) → Final and lose them.
@@ -588,6 +630,10 @@ public:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
+        if (GeneratedWorkerId) {
+            return FeedGenerated(key, *row);
+        }
+
         if (!SequenceColumns.empty()) {
             // Drain any keys deferred from earlier sleeps before processing this row.
             DrainPendingIfReady();
@@ -608,7 +654,7 @@ public:
             }
             TopUpSequenceRequests();
             TString valueSerialized = TSerializedCellVec::Serialize(Value);
-            return FeedImpl(key, row, [&] {
+            return FeedImpl([&] {
                 ReadBuf.AddRow(
                     key,
                     Value,
@@ -616,7 +662,7 @@ public:
                     key);
             });
         }
-        return FeedImpl(key, row, [&] {
+        return FeedImpl([&] {
             auto valueSerializedCopy = ValueSerialized;
             ReadBuf.AddRow(
                 key,
@@ -626,14 +672,128 @@ public:
         });
     }
 
+    TAutoPtr<IDestructable> Finish(EStatus status) override {
+        if (GeneratedWorkerId) {
+            this->Send(GeneratedWorkerId, new TEvents::TEvPoisonPill);
+            GeneratedWorkerId = {};
+        }
+        return TBuildScanUpload::Finish(status);
+    }
+
 private:
-    STFUNC(SequenceStateFunc) {
+    STFUNC(StateBuildColumns) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvGeneratedColumn::TEvReady, HandleGeneratedReady);
+            hFunc(TEvGeneratedColumn::TEvResultBatch, HandleGeneratedResult);
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             default:
                 this->StateWork(ev);
         }
+    }
+
+    EScan FeedGenerated(TConstArrayRef<TCell> key, TConstArrayRef<TCell> cells) {
+        Y_ENSURE(!GeneratedBatchInFlight);
+        const auto limit = GeneratedConfig.GetMaxEvaluationBatchBytes();
+        const auto bytes = TSerializedCellVec::SerializedSize(key) + TSerializedCellVec::SerializedSize(cells);
+        if (bytes > limit) {
+            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+            UploadStatus.Issues.AddIssue(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << limit << " bytes");
+            return EScan::Final;
+        }
+
+        if (GeneratedInput && bytes > limit - GeneratedInputBytes) {
+            SendGeneratedBatch();
+        }
+
+        // The iterator has already advanced, including when this row starts the next batch.
+        if (!GeneratedInput) {
+            GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
+        }
+        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec(cells)});
+        GeneratedInputBytes += bytes;
+        if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
+            || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))
+        {
+            SendGeneratedBatch();
+        }
+        return GeneratedBatchInFlight ? EScan::Sleep : EScan::Feed;
+    }
+
+    void SendGeneratedBatch() {
+        GeneratedBatchInFlight = true;
+        GeneratedInputBytes = 0;
+        ++*GeneratedWorkerMessages;
+        this->Send(GeneratedWorkerId, GeneratedInput.Release());
+    }
+
+    void OnUploadSuccess() override {
+        if (!GeneratedWorkerId) {
+            TBuildScanUpload::OnUploadSuccess();
+        } else if (GeneratedResult) {
+            DrainGeneratedResult();
+        } else if (GeneratedWorkerReady && !GeneratedBatchInFlight) {
+            Driver->Touch(EScan::Feed);
+        }
+    }
+
+    void FailGeneratedBuild(const NYql::TIssues& issues) {
+        UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+        UploadStatus.Issues.AddIssues(issues);
+        Driver->Touch(EScan::Final);
+    }
+
+    void HandleGeneratedReady(TEvGeneratedColumn::TEvReady::TPtr& ev) {
+        if (!Driver || ev->Sender != GeneratedWorkerId || GeneratedWorkerReady) {
+            return;
+        }
+
+        const auto& result = *ev->Get();
+        if (!result.Success) {
+            FailGeneratedBuild(result.Issues);
+            return;
+        }
+        GeneratedWorkerReady = true;
+        Driver->Touch(EScan::Feed);
+    }
+
+    void HandleGeneratedResult(TEvGeneratedColumn::TEvResultBatch::TPtr& ev) {
+        if (!Driver || ev->Sender != GeneratedWorkerId || !GeneratedBatchInFlight || GeneratedResult) {
+            return;
+        }
+
+        ++*GeneratedWorkerMessages;
+        if (!ev->Get()->Issues.Empty()) {
+            FailGeneratedBuild(ev->Get()->Issues);
+            return;
+        }
+
+        GeneratedResult.Reset(ev->Release());
+        GeneratedResultPos = 0;
+        DrainGeneratedResult();
+    }
+
+    void DrainGeneratedResult() {
+        while (GeneratedResultPos < GeneratedResult->Rows.size()) {
+            auto row = std::move(GeneratedResult->Rows[GeneratedResultPos++]);
+            const auto key = row.Key.GetCells();
+            const TSerializedCellVec value(row.Value);
+            if (FeedImpl([&] { ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key); }) == EScan::Sleep) {
+                return;
+            }
+        }
+
+        const bool hasMore = GeneratedResult->HasMore;
+        GeneratedResult.Reset();
+        if (hasMore) {
+            // Acknowledge only after the upload buffers have accepted the entire chunk.
+            ++*GeneratedWorkerMessages;
+            this->Send(GeneratedWorkerId, new TEvGeneratedColumn::TEvResultAck);
+            return;
+        }
+
+        GeneratedBatchInFlight = false;
+        Driver->Touch(std::exchange(GeneratedExhausted, false) ? EScan::Reset : EScan::Feed);
     }
 
     // If rows were deferred via PendingKeys when Feed had to sleep, consume sequence
@@ -885,13 +1045,15 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
 
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
-    const ui64 id = request.GetId();
-    TRowVersion rowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
+    const ui64 buildIndexId = request.GetId();
+    const auto& columns = request.GetColumnBuildSettings();
+    const bool generated = columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
+    const TRowVersion rowVersion = generated ? TRowVersion::Max() : TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
     TScanRecord::TSeqNo seqNo = {request.GetSeqNoGeneration(), request.GetSeqNoRound()};
 
     try {
         auto response = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
-        FillScanResponseCommonFields(*response, request.GetId(), TabletID(), seqNo);
+        FillScanResponseCommonFields(*response, buildIndexId, TabletID(), seqNo);
 
         YDB_LOG_NOTICE("Starting secondary index build scan",
             {"tabletId", TabletID()},
@@ -899,7 +1061,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
-        if (VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
+        if (!generated && VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
             VolatileTxManager.AttachWaitingSnapshotEvent(rowVersion, std::unique_ptr<IEventHandle>(ev.Release()));
             return;
         }
@@ -940,7 +1102,16 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
-        if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
+        if (generated) {
+            const auto& columnSetting = columns.column(0);
+            const ui32 columnId = columnSetting.GetColumnId();
+            const auto* column = userTable.Columns.FindPtr(columnId);
+            if (columns.GetBuildIndexId() != buildIndexId || !columnId || !column
+                || !column->MatchesActiveBuild(buildIndexId) || column->Name != columnSetting.GetColumnName())
+            {
+                badRequest("Generated-column build is no longer active for this column");
+            }
+        } else if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
             badRequest(TStringBuilder() << "Missing snapshot");
         } else {
             const TSnapshotKey snapshotKey(tableId.PathId, rowVersion.Step, rowVersion.TxId);
@@ -981,7 +1152,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         // 3. Creating scan
-        TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(id,
+        TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(buildIndexId,
             request.GetDatabaseName(),
             request.GetTargetName(),
             seqNo,
@@ -994,9 +1165,9 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             userTable,
             request.GetScanSettings());
 
-        StartScan(this, std::move(scan), id, seqNo, rowVersion, userTable.LocalTid);
+        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
     } catch (const std::exception& exc) {
-        FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(id, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
+        FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
     }
 }
 

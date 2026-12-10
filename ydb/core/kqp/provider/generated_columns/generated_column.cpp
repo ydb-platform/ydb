@@ -4,8 +4,11 @@
 #include "row_expression_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/services/udf_store/wasm/module_catalog.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 
 #include <util/generic/algorithm.h>
@@ -95,6 +98,34 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnVali
     return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
+bool CheckBackfillFunctions(const TExprNode::TPtr& body, TExprContext& ctx) {
+    if (const auto unsupported = FindNode(body, [](const TExprNode::TPtr& node) {
+            return node->IsCallable({"SqlIn", "CurrentActorId"});
+        }))
+    {
+        const auto name = unsupported->IsCallable("SqlIn") ? "IN" : "Yql::CurrentActorId";
+        ctx.AddError(TIssue(ctx.GetPosition(unsupported->Pos()), TStringBuilder()
+            << name << " is not supported in ADD GENERATED STORED expressions"));
+        return false;
+    }
+
+    if (const auto wasmUdf = FindNode(body, [](const TExprNode::TPtr& node) {
+            if (!node->IsCallable({"SqlCall", "Udf", "ScriptUdf"})) {
+                return false;
+            }
+            TStringBuf module;
+            TStringBuf function;
+            return NKikimr::NMiniKQL::SplitModuleAndFuncName(GetUdfName(*node), module, function)
+                && bool(NKikimr::NUdfStore::NWasm::GetWasmModuleCatalog().FindByModuleName(TString(module)));
+        }))
+    {
+        ctx.AddError(TIssue(ctx.GetPosition(wasmUdf->Pos()), "WASM UDFs are not supported in ADD GENERATED STORED expressions"));
+        return false;
+    }
+
+    return true;
+}
+
 bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TString>& refs,
     const TGeneratedColumnValidation& validation, TPosition pos, TExprContext& ctx)
 {
@@ -172,7 +203,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return MakeIntrusive<TIssue>(TStringBuilder() << "Validating generated column " << column.Name);
     });
     auto lambda = NColumnExpression::CompileGeneratedProjection(column, sql, ctx);
-    if (!lambda) {
+    if (!lambda || (validation.ForBackfill && !CheckBackfillFunctions(lambda->TailPtr(), ctx))) {
         return Nothing();
     }
 
@@ -200,6 +231,9 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
     if (!lambda->GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << "Failed to infer the type of generated column " << column.Name));
+        return Nothing();
+    }
+    if (validation.ForBackfill && !CheckBackfillFunctions(lambda->TailPtr(), ctx)) {
         return Nothing();
     }
     const auto resolved = CheckResolvedRowExpression(lambda->Tail(), udfs);

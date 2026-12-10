@@ -1043,6 +1043,14 @@ public:
                 !BridgeProxyGroupId && !BridgePileId;
         }
 
+        bool NeedsMirror3dcRecoveryBeforeBridgeConversion() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            const auto config = GetMirror3dcConfiguration();
+            return ErasureSpecies == TErasureType::ErasureMirror3dc && (config.State != TGroupState::NORMAL ||
+                std::ranges::any_of(config.Realms, [](auto state) { return state != TDataCenterState::INCLUDED; }));
+        }
+
         // the bridged group being made ordinary one (its pool is not bridged anymore) keeps its authority part only,
         // the part in the pile is going away then
         bool IsBridgePartDropped(TBridgePileId bridgePileId, bool poolBridgeMode) const {
@@ -2186,6 +2194,7 @@ public:
     TActorId GroupStateActorId;
     using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
     TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
+    bool AllowsMirror3dcStateManagement(const TGroupInfo& group, const TStoragePoolInfo& pool) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;

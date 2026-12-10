@@ -859,6 +859,7 @@ struct Schema : NIceDb::Schema {
         struct SmallBlobsQuotaExceeded : Column<33, NScheme::NTypeIds::Bool> {};
         struct TablesMetricsLevel : Column<34, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
+        struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -896,7 +897,8 @@ struct Schema : NIceDb::Schema {
             ColumnTableColumnsLimit,
             SmallBlobsQuotaExceeded,
             TablesMetricsLevel,
-            StorageSpaceExhausted
+            StorageSpaceExhausted,
+            TiersLimit
         >;
     };
 
@@ -940,6 +942,7 @@ struct Schema : NIceDb::Schema {
         struct ImportsLimit : Column<28, NScheme::NTypeIds::Uint64> {};
         struct ColumnTableColumnsLimit : Column<29, NScheme::NTypeIds::Uint64> {};
         struct TablesMetricsLevel : Column<30, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
+        struct TiersLimit : Column<31, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -972,7 +975,8 @@ struct Schema : NIceDb::Schema {
             ExportsLimit,
             ImportsLimit,
             ColumnTableColumnsLimit,
-            TablesMetricsLevel
+            TablesMetricsLevel,
+            TiersLimit
         >;
     };
 

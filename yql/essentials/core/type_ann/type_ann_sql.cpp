@@ -3795,7 +3795,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                                     filtered.AddColumn(column.LogicalName);
                                                 }
                                             }
-                                            o = std::move(filtered);
+                                            o = filtered;
                                         }
                                     } else if (lambda.Tail().IsCallable({"YqlQualifiedStar", "PgQualifiedStar"}) || (IsRegexStar(lambda.Tail()) && lambda.Tail().ChildrenSize() == 2)) {
                                         const auto regex = MakeStarRegex(lambda.Tail(), ctx.Expr);

@@ -94,14 +94,14 @@ namespace NKikimr {
         void TBarriersDs::BuildMemView() {
             TBase::TLevelIndexSnapshot snap = TBase::GetIndexSnapshot();
             TBase::TLevelIndexSnapshot::TForwardIterator it(Settings.HullCtx, &snap);
-            THeapIterator<TKeyBarrier, TMemRecBarrier, true> heapIt(&it);
+
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(Settings.HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
                 MemView->Update(key, memRec);
                 return true;
             };
-            heapIt.Walk(TKeyBarrier::First(), &merger, callback);
+            it.Walk(TKeyBarrier::First(), &merger, callback);
         }
 
     } // NBarriers

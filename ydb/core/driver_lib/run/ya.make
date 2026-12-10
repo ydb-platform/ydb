@@ -143,6 +143,8 @@ PEERDIR(
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/tx/sequenceproxy
     ydb/core/tx/sequenceshard
     ydb/core/tx/time_cast
@@ -180,6 +182,7 @@ PEERDIR(
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery

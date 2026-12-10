@@ -2410,6 +2410,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         // Shared storage contributes one owner, regardless of its serverless databases.
                         const ui64 owners = 3 + options.DatabaseCountsBridgedRoot - options.DatabaseCountsMixedOwner;
                         snapshot->set_bridge_databases(owners);
+                        snapshot->set_non_bridge_databases(options.DatabaseCountsBridgedRoot ? 0 : 1);
                         auto* global = snapshot->mutable_bridge_databases_by_sync_status();
                         global->set_total(owners);
                         global->set_synced(1 + options.DatabaseCountsBridgedRoot);
@@ -2438,6 +2439,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                             row->mutable_databases()->set_not_required(counts->not_required() + 2);
                         }
                         if (options.DatabaseCountsLegacyResponse || options.DatabaseCountsLegacyPileCounts) {
+                            snapshot->clear_non_bridge_databases();
                             snapshot->clear_bridge_databases_by_sync_status();
                         }
                         if (options.DatabaseCountsLegacyResponse) {
@@ -2622,7 +2624,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         const auto& piles = bridgeInfo["Piles"].GetArraySafe();
-        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 11);
+        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 12);
         UNIT_ASSERT_VALUES_EQUAL(piles.size(), 3);
         for (const auto& pile : piles) {
             UNIT_ASSERT(!pile.Has("DatabaseCountsBySyncStatus"));
@@ -2634,12 +2636,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(piles[1]["Sync"]["SecondsLeft"].GetStringRobust(), "12");
         if (staleGeneration) {
             UNIT_ASSERT(!bridgeInfo.Has("BridgeDatabases"));
+            UNIT_ASSERT(!bridgeInfo.Has("NonBridgeDatabases"));
             UNIT_ASSERT(!bridgeInfo.Has("DatabaseCountsBySyncStatus"));
             UNIT_ASSERT(bridgeInfo.Has("BridgeDatabasesComplete"));
             UNIT_ASSERT(!bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         } else {
             UNIT_ASSERT(bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
             UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "3");
+            UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["NonBridgeDatabases"].GetStringRobust(), "1");
             const auto& counts = bridgeInfo["DatabaseCountsBySyncStatus"];
             for (const char* status : {"SYNCED", "PENDING"}) {
                 UNIT_ASSERT_VALUES_EQUAL(counts[status].GetStringRobust(), "1");
@@ -2680,6 +2684,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "4");
+        UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["NonBridgeDatabases"].GetStringRobust(), "0");
         UNIT_ASSERT(bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["DatabaseCountsBySyncStatus"]["SYNCED"].GetStringRobust(), "2");
     }
@@ -2721,6 +2726,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const auto& bridgeInfo = json["BridgeInfo"];
         UNIT_ASSERT_VALUES_EQUAL(bridgeInfo["BridgeDatabases"].GetStringRobust(), "3");
+        UNIT_ASSERT(!bridgeInfo.Has("NonBridgeDatabases"));
         UNIT_ASSERT(!bridgeInfo["BridgeDatabasesComplete"].GetBoolean());
         UNIT_ASSERT(!bridgeInfo.Has("DatabaseCountsBySyncStatus"));
         for (const auto& pile : bridgeInfo["Piles"].GetArraySafe()) {
@@ -3038,6 +3044,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
+    Y_UNIT_TEST(ClusterBridgeReportsSuspendedPile) {
+        const auto json = GetClusterBridgeInfo({.RemoteState = NKikimrBridge::TClusterState::SUSPENDED});
+        const auto& piles = json["BridgeInfo"]["Piles"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(piles.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(piles[1]["Name"].GetStringSafe(), "pile2");
+        UNIT_ASSERT_VALUES_EQUAL(piles[1]["State"].GetStringSafe(), "SUSPENDED");
+    }
+
     Y_UNIT_TEST_TWIN(ClusterBridgeWhiteboardTimeout, offloadMerge) {
         const auto json = GetClusterBridgeInfo({.OffloadMerge = offloadMerge, .DropWhiteboard = true});
         const auto& piles = json["BridgeInfo"]["Piles"].GetArraySafe();
@@ -3236,6 +3250,99 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         UNIT_ASSERT_VALUES_EQUAL(tenant["TablesStorage"].GetArray().size(), 1);
         CheckTablesStorage(tenant, "SSD", 100, 800, 1000);
+    }
+
+    Y_UNIT_TEST(TenantInfoDiskSpaceQuotaUsageOfRootHostedSubDomain)
+    {
+        // A subdomain without its own schemeshard: no SchemeShard in its processing params,
+        // its quotas are enforced and described by the schemeshard that owns its path.
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134))
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TActorId sender = runtime.AllocateEdgeActor();
+
+        const TString subDomainPath = "/Root/sub";
+        const ui64 rootSchemeShard = runtime.GetAppData().DomainsInfo->GetDomain()->SchemeRoot;
+        const TPathId subDomainKey(rootSchemeShard, 100);
+        bool described = false;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvTxProxySchemeCache::EvNavigateKeySetResult: {
+                    auto* x = reinterpret_cast<TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
+                    TSchemeCacheNavigate::TEntry& entry((*x)->Get()->Request->ResultSet.front());
+                    if (CanonizePath(entry.Path) == subDomainPath) {
+                        entry.Status = TSchemeCacheNavigate::EStatus::Ok;
+                        entry.Kind = TSchemeCacheNavigate::EKind::KindSubdomain;
+                        entry.DomainInfo = MakeIntrusive<TDomainInfo>(subDomainKey, subDomainKey);
+                    }
+                    break;
+                }
+                case TEvStateStorage::EvBoardInfo: {
+                    // the database has no nodes of its own, the request is served here
+                    auto* record = ev->Get<TEvStateStorage::TEvBoardInfo>();
+                    if (record->Path == MakeEndpointsBoardPath(subDomainPath)) {
+                        const_cast<TEvStateStorage::TEvBoardInfo::EStatus&>(record->Status) =
+                            TEvStateStorage::TEvBoardInfo::EStatus::Ok;
+                    }
+                    break;
+                }
+                case TEvSchemeShard::EvDescribeSchemeResult: {
+                    // the root schemeshard answers for the path; the subdomain itself is not created
+                    auto& record = *ev->Get<TEvSchemeShard::TEvDescribeSchemeResult>()->MutableRecord();
+                    if (record.GetPath() == subDomainPath) {
+                        described = true;
+                        record.SetStatus(NKikimrScheme::StatusSuccess);
+                        auto& domain = *record.MutablePathDescription()->MutableDomainDescription();
+                        domain.Clear();
+                        auto& quotaUsage = *domain.MutableDiskSpaceQuotaUsage();
+                        quotaUsage.SetMode(NKikimrSubDomains::TDiskSpaceQuotaUsage::MODE_OVERALL);
+                        auto* entry = quotaUsage.AddEntries();
+                        entry->SetPoolKind("");
+                        entry->SetUsage(1500);
+                        entry->SetSoftQuota(800);
+                        entry->SetHardQuota(1000);
+                        domain.MutableDomainState()->SetDiskQuotaExceeded(true);
+                    }
+                    break;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            "GET /viewer/tenantinfo?database=/Root/sub&storage=true&direct=true&use_cache=false HTTP/1.1\r\n\r\n",
+            endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Response->Status, "200", result->Response->Body);
+        UNIT_ASSERT_C(described, "the subdomain was not described by the schemeshard that owns its path");
+
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(result->Response->Body, &json, true);
+        const NJson::TJsonValue* tenant = nullptr;
+        for (const auto& item : json["TenantInfo"].GetArray()) {
+            if (item["Name"].GetString() == subDomainPath) {
+                tenant = &item;
+            }
+        }
+        UNIT_ASSERT_C(tenant, result->Response->Body);
+        UNIT_ASSERT_VALUES_EQUAL_C((*tenant)["DomainState"]["DiskQuotaExceeded"].GetBoolean(), true,
+            tenant->GetStringRobust());
+        const auto& quotaUsage = (*tenant)["DiskSpaceQuotaUsage"];
+        UNIT_ASSERT_C(quotaUsage.IsMap(), tenant->GetStringRobust());
+        UNIT_ASSERT_VALUES_EQUAL_C(quotaUsage["Entries"].GetArray().size(), 1, quotaUsage.GetStringRobust());
+        const auto& entry = quotaUsage["Entries"][0];
+        UNIT_ASSERT_VALUES_EQUAL(entry["Usage"].GetString(), "1500");
+        UNIT_ASSERT_VALUES_EQUAL(entry["SoftQuota"].GetString(), "800");
+        UNIT_ASSERT_VALUES_EQUAL(entry["HardQuota"].GetString(), "1000");
     }
 
     Y_UNIT_TEST(StorageLimitsCappedByUserChunkPool) {

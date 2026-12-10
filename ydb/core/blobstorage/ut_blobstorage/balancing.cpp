@@ -27,18 +27,24 @@ TString ToString(const TPartsLocations& partsLocations) {
 
 
 struct TTestEnv {
-    TTestEnv(ui32 nodeCount, TBlobStorageGroupType erasure)
+    TTestEnv(ui32 nodeCount, TBlobStorageGroupType erasure, ui32 minHugeBlobInBytes = 0, TFeatureFlags flags = {})
     : Env({
         .NodeCount = nodeCount,
         .VDiskReplPausedAtStart = false,
         .Erasure = erasure,
-        .ConfigPreprocessor = [](ui32, TNodeWardenConfig& conf) {
+        .ConfigPreprocessor = [minHugeBlobInBytes](ui32, TNodeWardenConfig& conf) {
             auto* balancingConf = conf.BlobStorageConfig->MutableVDiskBalancingConfig();
             balancingConf->SetEnableSend(true);
             balancingConf->SetEnableDelete(true);
             balancingConf->SetBalanceOnlyHugeBlobs(false);
             balancingConf->SetSecondsToSleepIfNothingToDo(1);
+            if (minHugeBlobInBytes) {
+                auto* device = conf.BlobStorageConfig->MutableVDiskPerformanceSettings()->AddVDiskTypes();
+                device->SetPDiskType(NKikimrBlobStorage::ROT);
+                device->SetMinHugeBlobSizeInBytes(minHugeBlobInBytes);
+            }
         },
+        .FeatureFlags = flags,
     })
     {
         Env.CreateBoxAndPool(1, 1);
@@ -603,6 +609,33 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
     }
     Y_UNIT_TEST(TestStopOneNode_Mirror3dc_HugeBlob) {
         TStopOneNodeTest{TTestEnv(9, TBlobStorageGroupType::ErasureMirror3dc), GenRandomBuffer(521_KB)}.RunTest();
+    }
+
+    Y_UNIT_TEST(InheritedInlinePartBatching) {
+        for (const bool enabled : {false, true}) {
+            TFeatureFlags flags;
+            flags.SetEnablePerPoolHugeBlobSize(enabled);
+            TStopOneNodeTest test{TTestEnv(9, TBlobStorageGroupType::ErasureMirror3dc, 1_MB, flags), GenRandomBuffer(640_KB)};
+            bool sawBatch = false, sawSingle = false;
+            test.Env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVMultiPut) {
+                    const auto* batch = ev->Get<TEvBlobStorage::TEvVMultiPut>();
+                    if (batch->Record.GetMsgQoS().HasBalancingVDiskId()) {
+                        for (size_t i = 0; i < batch->Record.ItemsSize(); ++i) {
+                            sawBatch |= batch->GetBufferBytes(i) == test.data.size();
+                        }
+                    }
+                } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut) {
+                    const auto* put = ev->Get<TEvBlobStorage::TEvVPut>();
+                    sawSingle |= put->Record.GetMsgQoS().HasBalancingVDiskId() && put->GetBufferBytes() == test.data.size();
+                }
+                return true;
+            };
+            test.RunTest();
+            test.Env->Runtime->FilterFunction = {};
+            UNIT_ASSERT_VALUES_EQUAL(sawBatch, !enabled);
+            UNIT_ASSERT_VALUES_EQUAL(sawSingle, enabled);
+        }
     }
 
     Y_UNIT_TEST(TestRandom_Block42) {

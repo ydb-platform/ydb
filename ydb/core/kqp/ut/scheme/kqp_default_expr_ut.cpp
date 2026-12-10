@@ -3406,6 +3406,75 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         checkAfterMaintenance(7, "[[1;[10];[42u]];[2;[20];#];[3;[30];[7u]];[4;[40];[43u]];[5;[50];[43u]];[6;[60];[43u]];[7;[70];[43u]]]");
     }
 
+    void RunTtlPass(Tests::TServer& server) {
+        auto& runtime = *server.GetRuntime();
+        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/TestTable");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        using TEraseResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back([tabletId = shards.front()](IEventHandle& event) {
+            if (event.GetTypeRewrite() != TEraseResponse::EventType) {
+                return false;
+            }
+            const auto& response = event.Get<TEraseResponse>()->Record;
+            if (response.GetTabletID() != tabletId) {
+                return false;
+            }
+            const auto status = response.GetStatus();
+            using TStatus = TEraseResponse::ProtoRecordType;
+            if (status == TStatus::ACCEPTED || status == TStatus::PARTIAL) {
+                return false;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(status, TStatus::OK, response.ShortDebugString());
+            return true;
+        });
+
+        TControlBoard::SetValue(true, runtime.GetAppData().Icb->SchemeShardControls.AllowConditionalEraseOperations);
+        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+        UNIT_ASSERT_C(runtime.DispatchEvents(options, TDuration::Minutes(5)), "conditional erase did not finish");
+    }
+
+    Y_UNIT_TEST_QUAD(TtlOnDefaultOrStoredGeneratedColumn, OnGenerated, WithIndex) {
+        const auto config = DefaultExprAppConfig({.GeneratedStored = true});
+        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& server = fixture.Runner().GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        runtime.SetFastSimulatedTime(false);
+        TControlBoard::SetValue(false, runtime.GetAppData().Icb->SchemeShardControls.AllowConditionalEraseOperations);
+        runtime.AdvanceCurrentTime(TDuration::Minutes(2));
+
+        fixture.Exec(Sprintf(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                created Timestamp DEFAULT IF(RandomNumber(1) * 0ul = 0ul,
+                    Timestamp("1970-01-01T00:00:01Z"), Timestamp("1970-01-01T00:00:00Z")),
+                extended Timestamp,
+                expires Timestamp GENERATED ALWAYS AS (COALESCE(extended, created)) STORED,
+                %s
+                PRIMARY KEY (k)
+            ) WITH (TTL = Interval("PT1M") ON %s);
+        )", WithIndex ? "INDEX by_expires GLOBAL ON (expires) COVER (created)," : "",
+            OnGenerated ? "expires" : "created"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+        fixture.Exec(R"(
+            INSERT INTO TestTable (k, created) VALUES (3, NULL), (4, Timestamp("1970-01-01T01:00:00Z"));
+        )");
+        fixture.Exec(R"(UPDATE TestTable SET extended = Timestamp("1970-01-01T01:00:00Z") WHERE k = 2;)");
+
+        auto checkRows = [&](const char* expected) {
+            fixture.Check("SELECT k, created, expires FROM TestTable ORDER BY k;", expected);
+            if (WithIndex) {
+                fixture.Check("SELECT k, created, expires FROM TestTable VIEW by_expires ORDER BY k;", expected);
+            }
+        };
+        checkRows("[[1;[1000000u];[1000000u]];[2;[1000000u];[3600000000u]];[3;#;#];[4;[3600000000u];[3600000000u]]]");
+        RunTtlPass(server);
+        checkRows(OnGenerated
+            ? "[[2;[1000000u];[3600000000u]];[3;#;#];[4;[3600000000u];[3600000000u]]]"
+            : "[[3;#;#];[4;[3600000000u];[3600000000u]]]");
+    }
+
     Y_UNIT_TEST(TtlUsesStoredTimestampsAfterDefaultChange) {
         TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto& server = fixture.Runner().GetTestServer();
@@ -3437,31 +3506,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const char* rows = "SELECT k, ts FROM TestTable ORDER BY k;";
         fixture.Check(rows, "[[1;[1000000u]];[2;[3600000000u]];[3;#];[4;[7200000000u]]]");
 
-        const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/TestTable");
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-
-        using TEraseResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
-        TDispatchOptions options;
-        options.FinalEvents.emplace_back([tabletId = shards.front()](IEventHandle& event) {
-            if (event.GetTypeRewrite() != TEraseResponse::EventType) {
-                return false;
-            }
-            const auto& response = event.Get<TEraseResponse>()->Record;
-            if (response.GetTabletID() != tabletId) {
-                return false;
-            }
-            const auto status = response.GetStatus();
-            using TStatus = TEraseResponse::ProtoRecordType;
-            if (status == TStatus::ACCEPTED || status == TStatus::PARTIAL) {
-                return false;
-            }
-            UNIT_ASSERT_VALUES_EQUAL_C(status, TStatus::OK, response.ShortDebugString());
-            return true;
-        });
-
-        TControlBoard::SetValue(true, allowErase);
-        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
-        UNIT_ASSERT_C(runtime.DispatchEvents(options, TDuration::Minutes(5)), "conditional erase did not finish");
+        RunTtlPass(server);
         fixture.Check(rows, "[[2;[3600000000u]];[3;#];[4;[7200000000u]]]");
     }
 

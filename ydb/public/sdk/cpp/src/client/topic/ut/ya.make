@@ -15,7 +15,6 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
-    library/cpp/logger
     library/cpp/testing/common
     ydb/library/persqueue
     ydb/public/api/grpc

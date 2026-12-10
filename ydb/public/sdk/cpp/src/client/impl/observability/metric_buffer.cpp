@@ -1,5 +1,3 @@
-#include "metric_buffer.h"
-
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metric_buffer.h>
 
 #include <algorithm>
@@ -699,10 +697,6 @@ public:
         }
     }
 
-    IMetricRegistry& GetUnderlying() const {
-        return *Core_->Underlying();
-    }
-
     std::shared_ptr<ICounter> Counter(const std::string& name,
                                        const TLabels& labels,
                                        const std::string& description,
@@ -789,20 +783,6 @@ std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
                                                     std::move(settings));
     core->Start();
     return std::make_shared<TBufferedMetricRegistry>(std::move(core));
-}
-
-std::shared_ptr<ICounter> RegisterCounterWithoutMetricBuffer(
-    IMetricRegistry& registry, const std::string& name, const TLabels& labels,
-    const std::string& description, const std::string& unit)
-{
-    auto* underlying = &registry;
-    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
-        underlying = &buffered->GetUnderlying();
-    }
-    if (auto* writerRegistry = dynamic_cast<IWriterCounterRegistry*>(underlying)) {
-        return writerRegistry->WriterCounter(name, labels, description, unit);
-    }
-    return underlying->Counter(name, labels, description, unit);
 }
 
 bool FlushBufferedMetricRegistry(const std::shared_ptr<NMetrics::IMetricRegistry>& registry) {

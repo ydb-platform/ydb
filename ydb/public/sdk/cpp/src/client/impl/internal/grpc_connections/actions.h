@@ -69,30 +69,17 @@ public:
     virtual void OnAlarm() = 0;
     virtual void OnError() = 0;
 
-    bool Start(bool trackAdmission = false) {
+    void Start() {
         Y_ABORT_UNLESS(this->Context_, "Missing shared context");
         auto context = this->Context_->CreateContext();
-        if (!context) {
-            return false;
-        }
         {
             std::lock_guard lock(Mutex_);
-            const auto arm = [&] {
-                LocalContext_ = context;
-                Alarm_.Set(this->Context_->CompletionQueue(), Deadline_, PrepareTag());
-            };
-            if (trackAdmission) {
-                if (!context->TrySubmit(arm)) {
-                    return false;
-                }
-            } else {
-                arm();
-            }
+            LocalContext_ = context;
+            Alarm_.Set(this->Context_->CompletionQueue(), Deadline_, PrepareTag());
         }
         context->SubscribeStop([self = TPtr(this)] {
             self->Stop();
         });
-        return true;
     }
 
     void Stop() {

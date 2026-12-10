@@ -1,9 +1,8 @@
-#include "write_session.h"
-
 #include <util/system/byteorder.h>
 #include <util/system/thread.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/producer.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <library/cpp/string_utils/url/url.h>
 #include <util/digest/murmur.h>
 #include <util/string/hex.h>
@@ -24,20 +23,14 @@ TDescribeTopicResult DescribeTopicWithRetries(
     const std::string& path,
     const TDescribeTopicSettings& settings,
     const TDbDriverStatePtr& dbDriverState,
-    const std::string& logPrefix,
-    const std::shared_ptr<TWriterMetrics>& writerMetrics) {
+    const std::string& logPrefix) {
     for (size_t attempt = 1; attempt <= DESCRIBE_TOPIC_ATTEMPTS; ++attempt) {
         auto result = client->DescribeTopic(path, settings).GetValueSync();
         if (result.IsSuccess() && !result.GetTopicDescription().GetPartitions().empty()) {
             return result;
         }
 
-        const bool lastAttempt = attempt == DESCRIBE_TOPIC_ATTEMPTS;
-        if (writerMetrics) {
-            writerMetrics->RecordError(result.IsSuccess() ? EStatus::INTERNAL_ERROR : result.GetStatus(),
-                lastAttempt ? TWriterMetrics::ERetryDecision::Stop : TWriterMetrics::ERetryDecision::Retry);
-        }
-        if (lastAttempt) {
+        if (attempt == DESCRIBE_TOPIC_ATTEMPTS) {
             return result;
         }
 
@@ -203,27 +196,9 @@ bool TProducer::TIdleSession::IsExpired() const {
 
 TProducer::TSplittedPartitionWorker::TSplittedPartitionWorker(TProducer* producer, std::uint32_t partitionId)
     : Producer(producer)
-    , WriterMetrics(producer->WriterMetrics)
     , PartitionId(partitionId)
 {
     LOG_LAZY(Producer->DbDriverState->Log, TLOG_INFO, Producer->LogPrefix() << "Creating splitted partition worker for partition " << PartitionId);
-}
-
-void TProducer::TSplittedPartitionWorker::RecordInactivePartition(EStatus error) {
-    if (WriterMetrics) {
-        PendingDescribeError = error;
-    }
-}
-
-TProducer::TSplittedPartitionWorker::~TSplittedPartitionWorker() {
-    if (WriterMetrics) {
-        // Close can leave the recovery worker reachable by another callback.
-        // Destroying this worker is the last opportunity to resolve its cause.
-        PublishPendingDescribeError(TWriterMetrics::ERetryDecision::Stop);
-        if ((State == EState::PendingDescribe || State == EState::GotDescribe) && DescribeTopicFuture.HasValue()) {
-            ObserveUnprocessedDescribeResult();
-        }
-    }
 }
 
 std::string TProducer::TSplittedPartitionWorker::GetStateName() const {
@@ -260,9 +235,6 @@ void TProducer::TSplittedPartitionWorker::DoWork() {
     switch (State) {
         case EState::Init: {
             DescribeTopicFuture = Producer->Client->DescribeTopic(Producer->Settings.Path_, TDescribeTopicSettings());
-            if (WriterMetrics) {
-                PublishPendingDescribeError(TWriterMetrics::ERetryDecision::Retry);
-            }
             lock.unlock();
             std::weak_ptr<TSplittedPartitionWorker> self = weak_from_this();
             DescribeTopicFuture.Subscribe([self, producer](const NThreading::TFuture<TDescribeTopicResult>&) {
@@ -374,51 +346,9 @@ bool TProducer::TSplittedPartitionWorker::IsInit() const {
     return State == EState::Init;
 }
 
-void TProducer::TSplittedPartitionWorker::PublishPendingDescribeError(TWriterMetrics::ERetryDecision decision) {
-    if (auto error = std::exchange(PendingDescribeError, std::nullopt)) {
-        WriterMetrics->RecordError(*error, decision);
-    }
-}
-
-void TProducer::TSplittedPartitionWorker::RecordDescribeError(EStatus error, bool terminal) {
-    if (!WriterMetrics) {
-        return;
-    }
-    if (terminal) {
-        WriterMetrics->RecordError(error, TWriterMetrics::ERetryDecision::Stop);
-    } else {
-        PendingDescribeError = error;
-    }
-}
-
-void TProducer::TSplittedPartitionWorker::ObserveUnprocessedDescribeResult() try {
-    const auto& describe = DescribeTopicFuture.GetValue();
-    const auto& partitions = describe.GetTopicDescription().GetPartitions();
-    const auto parent = std::find_if(partitions.begin(), partitions.end(), [&](const auto& partition) {
-        return partition.GetPartitionId() == PartitionId;
-    });
-    const auto children = parent == partitions.end() ? std::vector<std::uint64_t>{} : parent->GetChildPartitionIds();
-    if (children.empty()) {
-        RecordDescribeError(describe.IsSuccess() ? EStatus::INTERNAL_ERROR : describe.GetStatus(), true);
-        return;
-    }
-    for (const auto child : children) {
-        if (std::none_of(partitions.begin(), partitions.end(), [&](const auto& partition) {
-                return partition.GetPartitionId() == static_cast<std::uint32_t>(child);
-            })) {
-            RecordDescribeError(EStatus::INTERNAL_ERROR, true);
-            return;
-        }
-    }
-} catch (...) {
-    // Reading the child IDs can allocate. Metrics must not throw during teardown.
-    return;
-}
-
 void TProducer::TSplittedPartitionWorker::HandleDescribeResult() {
     std::vector<std::uint32_t> newPartitionsIds;
-    const auto& describe = DescribeTopicFuture.GetValue();
-    const auto& partitions = describe.GetTopicDescription().GetPartitions();
+    const auto& partitions = DescribeTopicFuture.GetValue().GetTopicDescription().GetPartitions();
     for (const auto& partition : partitions) {
         if (partition.GetPartitionId() != PartitionId) {
             continue;
@@ -432,11 +362,7 @@ void TProducer::TSplittedPartitionWorker::HandleDescribeResult() {
     }
 
     if (newPartitionsIds.empty()) {
-        const bool exhausted = ++Retries >= 40;
-        if (Producer->WriterMetrics) {
-            RecordDescribeError(describe.IsSuccess() ? EStatus::INTERNAL_ERROR : describe.GetStatus(), exhausted);
-        }
-        if (exhausted) {
+        if (++Retries >= 40) {
             // Server keeps returning incomplete describe responses; give up gracefully
             // instead of aborting the whole user process.
             LOG_LAZY(Producer->DbDriverState->Log, TLOG_ERR, Producer->LogPrefix()
@@ -473,7 +399,6 @@ void TProducer::TSplittedPartitionWorker::HandleDescribeResult() {
                 << "Describe response for partition " << PartitionId
                 << " references child partition " << newPartitionId
                 << " without a describe entry; failing worker.");
-            RecordDescribeError(EStatus::INTERNAL_ERROR, true);
             MoveTo(EState::Failed);
             return;
         }
@@ -617,9 +542,7 @@ void TProducer::TEventsWorker::HandleReadyToAcceptEvent(std::uint32_t partition,
     Producer->MessagesWorker->HandleContinuationToken(partition, std::move(event.ContinuationToken));
 }
     
-void TProducer::TEventsWorker::HandleSessionClosedEvent(
-    TSessionClosedEvent&& event, std::uint32_t partition, bool deferredPublicationRejected)
-{
+void TProducer::TEventsWorker::HandleSessionClosedEvent(TSessionClosedEvent&& event, std::uint32_t partition) {
     if (event.IsSuccess()) {
         return;
     }
@@ -630,14 +553,13 @@ void TProducer::TEventsWorker::HandleSessionClosedEvent(
     }
 
     if (IsInactivePartitionError(event.GetStatus(), event.GetIssues())) {
-        Producer->HandleAutoPartitioning(partition, event.GetStatus());
+        if (Producer->WriterMetrics) { Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Retry, event.GetStatus()); }
+        Producer->HandleAutoPartitioning(partition);
         return;
     }
 
     if (!CloseEvent.has_value()) {
-        if (deferredPublicationRejected && event.GetStatus() == EStatus::BAD_REQUEST && Producer->WriterMetrics) {
-            Producer->WriterMetrics->RecordError(EStatus::BAD_REQUEST, TWriterMetrics::ERetryDecision::Stop);
-        }
+        if (Producer->WriterMetrics) { Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, event.GetStatus()); }
         CloseEvent = std::move(event);
     }
     Producer->NonBlockingClose();
@@ -651,8 +573,7 @@ bool TProducer::TEventsWorker::RunEventLoop(WrappedWriteSessionPtr wrappedSessio
         }
 
         if (auto sessionClosedEvent = std::get_if<TSessionClosedEvent>(&*event); sessionClosedEvent) {
-            HandleSessionClosedEvent(std::move(*sessionClosedEvent), partition,
-                wrappedSession->Session->IsDeferredPublicationRejected());
+            HandleSessionClosedEvent(std::move(*sessionClosedEvent), partition);
             return true;
         }
 
@@ -826,6 +747,7 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
             }
         }
         Producer->MessagesWritten++;
+        if (Producer->WriterMetrics) { Producer->WriterMetrics->OnWritten(1); }
         messagesWorker->HandleAck();
     };
 
@@ -1038,6 +960,7 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
     auto partitionId = partitionIt->second.PartitionId_;
     auto producerId = GetProducerId(partitionId);
     TWriteSessionSettings alteredSettings = Producer->Settings;
+    if (!alteredSettings.WriterName_.empty()) { alteredSettings.WriterName({}); }
 
     alteredSettings
         .ProducerId(producerId)
@@ -1053,7 +976,7 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
         alteredSettings.PartitionId(partitionId);
     }
     auto writeSession = std::make_shared<TWriteSessionWrapper>(
-        Producer->Client->CreateProducerWriteSession(alteredSettings, directToPartition, Producer->WriterMetrics),
+        Producer->Client->CreateWriteSession(alteredSettings, directToPartition),
         partition,
         directToPartition
     );
@@ -1387,7 +1310,7 @@ bool TProducer::TMessagesWorker::SendMessage(WrappedWriteSessionPtr wrappedSessi
     
     Producer->Metrics.IncOutgoingMessages();
     auto builtMessage = message.BuildMessage();
-    wrappedSession->Session->WriteFromProducer(std::move(*continuationToken), std::move(builtMessage), message.WriterMessageMetrics);
+    wrappedSession->Session->Write(std::move(*continuationToken), std::move(builtMessage));
     return true;
 }
 
@@ -1439,6 +1362,14 @@ void TProducer::TMessagesWorker::PopInFlightMessage() {
         Producer->FlushPromises.push_back(std::make_pair(std::move(flushPromise), flushResult));
     }
     InFlightMessages.pop_front();
+}
+
+void TProducer::TMessagesWorker::AddMessage(
+    const std::string& key,
+    const std::string& choosePartitionKey,
+    TWriteMessage&& message,
+    std::uint32_t partition) {
+    PushInFlightMessage(partition, TMessageInfo(key, choosePartitionKey, std::move(message), partition));
 }
 
 void TProducer::TMessagesWorker::AddMessage(TMessageInfo&& message) {
@@ -1534,11 +1465,7 @@ void TProducer::TMessagesWorker::ScheduleResendMessages(std::uint32_t partition,
             }
             ++ackIdx;
         }
-        const auto& metrics = (*resendIt)->WriterMessageMetrics;
-        if (metrics && metrics->Sent.load(std::memory_order_relaxed)) {
-            Producer->WriterMetrics->RecordWritten(metrics);
-        }
-        ++resendIt;
+        ++resendIt;     
     }
 
     if (!acksToSend.empty()) {
@@ -1695,13 +1622,14 @@ TProducer::TProducer(
     const TProducerSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState)
+    TDbDriverStatePtr dbDriverState,
+    std::shared_ptr<TWriterMetrics> writerMetrics)
     : Id(CreateGuidAsString()),
     Connections(connections),
     Client(client),
     DbDriverState(dbDriverState),
+    WriterMetrics(std::move(writerMetrics)),
     Metrics(this),
-    WriterMetrics(client->CreateWriterMetrics(settings)),
     Settings(settings)
 {
     if (settings.ProducerIdPrefix_.empty()) {
@@ -1721,7 +1649,7 @@ TProducer::TProducer(
     }
 
     TDescribeTopicSettings describeTopicSettings;
-    auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix(), WriterMetrics);
+    auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix());
     auto partitions = topicConfig.GetTopicDescription().GetPartitions();
     std::sort(partitions.begin(), partitions.end(), [](const auto& a, const auto& b) -> bool {
         return a.GetPartitionId() < b.GetPartitionId();
@@ -2096,15 +2024,9 @@ void TProducer::GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSessio
         IsInactivePartitionError(receivedSessionClosedEvent->GetStatus(), receivedSessionClosedEvent->GetIssues()))
     {
         LOG_LAZY(DbDriverState->Log, TLOG_ERR, LogPrefix() << "Failed to get session closed event");
-        // A failed ancestor bootstrap already reported its terminal status. The
-        // fallback status closes the logical Producer without creating a second error.
-        if (WriterMetrics && sessionClosedEvent && (!receivedSessionClosedEvent || receivedSessionClosedEvent->IsSuccess())) {
-            WriterMetrics->RecordError(sessionClosedEvent->GetStatus(), TWriterMetrics::ERetryDecision::Stop);
-        }
         EventsWorker->HandleSessionClosedEvent(std::move(*sessionClosedEvent), wrappedSession->Partition);
     } else {
-        EventsWorker->HandleSessionClosedEvent(std::move(*receivedSessionClosedEvent), wrappedSession->Partition,
-            wrappedSession->Session->IsDeferredPublicationRejected());
+        EventsWorker->HandleSessionClosedEvent(std::move(*receivedSessionClosedEvent), wrappedSession->Partition);
     }
 }
 
@@ -2218,16 +2140,9 @@ TWriteResult TProducer::WriteToExplicitPartition(
             return *error;
         }
 
-        const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
-        TMessageInfo messageInfo(std::string{}, std::string{}, std::move(message), partition);
-        if (WriterMetrics) {
-            messageInfo.WriterMessageMetrics = WriterMetrics->MakeMessageMetrics();
-        }
         Metrics.IncIncomingMessages();
-        MessagesWorker->AddMessage(std::move(messageInfo));
-        if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize);
-        }
+        MessagesWorker->AddMessage(std::string{}, std::string{}, std::move(message), partition);
+        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
         RunUserEventLoop();
     }
 
@@ -2455,22 +2370,15 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
             return *error;
         }
 
-        const auto uncompressedSize = WriterMetrics ? TWriterMetrics::GetUncompressedSize(message) : 0;
         try {
-            TMessageInfo messageInfo(std::move(message));
-            if (WriterMetrics) {
-                messageInfo.WriterMessageMetrics = WriterMetrics->MakeMessageMetrics();
-            }
-            ClientRequests.Enqueue(TClientRequest(std::move(messageInfo)));
+            ClientRequests.Enqueue(TClientRequest(TMessageInfo(std::move(message))));
         } catch (...) {
             ReleaseReservedMemory(memoryUsage);
             throw;
         }
 
-        if (WriterMetrics) {
-            WriterMetrics->RecordAccepted(uncompressedSize);
-        }
         Metrics.IncIncomingMessages();
+        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
         RequestMainWorkerRun(-1);
 
         return TWriteResult{
@@ -2542,12 +2450,9 @@ TInstant TProducer::GetCloseDeadline() {
     return CloseDeadline;
 }
 
-void TProducer::HandleAutoPartitioning(std::uint32_t partition, EStatus error) {
+void TProducer::HandleAutoPartitioning(std::uint32_t partition) {
     auto splittedPartitionWorker = std::make_shared<TSplittedPartitionWorker>(this, partition);
-    const auto [it, inserted] = SplittedPartitionWorkers.try_emplace(partition, std::move(splittedPartitionWorker));
-    if (inserted) {
-        it->second->RecordInactivePartition(error);
-    }
+    SplittedPartitionWorkers.try_emplace(partition, splittedPartitionWorker);
 }
 
 TWriterCounters::TPtr TProducer::GetCounters() {

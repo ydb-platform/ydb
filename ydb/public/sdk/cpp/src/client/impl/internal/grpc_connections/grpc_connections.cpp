@@ -207,8 +207,7 @@ class TScheduledObject : public TThrRefBase {
 protected:
     TScheduledObject() { }
 
-    void Start(TDuration timeout, IQueueClientContextProvider* provider,
-               const std::shared_ptr<NYdbGrpc::TRequestStart>& start = {}) {
+    void Start(TDuration timeout, IQueueClientContextProvider* provider) {
         CallbackGuardFactory = provider->GetCallbackGuardFactory();
         auto context = provider->CreateContext();
         if (!context) {
@@ -220,25 +219,15 @@ protected:
             gpr_now(GPR_CLOCK_MONOTONIC),
             gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN));
 
-        bool accepted;
         {
             std::lock_guard guard(Mutex);
             Context = context;
-            const auto submit = [&] {
-                Alarm.Set(context->CompletionQueue(), deadline, OnAlarmTag.Prepare());
-            };
-            accepted = start && start->TrySubmit(*context, submit);
-            if (!accepted) {
-                submit();
-            }
+            Alarm.Set(context->CompletionQueue(), deadline, OnAlarmTag.Prepare());
         }
 
         context->SubscribeCancel([self = TPtr(this)] {
             self->Alarm.Cancel();
         });
-        if (accepted) {
-            start->Notify();
-        }
     }
 
 private:
@@ -274,9 +263,8 @@ public:
         : Callback(std::move(callback))
     { }
 
-    void Start(TDuration timeout, IQueueClientContextProvider* provider,
-               const std::shared_ptr<NYdbGrpc::TRequestStart>& start) {
-        TBase::Start(timeout, provider, start);
+    void Start(TDuration timeout, IQueueClientContextProvider* provider) {
+        TBase::Start(timeout, provider);
     }
 
     void OnComplete(bool ok) {
@@ -439,57 +427,33 @@ void TGRpcConnectionsImpl::PostToResponseQueue(std::function<void()>&& f) {
 }
 
 void TGRpcConnectionsImpl::ScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline) {
-    ScheduleDelayedTaskImpl(std::move(fn), deadline, {}, false);
-}
+    auto cbLow = [this, fn = std::move(fn)](bool ok) mutable {
+        if (!ok) {
+            return;
+        }
 
-bool TGRpcConnectionsImpl::TryScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline, IQueueClientContextPtr context) {
-    return ScheduleDelayedTaskImpl(std::move(fn), deadline, std::move(context), true);
-}
+        // Enqueue to user pool
+        auto resp = new TSimpleCbResult(std::move(fn));
+        EnqueueResponse(resp);
+    };
 
-bool TGRpcConnectionsImpl::ScheduleDelayedTaskImpl(
-    TSimpleCb&& fn, TDeadline deadline, IQueueClientContextPtr context, bool trackAdmission)
-{
+    std::shared_ptr<IQueueClientContext> context;
     if (!TryCreateContext(context)) {
-        return false;
+        cbLow(false);
+        return;
     }
 
     if (deadline <= TDeadline::Now()) {
-        if (!trackAdmission) {
-            EnqueueResponse(new TSimpleCbResult(std::move(fn)));
-            return true;
-        }
-
-        // A custom executor may invoke its callback synchronously or stop the
-        // driver in Post(). Admission is confirmed by the first of successful
-        // Post return and callback entry. Neither runs under the context lock.
-        auto start = std::make_shared<NYdbGrpc::TRequestStart>();
-        try {
-            PostToResponseQueue([start, weakContext = std::weak_ptr(context), fn = std::move(fn)]() mutable {
-                const auto context = weakContext.lock();
-                if (context ? start->TrySubmit(*context, [] {}) : start->IsAccepted()) {
-                    fn();
-                }
-            });
-        } catch (...) {
-            // Posting can throw after executing the callback. Keep any
-            // confirmed admission and prevent a rejected post from running later.
-            return start->Finalize();
-        }
-        start->TrySubmit(*context, [] {});
-        return start->Finalize();
+        cbLow(true);
+        return;
     }
 
-    auto cbLow = [this, fn = std::move(fn)](bool ok) mutable {
-        if (ok) {
-            EnqueueResponse(new TSimpleCbResult(std::move(fn)));
-        }
-    };
     auto action = MakeIntrusive<TDelayedAction>(
         std::move(cbLow),
         this,
         std::move(context),
         deadline);
-    return action->Start(trackAdmission);
+    action->Start();
 }
 
 void TGRpcConnectionsImpl::ScheduleDelayedTask(TSimpleCb&& fn, TDeadline::Duration delay) {
@@ -512,8 +476,7 @@ NThreading::TFuture<bool> TGRpcConnectionsImpl::ScheduleFuture(
 void TGRpcConnectionsImpl::ScheduleCallback(
         TDuration timeout,
         std::function<void(bool)> callback,
-        IQueueClientContextPtr context,
-        const std::shared_ptr<NYdbGrpc::TRequestStart>& start)
+        IQueueClientContextPtr context)
 {
     IQueueClientContextProvider* provider = context.get();
     if (!provider) {
@@ -521,7 +484,7 @@ void TGRpcConnectionsImpl::ScheduleCallback(
     }
 
     return MakeIntrusive<TScheduledCallback>(std::move(callback))
-        ->Start(timeout, provider, start);
+        ->Start(timeout, provider);
 }
 
 TDbDriverStatePtr TGRpcConnectionsImpl::GetDriverState(

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
+
 #include "yql_kikimr_gateway.h"
 
 #include <ydb/core/kqp/common/simple/temp_tables.h>
@@ -141,6 +143,8 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
+    std::shared_ptr<NKikimr::NKqp::TFdwPlanRequest> FdwPlan;
+    TExprNode::TPtr FdwPlanProgram;
     bool PrepareOnly = false;
 
     /*
@@ -251,7 +255,7 @@ public:
     void AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable);
 
     const TKikimrTableDescription* GetMainTableIfTableIsImplTableOfIndex(const TStringBuf& cluster, const TStringBuf& id) {
-        auto it = IndexTableToMainTable.find(id);
+        auto it = IndexTableToMainTable.find(TableKey(id));
         if (it == IndexTableToMainTable.end()) {
             return nullptr;
         }
@@ -264,15 +268,35 @@ public:
 
     void Reset() {
         Tables.clear();
+        FdwPoolNames.clear();
+        FdwSlots.clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
         TempTablesState = std::move(tempTablesState);
     }
 
+    // PostgreSQL FDW pool tables are compiled under slot names. The loader fetches the real table
+    // and stores it under the slot, BindFdwSlots renames the metadata back before the physical
+    // build, and lookups by real path keep finding the slot entries.
+    void SetFdwPoolNames(TVector<TString> poolNames) {
+        FdwPoolNames = std::move(poolNames);
+    }
+    bool HasFdwSlots() const {
+        return !FdwSlots.empty();
+    }
+    // Real path of a slot path or of a table under it; any other path unchanged.
+    TString ResolveFdwSlotPath(TStringBuf path) const;
+    void RecordFdwSlot(const TString& slotPath, const TString& realPath);
+    void BindFdwSlots();
+
 private:
+    TString TableKey(TStringBuf table) const;
+
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
+    TVector<TString> FdwPoolNames;
+    THashMap<TString, TString> FdwSlots; // canonical real path -> slot key
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

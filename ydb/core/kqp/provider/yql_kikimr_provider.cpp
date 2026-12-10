@@ -1,6 +1,9 @@
 #include "yql_kikimr_provider_impl.h"
 
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+
+#include <util/generic/algorithm.h>
 
 #include <array>
 #include <ydb/core/base/path.h>
@@ -180,6 +183,8 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 TKikimrQueryContext::~TKikimrQueryContext() = default;
 
 void TKikimrQueryContext::Reset() {
+    FdwPlan.reset();
+    FdwPlanProgram.Reset();
     PrepareOnly = false;
     SuppressDdlChecks = false;
     StatsMode = EKikimrStatsMode::None;
@@ -204,19 +209,10 @@ void TKikimrQueryContext::Reset() {
 
 namespace {
 
+// tablePath is the key of the table in tables: temporary tables and FDW slots are already resolved.
 template <typename TTables>
-auto FindExistingTable(TTables& tables, const NKikimr::NKqp::TKqpTempTablesState::TConstPtr& tempTablesState,
-    const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx)
+auto FindExistingTable(TTables& tables, const TString& cluster, const TString& tablePath, TPositionHandle pos, TExprContext& ctx)
 {
-    auto tablePath = table;
-    if (tempTablesState) {
-        auto tempTableInfoIt = tempTablesState->FindInfo(table, true);
-
-        if (tempTableInfoIt != tempTablesState->TempTables.end()) {
-            tablePath = tempTableInfoIt->first;
-        }
-    }
-
     auto* desc = tables.FindPtr(std::make_pair(cluster, tablePath));
     if (!desc || (desc->GetTableType() == ETableType::Table && !desc->DoesExist())) {
         ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
@@ -233,25 +229,18 @@ auto FindExistingTable(TTables& tables, const NKikimr::NKqp::TKqpTempTablesState
 TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx)
 {
-    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
+    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx);
 }
 
 const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx) const
 {
-    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
+    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx);
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster, const TString& database,
         const TString& table, ETableType tableType, bool sysViewRewritten) {
-    auto tablePath = table;
-    if (TempTablesState) {
-        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
-
-        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
-            tablePath = tempTableInfoIt->first;
-        }
-    }
+    const TString tablePath = TableKey(table);
 
     if (!Tables.FindPtr(std::make_pair(cluster, tablePath))) {
         auto& desc = Tables[std::make_pair(cluster, tablePath)];
@@ -272,14 +261,7 @@ TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetTable(const TString& cluster, const TString& table) {
-    auto tablePath = table;
-    if (TempTablesState) {
-        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
-
-        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
-            tablePath = tempTableInfoIt->first;
-        }
-    }
+    const TString tablePath = TableKey(table);
 
     auto desc = Tables.FindPtr(std::make_pair(cluster, tablePath));
     YQL_ENSURE(desc, "Unexpected empty metadata, cluster '" << cluster << "', table '" << table << "'");
@@ -314,20 +296,54 @@ bool TKikimrTablesData::IsTableImmutable(const TStringBuf& cluster, const TStrin
 const TKikimrTableDescription& TKikimrTablesData::ExistingTable(const TStringBuf& cluster,
     const TStringBuf& table) const
 {
-    auto tablePath = table;
-    if (TempTablesState) {
-        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+    const TString tablePath = TableKey(table);
 
-        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
-            tablePath = tempTableInfoIt->first;
-        }
-    }
-
-    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), TString(tablePath)));
+    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), tablePath));
     YQL_ENSURE(desc);
     YQL_ENSURE(desc->DoesExist());
 
     return *desc;
+}
+
+TString TKikimrTablesData::TableKey(TStringBuf table) const {
+    if (TempTablesState) {
+        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+            return tempTableInfoIt->first;
+        }
+    }
+    if (!FdwSlots.empty()) {
+        // After BindFdwSlots the graph names real tables while the entries keep their slot keys.
+        const auto canonical = NKikimr::CanonizePath(TString(table));
+        for (const auto& [realPath, slotPath] : FdwSlots) {
+            if (canonical == realPath) {
+                return slotPath;
+            }
+            if (canonical.size() > realPath.size() && canonical[realPath.size()] == '/' && canonical.StartsWith(realPath)) {
+                return slotPath + canonical.substr(realPath.size());
+            }
+        }
+    }
+    return TString(table);
+}
+
+TString TKikimrTablesData::ResolveFdwSlotPath(TStringBuf path) const {
+    if (FdwPoolNames.empty() || !path.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
+        return TString(path);
+    }
+    return NKikimr::NKqp::ReplaceFdwSlots(path, FdwPoolNames);
+}
+
+void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& realPath) {
+    FdwSlots[NKikimr::CanonizePath(realPath)] = slotPath;
+}
+
+void TKikimrTablesData::BindFdwSlots() {
+    for (auto& [key, desc] : Tables) {
+        if (desc.Metadata && desc.Metadata->Name.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
+            desc.Metadata->Name = ResolveFdwSlotPath(desc.Metadata->Name);
+        }
+    }
 }
 
 void TKikimrTablesData::AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable) {
@@ -932,6 +948,20 @@ void TableDescriptionToTableInfoImpl(const TKikimrTableDescription& desc, TYdbOp
                 ++back_inserter;
             }
         }
+    }
+}
+
+void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
+        TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx) {
+    auto ops = TableOperationsToProto(block.Operations(), ctx);
+    for (auto& op : ops) {
+        const auto& desc = tables.GetTable(cluster, op.GetTable());
+        const auto operation = static_cast<TYdbOperation>(op.GetOperation());
+        if (tables.HasFdwSlots()) {
+            op.SetTable(tables.ResolveFdwSlotPath(op.GetTable()));
+        }
+        *query.AddTableOps() = std::move(op);
+        TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());
     }
 }
 

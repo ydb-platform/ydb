@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/kqp/common
     ydb/core/kqp/common/simple
     ydb/core/kqp/common/warmup
+    ydb/core/kqp/compile_service/fdw_template
     ydb/core/kqp/compile_service/helpers
     ydb/core/kqp/counters
     ydb/core/kqp/federated_query
@@ -33,11 +34,13 @@ YQL_LAST_ABI_VERSION()
 END()
 
 RECURSE(
+    fdw_template
     helpers
     obfuscate
 )
 
 RECURSE_FOR_TESTS(
+    fdw_template/ut
     obfuscate/ut
     ut
 )

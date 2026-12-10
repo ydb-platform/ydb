@@ -2,6 +2,7 @@ YQL_LIBRARY()
 
 SRCS(
     current_query_stats.h
+    fdw_plan.cpp
     helpers.cpp
     kqp_compute_column.h
     kqp_event_ids.cpp

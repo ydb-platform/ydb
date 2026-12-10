@@ -4262,8 +4262,8 @@ private:
     }
 
     THandler HndlInt(TStatus (*handler)(const TExprNode::TPtr&, TExprContext&, const TString& cluster, const TKikimrTablesData&, bool withSystemColumns)) {
-        return [handler, this, withSystemColumns = Config->SystemColumnsEnabled()](TExprNode::TPtr input, TExprNode::TPtr& /*output*/, TExprContext& ctx) {
-            return handler(input, ctx, Cluster, *TablesData, withSystemColumns);
+        return [handler, this](TExprNode::TPtr input, TExprNode::TPtr& /*output*/, TExprContext& ctx) {
+            return handler(input, ctx, Cluster, *TablesData, Config->SystemColumnsEnabled());
         };
     }
 

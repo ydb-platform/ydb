@@ -27,6 +27,8 @@ public:
     NMiniKQL::TKqpProgramBuilder& PgmBuilder() const { return *PgmBuilder_; }
     const NYql::TKikimrTableMetadata& GetTableMeta(const NYql::NNodes::TKqpTable& table) const;
 
+    TTableId GetScanTableId(const NYql::NNodes::TKqpTable& table) const;
+
     // Cookie wire format version to emit for the index lookup join consumer node.
     ui32 StreamLookupJoinCookieVersion() const { return StreamLookupJoinCookieVersion_; }
 

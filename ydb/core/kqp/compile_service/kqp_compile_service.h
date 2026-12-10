@@ -1,11 +1,15 @@
 #pragma once
 
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <library/cpp/threading/future/future.h>
+
 #include <util/system/spinlock.h>
+#include <util/generic/variant.h>
 
 #include <optional>
 
@@ -17,6 +21,7 @@ class TPathNormalizer;
 namespace NKqp {
 
 class TKqpDbCounters;
+class TFdwPlanBuild;
 
 enum class ECompileActorAction {
     COMPILE,
@@ -100,6 +105,9 @@ public:
     }
 
     bool Replace(const TKqpCompileResult::TConstPtr& compileResult);
+    bool Insert(const std::shared_ptr<const TFdwGenericPlan>& plan);
+    TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build);
+    void EraseIfCurrent(const TFdwGenericPlan& candidate);
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -181,12 +189,22 @@ private:
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
+        std::shared_ptr<const TFdwGenericPlan> GenericPlan = {};
     };
 
-    using TList = TLRUList<TString, TCacheEntry>;
+    // Bound queries and generic graphs share capacity, TTL and eviction order.
+    using TList = TLRUList<std::variant<TString, TFdwGenericPlanKey>, TCacheEntry>;
     using TItem = TList::TItem;
 
+    bool AddToLru(TItem& item);
+    void Forget(const TItem& unlinked);
+
 private:
+    struct TPendingFdwPlan {
+        TVector<TFdwTableSize> Sizes;
+        NThreading::TPromise<TFdwPlanPtr> Result;
+    };
+    THashMap<TFdwGenericPlanKey, TVector<std::shared_ptr<TPendingFdwPlan>>> PendingFdwPlans;
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
@@ -267,7 +285,8 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     bool collectFullDiagnostics = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
-    bool usePessimisticLocks = false);
+    bool usePessimisticLocks = false,
+    std::shared_ptr<TFdwPlanRequest> fdwPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

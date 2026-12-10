@@ -342,6 +342,9 @@ TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValu
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
 
+void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
+    TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx);
+
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,
     NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos);
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,

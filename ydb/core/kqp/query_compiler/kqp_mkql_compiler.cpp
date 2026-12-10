@@ -351,6 +351,12 @@ const TKikimrTableMetadata& TKqlCompileContext::GetTableMeta(const TKqpTable& ta
     return meta;
 }
 
+TTableId TKqlCompileContext::GetScanTableId(const TKqpTable& table) const {
+    // The scan callable reads its task's input by callable ID. The physical stage
+    // routes the scan. Preserve the legacy tuple ABI without baking a pool table into bytecode.
+    return TablesData_->HasFdwSlots() ? TTableId{} : MakeTableId(table);
+}
+
 TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext& ctx, TTypeAnnotationContext& typesCtx) {
     auto compiler = MakeIntrusive<NCommon::TMkqlCommonCallableCompiler>();
 
@@ -371,7 +377,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             const auto& tableMeta = ctx.GetTableMeta(readTable.Table());
             auto keyRange = MakeKeyRange(readTable, ctx, buildCtx);
 
-            auto result = ctx.PgmBuilder().KqpWideReadTable(MakeTableId(readTable.Table()), keyRange,
+            auto result = ctx.PgmBuilder().KqpWideReadTable(ctx.GetScanTableId(readTable.Table()), keyRange,
                 GetKqpColumns(tableMeta, readTable.Columns(), true));
 
             return result;
@@ -387,7 +393,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             TKqpKeyRanges ranges = MakeComputedKeyRanges(readTableRanges, ctx, buildCtx);
 
             return ctx.PgmBuilder().KqpWideReadTableRanges(
-                MakeTableId(readTableRanges.Table()),
+                ctx.GetScanTableId(readTableRanges.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTableRanges.Columns(), true),
                 nullptr
@@ -416,7 +422,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             // We anyway move to explicit sources as external nodes in KQP program, so all the information
             // about read settings will be passed in a side channel, not the program.
             auto result = ctx.PgmBuilder().KqpWideReadTableRanges(
-                MakeTableId(readTable.Table()),
+                ctx.GetScanTableId(readTable.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTable.Columns(), true),
                 returnType
@@ -447,7 +453,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             // We anyway move to explicit sources as external nodes in KQP program, so all the information
             // about read settings will be passed in a side channel, not the program.
             auto result = ctx.PgmBuilder().KqpBlockReadTableRanges(
-                MakeTableId(readTable.Table()),
+                ctx.GetScanTableId(readTable.Table()),
                 ranges,
                 GetKqpColumns(tableMeta, readTable.Columns(), true),
                 returnType

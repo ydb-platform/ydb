@@ -1,5 +1,6 @@
 #include "bridge_common.h"
 
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/scheme_cache_stub.h>
 #include <ydb/core/blob_depot/blob_depot_tablet.h>
@@ -104,10 +105,13 @@ namespace {
         return res;
     }
 
-    TEnvironmentSetup::TSettings MakeBridgedSettings(const TFeatureFlags& flags = {}) {
+    TEnvironmentSetup::TSettings MakeBridgedSettings(const TFeatureFlags& flags = {}, bool primaryLocalGetBlock = false) {
         return {
             .NodeCount = 16,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .PrepareRuntime = [primaryLocalGetBlock](TTestActorSystem& runtime) {
+                runtime.GetAppDataBridgeConfig().SetEnablePrimaryLocalGetBlock(primaryLocalGetBlock);
+            },
             .LocationGenerator = GetBridgedLocation,
             .SetupHive = true,
             .FeatureFlags = flags,
@@ -436,6 +440,85 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
 
     Y_UNIT_TEST(CheckIntegrityUsesLateMappingAfterDone) {
         CheckIntegrityAfterDecommit(true);
+    }
+
+    Y_UNIT_TEST(DecommitWaitsForPrimaryLocalGetBlockFence) {
+        TEnvironmentSetup env(MakeBridgedSettings({}, true));
+        TDataChecker checker(env);
+        const ui32 groupId = PrepareBridgedCluster(env, checker);
+        SetupSchemeCacheStub(env);
+        TFilterChain chain(env);
+        auto& fence = chain.AddHold([](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvBlock && ev.Get<TEvBlobStorage::TEvBlock>()->TabletId == BridgeGroupFenceTabletId;
+        });
+        const auto response = DecommitGroup(env, groupId);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        fence.WaitForHeld();
+        env.Sim(TDuration::Seconds(2));
+        UNIT_ASSERT_EQUAL(GetDecommitStatus(env, groupId), NKikimrBlobStorage::TGroupDecommitStatus::PENDING);
+        fence.Release();
+        WaitForDecommitStatus(env, groupId, NKikimrBlobStorage::TGroupDecommitStatus::DONE);
+        checker.CheckAll();
+    }
+
+    Y_UNIT_TEST(CancelDecommitBeforeAndAfterFence) {
+        TEnvironmentSetup env(MakeBridgedSettings({}, true));
+        const ui32 cancelled = CreatePoolAndGetGroup(env, 3);
+        const ui32 retrying = env.GetGroups().back();
+        SetupSchemeCacheStub(env);
+        TFilterChain chain(env);
+        TActorId controller;
+        bool confirmed = false;
+        bool failFence = true;
+        ui32 failures = 0;
+        auto& delayed = chain.AddHold([&](IEventHandle& ev) {
+            if (ev.GetTypeRewrite() == TEvBlobStorage::EvBlock && ev.Get<TEvBlobStorage::TEvBlock>()->TabletId == BridgeGroupFenceTabletId) {
+                controller = ev.Sender;
+            }
+            return controller && ev.GetRecipientRewrite() == controller && ev.GetTypeRewrite() == TEvBlobStorage::EvBlockResult &&
+                ui32(ev.Cookie) == retrying;
+        });
+        chain.Add([&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (controller && ev->GetRecipientRewrite() == controller && ev->GetTypeRewrite() == TEvBlobStorage::EvBlockResult) {
+                if (ui32(ev->Cookie) == cancelled) {
+                    confirmed = ev->Get<TEvBlobStorage::TEvBlockResult>()->Status == NKikimrProto::OK;
+                } else if (ui32(ev->Cookie) == retrying && failFence) {
+                    ev->Get<TEvBlobStorage::TEvBlockResult>()->Status = NKikimrProto::ERROR;
+                    ++failures;
+                    UNIT_ASSERT_C(failures <= 2, "fence retried before the scheduled mode check");
+                }
+            }
+            return true;
+        });
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDecommitGroups();
+        cmd->AddGroupIds(cancelled);
+        cmd->AddGroupIds(retrying);
+        cmd->SetDatabase(TStringBuilder() << '/' << env.Runtime->GetDomainsInfo()->GetDomain()->Name);
+        auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        WaitUntil(env, [&] { return confirmed && delayed.HasHeld(); }, "both fence replies", TDuration::MilliSeconds(20));
+        request.Clear();
+        request.AddCommand()->MutableCancelVirtualGroup()->SetGroupId(cancelled);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        delayed.Release();
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(failures);
+
+        failFence = false;
+        // Once the other fence succeeds, keep creation pending long enough for the scheduled mode check to finish.
+        auto& lookup = chain.AddHold([](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType;
+        });
+        lookup.WaitForHeld();
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(!GetGroupInfo(env, retrying).GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch());
+        response = RecommissionGroup(env, retrying);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        WaitUntil(env, [&] {
+            return GetGroupInfo(env, retrying).GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch() != 0;
+        }, "local confirmations restored after cancelling decommit");
     }
 
     // bridge proxy group with its own pile groups is decommitted as a whole, pile groups vanish along with their VDisks

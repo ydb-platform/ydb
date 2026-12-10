@@ -739,10 +739,16 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            // groups relying on single parts get synced or lose their parts, see if they are done with it
+            // Reconcile single-part layouts and restore local confirmations when a pending decommit is cancelled.
             for (const auto& [base, overlay] : state.Groups.Diff()) {
-                if (const TGroupInfo *cur = overlay->second.Get(); cur && cur->BridgeGroupInfo &&
-                        cur->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId()) {
+                const TGroupInfo *cur = overlay->second.Get();
+                if (!cur || !cur->BridgeGroupInfo) {
+                    continue;
+                }
+                const bool decommitCancelled = base && base->second->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING
+                    && cur->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
+                if (cur->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId() ||
+                        (decommitCancelled && StorageConfig && StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch())) {
                     state.Callbacks.push_back([this] { CheckBridgeGroupModes(); });
                     break;
                 }

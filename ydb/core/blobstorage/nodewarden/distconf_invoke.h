@@ -42,6 +42,8 @@ namespace NKikimr::NStorage {
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
         bool BridgeFailover = false;
+        size_t PendingPrimaryFences = 0;
+        std::function<void()> OnPrimaryFenced;
 
     public: // Error handling
         struct TExError : yexception {
@@ -280,7 +282,10 @@ namespace NKikimr::NStorage {
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
-                                  const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
+                                  const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap,
+                                  bool primaryFenced = false);
+        void FencePreviousPrimary(const NKikimrBlobStorage::TStorageConfig& proposed);
+        void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////

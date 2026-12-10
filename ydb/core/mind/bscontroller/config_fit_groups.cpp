@@ -254,6 +254,9 @@ namespace NKikimr {
                 while (mainGroupState->PileSize() && mainGroupState->GetPile(mainGroupState->PileSize() - 1).GetAbsent()) {
                     mainGroupState->MutablePile()->RemoveLast(); // absent piles at the end are not stored
                 }
+                if (State.StorageConfig && StoragePool.BridgeMode && !NBridge::GetAuthorityPileId(*mainGroupState)) {
+                    mainGroupState->SetPrimaryLocalGetBlockEpoch(State.StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch());
+                }
             }
 
             // create the part of existing bridged group in the pile it has no part in yet; the part is unsynced

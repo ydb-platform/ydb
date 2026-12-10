@@ -72,6 +72,8 @@ message TClusterStateDetails {
         // the pile has gone to NOT_SYNCHRONIZED_2 right from HOT_STANDBY, writers taking it into account from now on and
         // the background ones before, so BSC may take the part reconciled while in standby for synced
         bool FromHotStandby = 4;
+        // A failed primary was isolated before its local grant could be retired on disk.
+        uint32 PrimaryLocalGetBlockEpochToRetire = 5;
     }
     repeated TPileSyncState PileSyncState = 2; // per-pile sync state for current generation
 
@@ -116,6 +118,9 @@ message TClusterStateDetails {
     // was started with), so that a notification of BSC delivered late can't finish the conversion following a rollback;
     // 0 for conversions started by older versions
     uint64 BscConversionId = 8;
+
+    // Presence records activation so a returning pile can retire grants from before an emergency failover.
+    optional uint64 PrimaryLocalGetBlockEpoch = 9; // storage config generation granting the role, zero when disabled
 }
 
 // left in the storage config by the rollback of the bridged cluster to ordinary one
@@ -162,4 +167,7 @@ message TGroupState {
     // bridged one (its other parts are synced from this one) or ordinary one (it loses its other parts); nothing is
     // written to the group without this part, which is never reset; the only part of the group is such one implicitly
     uint32 AuthorityPileId = 3;
+
+    // Dynamic groups retire outstanding grants on their physical parts before handing off tablet blocks.
+    uint64 PrimaryLocalGetBlockEpoch = 4;
 }

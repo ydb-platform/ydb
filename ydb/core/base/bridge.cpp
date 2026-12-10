@@ -1,6 +1,9 @@
 #include "bridge.h"
+#include "blobstorage.h"
 
+#include <ydb/core/protos/blobstorage.pb.h>
 #include <ydb/core/protos/blobstorage_base.pb.h>
+#include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/core/protos/config.pb.h>
 
 #include <util/generic/hash_set.h>
@@ -25,6 +28,55 @@ namespace NKikimr {
     }
 
     namespace NBridge {
+
+        const NKikimrBridge::TGroupState::TPile* FindPrimaryFenceGroup(
+                const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId) {
+            for (const auto& group : config.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                if (group.GetGroupID() == 0 && group.HasBridgeGroupState()) {
+                    return GetGroupPile(group.GetBridgeGroupState(), pileId);
+                }
+            }
+            return nullptr;
+        }
+
+        bool KeepsPrimaryLocalGetBlock(const NKikimrBlobStorage::TStorageConfig& current,
+                const NKikimrBlobStorage::TStorageConfig& proposed) {
+            using TState = NKikimrBridge::TClusterState;
+            if (!proposed.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch() ||
+                    current.GetClusterState().GetPrimaryPile() != proposed.GetClusterState().GetPrimaryPile() ||
+                    IsRollbackPending(current.GetClusterStateDetails()) != IsRollbackPending(proposed.GetClusterStateDetails())) {
+                return false;
+            }
+            const auto primary = TBridgePileId::FromProto(&current.GetClusterState(), &TState::GetPrimaryPile);
+            THashMap<ui32, ui32> parts;
+            for (const auto& group : proposed.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                const auto& state = group.GetBridgeGroupState();
+                if (const auto *part = GetGroupPile(state, primary); part && !GetAuthorityPileId(state)) {
+                    parts.emplace(group.GetGroupID(), part->GetGroupId());
+                }
+            }
+            for (const auto& group : current.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                const auto& state = group.GetBridgeGroupState();
+                if (const auto *part = GetGroupPile(state, primary); part && !GetAuthorityPileId(state)) {
+                    const auto it = parts.find(group.GetGroupID());
+                    if (it == parts.end() || it->second != part->GetGroupId()) {
+                        return false;
+                    }
+                }
+            }
+            const auto *oldPart = FindPrimaryFenceGroup(current, primary);
+            const auto *newPart = FindPrimaryFenceGroup(proposed, primary);
+            return oldPart && newPart ? oldPart->GetGroupId() == newPart->GetGroupId() : oldPart == newPart;
+        }
+
+        void RetireLocalGetBlock(TActorId sender, const NKikimrBridge::TGroupState::TPile& part,
+                ui64 fenceTabletId, ui32 throughGeneration, ui64 cookie) {
+            auto block = std::make_unique<TEvBlobStorage::TEvBlock>(fenceTabletId, throughGeneration,
+                TActivationContext::Now() + TDuration::Seconds(30), TWriteSource::BridgeLocalGetBlockFence);
+            block->ForceGroupGeneration = part.GetGroupGeneration();
+            block->IsIdempotent = true;
+            SendToBSProxy(sender, part.GetGroupId(), block.release(), cookie);
+        }
 
         bool IsSameClusterState(const NKikimrBridge::TClusterState& x, const NKikimrBridge::TClusterState& y) {
             // number of piles differs when the list of piles changes

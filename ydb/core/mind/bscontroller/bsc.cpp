@@ -1300,6 +1300,7 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
         cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
         cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
+        hFunc(TEvBlobStorage::TEvBlockResult, Handle);
         cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);
         cFunc(TEvPrivate::EvReconcileDataCenterStates, RetryDataCenterStates);
         hFunc(TEvBlobStorage::TEvControllerUpdateSyncerState, Handle);

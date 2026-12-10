@@ -1074,10 +1074,15 @@ namespace NKikimr::NStorage {
         // away
         BridgeFeatureLevelRollback = 5,
         BridgeFeatureLevelHotStandby = 6,
+        BridgeFeatureLevelPrimaryLocalGetBlock = 7,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelHotStandby;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelPrimaryLocalGetBlock;
+
+    inline ui32 GetBridgeConversionFeatureLevel(const NKikimrConfig::TBridgeConfig& config) {
+        return config.GetEnablePrimaryLocalGetBlock() ? BridgeFeatureLevelPrimaryLocalGetBlock : BridgeFeatureLevelHotStandby;
+    }
 
     inline ui32 GetRequiredBridgeFeatureLevel(const NKikimrBlobStorage::TStorageConfig& config) {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();

@@ -1,5 +1,7 @@
 #include "assimilation.h"
 
+#include <ydb/core/base/tabletid.h>
+
 namespace NKikimr {
 
     class TAssimilationActor : public TActorBootstrapped<TAssimilationActor> {
@@ -130,6 +132,10 @@ namespace NKikimr {
         void Process(TBlockIter<IsForward>& iter) {
             const TKeyBlock& key = iter;
             const TMemRecBlock& memRec = iter;
+            if (key.TabletId == BridgePrimaryFenceTabletId || key.TabletId == BridgeGroupFenceTabletId) {
+                iter.Next();
+                return;
+            }
 
             auto *pb = Result->Record.AddBlocks();
             pb->SetTabletId(key.TabletId);

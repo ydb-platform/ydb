@@ -502,6 +502,7 @@ message TEvVBlockResult {
 message TEvVGetBlock {
     optional uint64 TabletId = 1;
     optional NKikimrBlobStorage.TVDiskID VDiskID = 2;
+    optional bool ReadBridgeGroupFence = 4;
 
     optional bool NotifyIfNotReady = 3;
     optional TMsgQoS MsgQoS = 10;
@@ -513,6 +514,7 @@ message TEvVGetBlockResult {
     optional uint32 Generation = 3;
 
     optional NKikimrBlobStorage.TVDiskID VDiskID = 4;
+    optional uint32 BridgeGroupFence = 5;
     optional TMsgQoS MsgQoS = 10;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation

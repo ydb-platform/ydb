@@ -194,6 +194,13 @@ namespace NKikimr::NStorage {
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelPileOverrides));
         }
+        if (bridgeConfig.GetEnablePrimaryLocalGetBlock() || details->HasPrimaryLocalGetBlockEpoch()) {
+            details->SetPrimaryLocalGetBlockEpoch(bridgeConfig.GetEnablePrimaryLocalGetBlock()
+                ? Max<ui64>(1, details->GetPrimaryLocalGetBlockEpoch()) : 0);
+        }
+        if (bridgeConfig.GetEnablePrimaryLocalGetBlock()) {
+            next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelPrimaryLocalGetBlock));
+        }
         config->MutableClusterStateDetails()->MutablePileRegistry()->Swap(&next);
         return std::nullopt;
     }
@@ -217,10 +224,20 @@ namespace NKikimr::NStorage {
             details->MutablePileRegistry()->SetRequiredFeatureLevel(Max<ui32>(
                 details->GetPileRegistry().GetRequiredFeatureLevel(), BridgeFeatureLevelNonUniformStorage));
         }
+        if (cfg.BridgeConfig->GetEnablePrimaryLocalGetBlock()) {
+            auto *details = config->MutableClusterStateDetails();
+            details->SetPrimaryLocalGetBlockEpoch(1);
+            details->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelPrimaryLocalGetBlock);
+        }
     }
 
     std::optional<TString> TDistributedConfigKeeper::TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev) {
+        if (config->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch()) {
+            const ui64 oldEpoch = prev.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
+            config->MutableClusterStateDetails()->SetPrimaryLocalGetBlockEpoch(
+                oldEpoch && NBridge::KeepsPrimaryLocalGetBlock(prev, *config) ? oldEpoch : config->GetGeneration());
+        }
         if (auto error = CheckSynchronizedPiles(config)) { // can change cluster state
             return error;
         } else if (auto error = UpdateClusterStateGeneration(config, prev)) { // transforms cluster state change into unsynced history
@@ -468,9 +485,12 @@ namespace NKikimr::NStorage {
             details->SetBscConversionId(config->GetGeneration() + 1); // the generation of the config being proposed
         }
         *details->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(bridgeConfig);
+        if (bridgeConfig.GetEnablePrimaryLocalGetBlock()) {
+            details->SetPrimaryLocalGetBlockEpoch(1);
+        }
         // nodes of older versions don't handle inline piles (their VDisks abort, their bridge proxies loop), so they
         // must neither get the converted config nor connect to the ones having it
-        details->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevel);
+        details->MutablePileRegistry()->SetRequiredFeatureLevel(GetBridgeConversionFeatureLevel(bridgeConfig));
         if (config->HasBridgeRollback()) {
             // the cluster has been bridged and rolled back before; static group ids are never reused
             details->SetNextStaticGroupId(config->GetBridgeRollback().GetNextStaticGroupId());

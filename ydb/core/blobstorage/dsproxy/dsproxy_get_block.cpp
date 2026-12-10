@@ -13,6 +13,9 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
     const ui64 TabletId;
     ui64 Generation = 0;
     const TInstant Deadline;
+    const bool IsLeaderConfirmation;
+    const bool ReadBridgeGroupFence;
+    ui32 BridgeGroupFence = 0;
     ui64 Requests = 0;
     TGroupQuorumTracker QuorumTracker;
 
@@ -35,6 +38,13 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
         if (status == NKikimrProto::NODATA) {
             status = NKikimrProto::OK;  // assume OK for quorum tracker
         }
+        if (ReadBridgeGroupFence && status == NKikimrProto::OK) {
+            if (record.HasBridgeGroupFence()) {
+                BridgeGroupFence = Max(BridgeGroupFence, record.GetBridgeGroupFence());
+            } else {
+                status = NKikimrProto::ERROR;
+            }
+        }
 
         switch (QuorumTracker.ProcessReply(vdisk, status)) {
             case NKikimrProto::OK:
@@ -52,6 +62,9 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
         auto result = std::make_unique<TEvBlobStorage::TEvGetBlockResult>(status, TabletId, Generation);
+        if (ReadBridgeGroupFence && status == NKikimrProto::OK) {
+            result->BridgeGroupFence = BridgeGroupFence;
+        }
         result->ErrorReason = ErrorReason;
         DSP_LOG_DEBUG_S("DSPGB02", "ReplyAndDie Result# " << result->Print(false));
         Mon->CountGetBlockResponseTime(Info->GetDeviceType(), TActivationContext::Monotonic() - RequestStartTime);
@@ -65,12 +78,16 @@ class TBlobStorageGroupGetBlockRequest : public TBlobStorageGroupRequestActor {
             << " node# " << Info->GetActorId(vdiskId).NodeId());
 
         auto msg = std::make_unique<TEvBlobStorage::TEvVGetBlock>(TabletId, vdiskId, Deadline);
+        if (ReadBridgeGroupFence) {
+            msg->Record.SetReadBridgeGroupFence(true);
+        }
         SendToQueue(std::move(msg), 0);
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartGetBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline);
+        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(TabletId, Deadline, IsLeaderConfirmation);
+        ev->ReadBridgeGroupFence = ReadBridgeGroupFence;
         ev->RestartCounter = counter;
         return ev;
     }
@@ -87,6 +104,8 @@ public:
         : TBlobStorageGroupRequestActor(params)
         , TabletId(params.Common.Event->TabletId)
         , Deadline(params.Common.Event->Deadline)
+        , IsLeaderConfirmation(params.Common.Event->IsLeaderConfirmation)
+        , ReadBridgeGroupFence(params.Common.Event->ReadBridgeGroupFence)
         , QuorumTracker(Info.Get())
     {}
 
@@ -108,7 +127,7 @@ public:
         Become(&TBlobStorageGroupGetBlockRequest::StateWait);
 
         if (Requests == 0) {
-            ReplyAndDie(NKikimrProto::OK);
+            ReplyAndDie(ReadBridgeGroupFence ? NKikimrProto::ERROR : NKikimrProto::OK);
         }
     }
 

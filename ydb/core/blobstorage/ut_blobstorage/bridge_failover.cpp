@@ -1,5 +1,6 @@
 #include "bridge_common.h"
 
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 
@@ -7,10 +8,13 @@ using namespace NBridgeTest;
 
 namespace {
 
-void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
+void TestTwoFailedPiles(bool primarySurvives, bool atomic, bool primaryLocalGetBlock = false) {
     TEnvironmentSetup env{{
         .NodeCount = 24,
         .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        .PrepareRuntime = [primaryLocalGetBlock](TTestActorSystem& runtime) {
+            runtime.GetAppDataBridgeConfig().SetEnablePrimaryLocalGetBlock(primaryLocalGetBlock);
+        },
         .LocationGenerator = GetBridgedLocation,
         .SelfManagementConfig = true,
         .NumPiles = 3,
@@ -28,7 +32,8 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     UNIT_ASSERT(initial);
     UNIT_ASSERT_C(initial->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
         initial->Get()->Record.DebugString());
-    const auto state = initial->Get()->Record.GetQueryConfig().GetConfig().GetClusterState();
+    const auto& initialConfig = initial->Get()->Record.GetQueryConfig().GetConfig();
+    const auto& state = initialConfig.GetClusterState();
     const ui32 oldPrimary = TBridgePileId::FromProto(&state,
         &NKikimrBridge::TClusterState::GetPrimaryPile).GetPileIndex();
     UNIT_ASSERT_VALUES_EQUAL(oldPrimary, 0);
@@ -139,6 +144,19 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
                 current.GetPerPileState(0) == next.GetPerPileState(0) &&
                 current.GetPerPileState(1) == next.GetPerPileState(1) &&
                 current.GetPerPileState(2) == next.GetPerPileState(2)) {
+            if (primaryLocalGetBlock) {
+                const auto epoch = initialConfig.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
+                UNIT_ASSERT(epoch);
+                size_t pending = 0;
+                for (const auto& sync : local->Get()->Config->GetClusterStateDetails().GetPileSyncState()) {
+                    if (const auto toRetire = sync.GetPrimaryLocalGetBlockEpochToRetire()) {
+                        UNIT_ASSERT_VALUES_EQUAL(toRetire, epoch);
+                        UNIT_ASSERT_VALUES_EQUAL(sync.GetBridgePileId(), state.GetPrimaryPile());
+                        ++pending;
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(pending, 1);
+            }
             break;
         }
     }
@@ -170,6 +188,26 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Responses[0].Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Responses[0].Buffer.ConvertToString(), data);
     }
+    if (primaryLocalGetBlock) {
+        SwitchBridgePileState(env, oldPrimary, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, nodeId);
+        // Bring back the old primary's storage. Its BSC now runs on the survivor.
+        runtime->StartNode(1);
+        runtime->SetupTabletRuntime(GetBridgedLocation, env.Settings.ControllerNodeId, 1);
+        env.SetupStorage(1);
+        for (ui32 id = 2; id <= 8; ++id) {
+            env.StartNode(id);
+        }
+        WaitUntil(env, [&] {
+            return QueryStorageConfig(env, nodeId).GetClusterState().GetPerPileState(oldPrimary) ==
+                NKikimrBridge::TClusterState::SYNCHRONIZED;
+        }, "former primary rejoined");
+        const auto *part = NBridge::FindPrimaryFenceGroup(initialConfig, TBridgePileId::FromPileIndex(oldPrimary));
+        UNIT_ASSERT(part);
+        const auto fence = QueryPileGroup<TEvBlobStorage::TEvGetBlockResult>(env, part->GetGroupId(), 1,
+            new TEvBlobStorage::TEvGetBlock(BridgePrimaryFenceTabletId, runtime->GetClock() + TDuration::Seconds(30)));
+        UNIT_ASSERT_VALUES_EQUAL(fence->Status, NKikimrProto::OK);
+        UNIT_ASSERT(fence->BlockedGeneration >= initialConfig.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch());
+    }
 }
 
 } // namespace
@@ -177,6 +215,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
 Y_UNIT_TEST_SUITE(BridgeFailover) {
     Y_UNIT_TEST(TwoFailedPilesPrimarySurvives) { TestTwoFailedPiles(true, true); }
     Y_UNIT_TEST(TwoFailedPilesPrimaryLost) { TestTwoFailedPiles(false, true); }
+    Y_UNIT_TEST(TwoFailedPilesPrimaryLostWithLocalLeases) { TestTwoFailedPiles(false, true, true); }
     Y_UNIT_TEST(SequentialPrimarySurvives) { TestTwoFailedPiles(true, false); }
     Y_UNIT_TEST(SequentialPrimaryLost) { TestTwoFailedPiles(false, false); }
 

@@ -1,6 +1,7 @@
 #include "impl.h"
 #include "config.h"
 
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/util/format.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/base/utility.h>
@@ -915,6 +916,7 @@ void TBlobStorageController::HandleRetryBridgePileOperation() {
 
 class TBlobStorageController::TTxUpdateBridgeGroupModes : public TTransactionBase<TBlobStorageController> {
     std::optional<TConfigState> State;
+    const THashMap<TGroupId, ui32> ConfirmedLocalGetBlockFences;
     bool Failed = false;
     bool RecheckLater = false; // some parts wait to be deleted
     std::vector<TGroupId> StoppedParts; // parts that have stopped getting requests now
@@ -924,6 +926,7 @@ class TBlobStorageController::TTxUpdateBridgeGroupModes : public TTransactionBas
 public:
     TTxUpdateBridgeGroupModes(TBlobStorageController *controller)
         : TTransactionBase(controller)
+        , ConfirmedLocalGetBlockFences(std::move(controller->ConfirmedLocalGetBlockFences))
     {}
 
     TTxType GetTxType() const override { return NBlobStorageController::TXTYPE_UPDATE_BRIDGE_GROUP_MODES; }
@@ -934,7 +937,9 @@ public:
 
         std::vector<TGroupId> groupIds;
         State->Groups.ForEach([&](TGroupId groupId, const TGroupInfo& group) {
-            if (group.BridgeGroupInfo && group.BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId()) {
+            if (group.BridgeGroupInfo && (group.BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId()
+                    || group.BridgeGroupInfo->GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch()
+                    || State->StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch())) {
                 groupIds.push_back(groupId);
             }
         });
@@ -946,9 +951,14 @@ public:
             if (it == storagePools.end()) {
                 Y_DEBUG_ABORT();
                 continue;
-            } else if (it->second.BridgeMode) {
-                UpdateBridgedGroup(*group);
-            } else {
+            }
+            const bool hasAuthority = group->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId();
+            if (it->second.BridgeMode) {
+                if (hasAuthority) {
+                    UpdateBridgedGroup(*group);
+                }
+                UpdateLocalGetBlock(*State->Groups.Find(groupId), true);
+            } else if (UpdateLocalGetBlock(*group, false) && hasAuthority) {
                 UpdateOrdinaryGroup(*group, now);
             }
         }
@@ -984,6 +994,50 @@ public:
     }
 
 private:
+    bool UpdateLocalGetBlock(const TGroupInfo& group, bool bridged) {
+        const auto& config = *State->StorageConfig;
+        const auto& details = config.GetClusterStateDetails();
+        const auto& state = group.BridgeGroupInfo->GetBridgeGroupState();
+        const ui64 granted = state.GetPrimaryLocalGetBlockEpoch();
+        const ui64 primaryEpoch = details.GetPrimaryLocalGetBlockEpoch();
+        const auto *primary = State->BridgeInfo->PrimaryPile;
+        const auto *part = primary ? NBridge::GetGroupPile(state, primary->BridgePileId) : nullptr;
+        const ui64 desired = bridged && !NBridge::GetAuthorityPileId(state) && part && !NBridge::IsRollbackPending(details)
+                && group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE ? primaryEpoch : 0;
+        if (granted == desired) {
+            return true;
+        } else if (granted > config.GetGeneration() || state.GetClusterStateGeneration() > config.GetClusterState().GetGeneration()) {
+            return false; // BSC is still receiving a storage config older than this group
+        }
+        // A change of primary epoch has already retired the old role. Within an epoch the old primary must
+        // durably retire this layout before Block can lose that part or be handed off to BlobDepot.
+        if (granted && granted == primaryEpoch) {
+            if (!part) {
+                return false;
+            }
+            const auto it = ConfirmedLocalGetBlockFences.find(group.ID);
+            if (it == ConfirmedLocalGetBlockFences.end() || it->second != group.Generation) {
+                State->Callbacks.push_back([self = Self, id = group.ID, generation = group.Generation, part = *part] {
+                    if (self->PendingLocalGetBlockFences.emplace(id, generation).second) {
+                        NBridge::RetireLocalGetBlock(self->SelfId(), part, BridgeGroupFenceTabletId, generation,
+                            (ui64(generation) << 32) | id.GetRawId());
+                    }
+                });
+                RecheckLater = true;
+                return false;
+            }
+        }
+        State->Groups.FindForUpdate(group.ID)->BridgeGroupInfo->MutableBridgeGroupState()->SetPrimaryLocalGetBlockEpoch(desired);
+        State->GroupContentChanged.insert(group.ID);
+        State->Callbacks.push_back([self = Self, id = group.ID] {
+            if (const auto *group = self->FindGroup(id); group && group->VirtualGroupSetupMachineId &&
+                    group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING) {
+                self->Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
+            }
+        });
+        return true;
+    }
+
     // the group of bridged pool stops relying on the single part when it has its synced part in every pile, and every
     // such pile is synchronized
     void UpdateBridgedGroup(const TGroupInfo& group) {
@@ -1056,6 +1110,23 @@ private:
 void TBlobStorageController::CheckBridgeGroupModes() {
     if (Loaded && BridgeInfo && !BridgeInfo->IsImplicit && StartRetriableStep(BridgeGroupModesStep)) {
         Execute(std::make_unique<TTxUpdateBridgeGroupModes>(this));
+    }
+}
+
+void TBlobStorageController::Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+    const auto id = TGroupId::FromValue(static_cast<ui32>(ev->Cookie));
+    const auto it = PendingLocalGetBlockFences.find(id);
+    if (it == PendingLocalGetBlockFences.end() || it->second != ev->Cookie >> 32) {
+        return;
+    }
+    const auto *group = FindGroup(id);
+    if (ev->Get()->Status == NKikimrProto::OK && group && group->Generation == it->second) {
+        ConfirmedLocalGetBlockFences[id] = it->second;
+    }
+    PendingLocalGetBlockFences.erase(it);
+    // Apply a pool's confirmations together. The scheduled mode check retries failed writes.
+    if (PendingLocalGetBlockFences.empty() && !ConfirmedLocalGetBlockFences.empty()) {
+        CheckBridgeGroupModes();
     }
 }
 

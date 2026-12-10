@@ -11,6 +11,7 @@
 
 namespace NKikimrBlobStorage {
     class TGroupInfo;
+    class TStorageConfig;
 }
 
 namespace NKikimr {
@@ -75,6 +76,14 @@ namespace NKikimr {
     bool IsBridgeMode(const TActorContext &ctx);
 
     namespace NBridge {
+
+        // The local part of static group zero stores the primary retirement record for this pile.
+        const NKikimrBridge::TGroupState::TPile* FindPrimaryFenceGroup(
+            const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
+        bool KeepsPrimaryLocalGetBlock(const NKikimrBlobStorage::TStorageConfig& current,
+            const NKikimrBlobStorage::TStorageConfig& proposed);
+        void RetireLocalGetBlock(TActorId sender, const NKikimrBridge::TGroupState::TPile& part,
+            ui64 fenceTabletId, ui32 throughGeneration, ui64 cookie = 0);
 
         struct TPileStateTraits {
             const bool RequiresDataQuorum;

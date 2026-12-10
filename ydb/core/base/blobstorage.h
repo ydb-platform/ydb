@@ -1512,16 +1512,21 @@ struct TEvBlobStorage {
     {
         const ui64 TabletId;
         const TInstant Deadline;
+        bool IsLeaderConfirmation = false;
+        bool ReadBridgeGroupFence = false; // physical request requiring a quorum of fence-aware VDisks
 
         TEvGetBlock(TCloneEventPolicy, const TEvGetBlock& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
             , TabletId(origin.TabletId)
             , Deadline(origin.Deadline)
+            , IsLeaderConfirmation(origin.IsLeaderConfirmation)
+            , ReadBridgeGroupFence(origin.ReadBridgeGroupFence)
         {}
 
-        TEvGetBlock(ui64 tabletId, TInstant deadline)
+        TEvGetBlock(ui64 tabletId, TInstant deadline, bool isLeaderConfirmation = false)
             : TabletId(tabletId)
             , Deadline(deadline)
+            , IsLeaderConfirmation(isLeaderConfirmation)
         {}
 
         TString Print(bool /*isFull*/) const {
@@ -1552,6 +1557,7 @@ struct TEvBlobStorage {
     {
         ui64 TabletId;
         ui32 BlockedGeneration;
+        std::optional<ui32> BridgeGroupFence;
 
         TEvGetBlockResult(NKikimrProto::EReplyStatus status, ui64 tabletId, ui32 blockedGeneration)
             : TEvResultCommon(status)

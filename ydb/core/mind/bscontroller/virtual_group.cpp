@@ -593,6 +593,11 @@ namespace NKikimr::NBsController {
             if (group->IsBackupPileMember() && !Self->CanRunBackupPileSetup(group->BridgePileId)) {
                 return PassAway(); // BSC restarts setup when the pile can connect again
             }
+            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING && group->BridgeGroupInfo &&
+                    group->BridgeGroupInfo->GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch()) {
+                Self->CheckBridgeGroupModes();
+                return; // the controller wakes setup after retiring the old group's lease confirmations
+            }
 
             YDB_LOG_DEBUG("Bootstrap",
                 {"marker", "BSCVG01"},

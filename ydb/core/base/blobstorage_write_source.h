@@ -105,6 +105,8 @@ namespace NKikimr {
     XX(SkeletonVMovedPatch, 1036) \
     /* VDisk syncer stages uncommitted incremental fragments during full recovery. */ \
     XX(SyncerTailSpill, 1037) \
+    /* Bridge reconfiguration retires local tablet lease confirmations. */ \
+    XX(BridgeLocalGetBlockFence, 1038) \
     \
     /* PDisk: */ \
     \

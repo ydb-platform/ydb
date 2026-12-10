@@ -211,6 +211,10 @@ namespace NKikimr::NStorage {
         }
         const auto& currentDetails = current.GetClusterStateDetails();
         const bool clusterStateRemoved = NBridge::IsRollbackPending(currentDetails) && !proposed.HasClusterState();
+        if (currentDetails.HasPrimaryLocalGetBlockEpoch() && !proposed.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch()
+                && !clusterStateRemoved) {
+            return "primary local GetBlock activation history was removed";
+        }
         if (currentDetails.GetNonUniformStorageEnabled() && !proposed.GetClusterStateDetails().GetNonUniformStorageEnabled()
                 && !clusterStateRemoved) {
             // it goes away only along with the cluster state, when the bridged cluster is rolled back
@@ -570,6 +574,10 @@ namespace NKikimr::NStorage {
             }
         }
 
+        if (config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch() &&
+                (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelPrimaryLocalGetBlock)) {
+            return "primary-local GetBlock requires a compatible bridge configuration";
+        }
         if (const auto& details = config.GetClusterStateDetails(); details.GetNonUniformStorageEnabled()) {
             if (!config.HasClusterState() || details.GetBscConversionPending()) {
                 return "non-uniform storage requires a bridged cluster with BSC conversion complete";

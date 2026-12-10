@@ -1098,6 +1098,36 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         }
     }
 
+    Y_UNIT_TEST(PrimaryLocalGetBlockActivationAndDisable) {
+        auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
+        NKikimrConfig::TBridgeConfig bridge;
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        UNIT_ASSERT(!config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch());
+        auto apply = [&](bool enabled) {
+            bridge.SetEnablePrimaryLocalGetBlock(enabled);
+            auto next = config;
+            bool pileListChanged = false;
+            auto error = NStorage::UpdatePileRegistry(bridge, &next, &bridge, &bridge, &pileListChanged);
+            UNIT_ASSERT_C(!error, error.value_or(TString()));
+            next.SetGeneration(config.GetGeneration() + 1);
+            error = NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&next, config);
+            UNIT_ASSERT_C(!error, error.value_or(TString()));
+            UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(next), ui32(NStorage::BridgeFeatureLevelPrimaryLocalGetBlock));
+            config.Swap(&next);
+            return config.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
+        };
+        const auto first = apply(true);
+        UNIT_ASSERT_VALUES_EQUAL(first, config.GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(apply(true), first);
+        UNIT_ASSERT_VALUES_EQUAL(apply(false), 0);
+        UNIT_ASSERT(config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch());
+        auto downgrade = config;
+        downgrade.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(NStorage::BridgeFeatureLevelHotStandby);
+        UNIT_ASSERT(NStorage::ValidateConfig(downgrade));
+        UNIT_ASSERT(apply(true) > first);
+    }
+
     Y_UNIT_TEST(NonUniformStorageActivationValidation) {
         auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         NKikimrConfig::TBridgeConfig bridge;
@@ -2280,7 +2310,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&registry, &NKikimrBridge::TPileRegistry::GetImplicitPileId),
             TBridgePileId::FromPileIndex(0));
         // nodes of older versions, which don't handle inline piles, neither get the config nor connect
-        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), NStorage::BridgeFeatureLevel);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelHotStandby));
 
         // static group becomes an inline pile with bumped generation
         const auto& ss = config.GetBlobStorageConfig().GetServiceSet();

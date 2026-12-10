@@ -12,6 +12,7 @@ bridge_config:
   ...
   - name: <pile_name_n>
   enable_non_uniform_storage: <true_or_false>
+  enable_primary_local_get_block: <true_or_false>
 ```
 
 ## Параметры {#parameters}
@@ -20,5 +21,6 @@ bridge_config:
 | --- | --- | --- |
 | `piles` | `[]` | Список pile, настроенных в кластере. Pile из списка без выделенных ресурсов хранения находится в состоянии `INACTIVE`. |
 | `enable_non_uniform_storage` | `false` | Позволяет базам данных с [обычным хранилищем и хранилищем в режиме bridge](../../concepts/bridge.md#storage-pools) существовать в одном кластере одновременно. После активации эту настройку нельзя отключить в кластере bridge; при [откате к обычному режиму](../../devops/deployment-options/manual/bridge-management.md#rollback) она удаляется вместе с `bridge_config`. |
+| `enable_primary_local_get_block` | `false` | Позволяет лидеру [таблетки](../../concepts/glossary.md#tablet) в pile `PRIMARY` продлевать право на чтение с помощью двух параллельных кворумных запросов к хранилищу этого pile. Если локальных ответов недостаточно для подтверждения, запрос направляется во все участвующие pile. Включайте параметр после обновления узлов кластера до версии, которая его поддерживает. |
 
 При преобразовании обычного кластера по умолчанию не задавайте `enable_non_uniform_storage` до завершения преобразования. Преобразование с `--skip-storage-pool-conversion` требует установить этот параметр в `true` до начала преобразования. Подробнее см. в разделе [Преобразование кластера](../../devops/deployment-options/manual/bridge-management.md#convert).

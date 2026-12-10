@@ -295,12 +295,12 @@ namespace NBridgeTest {
     }
 
     inline void SwitchBridgePileState(TEnvironmentSetup& env, ui32 pileIndex,
-            NKikimrBridge::TClusterState::EPileState state) {
+            NKikimrBridge::TClusterState::EPileState state, ui32 nodeId = 1) {
         using TState = NKikimrBridge::TClusterState;
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
         std::optional<std::pair<ui64, TState::EPileState>> previous;
         for (;;) {
-            const auto config = QueryStorageConfig(env, 1, deadline);
+            const auto config = QueryStorageConfig(env, nodeId, deadline);
             const auto& current = config.GetClusterState();
             const auto currentState = current.GetPerPileState(pileIndex);
             const bool rejoining = previous && state == TState::NOT_SYNCHRONIZED_1
@@ -318,7 +318,7 @@ namespace NBridgeTest {
                 next->CopyFrom(config.GetClusterState());
                 next->SetPerPileState(pileIndex, state);
                 next->SetGeneration(next->GetGeneration() + 1);
-            }, 1, deadline);
+            }, nodeId, deadline);
             if (response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
                 return;
             }

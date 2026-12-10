@@ -2,6 +2,7 @@
 #include "distconf_quorum.h"
 
 #include <ydb/core/audit/audit_log.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/util/address_classifier.h>
 
@@ -536,12 +537,69 @@ namespace NKikimr::NStorage {
         }
     }
 
+    void TInvokeRequestHandlerActor::FencePreviousPrimary(const NKikimrBlobStorage::TStorageConfig& proposed) {
+        const auto& current = *Self->StorageConfig;
+        if (!current.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch()) {
+            return;
+        }
+        using TState = NKikimrBridge::TClusterState;
+        const auto& before = current.GetClusterState();
+        const auto& after = proposed.GetClusterState();
+        const auto primary = TBridgePileId::FromProto(&before, &TState::GetPrimaryPile);
+        auto retire = [&](TBridgePileId pile, ui32 through) {
+            if (const auto *part = NBridge::FindPrimaryFenceGroup(current, pile)) {
+                ++PendingPrimaryFences;
+                NBridge::RetireLocalGetBlock(SelfId(), *part, BridgePrimaryFenceTabletId, through);
+            }
+        };
+        const auto& details = current.GetClusterStateDetails();
+        const ui64 epoch = details.GetPrimaryLocalGetBlockEpoch();
+        if (epoch && epoch <= Max<ui32>() && !NBridge::KeepsPrimaryLocalGetBlock(current, proposed) &&
+                !(BridgeFailover && NBridge::GetPileState(after, primary) == TState::DISCONNECTED)) {
+            retire(primary, epoch);
+        }
+        // Emergency failover relies on external isolation until the old primary can retire its grant on rejoin.
+        for (const auto& sync : details.GetPileSyncState()) {
+            using TSync = NKikimrBridge::TClusterStateDetails::TPileSyncState;
+            const auto pile = TBridgePileId::FromProto(&sync, &TSync::GetBridgePileId);
+            if (const ui32 oldEpoch = sync.GetPrimaryLocalGetBlockEpochToRetire(); oldEpoch &&
+                    NBridge::GetPileState(before, pile) != TState::NOT_SYNCHRONIZED_2 &&
+                    NBridge::GetPileState(after, pile) == TState::NOT_SYNCHRONIZED_2) {
+                retire(pile, oldEpoch);
+            }
+        }
+    }
+
+    void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+        if (ev->Get()->Status != NKikimrProto::OK) {
+            throw TExNoQuorum() << "Failed to retire primary local GetBlock: " << ev->Get()->ToString();
+        }
+        if (!--PendingPrimaryFences) {
+            std::exchange(OnPrimaryFenced, {})();
+        }
+    }
+
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
-            const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
+            const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap, bool primaryFenced) {
         YieldToQueuedFailover();
         if (!Self->HasConnectedNodeQuorum(*config)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
+        }
+
+        if (!primaryFenced && !RecoveryProposition) {
+            FencePreviousPrimary(*config);
+            if (PendingPrimaryFences) {
+                auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
+                OnPrimaryFenced = [this, config = *config, mindPrev, savedBase = std::move(savedBase), fromBootstrap,
+                                   base = TStorageConfigMeta(*Self->StorageConfig)]() mutable {
+                    if (base != TStorageConfigMeta(*Self->StorageConfig)) {
+                        throw TExRace() << "Configuration changed while retiring primary local GetBlock";
+                    }
+                    StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap, true);
+                };
+                return;
+            }
         }
 
         if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && !RecoveryProposition) {
@@ -836,6 +894,7 @@ namespace NKikimr::NStorage {
                 hFunc(TEvInterconnect::TEvNodeConnected, Handle);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
                 hFunc(TEvBlobStorage::TEvVStatusResult, Handle);
+                hFunc(TEvBlobStorage::TEvBlockResult, Handle);
                 hFunc(TEvents::TEvUndelivered, Handle);
                 hFunc(TEvNodeWardenBaseConfig, Handle);
                 cFunc(TEvents::TSystem::Poison, PassAway);

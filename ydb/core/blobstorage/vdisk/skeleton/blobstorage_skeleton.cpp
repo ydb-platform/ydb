@@ -20,6 +20,7 @@
 #include "skeleton_burst_counter_publisher.h"
 #include "skeleton_shred.h"
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_iter.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
@@ -1619,6 +1620,11 @@ namespace NKikimr {
                     result = std::make_unique<TEvBlobStorage::TEvVGetBlockResult>(NKikimrProto::NODATA, tabletId,
                         SelfVDiskId, now, ev->Get()->GetCachedByteSize(), &ev->Get()->Record, SkeletonFrontIDPtr,
                         IFaceMonGroup->GetBlockResMsgsPtr(), nullptr);
+                }
+                if (record.GetReadBridgeGroupFence()) {
+                    ui32 fence = 0;
+                    Hull->GetBlocked(BridgeGroupFenceTabletId, &fence);
+                    result->Record.SetBridgeGroupFence(fence);
                 }
             }
 

@@ -373,20 +373,30 @@ namespace NKikimr::NStorage {
         }
 
         auto markPileUnsynced = [&](size_t pileIndex) -> NKikimrBridge::TClusterStateDetails::TPileSyncState& {
+            ui32 epochToRetire = 0;
             for (size_t i = 0; i < details->PileSyncStateSize(); ++i) {
                 const auto& item = details->GetPileSyncState(i);
                 const auto bridgePileId = TBridgePileId::FromProto(&item, &std::decay_t<decltype(item)>::GetBridgePileId);
                 if (bridgePileId.GetPileIndex() != pileIndex) {
                     continue;
                 }
+                epochToRetire = item.GetPrimaryLocalGetBlockEpochToRetire();
                 details->MutablePileSyncState()->DeleteSubrange(i, 1);
                 break;
             }
+            const auto& old = *Self->StorageConfig;
+            const ui64 epoch = old.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
+            const auto pile = TBridgePileId::FromPileIndex(pileIndex);
+            if (BridgeFailover && epoch && epoch <= Max<ui32>() && Self->BridgeInfo->PrimaryPile->BridgePileId == pile &&
+                    clusterState->GetPerPileState(pileIndex) == NKikimrBridge::TClusterState::DISCONNECTED &&
+                    NBridge::FindPrimaryFenceGroup(old, pile)) {
+                epochToRetire = epoch;
+            }
             auto *state = details->AddPileSyncState();
-            TBridgePileId::FromPileIndex(pileIndex).CopyToProto(state,
-                &std::decay_t<decltype(*state)>::SetBridgePileId);
+            pile.CopyToProto(state, &std::decay_t<decltype(*state)>::SetBridgePileId);
             state->SetBecameUnsyncedGeneration(clusterState->GetGeneration());
             state->SetUnsyncedBSC(true);
+            state->SetPrimaryLocalGetBlockEpochToRetire(epochToRetire);
             return *state;
         };
 
@@ -607,7 +617,7 @@ namespace NKikimr::NStorage {
         // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
         // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(BridgeFeatureLevel, {}, {}, [this, skipStoragePoolConversion] {
+        RequireBridgeCapability(GetBridgeConversionFeatureLevel(*Self->Cfg->BridgeConfig), {}, {}, [this, skipStoragePoolConversion] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {

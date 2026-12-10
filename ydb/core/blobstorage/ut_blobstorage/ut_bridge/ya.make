@@ -15,6 +15,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         bridge_pile_overrides_ut.cpp
         bridge_assimilation.cpp
         bridge_block_quorum.cpp
+        bridge_local_get_block.cpp
         bridge_conversion.cpp
         bridge_data_kind.cpp
         bridge_decommit.cpp

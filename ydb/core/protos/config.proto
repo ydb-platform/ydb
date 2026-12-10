@@ -3652,6 +3652,8 @@ message TBridgeConfig {
     repeated TPile Piles = 1;
     // Opt in to ordinary mirror-3-dc pools alongside bridged pools. Activation is irreversible.
     optional bool EnableNonUniformStorage = 2 [default = false];
+    // Let tablets in PRIMARY confirm their read leases using local storage quorums.
+    optional bool EnablePrimaryLocalGetBlock = 3 [default = false];
 }
 
 message TLabel {

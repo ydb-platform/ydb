@@ -2533,6 +2533,9 @@ private:
     // bring the bridged groups relying on single parts in line with the modes of their pools: the ones of bridged pools
     // stop relying on them when all their parts are synced, the ones of ordinary pools lose their other parts
     TRetriableStep BridgeGroupModesStep{TEvPrivate::EvRetryBridgeGroupModes};
+    THashMap<TGroupId, ui32> PendingLocalGetBlockFences;
+    THashMap<TGroupId, ui32> ConfirmedLocalGetBlockFences;
+    void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
     bool BridgeGroupModesCheckScheduled = false;
     void CheckBridgeGroupModes();
     void OnBridgeGroupModesStepDone(bool failed, bool recheckLater);

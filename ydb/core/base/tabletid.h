@@ -47,6 +47,10 @@ namespace NKikimr {
             | uniqPart;
     }
 
+    // Internal block keys in Hive's reserved range. They belong to the physical group and are never assimilated.
+    inline constexpr ui64 BridgePrimaryFenceTabletId = MakeTabletID(false, 0x8ffffe);
+    inline constexpr ui64 BridgeGroupFenceTabletId = MakeTabletID(false, 0x8fffff);
+
     // blob storage controller (exactly one per domain in default state storage group)
     inline ui64 MakeBSControllerID() {
         return MakeTabletID(false, 0x1001);

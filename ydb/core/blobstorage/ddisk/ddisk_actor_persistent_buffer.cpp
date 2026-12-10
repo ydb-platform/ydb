@@ -737,7 +737,9 @@ namespace NKikimr::NDDisk {
                     // payload sectors, i.e. indices [1, Sectors.size()).
                     for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
                         const auto& sector = pair.second.Sectors[i];
-                        if (PersistentBufferDataSectorChecksums[sector.ChunkIdx][sector.SectorIdx] != sector.Checksum) {
+                        const auto chunk = PersistentBufferDataSectorChecksums.find(sector.ChunkIdx);
+                        if (chunk == PersistentBufferDataSectorChecksums.end() || sector.SectorIdx >= chunk->second.size()
+                                || chunk->second[sector.SectorIdx] != sector.Checksum) {
                             return true;
                         }
                     }
@@ -773,27 +775,16 @@ namespace NKikimr::NDDisk {
             // MarkOccupied must be called for that sector only once; subsequent records in the
             // same batch must only mark their data sectors.
             std::unordered_set<TPersistentBufferLocation> markedHeaderSectors;
-            std::unordered_map<ui32, std::vector<bool>> claimedDataSectors;
             for (auto& [_, pb] : PersistentBuffers) {
                 for (auto& [__, record] : pb.Records) {
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
                     const TPersistentBufferLocation headerLoc{.ChunkIdx = hs.ChunkIdx, .SectorIdx = hs.SectorIdx};
-                    for (const auto& sector : std::span(record.Sectors).subspan(1)) {
-                        auto& claimed = claimedDataSectors.try_emplace(static_cast<ui32>(sector.ChunkIdx), SectorInChunk).first->second;
-                        if (claimed[sector.SectorIdx]) {
-                            EnterBroken("conflicting data sector ownership during PersistentBuffer restore");
-                            return;
-                        }
-                        claimed[sector.SectorIdx] = true;
-                    }
-                    if (markedHeaderSectors.insert(headerLoc).second) {
-                        // First time seeing this header sector — mark all sectors.
-                        PersistentBufferSpaceAllocator.MarkOccupied(record.Sectors);
-                    } else {
-                        // Shared header already marked — only mark data sectors (skip Sectors[0]).
-                        PersistentBufferSpaceAllocator.MarkOccupied(
-                            std::span<const TPersistentBufferSectorInfo>(record.Sectors).subspan(1));
+                    const bool firstHeaderClaim = markedHeaderSectors.insert(headerLoc).second;
+                    const auto sectors = std::span<const TPersistentBufferSectorInfo>(record.Sectors);
+                    if (!PersistentBufferSpaceAllocator.TryMarkOccupied(firstHeaderClaim ? sectors : sectors.subspan(1))) {
+                        EnterBroken("conflicting sector ownership during PersistentBuffer restore");
+                        return;
                     }
                 }
             }
@@ -2512,12 +2503,16 @@ namespace NKikimr::NDDisk {
             {"sender", ev->Sender},
             {"cookie", ev->Cookie});
         auto reply = std::make_unique<TEvPersistentBufferInfo>();
+        const bool restored = PersistentBufferReady && !IsBroken();
+        if (IsBroken()) {
+            reply->BrokenReason = GetBrokenReason();
+        }
         reply->StartedAt = StartedAt;
         reply->AllocatedChunks = PersistentBufferAllocatedChunks.size();
         reply->ChunkSize = DiskFormat->ChunkSize;
         reply->MaxChunks = PersistentBufferFormat.MaxChunks;
         reply->SectorSize = SectorSize;
-        reply->FreeSectors = PersistentBufferSpaceAllocator.GetFreeSpace();
+        reply->FreeSectors = restored ? PersistentBufferSpaceAllocator.GetFreeSpace() : 0;
         reply->InMemoryCacheSize = PersistentBufferInMemoryCacheSize;
         reply->InMemoryCacheLimit = PersistentBufferFormat.MaxInMemoryCache;
         reply->DiskOperationsInflight = PersistentBufferDiskOperationInflight.size();
@@ -2614,7 +2609,7 @@ namespace NKikimr::NDDisk {
         DDISK_FILL_PB_OP_STATS(ErasePersistentBuffer)
 #undef DDISK_FILL_PB_OP_STATS
 
-        if (ev->Get()->DescribeTablets) {
+        if (restored && ev->Get()->DescribeTablets) {
             const auto tabletId = ev->Get()->TabletIdFilter;
             if (!ev->Get()->TabletsLimit && !tabletId) {
                 reply->EraseBarriers = PersistentBufferBarriersManager.GetBarriers();
@@ -2645,7 +2640,7 @@ namespace NKikimr::NDDisk {
                     k.DirectBlockGroupIndex);
             }
         }
-        if (ev->Get()->DescribeFreeSpace) {
+        if (restored && ev->Get()->DescribeFreeSpace) {
             reply->FreeSpace = PersistentBufferSpaceAllocator.DescribeFreeSpace();
         }
         Send(ev->Sender, std::move(reply), 0, ev->Cookie);

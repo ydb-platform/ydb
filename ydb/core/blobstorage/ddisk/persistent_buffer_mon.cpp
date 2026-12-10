@@ -206,8 +206,9 @@ namespace NKikimr {
                     NJson::TJsonValue result(NJson::JSON_MAP);
                     if (inflight.Responses.empty()) {
                         result["error"] = timeout ? "Persistent buffer did not respond" : "Persistent buffer not found";
+                    } else if (const auto* info = inflight.Responses.front().second->Get(); info->BrokenReason) {
+                        result["error"] = info->BrokenReason;
                     } else {
-                        const auto* info = inflight.Responses.front().second->Get();
                         result["page"] = info->TabletsOffset / inflight.TabletsPageSize;
                         result["pages"] = info->TabletsTotal ? (info->TabletsTotal - 1) / inflight.TabletsPageSize + 1 : 1;
                         result["total"] = ToString(info->TabletsTotal);
@@ -232,7 +233,8 @@ namespace NKikimr {
                     }
                     TStringStream response;
                     response << "HTTP/1.1 " << (timeout ? "504 Gateway Timeout" :
-                        inflight.Responses.empty() ? "404 Not Found" : "200 OK")
+                        inflight.Responses.empty() ? "404 Not Found" :
+                        result.Has("error") ? "503 Service Unavailable" : "200 OK")
                         << "\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n"
                         << NJson::WriteJson(result, false);
                     Send(inflight.Sender, new NMon::TEvHttpInfoRes(response.Str(), inflight.SubRequestId,
@@ -584,6 +586,10 @@ reschedule();
                         str << "<div class=\"pb-mon-buffer\" data-pb=\"" << htmlEscape(ToString(serviceId)) << "\">"
                             << "<div class=\"pb-mon-summary\">";
                         str << "<h2>" << "PB " << formatPBId(serviceId) << "</h2>";
+                        if (b->BrokenReason) {
+                            str << "Broken: " << htmlEscape(b->BrokenReason) << "</div></div>";
+                            continue;
+                        }
                         str << "Uptime: " << beautyDuration(uptime);
                         str << "<br> Allocated chunks: " << b->AllocatedChunks << " of " << b->MaxChunks << " by " << beautySize(b->ChunkSize);
                         str << "<br> Free sectors: " << b->FreeSectors;

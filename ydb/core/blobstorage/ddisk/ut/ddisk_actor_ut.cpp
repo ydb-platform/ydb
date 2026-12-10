@@ -12403,6 +12403,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 UNIT_ASSERT_VALUES_EQUAL(pending, 0);
                 UNIT_ASSERT_VALUES_EQUAL(restoring, scheduled);
                 UNIT_ASSERT_VALUES_EQUAL(restored, afterSuccess ? 1 : 0);
+                const auto failedInfo = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId,
+                    new NDDisk::TEvGetPersistentBufferInfo(true, true));
+                UNIT_ASSERT(failedInfo->Get()->BrokenReason);
+                UNIT_ASSERT(failedInfo->Get()->FreeSpace.empty());
+                UNIT_ASSERT(failedInfo->Get()->TabletInfos.empty());
                 if (router) {
                     UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
                 }

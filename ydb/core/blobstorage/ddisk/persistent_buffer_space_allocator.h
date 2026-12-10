@@ -46,7 +46,7 @@ namespace NKikimr::NDDisk {
 
             void Occupy(ui32 sectorsCount, std::vector<TPersistentBufferSectorInfo>& result);
             void Free(ui32 fromSectorIdx, ui32 toSectorIdx);
-            void MarkOccupied(ui32 fromSectorIdx, ui32 toSectorIdx);
+            bool TryMarkOccupied(ui32 fromSectorIdx, ui32 toSectorIdx);
 
             TChunkSpaceOccupation(TPersistentBufferSpaceAllocator& owner, ui32 chunkIdx, ui32 first, ui32 last);
 
@@ -75,6 +75,8 @@ namespace NKikimr::NDDisk {
         std::vector<TPersistentBufferSectorInfo> Occupy(ui32 sectorsCount);
         void Free(const std::span<TPersistentBufferSectorInfo> locations);
         void MarkOccupied(std::span<const TPersistentBufferSectorInfo> locations);
+        // Restore aborts on failure. Ranges accepted before a conflict stay occupied.
+        bool TryMarkOccupied(std::span<const TPersistentBufferSectorInfo> locations);
         void AddNewChunk(ui32 chunkIdx);
         void LockNextChunk();
         bool IsChunkLocked() const {

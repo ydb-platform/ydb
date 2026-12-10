@@ -798,6 +798,54 @@ Y_UNIT_TEST_SUITE(DDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::BALANCED, 1);
     }
 
+    Y_UNIT_TEST(PersistentBufferAllocationBalancedSpreadsBatchAcrossPDisks) {
+        TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
+
+        std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
+        const auto baseConfig = f.Env.FetchBaseConfig();
+        for (const auto& group : baseConfig.GetGroup()) {
+            if (group.GetDDisk()) {
+                for (const auto& slot : group.GetVSlotId()) {
+                    ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
+                }
+            }
+        }
+
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+        auto& r = ev->Record;
+        r.SetTabletId(1);
+        r.SetPersistentBufferDDiskPoolName("ddisk_pool");
+        for (ui64 id : {1, 2}) {
+            auto* op = r.AddDirectBlockGroupOperations();
+            op->SetDirectBlockGroupId(id);
+            // Use the same eligible nodes for both groups without data-slot exclusions.
+            op->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        }
+        f.Env.Runtime->SendToPipe(MakeBSControllerID(), f.Edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto response = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(f.Edge);
+        const auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(0).PersistentBufferDDiskIdSize(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(1).PersistentBufferDDiskIdSize(), 5);
+
+        std::map<ui32, ui32> firstPDiskByNode;
+        for (const auto& pb : rr.GetDirectBlockGroups(0).GetPersistentBufferDDiskId()) {
+            firstPDiskByNode.emplace(pb.GetNodeId(), pb.GetPDiskId());
+        }
+        bool checked = false;
+        for (const auto& pb : rr.GetDirectBlockGroups(1).GetPersistentBufferDDiskId()) {
+            const auto first = firstPDiskByNode.find(pb.GetNodeId());
+            const auto& disks = slotsPerPDisk.at(pb.GetNodeId());
+            if (first != firstPDiskByNode.end() && disks.size() == 2 && disks.begin()->second > 1) {
+                UNIT_ASSERT_C(first->second != pb.GetPDiskId(), pb.DebugString());
+                checked = true;
+            }
+        }
+        UNIT_ASSERT_C(checked, "expected an overlapping node with two PDisks and at least two slots on the first PDisk");
+    }
+
     Y_UNIT_TEST(PersistentBufferAllocationOnePerPDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::ONE_PER_PDISK, 1);
     }

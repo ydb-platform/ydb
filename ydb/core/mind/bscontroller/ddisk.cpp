@@ -30,6 +30,8 @@ namespace NKikimr::NBsController {
             std::set<std::tuple<ui32, TDDiskId>> DDiskPerClaim;
 
             THashMap<TNodeId, std::set<std::tuple<ui32, TDDiskId>>> PersistentBuffersPerNode;
+            const bool SpreadPersistentBuffersAcrossPDisks;
+            THashMap<TPDiskId, ui32> PersistentBufferPDiskClaims;
 
             struct TNodeClaim {
                 struct TPDiskClaim {
@@ -42,7 +44,9 @@ namespace NKikimr::NBsController {
             THashMap<TNodeId, TNodeClaim> NodeClaims;
 
         public:
-            TStoragePoolRecord(TBlobStorageController *self, TBoxStoragePoolId poolId, const TStoragePoolInfo& pool) {
+            TStoragePoolRecord(TBlobStorageController *self, TBoxStoragePoolId poolId, const TStoragePoolInfo& pool)
+                : SpreadPersistentBuffersAcrossPDisks(pool.PersistentBufferAllocationMode == NKikimrBlobStorage::BALANCED)
+            {
                 NLayoutChecker::TDomainMapper mapper;
                 TGroupGeometryInfo geom(pool.ErasureSpecies, pool.GetGroupGeometry());
 
@@ -228,20 +232,42 @@ namespace NKikimr::NBsController {
                     Y_ABORT_UNLESS(jt != NodeMap.end());
                     const auto& [diskCommonId, diskDistinctId] = jt->second;
                     if (commonId.value_or(diskCommonId) == diskCommonId && !distinctIds.contains(diskDistinctId)) {
-                        // Prefer another slot, but allow the same DDisk's PB when
-                        // it is the only candidate on the co-located node.
-                        auto candidatePbIt = it->second.begin();
-                        for (auto pbIt = it->second.begin(); pbIt != it->second.end(); pbIt++) {
-                            if (!ddisks.contains(std::get<1>(*pbIt))) {
-                                candidatePbIt = pbIt;
-                                break;
+                        // Prefer a slot that is not used for data by this group. In
+                        // BALANCED mode, spread new PBs across physical disks in
+                        // this request, then use the existing per-slot reference order.
+                        auto candidatePbIt = it->second.end();
+                        ui32 bestClaims = Max<ui32>();
+                        for (auto pbIt = it->second.begin(); pbIt != it->second.end(); ++pbIt) {
+                            const auto& candidate = std::get<1>(*pbIt);
+                            if (ddisks.contains(candidate)) {
+                                continue;
                             }
+                            ui32 claims = 0;
+                            if (SpreadPersistentBuffersAcrossPDisks) {
+                                const auto claim = PersistentBufferPDiskClaims.find(candidate.ComprisingPDiskId());
+                                if (claim != PersistentBufferPDiskClaims.end()) {
+                                    claims = claim->second;
+                                }
+                            }
+                            if (claims < bestClaims) {
+                                candidatePbIt = pbIt;
+                                bestClaims = claims;
+                                if (!claims) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (candidatePbIt == it->second.end()) {
+                            candidatePbIt = it->second.begin();
                         }
                         auto nh = it->second.extract(candidatePbIt);
                         auto& [cnt, ddId] = nh.value();
                         auto ddiskId = ddId;
                         cnt++;
                         it->second.insert(std::move(nh));
+                        if (SpreadPersistentBuffersAcrossPDisks) {
+                            ++PersistentBufferPDiskClaims[ddiskId.ComprisingPDiskId()];
+                        }
                         return std::make_optional(ddiskId);
                     }
                     return std::nullopt;

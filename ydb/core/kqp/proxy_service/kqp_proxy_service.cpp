@@ -2369,6 +2369,8 @@ private:
             FeatureFlags.GetEnableSharedReadingStructuredJsonParsing()
         );
 
+        settings.SetResourcePoolForSharedReading(streamingQueries.GetResourcePoolForSharedReading());
+
         if (FeatureFlags.GetEnableRowDispatcherMemoryLimiting()) {
             settings.SetMemoryQuotaManager(NRm::CreateMemoryQuotaManager(ResourceManager_));
         }

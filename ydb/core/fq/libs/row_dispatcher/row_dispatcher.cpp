@@ -12,7 +12,9 @@
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
 #include <ydb/core/fq/libs/row_dispatcher/protos/events.pb.h>
 #include <ydb/core/fq/libs/row_dispatcher/purecalc_compilation/compile_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/mon/mon.h>
+#include <ydb/services/workload_manager/gateway.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actorid.h>
@@ -85,10 +87,13 @@ struct TEvPrivate {
         EvPrintStateToLog,
         EvTryConnect,
         EvSendStatistic,
+        EvRetryReadQuery,
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(NActors::TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(NActors::TEvents::ES_PRIVATE)");
+
+    struct TEvRetryReadQuery: NActors::TEventLocal<TEvRetryReadQuery, EvRetryReadQuery> {};
 
     struct TEvCoordinatorPing: NActors::TEventLocal<TEvCoordinatorPing, EvCoordinatorPing> {};
 
@@ -383,6 +388,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
     const TString LogPrefix;
     ui64 NextEventQueueId = 0;
     TString Tenant;
+    NKikimr::NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr ReadQuery;
+    TDuration ReadQueryRetryDelay = TDuration::MilliSeconds(100);
+    bool WaitingForReadQuery = false;
     NFq::NRowDispatcher::IActorFactory::TPtr ActorFactory;
     const ::NMonitoring::TDynamicCounterPtr Counters;
     const ::NMonitoring::TDynamicCounterPtr CountersRoot;
@@ -437,6 +445,7 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
         TConsumerCounters Counters;
         ui64 CpuMicrosec = 0;   // Increment.
         ui64 Generation;
+        bool WaitingForReadQuery = false;
     };
 
     struct TSessionInfo {
@@ -471,6 +480,8 @@ public:
         NActors::TActorId nodesManagerId = {}, bool enableStreamingQueriesCounters = false);
 
     void Bootstrap();
+    void TryGetReadQuery();
+    void StartTopicSessions(const TAtomicSharedPtr<TConsumerInfo>& consumerInfo);
     void PassAway() override;
 
     static constexpr char ActorName[] = "FQ_ROW_DISPATCHER";
@@ -531,6 +542,7 @@ public:
         hFunc(NFq::TEvRowDispatcher::TEvSessionStatistic, Handle);
         hFunc(NFq::TEvRowDispatcher::TEvGetInternalStateResponse, Handle);
         hFunc(TEvPrivate::TEvTryConnect, Handle);
+        sFunc(TEvPrivate::TEvRetryReadQuery, TryGetReadQuery);
         hFunc(NYql::NDq::TEvRetryQueuePrivate::TEvEvHeartbeat, Handle);
         hFunc(NFq::TEvRowDispatcher::TEvHeartbeat, Handle);
         hFunc(NFq::TEvRowDispatcher::TEvNewDataArrived, Handle);
@@ -596,6 +608,31 @@ void TRowDispatcher::Bootstrap() {
         Monitoring->RegisterActorPage(actorsMonPage, "row_dispatcher", "Row Dispatcher", false, TlsActivationContext->ActorSystem(), SelfId());
     }
     NodesTracker.Init(SelfId());
+
+    if (const auto& pool = Config.GetResourcePoolForSharedReading(); !pool.empty()) {
+        auto* app = NKikimr::AppData();
+        if (app->WorkloadManagerGateway && app->KqpComputeScheduler) {
+            app->WorkloadManagerGateway->TrackPool(Tenant, pool);
+            WaitingForReadQuery = true;
+            TryGetReadQuery();
+        }
+    }
+}
+
+void TRowDispatcher::TryGetReadQuery() {
+    ReadQuery = NKikimr::AppData()->KqpComputeScheduler->GetReadQuery(Tenant, Config.GetResourcePoolForSharedReading());
+    if (!ReadQuery) {
+        Schedule(ReadQueryRetryDelay, new TEvPrivate::TEvRetryReadQuery());
+        ReadQueryRetryDelay = Min(ReadQueryRetryDelay * 2, TDuration::Seconds(10));
+        return;
+    }
+
+    WaitingForReadQuery = false;
+    for (const auto& [_, consumer] : Consumers) {
+        if (consumer->WaitingForReadQuery) {
+            StartTopicSessions(consumer);
+        }
+    }
 }
 
 void TRowDispatcher::PassAway() {
@@ -963,7 +1000,6 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
             {"topicPath", ev->Get()->Record.GetSource().GetTopicPath()});
         DeleteConsumer(ev->Sender);
     }
-    const auto& source = ev->Get()->Record.GetSource();
     auto consumerInfo = MakeAtomicShared<TConsumerInfo>(
         ev->Sender, SelfId(), NextEventQueueId++, ev->Get()->Record, NodesTracker.GetNodeConnected(ev->Sender.NodeId()), ev->Cookie);
 
@@ -974,7 +1010,18 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
         return;
     }
 
-    for (auto partitionId : ev->Get()->Record.GetPartitionIds()) {
+    if (WaitingForReadQuery) {
+        consumerInfo->WaitingForReadQuery = true;
+        return;
+    }
+    StartTopicSessions(consumerInfo);
+}
+
+void TRowDispatcher::StartTopicSessions(const TAtomicSharedPtr<TConsumerInfo>& consumerInfo) {
+    consumerInfo->WaitingForReadQuery = false;
+    const auto& proto = consumerInfo->Proto;
+    const auto& source = proto.GetSource();
+    for (auto partitionId : proto.GetPartitionIds()) {
         TActorId sessionActorId;
         TTopicSessionKey topicKey{ source.GetReadGroup(), source.GetEndpoint(), source.GetDatabase(), source.GetTopicPath(), partitionId };
         TTopicSessionInfo& topicSessionInfo = TopicSessions[topicKey];
@@ -988,21 +1035,21 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
                 {"partitionId", partitionId});
             sessionActorId = ActorFactory->RegisterTopicSession(source.GetReadGroup(), source.GetTopicPath(), source.GetEndpoint(),
                 source.GetDatabase(), Config, FunctionRegistry, SelfId(), CompileServiceActorId, partitionId, Driver,
-                CredentialsFactory->Create(ev->Get()->Record.GetToken(), source.GetAddBearerToToken()), Counters, CountersRoot, PqGateway,
+                CredentialsFactory->Create(proto.GetToken(), source.GetAddBearerToToken()), Counters, CountersRoot, PqGateway,
                 MaxSessionBufferSizeBytes, EnableStreamingQueriesCounters);
             TSessionInfo& sessionInfo = topicSessionInfo.Sessions[sessionActorId];
-            sessionInfo.Consumers[ev->Sender] = consumerInfo;
+            sessionInfo.Consumers[consumerInfo->ReadActorId] = consumerInfo;
         } else {
             auto sessionIt = topicSessionInfo.Sessions.begin();
             TSessionInfo& sessionInfo = sessionIt->second;
-            sessionInfo.Consumers[ev->Sender] = consumerInfo;
+            sessionInfo.Consumers[consumerInfo->ReadActorId] = consumerInfo;
             sessionActorId = sessionIt->first;
         }
         consumerInfo->Partitions[partitionId].TopicSessionId = sessionActorId;
 
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStartSession>();
-        event->Record.CopyFrom(ev->Get()->Record);
-        Send(new IEventHandle(sessionActorId, ev->Sender, event.release(), 0, consumerInfo->Generation));
+        event->Record.CopyFrom(proto);
+        Send(new IEventHandle(sessionActorId, consumerInfo->ReadActorId, event.release(), 0, consumerInfo->Generation));
     }
     consumerInfo->EventsQueue.Send(new NFq::TEvRowDispatcher::TEvStartSessionAck(consumerInfo->Proto), consumerInfo->Generation);
     Metrics.ClientsCount->Set(Consumers.size());

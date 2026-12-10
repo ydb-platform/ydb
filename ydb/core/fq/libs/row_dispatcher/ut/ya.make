@@ -11,6 +11,8 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/runtime/scheduler
+    ydb/services/workload_manager
     library/cpp/testing/unittest
     ydb/core/fq/libs/row_dispatcher/format_handler/ut/common
     ydb/core/fq/libs/row_dispatcher

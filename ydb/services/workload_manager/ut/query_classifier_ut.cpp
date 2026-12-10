@@ -48,6 +48,7 @@ private:
 
 class TTestGateway: public IGateway {
 public:
+    void TrackPool(const TString&, const TString&) override {}
     IQueryClassifierPtr TryCreateQueryClassifier(const TString&, TClassifyContext) override {
         ++Calls;
         return std::make_shared<TestQueryClassifier>(PreResult, PostResult);

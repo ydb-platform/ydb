@@ -1,8 +1,11 @@
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
 #include <ydb/services/workload_manager/actors/actors.h>
+#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/service/workload_service_impl.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
@@ -34,9 +37,132 @@ TEvPrivate::TEvCpuLoadResponse::TPtr FetchCpuInfo(TIntrusivePtr<IYdbSetup> ydb) 
     return runtime->GrabEdgeEvent<TEvPrivate::TEvCpuLoadResponse>(edgeActor, FUTURE_WAIT_TIMEOUT);
 }
 
+class TSchedulerProbe : public TActor<TSchedulerProbe> {
+public:
+    TSchedulerProbe(TActorId scheduler, TActorId edge, TActorId guard)
+        : TActor(&TThis::StateWork)
+        , Scheduler(scheduler)
+        , Edge(edge)
+        , Guard(guard)
+    {}
+
+private:
+    STFUNC(StateWork) {
+        if (ev->Sender == Guard && ev->GetTypeRewrite() == NKqp::NScheduler::TEvAddPool::EventType) {
+            const auto* msg = ev->Get<NKqp::NScheduler::TEvAddPool>();
+            Send(Edge, new NKqp::NScheduler::TEvAddPool(msg->DatabaseId, msg->PoolId));
+        }
+        Send(ev->Forward(Scheduler));
+    }
+
+    const TActorId Scheduler;
+    const TActorId Edge;
+    const TActorId Guard;
+};
+
+class TDatabaseWatchProbe : public TActor<TDatabaseWatchProbe> {
+public:
+    TDatabaseWatchProbe(TActorId cache, TActorId guard, TActorId edge)
+        : TActor(&TThis::StateWork)
+        , Cache(cache)
+        , Guard(guard)
+        , Edge(edge)
+    {}
+
+private:
+    STFUNC(StateWork) {
+        if (ev->Sender == Guard) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvTxProxySchemeCache::EvWatchPathId: {
+                    const auto* msg = ev->Get<TEvTxProxySchemeCache::TEvWatchPathId>();
+                    Send(Edge, new TEvTxProxySchemeCache::TEvWatchPathId(msg->PathId, msg->Key));
+                    break;
+                }
+                case TEvTxProxySchemeCache::EvWatchRemove:
+                    Send(Edge, new TEvTxProxySchemeCache::TEvWatchRemove(ev->Get<TEvTxProxySchemeCache::TEvWatchRemove>()->Key));
+                    break;
+            }
+        }
+        Send(ev->Forward(Cache));
+    }
+
+    const TActorId Cache;
+    const TActorId Guard;
+    const TActorId Edge;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
+    Y_UNIT_TEST(TrackPoolRegistersCreatedAndRecreatedPool) {
+        auto ydb = TYdbSetupSettings().NodeCount(1).Create();
+        auto& runtime = *ydb->GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto node = runtime.GetNodeId(0);
+        const auto scheduler = NKqp::MakeKqpSchedulerServiceId(node);
+        // Observe AddPool at the scheduler boundary. DDL uses the normal query path.
+        const auto original = runtime.GetLocalServiceId(scheduler);
+        const auto guard = runtime.Register(CreateResourcePoolGuard());
+        runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, guard)));
+        const TString databaseId = "/Root";
+        const TString poolId = "guard_test";
+        runtime.Send(guard, edge, new TEvTrackPool(databaseId, poolId));
+        runtime.Send(guard, edge, new TEvTrackPool(databaseId, poolId));
+
+        for (size_t i = 0; i < 2; ++i) {
+            TSampleQueries::CheckSuccess(ydb->ExecuteQuery(
+                "CREATE RESOURCE POOL guard_test WITH (CONCURRENT_QUERY_LIMIT=1);"));
+            auto event = runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(event);
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->DatabaseId, databaseId);
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->PoolId, poolId);
+            TSampleQueries::CheckSuccess(ydb->ExecuteQuery("DROP RESOURCE POOL guard_test;"));
+        }
+        runtime.Send(guard, edge, new TEvents::TEvPoison);
+        runtime.RegisterService(scheduler, original);
+    }
+
+    Y_UNIT_TEST(TrackPoolAfterTenantRecreation) {
+        const TString unitKind = "test-recreated-db";
+        const TString database = "/Root/test-recreated-db";
+        auto ydb = TYdbSetupSettings()
+                       .NodeCount(1)
+                       .CreateSampleTenants(false)
+                       .EnableResourcePools(true)
+                       .EnableStreamingQueries(false)
+                       .CreateSamplePool(false)
+                       .Create([&](Tests::TServerSettings& settings) {
+                           settings.SetDynamicNodeCount(1).AddStoragePool(unitKind, TStringBuilder() << database << ":" << unitKind);
+                       });
+        auto& runtime = *ydb->GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        // Keep the guard on the static node across tenant deletion and recreation.
+        const auto guard = runtime.Register(CreateResourcePoolGuard());
+        const auto cache = runtime.GetLocalServiceId(MakeSchemeCacheID());
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TDatabaseWatchProbe(cache, guard, edge)));
+
+        ydb->CreateDedicatedTenant(database, unitKind);
+        ydb->CreateResourcePool(database, "my_pool", {});
+        runtime.Send(guard, edge, new TEvTrackPool(database, "my_pool"));
+        auto first = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchPathId>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(first);
+
+        ydb->DropDedicatedTenant(database);
+        auto removed = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchRemove>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(removed);
+        UNIT_ASSERT_VALUES_EQUAL(removed->Get()->Key, first->Get()->Key);
+
+        ydb->CreateDedicatedTenant(database, unitKind);
+        runtime.Send(guard, edge, new TEvTrackPool(database, "my_pool"));
+        auto second = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchPathId>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_UNEQUAL(second->Get()->PathId, first->Get()->PathId);
+        UNIT_ASSERT_UNEQUAL(second->Get()->Key, first->Get()->Key);
+
+        runtime.RegisterService(MakeSchemeCacheID(), cache);
+        runtime.Send(guard, edge, new TEvents::TEvPoison);
+    }
+
     Y_UNIT_TEST(TestPoolFetcher) {
         auto ydb = TYdbSetupSettings().ConcurrentQueryLimit(1).QueueSize(2).QueryCancelAfter(TDuration::Seconds(10)).Create();
 

@@ -1,5 +1,6 @@
 #include "bridge_common.h"
 
+#include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -299,13 +300,7 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
             )", slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId(), newGeneration);
         }
         program += ")))";
-        const auto edge = env.Runtime->AllocateEdgeActor(controllerNode, __FILE__, __LINE__);
-        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(program);
-        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
-        const auto update = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(edge);
-        UNIT_ASSERT_VALUES_EQUAL_C(update->Get()->Record.GetStatus(), NKikimrProto::OK,
-            update->Get()->Record.DebugString());
+        RunTabletLocalQuery(env, env.TabletId, program);
         env.RebootTablet(env.TabletId, TDuration::Seconds(5));
 
         const auto before = env.FetchBaseConfig();

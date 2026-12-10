@@ -20,7 +20,7 @@ TBlobStorageGroupInfo MakeInfo(const TMirror3dcGroupState& states) {
 }
 
 std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryCreateChecker(const TBlobStorageGroupInfo& info, ui32 hash) {
-    return info.GetQuorumChecker().TryPrepareBlobQuorum(hash);
+    return info.TryPrepareBlobQuorum(hash);
 }
 
 std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryCreateChecker(const TMirror3dcFailRealmStates& roles,
@@ -115,7 +115,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
             const TBlobStorageGroupInfo info = MakeInfo(states);
             const TBlobStorageGroupInfo::TTopology& topology = info.GetTopology();
             TGroupVDisks synced(&topology);
-            UNIT_ASSERT(!info.GetQuorumChecker().CheckQuorumForFullSync(synced));
+            UNIT_ASSERT(!info.CheckQuorumForFullSync(synced));
             // Replies from R and X cannot replace the surviving normal source.
             for (ui32 disk = 0; disk < info.GetTotalVDisksNum(); ++disk) {
                 const TVDiskID vdiskId = info.GetVDiskId(disk);
@@ -123,13 +123,13 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                     synced |= TGroupVDisks(&topology, vdiskId);
                 }
             }
-            UNIT_ASSERT(!info.GetQuorumChecker().CheckQuorumForFullSync(synced));
+            UNIT_ASSERT(!info.CheckQuorumForFullSync(synced));
             const TVector<TBlobStorageGroupInfo::TFailDomain>& domains = topology.FailRealms[sourceRealm].FailDomains;
             for (ui32 domain = 0; domain < domains.size(); ++domain) {
                 for (const TBlobStorageGroupInfo::TVDiskInfo& disk : domains[domain].VDisks) {
                     synced |= TGroupVDisks(&topology, info.GetVDiskId(disk.OrderNumber));
                 }
-                UNIT_ASSERT_VALUES_EQUAL(info.GetQuorumChecker().CheckQuorumForFullSync(synced),
+                UNIT_ASSERT_VALUES_EQUAL(info.CheckQuorumForFullSync(synced),
                     domain + 1 == domains.size());
             }
         }
@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                     bool expected = std::any_of(test.MinimalQuorums.begin(), test.MinimalQuorums.end(), [&](const TCopies& minimum) {
                         return counts[0] >= minimum[0] && counts[1] >= minimum[1] && counts[2] >= minimum[2];
                     });
-                    UNIT_ASSERT_VALUES_EQUAL_C(info.GetQuorumChecker().CheckStartupFailModelForGroup(~available),
+                    UNIT_ASSERT_VALUES_EQUAL_C(info.CheckStartupFailModelForGroup(~available),
                         expected, "state# " << ui32(test.State) << " available# " << mask);
                 }
             } while (std::next_permutation(permutation.begin(), permutation.end()));
@@ -323,11 +323,11 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(NormalGroupFailuresMatchLegacy) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        const auto& legacy = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         for (ui32 mask = 0; mask < (1u << info.GetTotalVDisksNum()); ++mask) {
             const auto failed = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), mask);
-            UNIT_ASSERT_VALUES_EQUAL(info.GetQuorumChecker().CheckStartupFailModelForGroup(failed),
-                legacy.CheckFailModelForGroup(failed));
+            UNIT_ASSERT_VALUES_EQUAL(info.CheckStartupFailModelForGroup(failed),
+                topology.CheckFailModelForGroup(failed));
         }
     }
 
@@ -364,7 +364,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         uncertain += {top, TVDiskIdShort(0, 0, 0)};
         uncertain += {top, TVDiskIdShort(0, 1, 0)};
         uncertain += {top, TVDiskIdShort(1, 2, 0)};
-        UNIT_ASSERT(!info.GetQuorumChecker().CheckStartupFailModelForGroup(uncertain)); // Only one available position in realm 0 of some subgroups.
+        UNIT_ASSERT(!info.CheckStartupFailModelForGroup(uncertain)); // Only one available position in realm 0 of some subgroups.
         UNIT_ASSERT(!TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(target, uncertain));
         uncertain += {top, TVDiskIdShort(2, 0, 0)};
         UNIT_ASSERT(TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(target, uncertain)); // E = 1+1 in realms 0 and 2.
@@ -397,7 +397,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                         failed += TBlobStorageGroupInfo::TGroupVDisks(&info.GetTopology(), id);
                     }
                 }
-                UNIT_ASSERT_VALUES_EQUAL(info.GetQuorumChecker().CheckStartupFailModelForGroup(failed),
+                UNIT_ASSERT_VALUES_EQUAL(info.CheckStartupFailModelForGroup(failed),
                     test.Expected);
             } while (std::next_permutation(permutation.begin(), permutation.end()));
         }
@@ -405,16 +405,14 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(NormalMatchesLegacyQuorum) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        // MakeInfo explicitly uses ErasureMirror3dc. Take its topology checker directly,
-        // independently of any generation-aware checker selection in GroupInfo.
-        const TBlobStorageGroupInfo::IQuorumChecker& legacyMirror3dc = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         // Only 512 reply masks; no multi-status Cartesian product.
         for (ui32 mask = 0; mask < (1u << 9); ++mask) {
             const auto disks = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask);
             UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks),
-                legacyMirror3dc.CheckQuorumForSubgroup(disks));
+                topology.CheckQuorumForSubgroup(disks));
         }
     }
 
@@ -422,8 +420,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         // NORMAL is I/I/I: W = 1+1+1 OR 2+2, as in ordinary mirror-3-dc.
         const TMirror3dcGroupState states = {NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};
         TBlobStorageGroupInfo info = MakeInfo(states);
-        // Compare with the ordinary ErasureMirror3dc topology checker, not GroupInfo's default.
-        const TBlobStorageGroupInfo::IQuorumChecker& legacyMirror3dc = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         const TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
         for (ui32 hash = 0; hash < 3; ++hash) {
             std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, hash);
@@ -437,12 +434,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                         parts.AddItem(disk, disk % 3, info.Type);
                     }
                 }
-                UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == legacyMirror3dc.GetBlobState(parts, noFailures));
-                const bool expected = legacyMirror3dc.CheckQuorumForSubgroup(disks);
+                UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == topology.GetBlobState(parts, noFailures));
+                const bool expected = topology.CheckQuorumForSubgroup(disks);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts),
-                    legacyMirror3dc.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
+                    topology.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
             }
         }
     }
@@ -456,7 +453,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }};
         const TMirror3dcGroupState states = {NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};
         TBlobStorageGroupInfo info = MakeInfo(states);
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         for (ui32 hash = 0; hash < 3; ++hash) {
             std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, hash);
             UNIT_ASSERT(checker);
@@ -479,12 +476,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                             }
                         }
                         const auto actual = checker->GetBlobState(parts, failed);
-                        const auto old = legacy.GetBlobState(parts, failed);
+                        const auto old = topology.GetBlobState(parts, failed);
                         // W = 1+1+1 OR 2+2: both positive and still-attainable quorums match.
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(present),
-                            legacy.CheckQuorumForSubgroup(present));
+                            topology.CheckQuorumForSubgroup(present));
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(~failed),
-                            legacy.CheckQuorumForSubgroup(~failed));
+                            topology.CheckQuorumForSubgroup(~failed));
                         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(actual), static_cast<ui32>(old));
                         ++matching;
                     }
@@ -496,7 +493,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(NormalMisplacedPartsDifferFromLegacyFull) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout parts;
@@ -505,7 +502,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }
         const TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
         // Legacy sees 1+1+1 involved disks; W here counts only correctly placed parts.
-        UNIT_ASSERT(legacy.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
+        UNIT_ASSERT(topology.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
         UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
     }
 
@@ -634,10 +631,10 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         for (ui32 mask = 0; mask < (1u << 9); ++mask) {
             const auto failed = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask);
-            UNIT_ASSERT(checker->GetBlobState({}, failed) == legacy.GetBlobState({}, failed));
+            UNIT_ASSERT(checker->GetBlobState({}, failed) == topology.GetBlobState({}, failed));
         }
     }
 
@@ -802,20 +799,17 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         const TBlobStorageGroupInfo newInfo(oldInfo.PickTopology(), std::move(dynamic), "", {},
             NPDisk::DEVICE_TYPE_UNKNOWN);
         const auto disks = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&oldInfo.GetTopology(), 0x7);
-        const auto& oldGroupChecker = oldInfo.GetQuorumChecker();
-        const auto& newGroupChecker = newInfo.GetQuorumChecker();
-        UNIT_ASSERT_UNEQUAL(&oldGroupChecker, &newGroupChecker);
 
         const auto* topology = &oldInfo.GetTopology();
         const auto failed = TBlobStorageGroupInfo::TGroupVDisks(topology, TVDiskIdShort(0, 0, 0))
             | TBlobStorageGroupInfo::TGroupVDisks(topology, TVDiskIdShort(0, 1, 0));
-        UNIT_ASSERT(oldGroupChecker.CheckStartupFailModelForGroup(failed));
-        UNIT_ASSERT(!newGroupChecker.CheckStartupFailModelForGroup(failed));
-        UNIT_ASSERT(oldGroupChecker.CheckStartupFailModelForGroup(failed));
-        UNIT_ASSERT(topology->GetQuorumChecker().CheckFailModelForGroup(failed));
+        UNIT_ASSERT(oldInfo.CheckStartupFailModelForGroup(failed));
+        UNIT_ASSERT(!newInfo.CheckStartupFailModelForGroup(failed));
+        UNIT_ASSERT(oldInfo.CheckStartupFailModelForGroup(failed));
+        UNIT_ASSERT(topology->CheckFailModelForGroup(failed));
 
-        const auto oldChecker = oldGroupChecker.TryPrepareBlobQuorum(0);
-        const auto newChecker = newGroupChecker.TryPrepareBlobQuorum(0);
+        const auto oldChecker = oldInfo.TryPrepareBlobQuorum(0);
+        const auto newChecker = newInfo.TryPrepareBlobQuorum(0);
         UNIT_ASSERT(oldChecker && newChecker);
         UNIT_ASSERT(oldChecker->CheckQuorumForSubgroup(disks));
         UNIT_ASSERT(!newChecker->CheckQuorumForSubgroup(disks));

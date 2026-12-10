@@ -2,29 +2,27 @@
 
 #include "blobstorage_groupinfo_sets.h"
 
-namespace NKikimr {
+namespace NKikimr::NQuorum {
 
-class TQuorumCheckerBase : public TBlobStorageGroupInfo::IQuorumChecker {
-public:
-    bool CheckFailModelForGroup(const TBlobStorageGroupInfo::TGroupVDisks& failedGroupDisks) const override {
-        return CheckFailModelForGroupDomains(TBlobStorageGroupInfo::TGroupFailDomains::CreateFromGroupDiskSet(
-                failedGroupDisks, TBlobStorageGroupInfo::TGroupFailDomains::EDiskCondition::ANY));
-    }
+using TTopology = TBlobStorageGroupInfo::TTopology;
+using TSubgroupVDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
+using TGroupVDisks = TBlobStorageGroupInfo::TGroupVDisks;
+using TGroupFailDomains = TBlobStorageGroupInfo::TGroupFailDomains;
+using EBlobState = TBlobStorageGroupInfo::EBlobState;
 
-    bool CheckQuorumForGroup(const TBlobStorageGroupInfo::TGroupVDisks& groupDisks) const override {
-        return CheckQuorumForGroupDomains(TBlobStorageGroupInfo::TGroupFailDomains::CreateFromGroupDiskSet(
-                groupDisks, TBlobStorageGroupInfo::TGroupFailDomains::EDiskCondition::ALL));
-    }
-};
+EBlobState GetOrdinaryBlobState(const TTopology& topology, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TTopology& topology, const TSubgroupPartLayout& parts,
+    const TSubgroupVDisks& failedDisks);
+ui32 GetOrdinaryPartsToResurrect(const TTopology& topology, const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
-std::unique_ptr<TBlobStorageGroupInfo::IQuorumChecker> CreateOrdinaryQuorumChecker(TBlobStorageGroupType type);
-const TBlobStorageGroupInfo::IQuorumChecker& GetOrdinaryQuorumChecker(TBlobStorageGroupType type);
+EBlobState GetMirror3of4BlobState(const TTopology& topology, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+ui32 GetMirror3of4PartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
-std::unique_ptr<TBlobStorageGroupInfo::IQuorumChecker> CreateMirror3of4QuorumChecker();
-const TBlobStorageGroupInfo::IQuorumChecker& GetMirror3of4QuorumChecker();
+bool CheckMirror3dcFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
+bool CheckMirror3dcFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
+bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& disks);
+bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks);
+EBlobState GetMirror3dcBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+ui32 GetMirror3dcPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup);
 
-std::unique_ptr<TBlobStorageGroupInfo::IQuorumChecker> CreateMirror3dcQuorumChecker(
-        const TBlobStorageGroupInfo::TTopology& topology, const TMirror3dcGroupState& state);
-const TBlobStorageGroupInfo::IQuorumChecker& GetMirror3dcQuorumChecker();
-
-} // NKikimr
+} // NKikimr::NQuorum

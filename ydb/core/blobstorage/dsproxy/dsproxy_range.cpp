@@ -41,12 +41,11 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
     TVector<TBlobQueryItem> BlobsToGet;
 
     bool CheckRangeQuorum() const {
-        const auto& checker = Info->GetQuorumChecker();
         if (Info->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-            return checker.CheckFailModelForGroup(IncompleteScanDisks);
+            return Info->GetTopology().CheckFailModelForGroup(IncompleteScanDisks);
         }
-        return checker.CheckStartupFailModelForGroup(ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
-            && checker.CheckReadFailModelForGroup(IncompleteScanDisks);
+        return Info->CheckStartupFailModelForGroup(ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
+            && Info->CheckReadFailModelForGroup(IncompleteScanDisks);
     }
 
     void SendReply(std::unique_ptr<TEvBlobStorage::TEvRangeResult> reply) {

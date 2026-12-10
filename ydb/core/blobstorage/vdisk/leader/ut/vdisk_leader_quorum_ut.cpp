@@ -76,7 +76,7 @@ void CheckMirrorConfiguration(EMirror3dcGroupState state, const TMirror3dcFailRe
             ++eligible;
             votes += disks[orderNumber];
         }
-        const bool expected = info.GetQuorumChecker().CheckQuorumForFullSync(disks)
+        const bool expected = info.CheckQuorumForFullSync(disks)
             && votes * 2 > eligible;
         const bool actual = HasVDiskLeaderQuorum(info, disks);
         UNIT_ASSERT_VALUES_EQUAL_C(actual, expected,
@@ -102,7 +102,7 @@ Y_UNIT_TEST(OrdinaryErasuresRequireStorageQuorumAndMajority) {
         std::vector<ui64> accepted;
         for (ui64 mask = 0; mask <= fullMask; ++mask) {
             const auto disks = MakeDisks(info, mask);
-            const bool expected = info.GetTopology().GetQuorumChecker().CheckQuorumForGroup(disks)
+            const bool expected = info.GetTopology().CheckQuorumForGroup(disks)
                 && disks.GetNumSetItems() * 2 > total;
             UNIT_ASSERT_VALUES_EQUAL_C(HasVDiskLeaderQuorum(info, disks), expected,
                 "erasure# " << erasure << " mask# " << mask);
@@ -139,7 +139,7 @@ Y_UNIT_TEST(Normal3x4FullSyncQuorumsHaveStrictMajority) {
     std::vector<ui64> storageQuorums;
     for (ui64 mask = 0; mask <= fullMask; ++mask) {
         const auto disks = MakeDisks(info, mask);
-        if (!info.GetQuorumChecker().CheckQuorumForFullSync(disks)) {
+        if (!info.CheckQuorumForFullSync(disks)) {
             continue;
         }
         minimalSize = std::min(minimalSize, disks.GetNumSetItems());
@@ -151,7 +151,7 @@ Y_UNIT_TEST(Normal3x4FullSyncQuorumsHaveStrictMajority) {
 
     const auto minimal = MakeRealmDisks(info, 0, 4) | MakeRealmDisks(info, 1, 3);
     UNIT_ASSERT_VALUES_EQUAL(minimal.GetNumSetItems(), 7u);
-    UNIT_ASSERT(info.GetQuorumChecker().CheckQuorumForFullSync(minimal));
+    UNIT_ASSERT(info.CheckQuorumForFullSync(minimal));
     UNIT_ASSERT(HasVDiskLeaderQuorum(info, minimal));
 }
 
@@ -165,9 +165,9 @@ Y_UNIT_TEST(DynamicInfoChangesQuorum) {
         NPDisk::DEVICE_TYPE_UNKNOWN);
     const auto disks = MakeDisks(normal, 0x007);
 
-    UNIT_ASSERT(!normal.GetQuorumChecker().CheckQuorumForFullSync(disks));
+    UNIT_ASSERT(!normal.CheckQuorumForFullSync(disks));
     UNIT_ASSERT(!HasVDiskLeaderQuorum(normal, disks));
-    UNIT_ASSERT(solo.GetQuorumChecker().CheckQuorumForFullSync(disks));
+    UNIT_ASSERT(solo.CheckQuorumForFullSync(disks));
     UNIT_ASSERT(HasVDiskLeaderQuorum(solo, disks));
 }
 
@@ -179,16 +179,16 @@ Y_UNIT_TEST(ExcludedRealmsDoNotContributeToMajority) {
     const auto withAdditionalEligible = withExcluded | MakeRealmDisks(info, 1, 1);
 
     UNIT_ASSERT_VALUES_EQUAL(CountEligibleVotes(info, storageQuorum), 4u);
-    UNIT_ASSERT(info.GetQuorumChecker().CheckQuorumForFullSync(storageQuorum));
+    UNIT_ASSERT(info.CheckQuorumForFullSync(storageQuorum));
     UNIT_ASSERT(!HasVDiskLeaderQuorum(info, storageQuorum));
 
     UNIT_ASSERT_VALUES_EQUAL(withExcluded.GetNumSetItems(), 8u);
     UNIT_ASSERT_VALUES_EQUAL(CountEligibleVotes(info, withExcluded), 4u);
-    UNIT_ASSERT(info.GetQuorumChecker().CheckQuorumForFullSync(withExcluded));
+    UNIT_ASSERT(info.CheckQuorumForFullSync(withExcluded));
     UNIT_ASSERT(!HasVDiskLeaderQuorum(info, withExcluded));
 
     UNIT_ASSERT_VALUES_EQUAL(CountEligibleVotes(info, withAdditionalEligible), 5u);
-    UNIT_ASSERT(info.GetQuorumChecker().CheckQuorumForFullSync(withAdditionalEligible));
+    UNIT_ASSERT(info.CheckQuorumForFullSync(withAdditionalEligible));
     UNIT_ASSERT(HasVDiskLeaderQuorum(info, withAdditionalEligible));
 }
 

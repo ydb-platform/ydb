@@ -97,7 +97,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            const auto checker = Info->GetQuorumChecker().TryPrepareBlobQuorum(blob.Id.Hash());
+            const auto checker = Info->TryPrepareBlobQuorum(blob.Id.Hash());
             if (!checker) {
                 return Finish(NKikimrProto::ERROR);
             }

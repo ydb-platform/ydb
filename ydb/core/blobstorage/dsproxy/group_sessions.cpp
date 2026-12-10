@@ -117,9 +117,9 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
         return connected.GetNumSetItems() == topology.GetTotalVDisksNum();
     }
     if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        return info.GetQuorumChecker().CheckQuorumForFullSync(connected);
+        return info.CheckQuorumForFullSync(connected);
     }
-    return topology.GetQuorumChecker().CheckQuorumForGroup(connected);
+    return topology.CheckQuorumForGroup(connected);
 }
 
 void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,

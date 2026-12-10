@@ -162,7 +162,7 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        const auto checker = info.GetQuorumChecker().TryPrepareBlobQuorum(state.Id.Hash());
+        const auto checker = info.TryPrepareBlobQuorum(state.Id.Hash());
         if (!checker || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }
@@ -203,7 +203,6 @@ public:
         ui32 selectedDisks = available;
         if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
             const auto capacity = CountRealmsDisks(available);
-            // W is derived from the current realm states when constructing the checker.
             const auto candidates = MakeCandidates(checker->GetWriteLayout());
             TStackVec<TCounts, 7> layouts;
             for (const auto& candidate : candidates) {

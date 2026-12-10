@@ -450,9 +450,9 @@ public:
 
         bool hasQuorum;
         if (isMirror3dc) {
-            hasQuorum = Info->GetQuorumChecker().CheckStartupFailModelForGroup(~disksWithData);
+            hasQuorum = Info->CheckStartupFailModelForGroup(~disksWithData);
         } else {
-            hasQuorum = Info->GetQuorumChecker().CheckQuorumForGroup(disksWithData);
+            hasQuorum = top->CheckQuorumForGroup(disksWithData);
         }
         if (!hasQuorum) {
             bool emptyResult = Result->Blocks.empty() && Result->Barriers.empty() && Result->Blobs.empty();

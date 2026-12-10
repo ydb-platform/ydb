@@ -353,16 +353,29 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
                 return vdisks;
             };
 
-            const auto& checker = info.GetQuorumChecker();
+            const auto& topology = info.GetTopology();
             for (ui32 vdiskMask = 1; vdiskMask < (1U << numVDisks); ++vdiskMask) {
                 for (ui32 domainMask : goodMask) {
-                    UNIT_ASSERT(checker.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
+                    UNIT_ASSERT(topology.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
                 }
                 for (ui32 domainMask : badMask) {
-                    UNIT_ASSERT(!checker.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
+                    UNIT_ASSERT(!topology.CheckQuorumForGroup(~createGroupVDisks(domainMask, vdiskMask)));
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(Mirror3of4GeometryToleratesTwoFailures) {
+        const TBlobStorageGroupInfo::TTopology topology(TBlobStorageGroupType::ErasureMirror3of4, 1, 8, 1, true);
+        using TGroupVDisks = TBlobStorageGroupInfo::TGroupVDisks;
+        using TSubgroupVDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
+        const auto twoFailed = TGroupVDisks::CreateFromMask(&topology, 0x03);
+        const auto threeFailed = TGroupVDisks::CreateFromMask(&topology, 0x07);
+        UNIT_ASSERT(topology.CheckFailModelForGroup(twoFailed));
+        UNIT_ASSERT(topology.IsDegraded(twoFailed));
+        UNIT_ASSERT(!topology.CheckFailModelForGroup(threeFailed));
+        UNIT_ASSERT(topology.CheckQuorumForSubgroup(TSubgroupVDisks::CreateFromMask(&topology, 0x3f)));
+        UNIT_ASSERT(!topology.CheckQuorumForSubgroup(TSubgroupVDisks::CreateFromMask(&topology, 0x1f)));
     }
 
     Y_UNIT_TEST(GroupQuorumCheckerMirror3dc) {
@@ -427,12 +440,12 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
             return vdisks;
         };
 
-        const auto& checker = info.GetQuorumChecker();
+        const auto& topology = info.GetTopology();
         for (ui32 domainMask : goodMask) {
-            UNIT_ASSERT(checker.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
+            UNIT_ASSERT(topology.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
         }
         for (ui32 domainMask : badMask) {
-            UNIT_ASSERT(!checker.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
+            UNIT_ASSERT(!topology.CheckQuorumForGroup(~createGroupVDisks(domainMask)));
         }
     }
 }

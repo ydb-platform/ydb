@@ -55,14 +55,13 @@ namespace NKikimr {
             }
 
             bool HasQuorum() const {
-                const auto& checker = Top->GetQuorumChecker();
-                return checker.CheckQuorumForGroup(SyncedDisks);
+                return Top->CheckQuorumForGroup(SyncedDisks);
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
                 if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                         && info.GetTopology().GetTotalFailRealmsNum() == 3) {
-                    return info.GetQuorumChecker().CheckQuorumForFullSync(SyncedDisks);
+                    return info.CheckQuorumForFullSync(SyncedDisks);
                 }
                 return HasQuorum();
             }

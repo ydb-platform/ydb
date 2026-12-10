@@ -79,19 +79,19 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            const auto& checker = Info->GetQuorumChecker();
             if (Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                const auto check = [&](const TBlobStorageGroupInfo::TGroupVDisks& disks) {
-                    return Quorum == EQuorum::Read ? checker.CheckReadFailModelForGroup(disks)
-                                                  : checker.CheckStartupFailModelForGroup(disks);
+                const auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& disks) {
+                    return Quorum == EQuorum::Read ? Info->CheckReadFailModelForGroup(disks)
+                                                  : Info->CheckStartupFailModelForGroup(disks);
                 };
                 return !check(ErroneousDisks) ? NKikimrProto::ERROR :
                        check(~SuccessfulDisks) ? NKikimrProto::OK :
                                                  NKikimrProto::UNKNOWN;
             }
-            return !checker.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR  :
-                   checker.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK     :
-                                                                     NKikimrProto::UNKNOWN;
+            const auto& topology = Info->GetTopology();
+            return !topology.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR :
+                   topology.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK :
+                                                                      NKikimrProto::UNKNOWN;
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,

@@ -43,7 +43,7 @@ bool TGetImpl::CheckVDiskReadFailure(const TVDiskID& vdisk, NKikimrProto::EReply
     }
     if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
         FailedReadDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-        return Info->GetQuorumChecker().CheckStartupFailModelForGroup(FailedReadDisks);
+        return Info->CheckStartupFailModelForGroup(FailedReadDisks);
     }
     if (status == NKikimrProto::OK && FailedReadDisks) {
         FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
@@ -139,10 +139,10 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    const auto mirror3dcChecker = Info->GetQuorumChecker().TryPrepareBlobQuorum(query.Id.Hash());
+                    const auto mirror3dcChecker = Info->TryPrepareBlobQuorum(query.Id.Hash());
                     const auto state = mirror3dcChecker
                         ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
-                        : Info->GetQuorumChecker().GetBlobState(possiblyPresent, zero);
+                        : Info->GetTopology().GetBlobState(possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {
                         okay = false; // there is a slight chance that we can restore that blob

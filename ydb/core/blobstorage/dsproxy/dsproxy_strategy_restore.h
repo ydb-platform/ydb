@@ -119,12 +119,12 @@ public:
             }
         }
 
-        const auto& quorumChecker = info.GetQuorumChecker();
-        const TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
-        if (quorumChecker.GetBlobState(present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        const auto& topology = info.GetTopology();
+        const TBlobStorageGroupInfo::TSubgroupVDisks failed(&topology);
+        if (topology.GetBlobState(present, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             state.WholeSituation = TBlobState::ESituation::Present;
             return EStrategyOutcome::DONE;
-        } else if (quorumChecker.GetBlobState(presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
+        } else if (topology.GetBlobState(presentOrSent, failed) == TBlobStorageGroupInfo::EBS_FULL) {
             return EStrategyOutcome::IN_PROGRESS;
         }
 

@@ -155,7 +155,7 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        const auto checker = info.GetQuorumChecker().TryPrepareBlobQuorum(state.Id.Hash());
+        const auto checker = info.TryPrepareBlobQuorum(state.Id.Hash());
         if (!checker || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }

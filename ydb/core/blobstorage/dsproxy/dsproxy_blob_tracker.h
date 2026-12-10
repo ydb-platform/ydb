@@ -101,7 +101,7 @@ namespace NKikimr {
         TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,
                 const TBlobStorageGroupInfo::TGroupVDisks* failedGroupDisks = nullptr) const {
             const bool mirror3dc = info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-            const auto checker = mirror3dc ? info->GetQuorumChecker().TryPrepareBlobQuorum(FullId.Hash())
+            const auto checker = mirror3dc ? info->TryPrepareBlobQuorum(FullId.Hash())
                 : std::nullopt;
             auto faultyDisks = FaultyDisks;
             if (mirror3dc && failedGroupDisks) {
@@ -118,7 +118,7 @@ namespace NKikimr {
                 if (mirror3dc) {
                     return checker ? checker->GetBlobState(parts, failed) : TBlobStorageGroupInfo::EBS_DISINTEGRATED;
                 }
-                return info->GetQuorumChecker().GetBlobState(parts, failed);
+                return info->GetTopology().GetBlobState(parts, failed);
             };
             TBlobStorageGroupInfo::EBlobState state = getBlobState(PresentParts, faultyDisks);
 

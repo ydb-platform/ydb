@@ -205,14 +205,97 @@ IBlobToDiskMapper *TBlobStorageGroupInfo::TTopology::CreateMapper(TBlobStorageGr
     Y_ABORT();
 }
 
-const TBlobStorageGroupInfo::IQuorumChecker& TBlobStorageGroupInfo::TTopology::GetQuorumChecker() const {
+namespace {
+
+ui32 GetFailureTolerance(TBlobStorageGroupType type) {
+    // Mirror-3-of-4 has five handoff disks and tolerates two failures.
+    return type.GetErasure() == TBlobStorageGroupType::ErasureMirror3of4 ? 2 : type.Handoff();
+}
+
+} // anonymous namespace
+
+bool TBlobStorageGroupInfo::TTopology::CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks) const {
+    if (GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+        return NQuorum::CheckMirror3dcFailModelForSubgroup(failedDisks);
+    }
+    return failedDisks.GetNumSetItems() <= GetFailureTolerance(GType);
+}
+
+bool TBlobStorageGroupInfo::TTopology::CheckFailModelForGroup(const TGroupVDisks& failedDisks) const {
+    return CheckFailModelForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(failedDisks,
+        TGroupFailDomains::EDiskCondition::ANY));
+}
+
+bool TBlobStorageGroupInfo::TTopology::CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains) const {
+    if (GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+        return NQuorum::CheckMirror3dcFailModelForGroupDomains(failedDomains);
+    }
+    return failedDomains.GetNumSetItems() <= GetFailureTolerance(GType);
+}
+
+bool TBlobStorageGroupInfo::TTopology::CheckQuorumForSubgroup(const TSubgroupVDisks& disks) const {
+    if (GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+        return NQuorum::CheckMirror3dcQuorumForSubgroup(disks);
+    }
+    return CheckFailModelForSubgroup(~disks);
+}
+
+bool TBlobStorageGroupInfo::TTopology::CheckQuorumForGroup(const TGroupVDisks& disks) const {
+    return CheckQuorumForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(disks,
+        TGroupFailDomains::EDiskCondition::ALL));
+}
+
+bool TBlobStorageGroupInfo::TTopology::CheckQuorumForGroupDomains(const TGroupFailDomains& domains) const {
+    return CheckFailModelForGroupDomains(~domains);
+}
+
+bool TBlobStorageGroupInfo::TTopology::IsDegraded(const TGroupVDisks& failedDisks) const {
+    if (GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+        return NQuorum::IsMirror3dcDegraded(failedDisks);
+    }
+    const auto domains = TGroupFailDomains::CreateFromGroupDiskSet(failedDisks, TGroupFailDomains::EDiskCondition::ANY);
+    return domains.GetNumSetItems() == GetFailureTolerance(GType);
+}
+
+bool TBlobStorageGroupInfo::TTopology::OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks) const {
+    if (GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+        return failedDisks.GetNumSetItems();
+    }
+    const auto domains = TGroupFailDomains::CreateFromGroupDiskSet(failedDisks, TGroupFailDomains::EDiskCondition::ANY);
+    return domains.GetNumSetItems() + 1 >= GetFailureTolerance(GType);
+}
+
+TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::TTopology::GetBlobState(const TSubgroupPartLayout& parts,
+        const TSubgroupVDisks& failedDisks) const {
     switch (GType.GetErasure()) {
         case TBlobStorageGroupType::ErasureMirror3dc:
-            return GetMirror3dcQuorumChecker();
+            return NQuorum::GetMirror3dcBlobState(parts, failedDisks);
         case TBlobStorageGroupType::ErasureMirror3of4:
-            return GetMirror3of4QuorumChecker();
+            return NQuorum::GetMirror3of4BlobState(*this, parts, failedDisks);
         default:
-            return GetOrdinaryQuorumChecker(GType);
+            return NQuorum::GetOrdinaryBlobState(*this, parts, failedDisks);
+    }
+}
+
+TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::TTopology::GetBlobStateWithoutLayoutCheck(
+        const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const {
+    switch (GType.GetErasure()) {
+        case TBlobStorageGroupType::ErasureMirror3dc:
+        case TBlobStorageGroupType::ErasureMirror3of4:
+            return GetBlobState(parts, failedDisks);
+        default:
+            return NQuorum::GetOrdinaryBlobStateWithoutLayoutCheck(*this, parts, failedDisks);
+    }
+}
+
+ui32 TBlobStorageGroupInfo::TTopology::GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    switch (GType.GetErasure()) {
+        case TBlobStorageGroupType::ErasureMirror3dc:
+            return NQuorum::GetMirror3dcPartsToResurrect(parts, idxInSubgroup);
+        case TBlobStorageGroupType::ErasureMirror3of4:
+            return NQuorum::GetMirror3of4PartsToResurrect(parts, idxInSubgroup);
+        default:
+            return NQuorum::GetOrdinaryPartsToResurrect(*this, parts, idxInSubgroup);
     }
 }
 
@@ -279,28 +362,6 @@ TBlobStorageGroupInfo::TDynamicInfo::TDynamicInfo(TGroupId groupId, ui32 groupGe
 ////////////////////////////////////////////////////////////////////////////
 // TBlobStorageGroupInfo
 ////////////////////////////////////////////////////////////////////////////
-namespace {
-
-std::unique_ptr<TBlobStorageGroupInfo::IQuorumChecker> CreateQuorumChecker(
-        const TBlobStorageGroupInfo::TTopology& topology, const TMirror3dcGroupState& state) {
-    switch (topology.GType.GetErasure()) {
-        case TBlobStorageGroupType::ErasureNone:
-        case TBlobStorageGroupType::Erasure4Plus2Block:
-        case TBlobStorageGroupType::Erasure8Plus2Block:
-        case TBlobStorageGroupType::Erasure4Plus3Block:
-        case TBlobStorageGroupType::Erasure3Plus3Block:
-            return CreateOrdinaryQuorumChecker(topology.GType);
-        case TBlobStorageGroupType::ErasureMirror3dc:
-            return CreateMirror3dcQuorumChecker(topology, state);
-        case TBlobStorageGroupType::ErasureMirror3of4:
-            return CreateMirror3of4QuorumChecker();
-        default:
-            Y_ABORT("unexpected erasure type 0x%08" PRIx32, static_cast<ui32>(topology.GType.GetErasure()));
-    }
-}
-
-} // anonymous namespace
-
 TBlobStorageGroupInfo::TBlobStorageGroupInfo(TBlobStorageGroupType gtype, ui32 numVDisksPerFailDomain,
         ui32 numFailDomains, ui32 numFailRealms, const TVector<TActorId> *vdiskIds, EEncryptionMode encryptionMode,
         ELifeCyclePhase lifeCyclePhase, TCypherKey key, TGroupId groupId, ui32 groupSizeInUnits)
@@ -327,7 +388,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(TBlobStorageGroupType gtype, ui32 n
     }
     Topology = std::make_shared<TTopology>(std::move(topology));
     Topology->FinalizeConstruction();
-    QuorumChecker = CreateQuorumChecker(*Topology, Dynamic.Mirror3dcState);
+    Mirror3dcQuorum = PrepareMirror3dcGroupQuorum();
 
     for (ui32 i = 0, num = Topology->GetTotalVDisksNum(); i < num; ++i) {
         Dynamic.PushBackActorId(vdiskIds ? vdiskIds->at(i) : MakeBlobStorageVDiskID(1, i + 1, 0));
@@ -342,7 +403,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(std::shared_ptr<TTopology> topology
     , GroupSizeInUnits(groupSizeInUnits)
     , Topology(std::move(topology))
     , Dynamic(std::move(dyn))
-    , QuorumChecker(CreateQuorumChecker(*Topology, Dynamic.Mirror3dcState))
+    , Mirror3dcQuorum(PrepareMirror3dcGroupQuorum())
     , AcceptedScope(acceptedScope)
     , StoragePoolName(std::move(storagePoolName))
     , DeviceType(deviceType)
@@ -365,7 +426,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TIntrusivePtr<TBlobStorageGro
     , GroupSizeInUnits(info->GroupSizeInUnits)
     , Topology(info->Topology)
     , Dynamic(GroupID, GroupGeneration)
-    , QuorumChecker(CreateQuorumChecker(*Topology, info->Dynamic.Mirror3dcState))
+    , Mirror3dcQuorum(info->Mirror3dcQuorum)
     , EncryptionMode(info->EncryptionMode)
     , LifeCyclePhase(info->LifeCyclePhase)
     , Key(info->Key)
@@ -388,7 +449,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TBlobStorageGroupInfo& other,
     , Group(other.Group)
     , Topology(other.Topology)
     , Dynamic(other.Dynamic)
-    , QuorumChecker(CreateQuorumChecker(*Topology, Dynamic.Mirror3dcState))
+    , Mirror3dcQuorum(other.Mirror3dcQuorum)
     , EncryptionMode(other.EncryptionMode)
     , LifeCyclePhase(other.LifeCyclePhase)
     , GroupKeyNonce(other.GroupKeyNonce)
@@ -577,11 +638,6 @@ bool TBlobStorageGroupInfo::DecryptGroupKey(TBlobStorageGroupInfo::EEncryptionMo
             }
     }
     Y_ABORT("Unexpected Encryption Mode# %" PRIu64, (ui64)encryptionMode);
-}
-
-const TBlobStorageGroupInfo::IQuorumChecker& TBlobStorageGroupInfo::GetQuorumChecker() const {
-    Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
-    return *QuorumChecker;
 }
 
 TVDiskID TBlobStorageGroupInfo::CreateVDiskID(const TVDiskIdShort &id) const {

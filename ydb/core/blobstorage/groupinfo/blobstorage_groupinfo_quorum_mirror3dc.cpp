@@ -48,6 +48,29 @@ std::array<ui32, 3> CountParts(const TSubgroupPartLayout& parts) {
     return copies;
 }
 
+bool CheckFailModel(ui32 num1, ui32 num2) {
+    return num1 <= 2 && num2 <= 1;
+}
+
+void CountSubgroupRealmStat(const auto& hasDisk, ui32 *num1, ui32 *num2) {
+    for (ui32 realm = 0; realm < 3; ++realm) {
+        ui32 num = 0;
+        for (ui32 domain = 0; domain < 3; ++domain) {
+            const ui32 nodeId = realm + domain * 3; // nodeId for blob must be consistent with blob mapper
+            num += hasDisk(nodeId);
+        }
+        *num1 += num >= 1;
+        *num2 += num >= 2;
+    }
+}
+
+bool CheckSubgroupQuorum(const auto& hasDisk) {
+    ui32 num1 = 0; // number of realms with at least one fail domain set
+    ui32 num2 = 0; // number of realms with at least two fail domains set
+    CountSubgroupRealmStat(hasDisk, &num1, &num2);
+    return num1 == 3 || num2 == 2;
+}
+
 } // anonymous namespace
 
 TBlobStorageGroupInfo::TBlobQuorum::TBlobQuorum(const TMirror3dcFailRealmStates& realms,
@@ -266,203 +289,160 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::TBlobQuorum::GetBlobSta
     return CheckQuorumForLayout(parts) ? TBlobStorageGroupInfo::EBS_FULL : TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY;
 }
 
-class TQuorumCheckerMirror3dc : public TQuorumCheckerBase {
-    static bool CheckFailModel(ui32 num1, ui32 num2) {
-        return num1 <= 2 && num2 <= 1;
-    }
+namespace NQuorum {
 
-    static void CountSubgroupRealmStat(const auto& hasDisk, ui32 *num1, ui32 *num2) {
-        for (ui32 realm = 0; realm < 3; ++realm) {
-            ui32 num = 0;
-            for (ui32 domain = 0; domain < 3; ++domain) {
-                const ui32 nodeId = realm + domain * 3; // nodeId for blob must be consistent with blob mapper
-                num += hasDisk(nodeId);
-            }
-            *num1 += num >= 1;
-            *num2 += num >= 2;
-        }
-    }
-
-    bool CheckFailModelForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& failedSubgroupDisks) const override {
-        ui32 num1 = 0; // number of realms with at least one fail domain set
-        ui32 num2 = 0; // number of realms with at least two fail domains set
-        CountSubgroupRealmStat([&](ui32 disk) { return failedSubgroupDisks[disk]; }, &num1, &num2);
-        return CheckFailModel(num1, num2);
-    }
-
-    bool CheckFailModelForGroupDomains(const TBlobStorageGroupInfo::TGroupFailDomains& failedDomains) const override {
-        ui32 num1 = 0; // number of realms with at least one fail domain set
-        ui32 num2 = 0; // number of realms with at least two fail domains set
-        const auto* topology = failedDomains.GetTopology();
-        for (const auto& realm : topology->FailRealms) {
-            ui32 num = 0;
-            for (const TBlobStorageGroupInfo::TFailDomain& domain : realm.FailDomains) {
-                num += failedDomains[domain.FailDomainOrderNumber];
-            }
-            num1 += num >= 1;
-            num2 += num >= 2;
-        }
-        return CheckFailModel(num1, num2);
-    }
-
-    static bool CheckSubgroupQuorum(const auto& hasDisk) {
-        ui32 num1 = 0; // number of realms with at least one fail domain set
-        ui32 num2 = 0; // number of realms with at least two fail domains set
-        CountSubgroupRealmStat(hasDisk, &num1, &num2);
-        return num1 == 3 || num2 == 2;
-    }
-
-    bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& subgroupDisks) const override {
-        return CheckSubgroupQuorum([&](ui32 disk) { return subgroupDisks[disk]; });
-    }
-
-    bool CheckQuorumForGroupDomains(const TBlobStorageGroupInfo::TGroupFailDomains& domains) const override {
-        // treat all unset domains as failed ones -- and check if the subset fits the failure model
-        return CheckFailModelForGroupDomains(~domains);
-    }
-
-    bool IsDegraded(const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) const override {
-        ui32 num1 = 0; // number of realms with at least one fail domain
-        for (const auto& realm : failedDisks.GetTopology()->FailRealms) {
-            for (const auto& domain : realm.FailDomains) {
-                for (const auto& disk : domain.VDisks) {
-                    if (failedDisks[disk.OrderNumber]) {
-                        ++num1;
-                        goto quitIter;
-                    }
-                }
-            }
-quitIter:   ;
-        }
-        return num1 == 2; // two realms have faulty disks
-    }
-
-    bool OneStepFromDegradedOrWorse(const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) const override {
-        return failedDisks.GetNumSetItems();
-    }
-
-    TBlobStorageGroupInfo::EBlobState GetBlobState(const TSubgroupPartLayout& parts,
-            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
-        if (!CheckFailModelForSubgroup(failedDisks)) {
-            return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
-        } else {
-            const TBlobStorageGroupInfo::TSubgroupVDisks& disksWithReplica = parts.GetInvolvedDisks(failedDisks.GetTopology());
-
-            if (CheckQuorumForSubgroup(disksWithReplica)) {
-                // we have all required replicas present in the parts set, so the blob is fully written
-                return TBlobStorageGroupInfo::EBS_FULL;
-            } else if (disksWithReplica) {
-                // we have some disks with replicas, so data could be easily recovered if needed
-                return TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY;
-            } else {
-                // we can't recover data
-                return TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
-            }
-        }
-    }
-
-    TBlobStorageGroupInfo::EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts,
-            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
-        return GetBlobState(parts, failedDisks);
-    }
-
-    ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const override {
-        const ui32 disksWithReplica = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
-        const ui32 myRing = idxInSubgroup % 3;
-        const ui32 disksWithPart = parts.GetDisksWithPart(myRing);
-        if (!disksWithReplica) {
-            return 0; // nowhere to resurrect from
-        } else if (CheckSubgroupQuorum([&](ui32 disk) { return (disksWithReplica >> disk) & 1; })) {
-            return 0; // full quorum of writes
-        } else if (parts.GetDisksWithPart(myRing) & (1 << idxInSubgroup)) {
-            return 0; // we already have a part
-        }
-        // filter out only parts on their respective disks to filter out possibly incorrectly written parts
-        const ui32 numDisksWithPartInMyRing = std::popcount((disksWithPart >> myRing) & 0x49); // binary stencil 001001001
-        // resurrect matching part if there are less than 2 parts in our datacenter
-        return numDisksWithPartInMyRing < 2 ? 1 << myRing : 0;
-    }
-
-    const TBlobStorageGroupInfo::TTopology* Top = nullptr;
-    std::optional<TBlobStorageGroupInfo::TBlobQuorum> GroupQuorum;
-
-    bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) const override {
-        if (Top && failedDisks.GetTopology() != Top) {
-            return false;
-        }
-        if (!Top || Top->GetTotalFailRealmsNum() != 3) {
-            return CheckFailModelForGroup(failedDisks);
-        }
-        using EParticipants = TBlobStorageGroupInfo::TBlobQuorum::EParticipants;
-        return GroupQuorum && !GroupQuorum->CheckCounts(CountFailedDomainsByRealm(failedDisks),
-            GroupQuorum->GetEnsuredLayout(), EParticipants::Read);
-    }
-
-    bool CheckStartupFailModelForGroup(const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) const override {
-        if (Top && failedDisks.GetTopology() != Top) {
-            return false;
-        }
-        if (!Top || Top->GetTotalFailRealmsNum() != 3) {
-            return CheckFailModelForGroup(failedDisks);
-        }
-        return GroupQuorum && GroupQuorum->HasStartupQuorum(CountFailedDomainsByRealm(failedDisks));
-    }
-
-    bool CheckQuorumForFullSync(const TBlobStorageGroupInfo::TGroupVDisks& syncedDisks) const override {
-        return GroupQuorum && syncedDisks.GetTopology() == Top && CheckStartupFailModelForGroup(~syncedDisks);
-    }
-
-    std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const override {
-        if (!GroupQuorum) {
-            return std::nullopt;
-        }
-        auto quorum = *GroupQuorum;
-        TBlobStorageGroupInfo::TOrderNums subgroup;
-        Top->PickSubgroup(blobHash, subgroup);
-        for (ui32 part = 0; part < quorum.Realms.size(); ++part) {
-            quorum.Realms[part] = GroupQuorum->Realms[Top->GetVDiskId(subgroup[part]).FailRealm];
-        }
-        return quorum;
-    }
-
-public:
-    TQuorumCheckerMirror3dc() = default;
-
-    TQuorumCheckerMirror3dc(const TBlobStorageGroupInfo::TTopology& topology, const TMirror3dcGroupState& state)
-        : Top(&topology)
-    {
-        if (topology.GetTotalFailRealmsNum() == 3 && IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
-            GroupQuorum = TBlobStorageGroupInfo::TBlobQuorum(state.FailRealmStates, state.State,
-                *GetMirror3dcGroupLayouts(state.State));
-        }
-    }
-
-    static bool CanHideEnsuredLayout(const TMirror3dcGroupConfiguration& config,
-            const TBlobStorageGroupInfo::TGroupVDisks& uncertainDisks) {
-        const auto* topology = uncertainDisks.GetTopology();
-        if (topology->GType.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
-                || topology->GetTotalFailRealmsNum() != 3 || !IsValidMirror3dcGroupConfiguration(config)) {
-            return true;
-        }
-        const TBlobStorageGroupInfo::TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
-        return quorum.CheckCounts(CountFailedDomainsByRealm(uncertainDisks), quorum.GetEnsuredLayout(),
-            TBlobStorageGroupInfo::TBlobQuorum::EParticipants::Read);
-    }
-};
-
-std::unique_ptr<TBlobStorageGroupInfo::IQuorumChecker> CreateMirror3dcQuorumChecker(
-        const TBlobStorageGroupInfo::TTopology& topology, const TMirror3dcGroupState& state) {
-    return std::make_unique<TQuorumCheckerMirror3dc>(topology, state);
+bool CheckMirror3dcFailModelForSubgroup(const TSubgroupVDisks& failedSubgroupDisks) {
+    ui32 num1 = 0; // number of realms with at least one fail domain set
+    ui32 num2 = 0; // number of realms with at least two fail domains set
+    CountSubgroupRealmStat([&](ui32 disk) { return failedSubgroupDisks[disk]; }, &num1, &num2);
+    return CheckFailModel(num1, num2);
 }
 
-const TBlobStorageGroupInfo::IQuorumChecker& GetMirror3dcQuorumChecker() {
-    static const TQuorumCheckerMirror3dc checker;
-    return checker;
+bool CheckMirror3dcFailModelForGroupDomains(const TGroupFailDomains& failedDomains) {
+    ui32 num1 = 0; // number of realms with at least one fail domain set
+    ui32 num2 = 0; // number of realms with at least two fail domains set
+    for (const auto& realm : failedDomains.GetTopology()->FailRealms) {
+        ui32 num = 0;
+        for (const TBlobStorageGroupInfo::TFailDomain& domain : realm.FailDomains) {
+            num += failedDomains[domain.FailDomainOrderNumber];
+        }
+        num1 += num >= 1;
+        num2 += num >= 2;
+    }
+    return CheckFailModel(num1, num2);
+}
+
+bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) {
+    return CheckSubgroupQuorum([&](ui32 disk) { return subgroupDisks[disk]; });
+}
+
+bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks) {
+    ui32 num1 = 0; // number of realms with at least one fail domain
+    for (const auto& realm : failedDisks.GetTopology()->FailRealms) {
+        for (const auto& domain : realm.FailDomains) {
+            for (const auto& disk : domain.VDisks) {
+                if (failedDisks[disk.OrderNumber]) {
+                    ++num1;
+                    goto quitIter;
+                }
+            }
+        }
+quitIter:   ;
+    }
+    return num1 == 2; // two realms have faulty disks
+}
+
+EBlobState GetMirror3dcBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) {
+    if (!CheckMirror3dcFailModelForSubgroup(failedDisks)) {
+        return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
+    } else {
+        const auto disksWithReplica = parts.GetInvolvedDisks(failedDisks.GetTopology());
+
+        if (CheckMirror3dcQuorumForSubgroup(disksWithReplica)) {
+            // we have all required replicas present in the parts set, so the blob is fully written
+            return TBlobStorageGroupInfo::EBS_FULL;
+        } else if (disksWithReplica) {
+            // we have some disks with replicas, so data could be easily recovered if needed
+            return TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY;
+        } else {
+            // we can't recover data
+            return TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
+        }
+    }
+}
+
+ui32 GetMirror3dcPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) {
+    const ui32 disksWithReplica = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
+    const ui32 myRing = idxInSubgroup % 3;
+    const ui32 disksWithPart = parts.GetDisksWithPart(myRing);
+    if (!disksWithReplica) {
+        return 0; // nowhere to resurrect from
+    } else if (CheckSubgroupQuorum([&](ui32 disk) { return (disksWithReplica >> disk) & 1; })) {
+        return 0; // full quorum of writes
+    } else if (parts.GetDisksWithPart(myRing) & (1 << idxInSubgroup)) {
+        return 0; // we already have a part
+    }
+    // filter out only parts on their respective disks to filter out possibly incorrectly written parts
+    const ui32 numDisksWithPartInMyRing = std::popcount((disksWithPart >> myRing) & 0x49); // binary stencil 001001001
+    // resurrect matching part if there are less than 2 parts in our datacenter
+    return numDisksWithPartInMyRing < 2 ? 1 << myRing : 0;
+}
+
+} // NQuorum
+
+std::optional<TBlobStorageGroupInfo::TBlobQuorum> TBlobStorageGroupInfo::PrepareMirror3dcGroupQuorum() const {
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3) {
+        return std::nullopt;
+    }
+    const auto& state = GetMirror3dcState();
+    if (!IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
+        return std::nullopt;
+    }
+    return TBlobQuorum(state.FailRealmStates, state.State, *GetMirror3dcGroupLayouts(state.State));
+}
+
+bool TBlobStorageGroupInfo::CheckReadFailModelForGroup(const TGroupVDisks& failedDisks) const {
+    Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        return Topology->CheckFailModelForGroup(failedDisks);
+    }
+    if (failedDisks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    if (Topology->GetTotalFailRealmsNum() != 3) {
+        return Topology->CheckFailModelForGroup(failedDisks);
+    }
+    return Mirror3dcQuorum && !Mirror3dcQuorum->CheckCounts(CountFailedDomainsByRealm(failedDisks),
+        Mirror3dcQuorum->GetEnsuredLayout(), TBlobQuorum::EParticipants::Read);
+}
+
+bool TBlobStorageGroupInfo::CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const {
+    Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        return Topology->CheckFailModelForGroup(failedDisks);
+    }
+    if (failedDisks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    if (Topology->GetTotalFailRealmsNum() != 3) {
+        return Topology->CheckFailModelForGroup(failedDisks);
+    }
+    return Mirror3dcQuorum && Mirror3dcQuorum->HasStartupQuorum(CountFailedDomainsByRealm(failedDisks));
+}
+
+bool TBlobStorageGroupInfo::CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const {
+    Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        return Topology->CheckQuorumForGroup(syncedDisks);
+    }
+    return Mirror3dcQuorum && syncedDisks.GetTopology() == Topology.get()
+        && Mirror3dcQuorum->HasStartupQuorum(CountFailedDomainsByRealm(~syncedDisks));
+}
+
+std::optional<TBlobStorageGroupInfo::TBlobQuorum> TBlobStorageGroupInfo::TryPrepareBlobQuorum(ui32 blobHash) const {
+    Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
+    if (!Mirror3dcQuorum) {
+        return std::nullopt;
+    }
+    auto quorum = *Mirror3dcQuorum;
+    TOrderNums subgroup;
+    Topology->PickSubgroup(blobHash, subgroup);
+    for (ui32 part = 0; part < quorum.Realms.size(); ++part) {
+        quorum.Realms[part] = Mirror3dcQuorum->Realms[Topology->GetVDiskId(subgroup[part]).FailRealm];
+    }
+    return quorum;
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
         const TGroupVDisks& uncertainDisks) {
-    return TQuorumCheckerMirror3dc::CanHideEnsuredLayout(config, uncertainDisks);
+    const auto* topology = uncertainDisks.GetTopology();
+    if (topology->GType.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+            || topology->GetTotalFailRealmsNum() != 3 || !IsValidMirror3dcGroupConfiguration(config)) {
+        return true;
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckCounts(CountFailedDomainsByRealm(uncertainDisks), quorum.GetEnsuredLayout(),
+        TBlobQuorum::EParticipants::Read);
 }
 
 } // NKikimr

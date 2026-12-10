@@ -35,13 +35,17 @@ View command help:
 
 ### Check ordinary storage after a rejoin {#ordinary-storage}
 
-For ordinary `mirror-3-dc` groups that span multiple piles, wait for VDisk replication to finish before taking another pile out of service. The rejoined pile can reach `SYNCHRONIZED` while its ordinary VDisks are still replicating. Taking another pile out during this interval can reduce the number of available copies of writes acknowledged during the previous outage.
+This applies to ordinary `mirror-3-dc` groups that span piles in clusters with [mixed storage modes](../../../../concepts/bridge.md#storage-pools). A rejoined pile can reach `SYNCHRONIZED` before ordinary VDisks have caught up with writes acknowledged during the outage. VDisks that stayed running can continue to report `READY` and `Replicated = true` after reconnecting.
 
-Use the cluster root database to check [`.sys/ds_groups`](../../../../devops/observability/system-views.md#ds_groups) and [`.sys/ds_vslots`](../../../../devops/observability/system-views.md#ds_vslots):
+1. Identify the ordinary pools by name in [`.sys/ds_storage_pools`](../../../../devops/observability/system-views.md#ds_storage_pools). Use both `BoxId` and `StoragePoolId` to find their `mirror-3-dc` groups in [`.sys/ds_groups`](../../../../devops/observability/system-views.md#ds_groups).
+2. Immediately before takedown, query the storage controller from a cluster node for the current group layout and VSlot status:
 
-1. Identify the affected ordinary `mirror-3-dc` groups in `.sys/ds_groups` using the IDs of the ordinary storage pools. Match `GroupId` and `Generation` to `GroupId` and `GroupGeneration` in `.sys/ds_vslots`.
-2. Map `NodeId` to piles using the cluster topology. Verify that every expected VDisk for these groups in the piles that will stay online reports `Status = "READY"` and `Replicated = true`. A VDisk can report `READY` while checking phantom blobs, so also check `Replicated`.
-3. Defer the takedown if any expected VDisk is missing, has stale or unavailable status, or is still replicating.
+   ```bash
+   ydbd admin bs config invoke --proto 'Command { QueryBaseConfig {} }'
+   ```
+
+   In the response, use each group's active `VSlotId` entries and match them to the VSlots of the current generation. Map `NodeId` to its pile using the cluster topology. Exclude the target pile and count only slots with `Status = "READY"`, `Ready = true`, and `ReadOnly = false`. For a group with `Mirror3dcState = NORMAL` (the default when omitted) and all three `FailRealms` in state `INCLUDED`, the remaining slots must cover all three `FailRealmIdx` values with at least one `FailDomainIdx` each, or two realms with at least two distinct domains each. Defer takedown if the group state, layout, or status is unknown, or if you cannot verify the applicable quorum.
+3. Use [`.sys/ds_vslots`](../../../../devops/observability/system-views.md#ds_vslots) to monitor replication. Match `GroupId` and `GroupGeneration` to the current group. The view is refreshed periodically and has no timestamp for the observation. Even the controller's current VSlot status cannot establish that writes from this outage have caught up. If you cannot independently verify that catch-up has finished for the affected groups, defer the takedown.
 
 ## Examples {#examples}
 

@@ -22,7 +22,7 @@ namespace NKikimr::NBlobDepot {
     void TS3Manager::Init(const NKikimrBlobDepot::TS3BackendSettings *settings) {
         YDB_LOG_DEBUG("Init",
             {"marker", "BDTS05"},
-            {"settings", settings});
+            {"enabled", settings != nullptr});
         if (settings) {
             RouterGeneration = Self->Executor()->Generation();
             Self->Send(MakeBlobStorageNodeWardenID(Self->SelfId().NodeId()),

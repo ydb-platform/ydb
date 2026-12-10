@@ -38,6 +38,10 @@ void TDistributedStorageGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr 
                                YDB_API_DEFAULT_STREAM_COUNTER_BLOCK(distributed_storage, StreamStorageState), TAuditMode::NonModifying(),
                                EEmptyDatabaseMode::EmptyDatabaseAllowed, COMMON, ::NKikimr::NGRpcService::TGrpcRequestNoOperationCall,
                                GRpcRequestProxyId_, CQ_, nullptr, nullptr);
+    SETUP_RUNTIME_EVENT_METHOD(ChangeDataCenterState, ChangeDataCenterStateRequest, ChangeDataCenterStateResponse, DoChangeDataCenterState,
+                               RLMODE(Rps), DISTRIBUTED_STORAGE_CHANGEDATACENTERSTATE, YDB_API_DEFAULT_COUNTER_BLOCK(distributed_storage, ChangeDataCenterState),
+                               TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin), EEmptyDatabaseMode::EmptyDatabaseAllowed,
+                               CHANGE_DATA_CENTER_STATE, TGrpcRequestOperationCall, GRpcRequestProxyId_, CQ_, nullptr, nullptr);
     SETUP_DISTRIBUTED_STORAGE_METHOD(ReassignVDisk, DoReassignVDisk, RLMODE(Rps), DISTRIBUTED_STORAGE_REASSIGNVDISK, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
 
 #undef SETUP_DISTRIBUTED_STORAGE_METHOD

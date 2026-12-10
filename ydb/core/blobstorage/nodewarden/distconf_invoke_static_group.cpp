@@ -145,6 +145,9 @@ namespace NKikimr::NStorage {
             if (!ApplyStaticDataCenterStates(&config, command)) {
                 return StartDataCenterReconciliation(*Self->StorageConfig);
             }
+            if (config.GetDataCenterQuorumVersion()) {
+                throw yexception() << "Use ChangeDataCenterState to update the data center quorum";
+            }
         } catch (const yexception& error) {
             throw TExError() << error.what();
         }

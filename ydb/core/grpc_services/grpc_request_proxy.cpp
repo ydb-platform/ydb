@@ -139,7 +139,7 @@ private:
     }
 
     template<typename TEvent>
-    void HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
+    void CheckClusterRequestWithoutSchemeBoard(TAutoPtr<TEventHandle<TEvent>>& event);
     template<typename TEvent>
     static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
@@ -196,7 +196,7 @@ private:
             const auto eventType = GetRuntimeEventType(event);
             if (eventType == NRuntimeEvents::EType::BOOTSTRAP_CLUSTER) {
                 // Allow handle bootstrap cluster event without database
-                HandleBootstrapClusterEvent(event);
+                CheckClusterRequestWithoutSchemeBoard(event);
                 return;
             }
             const auto& maybeDatabaseName = requestBaseCtx->GetDatabaseName();
@@ -233,6 +233,13 @@ private:
             if (it != Databases.end() && it->second.IsDatabaseReady()) {
                 database = &it->second;
             } else {
+                // A cold static node may have to recover StateStorage before SchemeBoard can publish the root.
+                // Keep resource-scoped Access Service authentication on its regular path.
+                if (eventType == NRuntimeEvents::EType::CHANGE_DATA_CENTER_STATE && !DynamicNode &&
+                    (!maybeDatabaseName || maybeDatabaseName.GetRef().empty()) && !AppData(ctx)->AuthConfig.GetUseAccessService()) {
+                    CheckClusterRequestWithoutSchemeBoard(event);
+                    return;
+                }
                 // No given database found, start update if possible
                 if (!DeferAndStartUpdate(databaseName, event, requestBaseCtx)) {
                     Counters->IncDatabaseUnavailableCounter();
@@ -479,7 +486,7 @@ bool TGRpcRequestProxyImpl::IsAuthStateOK(const IRequestProxyCtx& ctx) {
 }
 
 template<typename TEvent>
-void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event) {
+void TGRpcRequestProxyImpl::CheckClusterRequestWithoutSchemeBoard(TAutoPtr<TEventHandle<TEvent>>& event) {
     IRequestProxyCtx* requestProxyCtx = event->Get();
     if (requestProxyCtx->IsClientLost()) {
         // Any status here
@@ -489,8 +496,9 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
     }
 
     TSchemeBoardEvents::TDescribeSchemeResult schemeData;
-    TIntrusivePtr<TSecurityObject> securityObject = nullptr; // Do not have security object, cluster is not initialized. Check rights via list administration_allowed_sids or bootstrap_allowed_sids
-    static const bool skipCheckConnectRights = true; // Do not check connect rights for bootstrap cluster
+    // These cluster operations authorize the authenticated token against the configured administrative SIDs.
+    TIntrusivePtr<TSecurityObject> securityObject = nullptr;
+    static const bool skipCheckConnectRights = true;
     static const TVector<std::pair<TString, TString>> rootAttributes = {}; // Empty rootAttributes
     Register(CreateGrpcRequestCheckActor<TEvent>(SelfId(),
         schemeData,

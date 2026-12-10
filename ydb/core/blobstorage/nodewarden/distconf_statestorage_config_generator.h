@@ -4,7 +4,13 @@
 
 #include <ydb/core/base/nodestate.h>
 
+namespace NKikimr {
+    struct TStateStorageInfo;
+}
+
 namespace NKikimr::NStorage {
+
+    std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config, TStateStorageInfo& info);
 
     class TStateStoragePerPileGenerator {
     public:

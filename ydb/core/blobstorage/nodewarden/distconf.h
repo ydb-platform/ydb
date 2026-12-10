@@ -1136,6 +1136,8 @@ namespace NKikimr::NStorage {
         ui64 becameUnsyncedGeneration);
 
     // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config);
+
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
         const NKikimrBlobStorage::TDataCenterStates& command);
 

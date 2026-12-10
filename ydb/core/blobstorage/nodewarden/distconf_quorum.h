@@ -13,7 +13,7 @@ namespace NKikimr::NStorage {
     bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name);
 
-    // Require disk and storage quorum for the proposal and storage quorum for the supplied previous layout.
+    // Also check the previous storage layout and, for DC-aware membership, its configuration drives.
     bool HasConfigQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, const NKikimrBlobStorage::TStorageConfig *prev = nullptr,
         TStringStream *out = nullptr);

@@ -517,6 +517,28 @@ message ReassignVDiskResult {
     VSlotId target_slot_id = 3;
 }
 
+// Upgrade the cluster before using the DC-aware quorum. Reconnect fenced data centers one at a time.
+message ChangeDataCenterStateRequest {
+    enum OperationalStatus {
+        OPERATIONAL_STATUS_UNSPECIFIED = 0;
+        // For a second failed data center, the operator must fence the lost side from serving independently.
+        FAILED = 1;
+        WORKING = 2;
+    }
+
+    Ydb.Operations.OperationParams operation_params = 1;
+    // Physical data center name used in the cluster configuration.
+    string datacenter_name = 2 [(required) = true];
+    OperationalStatus operational_status = 3;
+}
+
+message ChangeDataCenterStateResponse {
+    Ydb.Operations.Operation operation = 1;
+}
+
+// Acknowledges the policy. Individual storage groups can still be recovering.
+message ChangeDataCenterStateResult {}
+
 // Returns a consistent snapshot of the cluster storage state and configuration:
 // storage pools, groups, VDisks, PDisks, nodes, bare drive inventory and
 // cluster-wide storage settings. The request selects sections to include; an

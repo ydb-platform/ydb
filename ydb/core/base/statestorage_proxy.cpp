@@ -89,7 +89,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     }
 
     ui32 Majority() const {
-        return Replicas / 2 + 1;
+        return ReplicaSelection->Quorum;
     }
 
     void SelectRequestReplicas(TStateStorageInfo *info) {
@@ -1164,7 +1164,7 @@ public:
                 continue;
             }
             anyGroup = true;
-            if (GroupAcks[idx] <= ringGroup.NToSelect / 2) {
+            if (GroupAcks[idx] < ringGroup.Quorum()) {
                 return false;
             }
         }
@@ -1387,6 +1387,7 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
             auto &rg = reply->ReplicaGroups.back();
             rg.WriteOnly = info->RingGroups[ringGroupIndex].WriteOnly;
             rg.State = info->RingGroups[ringGroupIndex].State;
+            rg.MinQuorum = info->RingGroups[ringGroupIndex].MinQuorum;
             rg.Replicas.insert(rg.Replicas.end(), selection->SelectedReplicas.Get(), selection->SelectedReplicas.Get() + selection->Sz);
         }
         reply->ConfigContentHash = info->ContentHash();

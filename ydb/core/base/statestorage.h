@@ -10,6 +10,8 @@
 #include <util/generic/map.h>
 #include <util/generic/strbuf.h>
 
+#include <optional>
+
 namespace NKikimrConfig {
     class TStateStorageConfig;
 }
@@ -563,6 +565,7 @@ struct TStateStorageInfo : public TThrRefBase {
         };
 
         ui32 Sz;
+        ui32 Quorum = 0;
         TArrayHolder<TActorId> SelectedReplicas;
         TArrayHolder<EStatus> Status;
 
@@ -580,6 +583,7 @@ struct TStateStorageInfo : public TThrRefBase {
         bool IsDisabled;
         bool UseRingSpecificNodeSelection;
         TVector<TActorId> Replicas;
+        std::optional<ui32> SelectionIndex = std::nullopt;
 
         ui32 ContentHash() const;
     };
@@ -591,6 +595,9 @@ struct TStateStorageInfo : public TThrRefBase {
         TBridgePileId BridgePileId;
         TVector<TRing> Rings;
         bool UseRingIndexForNodeSelection = false;
+        ui32 MinQuorum = 0; // May retain the previous quorum when a data center is excluded.
+
+        ui32 Quorum() const { return Max(MinQuorum, NToSelect / 2 + 1); }
 
         TActorId SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const;
 

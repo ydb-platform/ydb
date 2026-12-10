@@ -153,6 +153,9 @@ struct TEvStateStorage::TEvResolveReplicasList : public TEventLocal<TEvResolveRe
         TVector<TActorId> Replicas;
         bool WriteOnly;
         ERingGroupState State;
+        ui32 MinQuorum = 0;
+
+        ui32 Quorum() const { return Max<ui32>(MinQuorum, Replicas.size() / 2 + 1); }
 
         TString ToString() const {
             TStringStream str;

@@ -725,6 +725,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
 
     struct TProxyGroup {
         TVector<TProxyInfo> Proxies;
+        ui32 Quorum = 0;
     };
 
     template <typename TNotify, typename... Args>
@@ -798,7 +799,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             }
         }
         for (size_t groupIdx : xrange(ProxyGroups.size())) {
-            if (responsesByGroup[groupIdx] <= ProxyGroups[groupIdx].Proxies.size() / 2) {
+            if (responsesByGroup[groupIdx] < ProxyGroups[groupIdx].Quorum) {
                 return false;
             }
         }
@@ -937,10 +938,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         Y_ABORT_UNLESS(MaybeRunVersionSync());
     }
 
-    static bool IsSyncFinished(ui32 successes, ui32 failures, ui32 expectedTotal, ui32 half) {
-        return successes > half || failures > half || successes + failures >= expectedTotal;
-    }
-
     void Handle(NInternalEvents::TEvSyncVersionResponse::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()},
@@ -1003,23 +1000,24 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         bool syncIsComplete = true;
         for (size_t groupIdx : xrange(ProxyGroups.size())) {
             const ui32 size = ProxyGroups[groupIdx].Proxies.size();
-            const ui32 half = size / 2;
-            if (!IsSyncFinished(successesByGroup[groupIdx], failuresByGroup[groupIdx], size, half)) {
+            const ui32 quorum = ProxyGroups[groupIdx].Quorum;
+            if (successesByGroup[groupIdx] < quorum && failuresByGroup[groupIdx] < quorum &&
+                    successesByGroup[groupIdx] + failuresByGroup[groupIdx] < size) {
                 YDB_LOG_DEBUG("Sync is in progress",
                     {"cookie", ev->Cookie},
                     {"group", groupIdx},
                     {"size", size},
-                    {"half", half},
+                    {"quorum", quorum},
                     {"successes", successesByGroup[groupIdx]},
                     {"failures", failuresByGroup[groupIdx]});
                 return;
             }
-            syncIsComplete &= successesByGroup[groupIdx] > half;
+            syncIsComplete &= successesByGroup[groupIdx] >= quorum;
             const auto finalMessage = TStringBuilder() << "Sync is done in the ring group"
                 << ": cookie# " << ev->Cookie
                 << ", ring group# " << groupIdx
                 << ", size# " << size
-                << ", half# " << half
+                << ", quorum# " << quorum
                 << ", successes# " << successesByGroup[groupIdx]
                 << ", failures# " << failuresByGroup[groupIdx]
                 << ", partial# " << !syncIsComplete;
@@ -1092,6 +1090,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 continue;
             }
             auto& proxyGroup = ProxyGroups.emplace_back();
+            proxyGroup.Quorum = replicaGroup.Quorum();
             proxyGroup.Proxies.reserve(replicaGroup.Replicas.size());
             for (size_t i = 0; i < replicaGroup.Replicas.size(); ++i) {
                 auto& proxy = proxyGroup.Proxies.emplace_back();

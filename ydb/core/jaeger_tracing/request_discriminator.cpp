@@ -112,6 +112,7 @@ extern const THashMap<TStringBuf, ERequestType> NameToRequestType = {
     {"Bridge.Rollback", ERequestType::BRIDGE_ROLLBACK},
 
     {"DistributedStorage.StreamStorageState", ERequestType::DISTRIBUTED_STORAGE_STREAMSTORAGESTATE},
+    {"DistributedStorage.ChangeDataCenterState", ERequestType::DISTRIBUTED_STORAGE_CHANGEDATACENTERSTATE},
     {"DistributedStorage.ReassignVDisk", ERequestType::DISTRIBUTED_STORAGE_REASSIGNVDISK},
 };
 

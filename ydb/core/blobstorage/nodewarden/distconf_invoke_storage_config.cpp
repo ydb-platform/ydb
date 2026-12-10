@@ -884,14 +884,16 @@ namespace NKikimr::NStorage {
         DataCenterReconciliationDeadline = TActivationContext::Monotonic() + TDuration::Minutes(10);
         TActivationContext::Schedule(DataCenterReconciliationDeadline, new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, DataCenterTimeoutCookie));
-        ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
-            NTabletPipe::TClientRetryPolicy::WithRetries()));
         SendDataCenterSnapshot();
     }
 
     void TInvokeRequestHandlerActor::SendDataCenterSnapshot() {
         if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
             throw TExRace() << "Configuration changed while reconciling DC state with BSC";
+        }
+        if (!ControllerPipeId) {
+            ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
+                NTabletPipe::TClientRetryPolicy::WithRetries()));
         }
         auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
         auto *command = request->Record.MutableRequest()->AddCommand()->MutableDefineDataCenterStates();
@@ -931,6 +933,11 @@ namespace NKikimr::NStorage {
 
         if (msg.Status != NKikimrProto::OK) {
             ControllerPipeId = {};
+            if (DataCenterReconciliationDeadline) {
+                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                    SelfId(), {}, nullptr, DataCenterRetryCookie));
+                return;
+            }
             throw TExError() << "Failed to connect to BSC with " << msg.Status;
         }
     }
@@ -947,6 +954,11 @@ namespace NKikimr::NStorage {
             {"serverId", msg.ServerId});
 
         ControllerPipeId = {};
+        if (DataCenterReconciliationDeadline) {
+            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                SelfId(), {}, nullptr, DataCenterRetryCookie));
+            return;
+        }
         throw TExError() << "Pipe to BSC disconnected";
     }
 

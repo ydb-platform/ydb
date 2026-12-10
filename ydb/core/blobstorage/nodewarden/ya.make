@@ -18,6 +18,7 @@ SRCS(
     distconf_invoke.h
     distconf_invoke_bridge.cpp
     distconf_invoke_common.cpp
+    distconf_invoke_data_center.cpp
     distconf_invoke_state_storage.cpp
     distconf_invoke_static_group.cpp
     distconf_invoke_storage_config.cpp

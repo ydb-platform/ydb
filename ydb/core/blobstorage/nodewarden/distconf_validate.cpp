@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include <google/protobuf/util/message_differencer.h>
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
@@ -200,6 +201,29 @@ namespace NKikimr::NStorage {
 
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
+        }
+        if (current.GetDataCenterQuorumVersion() || proposed.GetDataCenterQuorumVersion()) {
+            const auto equals = google::protobuf::util::MessageDifferencer::Equals;
+            if (!equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
+                    || !equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
+                    || !equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
+                return "Cannot replace State Storage rings during data center failover";
+            }
+            THashMap<ui32, TString> dcByNode;
+            for (const auto& node : current.GetAllNodes()) {
+                dcByNode.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
+            }
+            for (const auto& node : proposed.GetAllNodes()) {
+                if (const auto *dc = dcByNode.FindPtr(node.GetNodeId()); dc && *dc != node.GetLocation().GetDataCenter()) {
+                    return "Cannot move a node between data centers during data center failover";
+                }
+            }
+        }
+        if (current.GetDataCenterQuorumVersion() && !proposed.GetDataCenterQuorumVersion()
+                && std::ranges::any_of(proposed.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
+                    return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+                })) {
+            return "DC quorum policy cannot be removed while a data center is excluded";
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
@@ -530,6 +554,15 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.GetDataCenterQuorumVersion() && (config.GetDataCenterQuorumVersion() != 1
+                || !config.HasDataCenterStates() || config.HasClusterState())) {
+            return "Invalid data center quorum policy";
+        }
+        if (config.GetDataCenterQuorumVersion()) {
+            if (auto error = ValidateDataCenterStateStorage(config)) {
+                return error;
+            }
+        }
         if (config.HasDataCenterStates()) {
             if (auto states = ParseDataCenterStates(config.GetDataCenterStates()); !states) {
                 return states.error();

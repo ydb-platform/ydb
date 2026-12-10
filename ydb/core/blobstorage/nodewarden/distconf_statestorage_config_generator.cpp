@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
+#include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
@@ -11,6 +12,84 @@
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
+    std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config, TStateStorageInfo& info) {
+        if (!config.GetDataCenterQuorumVersion()) {
+            return {};
+        }
+        THashSet<TString> excluded;
+        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
+                excluded.insert(dc.GetName());
+            }
+        }
+        THashMap<ui32, TString> dcByNode;
+        for (const auto& node : config.GetAllNodes()) {
+            dcByNode.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
+        }
+
+        for (auto& group : info.RingGroups) {
+            THashMap<TString, ui32> ringsPerDc;
+            TVector<TString> ringDcs;
+            for (const auto& ring : group.Rings) {
+                TString dc;
+                for (const auto& replica : ring.Replicas) {
+                    const auto* location = dcByNode.FindPtr(replica.NodeId());
+                    if (!location || location->empty()) {
+                        return TStringBuilder() << "Missing data center for State Storage node " << replica.NodeId();
+                    }
+                    if (dc && dc != *location) {
+                        return "State Storage rings spanning multiple data centers cannot be used with DC failover";
+                    }
+                    dc = *location;
+                }
+                ++ringsPerDc[dc];
+                ringDcs.emplace_back(std::move(dc));
+            }
+
+            const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return !excluded.contains(item.first); });
+            if (activeDcs == ringsPerDc.size()) {
+                continue;
+            }
+            if (!activeDcs || ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
+                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second * 3 == group.Rings.size(); })) {
+                return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
+            }
+
+            // In a 3+3+3 layout the two-DC quorum remains 5, so every completed write includes at
+            // least two replicas in each live DC. A subsequent 2-of-3 solo quorum intersects it.
+            if (activeDcs == 2) {
+                group.MinQuorum = group.Quorum();
+            }
+            TVector<TStateStorageInfo::TRing> retained;
+            for (size_t idx : xrange(group.Rings.size())) {
+                if (!excluded.contains(ringDcs[idx])) {
+                    auto& ring = group.Rings[idx];
+                    if (group.UseRingIndexForNodeSelection && ring.Replicas.size() > 1) {
+                        ring.SelectionIndex = idx;
+                    }
+                    retained.emplace_back(std::move(ring));
+                }
+            }
+            group.Rings = std::move(retained);
+            group.NToSelect = group.Rings.size();
+        }
+        return {};
+    }
+
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.GetDataCenterQuorumVersion()) {
+            for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
+                if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
+                    return error;
+                }
+                if (auto error = ApplyDataCenterStateStorage(config, *BuildStateStorageInfo(*ss))) {
+                    return error;
+                }
+            }
+        }
+        return {};
+    }
+
     constexpr ui32 defaultReplicasSpecificVolume = 200;
 
     TStateStoragePerPileGenerator::TStateStoragePerPileGenerator(THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>& nodes

@@ -217,7 +217,7 @@ private:
             for (size_t i = 0; i < ev->Get()->ReplicaGroups.size(); ++i) {
                 const auto& replicaGroup = ev->Get()->ReplicaGroups[i];
                 // require descriptions from majority of replicas
-                requiredDescriptions.emplace_back(replicaGroup.Replicas.size() / 2 + 1);
+                requiredDescriptions.emplace_back(replicaGroup.Quorum());
 
                 for (const auto& replica : replicaGroup.Replicas) {
                     const ui64 cookieWithReplicaGroupIndex = AddReplicaGroupIndex(cookie, i);

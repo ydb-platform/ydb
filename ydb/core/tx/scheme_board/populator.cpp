@@ -86,7 +86,7 @@ bool ShouldIgnoreInQuorum(const TStateStorageInfo::TRingGroup& ringGroup) {
 }
 
 bool IsMajorityReached(const TStateStorageInfo::TRingGroup& ringGroup, ui32 ringGroupAcks) {
-    return ringGroupAcks > ringGroup.NToSelect / 2;
+    return ringGroupAcks >= ringGroup.Quorum();
 }
 
 class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {

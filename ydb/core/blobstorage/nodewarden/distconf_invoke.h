@@ -271,6 +271,7 @@ namespace NKikimr::NStorage {
         void StartDataCenterReconciliation(TStorageConfigMeta config);
         void SendDataCenterSnapshot();
         void ApplyDataCenterStates(const NKikimrBlobStorage::TDataCenterStates& command);
+        void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
         void PromoteStaticGroup(const TPromoteStaticGroup& op);
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);

@@ -41,6 +41,10 @@ message TStorageConfig { // contents of storage metadata
     NKikimrBridge.TClusterStateDetails ClusterStateDetails = 17; // history of unsynced state changes
     NKikimrBridge.TBridgeRollbackRecord BridgeRollback = 18; // set when the bridged cluster has been rolled back
     TDataCenterStates DataCenterStates = 19;
+    // Set by a quorum of the surviving data centers before single-DC recovery is allowed.
+    uint32 DataCenterQuorumVersion = 20;
+    // Set on the embedded PrevConfig only for an explicitly authorized two-DC to single-DC transition.
+    bool SingleDataCenterFailover = 21;
 }
 
 message TConfigBallot {
@@ -107,6 +111,7 @@ message TEvNodeConfigScatter {
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
         bool Commit = 2;
+        bool SupportsDataCenterQuorum = 3;
     }
 
     message TDemandRetroTrace {
@@ -135,6 +140,7 @@ message TEvNodeConfigGather {
         message TNode {
             repeated TNodeIdentifier NodeIds = 1; // nodes with the same config
             TStorageConfig BaseConfig = 2; // config from config.yaml
+            bool SupportsDataCenterQuorum = 3; // all nodes in this entry can vote under DC-aware rules
         }
         message TDiskIdentifier {
             TNodeIdentifier NodeId = 1;
@@ -175,6 +181,7 @@ message TEvNodeConfigGather {
             reserved 4;
             repeated TDrive SuccessfulDrives = 5;
             bool Commit = 6;
+            bool SupportsDataCenterQuorum = 7;
         }
         repeated TStatus Status = 1;
     }
@@ -349,6 +356,11 @@ message TEvNodeConfigInvokeOnRoot {
         optional uint64 ExpectedGeneration = 3;
     }
 
+    message TChangeDataCenterState {
+        string Name = 1;
+        optional bool Failed = 2;
+    }
+
     message TNotifyBridgeSyncFinished {
         uint64 Generation = 1; // generation matching ClusterState's one
         uint32 BridgePileId = 2; // which bridge pile is marked synchronized
@@ -458,6 +470,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
         TDataCenterStates ApplyDataCenterStates = 34;
+        TChangeDataCenterState ChangeDataCenterState = 35;
     }
 }
 

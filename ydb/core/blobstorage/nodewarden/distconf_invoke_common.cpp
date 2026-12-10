@@ -146,6 +146,9 @@ namespace NKikimr::NStorage {
                     case TQuery::kApplyDataCenterStates:
                         return ApplyDataCenterStates(op.Command.GetApplyDataCenterStates());
 
+                    case TQuery::kChangeDataCenterState:
+                        return ChangeDataCenterState(op.Command.GetChangeDataCenterState());
+
                     case TQuery::kUpdateConfig:
                         return UpdateConfig(op.Command.MutableUpdateConfig());
 
@@ -322,7 +325,8 @@ namespace NKikimr::NStorage {
         const NKikimrBlobStorage::TStorageConfig& proposed = request->GetConfig();
         std::expected<TDataCenterStates, TString> before = ParseDataCenterStates(current.GetDataCenterStates());
         std::expected<TDataCenterStates, TString> after = ParseDataCenterStates(proposed.GetDataCenterStates());
-        if (current.HasDataCenterStates() != proposed.HasDataCenterStates()
+        if (current.GetDataCenterQuorumVersion() != proposed.GetDataCenterQuorumVersion()
+                || current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
             throw TExError() << "Use ApplyDataCenterStates to change DC availability";
         }
@@ -618,7 +622,9 @@ namespace NKikimr::NStorage {
 
         YieldToQueuedFailover();
         if (msg.ErrorReason) {
-            const auto status = BridgeFailover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+            const bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
+            const auto status = failover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {
@@ -626,7 +632,7 @@ namespace NKikimr::NStorage {
             }
             RetrySelfHealConfirmationOrFinish(TResult::RACE, "Configuration was recovered; retry the original operation");
         } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
-            if (op->Command.HasApplyDataCenterStates()) {
+            if (op->Command.HasApplyDataCenterStates() || op->Command.HasChangeDataCenterState()) {
                 StartDataCenterReconciliation(msg.ProposedConfig);
             } else {
                 StartCommitConfirmation(&msg.ProposedConfig);
@@ -910,14 +916,16 @@ namespace NKikimr::NStorage {
             return;
         }
         if (const auto& record = ev->Get()->Record; !IsSelfStatic && (record.HasQueryBridgeRollbackStatus() ||
-                record.HasRollbackBridge())) {
+                record.HasRollbackBridge() || record.HasChangeDataCenterState())) {
             if (ConnectedToStaticNode && StaticNodeSessionId) {
                 // dynamic nodes have no binding of their own, the static node they are subscribed to forwards it
                 ForwardInvokeOnRoot(std::move(ev), ConnectedToStaticNode);
             } else {
                 auto response = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
                 response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::NO_QUORUM);
-                response->Record.SetErrorReason("No static node connection for the rollback of the bridged cluster");
+                response->Record.SetErrorReason(record.HasChangeDataCenterState()
+                    ? "No static node connection for the data center operation"
+                    : "No static node connection for the rollback of the bridged cluster");
                 SendInvokeResult(ev->Sender, SelfId(), ev->Cookie, ev->InterconnectSession, std::move(response));
             }
             return;

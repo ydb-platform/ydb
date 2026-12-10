@@ -68,6 +68,26 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     Y_ENSURE(tableInfo.LocalTid == localTableId);
     Y_ENSURE(tableInfo.ShadowTid == shadowTableId);
 
+    ui64 newUploadGeneration = 0;
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasIndexBuildUploadFence()) {
+            const auto& fence = record.GetIndexBuildUploadFence();
+            using TSchema = TDataShard::Schema;
+            NIceDb::TNiceDb db(txc.DB);
+            ui64 uploadGeneration = 0;
+            if (!self->SysGetUi64(db, TSchema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+                return false;
+            }
+            if (fence.GetSchemeShardId() != self->GetCurrentSchemeShardId() || fence.GetGeneration() < uploadGeneration) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Stale index build upload");
+                return true;
+            }
+            if (fence.GetGeneration() > uploadGeneration) {
+                newUploadGeneration = fence.GetGeneration();
+            }
+        }
+    }
+
     // Check schemas
     if (record.GetRowScheme().KeyColumnIdsSize() != tableInfo.KeyColumnIds.size()) {
         SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
@@ -282,6 +302,14 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             /* disable expectations */ false,
             txc);
         // Note: transaction is already committed, no additional waiting needed
+    }
+
+    if (newUploadGeneration) {
+        // The replacement uploads the same border rows before moving on to catch-up.
+        // Publish its generation atomically with the writes on each destination.
+        using TSchema = TDataShard::Schema;
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<TSchema::Sys>().Key(TSchema::Sys_IndexBuildUploadGeneration).Update<TSchema::Sys::Uint64>(newUploadGeneration);
     }
 
     self->IncCounter(COUNTER_UPLOAD_ROWS, record.GetRows().size());

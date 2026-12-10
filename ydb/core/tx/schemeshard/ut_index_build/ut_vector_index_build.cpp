@@ -23,6 +23,8 @@
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 
+#include <google/protobuf/text_format.h>
+
 #include <util/stream/str.h>
 
 #include <type_traits>
@@ -564,7 +566,13 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableConsistentVectorIndexBuild(true);
         ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+        ui64 schemeShard = TTestTxConfig::SchemeShard;
+        const TString database = Prefixed ? "/MyRoot/ServerLessDB" : "/MyRoot";
+        if constexpr (Prefixed) {
+            TestCreateServerLessDb(runtime, env, txId, schemeShard);
+        }
+        const TString tablePath = database + "/Vectors";
+        TestCreateTable(runtime, schemeShard, ++txId, database, R"(
             Name: "Vectors"
             Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "prefix" Type: "Uint32" }
@@ -572,7 +580,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             Columns { Name: "payload" Type: "String" }
             KeyColumnNames: ["key"]
         )");
-        env.TestWaitNotification(runtime, txId);
+        env.TestWaitNotification(runtime, txId, schemeShard);
 
         constexpr ui32 clusters = Prefixed ? 300 : 128;
         constexpr size_t payloadBytes = 512_KB;
@@ -596,7 +604,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                 ? TStringBuf(largePayload) : TStringBuf("small");
             cells.emplace_back(payload.data(), payload.size());
         }
-        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
+        WriteOp(runtime, schemeShard, ++txId, tablePath, 0,
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
             {1, 2, 3, 4}, TSerializedCellMatrix(cells, clusters, 4), true);
 
@@ -626,44 +634,61 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         settings->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
         settings->set_vector_dimension(clusters);
         const ui64 buildId = ++txId;
-        auto* request = CreateBuildIndexRequest(buildId, "/MyRoot", "/MyRoot/Vectors", index);
+        auto* request = CreateBuildIndexRequest(buildId, database, tablePath, index);
         request->Record.MutableSettings()->MutableScanSettings()->Clear();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), request);
+        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(), request);
         runtime.WaitFor("K-means scan request", [&] { return !scan.empty(); });
+
+        TMeteringStats expectedBilled = TMeteringStatsHelper::ZeroValue();
+        if constexpr (Prefixed) {
+            // The initial prefix-table build is complete. Use the work SchemeShard
+            // accepted up to this point as the baseline for the restart check.
+            const auto html = TestGetBuildIndexHtml(runtime, schemeShard, buildId);
+            constexpr TStringBuf label = "Processed: ";
+            const size_t labelPos = html.find(label);
+            UNIT_ASSERT(labelPos != TString::npos);
+            const size_t start = labelPos + label.size();
+            const size_t end = html.find('\n', start);
+            UNIT_ASSERT(end != TString::npos);
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(html.substr(start, end - start), &expectedBilled));
+        }
 
         const auto& scanRequest = scan.front()->Get()->Record;
         const bool withForeign = scanRequest.GetOverlapOutForeign();
-        const auto output = DescribePath(runtime, scanRequest.GetOutputName(), true, true, true);
+        const auto output = DescribePath(runtime, schemeShard, scanRequest.GetOutputName(), true, true, true);
         TestDescribeResult(output, {NLs::PathExist});
         const ui64 outputId = output.GetPathDescription().GetSelf().GetPathId();
 
-        const TString postingPath = "/MyRoot/Vectors/idx/indexImplPostingTable";
-        const auto posting = DescribePath(runtime, postingPath, true, true, true);
+        const TString postingPath = tablePath + "/idx/indexImplPostingTable";
+        const auto posting = DescribePath(runtime, schemeShard, postingPath, true, true, true);
         TestDescribeResult(posting, {NLs::PathExist});
         const ui64 postingId = posting.GetPathDescription().GetSelf().GetPathId();
 
         // The build snapshot is already fixed. Catch-up must replace the payload
         // in all postings while keeping each upload within the byte limit.
         const TVector<TCell> updatedCells{TCell::Make(ui32(0)), TCell(updatedPayload)};
-        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Vectors", 0,
+        WriteOp(runtime, schemeShard, ++txId, tablePath, 0,
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
             {1, 4}, TSerializedCellMatrix(updatedCells, 1, 2), true);
 
         bool sawFinalFilter = false;
         bool restarted = false;
         auto filterRequests = runtime.AddObserver<TEvDataShard::TEvFilterKMeansRequest>([&](const auto& ev) {
-            auto& record = ev->Get()->Record;
+            const auto& record = ev->Get()->Record;
             if (record.GetOutputName() == postingPath) {
+                UNIT_ASSERT(!restarted);
                 sawFinalFilter = true;
-                if (restarted) {
-                    // Simulate the legacy response path after restarting the build.
-                    record.ClearAcceptCompactBorders();
-                }
             }
         });
+        auto countWork = [&](const auto& ev) {
+            auto* stats = ev->Get()->Record.MutableMeteringStats();
+            stats->SetCpuTimeUs(0);
+            expectedBilled += *stats;
+        };
+        auto prefixReplies = runtime.AddObserver<TEvDataShard::TEvPrefixKMeansResponse>(countWork);
         bool sawCompactWideBorder = false;
-        bool sawLegacyWideBorder = false;
         auto filterReplies = runtime.AddObserver<TEvDataShard::TEvFilterKMeansResponse>([&](const auto& ev) {
+            countWork(ev);
             const auto& record = ev->Get()->Record;
             for (const auto& border : record.GetCompactBorders()) {
                 const TSerializedCellVec key(border.GetSourceKey());
@@ -676,17 +701,27 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                     sawCompactWideBorder = true;
                 }
             }
-            for (const auto& row : record.GetFirstKeyRows()) {
-                const TSerializedCellVec cells(row);
-                if (cells.GetCells().front().AsValue<ui32>() == 0) {
-                    UNIT_ASSERT(restarted);
-                    sawLegacyWideBorder = true;
-                    break;
-                }
+        });
+        auto borderReplies = runtime.AddObserver<TEvIndexBuilder::TEvUploadSampleKResponse>([&](const auto& ev) {
+            if (ev->Get()->Record.GetUploadStatus() == Ydb::StatusIds::SUCCESS) {
+                countWork(ev);
             }
         });
-        TBlockEvents<TEvIndexBuilder::TEvUploadSampleKResponse> borderUploadReplies(runtime, [&](const auto& ev) {
-            return sawCompactWideBorder && ev->Get()->Record.GetId() == buildId;
+        ui64 firstBorderGeneration = 0;
+        TActorId firstBorderUpload;
+        TBlockEvents<TEvTxUserProxy::TEvUploadRowsResponse> firstBorderAck(runtime, [&](const auto& ev) {
+            return firstBorderUpload && ev->Sender == firstBorderUpload;
+        });
+        TActorId staleBorderUpload;
+        ui64 staleParent = 0;
+        bool staleUploadRejected = false;
+        auto uploadReplies = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto& ev) {
+            if (staleBorderUpload && ev->GetRecipientRewrite() == staleBorderUpload) {
+                const auto& record = ev->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), ui32(NKikimrTxDataShard::TError::BAD_ARGUMENT));
+                UNIT_ASSERT_VALUES_EQUAL(record.GetErrorDescription(), "Stale index build upload");
+                staleUploadRejected = true;
+            }
         });
         bool sawDelta = false;
         auto deltaRequests = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansRequest>([&](const auto& ev) {
@@ -703,6 +738,21 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
             const bool finalPosting = record.GetTableId() == postingId;
             if (record.GetTableId() != outputId && !finalPosting) {
                 return;
+            }
+            if (finalPosting && record.HasIndexBuildUploadFence()) {
+                const auto generation = record.GetIndexBuildUploadFence().GetGeneration();
+                if (!restarted && !firstBorderUpload) {
+                    firstBorderUpload = ev->Sender;
+                    firstBorderGeneration = generation;
+                }
+                if (restarted && generation == firstBorderGeneration) {
+                    UNIT_ASSERT(sawDelta);
+                    staleBorderUpload = ev->Sender;
+                    const TSerializedCellVec key(record.GetRows(0).GetKeyColumns());
+                    UNIT_ASSERT_VALUES_EQUAL(key.GetCells().at(1).AsValue<ui32>(), 0);
+                    staleParent = key.GetCells().front().AsValue<ui64>();
+                    return;
+                }
             }
             const bool foreignLayout = withForeign && !finalPosting;
             ui64 bytes = 0;
@@ -739,6 +789,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         });
         bool sawDeltaCheckpoint = false;
         auto deltaReplies = runtime.AddObserver<TEvDataShard::TEvDeltaKMeansResponse>([&](const auto& ev) {
+            countWork(ev);
             const auto& record = ev->Get()->Record;
             if (record.GetLastKeyAck().empty()) {
                 return;
@@ -750,28 +801,44 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         });
         scan.Stop().Unblock();
         if constexpr (Prefixed) {
-            runtime.WaitFor("compact borders uploaded", [&] { return !borderUploadReplies.empty(); });
-            UNIT_ASSERT_VALUES_EQUAL(finalParents.size(), clusters);
-            borderUploadReplies.Stop();
+            runtime.WaitFor("first border batch acknowledged", [&] { return !firstBorderAck.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(firstBorderAck.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_LT(finalParents.size(), clusters);
             restarted = true;
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
         }
-        env.TestWaitNotification(runtime, buildId);
+        env.TestWaitNotification(runtime, buildId, schemeShard);
 
-        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        if constexpr (Prefixed) {
+            const auto html = TestGetBuildIndexHtml(runtime, schemeShard, buildId);
+            UNIT_ASSERT_STRING_CONTAINS(html, "Billed: " + expectedBilled.ShortDebugString());
+
+            firstBorderAck.Stop().Unblock();
+            runtime.WaitFor("stale border upload rejected", [&] { return staleUploadRejected; });
+            const auto postingShards = GetTableShards(runtime, schemeShard, postingPath);
+            UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 1);
+            const auto result = LocalMiniKQL(runtime, postingShards.front(), TStringBuilder() << R"((
+                (let key '('('__ydb_parent (Uint64 ')" << staleParent << R"()) '('key (Uint32 '0))))
+                (return (AsList (SetResult 'Result (SelectRow '__user__indexImplPostingTable key '('payload)))))
+            ))");
+            const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
+            UNIT_ASSERT_VALUES_EQUAL(row.StructSize(), 1);
+            UNIT_ASSERT(row.GetStruct(0).GetOptional().GetBytes() == updatedPayload);
+        }
+
+        const auto build = TestGetBuildIndex(runtime, schemeShard, database, buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             build.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(largeRowParents.size(), clusters);
         UNIT_ASSERT_VALUES_EQUAL(domesticParents.size(), withForeign ? 1 : 0);
         UNIT_ASSERT_VALUES_EQUAL(sawFinalFilter, Prefixed);
         UNIT_ASSERT_VALUES_EQUAL(sawCompactWideBorder, Prefixed);
-        UNIT_ASSERT_VALUES_EQUAL(sawLegacyWideBorder, Prefixed);
         UNIT_ASSERT(sawDelta);
         UNIT_ASSERT(sawDeltaCheckpoint);
         UNIT_ASSERT_VALUES_EQUAL(finalParents.size(), clusters);
         UNIT_ASSERT_VALUES_EQUAL(otherWideRowParents.size(), Prefixed ? clusters : 0);
         UNIT_ASSERT(updatedParents == finalParents);
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), clusters * clusters);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, schemeShard, postingPath), clusters * clusters);
     }
 
     Y_UNIT_TEST_TWIN(CreateAndDrop, Consistent) {

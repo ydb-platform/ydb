@@ -68,6 +68,7 @@ protected:
 
     const NKikimrIndexBuilder::TIndexBuildScanSettings ScanSettings;
     const std::optional<ui64> MaxBatchBytes;
+    const NKikimrTxDataShard::TIndexBuildUploadFence UploadFence;
 
     const TActorId ResponseActorId;
     const TIndexBuildId BuildId;
@@ -93,11 +94,13 @@ public:
                    TIndexBuildId buildId,
                    std::shared_ptr<NTxProxy::TUploadTypes> types,
                    TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows,
-                   std::optional<ui64> maxBatchBytes = {})
+                   std::optional<ui64> maxBatchBytes = {},
+                   NKikimrTxDataShard::TIndexBuildUploadFence uploadFence = {})
         : DatabaseName(databaseName)
         , TargetTable(targetTable)
         , ScanSettings(scanSettings)
         , MaxBatchBytes(maxBatchBytes)
+        , UploadFence(std::move(uploadFence))
         , ResponseActorId(responseActorId)
         , BuildId(buildId)
         , Types(types)
@@ -238,7 +241,11 @@ private:
             UploadRows,
             NTxProxy::EUploadRowsMode::WriteToTableShadow, // TODO(mbkkt) is it fastest?
             true /*writeToPrivateTable*/,
-            true /*writeToIndexImplTable*/);
+            true /*writeToIndexImplTable*/,
+            false /*disableChangeCollection*/,
+            0 /*cookie*/,
+            TBackoff(0),
+            UploadFence.HasGeneration() ? &UploadFence : nullptr);
 
         Uploader = this->Register(actor);
     }
@@ -1778,7 +1785,6 @@ private:
     static TVector<std::pair<TSerializedCellVec, TSerializedCellVec>> CollectKMeansBorderUploads(
         TIndexBuildInfo::TKMeans& kmeans, size_t keyColumnCount, std::optional<size_t> foreignPos)
     {
-        const bool replayOnRestart = !kmeans.CompactFilterBorders.empty();
         auto borders = std::exchange(kmeans.CompactFilterBorders, {});
 
         // Legacy shard replies and stored borders carry complete rows in source order.
@@ -1800,10 +1806,6 @@ private:
                 distance.IsNull() ? 0.0 : distance.AsValue<double>(), foreign,
                 group.AddPayload(TSerializedCellVec::Serialize(data))});
         }
-        if (replayOnRestart) {
-            kmeans.FilterBorderRows.clear();
-        }
-
         TVector<std::pair<TSerializedCellVec, TSerializedCellVec>> uploadRows;
         for (auto& [sourceKey, group] : borders) {
             const TSerializedCellVec key(sourceKey);
@@ -1892,8 +1894,11 @@ private:
         const auto maxBatchBytes = buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
             ? std::optional(Min<ui64>(buildInfo.ScanSettings.GetMaxBatchBytes(), MaxKMeansBatchBytes))
             : std::nullopt;
+        NKikimrTxDataShard::TIndexBuildUploadFence uploadFence;
+        uploadFence.SetSchemeShardId(Self->TabletID());
+        uploadFence.SetGeneration(Self->Generation());
         auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), outputPath.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), maxBatchBytes);
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), maxBatchBytes, std::move(uploadFence));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 
@@ -2652,26 +2657,11 @@ private:
         return SendToShards(buildInfo, [&](TShardIdx shardIdx) { SendKMeansLocalRequest(shardIdx, buildInfo); });
     }
 
-    void EraseStoredKMeansBorders(NIceDb::TNiceDb& db, const TIndexBuildInfo& buildInfo) {
-        for (ui32 row = 0; row < buildInfo.KMeans.FilterBorderRows.size(); ++row) {
-            db.Table<Schema::KMeansTreeSample>().Key(buildInfo.Id, row).Delete();
-        }
-    }
-
-    void StartKMeansBorderUpload(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
-        ClearDoneShards(txc, buildInfo);
+    void StartKMeansBorderUpload(TIndexBuildInfo& buildInfo) {
+        // Keep the durable filter phase and shard replies until the upload completes.
+        // Older SchemeShards can replay the shards whose replies use compact borders.
         buildInfo.KMeans.State = TIndexBuildInfo::TKMeans::FilterBorders;
         buildInfo.Sample.State = TIndexBuildInfo::TSample::EState::Collect;
-
-        NIceDb::TNiceDb db(txc.DB);
-        if (buildInfo.KMeans.CompactFilterBorders.empty()) {
-            Self->PersistBuildIndexKMeansState(db, buildInfo);
-        } else {
-            // Keep the durable state in Filter with reset shard statuses. After a reboot
-            // or rollback all shards replay their idempotent writes and send their borders again.
-            EraseStoredKMeansBorders(db, buildInfo);
-        }
-        Self->PersistBuildIndexState(db, buildInfo);
         Progress(BuildId);
     }
 
@@ -2688,28 +2678,25 @@ private:
                 {"buildInfo", buildInfo.DebugString()},
             );
             NIceDb::TNiceDb db{txc.DB};
+            buildInfo.Processed += std::exchange(buildInfo.KMeans.BorderUploadMetering, {});
+            if (buildInfo.DoneShards.empty()) {
+                Self->PersistBuildIndexProcessed(db, buildInfo);
+            } else {
+                ClearDoneShards(txc, buildInfo);
+            }
             buildInfo.SubState = TIndexBuildInfo::ESubState::None;
             Self->PersistBuildIndexState(db, buildInfo);
-            EraseStoredKMeansBorders(db, buildInfo);
+            for (ui32 row = 0; row < buildInfo.KMeans.FilterBorderRows.size(); ++row) {
+                db.Table<Schema::KMeansTreeSample>().Key(buildInfo.Id, row).Delete();
+            }
             buildInfo.KMeans.FilterBorderRows.clear();
+            buildInfo.KMeans.EraseStoredCompactFilterBorders(db, buildInfo.Id);
+            buildInfo.KMeans.StoredCompactFilterBorders.clear();
             buildInfo.Sample.Clear();
             return true;
         }
         // Wait for upload
         return false;
-    }
-
-    void ClearDoneShards(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
-        if (buildInfo.DoneShards.empty()) {
-            return;
-        }
-        NIceDb::TNiceDb db{txc.DB};
-        for (const auto& idx : buildInfo.DoneShards) {
-            auto& status = buildInfo.Shards.at(idx);
-            Self->PersistBuildIndexShardStatusReset(db, BuildId, idx, status);
-        }
-        buildInfo.DoneShards.clear();
-        Self->PersistBuildIndexProcessed(db, buildInfo);
     }
 
     void PersistKMeansState(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
@@ -2846,7 +2833,7 @@ private:
             if (!filled) {
                 return false;
             }
-            StartKMeansBorderUpload(txc, buildInfo);
+            StartKMeansBorderUpload(buildInfo);
             return false;
         } else if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::FilterBorders) {
             if (!SendKMeansBorders(txc, buildInfo)) {
@@ -3079,7 +3066,7 @@ private:
             if (!SendKMeansFilter(buildInfo)) {
                 return false;
             }
-            StartKMeansBorderUpload(txc, buildInfo);
+            StartKMeansBorderUpload(buildInfo);
             return false;
         } else if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::FilterBorders) {
             if (!SendKMeansBorders(txc, buildInfo)) {
@@ -4364,6 +4351,19 @@ ITransaction* TSchemeShard::CreateTxProgress(TIndexBuildId id) {
     return new TIndexBuilder::TTxProgress(this, id);
 }
 
+void TSchemeShard::TIndexBuilder::TTxBase::ClearDoneShards(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
+    if (buildInfo.DoneShards.empty()) {
+        return;
+    }
+    NIceDb::TNiceDb db{txc.DB};
+    for (const auto& idx : buildInfo.DoneShards) {
+        auto& status = buildInfo.Shards.at(idx);
+        Self->PersistBuildIndexShardStatusReset(db, BuildId, idx, status);
+    }
+    buildInfo.DoneShards.clear();
+    Self->PersistBuildIndexProcessed(db, buildInfo);
+}
+
 struct TSchemeShard::TIndexBuilder::TTxBilling: public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TInstant ScheduledAt;
@@ -4693,16 +4693,16 @@ public:
         Y_UNUSED(db, buildInfo);
     }
 
-    virtual void PersistDone(NIceDb::TNiceDb& db, const TShardIdx& shardIdx, const TIndexBuildShardStatus& shardStatus) {
-        Self->PersistBuildIndexShardStatus(db, BuildId, shardIdx, shardStatus);
-    }
-
     virtual TMeteringStats GetMeteringStats() const {
         auto& record = Response->Get()->Record;
         if constexpr (requires { record.MutableMeteringStats(); }) {
             return record.GetMeteringStats();
         }
         Y_ENSURE(false, "Should be overwritten");
+    }
+
+    virtual void PersistDone(NIceDb::TNiceDb& db, const TShardIdx& shardIdx, const TIndexBuildShardStatus& shardStatus) {
+        Self->PersistBuildIndexShardStatus(db, BuildId, shardIdx, shardStatus);
     }
 
     virtual TString ResponseShortDebugString() const {
@@ -4789,44 +4789,48 @@ struct TSchemeShard::TIndexBuilder::TTxReplyFilterKMeans: public TTxShardReply<T
 
     void HandleDone(NIceDb::TNiceDb& db, TIndexBuildInfo& buildInfo) override {
         auto& record = Response->Get()->Record;
-        for (auto& border : *record.MutableCompactBorders()) {
-            auto& group = buildInfo.KMeans.CompactFilterBorders[border.GetSourceKey()];
-            TVector<size_t> payloadIndices;
-            payloadIndices.reserve(border.PayloadsSize());
-            for (auto& payload : *border.MutablePayloads()) {
-                payloadIndices.push_back(group.AddPayload(std::move(payload)));
-            }
-            for (const auto& candidate : border.GetCandidates()) {
-                group.Candidates.push_back({candidate.GetParent(), candidate.GetDistance(),
-                    candidate.HasForeign() ? TCell::Make(candidate.GetForeign()) : TCell{},
-                    payloadIndices.at(candidate.GetPayloadIndex())});
-            }
-        }
-        // Save FirstKeyRows and LastKeyRows to KMeansTreeSample -- it should be empty because
-        // all Sample/Reshuffle passes are already completed for the current level during Filter
+        auto& kmeans = buildInfo.KMeans;
         Y_ENSURE(buildInfo.Sample.Rows.empty());
-        ui32 count = buildInfo.KMeans.FilterBorderRows.size();
-        for (const auto& row: record.GetFirstKeyRows()) {
-            buildInfo.KMeans.FilterBorderRows.push_back(row);
-            db.Table<Schema::KMeansTreeSample>().Key(buildInfo.Id, count).Update(
-                NIceDb::TUpdate<Schema::KMeansTreeSample::Probability>(0),
-                NIceDb::TUpdate<Schema::KMeansTreeSample::Data>(row)
-            );
-            count++;
+
+        if (record.CompactBordersSize()) {
+            using TBorder = Schema::KMeansFilterBorders;
+            const auto shardIdx = Self->GetShardIdx(TTabletId(record.GetTabletId()));
+            const TString data = record.SerializeAsString();
+            ui32 count = 0;
+            // A compact reply can still contain several wide payloads.
+            constexpr size_t chunkBytes = 512_KB;
+            for (size_t offset = 0; offset < data.size(); offset += chunkBytes) {
+                db.Table<TBorder>().Key(BuildId, kmeans.Level, shardIdx.GetOwnerId(), shardIdx.GetLocalId(), count++).Update(
+                    NIceDb::TUpdate<TBorder::Data>(data.substr(offset, chunkBytes)),
+                    NIceDb::TUpdate<TBorder::LastPart>(offset + chunkBytes >= data.size()));
+            }
+            auto& storedCount = kmeans.StoredCompactFilterBorders[{kmeans.Level, shardIdx}];
+            for (ui32 part = count; part < storedCount; ++part) {
+                db.Table<TBorder>().Key(BuildId, kmeans.Level, shardIdx.GetOwnerId(), shardIdx.GetLocalId(), part).Delete();
+            }
+            storedCount = count;
+            for (auto& border : *record.MutableCompactBorders()) {
+                kmeans.AddCompactFilterBorder(border);
+            }
         }
-        for (const auto& row: record.GetLastKeyRows()) {
-            buildInfo.KMeans.FilterBorderRows.push_back(row);
-            db.Table<Schema::KMeansTreeSample>().Key(buildInfo.Id, count).Update(
-                NIceDb::TUpdate<Schema::KMeansTreeSample::Probability>(0),
-                NIceDb::TUpdate<Schema::KMeansTreeSample::Data>(row)
-            );
-            count++;
+
+        auto persistLegacyRow = [&](const TString& row) {
+            using TSample = Schema::KMeansTreeSample;
+            db.Table<TSample>().Key(BuildId, ui32(kmeans.FilterBorderRows.size())).Update(
+                NIceDb::TUpdate<TSample::Probability>(0),
+                NIceDb::TUpdate<TSample::Data>(row));
+            kmeans.FilterBorderRows.push_back(row);
+        };
+        for (const auto& row : record.GetFirstKeyRows()) {
+            persistLegacyRow(row);
+        }
+        for (const auto& row : record.GetLastKeyRows()) {
+            persistLegacyRow(row);
         }
     }
 
     void PersistDone(NIceDb::TNiceDb& db, const TShardIdx& shardIdx, const TIndexBuildShardStatus& shardStatus) override {
         if (Response->Get()->Record.CompactBordersSize()) {
-            // A restarted SchemeShard can request the transient border again.
             auto retry = shardStatus;
             retry.Status = NKikimrIndexBuilder::ABORTED;
             TTxShardReply::PersistDone(db, shardIdx, retry);
@@ -5003,15 +5007,23 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        buildInfo.Processed += record.GetMeteringStats();
-        // As long as we don't try to upload sample in parallel with requests to shards,
-        // it's okay to persist Processed not incrementally
-        Self->PersistBuildIndexProcessed(db, buildInfo);
+        const auto status = record.GetUploadStatus();
+        const bool borderUpload = buildInfo.IsBuildVectorIndex() && buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::FilterBorders;
+        if (borderUpload && status == Ydb::StatusIds::SUCCESS) {
+            // Fold in the upload when the filter shard metering and borders are cleared.
+            buildInfo.KMeans.BorderUploadMetering = record.GetMeteringStats();
+        } else {
+            buildInfo.Processed += record.GetMeteringStats();
+            if (borderUpload && !buildInfo.DoneShards.empty()) {
+                ClearDoneShards(txc, buildInfo);
+            } else {
+                Self->PersistBuildIndexProcessed(db, buildInfo);
+            }
+        }
 
         NYql::TIssues issues;
         NYql::IssuesFromMessage(record.GetIssues(), issues);
 
-        auto status = record.GetUploadStatus();
         if (status == Ydb::StatusIds::SUCCESS) {
             buildInfo.Sample.State = TIndexBuildInfo::TSample::EState::Done;
             Progress(BuildId);

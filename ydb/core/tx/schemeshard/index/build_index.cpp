@@ -587,6 +587,7 @@ bool TSchemeShard::PersistBuildIndexForget(NIceDb::TNiceDb& db, const TIndexBuil
         if (!PersistBuildIndexSampleForgetAll(db, info)) {
             return false;
         }
+        info.KMeans.EraseStoredCompactFilterBorders(db, info.Id);
         PersistBuildIndexClustersForget(db, info);
     }
     return true;

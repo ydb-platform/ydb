@@ -365,6 +365,11 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
         TVector<TString> FilterBorderRows;
         TMap<TString, TFilterBorderGroup> CompactFilterBorders;
+        TMap<std::pair<ui32, TShardIdx>, ui32> StoredCompactFilterBorders;
+        TMeteringStats BorderUploadMetering;
+
+        void AddCompactFilterBorder(NKikimrTxDataShard::TKMeansFilterBorder& border);
+        void EraseStoredCompactFilterBorders(NIceDb::TNiceDb& db, TIndexBuildId buildId) const;
 
         ui64 TableSize = 0;
 

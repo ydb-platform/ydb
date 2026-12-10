@@ -248,6 +248,7 @@ class TDataShard
     class TTxCompleteVacuum;
 
     template <typename T> friend class TTxDirectBase;
+    template <typename TRequest, typename TResponse> friend class TCommonUploadOps;
     class TTxUploadRows;
     class TTxEraseRows;
 
@@ -1375,6 +1376,7 @@ class TDataShard
             Sys_SubDomainTablesMetricsLevel = 48,
             Sys_DatabaseFreeze = 49,
             Sys_LocksFormatVersion = 50,
+            Sys_IndexBuildUploadGeneration = 51,
 
             // reserved
             SysPipeline_Flags = 1000,

@@ -193,6 +193,7 @@ protected:
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
 
     bool WriteToTableShadow = false;
+    NKikimrTxDataShard::TIndexBuildUploadFence IndexBuildUploadFence;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -1355,6 +1356,9 @@ private:
                     ev->Record.SetDisableChangeCollection(true);
                 }
                 WorkloadManager.ApplyToShardRequest(ev->Record);
+                if (IndexBuildUploadFence.HasGeneration()) {
+                    ev->Record.MutableIndexBuildUploadFence()->CopyFrom(IndexBuildUploadFence);
+                }
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
             }

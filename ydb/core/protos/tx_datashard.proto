@@ -1057,6 +1057,11 @@ message TSplitSrcLockInfo {
 }
 
 // Src datashard -> Dst datashard
+message TIndexBuildUploadFence {
+    optional uint64 SchemeShardId = 1;
+    optional uint64 Generation = 2;
+}
+
 message TEvSplitTransferSnapshot {
     optional uint64 OperationCookie = 1;
     optional uint64 SrcTabletId = 2;
@@ -1086,6 +1091,7 @@ message TEvSplitTransferSnapshot {
     // mixed-version lock snapshots are not supported. Each record carries its
     // owner's LockNodeId, including broken locks that still need lifetime tracking.
     repeated TSplitSrcLockInfo Locks = 20;
+    optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
 }
 
 message TEvSplitTransferSnapshotAck {
@@ -1239,6 +1245,7 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    optional TIndexBuildUploadFence IndexBuildUploadFence = 12;
     optional string DatabaseId = 13;
     optional string PoolId = 14;
 }

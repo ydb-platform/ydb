@@ -1105,7 +1105,7 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
 
     Y_UNIT_TEST(RebuildChangingRowIdKeyRequiresAnotherReadyResolver) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true).EnableMoveIndex(true));
         EnableAutoProvisionFlags(runtime);
         ui64 txId = 100;
         DoCreateCustomPkTextTable(runtime, env, txId);
@@ -1116,12 +1116,12 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
         env.TestWaitNotification(runtime, txId);
         const TString name = NTableIndex::NFulltext::RowIdUniqueIndexName;
         const TString path = table + "/" + name;
-        const auto originalId = DescribePrivatePath(runtime, path).GetPathDescription().GetSelf().GetPathId();
-        auto rebuild = [&](Ydb::Table::IndexBuildState::State expected) {
+        runtime.GetAppData().FeatureFlags.SetEnableSystemNamesProtection(true);
+        auto rebuild = [&](const char* key, Ydb::Table::IndexBuildState::State expected) {
             Ydb::Table::TableIndex index;
             index.set_name(name);
             index.mutable_global_unique_index();
-            index.add_index_columns("data"); // All four rows have distinct values.
+            index.add_index_columns(key);
             auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", table, index);
             request->Record.MutableSettings()->set_is_rebuild(true);
             auto sender = runtime.AllocateEdgeActor();
@@ -1137,7 +1137,9 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             }
         };
 
-        rebuild(Ydb::Table::IndexBuildState::STATE_REJECTED);
+        rebuild(NTableIndex::NFulltext::RowIdColumn, Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto originalId = DescribePrivatePath(runtime, path).GetPathDescription().GetSelf().GetPathId();
+        rebuild("data", Ydb::Table::IndexBuildState::STATE_REJECTED);
         const auto preserved = DescribePrivatePath(runtime, path);
         UNIT_ASSERT_VALUES_EQUAL(preserved.GetPathDescription().GetSelf().GetPathId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(preserved.GetPathDescription().GetTableIndex().GetKeyColumnNames(0),
@@ -1146,7 +1148,9 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
         TestBuildUniqIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", table, "another_resolver",
             {NTableIndex::NFulltext::RowIdColumn});
         env.TestWaitNotification(runtime, txId);
-        rebuild(Ydb::Table::IndexBuildState::STATE_DONE);
+        TestMoveIndex(runtime, ++txId, table, "another_resolver", name, true,
+            {{NKikimrScheme::StatusSchemeError, "prefix is reserved by the system"}});
+        rebuild("data", Ydb::Table::IndexBuildState::STATE_DONE);
         const auto rebuilt = DescribePrivatePath(runtime, path);
         UNIT_ASSERT_VALUES_EQUAL(rebuilt.GetPathDescription().GetTableIndex().GetKeyColumnNames(0), "data");
         TestDescribeResult(DescribePrivatePath(runtime, table + "/another_resolver"), {NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});

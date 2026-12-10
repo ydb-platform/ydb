@@ -1,7 +1,9 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/mind/hive/hive.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -288,6 +290,21 @@ class TMoveTableIndex: public TSubOperation {
         }
     }
 
+    bool IsReplacingRowIdResolver(const TPath& src, const TPath& dst, TProposeContext& context) const {
+        if (!Transaction.GetInternal() || !dst.IsResolved() || dst.LeafName() != NTableIndex::NFulltext::RowIdUniqueIndexName) {
+            return false;
+        }
+        const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
+        if (!buildId) {
+            return false;
+        }
+        const auto& build = *context.SS->IndexBuilds.at(*buildId);
+        return build.ApplyTxId == OperationId.GetTxId() && build.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build.TablePathId == src.Parent()->PathId && build.TablePathId == dst.Parent()->PathId
+            && build.RebuildSourceLocalId == dst->PathId.LocalPathId
+            && build.RebuildIndexName == src.LeafName() && build.IndexName == dst.LeafName();
+    }
+
 public:
     using TSubOperation::TSubOperation;
 
@@ -412,9 +429,11 @@ public:
             }
 
             if (checks) {
-                checks
-                    .DepthLimit()
-                    .IsValidLeafName(context.UserToken.Get());
+                checks.DepthLimit();
+                // Only the registered rebuild may restore this existing system index's name.
+                if (!IsReplacingRowIdResolver(srcPath, dstPath, context)) {
+                    checks.IsValidLeafName(context.UserToken.Get());
+                }
             }
 
             if (!checks) {

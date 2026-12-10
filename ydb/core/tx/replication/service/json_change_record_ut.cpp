@@ -20,6 +20,7 @@
 
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/yson/json2yson.h>
 #include <library/cpp/string_utils/base64/base64.h>
@@ -153,6 +154,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         const auto check = [&](NScheme::TTypeInfo type, TCell cell, const NJson::TJsonValue& expected) {
             covered.insert(type.GetTypeId());
             auto schema = MakeIntrusive<NDataShard::TUserTable>();
+            const TPathId streamId(1, 2);
+            schema->CdcStreams[streamId].Format = NKikimrSchemeOp::ECdcStreamFormatPortableJson;
             schema->KeyColumnIds = {1};
             schema->KeyColumnTypes = {keyType};
             schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "id", true));
@@ -166,9 +169,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             values->AddTags(2);
             values->SetData(TSerializedCellVec::Serialize({cell}));
             auto src = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-                .WithOrder(1).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
+                .WithOrder(1).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
             NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
             serializer->Serialize(cmd, *src);
+            UNIT_ASSERT_VALUES_EQUAL(cmd.GetPartitionKey(), MD5::Calc(R"(["18446744073709551615"])"));
             NKikimrPQClient::TDataChunk chunk;
             UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
             NJson::TJsonValue json;
@@ -197,7 +201,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             *body.MutableOldImage() = *values;
             *body.MutableNewImage() = *values;
             auto images = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-                .WithSchema(schema).WithBody(body.SerializeAsString()).Build();
+                .WithOrder(2).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
             serializer->Serialize(cmd, *images);
             UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
             NJson::TJsonValue imageJson;

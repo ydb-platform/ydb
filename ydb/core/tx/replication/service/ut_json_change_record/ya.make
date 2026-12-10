@@ -4,6 +4,7 @@ SIZE(SMALL)
 
 PEERDIR(
     ydb/core/tx/datashard
+    library/cpp/digest/md5
     library/cpp/json/yson
     library/cpp/string_utils/base64
     yql/essentials/parser/pg_wrapper/interface

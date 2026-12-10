@@ -31,8 +31,6 @@ CONSUMER = "dp-consumer"
 
 
 class TestTopicDeferredPublishCli(BaseCliTestWithDatabase):
-    CLI_BINARY_ENV = "YDB_CLI_EXPERIMENTAL_BINARY"
-
     @classmethod
     def get_cluster_configurator(cls):
         return KikimrConfigGenerator(
@@ -56,7 +54,7 @@ class TestTopicDeferredPublishCli(BaseCliTestWithDatabase):
     def execute_exp(cls, args, stdin=None, check_exit_code=True, with_auth=True):
         execution = yatest.common.execute(
             [
-                ydb_bin(cls.CLI_BINARY_ENV),
+                ydb_bin(),
                 "--endpoint", cls.grpc_endpoint(),
                 "--database", cls.cli_database,
             ] + args,

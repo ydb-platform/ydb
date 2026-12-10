@@ -3220,8 +3220,29 @@ namespace NKikimr {
             return layouts ? std::optional(layouts->Durability) : std::nullopt;
         }
 
+        void ApplyGroupSizeInUnits(const TActorContext& ctx) {
+            if (PDiskCtx && Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
+                Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
+                UpdateWhiteboard(ctx);
+
+                Y_VERIFY(PDiskCtx->Dsk);
+                ctx.Send(PDiskCtx->PDiskId,
+                    new NPDisk::TEvYardResize(
+                        PDiskCtx->Dsk->Owner,
+                        PDiskCtx->Dsk->OwnerRound,
+                        Config->GroupSizeInUnits));
+            }
+        }
+
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
+
+            if (Config->BaseInfo.DonorMode && msg->NewVDiskId == SelfVDiskId &&
+                    msg->NewInfo->GroupGeneration == GInfo->GroupGeneration) {
+                GInfo = msg->NewInfo;
+                ApplyGroupSizeInUnits(ctx);
+                return;
+            }
 
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
@@ -3242,17 +3263,7 @@ namespace NKikimr {
                 ctx.Send(LeaderParticipantId, ev->Get()->Clone());
             }
 
-            if (PDiskCtx && Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
-                Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
-                UpdateWhiteboard(ctx);
-
-                Y_VERIFY(PDiskCtx->Dsk);
-                ctx.Send(PDiskCtx->PDiskId,
-                    new NPDisk::TEvYardResize(
-                        PDiskCtx->Dsk->Owner,
-                        PDiskCtx->Dsk->OwnerRound,
-                        Config->GroupSizeInUnits));
-            }
+            ApplyGroupSizeInUnits(ctx);
 
             // clear VPatchCtx
             VPatchCtx = nullptr;

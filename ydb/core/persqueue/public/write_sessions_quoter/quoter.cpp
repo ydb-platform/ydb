@@ -6,6 +6,7 @@
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/persqueue/common/logging.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/events.h>

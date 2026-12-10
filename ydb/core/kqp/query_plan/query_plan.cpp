@@ -800,7 +800,8 @@ void FillAsyncAggrStat(NJson::TJsonValue& node, const NYql::NDqProto::TDqAsyncSt
     }
 }
 
-TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled) {
+TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled,
+    const NJson::TJsonValue& runtimeShuffles) {
     if (txPlanJson.empty()) {
         return {};
     }
@@ -816,6 +817,10 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
 
     NJson::TJsonValue root;
     NJson::ReadJsonTree(txPlanJson, &root, true);
+    if (root.Has("SimplifiedPlan") && runtimeShuffles.IsMap() && !runtimeShuffles.GetMapSafe().empty()) {
+        root["_RuntimeShuffles"] = runtimeShuffles;
+        ApplyRboRuntimeShuffles(root, runtimeShuffles);
+    }
 
     auto fillInputStats = [](NJson::TJsonValue& node, const NYql::NDqProto::TDqInputChannelStats& inputStats) {
         node["ChannelId"] = inputStats.GetChannelId();

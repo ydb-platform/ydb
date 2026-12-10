@@ -810,6 +810,30 @@ protected:
         this->Send(channelComputeActorId, ackEv.Release(), /* TODO: undelivery */ 0, /* cookie */ channelId);
     }
 
+    NJson::TJsonValue CollectRuntimeShuffles() const {
+        NJson::TJsonValue result(NJson::JSON_MAP);
+        for (const auto& [id, stage] : TasksGraph.GetStagesInfo()) {
+            if (stage.Meta.RepartitionedInputs.empty()) {
+                continue;
+            }
+            const auto& guid = stage.Meta.GetStage(id).GetStageGuid();
+            for (const auto& [index, input] : stage.Meta.RepartitionedInputs) {
+                using TShuffle = NKqpProto::TKqpPhyCnHashShuffle;
+                const char* hash = nullptr;
+                switch (input.GetHashShuffle().GetHashKindCase()) {
+                    case TShuffle::kHashV1: hash = "HashV1"; break;
+                    case TShuffle::kHashV2: hash = "HashV2"; break;
+                    case TShuffle::kColumnShardHashV1: hash = "ColumnShardHashV1"; break;
+                    default: break;
+                }
+                if (hash) {
+                    result[guid][ToString(index)] = hash;
+                }
+            }
+        }
+        return result;
+    }
+
     bool HandleComputeStats(NYql::NDq::TEvDqCompute::TEvState::TPtr& ev) {
         TActorId computeActor = ev->Sender;
         auto& state = ev->Get()->Record;
@@ -851,9 +875,10 @@ protected:
                         auto progress = MakeHolder<TEvKqpExecuter::TEvExecuterProgress>();
                         auto& execStats = *progress->Record.MutableQueryStats()->AddExecutions();
                         Stats->ExportExecStats(execStats);
+                        const auto runtimeShuffles = CollectRuntimeShuffles();
                         for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                             const auto& tx = Request.Transactions[txId].Body;
-                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, runtimeShuffles);
                             execStats.AddTxPlansWithStats(planWithStats);
                         }
                         this->Send(Target, progress.Release());
@@ -973,6 +998,7 @@ protected:
         if (view == "plan") {
             NYql::NDqProto::TDqExecutionStats execStats;
             Stats->ExportExecStats(execStats);
+            const auto runtimeShuffles = CollectRuntimeShuffles();
 
             for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                 const auto& tx = Request.Transactions[txId].Body;
@@ -983,7 +1009,7 @@ protected:
                 // parses the tx plan with throwing accessors, and the loader
                 // rejects plans it does not understand.
                 try {
-                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, runtimeShuffles);
 
                     NJson::TJsonReaderConfig jsonConfig;
                     NJson::TJsonValue jsonNode;
@@ -1873,11 +1899,12 @@ protected:
 
                 if (CollectFullStats(Request.StatsMode)) {
                     ui64 jsonSize = 0;
+                    const auto runtimeShuffles = CollectRuntimeShuffles();
 
                     response.MutableResult()->MutableStats()->ClearTxPlansWithStats();
                     for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                         const auto& tx = Request.Transactions[txId].Body;
-                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled);
+                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled, runtimeShuffles);
                         jsonSize += planWithStats.size();
                         response.MutableResult()->MutableStats()->AddTxPlansWithStats(planWithStats);
                     }

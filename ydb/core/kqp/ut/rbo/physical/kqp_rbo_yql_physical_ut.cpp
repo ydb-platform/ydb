@@ -2641,15 +2641,15 @@ PRAGMA ydb.OptimizerHints = '
         config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
 
         auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
-        settings.SetKqpSettings({MakeHashCompatibilityStatsSetting({"a", "b", "c", "d"})});
+        settings.SetKqpSettings({MakeHashCompatibilityStatsSetting({"a", "b", "c", "d", "e"})});
         TKikimrRunner kikimr(settings);
         auto tableClient = kikimr.GetTableClient();
         auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
-        for (const auto* table : {"a", "b", "c", "d"}) {
+        for (const auto* table : {"a", "b", "c", "d", "e"}) {
             const auto schema = tableSession.ExecuteSchemeQuery(Sprintf(R"(
                 CREATE TABLE `/Root/%s` (id Int64 NOT NULL, k Int64 NOT NULL, payload Int64 NOT NULL, PRIMARY KEY (id))
-                    PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
-            )", table)).GetValueSync();
+                    PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = %d);
+            )", table, TStringBuf(table) == "e" ? 2 : 4)).GetValueSync();
             UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
         }
 
@@ -2659,10 +2659,22 @@ PRAGMA ydb.OptimizerHints = '
             UPSERT INTO `/Root/b` (id, k, payload) VALUES (0, 10, 1), (1, 11, 1), (2, 12, 1), (3, 13, 1);
             UPSERT INTO `/Root/c` (id, k, payload) VALUES (10, 0, 2), (11, 0, 2), (12, 0, 1);
             UPSERT INTO `/Root/d` (id, k, payload) VALUES (10, 0, 2), (11, 0, 1);
+            UPSERT INTO `/Root/e` (id, k, payload) VALUES (10, 0, 2), (11, 0, 1);
         )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
-        const auto check = [&](const TString& query, size_t expectedShuffles, const TString& expectedRows) {
+        const auto countConnections = [](const auto& self, const NJson::TJsonValue& node, TStringBuf type) -> size_t {
+            size_t count = node.Has("PlanNodeType") && node["PlanNodeType"].GetStringSafe() == "Connection" &&
+                node["Node Type"].GetStringSafe() == type;
+            if (node.Has("Plans")) {
+                for (const auto& child : node["Plans"].GetArraySafe()) {
+                    count += self(self, child, type);
+                }
+            }
+            return count;
+        };
+        const auto check = [&](const TString& query, size_t expectedShuffles, const TString& expectedRows,
+                               std::optional<size_t> expectedRuntimeShuffles = {}) {
             const auto explained = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
                 NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
             UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
@@ -2671,9 +2683,22 @@ PRAGMA ydb.OptimizerHints = '
             UNIT_ASSERT_VALUES_EQUAL_C(hashFuncs.size(), expectedShuffles, plan);
             UNIT_ASSERT_C(std::ranges::all_of(hashFuncs, [](const auto& hash) { return hash == "ColumnShardHashV1"; }), plan);
 
-            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             CompareYson(expectedRows, FormatResultSetYson(result.GetResultSet(0)));
+            if (expectedRuntimeShuffles) {
+                const TString analyzed{*result.GetStats()->GetPlan()};
+                const auto runtimeHashFuncs = CollectHashShuffleFuncs(analyzed);
+                UNIT_ASSERT_VALUES_EQUAL_C(runtimeHashFuncs.size(), *expectedRuntimeShuffles, analyzed);
+                UNIT_ASSERT_C(std::ranges::all_of(runtimeHashFuncs, [](const auto& hash) { return hash == "ColumnShardHashV1"; }), analyzed);
+
+                NJson::TJsonValue explainJson, analyzeJson;
+                NJson::ReadJsonTree(plan, &explainJson, true);
+                NJson::ReadJsonTree(analyzed, &analyzeJson, true);
+                UNIT_ASSERT_VALUES_EQUAL_C(countConnections(countConnections, explainJson["Plan"], "Map"), 2u, plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(countConnections(countConnections, analyzeJson["Plan"], "Map"), 2u - *expectedRuntimeShuffles, analyzed);
+            }
         };
 
         check(R"(
@@ -2699,6 +2724,19 @@ PRAGMA ydb.OptimizerHints = '
             PRAGMA ydb.CostBasedOptimizationLevel = '1';
             SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
         )", 0, "[[10];[11];[12]]");
+
+        // Reading the same table twice gives both scans the same shard placement.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.CostBasedOptimizationLevel = '1';
+            SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/a` AS peer ON a.id = peer.id ORDER BY a.id;
+        )", 0, "[[10];[11];[12]]", 0);
+
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.CostBasedOptimizationLevel = '1';
+            SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/e` AS e ON a.id = e.id ORDER BY a.id;
+        )", 0, "[[10];[11]]", 1);
     }
 
     Y_UNIT_TEST_TWIN(MultipleMapInputsRepartitionColumnScan, EqualTaskCounts) {

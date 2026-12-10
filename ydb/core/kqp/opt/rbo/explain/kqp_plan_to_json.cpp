@@ -1,4 +1,5 @@
 #include "kqp_explain_context.h"
+#include "kqp_explain_json.h"
 #include "../kqp_operator.h"
 
 #include <yql/essentials/utils/log/log.h>
@@ -73,6 +74,23 @@ bool IsReplicateOperator(const IOperator& op) {
     return op.Kind == EOperator::Replicate;
 }
 
+NJson::TJsonValue MakeConnectionJson(const TStageEdge& edge, const TStageGraph& graph, const TInfoUnitRegistry& registry) {
+    const auto& connection = edge.Connection();
+    auto json = connection.ToJson(registry);
+    const auto* map = dynamic_cast<const TMapConnection*>(&connection);
+    if (map || IsConnection<TShuffleConnection>(connection)) {
+        const auto& inputs = graph.IncomingEdges(edge.Consumer());
+        const auto input = std::ranges::find(inputs, &edge);
+        Y_ENSURE(input != inputs.end());
+        json["_ConsumerStageGuid"] = edge.Consumer().Guid();
+        json["_ConsumerInputIndex"] = static_cast<ui64>(input - inputs.begin());
+        if (map) {
+            json["_MapRepartitionKeys"] = MakeColumnsJson(map->RepartitionKeys.Items(), registry);
+        }
+    }
+    return json;
+}
+
 // Replicate ports only rebind IDs; explain shows the shared producer under each consumer.
 IOperator* SkipReplicatePorts(IOperator* op) {
     while (op->Kind == EOperator::Replicate) {
@@ -98,11 +116,10 @@ NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
     auto getChildJson = [&](const auto& child, ui32 childIndex) {
         auto childJson = GetExplainJsonRec(child, ctx);
 
-        // Explicitly show all connections except TMapConnection
         const auto* edge = ctx.PlanProps.GetStageInputEdge(*op, childIndex);
-        const auto* connection = edge ? &edge->Connection() : nullptr;
-        if (connection && !IsConnection<TMapConnection>(*connection)) {
-            auto connectionJson = connection->ToJson(ctx.Registry);
+        if (edge) {
+            // The public simplified plan hides maps that survive execution.
+            auto connectionJson = MakeConnectionJson(*edge, ctx.PlanProps.StageGraph, ctx.Registry);
             connectionJson["PlanNodeId"] = ctx.NextNodeId();
 
             NJson::TJsonValue plans(NJson::EJsonValueType::JSON_ARRAY);
@@ -226,7 +243,7 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
         else {
             TString cteName;
             for (const auto* edge : stageOutputs) {
-                auto connJson = edge->Connection().ToJson(PlanProps.InfoUnitRegistry);
+                auto connJson = MakeConnectionJson(*edge, PlanProps.StageGraph, PlanProps.InfoUnitRegistry);
                 connJson["PlanNodeId"] = nodeCounter++;
 
                 if (!cteName.empty()) {

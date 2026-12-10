@@ -1893,9 +1893,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             TMaybe<NKikimrSysView::TSysViewDescription> description;
             description.ConstructInPlace().SetType(NKikimrSysView::ECompileCacheQueries);
             *description->MutableSourceObject() = pathId.ToProto();
-            return runtime.Register(NSysView::CreateSystemViewScan(reader, 1, "/Root", description,
+            auto actor = runtime.Register(NSysView::CreateSystemViewScan(reader, 1, "/Root", description,
                 TTableId(pathId), "/Root/.sys/compile_cache_queries", TTableRange({}, true, {}, true),
                 {}, {}, false).Release());
+            runtime.EnableScheduleForActor(actor);
+            return actor;
         });
 
         TAutoPtr<IEventHandle> firstTimeout;
@@ -1943,10 +1945,12 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT(!first->Get()->Finished);
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Rows.size(), 1);
         ack(0);
-        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        // The reader can keep its buffer full past the scan actor's 60-second timeout.
+        runtime.SimulateSleep(TDuration::Seconds(70));
         UNIT_ASSERT_VALUES_EQUAL(pageSizes.size(), 1);
         ack(200);
-        auto second = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(reader);
+        auto second = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(reader, TDuration::Seconds(5));
+        UNIT_ASSERT(second);
         UNIT_ASSERT(second->Get()->Finished);
         UNIT_ASSERT_VALUES_EQUAL(second->Get()->Rows.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pageSizes, (TVector<ui64>{100, 200}));
@@ -2307,7 +2311,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         }
 
         // A shared-resource database passes the scanner's local serverless check.
-        // Its compile service must still reject an empty range list.
+        // Its compile service must reject both an empty range list and a range that prunes every node.
         {
             const auto tenant = ydb->GetSharedTenantInfo();
             const auto& database = ydb->GetSettings().GetSharedTenantName();
@@ -2332,15 +2336,21 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 description.SetType(entry.SysViewInfo->Description.GetType());
                 *description.MutableSourceObject() = entry.SysViewInfo->Description.GetSourceObject();
             }
-            auto scan = appData.SystemViewScanFactory->Create(owner, 0, database, view, entry.TableId,
-                path, TVector<TSerializedTableRange>{}, {}, nullptr, false);
-            UNIT_ASSERT(scan);
-            auto scanner = runtime.Register(scan.Release(), tenant.NodeIdx);
-            runtime.Send(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)), tenant.NodeIdx);
-            auto error = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanError>(owner, TDuration::Seconds(10));
-            UNIT_ASSERT(error);
-            UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.GetStatus(), Ydb::StatusIds::UNSUPPORTED);
-            UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.ShortDebugString(), "shared resource databases");
+            const auto nodeId = runtime.GetNodeId(tenant.NodeIdx);
+            const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+                [&](auto& ev) { ev->Get()->ProxyNodes = {nodeId}; });
+            const TVector<TCell> key = {TCell::Make(nodeId), TCell("", 0)};
+            for (const auto& ranges : {TVector<TSerializedTableRange>{}, TVector<TSerializedTableRange>{{key, true, key, true}}}) {
+                auto scan = appData.SystemViewScanFactory->Create(owner, 0, database, view, entry.TableId,
+                    path, ranges, {}, nullptr, false);
+                UNIT_ASSERT(scan);
+                auto scanner = runtime.Register(scan.Release(), tenant.NodeIdx);
+                runtime.Send(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)), tenant.NodeIdx);
+                auto error = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanError>(owner, TDuration::Seconds(10));
+                UNIT_ASSERT(error);
+                UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.GetStatus(), Ydb::StatusIds::UNSUPPORTED);
+                UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.ShortDebugString(), "shared resource databases");
+            }
         }
 
         auto checkWarmup = [&](const TString& database, ui32 nodeIndex, EStatus expected, TStringBuf reason) {

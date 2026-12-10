@@ -253,6 +253,7 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
         EvEnd,

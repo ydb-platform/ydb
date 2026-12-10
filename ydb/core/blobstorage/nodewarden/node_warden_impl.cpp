@@ -760,7 +760,7 @@ void TNodeWarden::HandleReadCache() {
 
                 if (ex) {
                     std::rethrow_exception(ex);
-                } else if (!google::protobuf::TextFormat::ParseFromString(data, &proto)) {
+                } else if (!ParseCache(data, proto)) {
                     throw yexception() << "failed to parse node warden cache protobuf";
                 }
 

@@ -123,9 +123,27 @@ bool TGroupSessions::GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAll
     return topology.GetQuorumChecker().CheckQuorumForGroup(connected);
 }
 
-void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,
-        bool extraGroupChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel,
+void TGroupSessions::EnablePerPoolHugeBlobSize() {
+    if (!GroupQueues->UsesPerPoolHugeBlobSize.load(std::memory_order_relaxed)) {
+        GroupQueues->UsesPerPoolHugeBlobSize.store(true, std::memory_order_relaxed);
+        for (auto* disk : GroupQueues->DisksByOrderNumber) {
+            if (disk->CostModel) {
+                disk->PublishCutoff(disk->CostModel->MinHugeBlobInBytes);
+            }
+        }
+    }
+}
+
+void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, const TEvProxyQueueState& state,
         const TBlobStorageGroupInfo::TTopology& topology) {
+    if (state.UsesPerPoolHugeBlobSize) {
+        EnablePerPoolHugeBlobSize();
+    }
+    const bool live = GroupQueues->UsesPerPoolHugeBlobSize.load(std::memory_order_relaxed);
+    const auto queueId = state.QueueId;
+    const bool connected = state.IsConnected;
+    const auto& costModel = state.CostModel;
+    const auto requestedAt = state.CostSettingsRequestedAt;
     const auto v = topology.GetVDiskId(orderNumber);
     const ui32 fdom = topology.GetFailDomainOrderNumber(v);
     auto& f = GroupQueues->FailDomains[fdom];
@@ -136,10 +154,11 @@ void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EV
 
     if (connected) {
         ConnectedQueuesMask[orderNumber] |= 1 << queueId;
-        q.ExtraBlockChecksSupport.store(extraGroupChecksSupport);
-        q.Checksumming.store(checksumming);
+        q.ExtraBlockChecksSupport.store(state.ExtraBlockChecksSupport);
+        q.Checksumming.store(state.Checksumming);
         Y_ABORT_UNLESS(costModel);
-        if (!q.CostModel || *q.CostModel != *costModel) {
+        if (!q.CostModel || *q.CostModel != *costModel ||
+                (live && requestedAt && vdisk.CostModel->MinHugeBlobInBytes != costModel->MinHugeBlobInBytes)) {
             updated = true;
             q.CostModel = costModel;
         }
@@ -177,8 +196,24 @@ void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EV
 
         // recalculate CostModel for the whole VDisk
         std::optional<TCostModel> pessimistic;
-        vdisk.CostModel.reset();
-        vdisk.Queues.ForEachQueue([&](auto& q) { iterate(pessimistic, q); });
+        vdisk.Queues.ForEachQueue([&](const auto& queue) { iterate(pessimistic, queue); });
+        if (!pessimistic) {
+            vdisk.CutoffObservedAt = {};
+        } else {
+            ui32& cutoff = pessimistic->MinHugeBlobInBytes;
+            if (live && vdisk.CostModel) {
+                const ui32 previous = vdisk.CostModel->MinHugeBlobInBytes;
+                cutoff = previous;
+                if (connected) {
+                    // Only a request issued after the previous observation can raise the cutoff for idle queues.
+                    const ui32 reported = costModel->MinHugeBlobInBytes;
+                    cutoff = requestedAt > vdisk.CutoffObservedAt ? reported : Min(previous, reported);
+                }
+            }
+            if (live && (!vdisk.CostModel || cutoff != vdisk.CostModel->MinHugeBlobInBytes)) {
+                vdisk.PublishCutoff(cutoff);
+            }
+        }
         update(vdisk.CostModel, pessimistic);
 
         // do the same for the fail domain
@@ -197,10 +232,13 @@ void TGroupSessions::QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EV
         }
         update(GroupQueues->CostModel, pessimistic);
     }
+    if (requestedAt) {
+        vdisk.CutoffObservedAt = TActivationContext::Monotonic();
+    }
 }
 
 ui32 TGroupSessions::GetMinHugeBlobInBytes() const {
-    return GroupQueues->CostModel ? GroupQueues->CostModel->MinHugeBlobInBytes : 0;
+    return GroupQueues->CostModel ? GroupQueues->CostModel->GetMinHugeBlobPayloadSize() : 0;
 }
 
 ui32 TGroupSessions::GetNumUnconnectedDisks() {

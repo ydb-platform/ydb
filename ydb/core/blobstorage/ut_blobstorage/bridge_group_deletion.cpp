@@ -1,5 +1,10 @@
 #include "bridge_common.h"
 
+#include <ydb/core/protos/tx_proxy.pb.h>
+
+#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/minikql/mkql_function_registry.h>
+
 using namespace NBridgeTest;
 
 namespace {
@@ -61,6 +66,20 @@ namespace {
         move->SetTargetStoragePoolGeneration(ReadStoragePool(env, target).GetItemConfigGeneration());
         for (const ui32 groupId : groupIds) {
             move->AddExplicitGroupId(groupId);
+        }
+        return env.Invoke(request);
+    }
+
+    NKikimrBlobStorage::TConfigResponse ResizeGroups(TEnvironmentSetup& env, std::initializer_list<ui32> groupIds,
+            ui32 size) {
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+        resize->SetBoxId(1);
+        resize->SetStoragePoolId(1);
+        resize->SetItemConfigGeneration(ReadStoragePool(env, 1).GetItemConfigGeneration());
+        resize->SetSizeInUnits(size);
+        for (const ui32 groupId : groupIds) {
+            resize->AddGroupId(groupId);
         }
         return env.Invoke(request);
     }
@@ -197,17 +216,22 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         UNIT_ASSERT_VALUES_EQUAL(otherParts.size(), 2);
 
         const auto before = env.FetchBaseConfig();
-        auto resizeAndCheck = [&](std::initializer_list<ui32> groupIds, ui32 size) {
-            NKikimrBlobStorage::TConfigRequest request;
-            auto *resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
-            resize->SetBoxId(1);
-            resize->SetStoragePoolId(1);
-            resize->SetItemConfigGeneration(ReadStoragePool(env, 1).GetItemConfigGeneration());
-            resize->SetSizeInUnits(size);
-            for (const ui32 groupId : groupIds) {
-                resize->AddGroupId(groupId);
+        std::map<std::pair<ui32, ui32>, ui32> resizedSlotsByPDisk;
+        for (const ui32 part : parts) {
+            const auto& group = FindGroup(before, part);
+            UNIT_ASSERT_VALUES_EQUAL(group.GetGroupSizeInUnits(), 0);
+            UNIT_ASSERT_GT(group.VSlotIdSize(), 0);
+            for (const auto& slot : group.GetVSlotId()) {
+                ++resizedSlotsByPDisk[{slot.GetNodeId(), slot.GetPDiskId()}];
             }
-            const auto response = env.Invoke(request);
+        }
+        std::map<std::pair<ui32, ui32>, ui32> initialWeights;
+        for (const auto& [disk, state] : env.PDiskMockStates) {
+            initialWeights.emplace(disk, state->GetNumActiveSlots());
+        }
+
+        auto resizeAndCheck = [&](std::initializer_list<ui32> groupIds, ui32 size) {
+            const auto response = ResizeGroups(env, groupIds, size);
             UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
 
             const auto after = env.FetchBaseConfig();
@@ -221,10 +245,86 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
                 UNIT_ASSERT_VALUES_EQUAL_C(FindGroup(after, part).GetGroupSizeInUnits(),
                     FindGroup(before, part).GetGroupSizeInUnits(), "GroupId# " << part);
             }
+
+            env.Sim(TDuration::Seconds(10));
+            // This fixture has one unit per slot before the resize.
+            for (const auto& [disk, slots] : resizedSlotsByPDisk) {
+                UNIT_ASSERT_VALUES_EQUAL_C(env.PDiskMockStates.at(disk)->GetNumActiveSlots(),
+                    initialWeights.at(disk) + slots * (size - 1),
+                    "NodeId# " << disk.first << " PDiskId# " << disk.second);
+            }
         };
 
         resizeAndCheck({proxy}, 2);
         resizeAndCheck({parts.front(), parts.front()}, 3);
+    }
+
+    Y_UNIT_TEST(ResizingSplitBridgeGroupIsAtomic) {
+        const auto registry = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
+        TEnvironmentSetup env(MakeSettings());
+        const auto controllerNode = env.Settings.ControllerNodeId;
+        env.Runtime->GetNode(controllerNode)->AppData->FunctionRegistry = registry.Get();
+
+        const ui32 proxy = CreatePoolAndGetGroup(env);
+        const auto parts = GetPileGroups(env, proxy);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        CreateAnotherPool(env, 2, [](auto& pool) { pool.SetNumGroups(0); });
+
+        // Recreate the layout left by earlier versions that allowed moving a part on its own.
+        const auto edge = env.Runtime->AllocateEdgeActor(controllerNode, __FILE__, __LINE__);
+        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
+        request->Record.MutableProgram()->MutableProgram()->SetText(Sprintf(R"(
+            (
+                (return (AsList
+                    (UpdateRow 'GroupStoragePool
+                        '('('GroupId (Uint32 '%u)))
+                        '('('StoragePoolId (Uint64 '2))))
+                ))
+            )
+        )", parts.back()));
+        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto update = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(update->Get()->Record.GetStatus(), NKikimrProto::OK,
+            update->Get()->Record.DebugString());
+        env.RebootTablet(env.TabletId, TDuration::Seconds(5));
+
+        const auto before = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(FindGroup(before, proxy).GetStoragePoolId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindGroup(before, parts.front()).GetStoragePoolId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindGroup(before, parts.back()).GetStoragePoolId(), 2);
+        const auto firstGeneration = ReadStoragePool(env, 1).GetItemConfigGeneration();
+        const auto secondGeneration = ReadStoragePool(env, 2).GetItemConfigGeneration();
+
+        using TDisk = std::pair<ui32, ui32>;
+        std::map<TDisk, ui32> weightsBefore;
+        for (const auto& slot : before.GetVSlot()) {
+            if (slot.GetGroupId() == parts.front()) {
+                const auto& id = slot.GetVSlotId();
+                const TDisk disk{id.GetNodeId(), id.GetPDiskId()};
+                const auto weight = env.PDiskMockStates.at(disk)->GetNumActiveSlots();
+                UNIT_ASSERT_GT(weight, 0);
+                weightsBefore.emplace(disk, weight);
+            }
+        }
+        UNIT_ASSERT(!weightsBefore.empty());
+
+        const auto response = ResizeGroups(env, {proxy}, 2);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "not found in StoragePoolId#");
+
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(ReadStoragePool(env, 1).GetItemConfigGeneration(), firstGeneration);
+        UNIT_ASSERT_VALUES_EQUAL(ReadStoragePool(env, 2).GetItemConfigGeneration(), secondGeneration);
+        const auto after = env.FetchBaseConfig();
+        for (const ui32 member : {proxy, parts.front(), parts.back()}) {
+            const auto size = FindGroup(before, member).GetGroupSizeInUnits();
+            UNIT_ASSERT_UNEQUAL(size, 2);
+            UNIT_ASSERT_VALUES_EQUAL_C(FindGroup(after, member).GetGroupSizeInUnits(), size, "GroupId# " << member);
+        }
+        for (const auto& [disk, weight] : weightsBefore) {
+            UNIT_ASSERT_VALUES_EQUAL_C(env.PDiskMockStates.at(disk)->GetNumActiveSlots(), weight,
+                "NodeId# " << disk.first << " PDiskId# " << disk.second);
+        }
     }
 
     Y_UNIT_TEST(MovingGroupKeepsAdmittedRequestCountersInOriginPool) {

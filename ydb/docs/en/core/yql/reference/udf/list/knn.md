@@ -146,7 +146,7 @@ Knn::ApplyRemoteEmbedder(
 
 #### Batch parameters
 
-Each row in `InputStream` must contain exactly two fields.
+Each row in `InputStream` must contain exactly two fields: `Text` (see [common parameters](#applyremoteembedder-options)) and `PassThrough`.
 
 | Field | Type | Effect |
 | --- | --- | --- |

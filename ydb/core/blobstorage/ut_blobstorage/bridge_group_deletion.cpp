@@ -271,12 +271,14 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         CreateAnotherPool(env, 2, [](auto& pool) { pool.SetNumGroups(0); });
 
         // Recreate the layout left by earlier versions that allowed moving a part on its own.
-        // Advance the moved group's generation so NodeWarden can replace its cached configuration.
+        // Advance the generation of the moved group and its active slots together so NodeWarden
+        // can replace its cached configuration after the controller restarts.
         const ui32 movedPart = parts.back();
-        const ui32 newGeneration = FindGroup(env.FetchBaseConfig(), movedPart).GetGroupGeneration() + 1;
-        const auto edge = env.Runtime->AllocateEdgeActor(controllerNode, __FILE__, __LINE__);
-        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(Sprintf(R"(
+        const auto beforeMove = env.FetchBaseConfig();
+        const auto& movedGroup = FindGroup(beforeMove, movedPart);
+        const ui32 newGeneration = movedGroup.GetGroupGeneration() + 1;
+        UNIT_ASSERT_GT(movedGroup.VSlotIdSize(), 0);
+        TString program = Sprintf(R"(
             (
                 (return (AsList
                     (UpdateRow 'GroupStoragePool
@@ -287,9 +289,19 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
                         '('('ID (Uint32 '%u)))
                         '('('Generation (Uint32 '%u)))
                     )
-                ))
-            )
-        )", movedPart, movedPart, newGeneration));
+        )", movedPart, movedPart, newGeneration);
+        for (const auto& slot : movedGroup.GetVSlotId()) {
+            program += Sprintf(R"(
+                    (UpdateRow 'VSlot
+                        '('('NodeID (Uint32 '%u)) '('PDiskID (Uint32 '%u)) '('VSlotID (Uint32 '%u)))
+                        '('('GroupGeneration (Uint32 '%u)))
+                    )
+            )", slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId(), newGeneration);
+        }
+        program += ")))";
+        const auto edge = env.Runtime->AllocateEdgeActor(controllerNode, __FILE__, __LINE__);
+        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
+        request->Record.MutableProgram()->MutableProgram()->SetText(program);
         env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
         const auto update = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(edge);
         UNIT_ASSERT_VALUES_EQUAL_C(update->Get()->Record.GetStatus(), NKikimrProto::OK,

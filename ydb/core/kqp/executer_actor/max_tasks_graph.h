@@ -34,7 +34,8 @@ public:
         ANY,   // any number of tasks
     };
 
-    explicit TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams = {});
+    explicit TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams = {},
+        bool enableRemoteColumnShardReadsForMap = true);
 
     void AddNodes(const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot);
     void AddNode(TNodeId node); // TODO: it's workaround. remove later.
@@ -152,6 +153,7 @@ private:
 private:
     const size_t MaxChannelsCount;
     const TTaskResourceEstimationParams EstimationParams;
+    const bool EnableRemoteColumnShardReadsForMap;
 
     THashMap<TNodeId, TNodeIdx> NodeIds;          // TNodeId -> TNodeIdx
     std::vector<TNodeId> NodeIdByIdx;             // TNodeIdx -> TNodeId (reverse of NodeIds)

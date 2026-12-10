@@ -1175,7 +1175,8 @@ public:
                     Settings.TableService.GetResourceManager(),
                     Settings.TableService.GetAggregationConfig(),
                     RequestCounters, {}, nullptr,
-                    QueryState->PreparedQuery->GetUseKqpTasksGraphV2());
+                    QueryState->PreparedQuery->GetUseKqpTasksGraphV2(),
+                    Settings.TableService.GetEnableRemoteColumnShardReadsForMap());
                 tasksGraph.GetMeta().AllowOlapDataQuery = Settings.TableService.GetAllowOlapDataQuery();
                 tasksGraph.GetMeta().UserRequestContext = QueryState ? QueryState->UserRequestContext : MakeIntrusive<TUserRequestContext>("", Settings.Database, SessionId);
                 tasksGraph.GetMeta().SecureParams = std::move(secureParams);

@@ -82,6 +82,7 @@ struct TTaskDistribution {
     // BuildTransformChannels), relying entirely on the placement stage keeping copy-group columns co-located.
     TVector<TString> CrossNodeCopyChannels;
     ui32 CrossNodePartitionMapChannels = 0;
+    ui32 RemoteTabletReads = 0;
 
     // ColumnShardHashV1 shuffle-elimination mapping check (see CheckShuffleEliminationHashMapping): one entry per
     // hash bucket routed to a task that does not read the matching shard. Should always be empty.
@@ -203,6 +204,7 @@ struct TBuildConfig {
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
     bool UseKqpTasksGraphV2 = true;
+    bool EnableRemoteColumnShardReadsForMap = NKikimrConfig::TTableServiceConfig{}.GetEnableRemoteColumnShardReadsForMap();
     ui32 MaxChannelsPerNode = 9000;
     ui32 AggregationComputeThreads = 0;
     ui32 ColumnScanThreadsPerNode = 0;
@@ -310,7 +312,7 @@ public:
             "/Root", Transactions, TxAlloc,
             resources, aggregation,
             MakeIntrusive<TKqpRequestCounters>(),
-            NActors::TActorId{}, nullptr, Config.UseKqpTasksGraphV2);
+            NActors::TActorId{}, nullptr, Config.UseKqpTasksGraphV2, Config.EnableRemoteColumnShardReadsForMap);
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
@@ -452,6 +454,11 @@ public:
                 }
                 if (task.Meta.ExpectedNodeId) {
                     reply->Result.TasksPerStageNode[stageId][*task.Meta.ExpectedNodeId]++;
+                    if (!stageInfo.Meta.ScanTaskSlotsByShard.empty() && task.Meta.Reads) {
+                        for (const auto& read : *task.Meta.Reads) {
+                            reply->Result.RemoteTabletReads += Graph->GetMeta().ShardIdToNodeId.at(read.ShardId) != *task.Meta.ExpectedNodeId;
+                        }
+                    }
                 } else {
                     ++reply->Result.UnplacedTasks;
                 }
@@ -558,10 +565,9 @@ private:
             const auto& srcTask = Graph->GetTask(channel.SrcTask);
             const auto& srcNode = srcTask.Meta.ExpectedNodeId;
             const auto& dstNode = Graph->GetTask(channel.DstTask).Meta.ExpectedNodeId;
-            if (dstStageInfo.Meta.PartitionMappedInputs.contains(channel.DstInputIndex)) {
-                UNIT_ASSERT(srcNode && dstNode);
-                result.CrossNodePartitionMapChannels += srcNode != dstNode;
-                const auto& source = Graph->GetStageInfo(channel.SrcStageId);
+            const auto& source = Graph->GetStageInfo(channel.SrcStageId);
+            const bool partitionMap = dstStageInfo.Meta.PartitionMappedInputs.contains(channel.DstInputIndex);
+            if (partitionMap || !source.Meta.ScanTaskSlotsByShard.empty()) {
                 const auto& shards = source.Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
                 const auto& mapping = *dstStageInfo.Meta.ColumnShardHashV1Params.TaskIndexByHash;
                 UNIT_ASSERT(srcTask.Meta.Reads);
@@ -570,7 +576,11 @@ private:
                     UNIT_ASSERT(bucket != shards.end());
                     UNIT_ASSERT_VALUES_EQUAL(channel.DstTask, dstStageInfo.Tasks.at(mapping.at(bucket - shards.begin())));
                 }
-                continue;
+                if (partitionMap) {
+                    UNIT_ASSERT(srcNode && dstNode);
+                    result.CrossNodePartitionMapChannels += srcNode != dstNode;
+                    continue;
+                }
             }
             if (!srcNode || !dstNode || *srcNode != *dstNode) {
                 result.CrossNodeCopyChannels.push_back(TStringBuilder()
@@ -1045,14 +1055,22 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             const auto joinedTasks = differentNodes ? anchorTasks : 4;
             for (const bool useV2 : {false, true}) {
                 cfg.UseKqpTasksGraphV2 = useV2;
-                const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(new NKikimrKqp::TPreparedQuery(*prepared), nullptr), cfg);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), joinedTasks);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), joinedTasks);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), joinedTasks);
-                UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
-                UNIT_ASSERT_VALUES_EQUAL(dist.CrossNodePartitionMapChannels, differentNodes && !keepShuffle ? 4 : 0);
-                AssertNoCrossNodeCopyChannels(dist);
+                for (const bool remoteReads : {true, false}) {
+                    cfg.EnableRemoteColumnShardReadsForMap = remoteReads;
+                    const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(new NKikimrKqp::TPreparedQuery(*prepared), nullptr), cfg);
+                    const bool relocateScan = differentNodes && !keepShuffle && remoteReads && scanTasks <= anchorTasks;
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.CrossNodePartitionMapChannels, differentNodes && !keepShuffle && !relocateScan ? 4 : 0);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.RemoteTabletReads, relocateScan ? 4 : 0);
+                    if (relocateScan) {
+                        UNIT_ASSERT_VALUES_EQUAL(dist.OnNode(1, 0, 1), joinedTasks);
+                    }
+                    AssertNoCrossNodeCopyChannels(dist);
+                }
             }
         }
     }

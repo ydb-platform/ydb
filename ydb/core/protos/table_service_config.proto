@@ -673,4 +673,7 @@ message TTableServiceConfig {
 
     // Estimate memory availability for a task as if all local tasks of its query had the same reservation.
     optional bool EnableTaskAwareMemoryAvailability = 161 [default = true, (InvalidateCompileCache) = false];
+
+    // Prefer a remote ColumnShard read when it keeps a scan and its mapped consumer together.
+    optional bool EnableRemoteColumnShardReadsForMap = 162 [default = true];
 };

@@ -2650,23 +2650,28 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
         YQL_ENSURE(!readSettings.IsReverse(), "Not supported for scan queries");
     }
 
+    const auto& scanSlots = stageInfo.Meta.ScanTaskSlotsByShard;
+    THashMap<ui64, size_t> shardsByTabletNode;
     THashMap<ui64 /* nodeId */, std::vector<TShardInfoWithId>> nodeShards;
     for (auto&& [shardId, shardInfo]: partitions) {
         const ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
-        nodeShards[nodeId].emplace_back(shardId, std::move(shardInfo));
+        if (stats) {
+            ++shardsByTabletNode[nodeId];
+        }
+        const auto scanNode = scanSlots.empty() ? nodeId : scanSlots.at(shardId).NodeId;
+        nodeShards[scanNode].emplace_back(shardId, std::move(shardInfo));
     }
 
     if (stats) {
-        for (const auto& [nodeId, shardsInfo] : nodeShards) {
-            stats->AddNodeShardsCount(stageId.StageId, nodeId, shardsInfo.size());
+        for (const auto& [nodeId, shardCount] : shardsByTabletNode) {
+            stats->AddNodeShardsCount(stageId.StageId, nodeId, shardCount);
         }
     }
 
     // Tasks were already created, placed by node and laid into stageInfo.Tasks; here we just enrich them.
     auto tasksByNode = GroupStageTasksByNode(stageInfo);
     const auto taskSlot = [&](ui64 shard, size_t defaultSlot) {
-        const auto& slots = stageInfo.Meta.ScanTaskSlotsByShard;
-        return slots.empty() ? defaultSlot : slots.at(shard);
+        return scanSlots.empty() ? defaultSlot : scanSlots.at(shard).Slot;
     };
 
     if (readSettings.RequireSortedRead || (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && readSettings.IsSorted())) {
@@ -3942,7 +3947,8 @@ TKqpTasksGraph::TKqpTasksGraph(
     const TKqpRequestCounters::TPtr& counters,
     TActorId bufferActorId,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
-    bool useKqpTasksGraphV2)
+    bool useKqpTasksGraphV2,
+    bool enableRemoteColumnShardReadsForMap)
     : Transactions(transactions)
     , TxAlloc(txAlloc)
     , AggregationSettings(aggregationSettings)
@@ -3956,7 +3962,7 @@ TKqpTasksGraph::TKqpTasksGraph(
               .MaxTotalChannelBuffersSize = resourceManagerConfig.GetMaxTotalChannelBuffersSize(),
               .MkqlHeavyProgramMemoryLimit = resourceManagerConfig.GetMkqlHeavyProgramMemoryLimit(),
               .MkqlLightProgramMemoryLimit = resourceManagerConfig.GetMkqlLightProgramMemoryLimit(),
-          }))
+          }, enableRemoteColumnShardReadsForMap))
     , UseKqpTasksGraphV2(useKqpTasksGraphV2)
 {
     GetMeta().Arena = MakeIntrusive<NActors::TProtoArenaHolder>();

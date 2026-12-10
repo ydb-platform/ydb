@@ -38,9 +38,9 @@ void THandlerSessionServiceCheck::Bootstrap(const NActors::TActorContext& ctx) {
 
 void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
-        YDB_LOG_DEBUG("Incoming response for protected",
+        YDB_LOG_DEBUG("Incoming response for protected resource",
             {"logPrefix", GetLogPrefix()},
-            {"resource", event->Get()->Response->Status});
+            {"status", event->Get()->Response->Status});
         if (NeedSendSecureHttpRequest(event->Get()->Response)) {
             NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
             return SendSecureHttpRequest(response);
@@ -53,9 +53,9 @@ void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomi
 void THandlerSessionServiceCheck::HandleIncompleteProxy(NHttp::TEvHttpProxy::TEvHttpIncompleteIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        YDB_LOG_DEBUG("Incoming incomplete response for protected",
+        YDB_LOG_DEBUG("Incoming incomplete response for protected resource",
             {"logPrefix", GetLogPrefix()},
-            {"resource", response->Status});
+            {"status", response->Status});
 
         // Do not add X-Request-Id to streaming response headers for now.
         // This path forwards an incomplete upstream response without rebuilding headers.

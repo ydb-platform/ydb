@@ -135,9 +135,9 @@ void TExtensionWhoamiWorker::ApplyExtension() {
         if (!error) {
             error = "Can not process request to protected resource";
         }
-        YDB_LOG_DEBUG("Incoming client error for protected",
+        YDB_LOG_DEBUG("Incoming client error for protected resource",
             {"logPrefix", GetLogPrefix()},
-            {"resource", error});
+            {"error", error});
         SetExtendedError(errorJson, "Ydb", "ClientError", error);
     }
 

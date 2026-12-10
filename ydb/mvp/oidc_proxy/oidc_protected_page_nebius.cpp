@@ -70,9 +70,9 @@ void THandlerSessionServiceCheckNebius::HandleExchange(NHttp::TEvHttpProxy::TEvH
             return ForwardUserRequest(authHeader);
         }
     } else if (response->Status == "400" || response->Status == "401") {
-        YDB_LOG_DEBUG("Getting access",
+        YDB_LOG_DEBUG("Getting access token",
             {"logPrefix", GetLogPrefix()},
-            {"token", response->Body});
+            {"responseBody", response->Body});
         if (tokenExchangeType == ETokenExchangeType::ImpersonatedToken) {
             return ClearImpersonatedCookie();
         } else {

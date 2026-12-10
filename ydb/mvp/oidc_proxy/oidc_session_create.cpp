@@ -49,9 +49,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
     try {
         signedRequestedAddress = Base64StrictDecode(authFlowCookieValue);
     } catch (std::exception& e) {
-        YDB_LOG_DEBUG("Base64Decode auth flow",
+        YDB_LOG_DEBUG("Base64Decode auth flow cookie",
             {"logPrefix", GetLogPrefix()},
-            {"cookie", e.what()});
+            {"error", e.what()});
     }
 
     TString requestedAddressContext;
@@ -64,9 +64,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 requestedAddressContext = Base64StrictDecode(jsonRequestedAddressContext->GetString());
             } catch (std::exception& e) {
-                YDB_LOG_DEBUG("Base64Decode requested_address_context from auth flow",
+                YDB_LOG_DEBUG("Base64Decode requested_address_context from auth flow cookie",
                     {"logPrefix", GetLogPrefix()},
-                    {"cookie", e.what()});
+                    {"error", e.what()});
             }
         }
         const NJson::TJsonValue* jsonDigest = nullptr;
@@ -74,9 +74,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 expectedDigest = Base64StrictDecode(jsonDigest->GetString());
             } catch (std::exception& e) {
-                YDB_LOG_DEBUG("Base64Decode digest from auth flow",
+                YDB_LOG_DEBUG("Base64Decode digest from auth flow cookie",
                     {"logPrefix", GetLogPrefix()},
-                    {"cookie", e.what()});
+                    {"error", e.what()});
             }
         }
     }
@@ -184,9 +184,9 @@ void THandlerSessionCreate::ReplyBadRequestAndPassAway(TString errorMessage) {
 void THandlerSessionCreate::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        YDB_LOG_DEBUG("Incoming response from authorization",
+        YDB_LOG_DEBUG("Incoming response from authorization server",
             {"logPrefix", GetLogPrefix()},
-            {"server", response->Status});
+            {"status", response->Status});
 
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;

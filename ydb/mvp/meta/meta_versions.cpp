@@ -64,8 +64,8 @@ public:
                 actorSystem->Send(actorId, new TEvPrivate::TEvDataQueryResult(res.ExtractValue()));
             });
         } else {
-            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: failed to get",
-                {"session", static_cast<NYdb::TStatus>(result)});
+            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: failed to get session",
+                {"status", static_cast<NYdb::TStatus>(result)});
 
             ctx.Send(Owner, new TEvPrivateMeta::TEvVersionListLoadResult());
             Die(ctx);

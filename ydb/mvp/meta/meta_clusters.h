@@ -92,8 +92,8 @@ public:
                 actorSystem->Send(actorId, new TEvPrivate::TEvDataQueryResult(res.ExtractValue()));
             });
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get",
-                {"session", static_cast<NYdb::TStatus>(result)});
+            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get session",
+                {"status", static_cast<NYdb::TStatus>(result)});
 
             auto response = CreateStatusResponse(Request.Request, result);
             ctx.Send(Request.Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
@@ -285,8 +285,8 @@ public:
             }
 
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get cluster",
-                {"list", static_cast<NYdb::TStatus>(result)});
+            YDB_LOG_ERROR_CTX_COMP(ctx, EService::MVP, "MetaClusters: failed to get cluster list",
+                {"status", static_cast<NYdb::TStatus>(result)});
 
             NHttp::THttpOutgoingResponsePtr response = CreateStatusResponse(Request.Request, result);
             ctx.Send(Request.Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));

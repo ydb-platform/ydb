@@ -110,9 +110,9 @@ void THandlerImpersonateStart::ProcessImpersonatedToken(const NJson::TJsonValue&
 void THandlerImpersonateStart::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        YDB_LOG_DEBUG("Incoming response from authorization",
+        YDB_LOG_DEBUG("Incoming response from authorization server",
             {"logPrefix", GetLogPrefix()},
-            {"server", response->Status});
+            {"status", response->Status});
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;
             NJson::TJsonReaderConfig jsonConfig;

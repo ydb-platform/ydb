@@ -2475,6 +2475,8 @@ private:
             }
 
             if (txId == InvalidTxId) {
+                item.SubState = ESubState::AllocateTxId;
+
                 if (cancelResetOnly && item.State == EState::FinalizeImport) {
                     if (conflict) {
                         // The operation that conflicted with the reset has just finished: retry

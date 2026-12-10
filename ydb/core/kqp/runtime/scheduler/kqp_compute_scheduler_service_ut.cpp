@@ -71,7 +71,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         settings.TotalCpuGuaranteePercentPerNode = 50;
         auto add = [&](const TString& poolId) {
             runtime.Send(service, sender, new NScheduler::TEvAddPool("db", poolId, settings));
-            const auto query = scheduler->GetReadQuery("db", poolId);
+            const auto query = scheduler->GetReadQuery("db", poolId).first;
             UNIT_ASSERT(query);
             return query->GetParent();
         };

@@ -87,6 +87,10 @@ public:
     using TVDiskIds = TStackVec<TVDiskID, 16>;
     using TServiceIds = TStackVec<TActorId, 16>;
     using TOrderNums = TStackVec<ui32, 16>;
+    // For mirror-3-dc, Read checks whether failed disks could hide an ensured layout.
+    // For existing blob placement it checks the write layout, counting Leaving realms in DC_FAILURE.
+    enum class EQuorum { ReadWrite, Read };
+
     enum EBlobStateFlags {
         EBSF_DISINTEGRATED = 1, // Group is disintegrated.
         EBSF_UNRECOVERABLE = 1 << 1, // Recoverability: Blob can not be recovered. Ever.
@@ -164,32 +168,38 @@ public:
     class TGroupFailDomains;
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    // QUORUM CHECKER HELPER CLASS
+    // PREPARED MIRROR-3-DC QUORUM
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    struct IQuorumChecker {
-        virtual ~IQuorumChecker() = default;
-        virtual bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedSubgroupDisks) const = 0;
-        virtual bool CheckFailModelForGroup(const TGroupVDisks& failedGroupDisks) const = 0;
-        // The topology can be shared by several generations with different read guarantees.
-        virtual bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo&, const TGroupVDisks& failedGroupDisks) const {
-            return CheckFailModelForGroup(failedGroupDisks);
-        }
-        virtual bool CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains) const = 0;
-        virtual bool CheckQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) const = 0;
-        virtual bool CheckQuorumForGroup(const TGroupVDisks& groupDisks) const = 0;
-        virtual bool CheckQuorumForGroupDomains(const TGroupFailDomains& domains) const = 0;
-        virtual bool IsDegraded(const TGroupVDisks& failedDisks) const = 0;
-        virtual bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks) const = 0;
+    class TBlobQuorum {
+        friend class TBlobStorageGroupInfo;
 
-        virtual EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const = 0;
+        TMirror3dcFailRealmStates Realms;
+        EMirror3dcGroupState State;
+        TMirror3dcGroupLayouts Layouts;
 
-        // check recoverability of the blob based only on presense of different parts without checking the layout
-        virtual EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts,
-                const TSubgroupVDisks& failedDisks) const = 0;
+        enum class EParticipants { Read, Write };
 
-        // check if we need to resurrect something; returns bit mask of parts needed for specified disk in group,
-        // nth bit represents nth part; all returned parts are suitable for this particular disk
-        virtual ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const = 0;
+        TBlobQuorum(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state, TMirror3dcGroupLayouts layouts);
+        bool CheckCounts(const std::array<ui32, 3>& copies, EMirror3dcLayout layout, EParticipants participants) const;
+        bool CheckEnsuredLayout(const std::array<ui32, 3>& copies) const;
+        bool CheckFailureModel(const std::array<ui32, 3>& failed, EQuorum quorum = EQuorum::ReadWrite) const;
+
+    public:
+        static std::optional<TBlobQuorum> TryCreate(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state,
+            EMirror3dcLayout writeLayout, EMirror3dcLayout ensuredLayout);
+
+        EMirror3dcLayout GetWriteLayout() const { return Layouts.Write; }
+        EMirror3dcLayout GetEnsuredLayout() const { return Layouts.Ensured; }
+        // Minimal write layouts that fit the available disks, in subgroup realm order.
+        TStackVec<std::array<ui32, 3>, 7> GetWriteQuorums(const std::array<ui32, 3>& capacity) const;
+
+        bool CheckQuorumForSubgroup(const TSubgroupVDisks& disks) const;
+        bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks) const;
+        bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const;
+        bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const;
+        bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
+        ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
+        EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -253,8 +263,6 @@ public:
         ui32 TotalVDisks = 0;
         // maps blobs to disks in topology
         std::unique_ptr<IBlobToDiskMapper> BlobMapper;
-        // quorum checker
-        std::unique_ptr<IQuorumChecker> QuorumChecker;
         // map to quickly get (Short)VDisk id from its order number inside the group
         TVector<TVDiskIdShort> VDiskIdForOrderNumber;
         // data integrity checker
@@ -295,8 +303,6 @@ public:
         ui32 GetNumVDisksPerFailDomain() const { return FailRealms[0].FailDomains[0].VDisks.size(); }
         // get number of fail domains per fail realm
         ui32 GetNumFailDomainsPerFailRealm() const { return FailRealms[0].FailDomains.size(); }
-        // get quorum checker
-        const IQuorumChecker& GetQuorumChecker() const { return *QuorumChecker; }
         // get data integrity checker
         const IDataIntegrityChecker& GetDataIntegrityChecker() const { return *DataIntegrityChecker; }
 
@@ -334,12 +340,10 @@ public:
         // get all VDisks of this group info (or for specific ring)
         TVDiskRange GetVDisks() const;
 
-        EBlobState BlobState(ui32 effectiveReplicas, ui32 errorDomains) const;
         TString ToString() const;
 
     private:
         static IBlobToDiskMapper *CreateMapper(TBlobStorageGroupType gtype, const TTopology *topology);
-        static IQuorumChecker *CreateQuorumChecker(const TTopology *topology);
         static IDataIntegrityChecker *CreateDataIntegrityChecker(const TTopology *topology);
     };
 
@@ -368,7 +372,34 @@ public:
         }
     };
 
-    const IQuorumChecker& GetQuorumChecker() const;
+    // Geometry checks use the topology of the supplied disk or domain set.
+    static bool CheckGeometryFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
+    static bool CheckGeometryFailModelForGroup(const TGroupVDisks& failedDisks);
+    static bool CheckGeometryFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
+    static bool CheckGeometryQuorumForSubgroup(const TSubgroupVDisks& disks);
+    static bool CheckGeometryQuorumForGroup(const TGroupVDisks& disks);
+    static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
+    static bool IsDegraded(const TGroupVDisks& failedDisks);
+    static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
+    static EBlobState GetGeometryBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
+
+    bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, EQuorum quorum = EQuorum::ReadWrite) const;
+    // A disk may respond successfully without returning all of the requested data.
+    bool CheckFailureModelForGroup(const TGroupVDisks& failedDisks, const TGroupVDisks& unreadableDisks) const;
+    bool CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum = EQuorum::ReadWrite) const;
+    // Client I/O and full sync require a supported realm configuration.
+    bool CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const;
+    bool CheckFailureModelForSubgroup(ui32 blobHash, const TSubgroupVDisks& failedDisks) const;
+    bool CheckQuorumForSubgroup(ui32 blobHash, const TSubgroupVDisks& disks) const;
+    bool CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum quorum = EQuorum::ReadWrite) const;
+    EBlobState GetBlobState(ui32 blobHash, const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks,
+            const TGroupVDisks* failedGroupDisks = nullptr) const;
+    // Check recoverability using part presence without checking their placement.
+    EBlobState GetGeometryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
+    ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
+    // Prepare the realm roles in the blob's subgroup order for repeated checks.
+    std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
+    static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }
     TDynamicInfo::EFailRealmState GetFailRealmState(ui32 failRealmIdx) const {
@@ -379,6 +410,10 @@ public:
     }
     const TMirror3dcGroupState& GetMirror3dcState() const {
         return Dynamic.Mirror3dcState;
+    }
+    bool IsInNormalState() const {
+        return Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+            || GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::NORMAL;
     }
     bool IsFailRealmIncluded(ui32 failRealmIdx) const {
         return IsIncluded(GetFailRealmState(failRealmIdx));
@@ -469,6 +504,7 @@ public:
     TVDiskID CreateVDiskID(const TVDiskIdShort &id) const;
 
     static TString BlobStateToString(EBlobState);
+    static EBlobState BlobState(TBlobStorageGroupType type, ui32 effectiveReplicas, ui32 errorDomains);
     EBlobState BlobState(ui32 effectiveReplicas, ui32 errorDomains) const;
     void PickSubgroup(ui32 hash, TVDiskIds *outVDisk, TServiceIds *outServiceIds) const;
     bool BelongsToSubgroup(const TVDiskID &vdisk, ui32 hash) const;
@@ -546,6 +582,7 @@ private:
     // BridgeGroupIds) that the view must not have
     struct TInlinePileViewTag {};
     TBlobStorageGroupInfo(const TBlobStorageGroupInfo& other, TInlinePileViewTag);
+    std::optional<TBlobQuorum> PrepareMirror3dcGroupQuorum() const;
 
 public:
     // blobstorage group id
@@ -570,6 +607,7 @@ private:
     std::shared_ptr<TTopology> Topology;
     // run type info about group (i.e. actor ids)
     TDynamicInfo Dynamic;
+    std::optional<TBlobQuorum> Mirror3dcQuorum;
     // encryption mode
     EEncryptionMode EncryptionMode = EEM_NONE;
     ELifeCyclePhase LifeCyclePhase = ELCP_INITIAL;

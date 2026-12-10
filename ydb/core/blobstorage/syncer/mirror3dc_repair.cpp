@@ -1,11 +1,12 @@
 #include "syncer.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 
+#include <bit>
 #include <map>
 
 namespace NKikimr::NGroupSyncer {
@@ -96,7 +97,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, blob.Id.Hash());
+            const auto checker = Info->TryPrepareBlobQuorum(blob.Id.Hash());
             if (!checker) {
                 return Finish(NKikimrProto::ERROR);
             }

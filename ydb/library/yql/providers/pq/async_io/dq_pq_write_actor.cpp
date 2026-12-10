@@ -212,6 +212,12 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
         {
         }
 
+        ~TDataBuffer() {
+            if (auto pendingInFly = Messages.size() + Inflight.size()) {
+                Metrics.InFlyData->Sub(pendingInFly);
+            }
+        }
+
         bool Empty() const {
             return Messages.empty() && Inflight.empty();
         }
@@ -311,6 +317,22 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
             : Metrics(metrics)
             , EgressStats(egressStats)
         {
+        }
+
+        ~TCheckpointsState() {
+            if (PendingCheckpoint) {
+                if (!PendingCheckpoint->AllDataSent) {
+                    Metrics.InFlyCheckpoints->Dec();
+                } else {
+                    if (!PendingCheckpoint->AllAcksReceived) {
+                        Metrics.InFlyPendingAckCheckpoints->Dec();
+                    } else {
+                        if (PendingCheckpoint->DeferredPublicationIntId) {
+                            Metrics.InFlyPendingCommitCheckpoints->Dec();
+                        }
+                    }
+                }
+            }
         }
 
         bool Empty() const {
@@ -478,6 +500,12 @@ class TDqPqWriteActor final: public TActor<TDqPqWriteActor>, public IActorExcept
                                  ? TStringBuilder() << sinkParams.GetDeferredPublicationExtIdPrefix() << ":" << taskId << ":" << outputIndex
                                  : TStringBuilder())
         {
+        }
+
+        ~TDeferredPublishState() {
+            if (InflightPublicationCommit) {
+                Metrics.UnpublishedDataSize->Sub(InflightPublicationCommit->UnpublishedDataSize);
+            }
         }
 
         operator bool() const {

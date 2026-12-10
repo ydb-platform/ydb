@@ -206,6 +206,92 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         });
     }
 
+    Y_UNIT_TEST(SamplerStoresIntervalDeltasAndCurrentGauges) {
+        TTestActorRuntimeBase runtime;
+        runtime.SetScheduledEventFilter([](auto&&, auto&&, auto&&, auto&&) { return false; });
+        runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem(MakeInMemoryMetricsRegistry({.MemoryBytes = 1 << 20}));
+        };
+        runtime.Initialize();
+        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        auto service = counters->GetSubgroup("counters", "queue");
+        auto put = service->GetCounter("put", true);
+        auto other = counters->GetSubgroup("counters", "other")->GetCounter("put", true);
+        auto depth = service->GetCounter("depth");
+        auto hist = service->GetHistogram("latency", ::NMonitoring::ExplicitHistogram({10}), true);
+        put->Set(100);
+        other->Set(9000);
+        depth->Set(-4);
+        hist->Collect(5., 100);
+        auto actor = runtime.Register(CreateCounterSampler(counters));
+        auto edge = runtime.AllocateEdgeActor();
+        auto* registry = GetInMemoryMetrics(*runtime.GetActorSystem(0));
+        auto capture = [&] {
+            UNIT_ASSERT(registry->RequestSnapshot(edge));
+            return runtime.GrabEdgeEventRethrow<TEvInMemoryMetricsSnapshot>(edge, TDuration::Seconds(5))->Get()->Snapshot;
+        };
+        auto sample = [&](bool tick = true) {
+            if (tick) {
+                runtime.Send(actor, edge, new TEvents::TEvWakeup());
+            }
+            capture();
+            runtime.Send(actor, edge, new TEvents::TEvWakeup(1));
+            const auto snapshot = capture();
+            THashMap<TString, TLineNumericValue> latest;
+            snapshot.Read([&](const TSnapshotView& view) {
+                view.ForEachLine([&](const TLineSnapshot& line) {
+                    if (line.Closed) {
+                        return;
+                    }
+                    TVector<TLineNumericValue> values;
+                    line.Meta.Frontend->ReadNumericRange(line, TInstant::Zero(), TInstant::Max(), &values,
+                        [](void* out, TInstant, std::span<const TLineNumericValue> point) {
+                            static_cast<TVector<TLineNumericValue>*>(out)->assign(point.begin(), point.end());
+                        });
+                    for (size_t i = 0; i < values.size(); ++i) {
+                        const auto& field = line.Meta.Frontend->Fields[i];
+                        TString key(field.Name);
+                        for (const auto& label : field.Labels) {
+                            if (label.Name == "sensor" || label.Name == "upper_bound") {
+                                key += TStringBuilder() << "/" << label.Value;
+                            }
+                        }
+                        latest[key] = values[i];
+                    }
+                });
+            });
+            return latest;
+        };
+        auto first = sample(false);
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<i64>(first.at("monium.queue/depth")), -4);
+
+        put->Add(27);
+        other->Inc();
+        hist->Collect(5., 4);
+        hist->Collect(20., 2);
+        depth->Set(8);
+        auto next = sample();
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(next.at("monium.queue/put")), 27);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(next.at("monium.other/put")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<i64>(next.at("monium.queue/depth")), 8);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(next.at("monium.queue/latency/10")), 4);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(next.at("monium.queue/latency/+Inf")), 2);
+
+        put->Set(2);
+        hist->Reset();
+        auto reset = sample();
+        UNIT_ASSERT(!reset.contains("monium.queue/put"));
+        UNIT_ASSERT(!reset.contains("monium.queue/latency/10"));
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(reset.at("monium.other/put")), 0);
+        put->Add(5);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<ui64>(sample().at("monium.queue/put")), 5);
+        service->RemoveCounter("put");
+        UNIT_ASSERT(!sample().contains("monium.queue/put"));
+        service->GetCounter("put", true)->Set(1000);
+        UNIT_ASSERT(!sample().contains("monium.queue/put"));
+    }
+
     Y_UNIT_TEST(SubsystemStartsAndStopsWithRuntime) {
         for (ui32 i = 0; i < 2; ++i) {
             TActorId endpoint;

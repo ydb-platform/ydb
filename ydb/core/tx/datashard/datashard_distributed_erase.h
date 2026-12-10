@@ -24,6 +24,32 @@ namespace NDataShard {
 using TKeyMap = TVector<std::pair<ui32, ui32>>; // index to main
 using TIndexes = THashMap<TTableId, TKeyMap>;
 
+// Description of one vector index whose posting table has to be cleaned up on TTL.
+struct TVectorIndexDescription {
+    // indexImplPostingTable.
+    TTableId TableId;
+
+    // Posting table key columns (except __ydb_parent) mapped to the main table
+    // columns, in the posting key order.
+    TKeyMap KeyMap;
+
+    ui32 ParentColumnId = 0;
+    ui32 EmbeddingColumnId = 0;
+    TVector<ui32> PrefixColumnIds;
+    TVector<TString> PrefixColumnNames;
+
+    TString LevelTablePath;
+    TString PrefixTablePath;
+    TString PostingTablePath;
+    TVector<TString> PostingKeyColumns;
+
+    Ydb::Table::VectorIndexSettings Settings;
+    ui32 OverlapClusters = 1;
+    double OverlapRatio = 0;
+};
+
+using TVectorIndexes = TVector<TVectorIndexDescription>;
+
 // Description of one compact fulltext index. TTL appends a negative delta
 // segment per expired document instead of erasing posting rows, so the writer
 // needs the posting table layout and the main table columns to tokenize.
@@ -91,7 +117,8 @@ inline bool MakeMaxDocIdCell(ui32 typeId, TCell& cell) {
 }
 
 IActor* CreateDistributedEraser(const TActorId& replyTo, const TString& databaseName,
-    const TTableId& mainTableId, const TIndexes& indexes, const TFulltextIndexes& fulltextIndexes = {});
+    const TTableId& mainTableId, const TIndexes& indexes, const TVectorIndexes& vectorIndexes = {},
+    const TFulltextIndexes& fulltextIndexes = {});
 
 // Filters a compact delta segment down to the documents that are still confirmed
 // by the main table transaction. Only the value is rewritten: the key (and its

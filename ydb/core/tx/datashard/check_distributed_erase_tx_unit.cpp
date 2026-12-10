@@ -75,10 +75,40 @@ public:
 
         const TUserTable& tableInfo = *DataShard.GetUserTables().at(tableId);
         const bool hasErase = request.KeyColumnsSize() > 0;
+        const auto& vectorPostingKeys = eraseTx->GetBody().GetVectorPostingKeys();
 
         const size_t count = (size_t)eraseTx->HasDependents() + (size_t)eraseTx->HasDependencies();
         if (count > 1) {
             return buildUnsuccessfulResult("Distributed erase tx can only have dependents or dependencies, not both");
+        }
+
+        if (request.HasVectorExpiration() && !eraseTx->HasDependencies() && !request.HasVectorScanBoundary()) {
+            return buildUnsuccessfulResult("Vector erase requires a scan boundary");
+        }
+
+        if (!vectorPostingKeys.empty()) {
+            if (hasErase || eraseTx->HasWrites() || eraseTx->GetDependencies().size() != 1
+                || !request.HasVectorExpiration()
+                || !eraseTx->GetDependencies().Get(0).GetPresentRows().empty()
+                || eraseTx->GetDependencies().Get(0).MainRowIndexesSize())
+            {
+                return buildUnsuccessfulResult("Invalid vector posting erase");
+            }
+            if (request.KeyColumnIdsSize() != tableInfo.KeyColumnTypes.size()
+                || tableInfo.KeyColumnTypes.empty()
+                || tableInfo.KeyColumnTypes.front().GetTypeId() != NScheme::NTypeIds::Uint64)
+            {
+                return buildUnsuccessfulResult("Invalid vector posting key schema");
+            }
+            for (const auto& group : vectorPostingKeys) {
+                TSerializedCellVec key;
+                if (!group.HasMainRowIndex() || !group.ParentsSize()
+                    || !TSerializedCellVec::TryParse(group.GetMainKey(), key)
+                    || key.GetCells().size() + 1 != tableInfo.KeyColumnTypes.size())
+                {
+                    return buildUnsuccessfulResult("Invalid vector posting key group");
+                }
+            }
         }
 
         if (hasErase) {
@@ -92,6 +122,15 @@ public:
                 if (request.KeyColumnsSize() != presentRows.Count()) {
                     return buildUnsuccessfulResult(TStringBuilder() << "Present rows count mismatch"
                         << ": got " << presentRows.Count()
+                        << ", expected " << request.KeyColumnsSize()
+                    );
+                }
+
+                if (dependency.MainRowIndexesSize()
+                    && dependency.MainRowIndexesSize() != request.KeyColumnsSize())
+                {
+                    return buildUnsuccessfulResult(TStringBuilder() << "Key row indexes count mismatch"
+                        << ": got " << dependency.MainRowIndexesSize()
                         << ", expected " << request.KeyColumnsSize()
                     );
                 }
@@ -119,7 +158,7 @@ public:
             }
         }
 
-        if (!hasErase && !eraseTx->HasWrites()) {
+        if (!hasErase && !eraseTx->HasWrites() && vectorPostingKeys.empty()) {
             return buildUnsuccessfulResult("Distributed erase tx has neither rows to erase nor rows to write");
         }
 

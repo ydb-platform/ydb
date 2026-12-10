@@ -1644,6 +1644,9 @@ namespace TEvDataShard {
                           NKikimrTxDataShard::TEvEraseRowsRequest,
                           TEvDataShard::EvEraseRowsRequest>
     {
+        // Local metadata from the scan to the distributed erase actor.
+        TRowVersion VectorPostingReadFloor;
+
     };
 
     struct TEvEraseRowsResponse

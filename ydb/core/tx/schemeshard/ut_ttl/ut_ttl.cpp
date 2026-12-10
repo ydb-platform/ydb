@@ -1,11 +1,13 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/fulltext.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard__conditional_erase.h>
+#include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
@@ -537,6 +539,669 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
         NSchemeShard::CondEraseTestObserver = nullptr;
 
         return lastBatch;
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRequestContainsVectorIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableVectorIndexTtl(true));
+        ui64 txId = 100;
+
+        TVector<TEvCondEraseReq::ProtoRecordType> requests;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseReq::EventType) {
+                const auto& record = ev->Get<TEvCondEraseReq>()->Record;
+                // Skip requests that raced with the index build.
+                if (record.VectorIndexesSize()) {
+                    requests.push_back(record);
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "vectors"
+              Columns { Name: "id" Type: "Uint64" }
+              Columns { Name: "embedding" Type: "String" }
+              Columns { Name: "modified_at" Type: "Timestamp" }
+              KeyColumnNames: ["id"]
+              TTLSettings {
+                Enabled {
+                  ColumnName: "modified_at"
+                  ExpireAfterSeconds: 3600
+                }
+              }
+            }
+            IndexDescription {
+              Name: "idx_vector"
+              KeyColumnNames: ["embedding"]
+              DataColumnNames: ["embedding"]
+              Type: EIndexTypeGlobalVectorKmeansTree
+              VectorIndexKmeansTreeDescription: {
+                Settings: {
+                  settings: {
+                    metric: DISTANCE_COSINE
+                    vector_type: VECTOR_TYPE_FLOAT
+                    vector_dimension: 1024
+                  }
+                  clusters: 4
+                  levels: 5
+                  overlap_clusters: 2
+                  overlap_ratio: 0.1
+                }
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        if (requests.empty()) {
+            // Make sure the next conditional erase batch runs after the index
+            // has been created, even if an earlier batch raced with the build.
+            runtime.AdvanceCurrentTime(TDuration::Hours(1));
+
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&requests](IEventHandle&) {
+                return !requests.empty();
+            });
+            runtime.DispatchEvents(opts);
+        }
+
+        runtime.SetObserverFunc(prevObserver);
+
+        UNIT_ASSERT(!requests.empty());
+        const auto& request = requests.front();
+
+        UNIT_ASSERT(request.HasVectorExpiration());
+        UNIT_ASSERT_VALUES_EQUAL(request.VectorIndexesSize(), 1);
+        const auto& vector = request.GetVectorIndexes(0);
+
+        UNIT_ASSERT(vector.GetOwnerId() != 0);
+        UNIT_ASSERT(vector.GetPathId() != 0);
+        UNIT_ASSERT(vector.GetSchemaVersion() != 0);
+        UNIT_ASSERT(vector.GetParentColumnId() != 0);
+        UNIT_ASSERT(vector.GetEmbeddingColumnId() != 0);
+        UNIT_ASSERT_VALUES_EQUAL(vector.PrefixColumnIdsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(vector.PrefixColumnNamesSize(), 0);
+        UNIT_ASSERT_STRING_CONTAINS(vector.GetLevelTablePath(), "indexImplLevelTable");
+        UNIT_ASSERT(vector.GetPrefixTablePath().empty());
+        UNIT_ASSERT_VALUES_EQUAL(vector.KeyMapSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(vector.GetOverlapClusters(), 2);
+        UNIT_ASSERT_DOUBLES_EQUAL(vector.GetOverlapRatio(), 0.1, 1e-9);
+        UNIT_ASSERT_VALUES_EQUAL(vector.GetSettings().vector_dimension(), 1024);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(DescribePath(runtime, "/MyRoot/vectors").GetPathDescription().GetTable().GetTTLSettings().HasEnabled());
+    }
+
+    Y_UNIT_TEST(ConditionalEraseSkipsVectorIndexUnderConstruction) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true)
+            .DataShardStatsReportIntervalSeconds(3600));
+        ui64 txId = 100;
+
+        TVector<TEvCondEraseReq::ProtoRecordType> buildingRequests;
+        TVector<TEvCondEraseReq::ProtoRecordType> readyRequests;
+        bool building = true;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseReq::EventType) {
+                (building ? buildingRequests : readyRequests).push_back(ev->Get<TEvCondEraseReq>()->Record);
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "modified_at" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+            TTLSettings {
+              Enabled {
+                ColumnName: "modified_at"
+                ExpireAfterSeconds: 3600
+                SysSettings {
+                  RunInterval: 900000000
+                }
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto tablePathId = GetTablePathId(runtime, "/MyRoot/vectors");
+
+        // Drain the initial run scheduled at table creation.
+        WaitForCondEraseBatch(runtime, tablePathId, TDuration::Minutes(1));
+
+        auto waitForRequest = [&](TVector<TEvCondEraseReq::ProtoRecordType>& sink, size_t before, TDuration advance) {
+            runtime.AdvanceCurrentTime(advance);
+            runtime.WaitFor("conditional erase request", [&] {
+                return sink.size() > before;
+            });
+        };
+
+        // The build starts sampling when the table has rows. Use a future TTL
+        // timestamp to keep the rows while observing conditional erase requests.
+        constexpr ui32 rowCount = 8;
+        TVector<TString> embeddings;
+        embeddings.reserve(rowCount);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            float vector[4] = {float(key + 1), float(key + 2), float(key + 3), float(key + 4)};
+            TString embedding(reinterpret_cast<const char*>(vector), sizeof(vector));
+            embedding.push_back(static_cast<char>(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT));
+            embeddings.push_back(std::move(embedding));
+        }
+
+        const ui64 notExpiredAt = (runtime.GetCurrentTime() + TDuration::Hours(1)).MicroSeconds();
+        TVector<TCell> cells;
+        cells.reserve(rowCount * 3);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.emplace_back(embeddings[key].data(), embeddings[key].size());
+            cells.push_back(TCell::Make(notExpiredAt));
+        }
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, rowCount, 3), true);
+
+        // Keep the build in the filling state, where the index is WriteOnly.
+        TBlockEvents<TEvDataShard::TEvLocalKMeansResponse> kmeansBlocker(runtime);
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        index.add_index_columns("embedding");
+        auto* vectorSettings = index.mutable_global_vector_kmeans_tree_index()->mutable_vector_settings();
+        vectorSettings->set_clusters(4);
+        vectorSettings->set_levels(1);
+        vectorSettings->mutable_settings()->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
+        vectorSettings->mutable_settings()->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
+        vectorSettings->mutable_settings()->set_vector_dimension(4);
+
+        const ui64 buildTx = ++txId;
+        TestBuildIndex(runtime, buildTx, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", index);
+
+        runtime.WaitFor("vector index build to request local kmeans", [&] {
+            return !kmeansBlocker.empty();
+        });
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/vectors/idx"), {
+            NLs::PathExist,
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateWriteOnly),
+        });
+
+        // The next TTL run happens while the index is still under construction.
+        // While the level table is incomplete TTL must not start at all:
+        // resolved cluster ids would not match the rows the build is writing.
+        const size_t beforeBuilding = buildingRequests.size();
+        runtime.AdvanceCurrentTime(TDuration::Minutes(16));
+        runtime.DispatchEvents(TDispatchOptions(), TDuration::Seconds(10));
+
+        UNIT_ASSERT_VALUES_EQUAL_C(buildingRequests.size(), beforeBuilding,
+            "TTL must not start while a vector index is under construction");
+
+        kmeansBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildTx);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/vectors/idx"), {
+            NLs::PathExist,
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+        });
+
+        // Disable and re-enable TTL to schedule a fresh run now that the index
+        // is Ready.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            TTLSettings { Disabled {} }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        building = false;
+        readyRequests.clear();
+        const size_t beforeReady = readyRequests.size();
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            TTLSettings {
+              Enabled {
+                ColumnName: "modified_at"
+                ExpireAfterSeconds: 3600
+                SysSettings {
+                  RunInterval: 900000000
+                }
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        waitForRequest(readyRequests, beforeReady, TDuration::Minutes(16));
+
+        UNIT_ASSERT(!readyRequests.empty());
+        UNIT_ASSERT_VALUES_EQUAL(readyRequests.front().VectorIndexesSize(), 1);
+
+        runtime.SetObserverFunc(prevObserver);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesVectorIndexPostings) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableVectorIndexTtl(true));
+        ui64 txId = 100;
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        constexpr ui32 rowCount = 8;
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+
+        TVector<TString> embeddings;
+        embeddings.reserve(rowCount);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            TString embedding;
+            embedding.push_back(static_cast<char>(key + 1));
+            embedding.push_back(static_cast<char>(key + 11));
+            embedding.push_back(static_cast<char>(key + 21));
+            embedding.push_back(static_cast<char>(key + 31));
+            embedding.push_back(static_cast<char>(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8));
+            embeddings.push_back(std::move(embedding));
+        }
+
+        TVector<TCell> cells;
+        cells.reserve(rowCount * 3);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.emplace_back(embeddings[key].data(), embeddings[key].size());
+            cells.push_back(TCell::Make(expiredAt));
+        }
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, rowCount, 3), true);
+
+        const TString postingPath = "/MyRoot/vectors/idx/indexImplPostingTable";
+        const TString levelPath = "/MyRoot/vectors/idx/indexImplLevelTable";
+
+        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", "idx", {"embedding"});
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rowCount);
+        UNIT_ASSERT(CountRows(runtime, levelPath) > 0);
+
+        bool erased = false;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseResp::EventType) {
+                const auto& response = ev->Get<TEvCondEraseResp>()->Record;
+                if (response.GetStatus() == TEvCondEraseResp::ProtoRecordType::OK) {
+                    erased = true;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            TTLSettings {
+              Enabled {
+                ColumnName: "ts"
+                ExpireAfterSeconds: 3600
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        if (!erased) {
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&erased](IEventHandle&) {
+                return erased;
+            });
+            runtime.DispatchEvents(opts);
+        }
+        runtime.SetObserverFunc(prevObserver);
+
+        UNIT_ASSERT_C(erased, "Conditional erase did not finish");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+        // The level table is not a subject for TTL erasure.
+        UNIT_ASSERT(CountRows(runtime, levelPath) > 0);
+    }
+
+    void RunConditionalEraseWithEmptyEmbeddings(bool prefixed, bool reinsert = false) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true)
+            .DataShardStatsReportIntervalSeconds(3600));
+        ui64 txId = 100;
+        THashMap<ui64, std::pair<ui64, ui64>> planSteps;
+        auto planObserver = runtime.AddObserver<TEvTxProcessing::TEvPlanStep>(
+            [&](TEvTxProcessing::TEvPlanStep::TPtr& ev) {
+                const auto& plan = ev->Get()->Record;
+                auto& last = planSteps[plan.GetTabletID()];
+                if (plan.GetStep() >= last.first) {
+                    last = {plan.GetStep(), plan.GetMediatorID()};
+                }
+            });
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "modified_at" Type: "Timestamp" }
+            Columns { Name: "prefix" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+            TTLSettings {
+              Enabled {
+                ColumnName: "modified_at"
+                ExpireAfterSeconds: 3600
+                SysSettings {
+                  RunInterval: 900000000
+                }
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto tablePathId = GetTablePathId(runtime, "/MyRoot/vectors");
+        WaitForCondEraseBatch(runtime, tablePathId, TDuration::Minutes(1));
+
+        constexpr ui32 prefix = 7;
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+        const ui32 rowCount = prefixed ? 2 : 1;
+        TVector<TCell> cells{TCell::Make(0u), TCell(), TCell::Make(expiredAt), TCell::Make(prefix)};
+        if (prefixed) {
+            cells.insert(cells.end(), {TCell::Make(1u), TCell("", 0), TCell::Make(expiredAt), TCell::Make(prefix)});
+        }
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3, 4}, TSerializedCellMatrix(cells, rowCount, 4), true);
+
+        const TString postingPath = "/MyRoot/vectors/idx/indexImplPostingTable";
+        const auto indexColumns = prefixed ? TVector<TString>{"prefix", "embedding"} : TVector<TString>{"embedding"};
+        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", "idx", indexColumns);
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+
+        if (prefixed) {
+            // SQL writes can use an existing direct posting parent for either embedding.
+            const auto parent = NTableIndex::NKMeans::SetPostingParentFlag(42);
+            const TVector<TCell> prefixCells{TCell::Make(prefix), TCell::Make(parent)};
+            const TVector<TCell> postingCells{TCell::Make(parent), TCell::Make(0u), TCell::Make(parent), TCell::Make(1u)};
+            auto writePostings = [&] {
+                WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors/idx/indexImplPrefixTable", 0,
+                    NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                    {1, 2}, TSerializedCellMatrix(prefixCells, 1, 2), true);
+                WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, postingPath, 0,
+                    NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                    {1, 2}, TSerializedCellMatrix(postingCells, rowCount, 2), true);
+            };
+
+            if (reinsert) {
+                TBlockEvents<TEvDataShard::TEvProposeTransaction> blocker(runtime,
+                    [](const TEvDataShard::TEvProposeTransaction::TPtr& ev) {
+                        return ev->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_DISTRIBUTED_ERASE;
+                    });
+                runtime.AdvanceCurrentTime(TDuration::Minutes(16));
+                runtime.WaitFor("TTL proposal after absent prefix lookup", [&] { return !blocker.empty(); });
+
+                const auto& proposal = blocker.front()->Get()->Record;
+                NKikimrTxDataShard::TDistributedEraseTransaction tx;
+                UNIT_ASSERT(tx.ParseFromString(proposal.GetTxBody()));
+                const ui64 fenceStep = tx.GetEraseRowsRequest().GetVectorScanBoundary().GetStep();
+                // Simulate the mediator closing a step on each shard for
+                // immediate writes following the fence and the index reads.
+                for (const TString& path : {TString("/MyRoot/vectors"),
+                        TString("/MyRoot/vectors/idx/indexImplPrefixTable"), postingPath})
+                {
+                    const auto desc = DescribePath(runtime, path, true, true, true);
+                    const ui64 tablet = desc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+                    UNIT_ASSERT(planSteps.contains(tablet));
+                    const auto [lastStep, mediator] = planSteps.at(tablet);
+                    auto sender = runtime.AllocateEdgeActor();
+                    ForwardToTablet(runtime, tablet, sender,
+                        new TEvTxProcessing::TEvPlanStep(Max(lastStep, fenceStep) + 1, mediator, tablet));
+                    runtime.GrabEdgeEventRethrow<TEvTxProcessing::TEvPlanStepAccepted>(sender);
+                }
+
+                const TVector<TCell> keys{TCell::Make(0u), TCell::Make(1u)};
+                WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+                    NKikimrDataEvents::TEvWrite_TOperation::OPERATION_DELETE,
+                    {1}, TSerializedCellMatrix(keys, rowCount, 1), true);
+                WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+                    NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                    {1, 2, 3, 4}, TSerializedCellMatrix(cells, rowCount, 4), true);
+                writePostings();
+                blocker.Stop().Unblock();
+                WaitForCondErase(runtime);
+                UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), rowCount);
+                UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rowCount);
+                return;
+            }
+
+            writePostings();
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rowCount);
+        }
+
+        WaitForCondEraseBatch(runtime, tablePathId, TDuration::Minutes(16));
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesRowWithNullEmbedding) {
+        RunConditionalEraseWithEmptyEmbeddings(false);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesDirectPrefixPostingsWithEmptyEmbeddings) {
+        RunConditionalEraseWithEmptyEmbeddings(true);
+    }
+
+    Y_UNIT_TEST(ConditionalErasePreservesReinsertedVectorPostings) {
+        RunConditionalEraseWithEmptyEmbeddings(true, /* reinsert */ true);
+    }
+
+    void RunConditionalEraseFindsHistoricalVectorPostings(bool mixedPolicies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableVectorIndexTtl(true));
+        ui64 txId = 100;
+        const auto now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            TableDescription {
+              Name: "vectors"
+              Columns { Name: "key" Type: "String" }
+              Columns { Name: "embedding" Type: "String" }
+              Columns { Name: "ts" Type: "Timestamp" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "idx"
+              KeyColumnNames: ["embedding"]
+              Type: EIndexTypeGlobalVectorKmeansTree
+              VectorIndexKmeansTreeDescription {
+                Settings {
+                  settings {
+                    metric: DISTANCE_COSINE
+                    vector_type: VECTOR_TYPE_UINT8
+                    vector_dimension: 2
+                  }
+                  clusters: 32
+                  levels: 2
+                  overlap_clusters: %u
+                }
+              }
+            }
+        )", mixedPolicies ? 1u : 32u));
+        env.TestWaitNotification(runtime, txId);
+
+        const TString key = mixedPolicies ? TString("mixed") : TString(600 * 1024, 'x');
+        const auto keyCell = TCell(key.data(), key.size());
+        const TCell embedding(mixedPolicies ? "\x08\x08\x02" : "bad", 3);
+        const TVector<TCell> row{keyCell, embedding, TCell::Make((now - TDuration::Hours(2)).MicroSeconds())};
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(row, 1, 3), true);
+
+        auto postingParent = NTableIndex::NKMeans::SetPostingParentFlag;
+        if (mixedPolicies) {
+            const TCell centroidA("\x10\x00\x02", 3);
+            const TCell centroidB("\x00\x10\x02", 3);
+            const TVector<TCell> levels{
+                TCell::Make(ui64(0)), TCell::Make(ui64(1)), centroidA,
+                TCell::Make(ui64(0)), TCell::Make(ui64(2)), centroidB,
+                TCell::Make(ui64(1)), TCell::Make(postingParent(11)), centroidA,
+                TCell::Make(ui64(2)), TCell::Make(postingParent(21)), centroidA,
+                TCell::Make(ui64(2)), TCell::Make(postingParent(22)), centroidB,
+            };
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors/idx/indexImplLevelTable", 0,
+                NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                {1, 2, 3}, TSerializedCellMatrix(levels, 5, 3), true);
+        }
+
+        const TString postingPath = "/MyRoot/vectors/idx/indexImplPostingTable";
+        const ui64 postingCount = mixedPolicies ? 1 : 32;
+        for (ui64 cluster = 1; cluster <= postingCount; ++cluster) {
+            // In the mixed build the old rule picked root 2, and the newer
+            // rule picked leaf 21. Neither uniform traversal reaches leaf 21.
+            const TVector<TCell> cells{TCell::Make(postingParent(mixedPolicies ? 21 : cluster)), keyCell};
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, postingPath, 0,
+                NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+                {1, 2}, TSerializedCellMatrix(cells, 1, 2), true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), postingCount);
+
+        bool erased = false;
+        auto observer = runtime.AddObserver<TEvCondEraseResp>([&](TEvCondEraseResp::TPtr& ev) {
+            erased |= ev->Get()->Record.GetStatus() == TEvCondEraseResp::ProtoRecordType::OK;
+        });
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            TTLSettings { Enabled { ColumnName: "ts" ExpireAfterSeconds: 3600 } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+        runtime.WaitFor("historical vector postings erased", [&] { return erased; });
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseFindsHistoricalVectorPostingsWithLargeKeys) {
+        RunConditionalEraseFindsHistoricalVectorPostings(false);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseFindsMixedPolicyVectorPosting) {
+        RunConditionalEraseFindsHistoricalVectorPostings(true);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesPrefixedVectorIndexPostings) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableVectorIndexTtl(true));
+        ui64 txId = 100;
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "prefix" Type: "Uint32" }
+            Columns { Name: "embedding" Type: "String" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        constexpr ui32 rowCount = 8;
+        constexpr ui32 prefixCount = 2;
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+
+        TVector<TString> embeddings;
+        embeddings.reserve(rowCount);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            TString embedding;
+            embedding.push_back(static_cast<char>(key + 1));
+            embedding.push_back(static_cast<char>(key + 11));
+            embedding.push_back(static_cast<char>(key + 21));
+            embedding.push_back(static_cast<char>(key + 31));
+            embedding.push_back(static_cast<char>(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8));
+            embeddings.push_back(std::move(embedding));
+        }
+
+        TVector<TCell> cells;
+        cells.reserve(rowCount * 4);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.push_back(TCell::Make(key % prefixCount));
+            cells.emplace_back(embeddings[key].data(), embeddings[key].size());
+            cells.push_back(TCell::Make(expiredAt));
+        }
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/vectors", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3, 4}, TSerializedCellMatrix(cells, rowCount, 4), true);
+
+        const TString postingPath = "/MyRoot/vectors/idx/indexImplPostingTable";
+        const TString levelPath = "/MyRoot/vectors/idx/indexImplLevelTable";
+        const TString prefixPath = "/MyRoot/vectors/idx/indexImplPrefixTable";
+
+        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", "idx",
+            {"prefix", "embedding"});
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), rowCount);
+        UNIT_ASSERT(CountRows(runtime, levelPath) > 0);
+        UNIT_ASSERT(CountRows(runtime, prefixPath) > 0);
+
+        bool erased = false;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseResp::EventType) {
+                const auto& response = ev->Get<TEvCondEraseResp>()->Record;
+                if (response.GetStatus() == TEvCondEraseResp::ProtoRecordType::OK) {
+                    erased = true;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "vectors"
+            TTLSettings {
+              Enabled {
+                ColumnName: "ts"
+                ExpireAfterSeconds: 3600
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        if (!erased) {
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&erased](IEventHandle&) {
+                return erased;
+            });
+            runtime.DispatchEvents(opts);
+        }
+        runtime.SetObserverFunc(prevObserver);
+
+        UNIT_ASSERT_C(erased, "Conditional erase did not finish");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/vectors"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, postingPath), 0);
+        // Level and prefix tables are not a subject for TTL erasure.
+        UNIT_ASSERT(CountRows(runtime, levelPath) > 0);
+        UNIT_ASSERT(CountRows(runtime, prefixPath) > 0);
     }
 
     struct TCompactPostingRow {

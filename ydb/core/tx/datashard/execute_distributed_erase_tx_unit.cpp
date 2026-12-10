@@ -23,6 +23,7 @@ namespace NDataShard {
 class TExecuteDistributedEraseTxUnit : public TExecutionUnit {
     using IChangeCollector = NMiniKQL::IChangeCollector;
     using TChanges = TVector<IDataShardChangeCollector::TChange>;
+    using TVectorPostingKeys = google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TDistributedEraseTransaction::TVectorPostingKeys>;
 
 public:
     TExecuteDistributedEraseTxUnit(TDataShard& self, TPipeline& pipeline)
@@ -52,6 +53,7 @@ public:
         auto mvccVersion = DataShard.GetMvccVersion(op.Get());
 
         const auto& request = eraseTx->GetRequest();
+        const auto& vectorPostingKeys = eraseTx->GetBody().GetVectorPostingKeys();
 
         // Both the main table and its synchronous index tables may have CDC streams.
         NMiniKQL::TEngineHostCounters engineHostCounters;
@@ -60,20 +62,29 @@ public:
         THolder<IDataShardChangeCollector> changeCollector{CreateChangeCollector(DataShard, userDb, groupProvider, txc.DB, request.GetTableId())};
 
         if (!eraseTx->HasDependencies()) {
-            // The main table still erases confirmed rows when no index keys are produced.
+            // Main table transaction. It may have no dependents at all when the
+            // expired rows don't map to any index table keys (e.g. rows with
+            // NULL vectors for a vector index), in which case it still erases
+            // all confirmed rows. It never writes rows itself.
             TDynBitMap presentRows;
             presentRows.Set(0, request.KeyColumnsSize());
 
-            if (!ExecuteErase(txc, request, presentRows, eraseTx->GetConfirmedRows(),
+            if (!ExecuteErase(txc, request, presentRows, eraseTx->GetConfirmedRows(), nullptr, vectorPostingKeys,
                     mvccVersion, op->GetGlobalTxId(), &userDb, &groupProvider, changeCollector.Get()))
             {
                 return EExecutionStatus::Restart;
             }
         } else {
             THashMap<ui64, TDynBitMap> presentRows;
+            THashMap<ui64, TVector<ui32>> mainRowIndexes;
             for (const auto& dependency : eraseTx->GetDependencies()) {
                 Y_ENSURE(!presentRows.contains(dependency.GetShardId()));
                 presentRows.emplace(dependency.GetShardId(), DeserializeBitMap<TDynBitMap>(dependency.GetPresentRows()));
+
+                if (dependency.MainRowIndexesSize()) {
+                    const auto& indexes = dependency.GetMainRowIndexes();
+                    mainRowIndexes.emplace(dependency.GetShardId(), TVector<ui32>(indexes.begin(), indexes.end()));
+                }
             }
 
             for (const auto& [_, readSets] : op->InReadSets()) {
@@ -83,8 +94,9 @@ public:
                     Y_ENSURE(presentRows.contains(rs.Origin));
 
                     auto confirmedRows = DeserializeBitMap<TDynBitMap>(body.GetConfirmedRows());
+                    const TVector<ui32>* rowIndexes = mainRowIndexes.FindPtr(rs.Origin);
                     if (!Execute(txc, request, eraseTx->GetWrites(), eraseTx->GetWriteColumnIds(),
-                            presentRows.at(rs.Origin), confirmedRows, mvccVersion,
+                            presentRows.at(rs.Origin), confirmedRows, rowIndexes, vectorPostingKeys, mvccVersion,
                             op->GetGlobalTxId(), &userDb, &groupProvider, changeCollector.Get()))
                     {
                         return EExecutionStatus::Restart;
@@ -130,14 +142,14 @@ public:
             const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TDistributedWriteRow>& writes,
             const google::protobuf::RepeatedField<ui32>& writeColumnIds,
             const TDynBitMap& presentRows, const TDynBitMap& confirmedRows,
-            const TRowVersion& mvccVersion,
+            const TVector<ui32>* mainRowIndexes, const TVectorPostingKeys& vectorPostingKeys, const TRowVersion& mvccVersion,
             ui64 globalTxId,
             TDataShardUserDb* userDb,
             TDataShardChangeGroupProvider* groupProvider,
             IDataShardChangeCollector* changeCollector)
     {
-        if (request.KeyColumnsSize() &&
-            !ExecuteErase(txc, request, presentRows, confirmedRows, mvccVersion,
+        if ((request.KeyColumnsSize() || !vectorPostingKeys.empty()) &&
+            !ExecuteErase(txc, request, presentRows, confirmedRows, mainRowIndexes, vectorPostingKeys, mvccVersion,
                 globalTxId, userDb, groupProvider, changeCollector)) {
             return false;
         }
@@ -154,7 +166,7 @@ public:
 
     bool ExecuteErase(TTransactionContext& txc, const NKikimrTxDataShard::TEvEraseRowsRequest& request,
             const TDynBitMap& presentRows, const TDynBitMap& confirmedRows,
-            const TRowVersion& mvccVersion,
+            const TVector<ui32>* mainRowIndexes, const TVectorPostingKeys& vectorPostingKeys, const TRowVersion& mvccVersion,
             ui64 globalTxId,
             TDataShardUserDb* userDb,
             TDataShardChangeGroupProvider* groupProvider,
@@ -172,28 +184,19 @@ public:
         absl::flat_hash_set<ui64> volatileDependencies;
         bool volatileOrdered = false;
 
-        size_t row = 0;
         bool pageFault = false;
         bool commitAdded = false;
-        Y_FOR_EACH_BIT(i, presentRows) {
-            if (!confirmedRows.Test(i)) {
-                ++row;
-                continue;
-            }
-
-            const auto& serializedKey = request.GetKeyColumns(row++);
-            TSerializedCellVec keyCells;
-            Y_ENSURE(TSerializedCellVec::TryParse(serializedKey, keyCells));
-            Y_ENSURE(keyCells.GetCells().size() == tableInfo.KeyColumnTypes.size());
+        auto eraseKey = [&](TConstArrayRef<TCell> keyCells) {
+            Y_ENSURE(keyCells.size() == tableInfo.KeyColumnTypes.size());
 
             TVector<TRawTypeValue> key;
             for (size_t ki : xrange(tableInfo.KeyColumnTypes.size())) {
                 const NScheme::TTypeId vtype = tableInfo.KeyColumnTypes[ki].GetTypeId();
-                const TCell& cell = keyCells.GetCells()[ki];
+                const TCell& cell = keyCells[ki];
                 key.emplace_back(TRawTypeValue(cell.AsRef(), vtype));
             }
 
-            TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(keyCells.GetCells(), tableInfo.UniqueIndexKeySize);
+            TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(keyCells, tableInfo.UniqueIndexKeySize);
 
             if (breakWriteConflicts || checkVolatileDependencies) {
                 if (!DataShard.BreakWriteConflicts(txc.DB, fullTableId, uniqueKey, volatileDependencies)) {
@@ -222,14 +225,14 @@ public:
             }
 
             if (pageFault) {
-                continue;
+                return;
             }
 
             DataShard.SysLocksTable().BreakLocks(fullTableId, uniqueKey);
 
             if (!volatileDependencies.empty() || volatileOrdered) {
                 txc.DB.UpdateTx(tableInfo.LocalTid, NTable::ERowOp::Erase, key, {}, globalTxId);
-                DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).AddUncommittedWrite(keyCells.GetCells(), globalTxId, txc.DB);
+                DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).AddUncommittedWrite(keyCells, globalTxId, txc.DB);
                 if (!commitAdded && userDb) {
                     // Make sure we see our own changes on further iterations
                     userDb->AddCommitTxId(fullTableId, globalTxId);
@@ -237,7 +240,32 @@ public:
                 }
             } else {
                 txc.DB.Update(tableInfo.LocalTid, NTable::ERowOp::Erase, key, {}, mvccVersion);
-                DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).RemoveUncommittedWrites(keyCells.GetCells(), txc.DB);
+                DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).RemoveUncommittedWrites(keyCells, txc.DB);
+            }
+        };
+
+        size_t row = 0;
+        Y_FOR_EACH_BIT(i, presentRows) {
+            const ui32 mainRow = mainRowIndexes ? mainRowIndexes->at(row) : static_cast<ui32>(i);
+            const auto& serializedKey = request.GetKeyColumns(row++);
+            if (confirmedRows.Test(mainRow)) {
+                TSerializedCellVec keyCells;
+                Y_ENSURE(TSerializedCellVec::TryParse(serializedKey, keyCells));
+                eraseKey(keyCells.GetCells());
+            }
+        }
+
+        for (const auto& group : vectorPostingKeys) {
+            if (!confirmedRows.Test(group.GetMainRowIndex())) {
+                continue;
+            }
+            TSerializedCellVec mainKey;
+            Y_ENSURE(TSerializedCellVec::TryParse(group.GetMainKey(), mainKey));
+            TVector<TCell> keyCells(1);
+            keyCells.insert(keyCells.end(), mainKey.GetCells().begin(), mainKey.GetCells().end());
+            for (const ui64 parent : group.GetParents()) {
+                keyCells[0] = TCell::Make(parent);
+                eraseKey(keyCells);
             }
         }
 

@@ -1943,6 +1943,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     auto& tableDesc = tableInfo->AlterData->TableDescriptionFull.GetRef();
                     bool parseOk = ParseFromStringNoSizeLimit(tableDesc, alterTabletFull);
                     Y_ABORT_UNLESS(parseOk);
+                    if (tableDesc.HasTTLSettings()) {
+                        Self->RestoreVectorIndexTtl(*tableDesc.MutableTTLSettings());
+                    }
 
                     // Load CoordinatedSchemaVersion from proto (for crash recovery)
                     if (tableDesc.HasCoordinatedSchemaVersion()) {
@@ -1966,6 +1969,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 if (const auto ttlSettings = std::get<7>(rec)) {
                     bool parseOk = ParseFromStringNoSizeLimit(tableInfo->MutableTTLSettings(), ttlSettings);
                     Y_ABORT_UNLESS(parseOk);
+                    Self->RestoreVectorIndexTtl(tableInfo->MutableTTLSettings());
                 }
 
                 if (const auto detailedMetricsSettings = std::get<14>(rec)) {

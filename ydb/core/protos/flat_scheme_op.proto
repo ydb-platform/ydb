@@ -277,6 +277,9 @@ message TTTLSettings {
     }
 
     message TDisabled {
+        // SchemeShard storage for TTL on a vector-indexed row table. Older
+        // binaries see Disabled and leave the table out of their TTL queue.
+        optional TEnabled VectorIndexTtl = 1;
     }
 
     oneof Status {

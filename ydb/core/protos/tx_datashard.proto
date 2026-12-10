@@ -654,6 +654,17 @@ message TDistributedEraseTransaction {
     message TDependency {
         optional uint64 ShardId = 1;
         optional bytes PresentRows = 2; // bitmap
+        // Main table row index for every key in the erase request, in the key
+        // order. When empty, index table keys are treated as 1:1 to main keys.
+        // Vector indexes need it because one main table row may produce
+        // multiple posting keys (one per resolved cluster).
+        repeated uint32 MainRowIndexes = 3 [packed = true];
+    }
+
+    message TVectorPostingKeys {
+        optional uint32 MainRowIndex = 1;
+        optional bytes MainKey = 2; // SerializedCellVector without __ydb_parent
+        repeated fixed64 Parents = 3 [packed = true];
     }
 
     optional TEvEraseRowsRequest EraseRowsRequest = 1;
@@ -667,6 +678,7 @@ message TDistributedEraseTransaction {
     // Columns of TDistributedWriteRow::ValueColumns, same order for all rows
     repeated uint32 WriteColumnIds = 6;
     repeated TDistributedWriteRow Writes = 7;
+    repeated TVectorPostingKeys VectorPostingKeys = 8;
 }
 
 message TDistributedEraseRS {
@@ -1499,9 +1511,12 @@ message TEvEraseRowsRequest {
     repeated bytes KeyColumns = 3; // SerilializedCellVector
     optional uint64 SchemaVersion = 5;
     optional uint64 OverloadSubscribe = 6;
+    optional NKikimrProto.TRowVersion VectorScanBoundary = 8;
 
     oneof Condition {
         TExpirationCondition Expiration = 4;
+        // A separate case makes older DataShards reject vector TTL requests.
+        TExpirationCondition VectorExpiration = 9;
     }
 }
 
@@ -1513,6 +1528,7 @@ message TEvEraseRowsResponse {
         EXEC_ERROR = 3;
         WRONG_SHARD_STATE = 4;
         UNKNOWN = 5;
+        BATCH_TOO_LARGE = 7;
         // coordinator
         COORDINATOR_DECLINED = 10;
         COORDINATOR_UNKNOWN = 11;
@@ -1544,6 +1560,39 @@ message TEvConditionalEraseRowsRequest {
         optional uint64 PathId = 2;
         optional uint64 SchemaVersion = 3;
         repeated TKeyMap KeyMap = 4; // sorted
+    };
+
+    // A vector index whose posting table rows have to be erased together with
+    // the expired main table rows. Unlike a regular index, the posting table key
+    // starts with the resolved cluster id, so the datashard has to resolve the
+    // vector column through the level table before it can compute the keys.
+    message TVectorIndexDescription {
+        optional uint64 OwnerId = 1;
+        optional uint64 PathId = 2;        // indexImplPostingTable
+        optional uint64 SchemaVersion = 3;
+
+        // Posting table key columns (except __ydb_parent) mapped to the main
+        // table columns, in the posting key order.
+        repeated TIndexDescription.TKeyMap KeyMap = 4;
+
+        // Column ids of __ydb_parent in the posting table and of the embedding
+        // column and the prefix columns in the main table.
+        optional uint32 ParentColumnId = 5;
+        optional uint32 EmbeddingColumnId = 6;
+        repeated uint32 PrefixColumnIds = 7;
+
+        // Prefix column names in the index key order. Empty for a non-prefixed index.
+        repeated string PrefixColumnNames = 8;
+
+        // Fully qualified paths of the level and prefix tables.
+        optional string LevelTablePath = 9;
+        optional string PrefixTablePath = 10;
+
+        optional Ydb.Table.VectorIndexSettings Settings = 11;
+        optional uint32 OverlapClusters = 12;
+        optional double OverlapRatio = 13;
+        optional string PostingTablePath = 14;
+        repeated string PostingKeyColumns = 15;
     };
 
     // An additional fulltext index table (docs or stats). Posting rows carry
@@ -1607,10 +1656,12 @@ message TEvConditionalEraseRowsRequest {
     repeated TIndexDescription Indexes = 4;
     optional TLimits Limits = 5;
     optional string DatabaseName = 6;
+    repeated TVectorIndexDescription VectorIndexes = 7;
     repeated TFulltextIndexDescription FulltextIndexes = 8;
 
     oneof Condition {
         TExpirationCondition Expiration = 2;
+        TExpirationCondition VectorExpiration = 9;
     }
 }
 

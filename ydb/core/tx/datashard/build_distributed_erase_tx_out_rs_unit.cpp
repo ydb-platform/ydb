@@ -110,10 +110,16 @@ public:
         auto mvccVersion = DataShard.GetMvccVersion(tx);
         NMiniKQL::TEngineHostCounters engineHostCounters;
         TDataShardUserDb userDb(DataShard, txc.DB, op->GetGlobalTxId(), mvccVersion, engineHostCounters, now);
+        const TMaybe<TRowVersion> vectorScanBoundary = request.HasVectorScanBoundary()
+            ? TMaybe<TRowVersion>(TRowVersion::FromProto(request.GetVectorScanBoundary())) : Nothing();
         bool pageFault = false;
 
         TDynBitMap confirmedRows;
         for (ui32 i = 0; i < request.KeyColumnsSize(); ++i) {
+            if (vectorScanBoundary && DataShard.GetSnapshotManager().GetLowWatermark() > *vectorScanBoundary) {
+                // Compaction may have coalesced versions below the watermark.
+                break;
+            }
             TSerializedCellVec keyCells;
             Y_ENSURE(TSerializedCellVec::TryParse(request.GetKeyColumns(i), keyCells));
             Y_ENSURE(keyCells.GetCells().size() == tableInfo.KeyColumnTypes.size());
@@ -158,6 +164,17 @@ public:
                 confirmedRows.Reset(i);
                 break;
             case NTable::EReady::Data:
+                if (vectorScanBoundary) {
+                    const auto latest = txc.DB.SelectRowVersion(tableInfo.LocalTid, key, 0,
+                        userDb.GetReadTxMap(fullTableId), userDb.GetReadTxObserver(fullTableId));
+                    if (latest.Ready == NTable::EReady::Page) {
+                        pageFault = true;
+                        break;
+                    }
+                    if (latest.Ready != NTable::EReady::Data || latest.RowVersion > *vectorScanBoundary) {
+                        break;
+                    }
+                }
                 if (!condition->Check(row) || !CompareCells(indexTypedVals, ExtractIndexCells(row, tags, eraseTx->GetIndexColumnIds()))) {
                     confirmedRows.Reset(i);
                 } else {

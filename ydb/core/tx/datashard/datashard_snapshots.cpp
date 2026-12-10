@@ -654,6 +654,9 @@ bool TSnapshotManager::RemoveExpiredSnapshots(TInstant now, TTransactionContext&
         if (it.second->IsMvccSnapshotRead())
             leastAcquired = Min(leastAcquired, it.second->GetMvccSnapshot());
     }
+    if (Self->InFlightCondErase.VectorScanBoundary) {
+        leastAcquired = Min(leastAcquired, *Self->InFlightCondErase.VectorScanBoundary);
+    }
 
     if (CompleteEdge.Step < ImmediateWriteEdgeReplied.Step) {
         PromoteCompleteEdge(ImmediateWriteEdgeReplied.Step, txc);

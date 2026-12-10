@@ -433,6 +433,7 @@ public:
     bool EnableShred = false;
     bool EnableExternalSourceSchemaInference = false;
     bool EnableMoveColumnTable = false;
+    bool EnableVectorIndexTtl = false;
 
     TShardDeleter ShardDeleter;
 
@@ -833,6 +834,9 @@ public:
 
     // table index
     void PersistTableIndex(NIceDb::TNiceDb& db, const TPathId& pathId);
+    bool HasVectorIndexForTtl(const TPathId& tablePathId) const;
+    void PersistTableTtlForIndexChange(NIceDb::TNiceDb& db, const TPathId& tablePathId);
+    static void RestoreVectorIndexTtl(NKikimrSchemeOp::TTTLSettings& settings);
     void PersistTableIndexAlterData(NIceDb::TNiceDb& db, const TPathId& pathId);
     void PersistTableIndexAlterVersion(NIceDb::TNiceDb& db, const TPathId& pathId, const TTableIndexInfo::TPtr indexInfo);
 

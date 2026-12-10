@@ -2109,6 +2109,52 @@ void TSchemeShard::BumpIncompatibleChanges(NIceDb::TNiceDb& db, ui64 incompatibl
     }
 }
 
+static void ProtectVectorIndexTtl(NKikimrSchemeOp::TTTLSettings& ttl) {
+    auto enabled = std::move(*ttl.MutableEnabled());
+    *ttl.MutableDisabled()->MutableVectorIndexTtl() = std::move(enabled);
+}
+
+void TSchemeShard::RestoreVectorIndexTtl(NKikimrSchemeOp::TTTLSettings& ttl) {
+    if (ttl.HasDisabled() && ttl.GetDisabled().HasVectorIndexTtl()) {
+        auto enabled = std::move(*ttl.MutableDisabled()->MutableVectorIndexTtl());
+        *ttl.MutableEnabled() = std::move(enabled);
+    }
+}
+
+bool TSchemeShard::HasVectorIndexForTtl(const TPathId& tablePathId) const {
+    for (const auto& [_, childId] : PathsById.at(tablePathId)->GetChildren()) {
+        if (PathsById.at(childId)->Dropped()) {
+            continue;
+        }
+        if (const auto* index = Indexes.FindPtr(childId)) {
+            const auto& desc = (*index)->AlterData ? (*index)->AlterData : *index;
+            if (desc->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TSchemeShard::PersistTableTtlForIndexChange(NIceDb::TNiceDb& db, const TPathId& tablePathId) {
+    const auto* table = Tables.FindPtr(tablePathId);
+    if (!table || !(*table)->IsTTLEnabled()) {
+        return;
+    }
+
+    auto ttl = (*table)->TTLSettings();
+    if (HasVectorIndexForTtl(tablePathId)) {
+        ProtectVectorIndexTtl(ttl);
+    }
+    if (IsLocalId(tablePathId)) {
+        db.Table<Schema::Tables>().Key(tablePathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::Tables::TTLSettings>(ttl.SerializeAsString()));
+    } else {
+        db.Table<Schema::MigratedTables>().Key(tablePathId.OwnerId, tablePathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::MigratedTables::TTLSettings>(ttl.SerializeAsString()));
+    }
+}
+
 void TSchemeShard::PersistTableIndex(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(PathsById.contains(pathId));
     TPathElement::TPtr element = PathsById.at(pathId);
@@ -2123,6 +2169,9 @@ void TSchemeShard::PersistTableIndex(NIceDb::TNiceDb& db, const TPathId& pathId)
     Y_ABORT_UNLESS(alterData);
     // Relaxed to <= to allow convergence when multiple operations use CoordinatedSchemaVersion
     Y_ABORT_UNLESS(index->AlterVersion <= alterData->AlterVersion);
+    if (alterData->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+        PersistTableTtlForIndexChange(db, element->ParentPathId);
+    }
 
     db.Table<Schema::TableIndex>().Key(element->PathId.LocalPathId).Update(
                 NIceDb::TUpdate<Schema::TableIndex::AlterVersion>(alterData->AlterVersion),
@@ -2159,6 +2208,9 @@ void TSchemeShard::PersistTableIndexAlterData(NIceDb::TNiceDb& db, const TPathId
 
     TTableIndexInfo::TPtr alterData = index->AlterData;
     Y_ABORT_UNLESS(alterData);
+    if (alterData->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+        PersistTableTtlForIndexChange(db, elem->ParentPathId);
+    }
 
     db.Table<Schema::TableIndexAlterData>().Key(elem->PathId.LocalPathId).Update(
                 NIceDb::TUpdate<Schema::TableIndexAlterData::AlterVersion>(alterData->AlterVersion),
@@ -3406,7 +3458,11 @@ void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId
 
     TString ttlSettings;
     if (tableInfo->HasTTLSettings()) {
-        Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->TTLSettings().SerializeToString(&ttlSettings);
+        auto ttl = tableInfo->TTLSettings();
+        if (ttl.HasEnabled() && HasVectorIndexForTtl(pathId)) {
+            ProtectVectorIndexTtl(ttl);
+        }
+        ttlSettings = ttl.SerializeAsString();
     }
 
     TString detailedMetricsSettings;
@@ -3521,7 +3577,13 @@ void TSchemeShard::PersistTableCreated(NIceDb::TNiceDb& db, const TPathId pathId
 
 void TSchemeShard::PersistAddAlterTable(NIceDb::TNiceDb& db, TPathId pathId, const TTableInfo::TAlterDataPtr alter) {
     TString proto;
-    Y_PROTOBUF_SUPPRESS_NODISCARD alter->TableDescriptionFull->SerializeToString(&proto);
+    if (alter->TableDescriptionFull->GetTTLSettings().HasEnabled() && HasVectorIndexForTtl(pathId)) {
+        auto desc = *alter->TableDescriptionFull;
+        ProtectVectorIndexTtl(*desc.MutableTTLSettings());
+        proto = desc.SerializeAsString();
+    } else {
+        Y_PROTOBUF_SUPPRESS_NODISCARD alter->TableDescriptionFull->SerializeToString(&proto);
+    }
     if (pathId.OwnerId == TabletID()) {
         db.Table<Schema::Tables>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::Tables::AlterTableFull>(proto));
@@ -5150,6 +5212,9 @@ void TSchemeShard::PersistRemoveTableIndex(NIceDb::TNiceDb &db, TPathId pathId)
     }
     db.Table<Schema::MigratedTableIndex>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
     Indexes.erase(pathId);
+    if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+        PersistTableTtlForIndexChange(db, path->ParentPathId);
+    }
     DecrementPathDbRefCount(pathId);
 }
 
@@ -5778,6 +5843,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalDataSourcesOnServerless = appData->FeatureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = appData->FeatureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
@@ -8788,6 +8854,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableExternalDataSourcesOnServerless = featureFlags.GetEnableExternalDataSourcesOnServerless();
     EnableShred = featureFlags.GetEnableDataErasure();
     EnableExternalSourceSchemaInference = featureFlags.GetEnableExternalSourceSchemaInference();
+    EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
 }
 
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {

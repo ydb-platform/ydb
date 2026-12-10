@@ -144,7 +144,9 @@ namespace NTable {
                         case EVersionState::BeginKey:
                             if (!VersionScan) {
                                 Seen++;
-                                op = Scan->Feed(Iter->GetKey().Cells(), Iter->Row());
+                                op = Conf.ReadRowVersion
+                                    ? Scan->FeedWithVersion(Iter->GetKey().Cells(), Iter->Row(), Iter->GetRowVersion())
+                                    : Scan->Feed(Iter->GetKey().Cells(), Iter->Row());
                             } else {
                                 Y_DEBUG_ABORT_UNLESS(!Conf.NoErased, "VersionScan with Conf.NoErased == true is unexpected");
                                 op = VersionScan->BeginKey(Iter->GetKey().Cells());

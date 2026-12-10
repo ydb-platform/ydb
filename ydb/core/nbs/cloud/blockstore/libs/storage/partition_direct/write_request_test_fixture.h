@@ -12,6 +12,7 @@ struct TWriteClientMock: IWriteClient
 {
     THostMask AllCompletedWrites;
     THostMask BelatedConfirmed;
+    THostMask BelatedUncertain;
     THostMask BelatedFullyAnswered;
     std::optional<TWriteRequestResponse> Response;
 

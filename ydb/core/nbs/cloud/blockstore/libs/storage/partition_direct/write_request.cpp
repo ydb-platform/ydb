@@ -146,6 +146,7 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
 
         // The disk did not fail itself, so a direct write may still land.
         if (IsCoordinatorFailedError(pbufferResponse.Error)) {
+            UncertainWrites.Set(host);
             continue;
         }
 
@@ -168,6 +169,7 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
                 FormatError(pbufferResponse.Error).Quote().c_str());
 
             FailedWrites.Set(host);
+            UncertainWrites.Set(host);
         }
     }
 
@@ -326,6 +328,7 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
     }
 
     FailedWrites.Set(host);
+    UncertainWrites.Set(host);
     auto ender = TEndSpanWithError(std::move(span), response.Error);
     MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
     MaybeSendReplacementDirectWrite(response.Error);
@@ -436,17 +439,17 @@ void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
     }
 
     const TFullyAnsweredHosts hosts{
-        .Confirmed = fullyAnsweredNow.LogicalAnd(CompletedWrites),
-        .Failed = fullyAnsweredNow.Exclude(CompletedWrites)};
+        .Confirmed = fullyAnsweredNow.Exclude(UncertainWrites),
+        .Uncertain = fullyAnsweredNow.LogicalAnd(UncertainWrites)};
 
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s NotifyBelated %s confirmed:%s failed:%s",
+        "%s NotifyBelated %s confirmed:%s uncertain:%s",
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str(),
         hosts.Confirmed.Print().c_str(),
-        hosts.Failed.Print().c_str());
+        hosts.Uncertain.Print().c_str());
 
     Bundle->NotifyBelated(hosts);
 }
@@ -587,6 +590,7 @@ TString TWriteRequestExecutor::ExtendedDebugState() const
            << RequestedIndirectWrites.Print();
     result << " c:" << CompletedWrites.Print();
     result << " f:" << FailedWrites.Print();
+    result << " u:" << UncertainWrites.Print();
     return result;
 }
 

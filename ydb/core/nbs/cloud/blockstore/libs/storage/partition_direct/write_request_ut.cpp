@@ -792,8 +792,13 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
 
                 UNIT_ASSERT(fixture.WriteClient->BelatedFullyAnswered.Get(
                     duplicatedHost));
-                UNIT_ASSERT(
+                // One failed write makes the host uncertain.
+                UNIT_ASSERT_VALUES_EQUAL(
+                    lateSuccess,
                     fixture.WriteClient->BelatedConfirmed.Get(duplicatedHost));
+                UNIT_ASSERT_VALUES_EQUAL(
+                    !lateSuccess,
+                    fixture.WriteClient->BelatedUncertain.Get(duplicatedHost));
                 UNIT_ASSERT_EQUAL(
                     MakeAllHostsMask(),
                     response.FullyAnsweredWrites.Union(

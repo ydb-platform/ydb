@@ -468,7 +468,7 @@ void TBlocksDirtyMap::OnBelatedWrite(
     TFullyAnsweredHosts hosts)
 {
     if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.MarkFullyAnswered(hosts.Confirmed.Union(hosts.Failed));
+        item->Value.MarkFullyAnswered(hosts.Confirmed.Union(hosts.Uncertain));
         return;
     }
 

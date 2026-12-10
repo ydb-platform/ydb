@@ -101,13 +101,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
 
-        // The record is not tracked. H0 holds a copy, every write to H1
-        // failed.
+        // The record is not tracked. Every write to H0 succeeded, a write to
+        // H1 failed.
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
             TFullyAnsweredHosts{
                 .Confirmed = THostMask::MakeOne(THostIndex{0}),
-                .Failed = THostMask::MakeOne(THostIndex{1})});
+                .Uncertain = THostMask::MakeOne(THostIndex{1})});
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0:1:5;",
@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
-        dirtyMap->OnBelatedWrite(key, {.Failed = pending});
+        dirtyMap->OnBelatedWrite(key, {.Uncertain = pending});
         auto eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);

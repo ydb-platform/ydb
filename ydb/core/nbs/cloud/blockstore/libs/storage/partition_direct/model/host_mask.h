@@ -79,10 +79,10 @@ private:
 // Hosts whose last write request has just answered.
 struct TFullyAnsweredHosts
 {
-    // At least one write to the host succeeded, so the copy is there.
+    // Every write to the host succeeded: the copy is there, nothing is late.
     THostMask Confirmed;
-    // Every write to the host failed. That does not prove the copy is absent.
-    THostMask Failed;
+    // At least one write to the host got an error: a copy may land later.
+    THostMask Uncertain;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

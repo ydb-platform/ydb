@@ -22,8 +22,9 @@ void TWriteClientMock::OnBelatedWriteBlocksResponse(
     Y_UNUSED(bundle);
     AllCompletedWrites = AllCompletedWrites.Union(hosts.Confirmed);
     BelatedConfirmed = BelatedConfirmed.Union(hosts.Confirmed);
+    BelatedUncertain = BelatedUncertain.Union(hosts.Uncertain);
     BelatedFullyAnswered =
-        BelatedFullyAnswered.Union(hosts.Confirmed).Union(hosts.Failed);
+        BelatedFullyAnswered.Union(hosts.Confirmed).Union(hosts.Uncertain);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -92,6 +92,8 @@ private:
     THostMask AnsweredDirectWrites;
     THostMask CompletedWrites;
     THostMask FailedWrites;
+    // Hosts with at least one error answer.
+    THostMask UncertainWrites;
     bool IsReplied = false;
 };
 

@@ -714,13 +714,15 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         });
         TActorId legacyBorderUpload;
         TActorId staleBorderUpload;
+        THashSet<TActorId> legacyReplayUploaders;
+        size_t legacyReplayBatches = 0;
         TString staleKey;
         ui64 staleParent = 0;
         bool legacyAckSeen = false;
         bool legacyRetryRequested = false;
         bool staleUploadRejected = false;
         auto uploadReplies = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto& ev) {
-            const auto& record = ev->Get()->Record;
+            auto& record = ev->Get()->Record;
             if (legacyBorderUpload && ev->GetRecipientRewrite() == legacyBorderUpload) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
                 UNIT_ASSERT(!record.GetFencedRowsApplied());
@@ -729,6 +731,12 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), ui32(NKikimrTxDataShard::TError::BAD_ARGUMENT));
                 UNIT_ASSERT_VALUES_EQUAL(record.GetErrorDescription(), "Stale index build upload");
                 staleUploadRejected = true;
+            } else if (legacyReplayUploaders.erase(ev->GetRecipientRewrite())) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
+                UNIT_ASSERT(!record.GetFencedRowsApplied());
+                // Allow the test's replacement uploader to continue after its legacy write.
+                record.SetFencedRowsApplied(true);
+                ++legacyReplayBatches;
             }
         });
         auto legacyUploadReply = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& ev) {
@@ -779,6 +787,12 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                         staleBorderUpload = ev->Sender;
                     }
                     return;
+                }
+                if (restarted) {
+                    // A legacy SchemeShard replays the borders without advancing the fence.
+                    legacyReplayUploaders.insert(ev->Sender);
+                    record.MutableRows()->Swap(record.MutableFencedRows()->MutableRows());
+                    record.ClearFencedRows();
                 }
             }
             const bool foreignLayout = withForeign && !finalPosting;
@@ -838,6 +852,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         env.TestWaitNotification(runtime, buildId, schemeShard);
 
         if constexpr (Prefixed) {
+            UNIT_ASSERT_GT(legacyReplayBatches, 0);
             const auto html = TestGetBuildIndexHtml(runtime, schemeShard, buildId);
             UNIT_ASSERT_STRING_CONTAINS(html, "Billed: " + expectedBilled.ShortDebugString());
 

@@ -634,8 +634,7 @@ namespace NKikimr {
                     } else if (peer.Myself) {
                         if (GuidRecovOutcome && GuidRecovOutcome->Decision != EDecision::Inconsistency) {
                             guids->Set(peer.OrderNumber, GuidRecovOutcome->Guid);
-                        } else if (LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Final ||
-                                LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Lost) {
+                        } else if (LocalSyncerState.HasFinalGuid()) {
                             guids->Set(peer.OrderNumber, LocalSyncerState.Guid);
                         }
                     }

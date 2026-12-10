@@ -218,7 +218,8 @@ namespace NKikimr::NBsController {
                 return std::get<1>(*it->second.begin());
             }
 
-            bool AllocatePersistentBuffer(std::vector<TDDiskId>& group, const THashSet<TDDiskId>& ddisks, const std::vector<TNodeId>& preferredNodes) {
+            bool AllocatePersistentBuffer(std::vector<TDDiskId>& group, const THashSet<TDDiskId>& ddisks,
+                    const std::vector<TNodeId>& preferredNodes, THashSet<TDDiskId>& chargedBuffers) {
                 std::optional<TCommonId> commonId;
                 THashSet<TDistinctId> distinctIds;
                 ParseGroup(group, commonId, distinctIds);
@@ -235,6 +236,8 @@ namespace NKikimr::NBsController {
                         // Prefer a slot that is not used for data by this group. In
                         // BALANCED mode, spread new PBs across physical disks in
                         // this request, then use the existing per-slot reference order.
+                        const bool spreadAcrossPDisks = SpreadPersistentBuffersAcrossPDisks
+                            && NodeClaims.at(nodeId).PDisks.size() > 1;
                         auto candidatePbIt = it->second.end();
                         ui32 bestClaims = Max<ui32>();
                         for (auto pbIt = it->second.begin(); pbIt != it->second.end(); ++pbIt) {
@@ -243,7 +246,7 @@ namespace NKikimr::NBsController {
                                 continue;
                             }
                             ui32 claims = 0;
-                            if (SpreadPersistentBuffersAcrossPDisks) {
+                            if (spreadAcrossPDisks) {
                                 const auto claim = PersistentBufferPDiskClaims.find(candidate.ComprisingPDiskId());
                                 if (claim != PersistentBufferPDiskClaims.end()) {
                                     claims = claim->second;
@@ -265,8 +268,9 @@ namespace NKikimr::NBsController {
                         auto ddiskId = ddId;
                         cnt++;
                         it->second.insert(std::move(nh));
-                        if (SpreadPersistentBuffersAcrossPDisks) {
+                        if (spreadAcrossPDisks) {
                             ++PersistentBufferPDiskClaims[ddiskId.ComprisingPDiskId()];
+                            chargedBuffers.insert(ddiskId);
                         }
                         return std::make_optional(ddiskId);
                     }
@@ -293,7 +297,14 @@ namespace NKikimr::NBsController {
                 return false;
             }
 
-            void ReleasePersistentBuffer(TDDiskId /*persistentBufferDDiskId*/) {
+            void ReleasePersistentBuffer(TDDiskId ddiskId, THashSet<TDDiskId>& chargedBuffers) {
+                if (chargedBuffers.erase(ddiskId)) {
+                    const auto it = PersistentBufferPDiskClaims.find(ddiskId.ComprisingPDiskId());
+                    Y_ABORT_UNLESS(it != PersistentBufferPDiskClaims.end() && it->second);
+                    if (--it->second == 0) {
+                        PersistentBufferPDiskClaims.erase(it);
+                    }
+                }
             }
 
         private:
@@ -473,6 +484,9 @@ namespace NKikimr::NBsController {
                         persistentBufferDDiskId->begin(),
                         persistentBufferDDiskId->end()
                     };
+                    // The same slot may back a PB in several groups. Only release
+                    // a placement charge made by this operation for this group.
+                    THashSet<TDDiskId> chargedBuffers;
 
                     auto defineDirectBlockGroupDisk = [&](int index, ui32 numChunks) {
                         // create required empty items
@@ -546,7 +560,7 @@ namespace NKikimr::NBsController {
                                     ddisks.insert(rec.GetDDiskId());
                                 }
                             }
-                            if (!getPersistentBufferPool().AllocatePersistentBuffer(persistentBufferIds, ddisks, {})) {
+                            if (!getPersistentBufferPool().AllocatePersistentBuffer(persistentBufferIds, ddisks, {}, chargedBuffers)) {
                                 ythrow yexception() << "failed to allocate persistent buffer";
                             }
                             persistentBufferIds.back().Serialize(persistentBufferDDiskId->Add());
@@ -555,7 +569,7 @@ namespace NKikimr::NBsController {
                             changes = true;
                         }
                         while (numPersistentBuffers < persistentBufferDDiskId->size()) { // delete excessive ones
-                            getPersistentBufferPool().ReleasePersistentBuffer(persistentBufferIds.back());
+                            getPersistentBufferPool().ReleasePersistentBuffer(persistentBufferIds.back(), chargedBuffers);
                             Y_ABORT_UNLESS(persistentBufferIds.back() == *persistentBufferDDiskId->rbegin());
                             auto& [chunks, refs] = vslotUpdates[persistentBufferIds.back().GetKey()];
                             --refs;
@@ -585,14 +599,15 @@ namespace NKikimr::NBsController {
                             ythrow yexception() << "PersistentBufferIndex is out of bounds";
                         }
                         std::swap(persistentBufferIds[index], persistentBufferIds.back());
-                        getPersistentBufferPool().ReleasePersistentBuffer(persistentBufferIds.back());
+                        getPersistentBufferPool().ReleasePersistentBuffer(persistentBufferIds.back(), chargedBuffers);
                         {
                             auto& [chunks, refs] = vslotUpdates[persistentBufferIds.back().GetKey()];
                             --refs;
                         }
                         persistentBufferIds.pop_back();
                         auto nodes = cmd.GetPreferredNodeIds();
-                        if (!getPersistentBufferPool().AllocatePersistentBuffer(persistentBufferIds, {}, {nodes.begin(), nodes.end()})) {
+                        if (!getPersistentBufferPool().AllocatePersistentBuffer(persistentBufferIds, {},
+                                {nodes.begin(), nodes.end()}, chargedBuffers)) {
                             ythrow yexception() << "failed to reallocate persistent buffer";
                         }
                         {
@@ -611,7 +626,7 @@ namespace NKikimr::NBsController {
                         if (it == persistentBufferIds.end()) {
                             ythrow TDDiskNotFoundException() << "PersistentBuffer not found";
                         }
-                        getPersistentBufferPool().ReleasePersistentBuffer(*it);
+                        getPersistentBufferPool().ReleasePersistentBuffer(*it, chargedBuffers);
                         {
                             auto& [chunks, refs] = vslotUpdates[it->GetKey()];
                             --refs;

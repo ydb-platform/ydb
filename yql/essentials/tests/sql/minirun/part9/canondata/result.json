@@ -1523,6 +1523,20 @@
             "uri": "https://{canondata_backend}/1773845/ae471a093458a945d95d0e4ade159a5e63f4725b/resource.tar.gz#test.test_window-range_pg_win_range_pgtimestamptz_case2--Results_/results.txt"
         }
     ],
+    "test.test[window-session_full_matching_order--Debug]": [
+        {
+            "checksum": "db2456b3134d9eb4d5d0c9c2c68eb09a",
+            "size": 2126,
+            "uri": "https://{canondata_backend}/1817427/dbb6db18be1dffa35b3da18debfecf78b2cc3f0d/resource.tar.gz#test.test_window-session_full_matching_order--Debug_/opt.yql"
+        }
+    ],
+    "test.test[window-session_full_matching_order--Results]": [
+        {
+            "checksum": "ea76c1fb6b439b3a893092bd86ea15df",
+            "size": 2907,
+            "uri": "https://{canondata_backend}/1817427/dbb6db18be1dffa35b3da18debfecf78b2cc3f0d/resource.tar.gz#test.test_window-session_full_matching_order--Results_/results.txt"
+        }
+    ],
     "test.test[window-win_group_peephole-default.txt-Debug]": [
         {
             "checksum": "ad11e3505e59495770280b59af1dd06f",

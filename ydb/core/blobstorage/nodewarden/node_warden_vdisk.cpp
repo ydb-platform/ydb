@@ -199,7 +199,7 @@ namespace NKikimr::NStorage {
 
             // create fake group info
             groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(std::move(topology), std::move(dyn),
-                vdisk.Config.GetStoragePoolName(), Nothing(), deviceType);
+                vdisk.Config.GetStoragePoolName(), Nothing(), deviceType, vdisk.Config.GetGroupSizeInUnits());
         }
 
         const auto kind = vdisk.Config.HasVDiskKind() ? vdisk.Config.GetVDiskKind() : NKikimrBlobStorage::TVDiskKind::Default;
@@ -600,6 +600,7 @@ namespace NKikimr::NStorage {
         // 5. Making VDisk a donor one.
         // 6. Updating VDisk generation when modifying group.
         // 7. Putting VDisk into or out of read-only
+        // 8. Refreshing the VDisk settings, including the group size for donors.
         //
         // The main idea of this command is when VDisk is created, it does not change its configuration. It may be
         // wiped out several times, it may become a donor or read-only and then it may be destroyed. That is a possible life cycle
@@ -678,6 +679,15 @@ namespace NKikimr::NStorage {
         } else if (record.RuntimeData->DonorMode < record.Config.HasDonorMode() || record.RuntimeData->ReadOnly != record.Config.GetReadOnly()) {
             PoisonLocalVDisk(record);
             StartLocalVDiskActor(record);
+        } else if (record.RuntimeData->DonorMode && vdisk.HasGroupSizeInUnits()) {
+            auto& runtime = *record.RuntimeData;
+            if (runtime.GroupInfo->GroupSizeInUnits != vdisk.GetGroupSizeInUnits()) {
+                const TVDiskID donorId = record.GetVDiskId();
+                auto info = MakeIntrusive<TBlobStorageGroupInfo>(runtime.GroupInfo, donorId, TActorId());
+                info->GroupSizeInUnits = vdisk.GetGroupSizeInUnits();
+                runtime.GroupInfo = std::move(info);
+                Send(runtime.ServiceId, new TEvVGenerationChange(donorId, runtime.GroupInfo));
+            }
         }
     }
 

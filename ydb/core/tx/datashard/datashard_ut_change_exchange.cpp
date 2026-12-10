@@ -6189,7 +6189,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         {
             const auto shard = GetTableShards(GetServer(), Edge, "/Root/Table").at(0);
             // Use the edge actor as the change server so tests can observe body requests.
-            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}, {}));
+            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}));
 
             ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
                 if (ev->Recipient != Sender) {

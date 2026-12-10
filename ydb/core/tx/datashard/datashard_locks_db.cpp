@@ -180,7 +180,7 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto& pending = Self->PendingAncestorGc;
         auto it = Resume ? pending.find(Resume->first) : pending.begin();
-        AFL_ENSURE(it != pending.end());
+        YDB_LOG_ENSURE(it != pending.end());
         TCursor cursor = Resume ? Resume->second : TCursor{};
         size_t remaining = TDataShardLocksDb::AncestorGcScanBudget;
         for (; it != pending.end() && remaining && txc.DB.GetCommitRedoBytes() < MaxAncestorGcRedoBytes; ++it) {
@@ -201,7 +201,7 @@ public:
 
     void Complete(const TActorContext&) override {
         for (const auto& task : Finished) {
-            AFL_ENSURE(Self->PendingAncestorGc.erase(task));
+            YDB_LOG_ENSURE(Self->PendingAncestorGc.erase(task));
         }
         if (!Self->PendingAncestorGc.empty()) {
             Self->EnqueueLowPriority(new TTxAncestorGc(Self, std::move(Next)));

@@ -172,7 +172,7 @@ TString RenderPage() {
 @media(max-width:650px){.imm{padding:0 10px}.imm-controls{gap:10px}.imm [data-control=field]{min-width:0;width:100%}.imm-stats{gap:8px}}
 .imm-query{border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-top:8px}.imm-query-heading,.imm-query-actions,.imm-condition{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}.imm-query input,.imm-query textarea{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px}.imm-query textarea{display:block;width:100%;box-sizing:border-box;font-family:monospace}.imm-query code{display:block;overflow-wrap:anywhere;color:#246da2}.imm-query select{appearance:none;-webkit-appearance:none;background-image:none}.imm-query button[aria-pressed=true]{background:#e4eef9}.imm-condition input{max-width:100%;box-sizing:border-box}
 
-.imm-query{background:#f1f2f4;padding:6px 8px}.imm-query-heading{margin:0 0 4px}.imm-query-heading strong{margin-right:auto}.imm-query-letter{color:#527aff}.imm [data-control=builder]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:3px;padding:3px;background:white;border:1px solid #bfc4cc;border-radius:7px}.imm [data-control=conditions]{display:contents}.imm-metric-chip,.imm-condition{display:inline-flex;align-items:center;gap:3px;background:#eee;border-radius:4px;padding:0 5px;margin:0;max-width:100%}.imm-metric-chip select{min-width:0;max-width:100%}.imm-metric-chip>span,.imm-condition input[data-part=label]{color:#8850c5}.imm-query .imm-condition input,.imm-query .imm-condition select,.imm-query .imm-condition button,.imm-query .imm-metric-chip select{border:0;background:transparent;padding:2px 1px;font-size:13px}.imm-condition input{width:110px;min-width:0}.imm-condition input[data-part=value]{width:130px}.imm-condition select{width:45px}.imm-condition:focus-within{outline:2px solid #527aff}.imm-query .imm-condition input:focus,.imm-query .imm-condition select:focus{outline:0;background:white}.imm-query .imm-condition button{color:#7c8188;font-size:17px}.imm-query-help{margin:0!important;font-size:12px;color:#707985}.imm [data-control=query-preview][hidden]{display:none}.imm-code-editor{position:relative;background:white;border:1px solid #bfc4cc;border-radius:5px;overflow:hidden}.imm-code-editor pre,.imm-code-editor textarea{margin:0!important;padding:4px 8px 4px 30px!important;font:13px/20px monospace!important;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box;border:0!important;min-height:28px;width:100%}.imm-code-editor textarea{position:absolute;inset:0;height:100%;resize:none;background:transparent;color:transparent;caret-color:#30343b;overflow:auto}.imm-code-editor pre{pointer-events:none}.imm-line-number{position:absolute;left:10px;top:4px;font:13px/20px monospace;color:#707985}.imm-token-string{color:#2578ed}.imm-token-label{color:#8850c5}.imm-token-op{color:#707985}
+.imm-query{background:#f1f2f4;padding:6px 8px}.imm-query-heading{margin:0 0 4px}.imm-query-heading strong{margin-right:auto}.imm-query-letter{color:#527aff}.imm [data-control=builder]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:3px;padding:3px;background:white;border:1px solid #bfc4cc;border-radius:7px}.imm [data-control=conditions]{display:contents}.imm-metric-chip,.imm-condition{display:inline-flex;align-items:center;gap:3px;background:#eee;border-radius:4px;padding:0 5px;margin:0;max-width:100%}.imm-metric-chip input{min-width:0;max-width:100%}.imm-metric-chip>span,.imm-condition input[data-part=label]{color:#8850c5}.imm-query .imm-condition input,.imm-query .imm-condition select,.imm-query .imm-condition button,.imm-query .imm-metric-chip input{border:0;background:transparent;padding:2px 1px;font-size:13px}.imm-condition input{width:110px;min-width:0}.imm-condition input[data-part=value]{width:130px}.imm-condition select{width:45px}.imm-condition:focus-within,.imm-metric-chip:focus-within{outline:2px solid #527aff}.imm-query .imm-condition input:focus,.imm-query .imm-condition select:focus{outline:0;background:white}.imm-query .imm-condition button{color:#7c8188;font-size:17px}.imm-query-help{margin:0!important;font-size:12px;color:#707985}.imm [data-control=query-preview][hidden]{display:none}.imm-code-editor{position:relative;background:white;border:1px solid #bfc4cc;border-radius:5px;overflow:hidden}.imm-code-editor pre,.imm-code-editor textarea{margin:0!important;padding:4px 8px 4px 30px!important;font:13px/20px monospace!important;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box;border:0!important;min-height:28px;width:100%}.imm-code-editor textarea{position:absolute;inset:0;height:100%;resize:none;background:transparent;color:transparent;caret-color:#30343b;overflow:auto}.imm-code-editor pre{pointer-events:none}.imm-line-number{position:absolute;left:10px;top:4px;font:13px/20px monospace;color:#707985}.imm-token-string{color:#2578ed}.imm-token-label{color:#8850c5}.imm-token-op{color:#707985}
 .imm details.imm-editor{margin:8px 0}.imm-editor>summary{font-size:12px;color:#707985;display:list-item}.imm-editor>summary span{margin-left:12px}.imm-query-actions{margin-bottom:0}.imm-query-actions .imm-query-help{margin-left:auto!important}.imm button[aria-pressed=true]{background:#e4eef9}.imm #imm-stats{font-size:12px;color:#707985}.imm [data-control=builder] .imm-condition input{line-height:18px}.imm-suggestions{position:fixed;z-index:1000;overflow:auto;padding:4px;background:white;border:1px solid #cbd2dc;border-radius:5px;box-shadow:0 4px 16px #0002;box-sizing:border-box}.imm-suggestions button{display:block;width:100%;text-align:left;border:0;border-radius:3px;padding:4px 8px;overflow-wrap:anywhere}.imm-suggestions button[aria-selected=true]{background:#e4eef9}.imm-suggestions>div{padding:4px 8px}
 
 .imm #imm-charts{display:grid;gap:8px}.imm #imm-charts>.imm-chart{min-width:0}.imm-chart-title{font-weight:bold;margin:0 0 4px}.imm #imm-charts.imm-separated{grid-template-columns:repeat(var(--columns,2),minmax(0,1fr))}@media(max-width:800px){.imm #imm-charts.imm-separated{grid-template-columns:1fr}}
@@ -182,7 +182,7 @@ TString RenderPage() {
 <header><nav><a href='metrics?page=overview'>Overview</a></nav><span id='imm-status' class='imm-muted' role='status'>Loading metrics...</span></header>
 <details class='imm-editor' open><summary>Query editor <span class='imm-muted'>Ctrl/Cmd + Enter to apply</span></summary><div id='imm-editors'></div><div class='imm-query-actions'><button id='imm-apply' type='button'>Apply queries</button><button id='imm-add-query' type='button'>Add query</button></div></details><template id='imm-editor-template'><section class='imm-query'>
 <div class='imm-query-heading'><strong>Query <span class='imm-query-letter'></span></strong><button type='button' data-control='remove-query'>Remove query</button><button data-control='mode-builder' type='button' aria-pressed='true'>Builder</button><button data-control='mode-text' type='button' aria-pressed='false'>Text query</button></div>
-<div data-control='builder'><label class='imm-metric-chip'><span>metric</span> = <select data-control='field' aria-label='Metric field'></select></label><div data-control='conditions'></div><datalist data-control='label-names'></datalist><button data-control='add' type='button'>Add label filter</button></div>
+<div data-control='builder'><label class='imm-metric-chip'><span>metric</span> = <input data-control='field' aria-label='Metric field' placeholder='Metric name' spellcheck='false'></label><div data-control='conditions'></div><button data-control='add' type='button'>Add label filter</button></div>
 <div data-control='text-editor' hidden><div class='imm-code-editor'><span class='imm-line-number' aria-hidden='true'>1</span><pre data-control='highlight' aria-hidden='true'></pre><textarea data-control='expression' aria-label='Selector expression' maxlength='2048' rows='1' spellcheck='false'></textarea></div></div>
 
 <code data-control='query-preview' hidden></code><div class='imm-query-actions'><button data-control='clear-query' type='button'>Clear label filters</button><details class='imm-query-help'><summary>Query syntax</summary><p class='imm-muted'>All filters are combined with AND. Glob: * any text, ? one character, | alternatives. Negative filters also match missing labels.</p></details><span data-control='query-error' class='imm-error' role='alert'></span></div>
@@ -227,7 +227,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const $=id=>document.getElementById('imm-'+id);
  $('root').closest('.container')?.classList.add('imm-page');
  const params=new URLSearchParams(location.search);
- let field=params.get('metric')||'harmonizer.budget', lines=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
+ let field=params.get('metric')||'harmonizer.budget', lines=[], metricNames=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
  const text=(tag,value,cls)=>{const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;};
  const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
  const visible=()=>series.map(s=>({...s,...lineSettings.get(s.key)})).map(s=>({...s,display:formatSeriesName(s,s.format??settingsFor(s.queryId).format)})).filter(s=>(s.display+' '+s.metric+' '+s.name+' '+s.labels).toLowerCase().includes($('filter').value.toLowerCase()));
@@ -239,13 +239,28 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const settingsTarget=()=>$('settings-target').value==='all'?null:Number($('settings-target').value);
  let editors=[],appliedQueries=[],nextQueryId=0;
  const pageControl=$;
+ function metricSuggestions(value){
+  const needle=value.trim().toLowerCase();
+  if(!needle)return metricNames.slice(0,5);
+  const exact=[],prefix=[],segment=[],substring=[];
+  for(const name of metricNames){
+   const key=name.toLowerCase();
+   if(key===needle)exact.push(name);
+   else if(key.startsWith(needle))prefix.push(name);
+   else if(key.includes(needle)){
+    const atBoundary=['.','/','_','-'].some(separator=>key.includes(separator+needle));
+    (atBoundary?segment:substring).push(name);
+   }
+  }
+  return [...exact,...prefix,...segment,...substring].slice(0,5);
+ }
  function createEditor(initial){
   const id=++nextQueryId,card=pageControl('editor-template').content.firstElementChild.cloneNode(true);
   for(const control of card.querySelectorAll('[data-control]'))control.id='imm-q'+id+'-'+control.dataset.control;
   const global$=pageControl;
   const $=name=>card.querySelector('[data-control="'+name+'"]')||(name==='root'?card:global$(name));
   $('editors').append(card);
-  let textMode=false,field=initial.metric;
+  let textMode=false;
   card.querySelector('.imm-query-letter').textContent=String.fromCharCode(64+id);
 
  function draftQuery(){return {metric:$('field').value,filters:[...$('conditions').children].map(row=>({label:row.querySelector('[data-part=label]').value,op:row.querySelector('[data-part=op]').value,value:row.querySelector('[data-part=value]').value}))};}
@@ -261,14 +276,23 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  function highlightSuggestion(){for(const [index,option] of [...suggestionPopup.querySelectorAll('[role=option]')].entries())option.setAttribute('aria-selected',String(index===suggestionIndex));const option=suggestionPopup.querySelector('[aria-selected=true]');if(option){suggestionInput.setAttribute('aria-activedescendant',option.id);option.scrollIntoView({block:'nearest'});}}
  function showSuggestions(input){
   if(suggestionInput&&suggestionInput!==input)closeSuggestions();suggestionInput=input;
-  const source=input.dataset.part==='label'?[...$('label-names').options].map(o=>o.value):labelSuggestions(input.closest('.imm-condition').querySelector('[data-part=label]').value);
-  const needle=input.value.toLocaleLowerCase();suggestionOptions=source.filter(value=>value.toLocaleLowerCase().includes(needle)).slice(0,50);suggestionIndex=-1;suggestionPopup.replaceChildren();
+  let options;
+  if(input===$('field')){
+   options=metricSuggestions(input.value);
+  }else{
+   const isLabel=input.dataset.part==='label';
+   const source=labelSuggestions(isLabel?null:input.closest('.imm-condition').querySelector('[data-part=label]').value);
+   const needle=input.value.toLowerCase();
+   options=source.filter(value=>value.toLowerCase().includes(needle)).slice(0,50);
+  }
+  if(!suggestionPopup.hidden&&options.length===suggestionOptions.length&&options.every((value,i)=>value===suggestionOptions[i]))return;
+  suggestionOptions=options;suggestionIndex=-1;suggestionPopup.replaceChildren();
   for(const [index,value] of suggestionOptions.entries()){const option=text('button',value);option.type='button';option.tabIndex=-1;option.id='imm-suggestion-'+id+'-'+index;option.setAttribute('role','option');option.setAttribute('aria-selected','false');option.addEventListener('pointerdown',e=>e.preventDefault());option.addEventListener('click',()=>selectSuggestion(index));suggestionPopup.append(option);}
   if(!suggestionOptions.length)suggestionPopup.append(text('div','No suggestions','imm-muted'));
   const rect=input.getBoundingClientRect(),width=Math.min(320,innerWidth-16);suggestionPopup.style.width=width+'px';suggestionPopup.style.left=Math.max(8,Math.min(rect.left,innerWidth-width-8))+'px';suggestionPopup.style.top=(rect.bottom+4)+'px';suggestionPopup.style.maxHeight=Math.max(60,Math.min(220,innerHeight-rect.bottom-12))+'px';suggestionPopup.hidden=false;input.setAttribute('aria-expanded','true');input.removeAttribute('aria-activedescendant');
  }
  function attachSuggestions(input){
-  input.removeAttribute('list');input.autocomplete='off';input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-controls',suggestionPopup.id);input.setAttribute('aria-expanded','false');
+  input.autocomplete='off';input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-controls',suggestionPopup.id);input.setAttribute('aria-expanded','false');
   input.addEventListener('focus',()=>showSuggestions(input));input.addEventListener('input',()=>showSuggestions(input));input.addEventListener('blur',closeSuggestions);
   input.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();closeSuggestions();}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(suggestionPopup.hidden)showSuggestions(input);if(suggestionOptions.length){suggestionIndex=suggestionIndex<0?(e.key==='ArrowDown'?0:suggestionOptions.length-1):(suggestionIndex+(e.key==='ArrowDown'?1:-1)+suggestionOptions.length)%suggestionOptions.length;highlightSuggestion();}}else if(e.key==='Enter'&&!e.ctrlKey&&!e.metaKey&&!suggestionPopup.hidden&&suggestionIndex>=0){e.preventDefault();selectSuggestion(suggestionIndex);}});
  }
@@ -276,44 +300,38 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const queryMeasure=document.createElement('canvas').getContext('2d');
  function fitDraft(){
   const fit=(control,value,extra,limit)=>{if(queryMeasure)queryMeasure.font=getComputedStyle(control).font;const width=queryMeasure?queryMeasure.measureText(value).width:value.length*7;control.style.width=Math.min(limit,Math.ceil(width)+extra)+'px';};
-  fit($('field'),$('field').value,8,420);
+  fit($('field'),$('field').value||$('field').placeholder,8,420);
   for(const row of $('conditions').children){for(const input of row.querySelectorAll('input'))fit(input,input.value||input.placeholder,6,180);const op=row.querySelector('select');fit(op,op.value,6,50);}
  }
  function updateDraft(){fitDraft();if(!textMode)$('expression').value=formatQuery(draftQuery());$('query-preview').textContent=$('expression').value;highlightQuery();}
- function labelSuggestions(label){return [...new Set(lines.flatMap(l=>l.fields.filter(f=>f.name===$('field').value).flatMap(f=>[...common,...l.labels,...f.labels].filter(v=>v.name===label).map(v=>v.value))))].sort();}
+ function labelSuggestions(label){return [...new Set(lines.flatMap(l=>l.fields.filter(f=>f.name===$('field').value).flatMap(f=>[...common,...l.labels,...f.labels].filter(v=>label===null||v.name===label).map(v=>label===null?v.name:v.value))))].sort();}
  function addCondition(filter={label:'',op:'==',value:''}){
   if($('conditions').children.length>=12){$('query-error').textContent='At most 12 label filters are allowed.';return;}
   const row=document.createElement('div');row.className='imm-condition';
-  const label=document.createElement('input');label.dataset.part='label';label.setAttribute('aria-label','Label name');label.placeholder='Label';label.maxLength=128;label.value=filter.label;label.setAttribute('list','imm-label-names');
+  const label=document.createElement('input');label.dataset.part='label';label.setAttribute('aria-label','Label name');label.placeholder='Label';label.maxLength=128;label.value=filter.label;
   const op=document.createElement('select');op.dataset.part='op';op.setAttribute('aria-label','Match operator');for(const [value,title] of [['==','Equals'],['!==','Does not equal'],['=','Matches glob'],['!=','Does not match glob']]){const option=text('option',value);option.title=title;option.value=value;op.append(option);}op.value=filter.op;
   const value=document.createElement('input');value.dataset.part='value';value.setAttribute('aria-label','Label value');value.placeholder='Value';value.maxLength=256;value.value=filter.value;
   const remove=text('button','\u00d7');remove.type='button';remove.setAttribute('aria-label','Remove label filter');remove.addEventListener('click',()=>{row.remove();updateDraft();});
   row.append(label,op,value,remove);$('conditions').append(row);
   label.addEventListener('input',updateDraft);op.addEventListener('change',updateDraft);value.addEventListener('input',updateDraft);updateDraft();attachSuggestions(label);attachSuggestions(value);if(!filter.label)label.focus();
  }
- function refreshSuggestions(){const names=[...new Set(lines.flatMap(l=>l.fields.filter(f=>f.name===$('field').value).flatMap(f=>[...common,...l.labels,...f.labels].map(v=>v.name))))].sort();$('label-names').replaceChildren();for(const name of names){const option=text('option',name);option.value=name;$('label-names').append(option);}}
- function loadDraft(query){closeSuggestions();if(![...$('field').options].some(o=>o.value===query.metric)){const option=text('option',query.metric);option.value=query.metric;$('field').append(option);}$('field').value=query.metric;$('conditions').replaceChildren();for(const f of query.filters)addCondition(f);$('expression').value=formatQuery(query);$('query-preview').textContent=$('expression').value;highlightQuery();refreshSuggestions();fitDraft();}
+ function loadDraft(query){closeSuggestions();$('field').value=query.metric;$('conditions').replaceChildren();for(const f of query.filters)addCondition(f);$('expression').value=formatQuery(query);$('query-preview').textContent=$('expression').value;highlightQuery();fitDraft();}
  function changeMode(next){closeSuggestions();try{if(!next)loadDraft(parseQuery($('expression').value));else updateDraft();textMode=next;$('builder').hidden=next;$('text-editor').hidden=!next;$('mode-builder').setAttribute('aria-pressed',String(!next));$('mode-text').setAttribute('aria-pressed',String(next));$('query-error').textContent='';}catch(e){$('query-error').textContent=e.message;}}
  function read(){if(!textMode)updateDraft();try{const query=parseQuery($('expression').value);$('query-error').textContent='';return query;}catch(e){$('query-error').textContent=e.message;throw e;}}
- function metadata(){
-  const fields=[...new Set(lines.flatMap(l=>l.fields.map(f=>f.name)))].sort(),draftMetric=$('field').value||field;
-  if(!fields.includes(draftMetric))fields.push(draftMetric);
-  const signature=JSON.stringify(fields);
-  if($('field').dataset.signature!==signature){$('field').replaceChildren();for(const f of fields){const o=text('option',f);o.value=f;$('field').append(o);}$('field').dataset.signature=signature;}
-  $('field').value=draftMetric;refreshSuggestions();updateDraft();
- }
- $('field').addEventListener('change',()=>{refreshSuggestions();updateDraft();});
+ function metadata(){if(suggestionInput)showSuggestions(suggestionInput);}
+ $('field').addEventListener('input',updateDraft);
+ attachSuggestions($('field'));
  $('add').addEventListener('click',()=>addCondition());$('mode-builder').addEventListener('click',()=>changeMode(false));$('mode-text').addEventListener('click',()=>changeMode(true));$('expression').addEventListener('input',updateDraft);
  $('clear-query').addEventListener('click',()=>loadDraft({metric:$('field').value,filters:[]}));
  $('remove-query').addEventListener('click',()=>{if(editors.length===1)return;closeSuggestions();document.removeEventListener('pointerdown',outsidePopup);window.removeEventListener('scroll',scrollPopup,true);window.removeEventListener('resize',closeSuggestions);card.remove();editors=editors.filter(e=>e.id!==id);appliedQueries=appliedQueries.filter(q=>q.id!==id);querySettings.delete(id);renumber();remember();refresh();});
- loadDraft(initial);if(lines.length)metadata();
+ loadDraft(initial);
  const result={id,card,read,metadata};return result;
  }
  function renumber(){editors.forEach((editor,index)=>{editor.card.querySelector('.imm-query-letter').textContent=String.fromCharCode(65+index);editor.card.querySelector('[data-control=remove-query]').disabled=editors.length===1;});$('add-query').disabled=editors.length>=8;}
  function addEditor(query){if(editors.length>=8)return;editors.push(createEditor(query));renumber();}
  function applyQueries(){try{const next=editors.map(e=>({...e.read(),id:e.id}));appliedQueries=next;fixed=null;remember();refresh();}catch(error){$('status').textContent='Correct the invalid query before applying.';}}
  function remember(){const url=new URL(location.href);url.searchParams.delete('line');url.searchParams.delete('metric');url.searchParams.delete('query');url.searchParams.set('queries',JSON.stringify(appliedQueries.map(q=>formatQuery(q))));url.searchParams.set('separate',String($('separate').checked));url.searchParams.set('columns',$('columns').value);history.replaceState(null,'',url);}
- function showMetadata(data){common=data.common_labels||[];editors.forEach(e=>e.metadata());}
+ function showMetadata(data){common=data.common_labels||[];metricNames=[...new Set(lines.flatMap(line=>line.fields.map(field=>field.name)))].sort();editors.forEach(e=>e.metadata());}
  const stats=s=>seriesStats(s,begin,end);
  function legend(){
   const list=visible().filter(s=>settingsFor(s.queryId).legend).map(s=>({...s,stat:stats(s)}));
@@ -397,7 +415,11 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  try{
   const sources=params.has('queries')?JSON.parse(params.get('queries')):[params.get('query')||field];
   if(!Array.isArray(sources)||sources.length>8||sources.some(q=>typeof q!=='string'))throw Error('Expected at most 8 queries.');
-  const initial=sources.map(parseQuery);for(const query of initial)addEditor(query);if(!initial.length)addEditor({metric:field,filters:[]});
+  const initial=sources.map(source=>{
+   const query=parseQuery(source);
+   if(query.metric.startsWith('dynamic_counters.'))query.metric='monium.'+query.metric.slice('dynamic_counters.'.length);
+   return query;
+  });for(const query of initial)addEditor(query);if(!initial.length)addEditor({metric:field,filters:[]});
   appliedQueries=initial.map((query,index)=>({...query,id:editors[index].id}));$('separate').checked=params.get('separate')==='true';$('columns').value=['1','2','3'].includes(params.get('columns'))?params.get('columns'):'2';refresh();
  }catch(e){if(!editors.length)addEditor({metric:field,filters:[]});$('status').textContent='Invalid query URL: '+e.message;}
 

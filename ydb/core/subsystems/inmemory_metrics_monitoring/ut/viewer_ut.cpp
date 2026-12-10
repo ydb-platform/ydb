@@ -123,7 +123,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         runtime.SetScheduledEventFilter([](auto&&, auto&&, auto&&, auto&&) { return false; });
         runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
             setup->RegisterSubSystem(MakeInMemoryMetricsRegistry({.Pools = {
-                {.Name = "dynamic_counters", .Prefixes = {"dynamic_counters."}, .MemoryBytes = 1 << 20},
+                {.Name = "dynamic_counters", .Prefixes = {"monium."}, .MemoryBytes = 1 << 20},
             }}));
         };
         runtime.Initialize();
@@ -150,7 +150,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
             const auto& line = view.GetLine(0);
             UNIT_ASSERT_VALUES_EQUAL(line.PoolName, "dynamic_counters");
             const auto& field = line.Meta.Frontend->Fields[0];
-            UNIT_ASSERT_VALUES_EQUAL(field.Name, "dynamic_counters.depth");
+            UNIT_ASSERT_VALUES_EQUAL(field.Name, "monium.depth");
             UNIT_ASSERT_VALUES_EQUAL(field.Labels.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(field.Labels[0].Name, "service");
             UNIT_ASSERT_VALUES_EQUAL(field.Labels[0].Value, "storage");

@@ -3,6 +3,8 @@
 #include "oidc_session_create.h"
 #include "openid_connect.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP::NOIDC {
 
 THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
@@ -19,7 +21,9 @@ THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
 {}
 
 void THandlerCleanup::Bootstrap() {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Clear cookie: (" << CookieName << ")");
+    YDB_LOG_DEBUG("Clear cookie",
+        {"logPrefix", GetLogPrefix()},
+        {"cookieName", CookieName});
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", ClearSecureCookie(CookieName));

@@ -2,9 +2,11 @@
 
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`. They also export `ydb.topic.writer.buffer.used.bytes` (the buffer budget in use; writers with equal labels add up), `ydb.topic.writer.buffer.wait.duration` (seconds an admitted message waited for buffer space) and, when the registry implements `NMetrics::IObservableGaugeRegistry`, the observable gauge `ydb.topic.writer.buffer.limit.bytes` (for writers with equal labels, the limit of the most recently registered live writer, not the sum).
 
-* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.
-
 * Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops.
+
+## v3.30.0
+
+* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.
 
 * Added `TReadSessionEvent::TDataReceivedEvent::GetLogicalMessagesCount()`: the number of logical messages in a data event. It equals `GetMessagesCount()` for decompressed messages and is the sum of the batch sizes when reading with `Decompress(false)`.
 

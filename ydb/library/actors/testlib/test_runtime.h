@@ -219,7 +219,11 @@ namespace NActors {
     template<class TEvType>
     struct TTestEventObserverTraits {
         static bool Match(IEventHandle::TPtr& ev) noexcept {
-            return ev->GetTypeRewrite() == TEvType::EventType;
+            if (ev->GetTypeRewrite() != TEvType::EventType) {
+                return false;
+            }
+            // Private event ids collide across components, so check the local event's real type
+            return !ev->HasEvent() || dynamic_cast<TEvType*>(ev->StaticCastAsLocal<IEventBase>()) != nullptr;
         }
 
         static typename TEvType::TPtr& Convert(IEventHandle::TPtr& ev) noexcept {
@@ -477,10 +481,9 @@ namespace NActors {
         template <typename TEvent>
         TEvent* GrabEdgeEventIf(TAutoPtr<IEventHandle>& handle, std::function<bool(const TEvent&)> predicate, TDuration simTimeout = TDuration::Max()) {
             handle.Destroy();
-            const ui32 eventType = TEvent::EventType;
             WaitForEdgeEvents([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
                 Y_UNUSED(runtime);
-                if (event->GetTypeRewrite() != eventType)
+                if (!TTestEventObserverTraits<TEvent>::Match(event))
                     return false;
 
                 TEvent* typedEvent = event->Get<TEvent>();

@@ -341,7 +341,7 @@ private:
         // forceNoFlowControl stops the write from re-entering flow control here.
         DoLongTxWriteSameMailbox(ctx, Tx.GetReplyTo(), Tx.GetLongTxId(), Tx.GetDedupId(), Tx.GetDatabaseName(), Tx.GetPath(),
             Tx.GetNavigateResult(), Tx.GetBatch(), Tx.GetIssues(), Tx.GetUserCtx(), /*forceNoFlowControl=*/true, Tx.GetDeadline(),
-            remainingTimeout);
+            remainingTimeout, Tx.GetWorkloadManagerContext());
     }
 
     void AddIssue(TStringBuf message) {

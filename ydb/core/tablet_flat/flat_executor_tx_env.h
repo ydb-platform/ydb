@@ -19,19 +19,9 @@ namespace NKikimr {
 namespace NTabletFlatExecutor {
 
     struct TPrivateSeat final : public TSeat {
-    private:
-        struct TOffsetHash {
-            size_t operator()(TPageOffset offset) const noexcept {
-                return offset.IsPageIndex() ? offset.AsPageIndex() : THash<TPageOffset>{}(offset);
-            }
-        };
-
-        using TPinnedPages = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage, TOffsetHash>;
-
-    public:
         using TSeat::TSeat;
 
-        THashMap<TLogoBlobID, TPinnedPages> Pinned;
+        THashMap<TLogoBlobID, THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>> Pinned;
     };
 
     struct TPrivatePageCacheAccess {

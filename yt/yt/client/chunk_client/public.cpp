@@ -20,4 +20,12 @@ const std::string DefaultSlotsMediumName("default");
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool IsValidRealMediumIndex(int mediumIndex)
+{
+    return mediumIndex >= 0 && mediumIndex < RealMediumIndexBound &&
+        mediumIndex != GenericMediumIndex && mediumIndex != AllMediaIndex;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NChunkClient

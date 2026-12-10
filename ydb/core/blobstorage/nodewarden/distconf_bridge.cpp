@@ -3,6 +3,7 @@
 #include <contrib/libs/xxhash/xxhash.h>
 #include <google/protobuf/util/message_differencer.h>
 
+#include <algorithm>
 #include <array>
 
 namespace NKikimr::NStorage {
@@ -454,6 +455,19 @@ namespace NKikimr::NStorage {
             return "skipping storage pool conversion requires bridge_config.enable_non_uniform_storage";
         } else if (!skipStoragePoolConversion && bridgeConfig.GetEnableNonUniformStorage()) {
             return "enable non-uniform storage only after BSC conversion completes";
+        }
+
+        using NKikimrBlobStorage::TDataCenterState;
+        using NKikimrBlobStorage::TGroupState;
+        for (const auto& group : config->GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+            if (group.GetErasureSpecies() == TBlobStorageGroupType::ErasureMirror3dc &&
+                    (group.GetMirror3dcState() != TGroupState::NORMAL ||
+                        std::ranges::any_of(group.GetRings(), [](const auto& realm) {
+                            return realm.GetState() != TDataCenterState::INCLUDED;
+                        }))) {
+                return TStringBuilder() << "Static mirror-3-dc group " << group.GetGroupID()
+                    << " must return to NORMAL with all realms included before it can be made bridged";
+            }
         }
 
         // the cluster has the only pile which is the primary one; generation and history are filled in when committing;

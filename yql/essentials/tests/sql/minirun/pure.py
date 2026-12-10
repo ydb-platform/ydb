@@ -58,6 +58,9 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     with codecs.open(program_sql, encoding='utf-8') as program_file_descr:
         sql_query = program_file_descr.read()
 
+    if what == 'RunOnOpt' and re.search(r"skip runonopt", sql_query):
+        pytest.skip('no runonopt test requested')
+
     patch_name = get_gateway_cfg_patch(config)
     patch_cfg_file = os.path.join(DATA_PATH, suite, patch_name) if patch_name else None
 

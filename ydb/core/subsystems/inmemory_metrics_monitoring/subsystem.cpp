@@ -1,5 +1,6 @@
 #include "subsystem.h"
 #include "viewer.h"
+#include "counter_sampler.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actorsystem.h>
@@ -124,6 +125,7 @@ public:
 class TMonitoringSubSystem : public TInMemoryMetricsMonitoring {
     const TConfig Config;
     TActorId Viewer;
+    TActorId Sampler;
 
 public:
     explicit TMonitoringSubSystem(TConfig config)
@@ -135,14 +137,21 @@ public:
     }
 
     void OnAfterStart(TActorSystem& system) override {
-        Viewer = system.Register(new TViewer(), TMailboxType::ReadAsFilled, Config.ExecutorPool);
+        if (Config.Counters) {
+            Sampler = system.Register(CreateCounterSampler(Config.Counters), TMailboxType::ReadAsFilled, Config.ExecutorPool);
+        }
         if (Config.RegisterPage) {
+            Viewer = system.Register(new TViewer(), TMailboxType::ReadAsFilled, Config.ExecutorPool);
             Config.RegisterPage(system, Viewer);
         }
     }
 
     void OnBeforeStop(TActorSystem& system) override {
-        system.Send(new IEventHandle(Viewer, {}, new TEvents::TEvPoison()));
+        for (auto actor : {Viewer, Sampler}) {
+            if (actor) {
+                system.Send(new IEventHandle(actor, {}, new TEvents::TEvPoison()));
+            }
+        }
     }
 };
 } // namespace

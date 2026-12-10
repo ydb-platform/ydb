@@ -1274,7 +1274,7 @@ void TWriteSessionImpl::OnWriteRequestDone(size_t requestMemoryUsage) {
 bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
     Y_ABORT_UNLESS(Lock.IsLocked());
     if (Aborting || ContinuationTokenIssued || MemoryUsage > Settings.MaxMemoryUsage_) {
-        if (WriterMetrics && !Aborting && !ContinuationTokenIssued) { WriterMetrics->OnBufferFull(); }
+        if (WriterMetrics && !ContinuationTokenIssued) { WriterMetrics->OnBufferFull(); }
         return false;
     }
     ContinuationTokenIssued = true;

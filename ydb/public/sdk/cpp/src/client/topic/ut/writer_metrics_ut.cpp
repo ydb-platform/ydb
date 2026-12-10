@@ -259,6 +259,9 @@ public:
                     response.set_status(Ydb::StatusIds::SUCCESS);
                 }
             }
+            if (producerId.starts_with("terminal") && ReleaseAcks.GetFuture().Wait(Timeout)) {
+                return {grpc::StatusCode::FAILED_PRECONDITION, "The stream fails instead of acknowledging"};
+            }
             if (producerId.starts_with("admission") && !ReleaseAcks.GetFuture().Wait(Timeout)) {
                 return {grpc::StatusCode::DEADLINE_EXCEEDED, "The test did not release the ACKs"};
             }
@@ -1446,6 +1449,22 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(histogram->GetValues().size(), 1u);
         UNIT_ASSERT(registry->HistogramThread(AckDuration) != acked.GetValue());
         UNIT_ASSERT(registry->HistogramThread(AckDuration) != std::this_thread::get_id());
+    }
+
+    Y_UNIT_TEST(ProducerTerminalErrorRemovesContribution) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = BufferProducerSettings("terminal", "terminal", 1000);
+        settings.RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        auto producer = client.CreateProducer(settings);
+
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "abc")).IsQueued());
+        const auto labels = WriterLabels(Topic, "terminal");
+        UNIT_ASSERT(registry->WaitBuffer(labels, 3, 500));
+        server.Service.ReleaseAcks.SetValue(); // the child stream fails: the producer closes itself
+        UNIT_ASSERT(registry->WaitBuffer(labels, 0, std::nullopt)); // the producer object is still alive
     }
 }
 

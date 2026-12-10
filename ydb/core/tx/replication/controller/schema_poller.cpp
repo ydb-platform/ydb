@@ -335,17 +335,34 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& description = result.GetTopicDescription();
+        // The path may hold a replacement created after the listing: judge the topic this describe is about.
+        if (const auto& created = description.GetCreationTimestamp(); created.TxId) {
+            auto& topic = Result->Objects[req->ObjectIdx];
+            if (const auto identity = ToString(created.TxId); identity != topic.Identity) {
+                YDB_LOG_INFO("Topic replaced after listing",
+                    {"path", req->SrcPath},
+                    {"listed", topic.Identity},
+                    {"described", identity});
+                topic.Identity = identity;
+                topic.Finished = created.PlanStep != 0;
+            }
+        }
         if (auto error = CheckTopic(Request.RowConsistency, description)) {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
             auto& topic = Result->Objects[req->ObjectIdx];
             if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                // PQ carries splits and partition changes of a followed topic itself.
-                if (!AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
+                // PQ carries splits and partition changes of a followed topic itself, when it can replay them.
+                const auto& flags = AppData()->FeatureFlags;
+                if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
                     topic.Issue = error;
                 }
                 return MaybeDone();
+            }
+            if (KnownKinds.contains(topic.SrcPath)) {
+                // A replacement of a known object: the known one is gone, whatever now stands at its path.
+                ReplacedPaths.insert(topic.SrcPath);
             }
             // A known path is still checked: a topic where a table was is the table gone.
             Ineligible.insert(req->ObjectIdx);
@@ -431,6 +448,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         THashSet<TString> checked;
         for (const auto& [path, kind] : KnownKinds) {
             if (SeenObjects.contains(path) || !MapToDst(path) || !checked.insert(path).second) {
+                continue;
+            }
+            if (ReplacedPaths.contains(path)) {
+                Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = path, .Gone = true});
                 continue;
             }
             SendRequest(TRequest{.Kind = EKind::CheckKnown, .SrcPath = path, .ObjectKind = kind});
@@ -584,6 +605,7 @@ private:
     THashSet<TString> SeenObjects;
     THashSet<size_t> VanishedObjects;
     THashSet<size_t> Ineligible;
+    THashSet<TString> ReplacedPaths; // known objects replaced by an object this round skips
     bool Checking = false;
     bool RootNotDirectory = false;
     THolder<TResult> Result;

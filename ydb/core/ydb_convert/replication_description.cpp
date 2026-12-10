@@ -215,7 +215,8 @@ void ConvertSchemaSync(
             item.set_state(TObject::STATE_UNSPECIFIED);
             break;
         }
-        switch (object.GetKind()) {
+        // An older controller sends no kind: every object it reports is a table.
+        switch (object.HasKind() ? object.GetKind() : NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE) {
         case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE:
             item.set_kind(TObject::KIND_TABLE);
             break;

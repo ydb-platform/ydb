@@ -1044,6 +1044,41 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
 
+    static Ydb::Topic::DescribeTopicResult CreatedAt(Ydb::Topic::DescribeTopicResult desc, ui64 txId) {
+        desc.mutable_self()->mutable_created_at()->set_plan_step(10);
+        desc.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        return desc;
+    }
+
+    // Dropped, re-created and split between walks: the replacement is skipped and the known topic retires.
+    Y_UNIT_TEST(SkippedReplacementRetiresKnownTopic) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), 40);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
+    }
+
+    // The listing still shows the known topic, the describe a split replacement: the split is not the known one's.
+    Y_UNIT_TEST(DescribeOfReplacementIsNotBlamedOnKnownTopic) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), 40);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_C(result->Objects.empty(), "the split must not reach the known topic as an issue");
+        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
     Y_UNIT_TEST(PathScopedRoundIsRefused) {
         TFixture f;
         auto request = f.Request();

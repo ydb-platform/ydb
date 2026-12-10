@@ -397,6 +397,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT(!env.ReplicationIssue().Contains("Source topic cannot be followed"));
         env.CheckOneTopicTarget();
+
+        // PQ replays the split: a message written to a child reaches the destination.
+        env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
+    }
+
+    // Without split replay in PQ the children are never mirrored: the split still fails the replication.
+    Y_UNIT_TEST(TopicSchemaReplicationWithoutSplitReplayFailsOnSplit) {
+        auto flags = TopicSchemaReplicationFlags();
+        flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, flags);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
     }
 
     Y_UNIT_TEST(RestartDuringPartitionAlterConverges) {

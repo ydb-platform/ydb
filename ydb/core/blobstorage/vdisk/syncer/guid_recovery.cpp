@@ -355,9 +355,12 @@ namespace NKikimr {
                     TFinalGuid& finalGuid = FinalGuids[i];
                     if (!learned || finalGuid.Conflicting) {
                         continue;
-                    } else if (!finalGuid.Guid) {
+                    }
+                    if (!finalGuid.Guid) {
                         finalGuid.Guid = learned;
-                    } else if (finalGuid.Guid != learned) {
+                        continue;
+                    }
+                    if (finalGuid.Guid != learned) {
                         finalGuid.Conflicting = true;
                     }
                 }
@@ -406,10 +409,6 @@ namespace NKikimr {
                     return false;
                 }
                 if (FinalGuids.empty() || FinalGuids.size() == 1) {
-                    return true;
-                }
-                // let VDiskQuorumDecision handle a conflict about Self without waiting for other GUIDs
-                if (FinalGuids[Top->GetOrderNumber(Self)].Conflicting) {
                     return true;
                 }
                 const bool allFinalGuidsKnown = AllOf(FinalGuids, [](const TFinalGuid& entry) {
@@ -465,11 +464,6 @@ namespace NKikimr {
                 TQuorumTracker finalQuorum(Self, Top, true); // include my faildomain
                 TMap<TVDiskEternalGuid, ui32> finalGuidMap;      // Guid -> HowManyVDisksHasThisGuid
                 TMap<TVDiskEternalGuid, ui32> inProgressGuidMap; // Guid -> HowManyVDisksHasThisGuid
-                // A durable local decision identifies the GUID even if our own peer entry
-                // is empty. Only actual Final replies count towards completed publication.
-                if (LocallyRecoveredState.HasFinalGuid()) {
-                    finalGuidMap[LocallyRecoveredState.Guid] = 0;
-                }
                 for (const auto &x : Neighbors) {
                     const auto &v = x.Get();
                     if (v.Obtained) {
@@ -488,6 +482,14 @@ namespace NKikimr {
                             }
                             default: Y_ABORT("Unexpected case");
                         }
+                    }
+                }
+
+                // use a saved Final when ReadInfo has no Final, without adding a quorum vote
+                if (finalGuidMap.empty() && !FinalGuids.empty()) {
+                    const TFinalGuid& finalGuid = FinalGuids[Top->GetOrderNumber(Self)];
+                    if (finalGuid.Guid && !finalGuid.Conflicting) {
+                        finalGuidMap[finalGuid.Guid] = 0;
                     }
                 }
 
@@ -870,12 +872,7 @@ namespace NKikimr {
             )
 
             void HandlePeerGuidWritten(TEvBlobStorage::TEvVSyncGuidResult::TPtr& ev, const TActorContext& ctx) {
-                const NKikimrBlobStorage::TEvVSyncGuidResult& record = ev->Get()->Record;
-                const NKikimrProto::EReplyStatus status = record.GetStatus();
-                Y_VERIFY_S(status == NKikimrProto::OK || status == NKikimrProto::ERROR, VCtx->VDiskLogPrefix);
-                if (status == NKikimrProto::ERROR) {
-                    YDB_LOG_WARN_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidRecoveryActor: %s", record.GetErrorReason().data()));
-                }
+                Y_VERIFY_S(ev->Get()->Record.GetStatus() == NKikimrProto::OK, VCtx->VDiskLogPrefix);
                 if (!--PendingPeerGuidWrites) {
                     ReportOutcome(ctx, std::move(*PendingOutcome));
                 }

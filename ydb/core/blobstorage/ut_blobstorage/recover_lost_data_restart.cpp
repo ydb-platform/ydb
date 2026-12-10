@@ -701,15 +701,15 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.RestartNode(peerNode);
         env.Sim(TDuration::Minutes(1));
 
-        const auto readPeerGuid = [&](const TVDiskIdShort& slot) -> NKikimrBlobStorage::TSyncGuidInfo {
+        const auto readPeerGuid = [&](const TVDiskIdShort& slot) -> NKikimrBlobStorage::TEvVSyncGuidResult {
             std::unique_ptr<TEvBlobStorage::TEvVSyncGuidResult> reply = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
                 info->GetActorId(slot), peer, info->GetVDiskId(slot));
             UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
-            return reply->Record.GetReadInfo();
+            return std::move(reply->Record);
         };
-        const NKikimrBlobStorage::TSyncGuidInfo original = readPeerGuid(peerSlot);
+        const NKikimrBlobStorage::TSyncGuidInfo original = readPeerGuid(peerSlot).GetReadInfo();
         UNIT_ASSERT_VALUES_EQUAL(original.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
-        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
 
         // Restart in read-only mode and check that recovery succeeds without storing the peer GUID.
         recovered.reset();
@@ -717,12 +717,23 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(recovered);
         UNIT_ASSERT_C(recovered->Decision == NSyncer::EDecision::Good, recovered->ToString());
-        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+
+        // Keep a publication received in read-only mode visible only through ReadInfo.
+        const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId);
+        env.Runtime->Send(new IEventHandle(info->GetActorId(diskSlot), edge,
+            new TEvBlobStorage::TEvVSyncGuid(peer, disk, original.GetGuid(), NKikimrBlobStorage::TSyncGuidInfo::Final)), nodeId);
+        env.Sim(TDuration::Seconds(1));
+        const NKikimrBlobStorage::TEvVSyncGuidResult volatileReply = readPeerGuid(diskSlot);
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetReadInfo().GetGuid(), original.GetGuid());
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetFinalGuids().Get(info->GetOrderNumber(peerSlot)), 0);
+        env.Runtime->DestroyActor(edge);
 
         // Restart in writable mode and check that the VDisk imports the peer GUID from the other VDisks.
         env.SetVDiskReadOnly(nodeId, pdiskId, vslotId, disk, false);
         env.Sim(TDuration::Minutes(1));
-        const NKikimrBlobStorage::TSyncGuidInfo restored = readPeerGuid(diskSlot);
+        const NKikimrBlobStorage::TSyncGuidInfo restored = readPeerGuid(diskSlot).GetReadInfo();
         UNIT_ASSERT_VALUES_EQUAL(restored.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
         UNIT_ASSERT_VALUES_EQUAL(restored.GetGuid(), original.GetGuid());
 
@@ -731,7 +742,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         const auto writeResult = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
             info->GetActorId(diskSlot), peer, disk, replacementGuid, NKikimrBlobStorage::TSyncGuidInfo::Final);
         UNIT_ASSERT_VALUES_EQUAL(writeResult->Record.GetStatus(), NKikimrProto::OK);
-        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetGuid(), replacementGuid);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetGuid(), replacementGuid);
         env.Runtime->FilterFunction = {};
     }
 

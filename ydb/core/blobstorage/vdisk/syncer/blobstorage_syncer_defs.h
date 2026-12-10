@@ -33,10 +33,6 @@ namespace NKikimr {
             {}
             TLocalSyncerState &operator=(const TLocalSyncerState &other) = default;
 
-            bool HasFinalGuid() const {
-                return State == TLocalVal::Final || State == TLocalVal::Lost;
-            }
-
             void Output(IOutputStream &str) const {
                 str << "[State# " << State
                 << " Guid# " << Guid

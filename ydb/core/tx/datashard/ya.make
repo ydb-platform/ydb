@@ -38,6 +38,8 @@ SRCS(
     build_index/recompute_kmeans.cpp
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
+    build_index/table_range_reader.cpp
+    build_index/vector_resolve_actor.cpp
     cdc_stream_heartbeat.cpp
     cdc_stream_scan.cpp
     change_collector_cdc_stream.cpp
@@ -466,6 +468,8 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/formats
     ydb/core/io_formats/ydb_dump
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme

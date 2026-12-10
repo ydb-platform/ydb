@@ -343,6 +343,7 @@ bool DoesIndexSupportTTL(NKikimrSchemeOp::EIndexType indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return AppData()->FeatureFlags.GetEnableFulltextIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+            return AppData()->FeatureFlags.GetEnableVectorIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
         case NKikimrSchemeOp::EIndexTypeGlobalJson:

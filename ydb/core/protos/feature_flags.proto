@@ -468,5 +468,7 @@ message TFeatureFlags {
     optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Enable after all DataShards support vector TTL requests and row mappings.
+    optional bool EnableVectorIndexTtl = 410 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
 }

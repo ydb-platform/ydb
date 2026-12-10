@@ -353,26 +353,33 @@ public:
         return false;
     }
 
-    void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+    void FindClustersImpl(ui32 clusterCount, std::function<TStringBuf(ui32)> getCentroid,
+        const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio,
+        bool preferLastOnTie = false, bool* foundTie = nullptr)
+    {
         clusters.clear();
         if (!IsExpectedFormat(embedding)) {
             return;
         }
-        for (ui32 i = 0; const auto& cluster : Clusters) {
-            auto cl = std::make_pair(i, (double)TMetric::Distance(cluster, embedding));
-            // upper_bound, not lower_bound: on equal distances the cluster with the lower number wins,
-            // the same way as in FindCluster(). Otherwise rows may be assigned to different clusters
-            // during the K-means and the upload passes of the index build.
-            auto it = std::upper_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
+        for (ui32 i = 0; i < clusterCount; i++) {
+            auto cl = std::make_pair(i, (double)TMetric::Distance(getCentroid(i), embedding));
+            const auto less = [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
-            });
+            };
+            // Current assignments prefer the first cluster on ties, as in FindCluster().
+            // Stable-26-3-1 used lower_bound and preferred the last cluster.
+            const auto it = preferLastOnTie
+                ? std::lower_bound(clusters.begin(), clusters.end(), cl, less)
+                : std::upper_bound(clusters.begin(), clusters.end(), cl, less);
+            if (foundTie && !*foundTie && it != clusters.begin() && !less(*(it - 1), cl)) {
+                *foundTie = true;
+            }
             if (clusters.size() < n) {
                 clusters.insert(it, cl);
             } else if (it != clusters.end()) {
                 clusters.insert(it, cl);
                 clusters.pop_back();
             }
-            ++i;
         }
         if (skipRatio > 0 && clusters.size() > 1) {
             double thresh = (clusters[0].second < 0 ? clusters[0].second/skipRatio : clusters[0].second*skipRatio);
@@ -383,6 +390,21 @@ public:
                 }
             }
         }
+    }
+
+    void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        FindClustersImpl((ui32)Clusters.size(), [&](ui32 n) -> TStringBuf { return Clusters.at(n); }, embedding, clusters, n, skipRatio);
+    }
+
+    void FindClusters(TConstArrayRef<TStringBuf> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n); }, embedding, clusters, n, skipRatio);
+    }
+
+    void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters,
+        size_t n, double skipRatio, bool preferLastOnTie, bool* foundTie) override
+    {
+        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n).AsBuf(); },
+            embedding, clusters, n, skipRatio, preferLastOnTie, foundTie);
     }
 
     std::optional<ui32> FindCluster(const TStringBuf embedding) override {
@@ -1215,27 +1237,35 @@ void FilterOverlapRows(TVector<TSerializedCellVec>& rows, size_t distancePos, ui
     }
 }
 
-void FilterOverlapRows(TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>& rowClusters, ui32 overlapClusters, double overlapRatio) {
+bool FilterOverlapRows(TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>& rowClusters, ui32 overlapClusters, double overlapRatio,
+    bool keepTies)
+{
     if (rowClusters.size() <= 1) {
-        return;
+        return false;
     }
     std::sort(rowClusters.begin(), rowClusters.end(),
         [&](const std::pair<NTableIndex::NKMeans::TClusterId, double>& a,
             const std::pair<NTableIndex::NKMeans::TClusterId, double>& b) {
             return a.second < b.second;
         });
-    if (rowClusters.size() > overlapClusters) {
-        rowClusters.resize(overlapClusters);
-    }
+    size_t limit = std::min<size_t>(rowClusters.size(), overlapClusters);
     if (overlapRatio > 0) {
         double thresh = (rowClusters[0].second < 0 ? rowClusters[0].second/overlapRatio : rowClusters[0].second*overlapRatio);
-        for (size_t i = 1; i < rowClusters.size(); i++) {
+        for (size_t i = 1; i < limit; i++) {
             if (rowClusters[i].second > thresh) {
-                rowClusters.resize(i);
+                limit = i;
                 break;
             }
         }
     }
+    size_t keep = limit;
+    if (keepTies && limit) {
+        while (keep < rowClusters.size() && rowClusters[keep].second == rowClusters[limit - 1].second) {
+            ++keep;
+        }
+    }
+    rowClusters.resize(keep);
+    return keep != limit;
 }
 
 }

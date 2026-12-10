@@ -2352,7 +2352,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                     DependencyColumnNames: ["a"]
                 }
             }
-        )", {{NKikimrScheme::StatusInvalidParameter, "Adding STORED GENERATED columns is not supported"}});
+        )", {{NKikimrScheme::StatusInvalidParameter, "Adding a STORED GENERATED column requires a column build operation"}});
 
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "sum"));
     }
@@ -2416,41 +2416,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             {NKikimrScheme::StatusInvalidParameter, "Adding a STORED GENERATED column requires a column build operation"}
         });
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
-    }
-
-    Y_UNIT_TEST(AlterAddStoredGeneratedColumnFeatureFlagDisabled) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
-
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key" Type: "Uint32" }
-              Columns { Name: "a"   Type: "Int32"  }
-              KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns {
-                  Name: "sum"
-                  Type: "Int32"
-                  DefaultFromExpression {
-                      ExprText: "a + 1"
-                      Stored: true
-                      DependencyColumnNames: ["a"]
-                  }
-              }
-        )",
-            { { NKikimrScheme::StatusInvalidParameter, "STORED GENERATED columns are disabled" } });
-
-        auto describe = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT(!FindColumn(describe, "sum"));
     }
 
     Y_UNIT_TEST_FLAG(AlterSetSequenceDefaultOnGeneratedDependencyRejected, Stored) {

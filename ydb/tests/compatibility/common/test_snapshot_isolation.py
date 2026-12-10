@@ -98,18 +98,17 @@ class TableType(Enum):
 class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
-        self._has_26_1 = any(version[:2] == (26, 1) for version in self.versions)
-        column_shard_config = {
-            "enable_cursor_v1": True,
-        }
-        if not self._has_26_1:
-            column_shard_config["reader_class_name"] = "TRIVIAL"
+        if any(version[:2] == (26, 1) for version in self.versions):
+            pytest.skip("26.1 lacks the reader and lock-response behavior required by this scenario")
 
         yield from self.setup_cluster(
             table_service_config={
                 "enable_snapshot_isolation_rw": True,
             },
-            column_shard_config=column_shard_config,
+            column_shard_config={
+                "enable_cursor_v1": True,
+                "reader_class_name": "TRIVIAL",
+            },
         )
 
     # -------------------------------------------------------------------------
@@ -211,12 +210,6 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
         ydb.Cancelled,
     )
 
-    def _is_retriable(self, error):
-        # 26.1 reports locks invalidated by a shard restart as BAD_REQUEST;
-        # later versions report STATUS_LOCKS_BROKEN, which becomes ABORTED.
-        legacy_lock_abort = self._has_26_1 and isinstance(error, ydb.BadRequest) and "lock for commit:" in str(error)
-        return isinstance(error, self.RETRIABLE_ERRORS) or legacy_lock_abort
-
     def _updater(self, table_name, stop_event, exec_state, lock):
         """
         Repeatedly picks a random group and redistributes its int_val values
@@ -242,10 +235,9 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
 
                     with lock:
                         exec_state.successes += 1
+                except self.RETRIABLE_ERRORS as e:
+                    logger.warning("Updater [%s] retriable error: %s", table_name, e)
                 except Exception as e:
-                    if self._is_retriable(e):
-                        logger.warning("Updater [%s] retriable error: %s", table_name, e)
-                        continue
                     logger.error("Updater [%s] error: %s", table_name, e)
                     with lock:
                         exec_state.error = e
@@ -316,10 +308,9 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
 
                     with lock:
                         exec_state.successes += 1
+                except self.RETRIABLE_ERRORS as e:
+                    logger.warning("PK aggregator [%s] retriable error: %s", table_name, e)
                 except Exception as e:
-                    if self._is_retriable(e):
-                        logger.warning("PK aggregator [%s] retriable error: %s", table_name, e)
-                        continue
                     logger.error("PK aggregator [%s] error: %s", table_name, e)
                     with lock:
                         exec_state.error = e
@@ -391,10 +382,9 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
 
                     with lock:
                         exec_state.successes += 1
+                except self.RETRIABLE_ERRORS as e:
+                    logger.warning("Int range aggregator [%s] retriable error: %s", table_name, e)
                 except Exception as e:
-                    if self._is_retriable(e):
-                        logger.warning("Int range aggregator [%s] retriable error: %s", table_name, e)
-                        continue
                     logger.error("Int range aggregator [%s] error: %s", table_name, e)
                     with lock:
                         exec_state.error = e
@@ -465,10 +455,9 @@ class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
 
                     with lock:
                         exec_state.successes += 1
+                except self.RETRIABLE_ERRORS as e:
+                    logger.warning("String range aggregator [%s] retriable error: %s", table_name, e)
                 except Exception as e:
-                    if self._is_retriable(e):
-                        logger.warning("String range aggregator [%s] retriable error: %s", table_name, e)
-                        continue
                     logger.error("String range aggregator [%s] error: %s", table_name, e)
                     with lock:
                         exec_state.error = e

@@ -320,7 +320,7 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExport) {
 }
 
 Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
-    Y_UNIT_TEST_TWIN(SecretSelectionDependsOnS3ExportFormat, Parquet) {
+    Y_UNIT_TEST_TWIN(RecursiveS3BackupContainsTableAndSecret, Parquet) {
         TSecretExportEnv t;
         TestCreateTable(t.Runtime, ++t.TxId, "/MyRoot", R"(
             Name: "table"
@@ -344,18 +344,11 @@ Y_UNIT_TEST_SUITE(TSchemaSecretsExportSelection) {
 
         const auto files = t.Files<false>();
         UNIT_ASSERT(files.contains(Parquet ? "/backup/secret/table/data_00.parquet" : "/backup/secret/table/data_00.csv"));
-        UNIT_ASSERT_VALUES_EQUAL(files.contains("/backup/secret/secret/secret.pb"), !Parquet);
-    }
-
-    Y_UNIT_TEST(SchemeShardRejectsSecretInParquetExport) {
-        TSecretExportEnv t;
-        t.Runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
-        TestExport(t.Runtime, ++t.TxId, "/MyRoot", R"(
-            ExportToS3Settings {
-                parquet {}
-                items { source_path: "/MyRoot/secret" destination_prefix: "secret" }
-            }
-        )", OWNER_SID, /* peerName */ "", Ydb::StatusIds::BAD_REQUEST);
+        CheckSecretDescription(files.at("/backup/secret/secret/secret.pb"), SECRET_VALUE);
+        const auto permissions = NKikimr::NDataShard::GenYdbPermissions(
+            DescribePath(t.Runtime, "/MyRoot/secret").GetPathDescription());
+        UNIT_ASSERT(permissions);
+        CheckSecretPermissions(files.at("/backup/secret/secret/permissions.pb"), *permissions);
     }
 
     Y_UNIT_TEST_QUAD(NoSecretsSelection, SecretsEnabled, IsFs) {

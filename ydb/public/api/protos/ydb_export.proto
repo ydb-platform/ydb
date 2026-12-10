@@ -172,7 +172,7 @@ message ExportToS3Settings {
         ParquetFormat parquet = 19;
     }
 
-    // Exclude schema secrets from the YDB dump and skip their export checks.
+    // Exclude schema secrets from the backup and skip their export checks.
     bool no_secrets = 20;
 }
 
@@ -273,7 +273,7 @@ message ExportToFsSettings {
     // Index data can be uploaded and downloaded back during import.
     bool include_index_data = 9;
 
-    // Exclude schema secrets from the YDB dump and skip their export checks.
+    // Exclude secrets from export operation and skip their export checks.
     bool no_secrets = 10;
 }
 

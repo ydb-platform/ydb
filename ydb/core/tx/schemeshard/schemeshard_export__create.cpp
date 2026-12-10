@@ -438,13 +438,6 @@ private:
                 }
             }
 
-            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
-                if (settings.format_case() == Ydb::Export::ExportToS3Settings::kParquet && path.Base()->IsSecret()) {
-                    explain = "Secret export to Parquet is not supported";
-                    return false;
-                }
-            }
-
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
                 if (path.Base()->IsSecret()) {
                     explain = "Schema secret export to YT is not supported";

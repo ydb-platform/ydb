@@ -14,8 +14,7 @@ bool ShouldExportSecrets(bool noSecrets, const TAppData& appData) {
 } // namespace
 
 bool ShouldExportSecrets(const Ydb::Export::ExportToS3Settings& settings, const TAppData& appData) {
-    return settings.format_case() != Ydb::Export::ExportToS3Settings::kParquet
-        && ShouldExportSecrets(settings.no_secrets(), appData);
+    return ShouldExportSecrets(settings.no_secrets(), appData);
 }
 
 bool ShouldExportSecrets(const Ydb::Export::ExportToFsSettings& settings, const TAppData& appData) {

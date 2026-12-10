@@ -441,10 +441,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic({}, false, false, false, true, "table-replication-reader");
     }
 
-    Y_UNIT_TEST_TWIN(NamedTableConsumerWithSlash, sharedName) {
-        Basic({}, false, false, false, true, sharedName ? "shared/reader" : "account/reader");
-    }
-
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
         Basic({}, true);
     }
@@ -762,7 +758,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
-                TString streamPath = {}, bool enableOmitBackupAttribute = false)
+                TString streamPath = {}, bool enableOmitBackupAttribute = false,
+                const TString& consumerName = "replicationConsumer")
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -783,7 +780,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 streamPath = transfer ? "/Root/Topic" : "/Root/Table/Index/indexImplTable/Stream";
             }
             Creator = Runtime.Register(CreateStreamCreator(Parent, Proxy, 1, 1, config,
-                "Stream", streamPath, "replicationConsumer", TDuration::Days(1), std::nullopt,
+                "Stream", streamPath, consumerName, TDuration::Days(1), std::nullopt,
                 false, true, false, true, describeOnly, retention, availability, important, enableOmitBackupAttribute));
             Runtime.EnableScheduleForActor(Creator);
         }
@@ -815,12 +812,13 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
 
         auto VerifyConsumer(bool important = false, TDuration availability = TDuration::Days(1),
-                const TString& streamPath = "/Root/Table/Index/indexImplTable/Stream") {
+                const TString& streamPath = "/Root/Table/Index/indexImplTable/Stream",
+                const TString& consumerName = "replicationConsumer") {
             const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
             UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), streamPath);
             Ydb::Topic::DescribeTopicResult result;
             auto* consumer = result.add_consumers();
-            consumer->set_name("replicationConsumer");
+            consumer->set_name(consumerName);
             consumer->set_important(important);
             consumer->mutable_availability_period()->set_seconds(availability.Seconds());
             consumer->mutable_availability_period()->set_nanos(availability.NanoSecondsOfSecond());
@@ -834,6 +832,33 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }
     };
+
+    Y_UNIT_TEST_TWIN(NamedChangefeedConsumerWithSlash, sharedName) {
+        const TString requestedName = sharedName ? "shared/reader" : "account/reader";
+        const TString storedName = sharedName ? "reader" : "account@reader";
+        const TString streamPath = "/Root/Table/Index/indexImplTable/Stream";
+        // Model the source responses: first-class topics reject '/' during creation.
+        // Describe may expose the public or stored name of a federated consumer.
+        for (const auto& describedName : {requestedName, storedName, TString("other")}) {
+            TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1),
+                false, false, streamPath, false, requestedName);
+            const auto request = setup.CreateConsumer();
+            const auto& settings = TStreamSetup::Settings(request);
+            UNIT_ASSERT_VALUES_EQUAL(settings.AddConsumers_.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(settings.AddConsumers_[0].ConsumerName_, requestedName);
+            setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(request->Cookie);
+            setup.VerifyConsumer(false, TDuration::Days(1), streamPath, describedName);
+            if (describedName == "other") {
+                setup.Finish(NYdb::EStatus::SCHEME_ERROR);
+                UNIT_ASSERT(!setup.RetentionRequested);
+                continue;
+            }
+            const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+            UNIT_ASSERT_VALUES_EQUAL(*TStreamSetup::Settings(retention).SetRetentionPeriod_, TDuration::Seconds(1));
+            setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+            setup.Finish();
+        }
+    }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {
         const TString streamPath = "/Root/ResolvedStream";

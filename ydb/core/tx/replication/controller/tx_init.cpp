@@ -161,10 +161,7 @@ class TController::TTxInit: public TTxBase {
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];
-                constexpr ui8 LegacyFlushingTargetPhase = 5;
-                barrier.Phase = barrierPhase == LegacyFlushingTargetPhase
-                    ? ESchemaBarrierPhase::Altering
-                    : static_cast<ESchemaBarrierPhase>(barrierPhase);
+                barrier.Phase = static_cast<ESchemaBarrierPhase>(barrierPhase);
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);

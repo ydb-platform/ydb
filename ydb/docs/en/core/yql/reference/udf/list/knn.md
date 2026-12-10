@@ -467,7 +467,7 @@ LIMIT $K;
 
 {% if backend_name == "YDB" %}
 
-## Compute vectors examples {#applyremoteembedder-examples}
+## Embedding computation examples {#applyremoteembedder-examples}
 
 ### Compute vector for a search phrase
 

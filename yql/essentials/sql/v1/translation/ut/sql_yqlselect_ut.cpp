@@ -192,18 +192,14 @@ Y_UNIT_TEST(CompactMembershipSettings) {
     }
 }
 
-Y_UNIT_TEST(ExplicitUsingJoin) {
+Y_UNIT_TEST(UsingJoinRemainsUnsupportedInYqlSelect) {
     NSQLTranslation::TTranslationSettings settings;
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
     settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
     const auto result = SqlToYqlWithSettings(
         "SELECT key FROM plato.Left AS l FULL JOIN plato.Right AS r USING(key);", settings);
-    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
-    TWordCountHive stat = {"YqlSelect", "using", "ansi_joins"};
-    VerifyProgram(result, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
-    UNIT_ASSERT_VALUES_EQUAL(stat["using"], 1);
-    UNIT_ASSERT_VALUES_EQUAL(stat["ansi_joins"], 1);
+    UNIT_ASSERT(!result.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "YqlSelect unsupported");
 }
 
 Y_UNIT_TEST(Minimal) {

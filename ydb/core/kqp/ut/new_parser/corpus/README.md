@@ -129,9 +129,10 @@ The active manifest contains 397 fixtures / 3,266 schema-query pairs. It include
 the five formerly excluded native cases for CTE sharing, column aliases, nested
 correlated subqueries, aggregate aliases in HAVING, and expression grouping keys.
 These are registered in the `t_c0f6522b1b_native_only` fixture: all five compile
-natively, while the legacy frontend rejects them. The other 396 fixtures retain
-the two-frontend comparison, including the four restored JOIN USING write inputs.
-These now exercise native USING lowering as well as the legacy YqlSelect path.
+natively, while the legacy frontend rejects them. The four restored JOIN USING
+write inputs also require native compilation, in the
+`UsingLeft_UsingOutput_UsingRight_08fb2c75d9` fixture. The other 395 fixtures retain
+the two-frontend comparison.
 Operator-only tests have no SQL to import. Negative compilation cases, setup DDL,
 and internal statistics-service queries are omitted. Runtime-error cases are
 included when their SQL explains successfully. Performance-only repetitions and
@@ -155,8 +156,8 @@ RBO. Native reads compute virtual generated columns from physical dependencies
 using the provider's validated expressions. Generated-column writes retain their
 frontend fallback. Native JOIN USING supports inner, outer, semi, only and
 exclusion joins, retaining qualified input keys and merged unqualified keys.
-The legacy YqlSelect path supports JOIN USING for its existing join kinds and
-IN COMPACT.
+The legacy YqlSelect path supports IN COMPACT; JOIN USING remains unsupported
+in that path.
 
 The imported phase tests are in `ydb/core/kqp/host/ut`. Focused native RBO,
 parameter, write, pragma and fallback tests are in `new_parser/fallback`. POC

@@ -87,8 +87,8 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         f.Check("SELECT g, h FROM `/Root/t` WHERE k = 2l;", "[[[14];9]]", true);
     }
 
-    Y_UNIT_TEST_TWIN(UsingJoinsPreserveMergedKeys, Native) {
-        TCoverageFixture f(Native);
+    Y_UNIT_TEST(NativeUsingJoinsPreserveMergedKeys) {
+        TCoverageFixture f(true);
         f.Schema("CREATE TABLE `/Root/l` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));"
             "CREATE TABLE `/Root/r` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));"
             "CREATE TABLE `/Root/out` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
@@ -101,7 +101,7 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
                 "FROM `/Root/l` AS l " + kind + " JOIN `/Root/r` AS r USING(k)";
             f.Check(source + " ORDER BY k;", expected);
             f.Run("DELETE FROM `/Root/out`;");
-            f.Run("INSERT INTO `/Root/out` (k, v) " + source + ";", Native);
+            f.Run("INSERT INTO `/Root/out` (k, v) " + source + ";", true);
             f.Check("SELECT k, COALESCE(v, -1l) AS v FROM `/Root/out` ORDER BY k;", expected);
         }
         f.Check("SELECT COALESCE(k, -1l) AS k FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r USING(k) "

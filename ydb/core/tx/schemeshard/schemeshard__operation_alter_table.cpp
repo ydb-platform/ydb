@@ -341,7 +341,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         return nullptr;
     }
 
-    if (copyAlter.HasTTLSettings() && copyAlter.GetTTLSettings().HasEnabled()) {
+    if (IsDeleteTtlEnabled(copyAlter.GetTTLSettings())) {
         for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
             if (!context.SS->PathsById.contains(childPathId)) {
                 continue;
@@ -368,6 +368,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
+    const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
         || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
         status = NKikimrScheme::StatusInvalidParameter;
@@ -417,13 +418,14 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
         .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+        .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
         .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
     };
 
 
     TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
         table, copyAlter, *appData->TypeRegistry, limits, subDomain,
-        featureFlags, errStr, localSequences, isInternal);
+        featureFlags, errStr, localSequences, isInternal, tieringPolicySpecified);
     if (!alterData) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
@@ -1567,13 +1569,18 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     // Index table (indexImplTable) altering:
     // - regular users can only alter a list of allowed fields
+    // - an internal operation may also tune the compaction policy: it does not touch the impl table
+    //   layout, and the alter goes through the consistent path below (an index part plus the table
+    //   part), which keeps the impl tables consistent with the rest of the index
     // - as a special case, admins can alter index table unconditionally:
     //   - but only cluster admins
     //   - and only the real ones, no "all users are admins by default" trick can be used here
     if (!(IsAdministrator(AppData(), context.UserToken.Get()) && !AppData()->AdministrationAllowedSIDs.empty())
         && (!CheckAllowedFields(alter, {"Name", "PathId", "PartitionConfig", "ReplicationConfig", "IncrementalBackupConfig"})
             || (alter.HasPartitionConfig()
-                && !CheckAllowedFields(alter.GetPartitionConfig(), {"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
+                && !CheckAllowedFields(alter.GetPartitionConfig(), tx.GetInternal()
+                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
+                    : THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
             )
             || !CheckDefaultColumnFamilies(alter.GetPartitionConfig())
         )

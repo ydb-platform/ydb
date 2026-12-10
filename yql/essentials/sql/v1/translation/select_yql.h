@@ -48,7 +48,6 @@ enum class EYqlJoinKind {
 struct TYqlJoinConstraint {
     EYqlJoinKind Kind;
     TNullable<TNodePtr> Condition;
-    TVector<TDeferredAtom> UsingColumns;
 };
 
 struct TYqlJoin {

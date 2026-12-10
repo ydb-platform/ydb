@@ -472,6 +472,8 @@ public:                                                                         
                 COUNTER_INIT_IF_EXTENDED(VDiskLocalRecoveryState, false);
                 COUNTER_INIT(HeapAllocatorSizeClass, false);
                 COUNTER_INIT(HeapAllocatorStripe, false);
+                COUNTER_INIT(FreshLogoBlobIndexSkipList, false);
+                COUNTER_INIT(FreshLogoBlobIndexBTree, false);
             }
 
             // One-hot VDiskState_<State>: the entered state registers on first entry. SkeletonFront, Skeleton and
@@ -494,15 +496,21 @@ public:                                                                         
             COUNTER_DEF(VDiskLocalRecoveryState);
             COUNTER_DEF(HeapAllocatorSizeClass);
             COUNTER_DEF(HeapAllocatorStripe);
+            COUNTER_DEF(FreshLogoBlobIndexSkipList);
+            COUNTER_DEF(FreshLogoBlobIndexBTree);
 
-            void SetHeapAllocatorStripe(bool stripe) {
+            void SetIndexAndAllocatorModes(bool btree, bool stripe) {
                 HeapAllocatorSizeClass() = stripe ? 0 : 1;
                 HeapAllocatorStripe() = stripe ? 1 : 0;
+                FreshLogoBlobIndexSkipList() = btree ? 0 : 1;
+                FreshLogoBlobIndexBTree() = btree ? 1 : 0;
             }
 
-            void ClearHeapAllocatorMode() {
+            void ClearIndexAndAllocatorModes() {
                 HeapAllocatorSizeClass() = 0;
                 HeapAllocatorStripe() = 0;
+                FreshLogoBlobIndexSkipList() = 0;
+                FreshLogoBlobIndexBTree() = 0;
             }
         };
 

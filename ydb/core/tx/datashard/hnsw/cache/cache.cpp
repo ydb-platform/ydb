@@ -233,6 +233,11 @@ private:
                 EraseEntry(it++);
                 continue;
             }
+            if (entry.Graph) {
+                const auto bytes = entry.Graph->EstimatedMemoryBytes();
+                GraphBytes = GraphBytes - entry.MemoryBytes + bytes;
+                entry.MemoryBytes = bytes;
+            }
             // A tablet's private view adds one graph reference even when idle.
             if (deficit && (unused || (entry.MemoryOwner && entry.Graph
                     && entry.Graph.use_count() == 1 && entry.Graph->GraphUseCount() == 2))) {

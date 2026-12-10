@@ -7,6 +7,7 @@
 #include <util/string/cast.h>
 #include <util/system/byteorder.h>
 
+#include <algorithm>
 #include <type_traits>
 
 namespace NKikimr {
@@ -336,6 +337,11 @@ namespace {
                 prevOffset = bound.Offset;
             }
         } else {
+            struct TRuleSpan {
+                TAbsoluteSpan Span;
+                const TTierRule* Rule;
+            };
+            TVector<TRuleSpan> spans;
             for (const auto& rule : policy.Rules) {
                 for (const auto& range : rule.Ranges) {
                     if (range.From && range.To) {
@@ -344,19 +350,32 @@ namespace {
                         Y_ENSURE(from < to || (range.ToInclusive && from == to),
                             "Empty tiering range for tier " << rule.TierId);
                     }
+                    spans.push_back({ TAbsoluteSpan(range), &rule });
                 }
             }
 
-            // Ranges of different rules must not overlap, so the rule order does not matter
-            for (size_t i = 0; i < policy.Rules.size(); ++i) {
-                for (size_t j = i + 1; j < policy.Rules.size(); ++j) {
-                    for (const auto& left : policy.Rules[i].Ranges) {
-                        for (const auto& right : policy.Rules[j].Ranges) {
-                            Y_ENSURE(!TAbsoluteSpan(left).Overlaps(TAbsoluteSpan(right)),
-                                "Tiering ranges of tiers " << policy.Rules[i].TierId
-                                << " and " << policy.Rules[j].TierId << " overlap");
-                        }
-                    }
+            // Missing lower bounds sort as negative infinity.
+            std::sort(spans.begin(), spans.end(), [](const TRuleSpan& left, const TRuleSpan& right) {
+                return right.Span.Lo && (!left.Span.Lo || *left.Span.Lo < *right.Span.Lo);
+            });
+
+            // Every overlap cluster must belong to one rule. Keep its farthest
+            // right edge so a nested range cannot hide a cross-rule overlap.
+            // Sorting and scanning takes O(N log N) for N ranges in total.
+            auto active = spans.front();
+            for (size_t i = 1; i < spans.size(); ++i) {
+                const auto& next = spans[i];
+                if (!active.Span.Overlaps(next.Span)) {
+                    active = next;
+                    continue;
+                }
+                Y_ENSURE(active.Rule == next.Rule,
+                    "Tiering ranges of tiers " << active.Rule->TierId
+                    << " and " << next.Rule->TierId << " overlap");
+                // A missing upper bound is positive infinity.
+                if (!next.Span.HiExclusive
+                        || (active.Span.HiExclusive && *active.Span.HiExclusive < *next.Span.HiExclusive)) {
+                    active.Span.HiExclusive = next.Span.HiExclusive;
                 }
             }
         }

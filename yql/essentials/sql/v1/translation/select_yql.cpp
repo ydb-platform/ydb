@@ -3,7 +3,6 @@
 #include "context.h"
 #include "source.h"
 
-#include <util/generic/algorithm.h>
 #include <util/generic/overloaded.h>
 #include <util/generic/scope.h>
 #include <util/stream/output.h>
@@ -434,11 +433,6 @@ public:
 
             item->Add(Q(Y(Q("from"), Q(std::move(from)))));
             item->Add(Q(Y(Q("join_ops"), Q(Y(Q(std::move(joinOps)))))));
-            // Resolve merged USING columns against the preserved outer-join
-            // side, and give each merged key a distinct physical name.
-            if (AnyOf(Source->Constraints, [](const auto& constraint) { return !constraint.UsingColumns.empty(); })) {
-                item->Add(Q(Y(Q("ansi_joins"))));
-            }
         }
 
         if (Where) {
@@ -594,11 +588,6 @@ private:
         for (const auto& constraint : Source->Constraints) {
             if (constraint.Condition && !constraint.Condition->Init(ctx, src)) {
                 return false;
-            }
-            for (const auto& column : constraint.UsingColumns) {
-                if (!column.Build()->Init(ctx, src)) {
-                    return false;
-                }
             }
         }
 
@@ -828,13 +817,6 @@ private:
     }
 
     TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
-        if (!constraint.UsingColumns.empty()) {
-            auto columns = Y();
-            for (const auto& column : constraint.UsingColumns) {
-                columns->Add(column.Build());
-            }
-            return Q(Y(Q(ToString(constraint.Kind)), Q("using"), Q(std::move(columns))));
-        }
         // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
         // Consider the following query:
         // FROM       (VALUES (01)      ) AS a(a)

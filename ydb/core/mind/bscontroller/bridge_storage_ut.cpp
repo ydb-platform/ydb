@@ -1,3 +1,4 @@
+#include "backup_pile_configs.h"
 #include "bridge_storage.h"
 
 #include <ydb/core/blobstorage/base/bridge_events.h>
@@ -6,6 +7,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <google/protobuf/timestamp.pb.h>
+
+#include <set>
 
 using namespace NKikimr;
 using namespace NKikimr::NBsController;
@@ -184,6 +187,94 @@ Y_UNIT_TEST_SUITE(BridgeStorageState) {
         UNIT_ASSERT(result.groups(2).has_physical_group_id());
         UNIT_ASSERT_VALUES_EQUAL(result.groups(2).physical_group_id(), 0);
         UNIT_ASSERT(!result.groups(2).has_storage_pool());
+    }
+
+    Y_UNIT_TEST(BackupConfigRolloutContinuesWhenAnInflightMemberIsDeleted) {
+        TBackupPileConfigs members;
+        std::set<TGroupId> remaining;
+        for (ui32 i = 1; i <= 10; ++i) {
+            const auto id = TGroupId::FromValue(i);
+            remaining.insert(id);
+            members.Add(id, {1, 1, false});
+        }
+        const auto first = members.Next(2);
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 8);
+        for (const auto id : first) {
+            UNIT_ASSERT(remaining.erase(id));
+            members.Remove(id, {1, 1, false});
+            members.Add(id, {2, 1, true});
+        }
+        UNIT_ASSERT(!members.HasUpdates(2));
+        members.Remove(first.front(), {2, 1, true});
+        UNIT_ASSERT(members.HasUpdates(2));
+        const auto next = members.Next(2);
+        UNIT_ASSERT_VALUES_EQUAL(next.size(), 1);
+        UNIT_ASSERT(remaining.erase(next.front()));
+        members.Remove(next.front(), {1, 1, false});
+        members.Add(next.front(), {2, 1, true});
+        members.Remove(first.back(), {2, 1, true});
+        members.Add(first.back(), {2, 2, false});
+        const auto last = members.Next(2);
+        UNIT_ASSERT_VALUES_EQUAL(last.size(), 1);
+        UNIT_ASSERT(remaining.erase(last.front()));
+        UNIT_ASSERT(remaining.empty());
+    }
+
+    Y_UNIT_TEST(BackupConfigRolloutSupersedesAttemptsLoadedAfterRestart) {
+        TBackupPileConfigs members;
+        for (ui32 i = 1; i <= 8; ++i) {
+            members.Add(TGroupId::FromValue(i), {2, 1, true});
+        }
+        const auto initial = TGroupId::FromValue(9);
+        members.Add(initial, {3, Nothing(), true});
+        UNIT_ASSERT(!members.HasUpdates(2));
+        UNIT_ASSERT(members.HasUpdates(3));
+        const auto batch = members.Next(3);
+        UNIT_ASSERT_VALUES_EQUAL(batch.size(), 8);
+        for (const auto id : batch) {
+            members.Remove(id, {2, 1, true});
+            members.Add(id, {3, 1, true});
+        }
+        UNIT_ASSERT(!members.HasUpdates(3));
+        members.Remove(initial, {3, Nothing(), true});
+        members.Add(initial, {1, Nothing(), true});
+        UNIT_ASSERT(members.HasUpdates(3));
+        const auto repair = members.Next(3);
+        UNIT_ASSERT_VALUES_EQUAL(repair.size(), 1);
+        UNIT_ASSERT(repair.front() == initial);
+    }
+
+    Y_UNIT_TEST(BackupPileWaitsForGenerationFencesAtTheAppliedRevision) {
+        TBackupPileConfigs members;
+        const auto first = TGroupId::FromValue(1);
+        const auto second = TGroupId::FromValue(2);
+        members.Add(first, {1, 1, true});
+        members.Add(second, {1, 1, true});
+        UNIT_ASSERT(!members.HasUpdates(1));
+        UNIT_ASSERT(!members.AllReady());
+        members.Remove(first, {1, 1, true});
+        members.Add(first, {1, 1, false});
+        UNIT_ASSERT(!members.AllReady());
+        members.Remove(second, {1, 1, true});
+        UNIT_ASSERT(members.AllReady());
+    }
+
+    Y_UNIT_TEST(BackupMemberReportsVirtualGroupAndRolloutProgress) {
+        TReportBudget budget;
+        NKikimrBridge::TGroupSynchronizationResult result;
+        const TString error = "waiting for BlobDepot";
+        const TBackupMember member{NKikimrBlobStorage::WORKING, 891u, 3u, 2u, &error};
+        UNIT_ASSERT(AppendGroup({501, 703, nullptr, TStringBuf("backup"),
+            {.State = NKikimrBridge::SYNCING}, member}, budget, result));
+        const auto& row = result.groups(0);
+        UNIT_ASSERT_VALUES_EQUAL(row.group_id(), 501);
+        UNIT_ASSERT(!row.has_physical_group_id());
+        UNIT_ASSERT_VALUES_EQUAL(row.virtual_group_id(), 703u);
+        UNIT_ASSERT_VALUES_EQUAL(row.blob_depot_id(), 891u);
+        UNIT_ASSERT_VALUES_EQUAL(row.virtual_group_state(), "WORKING");
+        UNIT_ASSERT_VALUES_EQUAL(row.desired_config_revision(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(row.applied_config_revision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(row.provisioning_error(), error);
     }
 
     Y_UNIT_TEST(LargeUpstreamErrorIsRejectedBeforeAppending) {

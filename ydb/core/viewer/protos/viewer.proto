@@ -365,6 +365,7 @@ message TBridgeInfo {
     // Each fully bridged storage-owning database is counted once, using all required copies in all piles.
     // Shares completeness with BridgeDatabasesComplete; omitted when the BSC snapshot lacks global counts.
     map<string, uint64> DatabaseCountsBySyncStatus = 4;
+    optional uint64 NonBridgeDatabases = 5;
 }
 
 message TClusterInfo {

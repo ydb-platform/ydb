@@ -6744,6 +6744,7 @@
   },
   "UsingLeft_UsingOutput_UsingRight_08fb2c75d9": {
     "schema": "schemas/UsingLeft_UsingOutput_UsingRight_08fb2c75d9.sql",
+    "native_only": true,
     "queries": [
       {
         "query": "queries/effects/KqpEffectsNewRbo_UsingJoinKeysInWrites_002.sql",

@@ -2317,7 +2317,6 @@ private:
 
         TString sessionId = CreateGuidAsString();
         auto state = MakeIntrusive<TPqState>(sessionId, TypesCtx->StrictConfigValidation);
-        state->SupportRtmrMode = false;
         state->AddTransparentPrefixToTransparentSystemColumns = false;
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();

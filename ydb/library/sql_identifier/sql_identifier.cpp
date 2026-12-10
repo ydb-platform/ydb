@@ -1,5 +1,6 @@
 #include "sql_identifier.h"
 
+#include <util/charset/utf8.h>
 #include <util/stream/str.h>
 #include <util/string/split.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -23,6 +24,21 @@ TString QuoteYqlIdentifier(TStringBuf name) {
     }
 
     return result;
+}
+
+std::optional<TString> UnquoteYqlIdentifier(TStringBuf quoted) {
+    if (!quoted.SkipPrefix("`") || !quoted.EndsWith('`') || !IsUtf<StrictUTF8::Yes>(quoted)) {
+        return std::nullopt;
+    }
+
+    TString name;
+    TStringOutput out(name);
+    size_t consumed = 0;
+    if (NYql::UnescapeArbitraryAtom(quoted, '`', &out, &consumed) != NYql::EUnescapeResult::OK || consumed != quoted.size()) {
+        return std::nullopt;
+    }
+
+    return name;
 }
 
 }   // namespace NKikimr

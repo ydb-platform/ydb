@@ -160,6 +160,7 @@ ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror3DC.test
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleBlock42.test_restart_single_node_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleMirror3DC.test_restart_single_node_is_ok
 ydb/tests/functional/secrets py3test.[*/*] chunk
+ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_are_scoped_to_one_database
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[]
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[test-value]
 ydb/tests/functional/serializable py3test.sole chunk
@@ -178,4 +179,5 @@ ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_schem
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_state_storage_workload.py] chunk
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_2
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_read[old_sdk]
+ydb/tests/tools/kqprun/tests/cli test_services.py.TestServices.test_storage_restart_replaces_config_and_preserves_data
 ydb/tools/query_replay/ut py3test.sole chunk

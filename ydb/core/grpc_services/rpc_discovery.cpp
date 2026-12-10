@@ -70,9 +70,9 @@ public:
                 });
             };
             if (matchesAuthority(config.GetTemporaryBalancers())) {
-                HostnamePrefix = "temp-";
+                HostnamePrefix = "tmp-";
             } else if (!matchesAuthority(config.GetGoodBalancers())) {
-                HostnamePrefix = "new-";
+                HostnamePrefix = "bad-";
             }
         }
         // Request-specific hostnames need raw entries instead of the shared serialized response.

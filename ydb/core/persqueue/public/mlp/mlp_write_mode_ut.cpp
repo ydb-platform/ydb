@@ -86,14 +86,6 @@ void CheckWriteMode(const TModeCase& mode) {
     SetWriteMode(setup, topic, mode.Mode);
     AssertWriteRejected(runtime, topic, mode);
 
-    CreateReaderActor(runtime, {
-        .DatabasePath = "/Root",
-        .TopicName = topic,
-        .Consumer = Consumer,
-        .WaitTime = TDuration::Seconds(1),
-    });
-    AssertReadError(runtime, mode.Status, mode.Message);
-
     // Operations on messages received before the mode change stay allowed.
     CreateMessageDeadlineChangerActor(runtime, {
         .DatabasePath = "/Root",
@@ -111,6 +103,18 @@ void CheckWriteMode(const TModeCase& mode) {
         .Messages = {second},
     });
     AssertChangeSucceeded(runtime);
+
+    // The unlocked message must stay hidden while the topic is unavailable/prohibited.
+    CreateReaderActor(runtime, {
+        .DatabasePath = "/Root",
+        .TopicName = topic,
+        .Consumer = Consumer,
+        .WaitTime = TDuration::Seconds(1),
+    });
+    read = GetReadResponse(runtime);
+    UNIT_ASSERT_VALUES_EQUAL_C(read->Status, Ydb::StatusIds::SUCCESS, read->ErrorDescription);
+    UNIT_ASSERT(read->ErrorDescription.empty());
+    UNIT_ASSERT(read->Messages.empty());
 
     CreateCommitterActor(runtime, {
         .DatabasePath = "/Root",

@@ -326,7 +326,7 @@ TStringStream MakeGenInput(ui64 count) {
     TStringStream stream;
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment env(alloc);
-    NMiniKQL::TMemoryUsageInfo memInfo("MakeGenInput");
+    NMiniKQL::TMemoryUsageHolder memInfo("MakeGenInput");
     NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
     auto ui64Type = env.GetUi64Lazy();
     std::pair<TString, NMiniKQL::TType*> member("index", ui64Type);

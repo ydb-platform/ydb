@@ -44,8 +44,16 @@ namespace NKikimr::NBlobDepot {
             const size_t num = SubrequestRelays.erase(executionRelay);
             Y_ABORT_UNLESS(num);
         }
-        requestInFlight.Unlink();
-        ProcessResponse(requestInFlight.Id, std::move(requestInFlight.Context), std::move(response));
+        if (dynamic_cast<TBridgeGenerationCheck*>(requestInFlight.Context.get())) {
+            auto& query = dynamic_cast<TBlobDepotAgent::TQuery&>(*this);
+            if (auto *scan = std::get_if<TEvBlobDepot::TEvBridgeScanResult*>(&response)) {
+                query.HandleGenerationCheck((*scan)->Record);
+            } else {
+                query.EndWithError(NKikimrProto::ERROR, "BlobDepot tablet disconnected");
+            }
+        } else {
+            ProcessResponse(requestInFlight.Id, std::move(requestInFlight.Context), std::move(response));
+        }
     }
 
     void TRequestSender::RegisterRequestInFlight(TRequestInFlight *requestInFlight) {
@@ -57,6 +65,8 @@ namespace NKikimr::NBlobDepot {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, TTabletDisconnected>) {
                 return "TTabletDisconnected";
+            } else if constexpr (std::is_same_v<T, TS3PutResult>) {
+                return value.Error.value_or("OK");
             } else if constexpr (std::is_same_v<T, TKeyResolved>) {
                 return "TKeyResolved";
             } else {
@@ -93,16 +103,27 @@ namespace NKikimr::NBlobDepot {
             {"match", ev->Sender == PipeServerId});
         if (ev->Sender == PipeServerId) {
             Y_ABORT_UNLESS(IsConnected || ev->GetTypeRewrite() == TEvBlobDepot::EvRegisterAgentResult);
+            if constexpr (requires { ev->Get()->Record.GetBridgeGroupGeneration(); }) {
+                if (auto it = TabletRequestInFlight.find(ev->Cookie); it != TabletRequestInFlight.end()) {
+                    if (auto *query = dynamic_cast<TQuery*>(it->Sender)) {
+                        if (ev->Get()->Record.HasBridgeGroupGeneration()) {
+                            query->RacingGeneration = ev->Get()->Record.GetBridgeGroupGeneration();
+                        }
+                    }
+                }
+            }
             OnRequestComplete(ev->Cookie, ev->Get(), TabletRequestInFlight);
         }
     }
 
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvRegisterAgentResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvAllocateIdsResult::TPtr ev);
+    template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvHotWriteCreditResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvBlockResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvQueryBlocksResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvCollectGarbageResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvCommitBlobSeqResult::TPtr ev);
+    template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvBridgeScanResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvResolveResult::TPtr ev);
     template void TBlobDepotAgent::HandleTabletResponse(TEvBlobDepot::TEvPrepareWriteS3Result::TPtr ev);
 
@@ -122,9 +143,17 @@ namespace NKikimr::NBlobDepot {
     template void TBlobDepotAgent::HandleOtherResponse(TEvBlobStorage::TEvPutResult::TPtr ev);
     template void TBlobDepotAgent::HandleOtherResponse(TEvBlobStorage::TEvCheckIntegrityResult::TPtr ev);
 
+    TBlobDepotAgent::TRequestsInFlight::node_type TBlobDepotAgent::ExtractRequest(ui64 id, TRequestsInFlight& map) {
+        auto node = map.extract(id);
+        if (node) {
+            node.value().Unlink();
+        }
+        return node;
+    }
+
     void TBlobDepotAgent::OnRequestComplete(ui64 id, TResponse response, TRequestsInFlight& map,
             std::shared_ptr<TEvBlobStorage::TExecutionRelay> executionRelay) {
-        if (auto node = map.extract(id)) {
+        if (auto node = ExtractRequest(id, map)) {
             auto& requestInFlight = node.value();
             requestInFlight.Sender->OnRequestComplete(requestInFlight, std::move(response), std::move(executionRelay));
         }

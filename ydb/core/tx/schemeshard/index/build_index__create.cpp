@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
@@ -65,6 +66,9 @@ public:
         }
 
         auto subDomainPathId = domainPath.GetPathIdForDomain();
+        if (Self->IsDatabaseFreezeBlocking(subDomainPathId) && !IsImportContinuation(request, subDomainPathId)) {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for index builds");
+        }
         auto subDomainInfo = domainPath.DomainInfo();
         const bool quotaAcquired = subDomainInfo->TryConsumeSchemeQuota(ctx.Now());
 
@@ -131,17 +135,41 @@ public:
                         << "REBUILD INDEX: '" << settings.index().name() << "' is not an index");
                 }
 
+                const auto& existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
+                switch (existingIndex->Type) {
+                    case EIndexType::EIndexTypeGlobalVectorKmeansTree:
+                    case EIndexType::EIndexTypeGlobalHnsw:
+                        if (!Self->EnableRebuildIndex) {
+                            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+                        }
+                        break;
+                    case EIndexType::EIndexTypeGlobal:
+                    case EIndexType::EIndexTypeGlobalUnique:
+                    case EIndexType::EIndexTypeGlobalFulltextPlain:
+                    case EIndexType::EIndexTypeGlobalFulltextRelevance:
+                    case EIndexType::EIndexTypeGlobalFulltextCompact:
+                    case EIndexType::EIndexTypeGlobalFulltextCompactRelevance:
+                    case EIndexType::EIndexTypeGlobalJson:
+                    case EIndexType::EIndexTypeGlobalJsonCompact:
+                        if (!Self->EnableRebuildGlobalSyncIndexes) {
+                            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildGlobalSyncIndexes)");
+                        }
+                        buildInfo->RebuildSourceLocalId = indexPath.Base()->PathId.LocalPathId;
+                        buildInfo->RebuildSourceVersion = existingIndex->AlterVersion;
+                        break;
+                    case EIndexType::EIndexTypeGlobalAsync:
+                        return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is not supported for GLOBAL ASYNC indexes");
+                    default:
+                        return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is not supported for this index type");
+                }
+
                 buildInfo->IsRebuild = true;
                 buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
-                if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+                if (existingIndex->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
                 }
-                for (const auto& child : indexPath.Base()->GetChildren()) {
-                    const auto& impl = Self->PathsById.at(child.second);
-                    if (!impl->Dropped() && Self->GetAliveChildren(impl, NKikimrSchemeOp::EPathTypeCdcStream)) {
-                        return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
-                            "REBUILD INDEX cannot replace an index with active changefeeds");
-                    }
+                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {
                 const auto checks = indexPath.Check();
@@ -193,7 +221,7 @@ public:
             }
 
             TString explain;
-            if (!Prepare(*buildInfo, settings, tableInfo, explain)) {
+            if (!Prepare(*buildInfo, settings, indexPath, tableInfo, explain)) {
                 return makeReply(explain);
             }
 
@@ -211,8 +239,10 @@ public:
             // child builds for the __ydb_row_id column and/or the unique index on it (under this build's
             // shared lock), then builds the fulltext index in rowid mode. See the provisioning prefix
             // in build_index__progress.cpp.
-            const auto classification = NTableIndex::ClassifyFulltextRowId(
-                tableInfo, tablePath.Base()->GetChildren(), Self->Indexes.AsMap(), indexDesc, explain);
+            // Replacements retain the source index's doc_id mode even if row-id infrastructure
+            // has been added to the main table since the source index was created.
+            const auto classification = isRebuild && !buildInfo->IsBuildVectorIndex() ? NTableIndex::TFulltextRowIdClassification{}
+                : NTableIndex::ClassifyFulltextRowId(tableInfo, tablePath.Base()->GetChildren(), Self->Indexes.AsMap(), indexDesc, explain);
             auto enableRowIdMode = [&]() {
                 indexDesc.MutableFulltextIndexDescription()->SetUseRowIdAsDocId(true);
                 // Fulltext index builds always carry a TFulltextIndexDescription. JSON index builds
@@ -410,39 +440,67 @@ public:
     void DoComplete(const TActorContext&) override {}
 
 private:
+    bool IsImportContinuation(const NKikimrIndexBuilder::TEvCreateRequest& request, const TPathId& domainId) const {
+        if (!request.GetInternal() || !request.GetSettings().has_index()) {
+            return false;
+        }
+        const auto freeze = Self->DatabaseFreezeStates.find(domainId);
+        if (freeze == Self->DatabaseFreezeStates.end() || freeze->second.GetParticipantsFixed()) {
+            return false;
+        }
+        const auto importTx = Self->TxIdToImport.find(TTxId(request.GetTxId()));
+        if (importTx == Self->TxIdToImport.end()) {
+            return false;
+        }
+        const auto [importId, itemIdx] = importTx->second;
+        const auto import = Self->Imports.find(importId);
+        if (import == Self->Imports.end() || import->second->DomainPathId != domainId
+            || import->second->IsFinished() || itemIdx >= import->second->Items.size())
+        {
+            return false;
+        }
+        const auto& item = import->second->Items[itemIdx];
+        if (item.State != TImportInfo::EState::BuildIndexes || item.SubState != TImportInfo::TItem::ESubState::Proposed) {
+            return false;
+        }
+        // Freeze already waits for this import. Let its pending index build
+        // finish before fixing the participants, including the new index shards.
+        const auto tablePath = TPath::Resolve(request.GetSettings().source_path(), Self);
+        return tablePath.IsResolved() && tablePath.Base()->PathId == item.DstPathId;
+    }
+
     bool Prepare(TIndexBuildInfo& buildInfo, const NKikimrIndexBuilder::TIndexBuildSettings& settings,
-                 TTableInfo::TPtr tableInfo, TString& explain) {
+                 const TPath& indexPath, TTableInfo::TPtr tableInfo, TString& explain) {
         Y_ASSERT(settings.has_index());
-        auto index = settings.index();
+        const auto& index = settings.index();
+        buildInfo.IndexName = index.name();
+        buildInfo.IndexColumns.assign(index.index_columns().begin(), index.index_columns().end());
+        buildInfo.DataColumns.assign(index.data_columns().begin(), index.data_columns().end());
+
         TTableIndexInfo::TPtr existingIndex;
         if (buildInfo.IsRebuild) {
-            const auto indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
             existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
-            // Inherit keys and covered columns independently before deriving build settings.
-            if (index.index_columns().empty()) {
-                index.mutable_index_columns()->Assign(existingIndex->IndexKeys.begin(), existingIndex->IndexKeys.end());
+            if (buildInfo.IndexColumns.empty()) {
+                buildInfo.IndexColumns = existingIndex->IndexKeys;
             }
-            if (index.data_columns().empty()) {
-                index.mutable_data_columns()->Assign(existingIndex->IndexDataColumns.begin(), existingIndex->IndexDataColumns.end());
+            if (buildInfo.DataColumns.empty()) {
+                buildInfo.DataColumns = existingIndex->IndexDataColumns;
             }
-            // Preserve fulltext settings and row-id mode, including for JSON indexes.
-            if (const auto* fulltextDesc = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(
-                &existingIndex->SpecializedIndexDescription)) {
-                buildInfo.SpecializedIndexDescription = *fulltextDesc;
+            if (const auto* fulltext = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(
+                    &existingIndex->SpecializedIndexDescription)) {
+                buildInfo.SpecializedIndexDescription = *fulltext;
             }
         }
         const bool useCompactFulltext = existingIndex
             ? NTableIndex::IsCompactFulltextIndex(existingIndex->Type)
             : Self->EnableCompactFulltextIndex;
 
-        buildInfo.IndexName = index.name();
-        buildInfo.IndexColumns.assign(index.index_columns().begin(), index.index_columns().end());
-        buildInfo.DataColumns.assign(index.data_columns().begin(), index.data_columns().end());
+        if (existingIndex && NTableIndex::TryConvertIndexType(index.type_case(), useCompactFulltext) != existingIndex->Type) {
+            explain = "REBUILD INDEX cannot change index type";
+            return false;
+        }
 
         switch (index.type_case()) {
-        case Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex:
-            explain = "HNSW index implementation is not available yet";
-            return false;
         case Ydb::Table::TableIndex::TypeCase::TYPE_NOT_SET:
             explain = "Invalid or unset index type";
             return false;
@@ -463,27 +521,49 @@ private:
             buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique;
             break;
         }
-        case Ydb::Table::TableIndex::TypeCase::kGlobalVectorKmeansTreeIndex: {
-            buildInfo.BuildKind = buildInfo.IndexColumns.size() == 1
+        case Ydb::Table::TableIndex::TypeCase::kGlobalVectorKmeansTreeIndex:
+        case Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex: {
+            const bool isHnsw = index.type_case()
+                == Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex;
+            if (isHnsw && !Self->EnableHnswIndex) {
+                explain = "HNSW index support is disabled (EnableHnswIndex)";
+                return false;
+            }
+            const auto& requestedSettings = isHnsw
+                ? index.global_hnsw_index().vector_settings()
+                : index.global_vector_kmeans_tree_index().vector_settings();
+            buildInfo.BuildKind = index.index_columns().size() == 1
                 ? TIndexBuildInfo::EBuildKind::BuildVectorIndex
                 : TIndexBuildInfo::EBuildKind::BuildPrefixedVectorIndex;
-            buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
+            buildInfo.IndexType = isHnsw
+                ? NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw
+                : NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
             NKikimrSchemeOp::TVectorIndexKmeansTreeDescription vectorIndexKmeansTreeDescription;
 
             if (buildInfo.IsRebuild) {
                 // For rebuild: start from existing index settings, then merge user overrides
-                const auto* existingDesc = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
-                    &existingIndex->SpecializedIndexDescription);
-                if (!existingDesc) {
-                    explain = "REBUILD INDEX cannot change index type";
-                    return false;
+                if (isHnsw) {
+                    const auto* description = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+                        &existingIndex->SpecializedIndexDescription);
+                    if (!description) {
+                        explain = "REBUILD INDEX: HNSW index description is missing or does not match index type";
+                        return false;
+                    }
+                    *vectorIndexKmeansTreeDescription.MutableSettings() = description->GetSettings();
+                } else {
+                    const auto* description = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
+                        &existingIndex->SpecializedIndexDescription);
+                    if (!description) {
+                        explain = "REBUILD INDEX: KMeans index description is missing or does not match index type";
+                        return false;
+                    }
+                    vectorIndexKmeansTreeDescription = *description;
                 }
-                vectorIndexKmeansTreeDescription = *existingDesc;
                 // Merge user-provided settings over existing ones
-                const auto& userSettings = index.global_vector_kmeans_tree_index().vector_settings();
+                const auto& userSettings = requestedSettings;
                 if (userSettings.has_settings()) {
                     const auto& userVectorSettings = userSettings.settings();
-                    const auto& existingVectorSettings = existingDesc->GetSettings().settings();
+                    const auto& existingVectorSettings = vectorIndexKmeansTreeDescription.GetSettings().settings();
                     if (userVectorSettings.has_metric() && userVectorSettings.metric() != existingVectorSettings.metric()) {
                         explain = "REBUILD INDEX cannot change metric (distance/similarity)";
                         return false;
@@ -499,30 +579,49 @@ private:
                 }
                 vectorIndexKmeansTreeDescription.MutableSettings()->MergeFrom(userSettings);
             } else {
-                *vectorIndexKmeansTreeDescription.MutableSettings() = index.global_vector_kmeans_tree_index().vector_settings();
+                *vectorIndexKmeansTreeDescription.MutableSettings() = requestedSettings;
             }
 
-            if (!NKikimr::NKMeans::ValidateSettingsPartial(vectorIndexKmeansTreeDescription.GetSettings(), explain)) {
+            auto& treeSettings = *vectorIndexKmeansTreeDescription.MutableSettings();
+            using TValidate = bool (*)(const Ydb::Table::KMeansTreeSettings&, TString&);
+            const TValidate validatePartial = isHnsw
+                ? NKikimr::NKMeans::ValidateHnswSettingsPartial
+                : static_cast<TValidate>(NKikimr::NKMeans::ValidateSettingsPartial);
+            const TValidate validate = isHnsw
+                ? NKikimr::NKMeans::ValidateHnswSettings
+                : static_cast<TValidate>(NKikimr::NKMeans::ValidateSettings);
+            if (!validatePartial(treeSettings, explain)) {
                 return false;
             }
-
-            if (!NKikimr::NKMeans::ValidateSettings(vectorIndexKmeansTreeDescription.GetSettings(), explain)) {
-                ui64 rowCount = tableInfo->GetStats().Aggregated.RowCount;
-                const bool isPrefixed = buildInfo.IndexColumns.size() > 1;
-                NKikimr::NKMeans::AutoSelectKMeansSettings(*vectorIndexKmeansTreeDescription.MutableSettings(), rowCount, isPrefixed);
-                if (isPrefixed) {
-                    vectorIndexKmeansTreeDescription.MutableSettings()->set_adaptive_clusters(true);
+            if (!validate(treeSettings, explain)) {
+                if (isHnsw) {
+                    if (!NKikimr::NKMeans::AutoSelectHnswSettings(treeSettings,
+                            tableInfo->GetStats().Aggregated.DataSize, explain)) {
+                        return false;
+                    }
+                } else {
+                    const ui64 rowCount = tableInfo->GetStats().Aggregated.RowCount;
+                    const bool isPrefixed = index.index_columns().size() > 1;
+                    NKikimr::NKMeans::AutoSelectKMeansSettings(treeSettings, rowCount, isPrefixed);
+                    if (isPrefixed) {
+                        treeSettings.set_adaptive_clusters(true);
+                    }
                 }
             }
 
-            const auto& kmSettings = vectorIndexKmeansTreeDescription.GetSettings();
+            const auto& kmSettings = treeSettings;
             const auto& vectorSettings = kmSettings.settings();
             const bool needVectorAutodetect = NKikimr::NKMeans::NeedsVectorSettingsAutoSelect(vectorSettings);
-            if (!NKikimr::NKMeans::ValidateSettings(kmSettings, explain) && !needVectorAutodetect) {
+            if (!validate(kmSettings, explain) && !needVectorAutodetect) {
                 return false;
             }
 
-            buildInfo.SpecializedIndexDescription = vectorIndexKmeansTreeDescription;
+            if (isHnsw) {
+                auto& description = buildInfo.SpecializedIndexDescription.emplace<NKikimrSchemeOp::THnswIndexDescription>();
+                *description.MutableSettings() = treeSettings;
+            } else {
+                buildInfo.SpecializedIndexDescription = vectorIndexKmeansTreeDescription;
+            }
             buildInfo.KMeans.K = kmSettings.clusters();
             buildInfo.KMeans.Levels = buildInfo.IsBuildPrefixedVectorIndex() + kmSettings.levels();
             buildInfo.KMeans.IsPrefixed = buildInfo.IsBuildPrefixedVectorIndex();
@@ -536,7 +635,7 @@ private:
                 : NTableIndex::NKMeans::DefaultOverlapRatio;
 
             if (!needVectorAutodetect) {
-                buildInfo.Clusters = NKikimr::NKMeans::CreateClusters(vectorSettings, buildInfo.KMeans.Rounds, explain);
+                buildInfo.Clusters = NKikimr::NKMeans::CreateClusters(buildInfo.GetKMeansVectorSettings(), buildInfo.KMeans.Rounds, explain);
             } else {
                 buildInfo.KMeans.NeedVectorAutodetect = true;
                 buildInfo.Clusters = nullptr;
@@ -547,7 +646,7 @@ private:
             auto type = useCompactFulltext
                 ? EIndexType::EIndexTypeGlobalFulltextCompact
                 : EIndexType::EIndexTypeGlobalFulltextPlain;
-            if (!PrepareFulltext(buildInfo, type, index.global_fulltext_plain_index().fulltext_settings(), explain)) {
+            if (!PrepareFulltext(buildInfo, type, index.global_fulltext_plain_index().fulltext_settings(), settings, explain)) {
                 return false;
             }
             break;
@@ -556,7 +655,7 @@ private:
             auto type = useCompactFulltext
                 ? EIndexType::EIndexTypeGlobalFulltextCompactRelevance
                 : EIndexType::EIndexTypeGlobalFulltextRelevance;
-            if (!PrepareFulltext(buildInfo, type, index.global_fulltext_relevance_index().fulltext_settings(), explain)) {
+            if (!PrepareFulltext(buildInfo, type, index.global_fulltext_relevance_index().fulltext_settings(), settings, explain)) {
                 return false;
             }
             break;
@@ -581,85 +680,48 @@ private:
             return false;
         };
 
-        if (existingIndex && buildInfo.IndexType != existingIndex->Type) {
-            explain = "REBUILD INDEX cannot change index type";
-            return false;
+        if (buildInfo.IsBuildVectorIndex()) {
+            buildInfo.BuildKind = buildInfo.IndexColumns.size() == 1
+                ? TIndexBuildInfo::EBuildKind::BuildVectorIndex
+                : TIndexBuildInfo::EBuildKind::BuildPrefixedVectorIndex;
         }
 
+        const bool rebuildGlobal = buildInfo.IsRebuild && !buildInfo.IsBuildVectorIndex();
         Ydb::StatusIds::StatusCode status;
-        if (!FillIndexTablePartitioning(buildInfo.ImplTableDescriptions, index, status, explain)) {
+        if (!FillIndexTablePartitioning(buildInfo.ImplTableDescriptions, index, status, explain, rebuildGlobal)) {
             return false;
         }
-        if (existingIndex) {
-            const auto indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
-            const bool sameKeys = existingIndex->IndexKeys == buildInfo.IndexColumns;
-            // Keep API slot order, including the absent dictionary of compact relevance.
-            // Retain request presence: an empty partition_at_keys explicitly requests one partition.
-            TVector<std::pair<const char*, const Ydb::Table::GlobalIndexSettings*>> implSettings;
-            switch (index.type_case()) {
-            case Ydb::Table::TableIndex::kGlobalIndex:
-                implSettings = {{NTableIndex::ImplTable, &index.global_index().settings()}};
-                break;
-            case Ydb::Table::TableIndex::kGlobalAsyncIndex:
-                implSettings = {{NTableIndex::ImplTable, &index.global_async_index().settings()}};
-                break;
-            case Ydb::Table::TableIndex::kGlobalUniqueIndex:
-                implSettings = {{NTableIndex::ImplTable, &index.global_unique_index().settings()}};
-                break;
-            case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex: {
-                const auto& vector = index.global_vector_kmeans_tree_index();
-                implSettings = {{NTableIndex::NKMeans::LevelTable, &vector.level_table_settings()},
-                    {NTableIndex::NKMeans::PostingTable, &vector.posting_table_settings()},
-                    {NTableIndex::NKMeans::PrefixTable, &vector.prefix_table_settings()}};
-                break;
-            }
-            case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
-                implSettings = {{NTableIndex::ImplTable, &index.global_fulltext_plain_index().settings()}};
-                break;
-            case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex: {
-                const auto& fulltext = index.global_fulltext_relevance_index();
-                implSettings = {{NTableIndex::NFulltext::DictTable, &fulltext.dict_table_settings()},
-                    {NTableIndex::NFulltext::DocsTable, &fulltext.docs_table_settings()},
-                    {NTableIndex::NFulltext::StatsTable, &fulltext.stats_table_settings()},
-                    {NTableIndex::ImplTable, &fulltext.posting_table_settings()}};
-                break;
-            }
-            case Ydb::Table::TableIndex::kGlobalJsonIndex:
-                implSettings = {{NTableIndex::ImplTable, &index.global_json_index().settings()}};
-                break;
-            default:
-                explain = "REBUILD INDEX is not supported for this index type";
-                return false;
-            }
-            for (size_t position = 0; position < buildInfo.ImplTableDescriptions.size(); ++position) {
-                const auto& [name, requested] = implSettings.at(position);
-                const auto implPath = indexPath.Child(TString(name));
-                if (!implPath.IsResolved()) {
-                    continue; // Compact dictionaries and newly added vector prefixes have no source table.
+        if (rebuildGlobal) {
+            // The public relevance index has a dictionary settings slot even in the compact format.
+            const auto layoutType = existingIndex->Type == EIndexType::EIndexTypeGlobalFulltextCompactRelevance
+                ? EIndexType::EIndexTypeGlobalFulltextRelevance : existingIndex->Type;
+            const auto names = NTableIndex::GetImplTables(layoutType, buildInfo.IndexColumns);
+            Y_ENSURE(names.size() == buildInfo.ImplTableDescriptions.size());
+            for (size_t i = 0; i < names.size(); ++i) {
+                const auto implPath = indexPath.Child(TString(names[i]));
+                if (!implPath.IsResolved() || implPath.IsDeleted()) {
+                    continue; // Compact relevance has no dictionary.
                 }
-                const auto& implInfo = *Self->Tables.at(implPath.Base()->PathId);
-                const auto& oldConfig = implInfo.PartitionConfig();
-                auto& description = buildInfo.ImplTableDescriptions.at(position);
+                const auto& impl = *Self->Tables.at(implPath.Base()->PathId);
+                auto& description = buildInfo.ImplTableDescriptions[i];
                 auto& config = *description.MutablePartitionConfig();
-                config.MutableColumnFamilies()->CopyFrom(oldConfig.GetColumnFamilies());
+                const auto& oldConfig = impl.PartitionConfig();
+                if (oldConfig.HasCompactionPolicy()) {
+                    *config.MutableCompactionPolicy() = oldConfig.GetCompactionPolicy();
+                }
                 if (oldConfig.HasPartitioningPolicy()) {
-                    auto changes = config.GetPartitioningPolicy();
-                    if (!requested->partitioning_settings().min_partitions_count()
-                        && requested->partitions_case() == Ydb::Table::GlobalIndexSettings::PARTITIONS_NOT_SET) {
-                        // Creation defaults must not overwrite an omitted rebuild setting.
-                        changes.ClearMinPartitionsCount();
-                    }
                     auto policy = oldConfig.GetPartitioningPolicy();
-                    policy.MergeFrom(changes);
-                    config.MutablePartitioningPolicy()->CopyFrom(policy);
+                    policy.MergeFrom(config.GetPartitioningPolicy());
+                    *config.MutablePartitioningPolicy() = std::move(policy);
                 }
-                if (!config.FollowerGroupsSize()) {
-                    config.MutableFollowerGroups()->CopyFrom(oldConfig.GetFollowerGroups());
-                }
-                if (sameKeys && requested->partitions_case() == Ydb::Table::GlobalIndexSettings::PARTITIONS_NOT_SET) {
-                    const auto& partitions = implInfo.GetPartitions();
-                    for (size_t i = 0; i + 1 < partitions.size(); ++i) {
-                        description.AddSplitBoundary()->SetSerializedKeyPrefix(partitions[i]->EndOfRange);
+                if (existingIndex->IndexKeys == buildInfo.IndexColumns
+                    && !description.HasUniformPartitionsCount() && !description.SplitBoundarySize()) {
+                    const auto& partitions = impl.GetPartitions();
+                    if (partitions.size() == 1) {
+                        description.SetUniformPartitionsCount(1);
+                    }
+                    for (size_t part = 0; part + 1 < partitions.size(); ++part) {
+                        description.AddSplitBoundary()->SetSerializedKeyPrefix(partitions[part]->EndOfRange);
                     }
                 }
             }
@@ -667,7 +729,9 @@ private:
         return true;
     }
 
-    bool PrepareFulltext(TIndexBuildInfo& buildInfo, NKikimrSchemeOp::EIndexType indexType, const Ydb::Table::FulltextIndexSettings& settings, TString& explain) {
+    bool PrepareFulltext(TIndexBuildInfo& buildInfo, NKikimrSchemeOp::EIndexType indexType,
+                         const Ydb::Table::FulltextIndexSettings& settings,
+                         const NKikimrIndexBuilder::TIndexBuildSettings& request, TString& explain) {
         if (!Self->EnableFulltextIndex) {
             explain = "Fulltext index support is disabled";
             return false;
@@ -684,6 +748,17 @@ private:
         }
         if (!buildInfo.IsRebuild || !settings.columns().empty()) {
             *fulltextIndexDescription.MutableSettings() = settings;
+        } else if (fulltextIndexDescription.GetSettings().columns_size() == 1 && !buildInfo.IndexColumns.empty()) {
+            fulltextIndexDescription.MutableSettings()->mutable_columns(0)->set_column(buildInfo.IndexColumns.back());
+        }
+        if (request.has_fulltext_analyzer_overrides()) {
+            if (!buildInfo.IsRebuild || fulltextIndexDescription.GetSettings().columns_size() != 1) {
+                explain = "Analyzer overrides require a fulltext index to rebuild";
+                return false;
+            }
+            const auto& overrides = request.fulltext_analyzer_overrides();
+            auto& analyzers = *fulltextIndexDescription.MutableSettings()->mutable_columns(0)->mutable_analyzers();
+            NKikimr::NFulltext::ApplyRebuildAnalyzerOverrides(analyzers, overrides.analyzers(), overrides.replace());
         }
         buildInfo.IndexType = indexType;
         buildInfo.BuildKind = TIndexBuildInfo::EBuildKind::BuildFulltext;

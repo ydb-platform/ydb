@@ -119,7 +119,7 @@ public:
 
 
 TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new TDataShardMiniKQLFactory(this))
     , PersistentPipeCache(MakePipePerNodeCacheID(EPipePerNodeCache::Persistent))
     , SchemeShardPipeRetryPolicy({})
@@ -302,8 +302,7 @@ void TDataShard::Cleanup(const TActorContext& ctx) {
 void TDataShard::Die(const TActorContext& ctx) {
     InvalidateHnswIndexes();
     if (HnswCacheMemoryTracker) {
-        Send(NMemory::MakeMemoryControllerId(),
-            new NMemory::TEvConsumerUnregister(NMemory::EMemoryConsumerKind::SharedCache, true));
+        Send(MakeHnswCacheId(), new TEvHnswCache::TEvUnregister());
     }
     if (InMemoryRestoreActor) {
         InMemoryRestoreActor->OnTabletDead();
@@ -1685,7 +1684,8 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
         NIceDb::TUpdate<Schema::SchemaOperations::Success>(op.Success),
         NIceDb::TUpdate<Schema::SchemaOperations::Error>(op.Error),
         NIceDb::TUpdate<Schema::SchemaOperations::DataSize>(op.BytesProcessed),
-        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed)
+        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed),
+        NIceDb::TUpdate<Schema::SchemaOperations::DataDigest>(op.DataDigest.SerializeAsString())
     );
 }
 
@@ -1736,6 +1736,9 @@ void TDataShard::NotifySchemeshard(const TActorContext& ctx, ui64 txId) {
             result->SetExplain(op->Error);
             result->SetBytesProcessed(op->BytesProcessed);
             result->SetRowsProcessed(op->RowsProcessed);
+            if (op->Success && !op->DataDigest.GetConfirmed().empty()) {
+                result->SetDataDigest(op->DataDigest.GetConfirmed());
+            }
             break;
         }
         default:
@@ -2063,6 +2066,8 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
 
     NKikimrSchemeOp::TTableDescription schema;
     newTableInfo->GetSchema(schema);
+    newId.ToProto(schema.MutablePathId());
+    schema.SetId_Deprecated(newId.LocalPathId);
     for (auto& indexDesc: *schema.MutableTableIndexes()) {
         Y_ENSURE(indexDesc.HasPathOwnerId() && indexDesc.HasLocalPathId());
         auto prevPathId = TPathId(indexDesc.GetPathOwnerId(), indexDesc.GetLocalPathId());
@@ -2073,8 +2078,22 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
         indexDesc.SetLocalPathId(newPathId.LocalPathId);
 
         auto node = newTableInfo->Indexes.extract(prevPathId);
+        Y_ENSURE(!node.empty());
         node.key() = newPathId;
         newTableInfo->Indexes.insert(std::move(node));
+    }
+    if (schema.HasLocalHnswIndex() && schema.GetLocalHnswIndex().HasIndexId()) {
+        auto& indexDesc = *schema.MutableLocalHnswIndex();
+        const auto prevPathId = TPathId::FromProto(indexDesc.GetIndexId());
+        if (const auto it = remap.find(prevPathId); it != remap.end()) {
+            const auto& newPathId = it->second;
+            newPathId.ToProto(indexDesc.MutableIndexId());
+            auto hnswNode = newTableInfo->HnswIndexes.extract(prevPathId);
+            if (!hnswNode.empty()) {
+                hnswNode.key() = newPathId;
+                newTableInfo->HnswIndexes.insert(std::move(hnswNode));
+            }
+        }
     }
     newTableInfo->SetSchema(schema);
 
@@ -2895,6 +2914,8 @@ public:
         , ReadStep(readStep)
         , ObservedStep(observedStep)
     {}
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(Self->MediatorStateRestoreTxPending);
@@ -4195,7 +4216,9 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
     PruneHnswIndexes();
+    CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
+    SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
@@ -4677,7 +4700,9 @@ void TDataShard::Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& e
 }
 
 void TDataShard::Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx) {
-    if (ev->Get()->SourceType == NMemory::TEvConsumerRegister::EventType) {
+    if (ev->Get()->SourceType == TEvHnswCache::TEvRegister::EventType) {
+        HnswCacheRegistrationPending = false;
+        HnswCacheRegistrationComplete = true;
         // Some embedded runtimes, including tests, have no controller.
         // Distinguish that disabled cache from a pending first limit grant.
         if (HnswCacheMemoryTracker) {
@@ -4916,6 +4941,8 @@ public:
         , Ev(std::move(ev))
     { }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
@@ -5065,6 +5092,8 @@ public:
         : TTransactionBase(self)
         , Ev(std::move(ev))
     { }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;

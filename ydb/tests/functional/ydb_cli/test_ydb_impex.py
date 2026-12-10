@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import pty
+import pexpect
 import re
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -63,8 +64,7 @@ DATA_ARRAY["csv"] = ["""key,id,value
 7777,7777,"seven"
 """]
 
-DATA_ARRAY_BAD_HEADER["csv"] = DATA_ARRAY["csv"]
-DATA_ARRAY_BAD_HEADER["csv"][0].replace("key,id,value", 'a,b,c')
+DATA_ARRAY_BAD_HEADER["csv"] = [data.replace("key,id,value", "a,b,c", 1) for data in DATA_ARRAY["csv"]]
 
 DATA_END_LINES["csv"] = DATA["csv"].replace("\n", ",\n")
 
@@ -72,8 +72,7 @@ DATA["tsv"] = DATA["csv"].replace(',', '\t')
 DATA_EXCESS["tsv"] = DATA_EXCESS["csv"].replace(',', '\t')
 
 DATA_ARRAY["tsv"] = list(map(lambda s: s.replace(',', '\t'), DATA_ARRAY["csv"]))
-DATA_ARRAY_BAD_HEADER["tsv"] = DATA_ARRAY["tsv"]
-DATA_ARRAY_BAD_HEADER["tsv"][0].replace("key\tid\tvalue", 'a\tb\tc')
+DATA_ARRAY_BAD_HEADER["tsv"] = [data.replace("key\tid\tvalue", "a\tb\tc", 1) for data in DATA_ARRAY["tsv"]]
 
 DATA_END_LINES["tsv"] = DATA["tsv"].replace('\n', '\t\n')
 
@@ -146,6 +145,19 @@ def create_table(session, path, table_type):
     session.execute_scheme(query)
 
 
+def test_tools_infer_csv_quotes_identifiers(tmp_path):
+    csv_path = tmp_path / "input.csv"
+    csv_path.write_text("1,2\n3,4\n")
+    result = yatest.common.execute([
+        ydb_bin(), "tools", "infer", "csv", str(csv_path),
+        "--columns", "key\az,qty", "--path", "sales??2026\\`archive\\",
+    ])
+    ddl = result.std_out.decode("utf-8")
+    assert r"CREATE TABLE `sales??2026\x5C``archive\x5C`" in ddl
+    assert r"`key\az` Int64 NOT NULL" in ddl
+    assert r"PRIMARY KEY (`key\az`)" in ddl
+
+
 @pytest.mark.parametrize("table_type", ["row", "column"])
 class TestImpex(BaseCliTestWithDatabase):
 
@@ -206,42 +218,41 @@ class TestImpex(BaseCliTestWithDatabase):
             with path.open("w") as f:
                 f.writelines(data)
 
-    def run_import(self, ftype, data, additional_args=[], add_bom=False):
+    def run_import(self, ftype, data, additional_args=[], add_bom=False, threads=2):
         path = self.tmp_path / "tempinput.{}".format(ftype)
         self.write_data_to_tmp_file(path, add_bom, data)
-        self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path, "-i", str(path)] + self.get_header_flag(ftype) + additional_args)
+        thread_args = ["--threads", str(threads)] if threads is not None else []
+        self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path, "-i", str(path)] + self.get_header_flag(ftype) + thread_args + additional_args)
 
     def run_import_from_stdin(self, ftype, data, additional_args=[], add_bom=False, env=None):
         path = self.tmp_path / "tempinput.{}".format(ftype)
         self.write_data_to_tmp_file(path, add_bom, data)
         with (path).open("r") as f:
-            self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path] + self.get_header_flag(ftype) + additional_args, stdin=f, env=env)
+            self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path, "--threads", "2"] + self.get_header_flag(ftype) + additional_args, stdin=f, env=env)
 
     def run_import_multiple_files(self, ftype, files_count, additional_args=[]):
-        args = ["import", "file", ftype, "-p", self.table_path] + self.get_header_flag(ftype) + additional_args
+        args = ["import", "file", ftype, "-p", self.table_path, "--threads", "2"] + self.get_header_flag(ftype) + additional_args
         for i in range(files_count):
             args.append(str(self.tmp_path / "tempinput{}.{}".format(i, ftype)))
         self.execute_ydb_cli_command(args)
 
     def run_import_multiple_files_and_stdin(self, ftype, files_count, additional_args=[]):
-        args = ["import", "file", ftype, "-p", self.table_path] + self.get_header_flag(ftype) + additional_args
+        args = ["import", "file", ftype, "-p", self.table_path, "--threads", "2"] + self.get_header_flag(ftype) + additional_args
         for i in range(1, files_count):
             args.append(str(self.tmp_path / "tempinput{}.{}".format(i, ftype)))
         with (self.tmp_path / "tempinput0.{}".format(ftype)).open("r") as f:
             self.execute_ydb_cli_command(args, stdin=f)
-
-    def run_import_parquet(self, data):
-        path = self.tmp_path / "tempinput.parquet"
-        with path.open("w"):
-            pq.write_table(data, str(path), version="2.4")
-        self.execute_ydb_cli_command(["import", "file", "parquet", "-p", self.table_path, "-i", str(path)])
 
     def run_export(self, format):
         if format == "json":
             format = "json-unicode"
         query = "SELECT `key`, `id`, `value` FROM `{}` ORDER BY `key`".format(self.table_path)
         output_file_name = str(self.tmp_path / "result.output")
-        self.execute_ydb_cli_command(["table", "query", "execute", "-q", query, "-t", "scan", "--format", format], stdout=output_file_name)
+        with open(os.devnull, "rb") as stdin:
+            self.execute_ydb_cli_command(
+                ["table", "query", "execute", "-q", query, "-t", "scan", "--format", format],
+                stdin=stdin, stdout=output_file_name,
+            )
         return yatest.common.canonical_file(output_file_name, local=True, universal_lines=True)
 
     def validate_gen_data(self):
@@ -253,7 +264,9 @@ class TestImpex(BaseCliTestWithDatabase):
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_simple(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.run_import(ftype, DATA[ftype], additional_args)
+        # Keep default parallelism covered for both table types with plain CSV.
+        threads = None if ftype == "csv" and not additional_args else 2
+        self.run_import(ftype, DATA[ftype], additional_args, threads=threads)
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ONLY_CSV_TSV_PARAMS)
@@ -303,22 +316,38 @@ class TestImpex(BaseCliTestWithDatabase):
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_multiple_files(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.write_array_to_files(DATA_ARRAY[ftype], ftype)
-        self.run_import_multiple_files(ftype, len(DATA_ARRAY[ftype]), additional_args)
+        batch = tmp_path / "batch"
+        for index, contents in enumerate(DATA_ARRAY[ftype]):
+            path = batch / f"day-{index // 2}" / f"part-{index}.{ftype.upper()}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+        # An export directory may also contain metadata and unpublished parts.
+        unpublished = self.get_header(ftype) + self.get_row_in_format(ftype, 999, 9999, "unpublished")
+        (batch / "manifest.txt").write_text(unpublished)
+        (batch / f".partial.{ftype}").write_text(unpublished)
+        (batch / ".staging").mkdir()
+        (batch / ".staging" / f"unpublished.{ftype}").write_text(unpublished)
+        self.execute_ydb_cli_command([
+            "import", "file", ftype, "-p", self.table_path, "--threads", "2",
+        ] + self.get_header_flag(ftype) + additional_args + [str(batch)])
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_multiple_files_and_stdin(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
         self.write_array_to_files(DATA_ARRAY[ftype], ftype)
-        self.run_import_multiple_files(ftype, len(DATA_ARRAY[ftype]), additional_args)
+        # Send each JSON record as its own batch, alongside the file inputs.
+        args = additional_args + (["--batch-bytes", "1"] if ftype == "json" else [])
+        self.run_import_multiple_files_and_stdin(ftype, len(DATA_ARRAY[ftype]), args)
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ONLY_CSV_TSV_PARAMS)
     def test_multiple_files_and_columns_opt(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
         self.write_array_to_files(DATA_ARRAY_BAD_HEADER[ftype], ftype)
-        self.run_import_multiple_files(ftype, len(DATA_ARRAY_BAD_HEADER[ftype]), ["--columns", self.get_header(ftype)] + additional_args)
+        # Override the source headers with a mapping copied from a CRLF file.
+        column_names = self.get_header(ftype).rstrip("\n") + "\r\n"
+        self.run_import_multiple_files(ftype, len(DATA_ARRAY_BAD_HEADER[ftype]), ["--columns", column_names] + additional_args)
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
@@ -328,11 +357,147 @@ class TestImpex(BaseCliTestWithDatabase):
         self.run_import_multiple_files(ftype, FILES_COUNT, additional_args)
         return self.validate_gen_data()
 
-    @pytest.mark.skip("test is failing right now")
-    def test_format_parquet(self, tmp_path, request, table_type):
+    def test_parquet_import_in_terminal(self, tmp_path, request, table_type):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.run_import_parquet(DATA_PARQUET)
-        return self.run_export("csv")
+        path = tmp_path / "orders.parquet"
+        pq.write_table(DATA_PARQUET, str(path), version="2.0")
+        args = ["-e", self.grpc_endpoint(), "-d", self.root_dir,
+                "import", "file", "parquet", "-p", self.table_path, str(path)]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", dimensions=(24, 120), timeout=60) as cli:
+            cli.expect_exact("100%")
+            cli.expect_exact("completed")
+            cli.expect(pexpect.EOF)
+        assert cli.exitstatus == 0
+
+        query = f"SELECT key, id, value FROM `{self.table_path}` ORDER BY key"
+        result = self.execute_ydb_cli_command(["sql", "-s", query, "--format", "json-unicode-array"])
+        rows = [(int(row["key"]), int(row["id"]), row["value"]) for row in json.loads(result.stdout)]
+        assert rows == list(zip(*(column.to_pylist() for column in ARRAYS)))
+
+    @pytest.mark.parametrize("arrow_type,ydb_type,value", [
+        (pa.large_string(), "Utf8", "abc"),
+        (pa.large_binary(), "String", b"abc"),
+    ], ids=["large_string", "large_binary"])
+    def test_parquet_large_offsets_report_server_error(self, tmp_path, request, table_type, arrow_type, ydb_type, value):
+        table_path = self.root_dir + "/" + request.node.name
+        partition_by = "PARTITION BY HASH(key)" if table_type == "column" else ""
+        self.session.execute_scheme(f"""
+            CREATE TABLE `{table_path}` (
+                key {ydb_type} NOT NULL,
+                PRIMARY KEY(key)
+            )
+            {partition_by}
+            WITH (STORE = {table_type})
+        """)
+
+        # A single large-offset column with one nonempty row used to be counted
+        # as zero bytes, causing division by zero before the BulkUpsert request.
+        path = tmp_path / "large_offsets.parquet"
+        data = pa.Table.from_arrays([pa.array([value], type=arrow_type)], names=["key"])
+        pq.write_table(data, str(path), use_dictionary=False, version="2.0")
+        assert pq.read_schema(str(path)).field("key").type == arrow_type
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            with os.fdopen(slave_fd, "rb") as terminal:
+                result = self.execute_ydb_cli_command([
+                    "import", "file", "parquet", "--path", table_path,
+                    "--threads", "1", str(path),
+                ], stdin=terminal, check_exit_code=False)
+        finally:
+            os.close(master_fd)
+
+        # BulkUpsert currently rejects large-offset Arrow types. The CLI must
+        # report that server error and exit normally instead of crashing.
+        assert result.exit_code == 1, result.stderr
+        assert f"Cannot convert arrow type to ydb one: {arrow_type}" in result.stderr, result.stderr
+
+    @pytest.mark.parametrize("arrow_type,ydb_type,value", [
+        (pa.string(), "Utf8", "x"),
+        (pa.binary(), "String", b"x"),
+        (pa.large_string(), "Utf8", "x"),
+        (pa.large_binary(), "String", b"x"),
+    ], ids=["string", "binary", "large_string", "large_binary"])
+    @pytest.mark.parametrize("rows", [1, 3])
+    def test_parquet_oversized_rows(self, tmp_path, request, table_type, arrow_type, ydb_type, value, rows):
+        table_path = self.root_dir + "/" + request.node.name
+        partition_by = "PARTITION BY HASH(key)" if table_type == "column" else ""
+        self.session.execute_scheme(f"""
+            CREATE TABLE `{table_path}` (
+                key Uint64 NOT NULL,
+                value {ydb_type},
+                PRIMARY KEY(key)
+            )
+            {partition_by}
+            WITH (STORE = {table_type})
+        """)
+
+        # The value fills the byte limit, and the key makes each row exceed it.
+        # The initial slice count must not exceed the number of rows.
+        batch_bytes = 1024
+        path = tmp_path / "oversized_rows.parquet"
+        data = pa.Table.from_arrays([
+            pa.array(range(rows), type=pa.uint64()),
+            pa.array([value * batch_bytes] * rows, type=arrow_type),
+        ], names=["key", "value"])
+        pq.write_table(data, str(path), use_dictionary=False, version="2.0")
+        assert pq.read_schema(str(path)).field("value").type == arrow_type
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            with os.fdopen(slave_fd, "rb") as terminal:
+                result = self.execute_ydb_cli_command([
+                    "import", "file", "parquet", "--path", table_path,
+                    "--batch-bytes", str(batch_bytes), "--threads", "1", str(path),
+                ], stdin=terminal, check_exit_code=False, timeout=30)
+        finally:
+            os.close(master_fd)
+
+        if pa.types.is_large_string(arrow_type) or pa.types.is_large_binary(arrow_type):
+            assert result.exit_code == 1, result.stderr
+            assert f"Cannot convert arrow type to ydb one: {arrow_type}" in result.stderr, result.stderr
+        else:
+            assert result.exit_code == 0, result.stderr
+            query = f"SELECT COUNT(*) AS rows, SUM(LENGTH(value)) AS bytes FROM `{table_path}`"
+            verification = self.execute_ydb_cli_command([
+                "table", "query", "execute", "-q", query, "-t", "scan", "--format", "json-unicode-array",
+            ])
+            imported = json.loads(verification.stdout)[0]
+            assert int(imported["rows"]) == rows
+            assert int(imported["bytes"]) == rows * batch_bytes
+
+    @pytest.mark.parametrize("rows", [0, 1])
+    def test_parquet_zero_size_rows(self, tmp_path, request, table_type, rows):
+        table_path = self.root_dir + "/" + request.node.name
+        partition_by = "PARTITION BY HASH(key)" if table_type == "column" else ""
+        self.session.execute_scheme(f"""
+            CREATE TABLE `{table_path}` (
+                key Utf8 NOT NULL,
+                PRIMARY KEY(key)
+            )
+            {partition_by}
+            WITH (STORE = {table_type})
+        """)
+
+        path = tmp_path / "zero_size_rows.parquet"
+        data = pa.Table.from_arrays([pa.array([""] * rows, type=pa.string())], names=["key"])
+        pq.write_table(data, str(path), use_dictionary=False, version="2.0")
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            with os.fdopen(slave_fd, "rb") as terminal:
+                self.execute_ydb_cli_command([
+                    "import", "file", "parquet", "--path", table_path,
+                    "--threads", "1", str(path),
+                ], stdin=terminal, timeout=30)
+        finally:
+            os.close(master_fd)
+
+        verification = self.execute_ydb_cli_command([
+            "table", "query", "execute", "-q", f"SELECT COUNT(*) AS rows FROM `{table_path}`",
+            "-t", "scan", "--format", "json-unicode-array",
+        ])
+        assert int(json.loads(verification.stdout)[0]["rows"]) == rows
 
     @pytest.mark.parametrize("files", [
         [("NONE", 64)],
@@ -419,12 +584,47 @@ class TestImpex(BaseCliTestWithDatabase):
         # Use only the header and first 5 rows from DATA[ftype]
         data_lines = DATA[ftype].splitlines(keepends=True)
         data = ''.join(data_lines[:6])
-        self.run_import(
-            ftype,
-            data,
-            additional_args=["--threads", "1", "--max-in-flight", "1", "--batch-bytes", "1"]
-        )
+        args = ["--max-in-flight", "1", "--batch-bytes", "1"]
+        if table_type == "column":
+            args += ["--send-format", "arrow"]
+        self.run_import(ftype, data, additional_args=args, threads=1)
         return self.run_export(ftype)
+
+    def test_import_resumes_after_missing_file(self, tmp_path, request, table_type):
+        self.init_test(tmp_path, table_type, request.node.name)
+        complete = tmp_path / "available.csv"
+        missing = tmp_path / "delayed.csv"
+        complete.write_text("key,id,value\n1,1111,original\n")
+        cli_home = tmp_path / "home"
+        cli_home.mkdir()
+        env = dict(os.environ, HOME=str(cli_home))
+        args = [
+            "import", "file", "csv", "-p", self.table_path, "--header",
+            "--threads", "2", str(complete), str(missing),
+        ]
+        result = self.execute_ydb_cli_command(args, env=env, check_exit_code=False)
+        assert result.exit_code != 0, result.stdout
+        assert f"File does not exist: {missing}" in result.stderr
+        assert self._read_imported_rows() == [{"key": 1, "id": 1111, "value": "original"}]
+
+        # The first part landed before the second became available. Keep a later
+        # correction to that row when the operator reruns the same import.
+        self.execute_ydb_cli_command([
+            "sql", "-s", f'UPSERT INTO `{self.table_path}` (key, id, value) VALUES (1u, 1111ul, "corrected"u);',
+        ])
+        missing.write_text("key,id,value\n2,2222,delayed\n")
+        result = self.execute_ydb_cli_command(args, env=env)
+        assert "Skipping 1 file(s) that were fully imported" in result.stderr
+        assert self._read_imported_rows() == [
+            {"key": 1, "id": 1111, "value": "corrected"},
+            {"key": 2, "id": 2222, "value": "delayed"},
+        ]
+        assert not list((cli_home / ".config" / "ydb" / "import_progress").iterdir())
+
+    def _read_imported_rows(self):
+        query = f"SELECT `key`, `id`, `value` FROM `{self.table_path}` ORDER BY `key`"
+        result = self.execute_ydb_cli_command(["sql", "-s", query, "--format", "json-unicode-array"])
+        return json.loads(result.stdout)
 
     def _prepare_infer_input(self, tmp_path, request):
         self.tmp_path = tmp_path
@@ -439,33 +639,46 @@ class TestImpex(BaseCliTestWithDatabase):
 
     def test_tools_infer_csv_execute(self, tmp_path, request, table_type):
         csv_path = self._prepare_infer_input(tmp_path, request)
+        import_args = ["import", "file", "csv", "-p", self.table_path, "--header", "--threads", "2", str(csv_path)]
+        missing_table = self.execute_ydb_cli_command(import_args, check_exit_code=False)
+        assert missing_table.exit_code != 0, missing_table.stdout
+        assert "Couldn't find a table by specified path" in missing_table.stderr
+        assert f"ydb tools infer csv {csv_path} --path {self.table_path} --execute" in missing_table.stderr
+
         result = self.execute_ydb_cli_command([
-            "tools", "infer", "csv",
+            "-v", "tools", "infer", "csv",
             "-p", self.table_path,
             "--execute",
-            "--header",
             str(csv_path),
         ])
-        assert "CREATE TABLE" in result.stderr
-        assert "PRIMARY KEY" in result.stderr
-        assert "key" in result.stderr
-        assert "id" in result.stderr
-        assert "value" in result.stderr
-        self._verify_table_exists(self.table_path)
+        assert "key Int64 NOT NULL" in result.stderr
+        assert "id Int64" in result.stderr
+        assert "value Text" in result.stderr
+        assert "PRIMARY KEY (`key`)" in result.stderr
+        self.execute_ydb_cli_command(import_args)
+        assert self._read_imported_rows() == [
+            {"key": 1, "id": 1111, "value": "one"},
+            {"key": 2, "id": 2222, "value": "two"},
+            {"key": 3, "id": 3333, "value": "three"},
+            {"key": 5, "id": 5555, "value": "five"},
+            {"key": 7, "id": 7777, "value": "seven"},
+        ]
 
     def test_tools_infer_csv_no_execute(self, tmp_path, request, table_type):
         csv_path = self._prepare_infer_input(tmp_path, request)
+        # The first row contains valid identifiers, but fits the inferred
+        # string columns just like the later rows. It must stay data.
+        csv_path.write_text("alpha,beta\nnorth,closed\nsouth,active\n")
         result = self.execute_ydb_cli_command([
-            "tools", "infer", "csv",
+            "-v", "tools", "infer", "csv",
             "-p", self.table_path,
-            "--header",
             str(csv_path),
         ])
         assert "CREATE TABLE" in result.stdout
-        assert "PRIMARY KEY" in result.stdout
-        assert "key" in result.stdout
-        assert "id" in result.stdout
-        assert "value" in result.stdout
+        assert "column0 Text NOT NULL" in result.stdout
+        assert "column1 Text" in result.stdout
+        assert "PRIMARY KEY (`column0`)" in result.stdout
+        assert "alpha Text" not in result.stdout
 
     def test_tools_infer_csv_execute_with_profile(self, tmp_path, request, table_type):
         csv_path = self._prepare_infer_input(tmp_path, request)

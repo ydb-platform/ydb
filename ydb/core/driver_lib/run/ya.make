@@ -25,6 +25,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/protobuf
     library/cpp/containers/absl
     library/cpp/getopt/small
@@ -74,8 +75,13 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/kqp
+    ydb/core/kqp/common/dynamic_function_registry
+    ydb/core/kqp/common/shutdown
+    ydb/core/kqp/common/warmup
     ydb/core/kqp/federated_query/actors
     ydb/core/kqp/rm_service
+    ydb/core/kqp/runtime
+    ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/script_executions/finalization
     ydb/core/load_test
     ydb/core/log_backend
@@ -83,6 +89,7 @@ PEERDIR(
     ydb/core/metering
     ydb/core/mind
     ydb/core/mind/address_classification
+    ydb/core/mind/bootstrapper
     ydb/core/mind/bscontroller
     ydb/core/mind/hive
     ydb/core/mon
@@ -107,6 +114,7 @@ PEERDIR(
     ydb/core/subsystems/actor_system_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart
+    ydb/core/sys_view
     ydb/core/sys_view/processor
     ydb/core/sys_view/service
     ydb/core/tablet
@@ -115,8 +123,6 @@ PEERDIR(
     ydb/core/tracing
     ydb/core/transfer
     ydb/core/tx
-    ydb/core/tx/cdc_aggregator/service
-    ydb/core/tx/cdc_aggregator/tablet
     ydb/core/tx/columnshard
     ydb/core/tx/columnshard/column_fetching
     ydb/core/tx/columnshard/data_accessor/cache_policy
@@ -135,6 +141,8 @@ PEERDIR(
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/tx/sequenceproxy
     ydb/core/tx/sequenceshard
     ydb/core/tx/time_cast
@@ -172,6 +180,7 @@ PEERDIR(
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery
@@ -199,7 +208,6 @@ PEERDIR(
     ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
-    yt/yql/providers/yt/codec/codegen
     yt/yql/providers/yt/comp_nodes/dq/llvm16
     yt/yql/providers/yt/comp_nodes/llvm16
 )

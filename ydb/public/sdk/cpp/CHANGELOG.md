@@ -1,3 +1,43 @@
+## v3.30.0
+
+* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.
+
+* Added `TReadSessionEvent::TDataReceivedEvent::GetLogicalMessagesCount()`: the number of logical messages in a data event. It equals `GetMessagesCount()` for decompressed messages and is the sum of the batch sizes when reading with `Decompress(false)`.
+
+* Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.
+
+* Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
+* Added `TSchemeEntry::Version`, the database schema version, set only for a database.
+
+* Fixed the C++ SDK dropping literal defaults when copying table schemas.
+
+* Added pile types, counts of backup members awaiting configuration, and virtual group provisioning details to the draft `TBridgeClient` results.
+
+* Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
+
+* Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again.
+
+* Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
+
+* Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
+
+## v3.28.0
+
+* Fixed Topic producers to retry temporary overloads within the configured limits and reroute writes from inactive partitions.
+
+* Fixed endpoint pessimization percentages so unhealthy endpoint pools trigger discovery correctly, including pools with more than 100 endpoints.
+
+* Added draft `TTabletClient::ReassignTablets()` and `TReassignTabletsOperation`, with progress available through `TOperationClient::Get()`.
+
+* Added `TOperation::HasMetadata()` to check whether operation metadata is available.
+
+* Fixed node-startup config fetches omitting their seed-node marker when no requestor hosts are supplied.
+
+* Added optional `ClientTimeout` and `Deadline` settings to `TOperationClient::Get()` without cancelling the server operation or changing defaults.
+
+* Fixed driver shutdown blocking while closed Topic or PersQueue read sessions remain alive.
+
 * Added support for tablet reassignment operation IDs.
 
 ## v3.27.0

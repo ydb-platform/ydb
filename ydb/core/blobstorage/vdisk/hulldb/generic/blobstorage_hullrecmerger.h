@@ -150,7 +150,10 @@ namespace NKikimr {
         }
 
         using TBase::GetMemRec;
-        using TBase::HaveToMergeData;
+
+        bool HaveToMergeData() const {
+            return !ExternalDataStage;
+        }
 
         void AddFromSegment(const TMemRec &memRec, const TDiskPart *outbound, const TKey &key, ui64 circaLsn,
                 const void* /*sst*/) {
@@ -353,7 +356,7 @@ namespace NKikimr {
                 TDiskPart Part;
             };
             NMatrix::TVectorType ResParts;
-            std::array<TResItem, 8> Res;
+            std::array<TResItem, TErasureType::MaxTotalParts> Res;
         };
 
         TCallback *Callback;

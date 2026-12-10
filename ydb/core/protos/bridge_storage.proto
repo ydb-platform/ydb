@@ -25,6 +25,9 @@ message TStorageQuery {
     optional EStorageMode StorageMode = 11;
     // DATABASES only: return separate summaries for each storage pool and pile.
     bool GroupByStoragePool = 12;
+    // DATABASES only: include aggregate copy metrics for required group copies.
+    bool IncludeSyncMetrics = 13;
+    bool IncludeStaticStorageMode = 14;
 }
 
 message TStorageState {
@@ -41,6 +44,7 @@ message TStorageState {
         TGroupSynchronizationResult Groups = 5;
     }
     repeated TOwner Owners = 6;
+    optional EStorageMode StaticStorageMode = 7; // independent of the synchronization report status
 }
 
 message TPileSynchronizationResult {
@@ -55,6 +59,7 @@ message TPileSynchronizationResult {
     // Each fully bridged storage owner is counted once, using all required copies in all piles.
     // Omitted for pool- or pile-filtered reports.
     TDatabaseSyncCounts bridge_databases_by_sync_status = 6;
+    optional uint64 non_bridge_databases = 7;
 }
 
 message TDatabaseSynchronizationResult {
@@ -125,6 +130,8 @@ message TPileSynchronization {
     // Same classification as databases, restricted to fully bridged storage owners.
     // Shared storage counts once. Omitted for pool-filtered reports.
     TDatabaseSyncCounts bridge_databases = 3;
+    // Number of backup group members in this pile awaiting configuration.
+    uint64 pending_backup_configs = 5;
 }
 
 // Last error; may remain while synchronization is running.
@@ -141,6 +148,12 @@ message TDatabaseSynchronization {
     // Mixed mode counts only bridged pools.
     TGroupSyncCounts groups = 4;
     TSynchronizationError last_sync_error = 5;
+    // Blob bytes left to copy. Omitted when no estimate is available.
+    optional uint64 remaining_bytes = 6;
+    // False if an unfinished copy has no full scan; in that case remaining_bytes is a lower bound.
+    optional bool remaining_bytes_complete = 7;
+    // Sum of the one-minute rates of unfinished required copies. Omitted for unknown copies or while syncers re-register after restart.
+    optional uint64 copy_bytes_per_second = 8;
 }
 
 message TGroupSynchronization {
@@ -156,4 +169,10 @@ message TGroupSynchronization {
     // Diagnostic phase; use sync_status for programmatic checks.
     string sync_phase = 6;
     TSynchronizationError last_sync_error = 7;
+    optional uint32 virtual_group_id = 8;
+    optional uint64 blob_depot_id = 9;
+    optional string virtual_group_state = 10;
+    optional uint64 desired_config_revision = 11;
+    optional uint64 applied_config_revision = 12;
+    optional string provisioning_error = 13;
 }

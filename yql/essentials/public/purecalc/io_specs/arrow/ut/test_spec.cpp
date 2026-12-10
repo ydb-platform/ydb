@@ -1,6 +1,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/io_specs/arrow/spec.h>
 #include <yql/essentials/public/purecalc/ut/lib/helpers.h>
 #include <yql/essentials/core/yql_type_annotation.h>
@@ -159,6 +159,61 @@ public:
     {
     }
 };
+
+template <bool PullList>
+auto MakeChainedProgram(NYql::EBlockEngineMode mode) {
+    using namespace NYql::NPureCalc;
+    auto columns = NYT::TNode::CreateList();
+    for (const auto& [name, type] : {std::pair{"uint64", "Uint64"}, std::pair{"int64", "Int64"}}) {
+        columns.Add(NYT::TNode::CreateList().Add(name).Add(NYT::TNode::CreateList().Add("DataType").Add(type)));
+    }
+    const auto schema = NYT::TNode::CreateList().Add("StructType").Add(columns);
+    auto factory = MakeProgramFactory(TestOptions(mode));
+    if constexpr (PullList) {
+        return factory->MakePullListProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+    } else {
+        return factory->MakePullStreamProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+    }
+}
+
+TVector<arrow::compute::ExecBatch> RetainBatches(
+    NYql::NPureCalc::IStream<arrow::compute::ExecBatch*>& stream,
+    ui32 fetchLimit, TVector<std::tuple<ui64, i64>>& expected) {
+    TVector<arrow::compute::ExecBatch> retained;
+    for (ui32 index = 0; index < fetchLimit; ++index) {
+        auto* batch = stream.Fetch();
+        if (!batch) {
+            break;
+        }
+        AddBatch(expected, *batch);
+        retained.push_back(*batch);
+    }
+    return retained;
+}
+
+template <bool PullList>
+void CheckChainedLifetime(NYql::EBlockEngineMode mode) {
+    auto first = MakeChainedProgram<PullList>(mode);
+    auto second = MakeChainedProgram<PullList>(mode);
+    for (const ui64 size : {0, 1, 9}) {
+        for (const ui32 fetchLimit : {0, 1, 3}) {
+            TVector<arrow::compute::ExecBatch> batches{MakeBatch(size, 19), MakeBatch(size, 23)};
+            TVector<std::tuple<ui64, i64>> expected;
+            TVector<arrow::compute::ExecBatch> retained;
+            {
+                auto input = MakeHolder<TExecBatchStreamImpl>(batches);
+                auto output = second->Apply(first->Apply(std::move(input)));
+                retained = RetainBatches(*output, fetchLimit, expected);
+            }
+            UNIT_ASSERT_EQUAL(CanonLiteralBatches(retained), CanonBatches(expected));
+            if (fetchLimit == 3) {
+                UNIT_ASSERT_EQUAL(CanonBatches(expected), CanonLiteralBatches({MakeBatch(size, 19, 3), MakeBatch(size, 23, 3)}));
+            }
+        }
+    }
+    auto empty = second->Apply(first->Apply(MakeHolder<TExecBatchStreamImpl>(TVector<arrow::compute::ExecBatch>{})));
+    UNIT_ASSERT(!empty->Fetch());
+}
 
 } // namespace
 
@@ -374,7 +429,10 @@ Y_UNIT_TEST_BLOCKS(TestAllColumns) {
 
         auto consumer = program->Apply(MakeHolder<TExecBatchConsumerImpl>(output));
 
+        auto emptyBatch = MakeBatch(0, 0);
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&input); }());
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnFinish(); }());
 
         const auto canonOutput = CanonBatches(output);
@@ -410,7 +468,10 @@ Y_UNIT_TEST_BLOCKS(TestInc) {
 
         auto consumer = program->Apply(MakeHolder<TExecBatchConsumerImpl>(output));
 
+        auto emptyBatch = MakeBatch(0, 0);
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&input); }());
+        UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnObject(&emptyBatch); }());
         UNIT_ASSERT_NO_EXCEPTION([&]() { consumer->OnFinish(); }());
 
         const auto canonOutput = CanonBatches(output);
@@ -422,3 +483,12 @@ Y_UNIT_TEST_BLOCKS(TestInc) {
     }
 }
 } // Y_UNIT_TEST_SUITE(TestMorePushStreamArrowIO)
+
+Y_UNIT_TEST_SUITE(TestArrowLifetime) {
+Y_UNIT_TEST_BLOCKS(TestChainedPullList) {
+    CheckChainedLifetime<true>(BlockEngineMode);
+}
+Y_UNIT_TEST_BLOCKS(TestChainedPullStream) {
+    CheckChainedLifetime<false>(BlockEngineMode);
+}
+} // Y_UNIT_TEST_SUITE(TestArrowLifetime)

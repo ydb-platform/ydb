@@ -246,6 +246,9 @@ namespace NKikimr {
                 NumUnconnectedDisks = Sessions->GetNumUnconnectedDisks();
                 NodeMon->IncNumUnconnected(NumUnconnectedDisks);
             }
+            if (Info->GetPoolMinHugeBlobInBytes()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             SetStateEstablishingSessions();
         } else { // configuration has been reset, we have to request it via NodeWarden
             UnconfiguredStateReason = prevInfo
@@ -275,7 +278,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::SwitchToWorkWhenGoodToGo() {
         Y_ABORT_UNLESS(Sessions);
-        if (Sessions->GoodToGo(*Topology, ForceWaitAllDrives)) {
+        if (Sessions->GoodToGo(*Info, ForceWaitAllDrives)) {
             YDB_LOG_INFO("-> StateWork",
                 {"group", GroupId},
                 {"marker", "DSP11"});
@@ -313,13 +316,12 @@ namespace NKikimr {
         Y_ABORT_UNLESS(Sessions);
         auto *msg = ev->Get();
         Y_ABORT_UNLESS(Topology);
-        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), msg->QueueId, msg->IsConnected,
-            msg->ExtraBlockChecksSupport, msg->Checksumming, msg->CostModel, *Topology);
+        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), *msg, *Topology);
         MinHugeBlobInBytes = Sessions->GetMinHugeBlobInBytes();
         if (msg->IsConnected && (CurrentStateFunc() == &TThis::StateEstablishingSessions ||
                 CurrentStateFunc() == &TThis::StateEstablishingSessionsTimeout)) {
             SwitchToWorkWhenGoodToGo();
-        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Topology, false)) {
+        } else if (!msg->IsConnected && CurrentStateFunc() == &TThis::StateWork && !Sessions->GoodToGo(*Info, false)) {
             SetStateEstablishingSessions();
         }
 
@@ -371,6 +373,12 @@ namespace NKikimr {
         InlinePileBridgeProxyId = {};
         ErrorDescription = "DsProxy got a Poison Pill";
         SetStateEstablishingSessionsTimeout();
+        // Batched puts have been counted on receipt and are still waiting for their request actor.
+        for (const auto& [handleClass, tactic, reduceInterpileTraffic] : PutBatchedBucketQueue) {
+            for (const auto& ev : BatchedPuts[handleClass][tactic][reduceInterpileTraffic].Queue) {
+                SendErrorResponse(ev);
+            }
+        }
 
         if (NumUnconnectedDisks != Max<ui32>()) {
             NodeMon->DecNumUnconnected(NumUnconnectedDisks);

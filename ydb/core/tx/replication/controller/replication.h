@@ -1,5 +1,6 @@
 #pragma once
 
+#include "schema_sync.h"
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
@@ -38,6 +39,7 @@ public:
         Table,
         IndexTable,
         Transfer,
+        Topic,
     };
 
     enum class EDstState: ui8 {
@@ -77,6 +79,7 @@ public:
             virtual ETargetKind GetKind() const = 0;
             virtual const TString& GetSrcPath() const = 0;
             virtual const TString& GetDstPath() const = 0;
+            virtual bool GetSrcIsImpl() const = 0;
         };
 
         virtual ~ITarget() = default;
@@ -101,6 +104,7 @@ public:
 
         virtual const TString& GetStreamName() const = 0;
         virtual void SetStreamName(const TString& value) = 0;
+        virtual TString BuildStreamConsumerName() const = 0;
         virtual const TString& GetStreamConsumerName() const = 0;
         virtual void SetStreamConsumerName(const TString& value) = 0;
         virtual TString GetStreamPath() const = 0;
@@ -130,6 +134,8 @@ public:
         virtual void Shutdown(const TActorContext& ctx) = 0;
 
         virtual void UpdateConfig(const NKikimrReplication::TReplicationConfig&) = 0;
+
+        virtual TString GetSrcIndexPath() const = 0;
 
     protected:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;
@@ -187,6 +193,9 @@ public:
     void SetNextTargetId(ui64 value);
     ui64 GetNextTargetId() const;
 
+    TSchemaSyncState& GetSchemaSync();
+    const TSchemaSyncState& GetSchemaSync() const;
+
     bool IsCredentialsReady() const;
     void UpdateSecret(const TString& secretValue);
     bool IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie) const;
@@ -194,11 +203,32 @@ public:
     void UpdateResourceId(const TString& value);
     bool IsExpectedResourceIdResolver(const TActorId& actorId) const;
 
-    void SetDatabase(const TString& value);
     const TString& GetDatabase() const;
-    void ResolveDatabase(const TActorContext& ctx);
 
     bool CheckAlterDone() const;
+
+    // Schema sync rounds: one poller at a time, started by Progress when due.
+    bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
+    void FinishSchemaRound(TInstant now, bool success);
+    // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
+    bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
+    void RequestSchemaRound();
+    void OnSchemaRoundTimer();
+    void DisableSchemaSync();
+    // Restarts the report of a fallback to SchemeShard: idempotent, nothing persisted.
+    void ReportSchemaSyncFallback(const TActorContext& ctx);
+    // A target that joined late stays out of the replication's lag until it reports one.
+    void MarkLateTarget(ui64 id);
+    void SetVersionCoversScope(bool value);
+    // A catalog target whose worker failed waits, workers stopped, for a round to decide.
+    void HoldTarget(ui64 id, const TString& error);
+    bool IsTargetHeld(ui64 id) const;
+    bool HasHeldTargets() const;
+    bool ScheduleHeldRecheck(); // false while one is pending
+    void OnHeldRecheck();
+    // A round can confirm a hold only if its poller started after the hold.
+    bool CanConfirmHold(ui64 id, ui64 roundId) const;
+    std::optional<TString> ReleaseHeldTarget(ui64 id);
 
     void SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId);
     const std::optional<TDropOp>& GetDropOp() const;
@@ -209,5 +239,17 @@ private:
     std::optional<TDropOp> DropOp;
 
 }; // TReplication
+
+// Whether the replication takes over its destination tables as they are: they already exist and
+// already hold the data, so the controller demotes them in place instead of creating anything.
+bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config);
+
+// Whether the set of tables follows the source. Decided at CREATE and never changed.
+bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config);
+
+// The state a replication is created in. One without an initial scan waits paused until its
+// destination tables have been filled and handed over; a switchover has nothing to wait for,
+// because its tables already hold the data, so it starts working once they are demoted.
+TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config);
 
 }

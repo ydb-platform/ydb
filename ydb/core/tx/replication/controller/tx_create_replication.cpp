@@ -46,8 +46,7 @@ public:
             {"rid", rid},
             {"pathId", pathId});
 
-        const auto initialState = record.GetConfig().GetInitialScan()
-            ? TReplication::EState::Ready : TReplication::EState::Paused;
+        const auto initialState = InitialReplicationState(record.GetConfig());
 
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::PathOwnerId>(pathId.OwnerId),
@@ -57,6 +56,9 @@ public:
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
             NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
         );
+        if (IsSchemaSync(record.GetConfig())) {
+            PersistSchemaSyncState(db, rid, TSchemaSyncState());
+        }
         if (record.HasLocation()) {
             record.MutableConfig()->MutableLocation()->CopyFrom(record.GetLocation());
         }

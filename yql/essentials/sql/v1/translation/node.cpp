@@ -1327,6 +1327,10 @@ public:
         Add("quote", BuildAtom(pos, content, flags));
     }
 
+    TString GetOpName() const final {
+        return "QuotedAtom";
+    }
+
 protected:
     TQuotedAtomNode(const TQuotedAtomNode& other)
         : TAstListNode(other.Pos_)

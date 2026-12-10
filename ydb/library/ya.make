@@ -15,6 +15,7 @@ RECURSE(
     folder_service
     formats
     fyamlcpp
+    generated_columns
     global_plugins
     grpc
     http
@@ -45,7 +46,9 @@ RECURSE(
     signal_backtrace
     signals
     slide_limiter
+    sql_identifier
     table_creator
+    table_digest
     testlib
     time_series_vec
     union_copy_set

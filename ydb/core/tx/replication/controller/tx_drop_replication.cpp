@@ -90,7 +90,6 @@ public:
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
             }
-            Self->StopSchemaChangeTargetFlush(key);
             if (Self->SchemaChangeDstAlterers.contains(key)) {
                 AlterersToStop.push_back(key);
             }
@@ -129,12 +128,17 @@ public:
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            if (record.GetCascade()) {
-                target->SetDstState(TReplication::EDstState::Removing);
-                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-                );
+            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
+            if (!record.GetCascade() && !topic) {
+                continue;
             }
+
+            // Preserve a topic that existed before switchover attached it.
+            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
+            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
+            );
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",
@@ -167,6 +171,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Delete();
+        EraseSchemaSync(db, rid, Replication->GetSchemaSync());
 
         if (const auto& op = Replication->GetDropOp()) {
             auto ev = MakeHolder<TEvController::TEvDropReplicationResult>();

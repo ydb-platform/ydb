@@ -1,5 +1,10 @@
 LIBRARY()
 
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+IF (OS_LINUX)
+    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
+ENDIF()
+
 SRCS(
     actor_helpers.cpp
     actor_helpers.h
@@ -35,6 +40,7 @@ PEERDIR(
     ydb/core/client
     ydb/core/client/metadata
     ydb/core/client/minikql_compile
+    ydb/core/client/scheme_cache_lib
     ydb/core/client/server
     ydb/core/cms/console
     ydb/core/driver_lib/run
@@ -53,6 +59,7 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/federated_query
     ydb/core/kqp/proxy_service
+    ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/script_executions/finalization
     ydb/core/metering
     ydb/core/mind
@@ -75,7 +82,6 @@ PEERDIR(
     ydb/core/testlib/actors
     ydb/core/testlib/basics
     ydb/core/testlib/tablet_helpers
-    ydb/core/tx/cdc_aggregator/tablet
     ydb/core/tx/columnshard
     ydb/core/tx/conveyor/service
     ydb/core/tx/conveyor/usage

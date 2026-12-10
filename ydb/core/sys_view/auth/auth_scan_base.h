@@ -4,7 +4,7 @@
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/sys_view/common/events.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/login/protos/login.pb.h>
 
@@ -82,9 +82,12 @@ public:
     }
 
 protected:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         TBase::Become(&TAuthScanBase::StateScan);
-
         //NOTE: here is the earliest point when Base::DatabaseOwner is already set
         bool isClusterAdmin = IsAdministrator(AppData(), UserToken.Get());
         bool isDatabaseAdmin = (AppData()->FeatureFlags.GetEnableDatabaseAdmin() && IsDatabaseAdministrator(UserToken.Get(), TBase::DatabaseOwner));
@@ -99,6 +102,10 @@ protected:
 
         if (RequireUserAdministratorAccess && !isAdmin) {
             TBase::ReplyErrorAndDie(Ydb::StatusIds::UNAUTHORIZED, TStringBuilder() << "Administrator access is required");
+            return;
+        }
+
+        if (TBase::FinishIfEmpty()) {
             return;
         }
 

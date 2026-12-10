@@ -42,6 +42,7 @@ public:
     virtual std::string GetGRpcLoadBalancingPolicy() const = 0;
     virtual EGrpcCompressionAlgorithm GetGRpcCompressionAlgorithm() const = 0;
     virtual TDuration GetSocketIdleTimeout() const = 0;
+    virtual TDuration GetGrpcChannelCloseTimeout() const = 0;
     virtual const TLog& GetLog() const = 0;
     virtual uint64_t GetMemoryQuota() const = 0;
     virtual uint64_t GetMaxInboundMessageSize() const = 0;

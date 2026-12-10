@@ -1,9 +1,17 @@
 #pragma once
 #include "flat_sausage_gut.h"
 #include "flat_page_iface.h"
+#include "flat_transaction_pages.h"
 #include "shared_handle.h"
 #include "shared_cache_events.h"
 #include <ydb/core/util/page_map.h>
+#include <util/system/compiler.h>
+
+#include <variant>
+
+namespace NKikimr::NSharedCache {
+class TSharedCachePages;
+}
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -25,12 +33,7 @@ public:
 
     struct TPageCollection;
 
-    struct TStats {
-        ui64 PageCollections = 0;
-        ui64 SharedBodyBytes = 0;
-        ui64 StickyBytes = 0;
-        ui64 TryKeepInMemoryBytes = 0;
-    };
+    using TStats = TPageCacheStats;
 
     struct TPage : TNonCopyable {
         const TPageOffset Offset;
@@ -49,13 +52,100 @@ public:
     };
 
     struct TPageCollection : public TThrRefBase {
-        TPage* FindPage(TPageId pageId) const noexcept {
-            return FindPage(PageCollection->GetLocation(pageId).Offset);
-        }
+    private:
+        struct TPageByOffsetHash {
+            size_t operator()(const THolder<TPage>& page) const {
+                return THash<TPageOffset>()(page->Offset);
+            }
 
-        TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
-            auto it = PageMap.find(offset);
-            return it != PageMap.end() ? it->Get() : nullptr;
+            size_t operator()(TPageOffset offset) const {
+                return THash<TPageOffset>()(offset);
+            }
+        };
+
+        struct TPageByOffsetEq {
+            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const {
+                return a->Offset == b->Offset;
+            }
+
+            bool operator()(const THolder<TPage>& a, TPageOffset b) const {
+                return a->Offset == b;
+            }
+
+            bool operator()(TPageOffset a, const THolder<TPage>& b) const {
+                return a == b->Offset;
+            }
+        };
+
+        using TOffsetPages = THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq>;
+        using TIndexedPages = TPageMap<THolder<TPage>>;
+        using EPageAddressing = NPageCollection::EPageAddressing;
+
+        union TPageStorage {
+            TPageStorage() noexcept {}
+
+            ~TPageStorage() {}
+
+            TOffsetPages ByOffset;
+            TIndexedPages ByIndex;
+        };
+
+        struct TPageRange {
+            struct TIterator {
+                using value_type = THolder<TPage>;
+                using difference_type = std::ptrdiff_t;
+                using iterator_category = std::forward_iterator_tag;
+
+                const THolder<TPage>& operator*() const noexcept {
+                    if (const auto* indexed = std::get_if<TIndexedPages::TIterator>(&Position)) {
+                        return (**indexed).second;
+                    }
+                    return *std::get<TOffsetPages::const_iterator>(Position);
+                }
+
+                TIterator& operator++() {
+                    std::visit(
+                        [](auto& iterator) {
+                            ++iterator;
+                        },
+                        Position);
+                    return *this;
+                }
+
+                TIterator operator++(int) {
+                    auto copy = *this;
+                    ++*this;
+                    return copy;
+                }
+
+                bool operator==(const TIterator&) const = default;
+
+                std::variant<TOffsetPages::const_iterator, TIndexedPages::TIterator> Position;
+            };
+
+            TIterator begin() const noexcept {
+                return Collection.Addressing == EPageAddressing::PageIndex
+                    ? TIterator{ Collection.PageMap.ByIndex.begin() }
+                    : TIterator{ Collection.PageMap.ByOffset.begin() };
+            }
+
+            TIterator end() const noexcept {
+                return Collection.Addressing == EPageAddressing::PageIndex
+                    ? TIterator{ Collection.PageMap.ByIndex.end() }
+                    : TIterator{ Collection.PageMap.ByOffset.end() };
+            }
+
+            const TPageCollection& Collection;
+        };
+
+    public:
+        Y_FORCE_INLINE TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
+            if (Addressing == EPageAddressing::PageIndex) {
+                const auto pageId = offset.AsPageIndex();
+                const auto& pages = PageMap.ByIndex;
+                return pageId < pages.size() ? pages[pageId].Get() : nullptr;
+            }
+            return FindPageByOffset(offset);
         }
 
         EPage GetPageType(TPageId pageId) const noexcept {
@@ -66,8 +156,8 @@ public:
             return PageCollection->Page(pageId).Size;
         }
 
-        const auto& GetPageMap() const noexcept {
-            return PageMap;
+        auto GetPages() const noexcept {
+            return TPageRange{ *this };
         }
 
         bool IsStickyPage(TPageId pageId) const noexcept {
@@ -86,8 +176,14 @@ public:
         // Otherwise stat counters would be out of sync
 
         bool AddPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
-            return PageMap.emplace(MakeHolder<TPage>(
-                offset, size, std::move(sharedBody), this)).second;
+            auto page = MakeHolder<TPage>(offset, size, std::move(sharedBody), this);
+            if (Addressing == EPageAddressing::PageIndex) {
+                const auto pageId = offset.AsPageIndex();
+                auto& pages = PageMap.ByIndex;
+                Y_ENSURE(pageId < pages.size());
+                return pages.emplace(pageId, std::move(page));
+            }
+            return PageMap.ByOffset.emplace(std::move(page)).second;
         }
 
         bool AddStickyPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
@@ -96,16 +192,14 @@ public:
             return StickyPages.emplace(offset, std::move(sharedBody)).second;
         }
 
-        bool DropPage(NTable::NPage::TPageOffset offset, ui64 *size = nullptr) {
-            auto it = PageMap.find(offset);
-            if (it == PageMap.end()) return false;
-            if (size) *size = it->Get()->Size;
-            PageMap.erase(it);
-            return true;
-        }
+        bool DropPage(NTable::NPage::TPageOffset offset, ui64* size = nullptr);
 
         void Clear() {
-            PageMap.clear();
+            if (Addressing == EPageAddressing::PageIndex) {
+                PageMap.ByIndex.clear();
+            } else {
+                PageMap.ByOffset.clear();
+            }
             StickyPages.clear();
         }
 
@@ -122,25 +216,19 @@ public:
 
         explicit TPageCollection(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection);
         TPageCollection(const TPageCollection &pageCollection);
+        ~TPageCollection() override;
 
     private:
-        struct TPageByOffsetHash {
-            size_t operator()(const THolder<TPage>& page) const { return THash<TPageOffset>()(page->Offset); }
-            size_t operator()(TPageOffset offset) const { return THash<TPageOffset>()(offset); }
-        };
+        TPage* FindPageByOffset(TPageOffset offset) const noexcept;
 
-        struct TPageByOffsetEq {
-            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const { return a->Offset == b->Offset; }
-            bool operator()(const THolder<TPage>& a, TPageOffset b) const { return a->Offset == b; }
-            bool operator()(TPageOffset a, const THolder<TPage>& b) const { return a == b->Offset; }
-        };
+        const EPageAddressing Addressing: 1;
+        ECacheMode CacheMode: 2 = ECacheMode::Regular;
 
-        // all pages in PageMap have valid unused shared body
-        THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq> PageMap;
+        // Addressing selects the active member, which owns pages with unused shared bodies.
+        TPageStorage PageMap;
 
         // storing sticky pages used refs guarantees that they won't be offload from Shared Cache
         THashMap<TPageOffset, TSharedPageRef> StickyPages;
-        ECacheMode CacheMode = ECacheMode::Regular;
     };
 
 public:
@@ -166,4 +254,65 @@ private:
     TStats Stats;
 };
 
+struct TPrivatePageCacheRestartState final : public IPageCacheRestartState {
+    THashMap<TLogoBlobID, TIntrusivePtr<TPrivatePageCache::TPageCollection>> PageCollections;
+};
+
+struct TPrivateLoadedCollections final : public IPageCacheLoadedCollections {
+    TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> PageCollections;
+};
+
+const IPageCacheProtocol& GetPrivatePageCacheProtocol() noexcept;
+TWrittenPageCache MakePrivateWrittenPageCache(NSharedCache::TSharedCachePages& pages) noexcept;
+
+// The holder stays stable when boot recreates the private cache
+class TPrivatePageCacheBackend final : public IExecutorPageCache {
+public:
+    explicit TPrivatePageCacheBackend(THolder<TPrivatePageCache>& cache) noexcept
+        : Cache_(cache)
+    {}
+
+    bool PrepareRegistration() override;
+    void CaptureForRestart(THolder<IPageCacheRestartState>& restartState) const override;
+    void CaptureForRestart(
+        const NTable::TPartStore& partStore, THolder<IPageCacheLoadedCollections>& loaded) const override;
+    void MergeForRestart(
+        THolder<IPageCacheRestartState>& restartState, const IPageCacheLoadedCollections* loaded) const override;
+    THolder<NTable::IPartLoaderEnv> MakeLoaderEnvironment(
+        TConstArrayRef<NPageCollection::TLargeGlobId> collections = {},
+        const IPageCacheRestartState* restartState = nullptr) const override;
+    void PrepareCollectionModes(
+        const NTable::TPartStore& partStore, TVector<ECacheMode>& modes, const TVector<bool>& stickyGroups) override;
+    TVector<bool> UpdateCollectionModes(
+        const NTable::TPartStore& partStore, TVector<ECacheMode>& modes, const TVector<bool>& stickyGroups) override;
+    void ReadCollectionModes(const NTable::TPartStore& partStore, TVector<ECacheMode>& modes,
+        const TVector<bool>& stickyGroups) const override;
+    void RegisterCollection(const NTable::TPartStore& partStore, ui32 slot, ECacheMode cacheMode,
+        TVector<NPageCollection::TBtreeSeed> btreeSeeds, bool replayStickyWalk, TPageCacheEventSender send) override;
+    void RegisterPseudoCollection(const NTable::TPartStore& partStore, TPageCacheEventSender send) override;
+    THolder<NActors::IEventBase> DetachCollection(const TLogoBlobID& collectionId) override;
+    std::unique_ptr<TSeat> MakeSeat(ui64 uniqueId, TAutoPtr<ITransaction> transaction) override;
+    void WithTransactionPages(NTable::TDatabase& database, TSeat& seat,
+        TFunctionRef<void(ITransactionPages&, TTransactionEnv&)> execute) override;
+
+    const IPageCacheProtocol& Protocol() const noexcept override {
+        return GetPrivatePageCacheProtocol();
+    }
+    THolder<NActors::IEventBase> MakeTransactionRequest(const TLogoBlobID& collectionId,
+        TVector<NTable::NPage::TPageLocation> locations, TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad,
+        NWilson::TTraceId traceId) override;
+    void ProcessCacheUpdate(const NActors::IEventBase& update) override;
+    THolder<NActors::IEventBase> MakeStickyPageRequest(const NActors::IEventBase& notification) override;
+    EPageResultStatus ProcessLoadedPages(NActors::IEventBase& result, bool sticky) override;
+    bool AdoptLoadedPages(TSeat& seat, NActors::IEventBase* result) override;
+    void ReleasePins(TSeat& seat) override;
+    bool ReadStats(TPageCacheStats& stats) const noexcept override;
+
+private:
+    void RegisterCollection(const TIntrusivePtr<TPrivatePageCache::TPageCollection>& pageCollection,
+        ECacheMode cacheMode, TVector<NPageCollection::TBtreeSeed> btreeSeeds, bool replayStickyWalk,
+        TPageCacheEventSender send);
+
+    THolder<TPrivatePageCache>& Cache_;
+};
 }}

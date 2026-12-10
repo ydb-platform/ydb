@@ -14,11 +14,8 @@ namespace {
 
 enum class EKind {
     Sync,
-    Async,
     Unique,
     UniqueOffline,
-    Vector,
-    PrefixedVector,
     FulltextPlain,
     FulltextRelevance,
     FulltextCompact,
@@ -26,10 +23,6 @@ enum class EKind {
     Json,
     JsonCompact,
 };
-
-bool IsVector(EKind kind) {
-    return kind == EKind::Vector || kind == EKind::PrefixedVector;
-}
 
 bool IsCompact(EKind kind) {
     return kind == EKind::FulltextCompact || kind == EKind::FulltextCompactRelevance || kind == EKind::JsonCompact;
@@ -43,32 +36,11 @@ Ydb::Table::TableIndex MakeIndex(EKind kind, bool rebuild) {
         index.mutable_global_index();
         index.add_index_columns("value");
         break;
-    case EKind::Async:
-        index.mutable_global_async_index();
-        index.add_index_columns("value");
-        break;
     case EKind::Unique:
     case EKind::UniqueOffline:
         index.mutable_global_unique_index();
         index.add_index_columns("value");
         break;
-    case EKind::Vector:
-    case EKind::PrefixedVector: {
-        if (kind == EKind::PrefixedVector) {
-            index.add_index_columns("prefix");
-        }
-        index.add_index_columns("embedding");
-        auto* vector = index.mutable_global_vector_kmeans_tree_index();
-        if (!rebuild) {
-            auto* settings = vector->mutable_vector_settings();
-            settings->set_clusters(2);
-            settings->set_levels(1);
-            settings->mutable_settings()->set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8);
-            settings->mutable_settings()->set_vector_dimension(4);
-            settings->mutable_settings()->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
-        }
-        break;
-    }
     case EKind::FulltextPlain:
     case EKind::FulltextRelevance:
     case EKind::FulltextCompact:
@@ -95,8 +67,7 @@ Ydb::Table::TableIndex MakeIndex(EKind kind, bool rebuild) {
         index.add_data_columns("payload");
     }
     // Exercise independent inheritance of keys, covered columns and specialized settings.
-    // Vector requests also have a separate omitted-keys regression below.
-    if (rebuild && !IsVector(kind)) {
+    if (rebuild) {
         index.clear_index_columns();
     }
     return index;
@@ -115,25 +86,19 @@ auto IsOperation(NKikimrSchemeOp::EOperationType type) {
 struct TFillingBlocker {
     TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> Secondary;
     TBlockEvents<TEvDataShard::TEvBuildFulltextIndexRequest> Fulltext;
-    TBlockEvents<TEvDataShard::TEvLocalKMeansRequest> Vector;
-    TBlockEvents<TEvDataShard::TEvPrefixKMeansRequest> Prefix;
 
     explicit TFillingBlocker(TTestActorRuntime& runtime)
         : Secondary(runtime)
         , Fulltext(runtime)
-        , Vector(runtime)
-        , Prefix(runtime)
     {}
 
     bool Empty() const {
-        return Secondary.empty() && Fulltext.empty() && Vector.empty() && Prefix.empty();
+        return Secondary.empty() && Fulltext.empty();
     }
 
     void Release() {
         Secondary.Stop().Unblock();
         Fulltext.Stop().Unblock();
-        Vector.Stop().Unblock();
-        Prefix.Stop().Unblock();
     }
 };
 
@@ -154,7 +119,7 @@ struct TRebuildTest {
 
     explicit TRebuildTest(EKind kind, Ydb::Table::TableIndex initialIndex = {}, bool storageConfig = false)
         : Kind(kind)
-        , Env(Runtime, TTestEnvOptions().EnableCompactFulltextIndex(IsCompact(kind)))
+        , Env(Runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true).EnableCompactFulltextIndex(IsCompact(kind)))
     {
         if (kind == EKind::UniqueOffline) {
             Runtime.GetAppData().FeatureFlags.SetEnableOnlineAddUniqueIndex(false);
@@ -166,8 +131,6 @@ struct TRebuildTest {
             Columns { Name: "value" Type: "Uint64" }
             Columns { Name: "text" Type: "String" }
             Columns { Name: "json" Type: "Json" }
-            Columns { Name: "embedding" Type: "String" }
-            Columns { Name: "prefix" Type: "Uint32" }
             Columns { Name: "payload" Type: "String" }
             KeyColumnNames: ["id"]
         )" << (storageConfig ? R"(
@@ -186,16 +149,12 @@ struct TRebuildTest {
         Env.TestWaitNotification(Runtime, TxId);
         for (ui64 id = 1; id <= RowCount; ++id) {
             const ui64 value = id * 10;
-            const ui32 prefix = id % 2;
             const TString text = id % 2 ? "green apple" : "red apple";
             const TString json = id % 2 ? R"({"color":"green","n":1})" : R"({"color":"red","n":2})";
             const TString payload = TStringBuilder() << "payload-" << id;
-            const ui8 vector[] = {ui8(id * 7), ui8(id * 13), ui8(id * 19), ui8(id * 23),
-                ui8(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8)};
-            UploadRow(Runtime, Table, 0, {1}, {2, 3, 4, 5, 6, 7},
+            UploadRow(Runtime, Table, 0, {1}, {2, 3, 4, 5},
                 {TCell::Make(id)},
                 {TCell::Make(value), TCell(text.data(), text.size()), TCell(json.data(), json.size()),
-                    TCell(reinterpret_cast<const char*>(vector), sizeof(vector)), TCell::Make(prefix),
                     TCell(payload.data(), payload.size())});
         }
         if (initialIndex.type_case() == Ydb::Table::TableIndex::TYPE_NOT_SET) {
@@ -221,14 +180,12 @@ struct TRebuildTest {
         if (IsSecondary()) {
             SecondaryRows = ReadShards(Runtime, SchemeShard, IndexPath + "/indexImplTable");
             UNIT_ASSERT_VALUES_EQUAL(LiveRows.at("indexImplTable"), RowCount);
-        } else if (IsVector(kind)) {
-            UNIT_ASSERT_VALUES_EQUAL(LiveRows.at("indexImplPostingTable"), RowCount);
         }
         TestForgetBuildIndex(Runtime, ++TxId, SchemeShard, "/MyRoot", buildId);
     }
 
     bool IsSecondary() const {
-        return Kind == EKind::Sync || Kind == EKind::Async || Kind == EKind::Unique || Kind == EKind::UniqueOffline;
+        return Kind == EKind::Sync || Kind == EKind::Unique || Kind == EKind::UniqueOffline;
     }
 
     ui64 Start(const Ydb::Table::TableIndex& index, bool rebuild = true,
@@ -276,8 +233,6 @@ struct TRebuildTest {
         for (size_t i = 0; i < index.DataColumnNamesSize(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(index.GetDataColumnNames(i), LiveDescription.GetDataColumnNames(i));
         }
-        UNIT_ASSERT_VALUES_EQUAL(index.GetVectorIndexKmeansTreeDescription().SerializeAsString(),
-            LiveDescription.GetVectorIndexKmeansTreeDescription().SerializeAsString());
         UNIT_ASSERT_VALUES_EQUAL(index.GetFulltextIndexDescription().SerializeAsString(),
             LiveDescription.GetFulltextIndexDescription().SerializeAsString());
     }
@@ -310,12 +265,7 @@ struct TRebuildTest {
         }
         for (const auto& [name, rows] : LiveRows) {
             const auto actual = CountRows(Runtime, SchemeShard, IndexPath + "/" + name);
-            if (replaced && IsVector(Kind) && name == "indexImplLevelTable") {
-                // KMeans may produce a different number of non-empty clusters on each build.
-                UNIT_ASSERT_C(actual > 0 && actual <= RowCount, actual);
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL_C(actual, rows, name);
-            }
+            UNIT_ASSERT_VALUES_EQUAL_C(actual, rows, name);
         }
         if (IsSecondary()) {
             UNIT_ASSERT_VALUES_EQUAL(ReadShards(Runtime, SchemeShard, IndexPath + "/indexImplTable"), SecondaryRows);
@@ -350,7 +300,6 @@ void CheckPartitioning(TRebuildTest& test, const TString& name, ui32 partitions,
 void PreservesPartitioning(EKind kind) {
     auto index = MakeIndex(kind, false);
     auto* settings = kind == EKind::Sync ? index.mutable_global_index()->mutable_settings()
-        : kind == EKind::Async ? index.mutable_global_async_index()->mutable_settings()
         : index.mutable_global_unique_index()->mutable_settings();
     settings->mutable_partitioning_settings()->set_min_partitions_count(3);
     settings->mutable_partitioning_settings()->set_max_partitions_count(3);
@@ -383,7 +332,6 @@ void PreservesPartitioning(EKind kind) {
     for (bool byLoad : {false, true}) {
         auto partial = MakeIndex(kind, true);
         settings = kind == EKind::Sync ? partial.mutable_global_index()->mutable_settings()
-            : kind == EKind::Async ? partial.mutable_global_async_index()->mutable_settings()
             : partial.mutable_global_unique_index()->mutable_settings();
         if (byLoad) {
             settings->mutable_partitioning_settings()->set_partitioning_by_load(Ydb::FeatureFlag::ENABLED);
@@ -412,7 +360,6 @@ void PreservesPartitioning(EKind kind) {
     // Explicit settings must replace inherited boundaries and may remove read replicas.
     auto override = MakeIndex(kind, true);
     settings = kind == EKind::Sync ? override.mutable_global_index()->mutable_settings()
-        : kind == EKind::Async ? override.mutable_global_async_index()->mutable_settings()
         : override.mutable_global_unique_index()->mutable_settings();
     settings->set_uniform_partitions(2);
     settings->mutable_partitioning_settings()->set_min_partitions_count(2);
@@ -650,11 +597,8 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
     Y_UNIT_TEST(Name##PreservesColumnFamilies) { PreservesColumnFamilies(EKind::Name); }
 
     REBUILD_INDEX_TESTS(Sync)
-    REBUILD_INDEX_TESTS(Async)
     REBUILD_INDEX_TESTS(Unique)
     REBUILD_INDEX_TESTS(UniqueOffline)
-    REBUILD_INDEX_TESTS(Vector)
-    REBUILD_INDEX_TESTS(PrefixedVector)
     REBUILD_INDEX_TESTS(FulltextPlain)
     REBUILD_INDEX_TESTS(FulltextRelevance)
     REBUILD_INDEX_TESTS(FulltextCompact)
@@ -744,10 +688,6 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         Cancellation(EKind::Sync, true);
     }
 
-    Y_UNIT_TEST(CancelPreparingVector) {
-        Cancellation(EKind::Vector, true);
-    }
-
     Y_UNIT_TEST(CancelPreparingCompactJson) {
         Cancellation(EKind::JsonCompact, true);
     }
@@ -756,29 +696,45 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         Rejection(EKind::Sync, false);
     }
 
-    Y_UNIT_TEST(RejectApplyingVector) {
-        Rejection(EKind::Vector, false);
-    }
-
     Y_UNIT_TEST(RejectApplyingCompactJson) {
         Rejection(EKind::JsonCompact, false);
     }
 
-    Y_UNIT_TEST(VectorInheritsOmittedIndexColumns) {
-        TRebuildTest test(EKind::Vector);
-        auto index = MakeIndex(EKind::Vector, true);
-        index.clear_index_columns();
-        const ui64 id = test.Start(index);
-        test.Wait(id, Ydb::Table::IndexBuildState::STATE_DONE);
-        test.CheckFinished(id, true);
+    Y_UNIT_TEST(DisableFlagAfterAdmission) {
+        TRebuildTest test(EKind::Sync);
+        TSchemeBlocker initialization(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+        const ui64 build = test.Start();
+        test.Runtime.WaitFor("rebuild initialization", [&] { return !initialization.empty(); });
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        request->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildGlobalSyncIndexes(false);
+        SetConfig(test.Runtime, test.SchemeShard, std::move(request));
+        initialization.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckFinished(build, true);
+        test.Start(MakeIndex(EKind::Sync, true), true, Ydb::StatusIds::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(SyncPreservesLegacyFollowerCount) {
+        TRebuildTest test(EKind::Sync);
+        TestAlterTable(test.Runtime, ++test.TxId, test.IndexPath, R"(
+            Name: "indexImplTable"
+            PartitionConfig { FollowerCount: 1 }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        auto replicaCount = [&] {
+            auto description = DescribePrivatePath(test.Runtime, test.IndexPath + "/indexImplTable", true);
+            const auto& config = description.GetPathDescription().GetTable().GetPartitionConfig();
+            return config.FollowerGroupsSize() ? config.GetFollowerGroups(0).GetFollowerCount() : config.GetFollowerCount();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(replicaCount(), 1);
+        const ui64 build = test.Start();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckFinished(build, true);
+        UNIT_ASSERT_VALUES_EQUAL(replicaCount(), 1);
     }
 
     Y_UNIT_TEST(SyncPreservesPartitioning) {
         PreservesPartitioning(EKind::Sync);
-    }
-
-    Y_UNIT_TEST(AsyncPreservesPartitioning) {
-        PreservesPartitioning(EKind::Async);
     }
 
     Y_UNIT_TEST(UniquePreservesPartitioning) {
@@ -831,24 +787,6 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.CheckFinished(id, true);
         test.Reboot();
         CheckPartitioning(test, "indexImplTable", 1, 4, 96, 1);
-    }
-
-    Y_UNIT_TEST(PrefixedVectorOmittedColumnsWithPartitioning) {
-        TRebuildTest test(EKind::PrefixedVector);
-        auto index = MakeIndex(EKind::PrefixedVector, true);
-        index.clear_index_columns();
-        auto* settings = index.mutable_global_vector_kmeans_tree_index()->mutable_prefix_table_settings();
-        settings->set_uniform_partitions(2);
-        settings->mutable_partitioning_settings()->set_min_partitions_count(2);
-        settings->mutable_partitioning_settings()->set_max_partitions_count(3);
-        settings->mutable_partitioning_settings()->set_partition_size_mb(64);
-        settings->mutable_read_replicas_settings()->set_any_az_read_replicas_count(1);
-        const ui64 id = test.Start(index);
-        test.Wait(id, Ydb::Table::IndexBuildState::STATE_DONE);
-        CheckPartitioning(test, "indexImplPrefixTable", 2, 3, 64, 1);
-        test.CheckFinished(id, true);
-        test.Reboot();
-        CheckPartitioning(test, "indexImplPrefixTable", 2, 3, 64, 1);
     }
 
     Y_UNIT_TEST_FLAG(UniqueValidationFailurePreservesLiveIndex, Online) {

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 
 #include <ydb/library/aclib/aclib.h>
@@ -108,7 +108,7 @@ struct TClassifyTestCase {
 
     std::vector<TExtraClassifier> ExtraClassifiers;
 
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> BuildClassifier() const {
+    NWorkloadManager::IQueryClassifierPtr BuildClassifier() const {
         std::vector<TResourcePoolClassifierConfig> configs;
         configs.push_back(MakeClassifierConfig(TEST_DB, "c_main", Rank, ResourcePool, ClassifierMemberName, ClassifierHasAppName,
             ClassifierHasFullScan, ClassifierHasPath, ClassifierHasStream, ClassifierAction));
@@ -214,9 +214,9 @@ struct TClassifyTestCase {
 };
 
 inline TString GetPoolId(const NWorkloadManager::IQueryClassifier::TPreCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result),
+    UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::TResolvedPoolId>(result),
         TStringBuilder() << "Expected TResolvedPoolId, got variant with index: " << result.index());
-    return std::get<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result).PoolId;
+    return std::get<NWorkloadManager::TResolvedPoolId>(result).PoolId;
 }
 
 }   // namespace NKikimr::NWorkloadManager

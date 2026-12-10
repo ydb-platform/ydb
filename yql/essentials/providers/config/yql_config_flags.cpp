@@ -6,6 +6,19 @@
 
 namespace NYql {
 
+TConfigFlags::TFlagHandler TConfigFlags::FlagsHandler(THashSet<TString>& flags) {
+    return [&flags](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
+        for (const auto& arg : args) {
+            if (arg.empty()) {
+                ctx.AddError(TIssue(pos, "Empty flags are not supported"));
+                return false;
+            }
+            flags.insert(to_lower(ToString(arg)));
+        }
+        return true;
+    };
+}
+
 TConfigFlags::TConfigFlags(TTypeAnnotationContext& types, TAllowSettingPolicy policy, bool forPartialTypeCheck)
     : Types_(types)
     , ForPartialTypeCheck_(forPartialTypeCheck)
@@ -189,6 +202,7 @@ void TConfigFlags::InitFlags() {
     AddFlag("SetFileOption", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetFileOption));
     AddFlag("AddFolderByUrl", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::AddFolderByUrl));
     AddFlag("SetPackageVersion", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetPackageVersion));
+    AddFlag("DynamicLibrary", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::DynamicLibrary));
     AddFlag(TStringBuf("Warning"), {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetWarningRule));
 
     AddFlag("ValidateUdf", {}, /*system=*/false, /*allowInProjectSettings=*/true, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
@@ -305,6 +319,9 @@ void TConfigFlags::InitFlags() {
             ctx.AddError(TIssue(pos, TStringBuilder() << "Expected 1 argument, but got " << args.size()));
             return false;
         }
+        if (ForPartialTypeCheck_) {
+            return true;
+        }
         auto dataSink = args[0];
         if (auto p = Types_.DataSinkMap.FindPtr(dataSink)) {
             if ((*p)->GetName() != dataSink) {
@@ -388,6 +405,7 @@ void TConfigFlags::InitFlags() {
     });
 
     AddFlag("UseTableMetaFromGraph", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.UseTableMetaFromGraph));
+    AddFlag("FixedPartitionsByKeysBehavior", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.FixedPartitionsByKeysBehavior));
 
     AddFlag("DiscoveryMode", {}, /*system=*/false, /*allowInProjectSettings=*/false, BoolHandler(&Types_.DiscoveryMode, /*value=*/true));
 
@@ -666,27 +684,9 @@ void TConfigFlags::InitFlags() {
         return true;
     });
 
-    AddFlag("OptimizerFlags", {}, /*system=*/false, /*allowInProjectSettings=*/false, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
-        for (auto& arg : args) {
-            if (arg.empty()) {
-                ctx.AddError(TIssue(pos, "Empty flags are not supported"));
-                return false;
-            }
-            Types_.OptimizerFlags.insert(to_lower(ToString(arg)));
-        }
-        return true;
-    });
-
-    AddFlag("PeepholeFlags", {}, /*system=*/false, /*allowInProjectSettings=*/false, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
-        for (auto& arg : args) {
-            if (arg.empty()) {
-                ctx.AddError(TIssue(pos, "Empty flags are not supported"));
-                return false;
-            }
-            Types_.PeepholeFlags.insert(to_lower(ToString(arg)));
-        }
-        return true;
-    });
+    AddFlag("LineageFlags", {}, /*system=*/false, /*allowInProjectSettings=*/false, FlagsHandler(Types_.LineageSettings.Flags));
+    AddFlag("OptimizerFlags", {}, /*system=*/false, /*allowInProjectSettings=*/false, FlagsHandler(Types_.OptimizerFlags));
+    AddFlag("PeepholeFlags", {}, /*system=*/false, /*allowInProjectSettings=*/false, FlagsHandler(Types_.PeepholeFlags));
 
     AddFlag("_EnableStreamLookupJoin", "DisableStreamLookupJoin", /*system=*/true, /*allowInProjectSettings=*/false,
             ToggleHandler(&Types_.StreamLookupJoin, "_EnableStreamLookupJoin"));
@@ -782,6 +782,10 @@ void TConfigFlags::InitFlags() {
     AddFlag("Layer", {}, /*system=*/false, /*allowInProjectSettings=*/false, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
         if (args.size() != 1) {
             ctx.AddError(TIssue(pos, TStringBuilder() << "Expected exactly 1 argument, but got " << args.size()));
+            return false;
+        }
+        if (!Types_.LayersRegistry) {
+            ctx.AddError(TIssue(pos, "Layers registry is not configured"));
             return false;
         }
         if (!Types_.LayersRegistry->AddLayerFromJson(args[0], ctx)) {
@@ -921,6 +925,21 @@ bool TConfigFlags::SetFileOption(const TPosition& pos, const TVector<TStringBuf>
         return false;
     }
     return SetFileOptionImpl(args[0], ToString(args[1]), ToString(args[2]), pos, ctx);
+}
+
+bool TConfigFlags::DynamicLibrary(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
+    if (ForPartialTypeCheck_) {
+        return true;
+    }
+    if (args.size() != 2 && args.size() != 3) {
+        ctx.AddError(TIssue(pos, "Expected module name, content and optional syntax for DynamicLibrary"));
+        return false;
+    }
+    if (!Types_.Modules) {
+        ctx.AddError(TIssue(pos, "Module resolver is not available for DynamicLibrary"));
+        return false;
+    }
+    return Types_.Modules->AddDynamicLibrary(args[0], TString(args[1]), args.size() == 3 ? args[2] : "yql", Types_.LangVer, ctx, pos) && Types_.Modules->Link(ctx);
 }
 
 bool TConfigFlags::SetPackageVersion(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {

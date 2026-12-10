@@ -14,6 +14,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/testlib/cs_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -21,6 +22,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/core/tx/replication/service/service.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/yql/utils/actor_log/log.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
@@ -41,14 +43,18 @@
 
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/threading/local_executor/local_executor.h>
 
+#include <util/generic/scope.h>
 #include <util/generic/serialized_enum.h>
 #include <util/generic/size_literals.h>
 #include <util/string/printf.h>
 #include <util/system/sanitizers.h>
 
 #include <fmt/format.h>
+#include <google/protobuf/text_format.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -295,6 +301,95 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(AlterMultiColumnStatisticsColumnDependencies, ColumnTable) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableColumnStatistics(true);
+        TKikimrRunner kikimr(featureFlags);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        const auto execute = [&](const TString& query, TStringBuf expectedIssue = {}) {
+            const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+            const TString issues = result.GetIssues().ToString();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), expectedIssue.empty(), query << ": " << issues);
+            if (!expectedIssue.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(issues, expectedIssue);
+            }
+            return result.GetStatus();
+        };
+        const auto checkSchema = [&](const TSet<std::string>& expectedColumns,
+                                     const TMap<std::string, std::vector<std::string>>& expectedStatistics) {
+            const auto result = session.DescribeTable("/Root/Orders").ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& table = result.GetTableDescription();
+            TSet<std::string> columns;
+            for (const auto& column : table.GetTableColumns()) {
+                UNIT_ASSERT_C(columns.insert(column.Name).second, column.Name);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(columns, expectedColumns);
+            TMap<std::string, std::vector<std::string>> statistics;
+            for (const auto& stat : table.GetMultiColumnStatisticsDescriptions()) {
+                UNIT_ASSERT_C(statistics.emplace(stat.GetName(), stat.GetColumns()).second, stat.GetName());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(statistics, expectedStatistics);
+        };
+
+        execute(TStringBuilder() << R"(
+            CREATE TABLE `/Root/Orders` (
+                id Uint64 NOT NULL, a Int32, b Int32, PRIMARY KEY (id),
+                STATISTICS ba ON (b, a),
+                STATISTICS keep_b ON (b) WITH (EQ_HEIGHT_HISTOGRAM)
+            )
+        )" << (ColumnTable ? "WITH (STORE = COLUMN)" : ""));
+        execute("ALTER TABLE `/Root/Orders` ADD STATISTICS ab ON (a, b) WITH (COUNT_MIN_SKETCH)");
+
+        auto queryClient = kikimr.GetQueryClient();
+        const auto explain = [&](const char* actions) {
+            return queryClient.ExecuteQuery(TStringBuilder() << "ALTER TABLE `/Root/Orders` " << actions,
+                NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        };
+        for (const auto* actions : {"ADD COLUMN payload Json, ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM)",
+                                    "ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM), ADD COLUMN payload Json"}) {
+            const auto result = explain(actions);
+            UNIT_ASSERT_C(!result.IsSuccess(), actions);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                "EQ_HEIGHT_HISTOGRAM is not supported for column 'payload' of type Json");
+        }
+        const auto duplicate = explain("ADD COLUMN payload Int32, ADD COLUMN payload Json, "
+            "ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM)");
+        UNIT_ASSERT(!duplicate.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(duplicate.GetIssues().ToString(), "Duplicate column: payload.");
+        const auto valid = explain("ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM), ADD COLUMN payload Int32");
+        UNIT_ASSERT_C(valid.IsSuccess(), valid.GetIssues().ToString());
+        checkSchema({"id", "a", "b"}, {{"ab", {"a", "b"}}, {"ba", {"b", "a"}}, {"keep_b", {"b"}}});
+
+        execute("ALTER TABLE `/Root/Orders` DROP COLUMN a");
+        checkSchema({"id", "b"}, {{"keep_b", {"b"}}});
+
+        const auto droppedColumnStatus = ColumnTable ? EStatus::SCHEME_ERROR : EStatus::BAD_REQUEST;
+        for (const auto* actions : {"ADD STATISTICS invalid ON (b) WITH (COUNT_MIN_SKETCH), DROP COLUMN b",
+                                    "DROP COLUMN b, ADD STATISTICS invalid ON (b) WITH (COUNT_MIN_SKETCH)",
+                                    "ADD COLUMN fresh Int32, DROP COLUMN b, ADD STATISTICS s ON (fresh, b)",
+                                    "ADD STATISTICS s ON (fresh, b), DROP COLUMN b, ADD COLUMN fresh Int32"}) {
+            const auto result = explain(actions);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), droppedColumnStatus, actions << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Undefined column: b");
+            const auto status = execute(TStringBuilder() << "ALTER TABLE `/Root/Orders` " << actions, "Undefined column: b");
+            UNIT_ASSERT_VALUES_EQUAL_C(status, droppedColumnStatus, actions);
+        }
+        execute("ALTER TABLE `/Root/Orders` ADD COLUMN payload Int32, ADD STATISTICS bad_name ON (payload, missing)",
+            "Statistics column: missing was not found in the table");
+        checkSchema({"id", "b"}, {{"keep_b", {"b"}}});
+
+        execute("ALTER TABLE `/Root/Orders` ADD COLUMN a Int32, ADD STATISTICS fresh ON (a, b) WITH (EQ_HEIGHT_HISTOGRAM)");
+        checkSchema({"id", "a", "b"}, {{"keep_b", {"b"}}, {"fresh", {"a", "b"}}});
+        execute("ALTER TABLE `/Root/Orders` ADD STATISTICS ac ON (a, c) WITH (COUNT_MIN_SKETCH), "
+            "ADD COLUMN c Int32, DROP STATISTICS keep_b, DROP COLUMN b");
+        checkSchema({"id", "a", "c"}, {{"ac", {"a", "c"}}});
+        execute("ALTER TABLE `/Root/Orders` DROP COLUMN c, DROP STATISTICS ac");
+        checkSchema({"id", "a"}, {});
+    }
+
     Y_UNIT_TEST(MultiColumnStatisticsWithoutWithMeansAllTypes) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
@@ -366,6 +461,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST(CreateColumnTableWithMultiColumnStatistics) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
+        featureFlags.SetEnableDataShardDetailedMetrics(true);
+        featureFlags.SetEnableCsDefaultValues(false);
         TKikimrRunner kikimr(featureFlags);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -384,11 +481,14 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        // DescribeTable round-trip for a column table.
-        {
+        const auto describeStatistics = [&] {
             auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            const auto statistics = describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
+            return describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
+        };
+        // DescribeTable round-trip for a column table.
+        {
+            const auto statistics = describeStatistics();
             UNIT_ASSERT_VALUES_EQUAL(statistics.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetName(), "orders_stats");
             UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetColumns().size(), 2);
@@ -404,11 +504,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        {
-            auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(describe.GetTableDescription().GetMultiColumnStatisticsDescriptions().size(), 2);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(describeStatistics().size(), 2);
 
         {
             auto result = session.ExecuteSchemeQuery(R"(
@@ -417,13 +513,57 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        {
-            auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            const auto statistics = describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
-            UNIT_ASSERT_VALUES_EQUAL(statistics.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetName(), "orders_stats");
-        }
+        const auto before = describeStatistics();
+        UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(before[0].GetName(), "orders_stats");
+
+        const auto alter = [&](const TString& body, TStringBuf expectedIssue = {}) {
+            using TEvRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+            Ydb::Table::AlterTableRequest request;
+            UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(body, &request), body);
+            request.set_path("/Root/ColumnOrders");
+            const auto response = NRpcService::DoLocalRpc<TEvRequest>(std::move(request), "/Root", Nothing(),
+                kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+            const auto expected = expectedIssue.empty() ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::SCHEME_ERROR;
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expected, response.DebugString());
+            if (!expectedIssue.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), expectedIssue);
+            }
+        };
+        const TString drop = R"(drop_statistics: "orders_stats")";
+        alter(drop + " set_metrics_settings { metrics_level: METRICS_LEVEL_TABLE }",
+            "Metrics settings are not supported for column tables");
+        alter(drop + " set_key_bloom_filter: ENABLED", "Row-table partition settings are not supported for column tables");
+        alter(drop + R"( alter_storage_settings { tablet_commit_log0 { media: "ssd" } })",
+            "Row-table partition settings are not supported for column tables");
+
+        auto queryClient = kikimr.GetQueryClient();
+        const auto insert = queryClient.ExecuteQuery("INSERT INTO `/Root/ColumnOrders` (order_id) VALUES (1);",
+            NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+
+        const TString addWithDefault = drop + R"(
+            add_columns { name: "value" type { optional_type { item { type_id: UINT64 } } }
+                from_literal { type { type_id: UINT64 } value { uint64_value: 7 } } }
+            add_statistics { name: "by_value" columns: "value" types: EQ_HEIGHT_HISTOGRAM }
+        )";
+        alter(addWithDefault, "Default values for column tables are disabled");
+        UNIT_ASSERT(describeStatistics() == before);
+
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableCsDefaultValues(true);
+        alter(addWithDefault);
+        const auto after = describeStatistics();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(after[0].GetName(), "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(after[0].GetColumns(), std::vector<std::string>{"value"});
+
+        const auto select = queryClient.ExecuteQuery("SELECT value FROM `/Root/ColumnOrders`;",
+            NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(select.IsSuccess(), select.GetIssues().ToString());
+        CompareYson("[[[7u]]]", FormatResultSetYson(select.GetResultSet(0)));
+
+        alter(R"(drop_statistics: "by_value")");
+        UNIT_ASSERT(describeStatistics().empty());
     }
 
     Y_UNIT_TEST(CreateTableWithEqHeightHistogram) {
@@ -4491,7 +4631,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST(CreateTableWithPgColumn) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetDisablePgCompatibility(false));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -4904,6 +5044,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST_TWIN(AlterIndexImplTable, VectorIndex) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableAccessToIndexImplTables(true);
+        featureFlags.SetEnableRebuildGlobalSyncIndexes(!VectorIndex);
         auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -5024,6 +5165,14 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         {
             auto result = setForbiddenSettingsQuery();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        if (!VectorIndex) {
+            auto rebuild = adminSession.ExecuteSchemeQuery("ALTER TABLE `/Root/SecondaryKeys` REBUILD INDEX `Index`;")
+                .ExtractValueSync();
+            UNIT_ASSERT_C(rebuild.IsSuccess(), rebuild.GetIssues().ToString());
+            auto describe = adminSession.DescribeTable(implTablePath).ExtractValueSync();
+            UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+            UNIT_ASSERT(describe.GetTableDescription().GetKeyBloomFilter().value_or(false));
         }
         // try add column to indexImplTable as superuser
         {
@@ -6710,6 +6859,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST(RebuildVectorIndexSameColumnsSql) {
         // Rebuild without changing the column set (columns omitted entirely) must still work.
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableRebuildIndex(true);
         auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -6751,6 +6901,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
     Y_UNIT_TEST(RebuildVectorIndexInvalidClustersAndLevelsSql) {
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableRebuildIndex(true);
         auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -6863,6 +7014,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
     Y_UNIT_TEST_TWIN(RebuildGlobalIndexesSql, OnlineUnique) {
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableRebuildGlobalSyncIndexes(true);
         featureFlags.SetEnableAddUniqueIndex(true);
         featureFlags.SetEnableOnlineAddUniqueIndex(OnlineUnique);
         TKikimrRunner kikimr(TKikimrSettings().SetFeatureFlags(featureFlags));
@@ -6870,7 +7022,6 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         for (const auto& [type, expectedType] : {
                 std::pair{"GLOBAL SYNC", EIndexType::GlobalSync},
-                std::pair{"GLOBAL ASYNC", EIndexType::GlobalAsync},
                 std::pair{"GLOBAL UNIQUE", EIndexType::GlobalUnique}}) {
             auto status = session.ExecuteSchemeQuery(TStringBuilder() << R"(
                 CREATE TABLE `/Root/TestTable` (
@@ -6907,7 +7058,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
                 auto read = session.ExecuteDataQuery(R"(
                     SELECT Key, Value FROM `/Root/TestTable` VIEW secondary_idx WHERE Data = "indexed";
-                )", TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+                )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
                 UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
                 CompareYson(TStringBuilder() << "[[[1u];[\"" << value << "\"]]]",
                     FormatResultSetYson(read.GetResultSet(0)));
@@ -6917,21 +7068,11 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 UPDATE `/Root/TestTable` SET Value = "maintained" WHERE Key = 1u;
             )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT_C(update.IsSuccess(), update.GetIssues().ToString());
-            const TString expected = R"([[[1u];["maintained"]]])";
-            TString actual;
-            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-            do {
-                auto read = session.ExecuteDataQuery(R"(
-                    SELECT Key, Value FROM `/Root/TestTable` VIEW secondary_idx WHERE Data = "indexed";
-                )", TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
-                UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
-                actual = FormatResultSetYson(read.GetResultSet(0));
-                if (actual == expected) {
-                    break;
-                }
-                Sleep(TDuration::MilliSeconds(10));
-            } while (TInstant::Now() < deadline);
-            CompareYson(expected, actual);
+            auto read = session.ExecuteDataQuery(R"(
+                SELECT Key, Value FROM `/Root/TestTable` VIEW secondary_idx WHERE Data = "indexed";
+            )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            CompareYson(R"([[[1u];["maintained"]]])", FormatResultSetYson(read.GetResultSet(0)));
 
             // Vector settings must not silently turn an ordinary index into a vector index.
             status = session.ExecuteSchemeQuery(R"(
@@ -6952,8 +7093,63 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST(RebuildFulltextAnalyzerOverridesSql) {
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableRebuildGlobalSyncIndexes(true);
+        flags.SetEnableFulltextIndex(true);
+        flags.SetEnableCompactFulltextIndex(false);
+        TKikimrRunner kikimr(TKikimrSettings().SetFeatureFlags(flags).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto execute = [&](const TString& query) {
+            auto result = kikimr.RunCall([&] {
+                return db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            return result;
+        };
+        execute(R"(
+            CREATE TABLE `/Root/TestTable` (
+                Key Uint64 NOT NULL,
+                Text String,
+                PRIMARY KEY (Key),
+                INDEX idx GLOBAL USING fulltext_plain ON (Text)
+                    WITH (tokenizer=whitespace, use_filter_stopwords=true)
+            );
+        )");
+        execute(R"(UPSERT INTO `/Root/TestTable` (Key, Text) VALUES (1u, "ABC"), (2u, "RED-GREEN"), (3u, "the");)");
+
+        // Hold the lowercase-only request after KQP has read the original tokenizer.
+        NActors::TBlockEvents<NSchemeShard::TEvIndexBuilder::TEvCreateRequest> pending(runtime);
+        Y_DEFER { pending.Stop().Unblock(); };
+        auto lowercase = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery("ALTER TABLE `/Root/TestTable` REBUILD INDEX idx WITH (use_filter_lowercase=true);",
+                NYdb::NQuery::TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        runtime.WaitFor("fulltext rebuild request", [&] { return !pending.empty() || lowercase.HasValue(); });
+        UNIT_ASSERT(!pending.empty());
+        pending.Stop();
+        execute("ALTER TABLE `/Root/TestTable` REBUILD INDEX idx WITH (tokenizer=alphanumeric);");
+        pending.Unblock();
+        auto result = runtime.WaitFuture(lowercase);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        auto checkTokens = [&](const TString& expected) {
+            const auto tokens = execute("SELECT DISTINCT __ydb_token FROM `/Root/TestTable/idx/indexImplTable` ORDER BY __ydb_token;");
+            CompareYson(expected, FormatResultSetYson(tokens.GetResultSet(0)));
+        };
+        checkTokens(R"([["abc"];["green"];["red"]])");
+
+        execute("ALTER TABLE `/Root/TestTable` REBUILD INDEX idx WITH (analyzer=keyword);");
+        checkTokens(R"([["ABC"];["RED-GREEN"];["the"]])");
+
+        execute("ALTER TABLE `/Root/TestTable` REBUILD INDEX idx WITH (use_filter_lowercase=false, analyzer=standard);");
+        checkTokens(R"([["ABC"];["GREEN"];["RED"]])");
+    }
+
     Y_UNIT_TEST_TWIN(RebuildSearchIndexesSql, Compact) {
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableRebuildGlobalSyncIndexes(true);
         featureFlags.SetEnableFulltextIndex(true);
         featureFlags.SetEnableJsonIndex(true);
         featureFlags.SetEnableJsonIndexAutoSelect(true);
@@ -7172,7 +7368,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST(AlterTableWithPgColumn) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetDisablePgCompatibility(false));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
         TString tableName = "/Root/TableWithPgColumn";
@@ -9084,6 +9280,279 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resolved timestamps interval must be at least 1 second");
     }
 
+    Y_UNIT_TEST(ChangefeedCompressionApi) {
+        TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        auto result = session.CreateTable("/Root/table", TTableBuilder()
+            .AddNullableColumn("Key", EPrimitiveType::Uint64)
+            .AddNullableColumn("Value", EPrimitiveType::String)
+            .SetPrimaryKeyColumn("Key")
+            .Build()
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        const auto explicitLevel = TChangefeedDescription(
+            "explicit", EChangefeedMode::Updates, EChangefeedFormat::Json)
+            .WithCompression(TChangefeedCompressionZstd{7});
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(explicitLevel)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        const auto defaultLevel = TChangefeedDescription(
+            "default", EChangefeedMode::Updates, EChangefeedFormat::Json)
+            .WithCompression(TChangefeedCompressionZstd{});
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(defaultLevel)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        auto describeResult = session.DescribeTable("/Root/table").ExtractValueSync();
+        UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
+
+        const auto& changefeeds = describeResult.GetTableDescription().GetChangefeedDescriptions();
+        UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), 2);
+        for (const auto& changefeed : changefeeds) {
+            const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&changefeed.GetCompression());
+            UNIT_ASSERT(zstd);
+            UNIT_ASSERT(zstd->Level);
+            if (changefeed.GetName() == "explicit") {
+                UNIT_ASSERT_VALUES_EQUAL(*zstd->Level, 7);
+            } else if (changefeed.GetName() == "default") {
+                UNIT_ASSERT_VALUES_EQUAL(*zstd->Level, 3);
+            } else {
+                UNIT_FAIL(TStringBuilder() << "Unexpected changefeed: " << changefeed.GetName());
+            }
+        }
+
+        for (const i32 level : {0, 23}) {
+            const auto invalidLevel = TChangefeedDescription(
+                TStringBuilder() << "invalid_" << level, EChangefeedMode::Updates, EChangefeedFormat::Json)
+                .WithCompression(TChangefeedCompressionZstd{level});
+            result = session.AlterTable("/Root/table", TAlterTableSettings()
+                .AppendAddChangefeeds(invalidLevel)
+            ).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "level's value is not [1; 22]");
+        }
+
+        Ydb::Table::Changefeed invalidCodecProto;
+        invalidCodecProto.set_name("invalid_codec");
+        invalidCodecProto.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        invalidCodecProto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        invalidCodecProto.mutable_compression();
+        const auto invalidCodec = TProtoAccessor::FromProto(invalidCodecProto);
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(invalidCodec)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Invalid changefeed compression codec");
+    }
+
+    Y_UNIT_TEST(ChangefeedCompressionEndToEndApi) {
+        TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()));
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        auto topicClient = TTopicClient(kikimr.GetDriver(), TTopicClientSettings().Database("/Root"));
+
+        auto result = session.CreateTable("/Root/table", TTableBuilder()
+            .AddNullableColumn("key", EPrimitiveType::Uint64)
+            .AddNullableColumn("value", EPrimitiveType::String)
+            .SetPrimaryKeyColumn("key")
+            .Build()
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        const auto changefeed = TChangefeedDescription(
+            "feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+            .WithCompression(TChangefeedCompressionZstd{7});
+        result = session.AlterTable("/Root/table", TAlterTableSettings()
+            .AppendAddChangefeeds(changefeed)
+        ).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        for (const std::string consumer : {"compressed", "decompressed"}) {
+            auto alterResult = topicClient.AlterTopic("/Root/table/feed", TAlterTopicSettings()
+                .BeginAddConsumer(consumer).EndAddConsumer()).ExtractValueSync();
+            UNIT_ASSERT_C(alterResult.IsSuccess(), alterResult.GetIssues().ToString());
+        }
+
+        TString binary;
+        binary.reserve(256_KB);
+        for (ui32 repeat = 0; repeat < 1024; ++repeat) {
+            for (ui32 value = 0; value < 256; ++value) {
+                binary.push_back(static_cast<char>(value));
+            }
+        }
+
+        TValueBuilder rows;
+        rows.BeginList()
+            .AddListItem()
+                .BeginStruct()
+                    .AddMember("key").Uint64(1)
+                    .AddMember("value").String(binary)
+                .EndStruct()
+            .EndList();
+        auto upsertResult = tableClient.BulkUpsert("/Root/table", rows.Build()).ExtractValueSync();
+        UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+
+        auto readOne = [&](const std::string& consumer, bool decompress, auto&& callback) {
+            auto reader = topicClient.CreateReadSession(TReadSessionSettings()
+                .AppendTopics(std::string{"/Root/table/feed"})
+                .ConsumerName(consumer)
+                .Decompress(decompress));
+
+            while (true) {
+                auto event = reader->GetEvent(true);
+                UNIT_ASSERT(event);
+
+                if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                    callback(*data);
+                    break;
+                } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                    start->Confirm();
+                } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
+                    stop->Confirm();
+                } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL("Topic read session closed before receiving the CDC message");
+                }
+            }
+
+            reader->Close(TDuration::Zero());
+        };
+
+        size_t compressedSize = 0;
+        readOne("compressed", false, [&](const auto& event) {
+            const auto& messages = event.GetCompressedMessages();
+            UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(messages[0].GetCodec(), ECodec::ZSTD);
+            compressedSize = messages[0].GetData().size();
+        });
+
+        TString decompressed;
+        readOne("decompressed", true, [&](const auto& event) {
+            const auto& messages = event.GetMessages();
+            UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+            decompressed = messages[0].GetData();
+        });
+
+        constexpr size_t MinCompressionRatio = 4;
+        UNIT_ASSERT_GT(compressedSize, 0);
+        UNIT_ASSERT_C(compressedSize * MinCompressionRatio <= decompressed.size(), TStringBuilder()
+            << "Expected at least " << MinCompressionRatio << ":1 compression ratio"
+            << ", compressed size: " << compressedSize
+            << ", uncompressed size: " << decompressed.size());
+
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(decompressed, &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Base64Decode(json["update"]["value"].GetString()), binary);
+    }
+
+    Y_UNIT_TEST(ChangefeedCompressionEndToEndSql) {
+        TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()));
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        auto topicClient = TTopicClient(kikimr.GetDriver(), TTopicClientSettings().Database("/Root"));
+
+        auto result = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/table` (
+                key Uint64,
+                value String,
+                PRIMARY KEY (key)
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        result = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                COMPRESSION = 'ZSTD',
+                COMPRESSION_LEVEL = 7
+            );
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        for (const std::string consumer : {"compressed", "decompressed"}) {
+            auto alterResult = topicClient.AlterTopic("/Root/table/feed", TAlterTopicSettings()
+                .BeginAddConsumer(consumer).EndAddConsumer()).ExtractValueSync();
+            UNIT_ASSERT_C(alterResult.IsSuccess(), alterResult.GetIssues().ToString());
+        }
+
+        TString binary;
+        binary.reserve(256_KB);
+        for (ui32 repeat = 0; repeat < 1024; ++repeat) {
+            for (ui32 value = 0; value < 256; ++value) {
+                binary.push_back(static_cast<char>(value));
+            }
+        }
+
+        TValueBuilder rows;
+        rows.BeginList()
+            .AddListItem()
+                .BeginStruct()
+                    .AddMember("key").Uint64(1)
+                    .AddMember("value").String(binary)
+                .EndStruct()
+            .EndList();
+        auto upsertResult = tableClient.BulkUpsert("/Root/table", rows.Build()).ExtractValueSync();
+        UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+
+        auto readOne = [&](const std::string& consumer, bool decompress, auto&& callback) {
+            auto reader = topicClient.CreateReadSession(TReadSessionSettings()
+                .AppendTopics(std::string{"/Root/table/feed"})
+                .ConsumerName(consumer)
+                .Decompress(decompress));
+
+            while (true) {
+                auto event = reader->GetEvent(true);
+                UNIT_ASSERT(event);
+
+                if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                    callback(*data);
+                    break;
+                } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                    start->Confirm();
+                } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
+                    stop->Confirm();
+                } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                    UNIT_FAIL("Topic read session closed before receiving the CDC message");
+                }
+            }
+
+            reader->Close(TDuration::Zero());
+        };
+
+        size_t compressedSize = 0;
+        readOne("compressed", false, [&](const auto& event) {
+            const auto& messages = event.GetCompressedMessages();
+            UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(messages[0].GetCodec(), ECodec::ZSTD);
+            compressedSize = messages[0].GetData().size();
+        });
+
+        TString decompressed;
+        readOne("decompressed", true, [&](const auto& event) {
+            const auto& messages = event.GetMessages();
+            UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+            decompressed = messages[0].GetData();
+        });
+
+        constexpr size_t MinCompressionRatio = 4;
+        UNIT_ASSERT_GT(compressedSize, 0);
+        UNIT_ASSERT_C(compressedSize * MinCompressionRatio <= decompressed.size(), TStringBuilder()
+            << "Expected at least " << MinCompressionRatio << ":1 compression ratio"
+            << ", compressed size: " << compressedSize
+            << ", uncompressed size: " << decompressed.size());
+
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(decompressed, &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Base64Decode(json["update"]["value"].GetString()), binary);
+    }
+
     Y_UNIT_TEST(ChangefeedAwsRegion) {
         TKikimrRunner kikimr(TKikimrSettings()
             .SetPQConfig(DefaultPQConfig())
@@ -10250,7 +10719,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             auto query2 = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << tableName << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_value1, TYPE=MAX, FEATURES=`{\"column_name\": \"Value1\"}`))";
+                NAME=min_max_value1, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"Value1\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             result = session.ExecuteSchemeQuery(query2).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
@@ -10259,7 +10729,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             auto query2 = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << tableName << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_value2, TYPE=MAX, FEATURES=`{\"column_name\": \"Value2\"}`))";
+                NAME=min_max_value2, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"Value2\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             result = session.ExecuteSchemeQuery(query2).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
@@ -10519,7 +10990,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             auto& sequenceDescription = describeResult.GetPathDescription().GetSequenceDescription();
             UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetName(), "_serial_column_Key");
             UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetMinValue(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetMaxValue(), 9223372036854775807);
+            UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetMaxValue(), 2147483647);
             UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetStartValue(), 50);
             UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetCache(), 1);
             UNIT_ASSERT_VALUES_EQUAL(sequenceDescription.GetIncrement(), 11);
@@ -14769,10 +15240,39 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 PRIMARY KEY (Key)
             );
         )");
+        auto invalidCompressionResult = querySession.ExecuteQuery(R"(
+            ALTER TABLE `/Root/show_create_changefeed` ADD CHANGEFEED `invalid_feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                COMPRESSION = 'LZ4'
+            );
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_UNEQUAL(invalidCompressionResult.GetStatus(), EStatus::SUCCESS);
+        UNIT_ASSERT_STRING_CONTAINS(
+            invalidCompressionResult.GetIssues().ToString(), "Unknown changefeed compression codec: lz4");
+
+        for (const auto& compressionSettings : {
+                TString("COMPRESSION_LEVEL = 7"),
+                TString("COMPRESSION = 'NONE', COMPRESSION_LEVEL = 7")}) {
+            auto invalidCompressionLevelResult = querySession.ExecuteQuery(TStringBuilder() << R"(
+                ALTER TABLE `/Root/show_create_changefeed` ADD CHANGEFEED `invalid_feed` WITH (
+                    MODE = 'UPDATES',
+                    FORMAT = 'JSON',
+            )" << compressionSettings << R"(
+                );
+            )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_UNEQUAL(invalidCompressionLevelResult.GetStatus(), EStatus::SUCCESS);
+            UNIT_ASSERT_STRING_CONTAINS(
+                invalidCompressionLevelResult.GetIssues().ToString(),
+                "Changefeed compression level requires ZSTD compression");
+        }
+
         executeQuery(R"(
             ALTER TABLE `/Root/show_create_changefeed` ADD CHANGEFEED `feed` WITH (
                 MODE = 'UPDATES',
                 FORMAT = 'JSON',
+                COMPRESSION = 'ZSTD',
+                COMPRESSION_LEVEL = 7,
                 BARRIERS_INTERVAL = INTERVAL('PT1S'),
                 RETENTION_PERIOD = INTERVAL('PT12H'),
                 TOPIC_AUTO_PARTITIONING = 'ENABLED',
@@ -14812,6 +15312,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT(parser.TryNextRow());
         const auto showCreateQuery = parser.ColumnParser("CreateQuery").GetOptionalUtf8();
         UNIT_ASSERT_C(showCreateQuery.has_value(), "SHOW CREATE TABLE returned an empty CreateQuery");
+        UNIT_ASSERT_STRING_CONTAINS(*showCreateQuery, "COMPRESSION = 'ZSTD'");
+        UNIT_ASSERT_STRING_CONTAINS(*showCreateQuery, "COMPRESSION_LEVEL = 7");
 
         NSQLTranslationV1::TLexers lexers;
         lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
@@ -16240,14 +16742,12 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToOneLineString());
         }
         {
-            // Cascade compaction is not supported for column tables.
+            // column table: CASCADE rewrites the portions to the current schema, an empty table has nothing to rewrite
             auto query = R"sql(
                 ALTER TABLE `/Root/TestTable` COMPACT WITH (PARALLEL = 2, CASCADE = true);
             )sql";
             auto result = ExecuteGeneric<UseQueryService>(queryClient, session, query);
-            UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(), "Cascade compaction is not supported for column tables",
-                result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToOneLineString());
         }
     }
 
@@ -16582,7 +17082,8 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
             auto alterQuery = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << testTable.GetName() << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_value1, TYPE=MAX, FEATURES=`{\"column_name\": \"created_at\"}`))";
+                NAME=min_max_value1, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"created_at\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             auto alterResult = testHelper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::SUCCESS, alterResult.GetIssues().ToString());
 
@@ -16918,6 +17419,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
     Y_UNIT_TEST(AddPgColumnWithStore) {
         TKikimrSettings runnerSettings;
         runnerSettings.WithSampleTables = false;
+        runnerSettings.SetDisablePgCompatibility(false);
         TTestHelper testHelper(runnerSettings);
 
         TVector<TTestHelper::TColumnSchema> schema = {
@@ -17178,7 +17680,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
 
         if (enableCompaction) {
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-            csController->WaitCompactions(TDuration::Seconds(5));
+            CompactColumnTable(testHelper.GetKikimr(), testTable.GetName());
             csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
         }
 
@@ -17203,7 +17705,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
 
         if (enableCompaction) {
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-            csController->WaitCompactions(TDuration::Seconds(5));
+            CompactColumnTable(testHelper.GetKikimr(), testTable.GetName());
         }
 
         testHelper.ReadData("SELECT value FROM `/Root/ColumnTableTest` ORDER BY value", "[[#];[#];[[42u]];[[43u]]]");
@@ -17239,7 +17741,8 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
             auto alterQuery = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << testTable.GetName() << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_pk_int, TYPE=MAX, FEATURES=`{\"column_name\": \"created_at\"}`))";
+                NAME=min_max_pk_int, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"created_at\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             auto alterResult = testHelper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::SUCCESS, alterResult.GetIssues().ToString());
         }
@@ -17550,7 +18053,8 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
             auto alterQuery = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << testTable.GetName() << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_pk_int, TYPE=MAX, FEATURES=`{\"column_name\": \"timestamp\"}`))";
+                NAME=min_max_pk_int, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"timestamp\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             auto alterResult = testHelper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::SUCCESS, alterResult.GetIssues().ToString());
         }
@@ -17589,7 +18093,8 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
             auto alterQuery = TStringBuilder() << R"(
             --!syntax_v1
             ALTER OBJECT `)" << testTable.GetName() << R"(` (TYPE TABLE) SET (ACTION=UPSERT_INDEX,
-                NAME=max_pk_int, TYPE=MAX, FEATURES=`{\"column_name\": \"timestamp\"}`))";
+                NAME=min_max_pk_int, TYPE=MIN_MAX,
+                FEATURES=`{\"column_name\": \"timestamp\", \"storage_id\": \"__LOCAL_METADATA\", \"inherit_portion_storage\": false}`))";
             auto alterResult = testHelper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::SUCCESS, alterResult.GetIssues().ToString());
         }
@@ -17950,6 +18455,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTypes) {
     void CheckPgColumnRejected(const TString& typeName) {
         TKikimrSettings runnerSettings;
         runnerSettings.WithSampleTables = false;
+        runnerSettings.SetDisablePgCompatibility(false);
         TTestHelper testHelper(runnerSettings);
 
         TVector<TTestHelper::TColumnSchema> schema = {
@@ -17988,6 +18494,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTypes) {
     Y_UNIT_TEST(PgMultipleTypesColumn) {
         TKikimrSettings runnerSettings;
         runnerSettings.WithSampleTables = false;
+        runnerSettings.SetDisablePgCompatibility(false);
         TTestHelper testHelper(runnerSettings);
 
         TVector<TTestHelper::TColumnSchema> schema = {

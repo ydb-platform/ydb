@@ -6,22 +6,36 @@
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_expr_constraint_streaming.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 
 #include <library/cpp/iterator/zip.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/cast.h>
+#include <util/string/builder.h>
 
 namespace NYql {
 
 Y_UNIT_TEST_SUITE(TYqlExprConstraints) {
 
+void EnableFixedPartitionsByKeysBehavior(TTypeAnnotationContext& types) {
+    types.FixedPartitionsByKeysBehavior = true;
+}
+
 struct TParseAndAnnotateSettings {
+    void (*ConfigureTypes)(TTypeAnnotationContext&) = nullptr;
     bool EnableMatchRecognize = false;
+    bool EnableOptimization = false;
+    bool EnablePeephole = false;
+    bool EnableKeepWorld = false;
+    TLangVersion LangVer = MinLangVersion;
     TStringBuf ExpectedError;
+    TStringBuf OptimizerFlag;
 };
 
 TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx, const TParseAndAnnotateSettings& settings = {}) {
@@ -34,6 +48,16 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
     typeAnnotationContext->RandomProvider = CreateDeterministicRandomProvider(1);
     typeAnnotationContext->MatchRecognize = settings.EnableMatchRecognize;
+    if (settings.ConfigureTypes) {
+        settings.ConfigureTypes(*typeAnnotationContext);
+    }
+    if (settings.OptimizerFlag) {
+        typeAnnotationContext->OptimizerFlags.insert(to_lower(TString(settings.OptimizerFlag)));
+    }
+    typeAnnotationContext->LangVer = settings.LangVer;
+    if (settings.EnableKeepWorld) {
+        typeAnnotationContext->OptimizerFlags.insert("keepworld");
+    }
 
     auto writerFactory = []() { return CreateYsonResultWriter(NYson::EYsonFormat::Binary); };
     auto resultProviderConfig = MakeIntrusive<TResultProviderConfig>(*typeAnnotationContext,
@@ -42,14 +66,26 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
     auto resultProvider = CreateResultProvider(resultProviderConfig);
     typeAnnotationContext->AddDataSink(ResultProviderName, resultProvider);
 
-    auto transformer = TTransformationPipeline(typeAnnotationContext)
-                           .AddServiceTransformers()
-                           .AddPreTypeAnnotation()
-                           .AddExpressionEvaluation(*functionRegistry)
-                           .AddIOAnnotation()
-                           .AddTypeAnnotation()
-                           .AddPostTypeAnnotation()
-                           .Build();
+    auto pipeline = TTransformationPipeline(typeAnnotationContext);
+    pipeline
+        .AddServiceTransformers()
+        .AddPreTypeAnnotation()
+        .AddExpressionEvaluation(*functionRegistry)
+        .AddIOAnnotation()
+        .AddTypeAnnotation()
+        .AddPostTypeAnnotation();
+    if (settings.EnableOptimization) {
+        pipeline.AddCommonOptimization();
+    }
+    if (settings.EnablePeephole) {
+        pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+                         bool hasNonDeterministicFunctions = false;
+                         // The final stage deliberately removes AssumeUnique and AssumeDistinct.
+                         return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, nullptr,
+                                                     hasNonDeterministicFunctions, {.WithFinalStageRules = false});
+                     }), "Peephole");
+    }
+    auto transformer = pipeline.Build();
 
     const auto status = SyncTransform(*transformer, exprRoot, exprCtx);
 
@@ -1394,6 +1430,178 @@ Y_UNIT_TEST(DistinctExOverWideFlow) {
     TExprContext exprCtx;
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraint<TDistinctConstraintNode>(exprRoot, "LazyList", "Distinct((one,{two,xxx},yyy))");
+}
+
+Y_UNIT_TEST(PartitionsByKeysEmptyConstraint) {
+    for (const bool emptyInput : {false, true}) {
+        for (const bool emptyHandler : {false, true}) {
+            const TString query = TStringBuilder() << R"((
+                (let input )" << (emptyInput ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))")
+                                                   << R"()
+                (let result (PartitionsByKeys input (lambda '(item) item) (Void) (Void)
+                    (lambda '(items) )" << (emptyHandler ? "(List (ListType (DataType 'String)))" : "(AsList (String 'result))")
+                                                   << R"()))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) result '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior});
+            CheckConstraint<TEmptyConstraintNode>(root, "PartitionsByKeys", emptyInput || emptyHandler ? "Empty" : "");
+        }
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysEmptyInput) {
+    const TStringBuf query = R"((
+        (let input (EmptyIterator (FlowType (DataType 'Int32))))
+        (let result (PartitionsByKeys input (lambda '(item) item) (Void) (Void)
+            (lambda '(items) (ToFlow (AsList (String 'result))))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    for (const bool optimize : {false, true}) {
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        const auto write = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+        UNIT_ASSERT(write);
+        CheckConstraint<TEmptyConstraintNode>(*write->Child(3), "Empty");
+        UNIT_ASSERT_VALUES_EQUAL(bool(FindNode(root, [](const TExprNode::TPtr& node) {
+                                     return node->IsCallable("PartitionsByKeys");
+                                 })), !optimize);
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysPreservesVariantConstraints) {
+    for (const bool peephole : {false, true}) {
+        for (const TStringBuf partition : {
+                 "(PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) (Take items (Uint64 '1))))",
+                 "(Chopper (ToFlow input) (lambda '(item) (Int32 '0)) (lambda '(key item) (Bool 'false)) (lambda '(key items) (Take items (Uint64 '1))))"}) {
+            const TString query = TStringBuilder() << R"((
+                (let list (AssumeDistinct (AssumeUnique
+                    (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                        (Pickle (AsList (AsStruct '('key (Int32 '1)))))) '('key)) '('key)))
+                (let input (Mux '(list list)))
+                (let result )" << partition << R"()
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+            CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
+        }
+    }
+}
+
+Y_UNIT_TEST(ChopperIndependentHandlerPreservesUnique) {
+    const TStringBuf query = R"((
+        (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+        (let rows (AssumeUnique (AsList (AsStruct '('key (Int32 '42)))) '('key)))
+        (let count (Unpickle (DataType 'Uint64) (Pickle (Uint64 '2))))
+        (let result (Chopper (Take (ToFlow input) count) (lambda '(item) (Int32 '0))
+            (lambda '(key item) (Bool 'false)) (lambda '(key group) (ToFlow rows))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    for (const bool optimize : {false, true}) {
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysIndependentHandlerConstraints) {
+    for (const bool peephole : {false, true}) {
+        const TStringBuf query = R"((
+            (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let rows (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '42)))))) '('key)) '('key)))
+            (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void) (lambda '(items) rows)))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", "Distinct((key))");
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
+    }
+}
+
+Y_UNIT_TEST(PartitionsByKeysIndependentHandlerVariantConstraints) {
+    for (const bool peephole : {false, true}) {
+        const TStringBuf query = R"((
+            (let input (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+            (let rows (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '42)))))) '('key)) '('key)))
+            (let result (PartitionsByKeys input (lambda '(item) (Int32 '0)) (Void) (Void)
+                (lambda '(items) (Mux '(rows rows)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
+    }
+}
+
+Y_UNIT_TEST(BlockEmptyConstraint) {
+    for (const bool empty : {false, true}) {
+        const TString query = TStringBuilder() << R"((
+            (let input )" << (empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))")
+                                               << R"()
+            (let result (Block (lambda '(parent) (Collect (ToFlow input (DependsOn parent))))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TEmptyConstraintNode>(root, "Block", empty ? "Empty" : "");
+    }
+}
+
+void CheckWideChopperSingleGroupConstraints(TStringBuf keys, TStringBuf keyArgs) {
+    for (const TStringBuf chop : {"false", "true"}) {
+        const TString query = TStringBuilder() << R"((
+            (let list (AssumeDistinct (AssumeUnique
+                (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                    (Pickle (AsList (AsStruct '('key (Int32 '1)))))) '('key)) '('key)))
+            (let input (ExpandMap (ToFlow list) (lambda '(item) (Member item 'key))))
+            (let result (WideChopper input (lambda '(item) )"
+                                               << keys << R"()
+                (lambda '()" << keyArgs << " item) (Bool '"
+                                               << chop
+                                               << R"())
+                (lambda '()" << keyArgs << R"( items) (Take items (Uint64 '1)))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key)
+                (Collect (NarrowMap result (lambda '(item) (AsStruct '('key item))))) '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", chop == "false" ? "Distinct((key))" : "");
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", chop == "false" ? "Unique((key))" : "");
+    }
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraints) {
+    CheckWideChopperSingleGroupConstraints("item", "key");
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithoutKeys) {
+    CheckWideChopperSingleGroupConstraints("", "");
+}
+
+Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithMultipleKeys) {
+    CheckWideChopperSingleGroupConstraints("item (Int32 '0)", "key1 key2");
 }
 
 Y_UNIT_TEST(PartitionsByKeysWithCondense1) {
@@ -3759,6 +3967,43 @@ Y_UNIT_TEST(HoppingWindowAfterTimestampCastOptionalProjection) {
     CheckConstraint<TStreamingConstraintNode>(exprRoot, "MultiHoppingCore", "Streaming(group0)");
 }
 
+Y_UNIT_TEST(StreamingEventTimeThroughIf) {
+    struct TTestCase {
+        TStringBuf Body;
+        TStringBuf Constraint;
+    };
+    for (const auto& [body, constraint] : std::vector<TTestCase>{
+             {"(If predicate item (EmptyFrom item))", "Streaming(time)"},
+             {"(If predicate (EmptyFrom item) item)", "Streaming(time)"},
+             {"(If predicate item (Nothing (TypeOf item)))", "Streaming(time)"},
+             {"(If predicate item item)", "Streaming(time)"},
+             {"(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", "Streaming"},
+         }) {
+        const TString program = TStringBuilder() << R"((
+            (let data (AsList (AsStruct
+                '('actor (Just (AsStruct '('user (Just (AsStruct '('name (Just (String 'alice)))))))))
+                '('time (String '2024-01-01T00:00:01Z))
+            )))
+            (let streaming (AssumeConstraints data '"{\"Streaming\" = #}"))
+            (let watermarked (WatermarkGenerator streaming
+                (lambda '(row) (SafeCast (Member row 'time) (OptionalType (DataType 'Timestamp)))) '()))
+            (let projected (FlatMap watermarked (lambda '(row) (block '(
+                (let name (Member (Member (Member row 'actor) 'user) 'name))
+                (let predicate (Exists name))
+                (let item (Just (AsStruct '('actor (Member row 'actor)) '('time (Member row 'time)) '('username name))))
+                (return )" << body << R"()
+            )))))
+            (let res (DataSink 'result))
+            (let world (Write! world res (Key) projected '()))
+            (return (Commit! world res))
+        ))";
+
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TStreamingConstraintNode>(root, "FlatMap", constraint);
+    }
+}
+
 Y_UNIT_TEST(EmptyHoppingWindow) {
     const TStringBuf s = R"((
 (let list (List
@@ -3843,6 +4088,226 @@ Y_UNIT_TEST(HoppingWindowNegative) {
 
         TExprContext exprCtx;
         ParseAndAnnotate(s, exprCtx, {.ExpectedError = "HoppingWindow time extractor does not match assigned event time"});
+    }
+}
+
+Y_UNIT_TEST(IfPresentConstantEmptyOptimization) {
+    const TStringBuf program = R"((
+        (let sink (DataSink 'result))
+        (let result (IfPresent
+            (Nothing (OptionalType (DataType 'Bool)))
+            (lambda '(value) (Just (Bool 'true)))
+            (Nothing (OptionalType (DataType 'Bool)))))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true});
+    CheckConstraint<TEmptyConstraintNode>(exprRoot, "Nothing", "Empty");
+    const auto result = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+    UNIT_ASSERT(result);
+    UNIT_ASSERT(result->Child(3)->IsCallable("Nothing"));
+}
+
+Y_UNIT_TEST(IfPresentEmptyInputOptimization) {
+    for (const TStringBuf input : {"nothing", "(If (Parameter 'condition (DataType 'Bool)) nothing nothing)", "(Ensure nothing (Bool 'false) (String 'pure_error))"}) {
+        for (const bool multiple : {false, true}) {
+            for (const TStringBuf fallback : {"nothing", "(Just (Bool 'false))"}) {
+                const TString program = TStringBuilder() << R"((
+                    (let nothing (Nothing (OptionalType (DataType 'Bool))))
+                    (let result (IfPresent )" << (multiple ? "(Just (Bool 'true)) " : "")
+                                                         << input
+                                                         << " (lambda '" << (multiple ? "(first second)" : "(first)") << " (Just (Bool 'true))) " << fallback << R"())
+                    (let sink (DataSink 'result))
+                    (let world (Write! world sink (Key) result '()))
+                    (return (Commit! world sink))
+                ))";
+                TExprContext exprCtx;
+                const auto exprRoot = ParseAndAnnotate(program, exprCtx);
+                const auto node = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("IfPresent"); });
+                UNIT_ASSERT(node);
+                UNIT_ASSERT(node->Child(multiple ? 1 : 0)->GetConstraint<TEmptyConstraintNode>());
+                const auto expected = node->TailPtr();
+                UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx) == expected);
+                UNIT_ASSERT(OptimizeIfPresent<false>(node, exprCtx) == expected);
+                UNIT_ASSERT((OptimizeIfPresent<false, false>(node, exprCtx) == expected));
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(IfPresentConstantPresentOptimization) {
+    for (const TStringBuf value : {"(Bool 'false)", "(Nothing (OptionalType (DataType 'Bool)))"}) {
+        const TString program = TStringBuilder() << R"((
+            (let sink (DataSink 'result))
+            (let result (IfPresent (Just )" << value
+                                                 << R"()
+                (lambda '(value) (Just (Bool 'true)))
+                (Nothing (OptionalType (DataType 'Bool)))))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext exprCtx;
+        const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true});
+        const auto result = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+        UNIT_ASSERT(result);
+        const auto& optional = *result->Child(3);
+        UNIT_ASSERT(optional.IsCallable("Just"));
+        UNIT_ASSERT(optional.Head().IsCallable("Bool"));
+        UNIT_ASSERT_VALUES_EQUAL(optional.Head().Head().Content(), "true");
+    }
+}
+
+Y_UNIT_TEST(IfPresentPreservesEmptyInputEvaluation) {
+    for (const TStringBuf inputs : {
+             "(WithSideEffectsMode (Ensure nothing (Bool 'false) (String 'must_evaluate_input)) 'General)",
+             "(WithSideEffectsMode (Ensure (Just (Bool 'true)) (Bool 'false) (String 'must_evaluate_input)) 'General) nothing"}) {
+        const bool multiple = inputs.EndsWith(" nothing");
+        const TString program = TStringBuilder() << R"((
+            (let nothing (Nothing (OptionalType (DataType 'Bool))))
+            (let result (IfPresent )" << inputs
+                                                 << " (lambda '" << (multiple ? "(first second)" : "(first)") << R"( (Bool 'true)) (Bool 'false)))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext exprCtx;
+        const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true, .LangVer = MakeLangVersion(2025, 4)});
+        UNIT_ASSERT_C(FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("Ensure"); }), inputs);
+    }
+}
+
+Y_UNIT_TEST(IfPresentPreservesInputWorld) {
+    for (const TStringBuf inputs : {"(WithWorld nothing side_effect)", "(WithWorld (Just (Bool 'true)) side_effect) nothing"}) {
+        const bool multiple = inputs.EndsWith(" nothing");
+        const TString program = TStringBuilder() << R"((
+            (let nothing (Nothing (OptionalType (DataType 'Bool))))
+            (let sink (DataSink 'result))
+            (let side_effect (Write! world sink (Key) (String 'must_execute) '()))
+            (let result (IfPresent )" << inputs << " (lambda '"
+                                                 << (multiple ? "(first second)" : "(first)") << R"( (Bool 'true)) (Bool 'false)))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext exprCtx;
+        const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true, .EnableKeepWorld = true});
+        UNIT_ASSERT_C(FindNode(exprRoot, [](const TExprNode::TPtr& node) {
+                          return node->IsCallable("String") && node->Head().IsAtom("must_execute");
+                      }), inputs);
+    }
+}
+
+Y_UNIT_TEST(IfPresentSkipsInputsAfterNothing) {
+    for (const bool leadingPresent : {false, true}) {
+        const TString program = TStringBuilder() << R"((
+        (let nothing (Nothing (OptionalType (DataType 'Bool))))
+        (let result (IfPresent )" << (leadingPresent ? "(Just (Bool 'true)) " : "")
+                                                 << R"( nothing
+            (WithSideEffectsMode (Ensure (Just (Bool 'true)) (Bool 'false) (String 'must_not_evaluate)) 'General)
+            (lambda ')" << (leadingPresent ? "(first second third)" : "(first second)")
+                                                 << R"( (Bool 'true)) (Bool 'false)))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+        TExprContext exprCtx;
+        const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.EnableOptimization = true, .LangVer = MakeLangVersion(2025, 4)});
+        const auto result = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(result->Child(3)->IsCallable("Bool"));
+        UNIT_ASSERT_VALUES_EQUAL(result->Child(3)->Head().Content(), "false");
+    }
+}
+
+Y_UNIT_TEST(IfPresentPresentInputConstraints) {
+    for (const TStringBuf input : {
+             "(Just nothing)",
+             "(Just (List (ListType (DataType 'Bool))))",
+             "(Just (EmptyList))",
+             "(Just (EmptyDict))",
+             "(If (Parameter 'condition (DataType 'Bool)) (Just (EmptyList)) (Just (EmptyList)))",
+             "(If (Parameter 'condition (DataType 'Bool)) (Just (EmptyDict)) (Just (EmptyDict)))",
+             "(Map (Just (Bool 'true)) (lambda '(value) (EmptyList)))",
+             "(Map (Just (Bool 'true)) (lambda '(value) (EmptyDict)))",
+             "(If (Parameter 'condition (DataType 'Bool)) (Just nothing) (Just nothing))",
+             "(Map (Just (Bool 'true)) (lambda '(value) nothing))"}) {
+        const TString program = TStringBuilder() << R"((
+            (let nothing (Nothing (OptionalType (DataType 'Bool))))
+            (let result (IfPresent )" << input << R"( (lambda '(value) (Bool 'true)) (Bool 'false)))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))";
+        TExprContext exprCtx;
+        const auto exprRoot = ParseAndAnnotate(program, exprCtx);
+        const auto node = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("IfPresent"); });
+        UNIT_ASSERT(node);
+        UNIT_ASSERT_C(!node->Head().GetConstraint<TEmptyConstraintNode>(), input);
+        UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx)->IsCallable("If"));
+    }
+}
+
+TString MakeRecurringOptionalStateProgram(TStringBuf callable, TStringBuf optional) {
+    const bool wide = callable.StartsWith("Wide");
+    const bool condense = callable.Contains("Condense");
+    return TStringBuilder() << R"((
+        (let nothing (Nothing (OptionalType (DataType 'Int32))))
+        (let data (AsList (Int32 '1) (Int32 '2) (Int32 '3)))
+        (let input )" << (wide ? "(ExpandMap (ToFlow data) (lambda '(item) item))" : "data")
+                            << R"()
+        (let result ()" << callable
+                            << " input "
+                            << (callable == "Condense" ? "nothing" : "(lambda '(item) nothing)")
+                            << (condense ? " (lambda '(item state) (Bool 'false))" : "")
+                            << " (lambda '(item state) (IfPresent " << optional << R"( (lambda '(value) (Just (+ value item))) (Just item)))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) )"
+                            << (wide ? "(Collect (NarrowMap result (lambda '(state) state)))" : "result") << R"( '()))
+        (return (Commit! world sink))
+    ))";
+}
+
+void CheckRecurringOptionalStateConstraints(TStringBuf callable, TStringBuf optional) {
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(MakeRecurringOptionalStateProgram(callable, optional), exprCtx);
+    const auto operation = FindNode(exprRoot, [callable](const TExprNode::TPtr& node) { return node->IsCallable(callable); });
+    UNIT_ASSERT(operation);
+    for (ui32 index = 2; index < operation->ChildrenSize(); ++index) {
+        const auto& state = operation->Child(index)->Head().Tail();
+        UNIT_ASSERT_C(!state.GetConstraint<TEmptyConstraintNode>(), callable << " state must describe subsequent iterations too");
+    }
+    const auto ifPresent = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("IfPresent"); });
+    UNIT_ASSERT(ifPresent);
+    UNIT_ASSERT_C(!ifPresent->Head().GetConstraint<TEmptyConstraintNode>(), callable << ": " << optional);
+}
+
+Y_UNIT_TEST(CondenseOptionalStateConstraints) {
+    for (const TStringBuf optional : {"state", "(If (== item (Int32 '3)) state nothing)"}) {
+        CheckRecurringOptionalStateConstraints("Condense", optional);
+    }
+}
+
+Y_UNIT_TEST(Condense1OptionalStateConstraints) {
+    for (const TStringBuf optional : {"state", "(If (== item (Int32 '3)) state nothing)"}) {
+        CheckRecurringOptionalStateConstraints("Condense1", optional);
+    }
+}
+
+Y_UNIT_TEST(Chain1MapOptionalStateConstraints) {
+    for (const TStringBuf optional : {"state", "(If (== item (Int32 '3)) state nothing)"}) {
+        CheckRecurringOptionalStateConstraints("Chain1Map", optional);
+    }
+}
+
+Y_UNIT_TEST(WideCondense1OptionalStateConstraints) {
+    for (const TStringBuf optional : {"state", "(If (== item (Int32 '3)) state nothing)"}) {
+        CheckRecurringOptionalStateConstraints("WideCondense1", optional);
+    }
+}
+
+Y_UNIT_TEST(WideChain1MapOptionalStateConstraints) {
+    for (const TStringBuf optional : {"state", "(If (== item (Int32 '3)) state nothing)"}) {
+        CheckRecurringOptionalStateConstraints("WideChain1Map", optional);
     }
 }
 
@@ -4193,6 +4658,41 @@ Y_UNIT_TEST(MultiWithEmpty) {
     CheckConstraint<TEmptyConstraintNode>(exprRoot, "Take", "Empty");
     CheckConstraint<TVarIndexConstraintNode>(exprRoot, "Visit", "VarIndex(0:0,0:1)");
     CheckConstraint<TVarIndexConstraintNode>(exprRoot, "Just", "VarIndex(0:0,0:1,1:1)");
+}
+
+Y_UNIT_TEST(MultiWithEmptyAndUnknownLambdaMulti) {
+    for (const TStringBuf map : {"Map", "FlatMap"}) {
+        const auto s = TStringBuilder() << R"((
+            (let res (DataSink 'result))
+            (let list (AsList (AsStruct '('key (String 'value)))))
+            (let empty (Take list (Uint64 '0)))
+            (let data (Mux '(empty list)))
+            (let data (LMap data (lambda '(stream)
+                ()" << map << R"( stream (lambda '(row)
+                    )" << (map == "FlatMap" ? "(Just " : "")
+                                        << R"((AsStruct '('original_row row) '('constant (String 'value))))"
+                                        << (map == "FlatMap" ? ")" : "") << R"(
+                ))
+            )))
+            (let world (Write! world res (Key) data '()))
+            (return (Commit! world res))
+        ))";
+
+        for (const TStringBuf flag : {"", "FixMultiConstraintInference", "DisableFixMultiConstraintInference"}) {
+            TExprContext exprCtx;
+            const auto exprRoot = ParseAndAnnotate(s, exprCtx, {.OptimizerFlag = flag});
+            const bool fixMultiInference = flag != "DisableFixMultiConstraintInference";
+            CheckConstraint<TEmptyConstraintNode>(exprRoot, "Take", "Empty");
+            CheckConstraint<TMultiConstraintNode>(exprRoot, "Mux", "Multi(1:{})");
+            // The constant field prevents MakeCommon from inferring Multi in either mode.
+            CheckConstraints<TMultiConstraintNode>(exprRoot, "AsStruct", {"", ""});
+            CheckConstraints<TVarIndexConstraintNode>(exprRoot, "AsStruct", {"", "VarIndex(0:0,1:1)"});
+            CheckConstraint<TEmptyConstraintNode>(exprRoot, map, fixMultiInference ? "" : "Empty");
+            CheckConstraint<TMultiConstraintNode>(exprRoot, map, "");
+            CheckConstraint<TEmptyConstraintNode>(exprRoot, "LMap", fixMultiInference ? "" : "Empty");
+            CheckConstraint<TMultiConstraintNode>(exprRoot, "LMap", "");
+        }
+    }
 }
 
 Y_UNIT_TEST(VisitWithoutRowUsageInOneBranch) {

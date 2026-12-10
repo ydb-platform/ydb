@@ -12,7 +12,7 @@ IActor* CreateNodePersQueueL2Cache(const TCacheL2Parameters& params, TIntrusiveP
 void TPersQueueCacheL2::Bootstrap(const TActorContext& ctx)
 {
     TAppData * appData = AppData(ctx);
-    AFL_ENSURE(appData);
+    YDB_LOG_ENSURE(appData);
 
     auto mon = appData->Mon;
     if (mon) {
@@ -28,7 +28,8 @@ void TPersQueueCacheL2::Handle(TEvPqCache::TEvCacheL2Request::TPtr& ev, const TA
     THolder<TCacheL2Request> request(ev->Get()->Data.Release());
     ui64 tabletId = request->TabletId;
 
-    AFL_ENSURE(tabletId != 0)("d", "PQ L2. Empty tabletID in L2");
+    YDB_LOG_ENSURE(tabletId != 0,
+        {"d", "PQ L2. Empty tabletID in L2"});
 
     TouchBlobs(ctx, tabletId, request->RequestedBlobs);
     TouchBlobs(ctx, tabletId, request->ExpectedBlobs, false);
@@ -57,7 +58,8 @@ void TPersQueueCacheL2::SendResponses(const TActorContext& ctx, const THashMap<T
             resp->TabletId = key.TabletId;
         }
 
-        AFL_ENSURE(key.TabletId == resp->TabletId)("d", "PQ L2. Multiple topics in one PQ tablet.");
+        YDB_LOG_ENSURE(key.TabletId == resp->TabletId,
+            {"d", "PQ L2. Multiple topics in one PQ tablet."});
         resp->Removed.emplace_back(key.Partition, key.Offset, key.PartNo, key.Count, key.InternalPartsCount, key.Suffix, evicted);
 
         RetentionTime = now - evicted->GetAccessTime();
@@ -87,36 +89,41 @@ void TPersQueueCacheL2::AddBlobs(const TActorContext& ctx, ui64 tabletId, const 
     Y_UNUSED(ctx);
     ui32 numUnused = 0;
     for (const TCacheBlobL2& blob : blobs) {
-        AFL_ENSURE(blob.Value->GetDataSize())("d", "Trying to place empty blob into L2 cache");
+        YDB_LOG_ENSURE(blob.Value->GetDataSize(),
+            {"d", "Trying to place empty blob into L2 cache"});
 
         TKey key(tabletId, blob);
-        // PQ tablet could send some data twice (if it's restored after die)
-        if (Cache.FindWithoutPromote(key) != Cache.End()) {
+        // PQ tablet could send some data twice (if it's restored after die) or rewrite
+        // the blob. L1 keeps the new value, so L2 has to keep the same one.
+        auto existing = Cache.FindWithoutPromote(key);
+        if (existing != Cache.End()) {
             LOG_W("PQ Cache (L2). Same blob insertion. size",
                 {"key", key},
+                {"oldSize", (*existing)->GetDataSize()},
                 {"valueDataSize", blob.Value->GetDataSize()});
-            continue;
+            CurrentSize -= (*existing)->GetDataSize();
+            Cache.Erase(existing);
         }
 
-        AFL_ENSURE(CurrentSize <= Cache.Size() * MAX_BLOB_SIZE)
-            ("Key", key.ToString())
-            ("CurrentSize", CurrentSize)
-            ("Cache.Size", Cache.Size())
-            ("MAX_BLOB_SIZE", MAX_BLOB_SIZE);
+        YDB_LOG_ENSURE(CurrentSize <= Cache.Size() * MAX_BLOB_SIZE,
+            {"key", key},
+            {"currentSize", CurrentSize},
+            {"cacheSize", Cache.Size()},
+            {"maxBlobSize", MAX_BLOB_SIZE});
 
         CurrentSize += blob.Value->GetDataSize();
 
         // manualy manage LRU size
         while (CurrentSize > MaxSize) {
             auto oldest = Cache.FindOldest();
-            AFL_ENSURE(oldest != Cache.End())
-                ("Tablet", tabletId)
-                ("Cache.Size()", Cache.Size())
-                ("CurrentSize", CurrentSize)
-                ("MaxSize", MaxSize)
-                ("blob.Value->GetDataSize()", blob.Value->GetDataSize())
-                ("blobs.size()", blobs.size())
-                ("outEvicted.size()", outEvicted.size());
+            YDB_LOG_ENSURE(oldest != Cache.End(),
+                {"tablet", tabletId},
+                {"cacheSize", Cache.Size()},
+                {"currentSize", CurrentSize},
+                {"maxSize", MaxSize},
+                {"blobValueDataSize", blob.Value->GetDataSize()},
+                {"blobsSize", blobs.size()},
+                {"outEvictedSize", outEvicted.size()});
 
             TCacheValue::TPtr value = oldest.Value();
             outEvicted.emplace(oldest.Key(), value);
@@ -193,14 +200,26 @@ void TPersQueueCacheL2::RenameBlobs(const TActorContext& ctx, ui64 tabletId,
             continue;
         }
 
-        TKey newKey(tabletId, newBlob);
-        Cache.Insert(newKey, *it);
+        TCacheValue::TPtr value = *it;
         Cache.Erase(it);
+
+        // The renamed body replaces whatever is cached under newKey.
+        TKey newKey(tabletId, newBlob);
+        auto dest = Cache.FindWithoutPromote(newKey);
+        if (dest != Cache.End()) {
+            CurrentSize -= (*dest)->GetDataSize();
+            Cache.Erase(dest);
+        }
+
+        Cache.Insert(newKey, std::move(value));
 
         LOG_D("PQ Cache (L2). Renamed. old new",
             {"oldKey", oldKey},
             {"newKey", newKey});
     }
+
+    (*Counters.TotalSize) = CurrentSize;
+    (*Counters.TotalCount) = Cache.Size();
 }
 
 void TPersQueueCacheL2::TouchBlobs(const TActorContext& ctx, ui64 tabletId, const TVector<TCacheBlobL2>& blobs, bool isHit)

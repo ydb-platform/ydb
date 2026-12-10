@@ -39,13 +39,14 @@ TKikimrRunner KikimrJsonRowIdCompact() {
     return TKikimrRunner(settings);
 }
 
-TKikimrRunner KikimrJsonPrefixRowId(bool compact) {
+TKikimrRunner KikimrJsonPrefixRowId(bool compact, bool rebuild) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableJsonIndex(true);
     featureFlags.SetEnableAddUniqueIndex(true);
     featureFlags.SetEnableFulltextIndexRowId(true);
     featureFlags.SetEnableFulltextIndexPrefix(true);
     featureFlags.SetEnableCompactFulltextIndex(compact);
+    featureFlags.SetEnableRebuildGlobalSyncIndexes(rebuild);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     if (compact) {
@@ -3685,7 +3686,9 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
     }
 
     TTtlNotAllowedIndexTestConfig MakeJsonTtlNotAllowedConfig(TKikimrRunner& kikimr) {
-        const bool compact = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.GetEnableCompactFulltextIndex();
+        const auto& featureFlags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
+        const bool compact = featureFlags.GetEnableCompactFulltextIndex();
+        const bool ttlAllowed = compact && featureFlags.GetEnableFulltextIndexTtl();
         const char* enumType = compact ? "EIndexTypeGlobalJsonCompact" : "EIndexTypeGlobalJson";
         return {
             .TextColumnType = "Json",
@@ -3695,6 +3698,7 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
                     GLOBAL USING json ON (Text);
             )",
             .ExpectedError = std::format("Table with {} index doesn't support TTL", enumType),
+            .TtlAllowed = ttlAllowed,
         };
     }
 
@@ -4360,9 +4364,9 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
         assertSentinel();
     }
 
-    Y_UNIT_TEST_TWIN(PrefixedJsonRowIdComplexPk, Compact) {
+    Y_UNIT_TEST_QUAD(PrefixedJsonRowIdComplexPk, Compact, Rebuild) {
         // __ydb_row_id is the posting doc-id; index reads must resolve it back to the composite PK
-        auto kikimr = KikimrJsonPrefixRowId(Compact);
+        auto kikimr = KikimrJsonPrefixRowId(Compact, Rebuild);
         auto db = kikimr.GetQueryClient();
 
         auto exec = [&](const std::string& query) {
@@ -4401,6 +4405,9 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
                 ("globex"u, "a1"u, "red"u,  JsonDocument('{"kind":"cats","score":40}'));
         )");
 
+        if (Rebuild) {
+            exec("ALTER TABLE `/Root/Docs` REBUILD INDEX json_idx;");
+        }
         CompareYson(R"([["acme";"a1"];["globex";"a1"]])", select(R"(
             SELECT Org, Pk FROM `/Root/Docs` VIEW json_idx
             WHERE Tenant = "red"u

@@ -43,7 +43,9 @@ PEERDIR(
     ydb/core/driver_lib/run
     ydb/core/protos
     ydb/core/security
+    ydb/core/sys_view
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/ymq/actor
     ydb/core/ymq/base
     ydb/library/breakpad
@@ -56,6 +58,7 @@ PEERDIR(
     ydb/library/yql/udfs/common/hybrid_search
     ydb/library/yql/udfs/common/knn
     ydb/library/yql/udfs/common/roaring
+    ydb/library/yql/udfs/digest
     ydb/library/yql/udfs/statistics_internal
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
@@ -65,7 +68,6 @@ PEERDIR(
     yql/essentials/udfs/common/histogram
     yql/essentials/udfs/common/hyperloglog
     yql/essentials/udfs/common/ip_base
-    yql/essentials/udfs/common/json
     yql/essentials/udfs/common/json2
     yql/essentials/udfs/common/math
     yql/essentials/udfs/common/pire

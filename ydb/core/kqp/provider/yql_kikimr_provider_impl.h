@@ -14,7 +14,7 @@ public:
     }
 private:
     virtual TStatus HandleKiRead(NNodes::TKiReadBase node, TExprContext& ctx) = 0;
-    virtual TStatus HandleRead(NNodes::TExprBase node, TExprContext& ctx) = 0;
+    virtual TStatus HandleRead(NNodes::TExprBase node, TExprNode::TPtr& output, TExprContext& ctx) = 0;
     virtual TStatus HandleLength(NNodes::TExprBase node, TExprContext& ctx) = 0;
     virtual TStatus HandleConfigure(NNodes::TExprBase node, TExprContext& ctx) = 0;
 };
@@ -338,6 +338,9 @@ const TTypeAnnotationNode* GetReadTableRowType(TExprContext& ctx, const TKikimrT
     const TString& cluster, const TString& table, TPositionHandle pos, bool withSystemColumns);
 
 TYdbOperation GetTableOp(const NNodes::TKiWriteTable& write);
+// insertOnlyColumns lists non-key columns omitted from the UPSERT whose values are supplied
+// only for new rows. These include defaults and may include NULL placeholders for RETURNING.
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const NNodes::TCoAtomList& insertOnlyColumns, bool hasReturning);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValueTupleList& operations,
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
@@ -353,6 +356,9 @@ Ydb::Table::VectorIndexSettings_VectorType VectorIndexSettingsParseVectorType(st
 
 bool IsPgNullExprNode(const NNodes::TExprBase& maybeLiteral);
 bool IsYqlNullExprNode(const NNodes::TExprBase& literal);
+// True when FillLiteralProto can turn the node into a Ydb::TypedValue, i.e. the DEFAULT is a
+// literal rather than an expression to evaluate per row
+bool IsLiteralDefaultValue(NNodes::TExprBase maybeLiteral);
 std::optional<TString> FillLiteralProto(NNodes::TExprBase maybeLiteral, const TTypeAnnotationNode* valueType, Ydb::TypedValue& proto);
 void FillLiteralProto(const NNodes::TCoDataCtor& literal, Ydb::TypedValue& proto);
 void FillLiteralProto(const NNodes::TCoPgConst& literal, Ydb::TypedValue& proto);
@@ -376,6 +382,8 @@ bool IsKikimrSystemColumn(const TStringBuf columnName);
 
 bool ValidateTableHasIndex(TKikimrTableMetadataPtr metadata, TExprContext& ctx, const TPositionHandle& pos);
 
+bool ValidateExternalTablePgCompatibility(const TKikimrTableMetadata& metadata, bool disablePgCompatibility, TExprContext& ctx, TPositionHandle pos);
+
 TExprNode::TPtr BuildExternalTableSettings(TPositionHandle pos, TExprContext& ctx, const TMap<TString, NYql::TKikimrColumnMetadata>& columns, const NKikimr::NExternalSource::IExternalSource::TPtr& source, const TString& content);
 
 // Single source of truth for the SHOW CREATE setting names attached to
@@ -383,13 +391,15 @@ TExprNode::TPtr BuildExternalTableSettings(TPositionHandle pos, TExprContext& ct
 // the .sys/show_create system view.
 bool IsShowCreateSettingName(TStringBuf name);
 // Returns the PathType ("Table" / "View" / "ExternalDataSource" /
-// "ExternalTable") for a SHOW CREATE setting name, or an empty string-buf
+// "ExternalTable" / "StreamingQuery") for a SHOW CREATE setting name, or an empty string-buf
 // if `name` is not one of the known SHOW CREATE settings.
 TStringBuf ShowCreateSettingToPathType(TStringBuf name);
 // Returns the first SHOW CREATE setting name found in `settings`, or an
 // empty string-buf if none is present. The returned view is backed by static
 // storage and outlives any TExprNode.
 TStringBuf GetShowCreateSetting(const TExprNode& settings);
+TExprNode::TPtr TryRewriteShowCreateAtIntent(const TExprNode& read, const TKikimrKey& key, bool sysViewRewritten,
+    const TKikimrSessionContext& sessionCtx, TExprContext& ctx);
 
 TWriteBackupCollectionSettings ParseWriteBackupCollectionSettings(NNodes::TExprList node, TExprContext& ctx);
 

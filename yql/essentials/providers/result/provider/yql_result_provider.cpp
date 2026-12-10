@@ -465,7 +465,7 @@ private:
                     return TStatus::Error;
                 }
 
-                TMemoryUsageInfo memInfo("Eval");
+                TMemoryUsageHolder memInfo("Eval");
                 THolderFactory holderFactory(alloc.Ref(), memInfo);
                 auto value = NCommon::ParseYsonNodeInResultFormat(holderFactory, resultDataNode, mkqlType, &err);
                 if (!value) {

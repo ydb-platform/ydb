@@ -17,6 +17,7 @@
 #include <util/folder/path.h>
 #include <util/stream/file.h>
 #include <util/system/env.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file_comp_nodes.h>
 #include <yt/yql/providers/yt/lib/yt_download/yt_download.h>
@@ -95,7 +96,7 @@ struct TExecutionOptions {
     std::vector<Ydb::Table::QueryStatsCollection_Mode> StatsCollectionModes;
 
     std::vector<std::optional<TVector<NACLib::TSID>>> GroupSIDs;
-    std::vector<TString> StreamingQueriesNames;
+    std::unordered_map<size_t, TString> StreamingQueryNames;
     ui64 ResultsRowsLimit = 0;
 
     const TString DefaultTraceId = "kqprun";
@@ -157,6 +158,7 @@ struct TExecutionOptions {
             .UserSID = GetUserSID(index),
             .Database = GetValue(index, Databases, TString()),
             .Timeout = GetValue(index, Timeouts, TDuration::Zero()),
+            .QueryIndex = index,
             .QueryId = queryId,
             .QueryLabel = ScriptQueries[index].Source ? TFsPath(ScriptQueries[index].Source).GetName() : ToString(queryId),
             .Params = Params,
@@ -166,9 +168,10 @@ struct TExecutionOptions {
     }
 
     TString GetStreamingQueryName(size_t index) const {
-        if (index < StreamingQueriesNames.size()) {
-            return StreamingQueriesNames[index];
+        if (const auto it = StreamingQueryNames.find(index); it != StreamingQueryNames.end()) {
+            return it->second;
         }
+
         return TStringBuilder() << "streaming_query_" << index;
     }
 
@@ -305,7 +308,7 @@ private:
             }
 
             const ui64 scriptNumber = ScriptQueries.size() * LoopCount;
-            if (*traceOptId >= scriptNumber) {
+            if (LoopCount && *traceOptId >= scriptNumber) {
                 ythrow yexception() << "Invalid trace opt id " << *traceOptId << ", it should be less than number of script queries "
                                     << scriptNumber;
             }
@@ -576,7 +579,7 @@ protected:
                 AppendQueryDirectory(ExecutionOptions.ScriptQueries, option->CurVal());
             });
 
-        options.AddLongOption("stats-mode", "Statistics collection mode (none, basic, debug, profile)")
+        options.AddLongOption("stats-mode", "Statistics collection mode (none, basic, full, profile)")
             .RequiredArgument("mode")
             .Handler1([this](const NLastGetopt::TOptsParser* option) {
                 const auto& value = option->CurValOrDef();
@@ -852,7 +855,7 @@ protected:
                 const auto caseValue = executionCase(TString(caseChoice));
                 if (name) {
                     if (caseValue == TExecutionOptions::EExecutionCase::StreamingQuery) {
-                        ExecutionOptions.StreamingQueriesNames.emplace_back(name);
+                        ExecutionOptions.StreamingQueryNames.emplace(ExecutionOptions.ExecutionCases.size(), name);
                     } else {
                         ythrow yexception() << "Query name is not allowed for not 'streaming' execution case";
                     }

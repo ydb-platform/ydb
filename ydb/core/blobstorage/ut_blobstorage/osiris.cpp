@@ -472,7 +472,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     };
     if (scenario == EMirror3dcDisconnectionScenario::SwitchToRestoredRealm) {
         // I/I/X: explicitly seed exactly two copies in each available realm.
-        setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
+        setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
         TBlobStorageGroupInfo::TOrderNums subgroup;
         originalInfo->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
         TString encryptedData = data;
@@ -502,13 +502,16 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
 
         // I/I/R -> I/I/I: bring back the previously empty realm and collect metadata.
         const ui32 startupDoneBefore = startupSyncDone[2];
-        const ui32 requestsBefore = fullSyncRequests[2];
-        setStates({NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}});
+        std::array<ui32, 3> requestsBefore = fullSyncRequests;
+        setStates({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}});
         for (ui32 attempt = 0; attempt < 1200 && startupSyncDone[2] < startupDoneBefore + 3; ++attempt) {
             env.Sim(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(startupSyncDone[2] >= startupDoneBefore + 3, "Returning realm must finish full sync");
-        UNIT_ASSERT_C(fullSyncRequests[2] > requestsBefore, "F->R must start full sync");
+        UNIT_ASSERT_C(fullSyncRequests[2] > requestsBefore[2], "X->R must start full sync in the returning realm");
+        // VDisks in INCLUDED realms may also send TEvVSyncFull if a returning peer replies RESTART to TEvVSync.
+        // UNIT_ASSERT_VALUES_EQUAL(fullSyncRequests[0], requestsBefore[0]);
+        // UNIT_ASSERT_VALUES_EQUAL(fullSyncRequests[1], requestsBefore[1]);
         setStates({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
 
         // Establish D=2+2 before publishing the completed invariant. Completed
@@ -584,7 +587,8 @@ Y_UNIT_TEST_SUITE(Osiris) {
         using TDefinition = NKikimrBlobStorage::TDefineGroupState::TGroupDefinition;
         TDefinition* definition = request.AddCommand()->MutableDefineGroupState()->AddGroups();
         definition->SetGroupId(groupId);
-        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE);
+        request.SetIgnoreGroupFailModelChecks(true);
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
         definition->AddFailRealmStates(NKikimrBlobStorage::TDataCenterState::INCLUDED);
         definition->AddFailRealmStates(NKikimrBlobStorage::TDataCenterState::INCLUDED);
         definition->AddFailRealmStates(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
@@ -656,7 +660,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         NKikimrBlobStorage::TDefineGroupState::TGroupDefinition* definition =
             request.AddCommand()->MutableDefineGroupState()->AddGroups();
         definition->SetGroupId(groupId);
-        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING);
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
         request.SetIgnoreGroupFailModelChecks(true);
         definition->AddFailRealmStates(NKikimrBlobStorage::TDataCenterState::INCLUDED);
         definition->AddFailRealmStates(NKikimrBlobStorage::TDataCenterState::INCLUDED);
@@ -818,7 +822,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetDurabilityReplicated(), durabilityReplicated);
             }
         };
-        states = {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING,
+        states = {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}};
         applyStates();
         const TString data(4096, 'U');
@@ -884,7 +888,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT_C(copies[0] >= 2 && copies[1] >= 2, "Replication must materialize D=2+2 after the group-state upgrades");
         // A downgrade also changes D (2+2 -> 1+1) and starts a new pass.
         osirisDone = replDone = 0;
-        states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING;
+        states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1;
         applyStates();
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
@@ -896,7 +900,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT_VALUES_EQUAL(heldOsirisDone.size(), 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
         checkReplicationFlags(false);
-        states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING;
+        states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1;
         applyStates();
         checkReplicationFlags(false);
         holdOsirisDone = false;
@@ -928,8 +932,98 @@ Y_UNIT_TEST_SUITE(Osiris) {
         DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::Circular);
     }
 
+    Y_UNIT_TEST(Mirror3dcReturningRealmRetriesFullSync) {
+        using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const ui32 peerNode = info->GetActorId(0).NodeId();
+        const ui32 returningNode = info->GetActorId(6).NodeId();
+        // Establish a valid checkpoint beyond DbBirthLsn and let the peers trim SyncLog.
+        env.PutBlob(info->GetVDiskId(0), TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TString(16, 'S'));
+        env.Sim(TDuration::Seconds(30));
+
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* definition = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        definition->SetGroupId(groupId);
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
+        for (auto state : {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}) {
+            definition->AddFailRealmStates(state);
+        }
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        env.Sim(TDuration::Seconds(5));
+
+        bool failed = false;
+        bool synced = false;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+            if (nodeId == returningNode && event->Sender.NodeId() == peerNode
+                    && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                NKikimrBlobStorage::TEvVSyncFullResult& record =
+                    event->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                if (!failed && record.GetStatus() == NKikimrProto::NODATA) {
+                    record.SetStatus(NKikimrProto::NOTREADY);
+                    failed = true;
+                } else if (failed && record.GetStatus() == NKikimrProto::OK && record.GetFinished()) {
+                    synced = true;
+                }
+            }
+            return true;
+        };
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1);
+        definition->MutableFailRealmStates()->Set(2, TDataCenterState::RECOVERING);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(failed);
+        UNIT_ASSERT_C(synced, "Returning VDisk must complete full sync after an early failure");
+        env.Runtime->FilterFunction = {};
+    }
+
     Y_UNIT_TEST(Mirror3dcReadsFromRestoredRealmAfterSourceDisconnection) {
         DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::SwitchToRestoredRealm);
+    }
+
+    Y_UNIT_TEST(PeerSpaceRecoversAfterFullSyncError) {
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const ui32 peerNode = info->GetActorId(0).NodeId();
+        const ui32 receiverNode = info->GetActorId(6).NodeId();
+        bool failedSync = false;
+        bool reportedRed = false;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+            if (nodeId == receiverNode && event->Sender.NodeId() == peerNode
+                    && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                NKikimrBlobStorage::TEvVSyncResult& record = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                if (!failedSync && record.GetStatus() == NKikimrProto::OK && !record.GetData().empty()) {
+                    record.SetStatus(NKikimrProto::ERROR);
+                    failedSync = true;
+                } else if (failedSync && !reportedRed && record.GetStatus() == NKikimrProto::NODATA) {
+                    // The peer reports RED, then recovers before replying to full sync.
+                    record.SetStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceRed);
+                    reportedRed = true;
+                }
+            }
+            return true;
+        };
+        env.PutBlob(info->GetVDiskId(0), TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TString(16, 'S'));
+        const TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
+        env.Runtime->Sim([&] { return !failedSync && env.Runtime->GetClock() < deadline; });
+        UNIT_ASSERT(failedSync);
+
+        // Trim the record missed by the failed sync, forcing the next attempt into full sync.
+        const TActorId edge = env.Runtime->AllocateEdgeActor(peerNode);
+        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge,
+            new TEvBlobStorage::TEvVBaldSyncLog(info->GetVDiskId(0), false)), peerNode);
+        env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(reportedRed);
+        // A GREEN reply must clear the cached RED and allow USER writes.
+        env.PutBlob(info->GetVDiskId(6), TLogoBlobID(1, 1, 2, 0, 16, 0, 3), TString(16, 'S'));
+        env.Runtime->FilterFunction = {};
     }
 
     Y_UNIT_TEST(Mirror3dcRestoresDurabilityBeyondWriteQuorum) {

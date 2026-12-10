@@ -1,5 +1,8 @@
 #include "yql_facade.h"
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -73,22 +76,15 @@ const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
 
 TProjectSettings HandleProjectSettings(TProjectSettings settings, const TQContext& qContext) {
     if (qContext.CanWrite()) {
-        auto pragmas = NYT::TNode::CreateList();
-        for (const auto& pragma : settings.Pragmas) {
-            auto values = NYT::TNode::CreateList();
-            for (const auto& value : pragma.Value) {
-                values.Add(value);
-            }
-            pragmas.Add(NYT::TNode()("Name", pragma.Name)("Value", values));
-        }
         qContext.GetWriter()->Put({.Component = FacadeComponent, .Label = ProjectSettingsLabel},
-                                  NYT::NodeToYsonString(NYT::TNode()("Pragmas", pragmas), NYT::NYson::EYsonFormat::Binary))
+                                  NYT::NodeToYsonString(ProjectSettingsToYson(settings), NYT::NYson::EYsonFormat::Binary))
             .GetValueSync();
     } else if (qContext.CanRead()) {
         settings = ProjectSettingsFromQContext(qContext);
@@ -212,20 +208,11 @@ void WriteEvaluationStatistics(NYson::TYsonWriter& writer, const TEvaluationStat
 
 TProjectSettings ProjectSettingsFromQContext(const TQContext& context) {
     YQL_ENSURE(context.CanRead());
-    TProjectSettings settings;
     auto item = context.GetReader()->Get({.Component = FacadeComponent, .Label = ProjectSettingsLabel}).GetValueSync();
     if (item) {
-        const auto projectSettings = NYT::NodeFromYsonString(item->Value);
-        const auto pragmas = projectSettings.HasKey("Pragmas") ? projectSettings["Pragmas"] : NYT::TNode::CreateList();
-        for (const auto& pragma : pragmas.AsList()) {
-            TVector<TString> values;
-            for (const auto& value : pragma["Value"].AsList()) {
-                values.push_back(value.AsString());
-            }
-            settings.AddPragma(pragma["Name"].AsString(), std::move(values));
-        }
+        return ProjectSettingsFromYson(NYT::NodeFromYsonString(item->Value));
     }
-    return settings;
+    return {};
 }
 
 TGatewaySQLFlags SQLFlagsFromQContext(const TQContext& context) {
@@ -388,6 +375,7 @@ TProgramPtr TProgramFactory::Create(
     TUdfIndexPackageSet::TPtr udfIndexPackageSet = (UdfIndexPackageSet_ && hiddenMode == EHiddenMode::Disable) ? UdfIndexPackageSet_->Clone() : nullptr;
     IModuleResolver::TPtr moduleResolver = Modules_ ? Modules_->CreateMutableChild() : nullptr;
     auto projectSettings = HandleProjectSettings(ProjectSettings_, qContext);
+    const auto langVer = LangVer_.GetOrElse(projectSettings.LangVer.GetOrElse(UnknownLangVersion));
     if (moduleResolver) {
         moduleResolver->SetProjectSettings(std::make_shared<const TProjectSettings>(projectSettings));
     }
@@ -401,7 +389,7 @@ TProgramPtr TProgramFactory::Create(
 
     // make UserDataTable_ copy here
     return new TProgram(IssueReportTarget_, FunctionRegistry_, randomProvider, timeProvider, NextUniqueId_, DataProvidersInit_,
-                        LangVer_, MaxLangVer_, VolatileResults_, UserDataTable_, Credentials_, moduleResolver, urlListerManager,
+                        langVer, MaxLangVer_, VolatileResults_, UserDataTable_, Credentials_, moduleResolver, urlListerManager,
                         udfResolver, udfIndex, udfIndexPackageSet, FileStorage_, UrlPreprocessing_,
                         GatewaysConfig_ ? MakeHolder<TGatewaysConfig>(*GatewaysConfig_) : nullptr,
                         filename, sourceCode, sessionId, Runner_, EnableRangeComputeFor_, AutoUseYqlLibs_, ArrowResolver_, hiddenMode,
@@ -486,6 +474,9 @@ TProgram::TProgram(
     , RemoteLayersProviders_(std::move(remoteLayersProviders))
     , TranslatorsRegistry_(std::move(translatorsRegistry))
 {
+    if (!ProjectSettings_.Attributes.AsMap().empty()) {
+        SetOperationAttrsYson({});
+    }
     if (SessionId_.empty()) {
         SessionId_ = CreateGuidAsString();
     }
@@ -772,6 +763,22 @@ TString TProgram::GetSessionId() const {
     }
 }
 
+void TProgram::SetOperationAttrsYson(const TString& attrs) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    if (ProjectSettings_.Attributes.AsMap().empty()) {
+        OperationOptions_.AttrsYson = attrs;
+        return;
+    }
+    auto merged = ProjectSettings_.Attributes;
+    if (!attrs.empty()) {
+        const auto operationAttrs = NYT::NodeFromYsonString(attrs);
+        for (const auto& [key, value] : operationAttrs.AsMap()) {
+            merged[key] = value;
+        }
+    }
+    OperationOptions_.AttrsYson = NYT::NodeToYsonString(merged, NYT::NYson::EYsonFormat::Binary);
+}
+
 void TProgram::SetLanguageVersion(TLangVersion version) {
     LangVer_ = version;
 }
@@ -937,12 +944,24 @@ bool TProgram::ValidateLangVersion() {
 
     TMaybe<TIssue> issue;
     auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
+    TIssues issues;
     if (issue) {
+        issues.AddIssue(*issue);
+    }
+    if (StrictConfigValidation_ && ProjectSettings_.LangVer) {
+        TMaybe<TIssue> projectIssue;
+        if (!CheckLangVersion(*ProjectSettings_.LangVer, MaxLangVer_, projectIssue)) {
+            projectIssue->SetMessage(TStringBuilder() << "Invalid project LangVer: " << projectIssue->GetMessage());
+            issues.AddIssue(*projectIssue);
+            ret = false;
+        }
+    }
+    if (!issues.Empty()) {
         if (!ExprCtx_) {
             ExprCtx_.Reset(new TExprContext(NextUniqueId_));
         }
 
-        ExprCtx_->AddError(*issue);
+        ExprCtx_->IssueManager.AddIssues(issues);
     }
 
     return ret;
@@ -994,6 +1013,9 @@ bool TProgram::ParseSql(const NSQLTranslation::TTranslationSettings& settings)
     HandleSourceCode();
     NSQLTranslation::TTranslationSettings currentSettings = settings;
     currentSettings.ProjectSettings = ProjectSettings_;
+    if (!ProjectSettings_.DefaultCluster.empty()) {
+        currentSettings.DefaultCluster = ProjectSettings_.DefaultCluster;
+    }
     if (currentSettings.StrictConfigValidation) {
         for (const auto& flag : currentSettings.Flags) {
             if (!NSQLTranslationV1::IsKnownSimpleFlag(flag)) {
@@ -1933,6 +1955,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
     }
 }
 
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
+    }
+}
+
 TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStringBuf> extraYsons) {
     if (!TypeCtx_) {
         return Nothing();
@@ -2238,6 +2276,7 @@ TString TProgram::ResultsAsString() const {
 
 TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& username) {
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
 
     const auto activatedGroups = GatewaysConfig_
                                      ? NCommon::ApplyActivationGroupsInplace(*GatewaysConfig_, username, Credentials_, QContext_)

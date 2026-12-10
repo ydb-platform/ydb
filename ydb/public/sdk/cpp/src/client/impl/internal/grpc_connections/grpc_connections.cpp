@@ -3,6 +3,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_exporter.h>
 
 #include <string>
 #include <utility>
@@ -325,6 +326,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpKeepAliveSettings_(params->GetTcpKeepAliveSettings())
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
+    , GrpcChannelCloseTimeout_(params->GetGrpcChannelCloseTimeout())
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
 #endif
@@ -338,6 +340,13 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , Log(params->GetLog())
     , DriverScope_(GetSdkRuntime().CreateDriverScope(GRpcClientLow_))
 {
+    if (MetricRegistry_) {
+        MetricExporter_ = std::make_shared<NObservability::TMetricExporter>(
+            [scope = DriverScope_](const std::function<void()>& work) {
+                scope->RunGuarded(work, [] {});
+            });
+        MetricExporter_->Start();
+    }
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     if (SocketIdleTimeout_ != TDeadline::Duration::max()) {
         auto channelPoolUpdateWrapper = [this]
@@ -526,6 +535,9 @@ void TGRpcConnectionsImpl::Stop(bool wait) {
     if (wait) {
         StopResponseQueue();
         DriverScope_->WaitCallbacksDrained();
+        if (MetricExporter_) {
+            MetricExporter_->Stop();
+        }
     }
 }
 
@@ -551,48 +563,51 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
     }
 }
 
-TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
+TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState,
+    const std::string& hash, TDeadline deadline, IQueueClientContextPtr context) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
+    request.set_snapshot_hash(hash.data(), hash.size());
 
     auto promise = NThreading::NewPromise<TListEndpointsResult>();
-
-    auto extractor = [promise]
-        (google::protobuf::Any* any, TPlainStatus status) mutable {
-            Ydb::Discovery::ListEndpointsResult result;
-            if (any) {
-                any->UnpackTo(&result);
-            }
-            TListEndpointsResult val{result, status};
-            promise.SetValue(std::move(val));
-        };
+    auto extractor = [promise](google::protobuf::Any* any, TPlainStatus status) mutable {
+        Ydb::Discovery::ListEndpointsResult result;
+        if (any) {
+            any->UnpackTo(&result);
+        }
+        promise.SetValue(TListEndpointsResult{std::move(result), std::move(status)});
+    };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.Deadline = TDeadline::AfterDuration(GET_ENDPOINTS_TIMEOUT);
+    rpcSettings.InternalDiscovery = dbState->DiscoveryMode != EDiscoveryMode::Off;
+    rpcSettings.DiscoveryLongPoll = !hash.empty();
+    rpcSettings.Deadline = deadline;
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
     RunDeferred<Ydb::Discovery::V1::DiscoveryService, Ydb::Discovery::ListEndpointsRequest, Ydb::Discovery::ListEndpointsResponse>(
-        std::move(request),
-        extractor,
-        &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
-        dbState->shared_from_this(),
-        INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings);
+        std::move(request), std::move(extractor), &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
+        std::move(dbState), INITIAL_DEFERRED_CALL_DELAY, rpcSettings, std::move(context));
 
-    std::weak_ptr<TDbDriverState> weakState = dbState;
+    return promise.GetFuture();
+}
 
-    auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope)](NThreading::TFuture<TListEndpointsResult> future){
-        auto strong = weakState.lock();
-        auto result = future.ExtractValue();
-        return driverScope->RunGuarded(
-            [&] {
-                if (strong && result.DiscoveryStatus.IsTransportError()) {
-                    strong->StatCollector.IncDiscoveryFailDueTransportError();
-                }
-                return NThreading::MakeFuture<TListEndpointsResult>(MutateDiscovery(std::move(result), strong.get()));
-            },
-            [&] { return NThreading::MakeFuture<TListEndpointsResult>(std::move(result)); });
+void TGRpcConnectionsImpl::CompleteDiscovery(NThreading::TPromise<TPlainStatus> completed,
+    TPlainStatus status, NThreading::TPromise<void> ready) {
+    // Hand off via the CQ so neither callbacks nor a full response queue block discovery.
+    ScheduleCallback(TDuration::Zero(), [this, completed = std::move(completed), status = std::move(status), ready = std::move(ready)](bool ok) mutable {
+        auto deliver = [completed = std::move(completed), ready = std::move(ready)](TPlainStatus result) mutable {
+            ready.TrySetValue();
+            completed.SetValue(std::move(result));
+        };
+        if (ok) {
+            ResponseQueue_->Post([deliver = std::move(deliver), status = std::move(status), driverScope = DriverScope_]() mutable {
+                driverScope->RunGuarded(
+                    [&] { deliver(std::move(status)); },
+                    [&] { deliver(MakeClientStoppedStatus()); });
+            });
+        } else {
+            deliver(MakeClientStoppedStatus());
+        }
     });
 }
 
@@ -675,9 +690,8 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
 }
 
-void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
-    auto driverScope = DriverScope_;
-    ResponseQueue_->Post([action, driverScope = std::move(driverScope)]() {
+void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action, bool internalDiscovery) {
+    auto deliver = [action, driverScope = DriverScope_] {
         driverScope->RunGuarded(
             [&] { action->Process(nullptr); },
             [&] {
@@ -687,7 +701,12 @@ void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
                     delete action;
                 }
             });
-    });
+    };
+    if (internalDiscovery) {
+        deliver();
+    } else {
+        ResponseQueue_->Post(std::move(deliver));
+    }
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {

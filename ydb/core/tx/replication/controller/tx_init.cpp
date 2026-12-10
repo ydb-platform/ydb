@@ -1,12 +1,27 @@
 #include "controller_impl.h"
 #include "target_table.h"
+#include "target_topic.h"
 #include "target_transfer.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+
+#include <util/string/split.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
 
 class TController::TTxInit: public TTxBase {
     template <typename TRowset>
@@ -75,9 +90,66 @@ class TController::TTxInit: public TTxBase {
                 Self->DeferredAlters.insert(rid);
             }
 
-            if (!database) {
-                Self->UnresolvedDatabaseReplications.emplace(replication->GetId(), ResolveDatabaseAttemptsLimit);
+            if (!rowset.Next()) {
+                return false;
             }
+        }
+
+        return true;
+    }
+
+    bool LoadSchemaSync(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::SchemaSync>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            const auto rid = rowset.GetValue<Schema::SchemaSync::ReplicationId>();
+            auto replication = Self->Find(rid);
+            Y_VERIFY_S(replication, "Unknown replication: " << rid);
+
+            auto& state = replication->GetSchemaSync();
+            if (rowset.HaveValue<Schema::SchemaSync::Version>()) {
+                state.Version = rowset.GetValue<Schema::SchemaSync::Version>();
+            }
+            state.LastRoundTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastRoundTime>(0));
+            state.LastWalkTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastWalkTime>(0));
+            state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
+            state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
+            state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
+
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool LoadSchemaObjects(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::SchemaObjects>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            const auto rid = rowset.GetValue<Schema::SchemaObjects::ReplicationId>();
+            auto replication = Self->Find(rid);
+            Y_VERIFY_S(replication, "Unknown replication: " << rid);
+
+            TSchemaObject object;
+            object.Id = rowset.GetValue<Schema::SchemaObjects::Id>();
+            object.SrcPath = rowset.GetValue<Schema::SchemaObjects::SrcPath>();
+            object.DstPath = rowset.GetValue<Schema::SchemaObjects::DstPath>();
+            object.SrcIdentity = rowset.GetValue<Schema::SchemaObjects::SrcIdentity>();
+            object.State = rowset.GetValue<Schema::SchemaObjects::State>();
+            object.TargetId = rowset.GetValueOrDefault<Schema::SchemaObjects::TargetId>(0);
+            object.MissingCount = rowset.GetValueOrDefault<Schema::SchemaObjects::MissingCount>(0);
+            object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
+            StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
+                .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {
                 return false;
@@ -100,6 +172,7 @@ class TController::TTxInit: public TTxBase {
             const auto srcPath = rowset.GetValue<Schema::Targets::SrcPath>();
             const auto dstPath = rowset.GetValue<Schema::Targets::DstPath>();
             const auto dstState = rowset.GetValue<Schema::Targets::DstState>();
+            const auto srcIsImpl = rowset.GetValue<Schema::Targets::SrcIsImpl>();
             const auto issue = rowset.GetValue<Schema::Targets::Issue>();
             const auto workerSetComplete =
                 rowset.GetValueOrDefault<Schema::Targets::WorkerSetComplete>(false);
@@ -117,10 +190,13 @@ class TController::TTxInit: public TTxBase {
                 config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath);
                 break;
             case TReplication::ETargetKind::IndexTable:
-                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath);
+                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl);
                 break;
             case TReplication::ETargetKind::Transfer:
                 config = std::make_shared<TTargetTransfer::TTransferConfig>(srcPath, dstPath, replication->GetConfig());
+                break;
+            case TReplication::ETargetKind::Topic:
+                config = std::make_shared<TTargetTopic::TTopicConfig>(srcPath, dstPath);
                 break;
             }
 
@@ -142,6 +218,9 @@ class TController::TTxInit: public TTxBase {
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
             }
+            if (rowset.HaveValue<Schema::Targets::HeldError>()) {
+                replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
+            }
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];
@@ -149,11 +228,12 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
-                NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-                Y_ABORT_UNLESS(flushTxIds.ParseFromString(
+                NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
+                Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
-                Y_ABORT_UNLESS(barrier.Phase != ESchemaBarrierPhase::FlushingTarget || flushTxIds.WriteTxIdsSize());
-                barrier.TargetFlushTxIds.assign(flushTxIds.GetWriteTxIds().begin(), flushTxIds.GetWriteTxIds().end());
+                barrier.WriteTxIdsBeforeSchemaChange.assign(
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().begin(),
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().end());
             }
 
             if (!rowset.Next()) {
@@ -206,14 +286,19 @@ class TController::TTxInit: public TTxBase {
             return false;
         }
 
+        TAssignedTxIds assignedTxIds;
         while (!rowset.EndOfSet()) {
             const auto txId = rowset.GetValue<Schema::TxIds::WriteTxId>();
             const auto version = TRowVersion(
                 rowset.GetValue<Schema::TxIds::VersionStep>(),
                 rowset.GetValue<Schema::TxIds::VersionTxId>()
             );
+            const auto from = TRowVersion(
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionStep>(version.Step),
+                rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
+            );
 
-            auto res = Self->AssignedTxIds.emplace(version, txId);
+            auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
             if (!rowset.Next()) {
@@ -221,6 +306,7 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(assignedTxIds));
         return true;
     }
 
@@ -268,6 +354,25 @@ class TController::TTxInit: public TTxBase {
                 Self->WorkersByHeartbeat[version].insert(id);
             }
 
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool LoadCompletedSplitMergeWorkers(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::CompletedSplitMergeWorkers>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            Self->SplitMergeTransitions.CompleteTransition(TWorkerId(
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::ReplicationId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::TargetId>(),
+                rowset.GetValue<Schema::CompletedSplitMergeWorkers::WorkerId>()));
             if (!rowset.Next()) {
                 return false;
             }
@@ -332,17 +437,61 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool ForgetTransitionsOfLoadedWorkers(NIceDb::TNiceDb& db) {
+        TVector<TWorkerId> parents;
+        for (const auto& [id, _] : Self->Workers) {
+            if (Self->SplitMergeTransitions.IsTransitionCompleted(id)) {
+                parents.push_back(id);
+            }
+        }
+        Self->SplitMergeTransitions.ForgetTransitions(parents);
+        DeleteCompletedSplitMergeWorkers(db, parents);
+        return true;
+    }
+
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
             && LoadReplications(db)
+            && LoadSchemaSync(db)
+            && LoadSchemaObjects(db)
             && LoadTargets(db)
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)
+            && LoadCompletedSplitMergeWorkers(db)
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
-            && LoadProcessedSourceOffsets(db);
+            && LoadProcessedSourceOffsets(db)
+            && ForgetTransitionsOfLoadedWorkers(db)
+            && MarkCatalogTargetsLate();
+    }
+
+    // Whether a catalog target joined late is not persisted: after a restart none of them hides the lag until it reports.
+    bool MarkCatalogTargetsLate() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            // One pass: a catalog object owns its table target and the index targets under that table.
+            THashSet<ui64> tables;
+            THashSet<TString> tablePaths;
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                if (const auto* table = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr) {
+                    tables.insert(table->GetId());
+                    tablePaths.insert(CanonizePath(table->GetSrcPath()));
+                }
+            }
+            for (const auto* target : replication->GetTargets()) {
+                const bool owned = target->GetKind() == TReplication::ETargetKind::IndexTable
+                    ? tablePaths.contains(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))))
+                    : tables.contains(target->GetId());
+                if (owned) {
+                    replication->MarkLateTarget(target->GetId());
+                }
+            }
+        }
+        return true;
     }
 
     inline bool Load(NTable::TDatabase& toughDb) {
@@ -370,17 +519,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (Self->UnresolvedDatabaseReplications.empty()) {
-            Self->SwitchToWork(ctx);
-        } else {
-            for (auto& [rid, resolveAttempts] : Self->UnresolvedDatabaseReplications) {
-                auto replication = Self->Find(rid);
-                replication->ResolveDatabase(ctx);
-                --resolveAttempts;
-            }
-
-            Self->SwitchToDatabaseResolve(ctx);
-        }
+        Self->SwitchToWork(ctx);
     }
 
 }; // TTxInit

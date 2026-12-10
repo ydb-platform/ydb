@@ -45,6 +45,13 @@ message TMeteringStats {
     optional uint64 CpuTimeUs = 5;
 }
 
+// SQL rebuilds carry only explicitly supplied analyzer fields. SchemeShard applies
+// them to the definition of the index being replaced.
+message TFulltextAnalyzerOverrides {
+    optional Ydb.Table.FulltextIndexSettings.Analyzers analyzers = 1;
+    optional bool replace = 2; // An explicit analyzer preset starts a new analyzer.
+}
+
 message TIndexBuildSettings {
     optional string source_path = 1;
     optional Ydb.Table.TableIndex index = 2;
@@ -63,6 +70,7 @@ message TIndexBuildSettings {
     optional NKikimrIndexBuilder.TIndexBuildScanSettings ScanSettings = 11;
 
     optional bool is_rebuild = 12 [ default = false ];
+    optional TFulltextAnalyzerOverrides fulltext_analyzer_overrides = 13;
 }
 
 message TIndexBuild {
@@ -103,6 +111,11 @@ message TEvGetResponse {
     optional Ydb.StatusIds.StatusCode Status = 1;
     repeated Ydb.Issue.IssueMessage Issues = 2;
     optional TIndexBuild IndexBuild = 3;
+}
+
+message TEvCheckHnswBuildGate {
+    optional uint64 IndexBuildId = 1;
+    optional uint64 TableLocalId = 2;
 }
 
 message TEvCancelRequest {

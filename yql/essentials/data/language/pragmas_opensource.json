@@ -1,1331 +1,1798 @@
 [
   {
-    "name": "yt.Annotations"
+    "name": "yt.Annotations",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ApplyMaxJobCountToAll"
+    "name": "yt.ApplyMaxJobCountToAll",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ApplyStoredConstraints"
+    "name": "yt.ApplyStoredConstraints",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.Auth"
+    "name": "yt.Auth",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.AutoMerge"
+    "name": "yt.AutoMerge",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BatchListFolderConcurrency"
+    "name": "yt.BatchListFolderConcurrency",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BinaryExpirationInterval"
+    "name": "yt.BinaryExpirationInterval",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BinaryTmpFolder"
+    "name": "yt.BinaryTmpFolder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BlockMapJoin"
+    "name": "yt.BlockMapJoin",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BlockReaderSupportedDataTypes"
+    "name": "yt.BlockMapJoinLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BlockReaderSupportedTypes"
+    "name": "yt.BlockReaderSupportedDataTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.BufferRowCount"
+    "name": "yt.BlockReaderSupportedTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ColumnGroupMode"
+    "name": "yt.BufferRowCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.CombineCoreLimit"
+    "name": "yt.BypassIdentityMapWithSysColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.CommonJoinCoreLimit"
+    "name": "yt.BypassMergeWithInputSettings",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.CompactForDistinct"
+    "name": "yt.ColumnGroupMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ConvertDynamicTablesToStatic"
+    "name": "yt.CombineCoreLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.CoreDumpPath"
+    "name": "yt.CommonJoinCoreLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.CostBasedOptimizerPartial"
+    "name": "yt.CompactForDistinct",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DQRPCReaderInflight"
+    "name": "yt.ConvertDynamicTablesToStatic",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DQRPCReaderTimeout"
+    "name": "yt.CoreDumpPath",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DataSizePerJob"
+    "name": "yt.CostBasedOptimizerPartial",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DataSizePerMapJob"
+    "name": "yt.DQRPCReaderInflight",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DataSizePerPartition"
+    "name": "yt.DQRPCReaderTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DataSizePerSortJob"
+    "name": "yt.DataSizePerJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultCalcMemoryLimit"
+    "name": "yt.DataSizePerMapJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultCluster"
+    "name": "yt.DataSizePerPartition",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultLocalityTimeout"
+    "name": "yt.DataSizePerSortJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultMapSelectivityFactor"
+    "name": "yt.DefaultCalcMemoryLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultMaxJobFails"
+    "name": "yt.DefaultCluster",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultMemoryDigestLowerBound"
+    "name": "yt.DefaultLocalityTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultMemoryLimit"
+    "name": "yt.DefaultMapSelectivityFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultMemoryReserveFactor"
+    "name": "yt.DefaultMaxJobFails",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultOperationWeight"
+    "name": "yt.DefaultMemoryDigestLowerBound",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DefaultRuntimeCluster"
+    "name": "yt.DefaultMemoryLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.Description"
+    "name": "yt.DefaultMemoryReserveFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DisableFuseOperations"
+    "name": "yt.DefaultOperationWeight",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DisableJobSplitting"
+    "name": "yt.DefaultRuntimeCluster",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DisableOptimizers"
+    "name": "yt.Description",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DockerImage"
+    "name": "yt.DisableFuseOperations",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DontForceTransformForInputTables"
+    "name": "yt.DisableJobSplitting",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DqPruneKeyFilterLambda"
+    "name": "yt.DisableOptimizers",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.DropUnusedKeysFromKeyFilter"
+    "name": "yt.DockerImage",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.EarlyPartitionPruning"
+    "name": "yt.DontForceTransformForInputTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.EnableDynamicStoreReadInDQ"
+    "name": "yt.DqPruneKeyFilterLambda",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.EnforceJobUtc"
+    "name": "yt.DropUnusedKeysFromKeyFilter",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ErasureCodecCpu"
+    "name": "yt.EarlyPartitionPruning",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ErasureCodecCpuForDq"
+    "name": "yt.EnableDynamicStoreReadInDQ",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.EvaluationTableSizeLimit"
+    "name": "yt.EnableProgressDataStatistics",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ExpirationDeadline"
+    "name": "yt.EnforceJobUtc",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ExpirationInterval"
+    "name": "yt.ErasureCodecCpu",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ExtendedStatsMaxChunkCount"
+    "name": "yt.ErasureCodecCpuForDq",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ExternalTx"
+    "name": "yt.EvaluationTableSizeLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ExtraTmpfsSize"
+    "name": "yt.ExpirationDeadline",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.FileCacheTtl"
+    "name": "yt.ExpirationInterval",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.FmrOperationSpec"
+    "name": "yt.ExtendedStatsMaxChunkCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.FolderInlineDataLimit"
+    "name": "yt.ExternalTx",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.FolderInlineItemsLimit"
+    "name": "yt.ExtraTmpfsSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ForceInferSchema"
+    "name": "yt.FileCacheTtl",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ForceJobSizeAdjuster"
+    "name": "yt.FmrOperationSpec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ForceTmpSecurity"
+    "name": "yt.FolderInlineDataLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.FuseMapToMapReduce"
+    "name": "yt.FolderInlineItemsLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.GeobaseDownloadUrl"
+    "name": "yt.ForceInferSchema",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.HybridDqDataSizeLimitForOrdered"
+    "name": "yt.ForceJobSizeAdjuster",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.HybridDqDataSizeLimitForUnordered"
+    "name": "yt.ForceTmpSecurity",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.HybridDqExecution"
+    "name": "yt.FuseMapToMapReduce",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.HybridDqExecutionFallback"
+    "name": "yt.GeobaseDownloadUrl",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IgnoreTypeV3"
+    "name": "yt.HybridDqDataSizeLimitForOrdered",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IgnoreWeakSchema"
+    "name": "yt.HybridDqDataSizeLimitForUnordered",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IgnoreYamrDsv"
+    "name": "yt.HybridDqExecution",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.InferSchema"
+    "name": "yt.HybridDqExecutionFallback",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.InferSchemaMode"
+    "name": "yt.IgnoreTypeV3",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.InferSchemaTableCountThreshold"
+    "name": "yt.IgnoreWeakSchema",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.InflightTempTablesLimit"
+    "name": "yt.IgnoreYamrDsv",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IntermediateAccount"
+    "name": "yt.InferSchema",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IntermediateDataMedium"
+    "name": "yt.InferSchemaMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.IntermediateReplicationFactor"
+    "name": "yt.InferSchemaTableCountThreshold",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JavascriptCpu"
+    "name": "yt.InflightTempTablesLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockInput"
+    "name": "yt.IntermediateAccount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockInputSupportedDataTypes"
+    "name": "yt.IntermediateDataMedium",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockInputSupportedTypes"
+    "name": "yt.IntermediateReplicationFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockOutput"
+    "name": "yt.JavascriptCpu",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockOutputSupportedDataTypes"
+    "name": "yt.JobBlockInput",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockOutputSupportedTypes"
+    "name": "yt.JobBlockInputSupportedDataTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobBlockTableContent"
+    "name": "yt.JobBlockInputSupportedTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JobEnv"
+    "name": "yt.JobBlockOutput",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinAllowColumnRenames"
+    "name": "yt.JobBlockOutputSupportedDataTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinCollectColumnarStatistics"
+    "name": "yt.JobBlockOutputSupportedTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinColumnarStatisticsFetcherMode"
+    "name": "yt.JobBlockTableContent",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinCommonAnySideFirst"
+    "name": "yt.JobEnv",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinCommonFlatPayloadColumnLimit"
+    "name": "yt.JoinAllowColumnRenames",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinCommonUseFlatPayload"
+    "name": "yt.JoinCollectColumnarStatistics",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinCommonUseMapMultiOut"
+    "name": "yt.JoinColumnarStatisticsFetcherMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinEnableStarJoin"
+    "name": "yt.JoinCommonAnySideFirst",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeForce"
+    "name": "yt.JoinCommonFlatPayloadColumnLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeReduceJobMaxSize"
+    "name": "yt.JoinCommonUseFlatPayload",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeSetTopLevelFullSort"
+    "name": "yt.JoinCommonUseMapMultiOut",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeTablesLimit"
+    "name": "yt.JoinEnableStarJoin",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeUnsortedFactor"
+    "name": "yt.JoinMergeForce",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinMergeUseSmallAsPrimary"
+    "name": "yt.JoinMergeReduceJobMaxSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.JoinWaitAllInputs"
+    "name": "yt.JoinMergeSetTopLevelFullSort",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.KeepMergeWithDynamicInput"
+    "name": "yt.JoinMergeTablesLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.KeepTempTables"
+    "name": "yt.JoinMergeUnsortedFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.KeepWorldDepForFillOp"
+    "name": "yt.JoinMergeUseSmallAsPrimary",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.KeyFilterForStartsWith"
+    "name": "yt.JoinWaitAllInputs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LLVMMemSize"
+    "name": "yt.KeepMergeWithDynamicInput",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LLVMNodeCountLimit"
+    "name": "yt.KeepTempTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LLVMPerNodeMemSize"
+    "name": "yt.KeepWorldDepForFillOp",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LayerCaches"
+    "name": "yt.KeyFilterForStartsWith",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LayerPaths"
+    "name": "yt.LLVMMemSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LocalCalcLimit"
+    "name": "yt.LLVMNodeCountLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LookupJoinLimit"
+    "name": "yt.LLVMPerNodeMemSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.LookupJoinMaxRows"
+    "name": "yt.LateFuseOperations",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MapJoinLimit"
+    "name": "yt.LayerCaches",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MapJoinShardCount"
+    "name": "yt.LayerPaths",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MapJoinShardMinRows"
+    "name": "yt.LocalCalcLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MapJoinUseFlow"
+    "name": "yt.LookupJoinLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MapLocalityTimeout"
+    "name": "yt.LookupJoinMaxRows",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxChunksForDqRead"
+    "name": "yt.MapJoinLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxColumnGroups"
+    "name": "yt.MapJoinShardCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxCpuUsageToFuseMultiOuts"
+    "name": "yt.MapJoinShardMinRows",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxExtraJobMemoryToFuseOperations"
+    "name": "yt.MapJoinUseFlow",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxInputTables"
+    "name": "yt.MapLocalityTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxInputTablesForSortedMerge"
+    "name": "yt.MaxChunksForDqRead",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxJobCount"
+    "name": "yt.MaxColumnGroups",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxKeyRangeCount"
+    "name": "yt.MaxCpuUsageToFuseMultiOuts",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxKeyWeight"
+    "name": "yt.MaxExtraJobMemoryToFuseOperations",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxOperationFiles"
+    "name": "yt.MaxInputTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxOutputTables"
+    "name": "yt.MaxInputTablesForSortedMerge",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxReplicationFactorToFuseMultiOuts"
+    "name": "yt.MaxJobCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxReplicationFactorToFuseOperations"
+    "name": "yt.MaxKeyRangeCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxRowWeight"
+    "name": "yt.MaxKeyWeight",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MaxSpeculativeJobCountPerTask"
+    "name": "yt.MaxOperationFiles",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MergeAdjacentPointRanges"
+    "name": "yt.MaxOutputTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MinColumnGroupSize"
+    "name": "yt.MaxReplicationFactorToFuseMultiOuts",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MinLocalityInputDataWeight"
+    "name": "yt.MaxReplicationFactorToFuseOperations",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MinPublishedAvgChunkSize"
+    "name": "yt.MaxRowWeight",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.MinTempAvgChunkSize"
+    "name": "yt.MaxSpeculativeJobCountPerTask",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.NativeYtTypeCompatibility"
+    "name": "yt.MergeAdjacentPointRanges",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.NetworkProject"
+    "name": "yt.MinColumnGroupSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.NightlyCompress"
+    "name": "yt.MinLocalityInputDataWeight",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.OmitInaccessibleRows"
+    "name": "yt.MinPublishedAvgChunkSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.OperationReaders"
+    "name": "yt.MinTempAvgChunkSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.OperationSpec"
+    "name": "yt.NativeYtTypeCompatibility",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.OptimizeFor"
+    "name": "yt.NetworkProject",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.Owners"
+    "name": "yt.NightlyCompress",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ParallelOperationsLimit"
+    "name": "yt.OmitInaccessibleRows",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PartitionByConstantKeysViaMap"
+    "name": "yt.OperationReaders",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PassOptLLVMToDqCodecs"
+    "name": "yt.OperationSpec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.Pool"
+    "name": "yt.OptimizeFor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PoolTrees"
+    "name": "yt.Owners",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PrimaryMedium"
+    "name": "yt.ParallelOperationsLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PruneKeyFilterLambda"
+    "name": "yt.PartitionByConstantKeysViaMap",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedAutoMerge"
+    "name": "yt.PassOptLLVMToDqCodecs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedCompressionCodec"
+    "name": "yt.Pool",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedErasureCodec"
+    "name": "yt.PoolTrees",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedMedia"
+    "name": "yt.PrimaryMedium",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedPrimaryMedium"
+    "name": "yt.PruneKeyFilterLambda",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PublishedReplicationFactor"
+    "name": "yt.PublishedAutoMerge",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.PythonCpu"
+    "name": "yt.PublishedCompressionCodec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QLFilterDepthLimit"
+    "name": "yt.PublishedErasureCodec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheChunkLimit"
+    "name": "yt.PublishedMedia",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheIgnoreTableRevision"
+    "name": "yt.PublishedPrimaryMedium",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheMode"
+    "name": "yt.PublishedReplicationFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheReportProgress"
+    "name": "yt.PythonCpu",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheSalt"
+    "name": "yt.QLFilterDepthLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheTtl"
+    "name": "yt.QueryCacheChunkLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheUseExpirationTimeout"
+    "name": "yt.QueryCacheIgnoreTableRevision",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.QueryCacheUseForCalc"
+    "name": "yt.QueryCacheMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ReduceLocalityTimeout"
+    "name": "yt.QueryCacheReportProgress",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ReleaseSnapshotLocks"
+    "name": "yt.QueryCacheSalt",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ReleaseTempData"
+    "name": "yt.QueryCacheTtl",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ReportEquiJoinStats"
+    "name": "yt.QueryCacheUseExpirationTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.RuntimeCluster"
+    "name": "yt.QueryCacheUseForCalc",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.RuntimeClusterSelection"
+    "name": "yt.ReduceLocalityTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SamplingIoBlockSize"
+    "name": "yt.ReleaseSnapshotLocks",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SchedulingTag"
+    "name": "yt.ReleaseTempData",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SchedulingTagFilter"
+    "name": "yt.ReportEquiJoinStats",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ScriptCpu"
+    "name": "yt.RuntimeCluster",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SortLocalityTimeout"
+    "name": "yt.RuntimeClusterSelection",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.StartedBy"
+    "name": "yt.SamplingIoBlockSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.StaticNetworkProject"
+    "name": "yt.SchedulingTag",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.StaticPool"
+    "name": "yt.SchedulingTagFilter",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SuspendIfAccountLimitExceeded"
+    "name": "yt.ScriptCpu",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.SwitchLimit"
+    "name": "yt.SortLocalityTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentColumnarStatistics"
+    "name": "yt.StartedBy",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentCompressLevel"
+    "name": "yt.StaticNetworkProject",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentDeliveryMode"
+    "name": "yt.StaticPool",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentLocalExecution"
+    "name": "yt.SuspendIfAccountLimitExceeded",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentMaxChunksForNativeDelivery"
+    "name": "yt.SwitchLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentMaxInputTables"
+    "name": "yt.TableContentColumnarStatistics",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentMinAvgChunkSize"
+    "name": "yt.TableContentCompressLevel",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentTmpFolder"
+    "name": "yt.TableContentDeliveryMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TableContentUseSkiff"
+    "name": "yt.TableContentLocalExecution",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TablesTmpFolder"
+    "name": "yt.TableContentMaxChunksForNativeDelivery",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TempTablesTtl"
+    "name": "yt.TableContentMaxInputTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryAutoMerge"
+    "name": "yt.TableContentMinAvgChunkSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryCompressionCodec"
+    "name": "yt.TableContentTmpFolder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryErasureCodec"
+    "name": "yt.TableContentUseSkiff",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryMedia"
+    "name": "yt.TablesTmpFolder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryPrimaryMedium"
+    "name": "yt.TempTablesTtl",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TemporaryReplicationFactor"
+    "name": "yt.TemporaryAutoMerge",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TentativePoolTrees"
+    "name": "yt.TemporaryCompressionCodec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TentativeTreeEligibilityMaxJobDurationRatio"
+    "name": "yt.TemporaryErasureCodec",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TentativeTreeEligibilityMinJobDuration"
+    "name": "yt.TemporaryMedia",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TentativeTreeEligibilitySampleJobCount"
+    "name": "yt.TemporaryPrimaryMedium",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TmpFolder"
+    "name": "yt.TemporaryReplicationFactor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TmpSecurity"
+    "name": "yt.TentativePoolTrees",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TopSortMaxLimit"
+    "name": "yt.TentativeTreeEligibilityMaxJobDurationRatio",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TopSortRowMultiplierPerJob"
+    "name": "yt.TentativeTreeEligibilityMinJobDuration",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.TopSortSizePerJob"
+    "name": "yt.TentativeTreeEligibilitySampleJobCount",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseAggPhases"
+    "name": "yt.TmpFolder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseColumnGroupsFromInputTables"
+    "name": "yt.TmpSecurity",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseColumnarStatistics"
+    "name": "yt.TopSortMaxLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseDefaultArrowAllocatorInJobs"
+    "name": "yt.TopSortRowMultiplierPerJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseDefaultTentativePoolTrees"
+    "name": "yt.TopSortSizePerJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseFlow"
+    "name": "yt.UseAggPhases",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseIntermediateStreams"
+    "name": "yt.UseColumnGroupsFromInputTables",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseNativeDescSort"
+    "name": "yt.UseColumnarStatistics",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseNativeDynamicTableRead"
+    "name": "yt.UseDefaultArrowAllocatorInJobs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseNativeYtDefaultColumnOrder"
+    "name": "yt.UseDefaultTentativePoolTrees",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseNativeYtTypes"
+    "name": "yt.UseFlow",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseNewPredicateExtraction"
+    "name": "yt.UseIntermediateStreams",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UsePartitionsByKeysForFinalAgg"
+    "name": "yt.UseNativeDescSort",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseQLFilter"
+    "name": "yt.UseNativeDynamicTableRead",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseRPCReaderInDQ"
+    "name": "yt.UseNativeYtDefaultColumnOrder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseSkiff"
+    "name": "yt.UseNativeYtTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseSystemColumns"
+    "name": "yt.UseNewPredicateExtraction",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseTmpfs"
+    "name": "yt.UsePartitionsByKeysForFinalAgg",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UseYqlRowSpecCompactForm"
+    "name": "yt.UseQLFilter",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.UserSlots"
+    "name": "yt.UseRPCReaderInDQ",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ValidateClusters"
+    "name": "yt.UseSkiff",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ValidatePool"
+    "name": "yt.UseSystemColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.ViewIsolation"
+    "name": "yt.UseTmpfs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yt.WideFlowLimit"
+    "name": "yt.UseYqlRowSpecCompactForm",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.AggregateStatsByStage"
+    "name": "yt.UserSlots",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.AnalyticsHopping"
+    "name": "yt.ValidateClusters",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.AnalyzeQuery"
+    "name": "yt.ValidatePool",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ChannelBufferSize"
+    "name": "yt.ViewIsolation",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ChunkSizeLimit"
+    "name": "yt.WideFlowLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.Clique"
+    "name": "dq.AggregateStatsByStage",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.CollectCoreDumps"
+    "name": "dq.AnalyticsHopping",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ComputeActorType"
+    "name": "dq.AnalyzeQuery",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.DataSizePerJob"
+    "name": "dq.ChannelBufferSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.DisableCheckpoints"
+    "name": "dq.ChunkSizeLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.DisableLLVMForBlockStages"
+    "name": "dq.Clique",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableChannelStats"
+    "name": "dq.CollectCoreDumps",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableComputeActor"
+    "name": "dq.ComputeActorType",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableDqReplicate"
+    "name": "dq.DataSizePerJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableFullResultWrite"
+    "name": "dq.DisableCheckpoints",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableInsert"
+    "name": "dq.DisableLLVMForBlockStages",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableSpillingInChannels"
+    "name": "dq.EnableChannelStats",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableSpillingNodes"
+    "name": "dq.EnableComputeActor",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.EnableStrip"
+    "name": "dq.EnableDqReplicate",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ExportStats"
+    "name": "dq.EnableFullResultWrite",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.FallbackPolicy"
+    "name": "dq.EnableInsert",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.HashJoinMode"
+    "name": "dq.EnableSpillingInChannels",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.HashShuffleMaxTasks"
+    "name": "dq.EnableSpillingNodes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.HashShuffleTasksRatio"
+    "name": "dq.EnableStrip",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxDataSizePerJob"
+    "name": "dq.ExportStats",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxDataSizePerQuery"
+    "name": "dq.FallbackPolicy",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxNetworkRetries"
+    "name": "dq.HashJoinMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxRetries"
+    "name": "dq.HashShuffleMaxTasks",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxTasksPerOperation"
+    "name": "dq.HashShuffleTasksRatio",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MaxTasksPerStage"
+    "name": "dq.MaxDataSizePerJob",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.MemoryLimit"
+    "name": "dq.MaxDataSizePerQuery",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.OptLLVM"
+    "name": "dq.MaxNetworkRetries",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.OutputChunkMaxSize"
+    "name": "dq.MaxRetries",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ParallelOperationsLimit"
+    "name": "dq.MaxTasksPerOperation",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.PingTimeoutMs"
+    "name": "dq.MaxTasksPerStage",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.PullRequestTimeoutMs"
+    "name": "dq.MemoryLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.QueryTimeout"
+    "name": "dq.OptLLVM",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.RetryBackoffMs"
+    "name": "dq.OutputChunkMaxSize",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.Scheduler"
+    "name": "dq.ParallelOperationsLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.SpillingEngine"
+    "name": "dq.PingTimeoutMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.SplitStageOnDqReplicate"
+    "name": "dq.PullRequestTimeoutMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.TaskRunnerStats"
+    "name": "dq.QueryTimeout",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseAggPhases"
+    "name": "dq.RetryBackoffMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseBlockReader"
+    "name": "dq.Scheduler",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseFastPickleTransport"
+    "name": "dq.SpillingEngine",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseFinalizeByKey"
+    "name": "dq.SplitStageOnDqReplicate",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseGraceJoinCoreForMap"
+    "name": "dq.TaskRunnerStats",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseOOBTransport"
+    "name": "dq.UseAggPhases",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseSimpleYtReader"
+    "name": "dq.UseBlockReader",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseWideBlockChannels"
+    "name": "dq.UseFastPickleTransport",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.UseWideChannels"
+    "name": "dq.UseFinalizeByKey",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.ValuePackerVersion"
+    "name": "dq.UseGraceJoinCoreForMap",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WatermarksEnableIdlePartitions"
+    "name": "dq.UseOOBTransport",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WatermarksGranularityMs"
+    "name": "dq.UseSimpleYtReader",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WatermarksIdleTimeoutMs"
+    "name": "dq.UseWideBlockChannels",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WatermarksLateArrivalDelayMs"
+    "name": "dq.UseWideChannels",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WatermarksMode"
+    "name": "dq.ValuePackerVersion",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WorkerFilter"
+    "name": "dq.WatermarksEnableIdlePartitions",
+    "allow_in_project_settings": true
   },
   {
-    "name": "dq.WorkersPerOperation"
+    "name": "dq.WatermarksGranularityMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AllowDotInAlias"
+    "name": "dq.WatermarksIdleTimeoutMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AllowUnnamedColumns"
+    "name": "dq.WatermarksLateArrivalDelayMs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AnsiCurrentRow"
+    "name": "dq.WatermarksMode",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AnsiImplicitCrossJoin"
+    "name": "dq.WorkerFilter",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AnsiInForEmptyOrNullableItemsCollections"
+    "name": "dq.WorkersPerOperation",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AnsiLike"
+    "name": "AllowDotInAlias",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AnsiOptionalAs"
+    "name": "AllowUnnamedColumns",
+    "allow_in_project_settings": false
   },
   {
-    "name": "AnsiRankForNullableKeys"
+    "name": "AnsiCurrentRow",
+    "allow_in_project_settings": true
   },
   {
-    "name": "AutoCommit"
+    "name": "AnsiImplicitCrossJoin",
+    "allow_in_project_settings": true
   },
   {
-    "name": "BlockEngine"
+    "name": "AnsiInForEmptyOrNullableItemsCollections",
+    "allow_in_project_settings": true
   },
   {
-    "name": "BlockEngineEnable"
+    "name": "AnsiLike",
+    "allow_in_project_settings": false
   },
   {
-    "name": "BlockEngineForce"
+    "name": "AnsiOptionalAs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "BogousStarInGroupByOverJoin"
+    "name": "AnsiRankForNullableKeys",
+    "allow_in_project_settings": true
   },
   {
-    "name": "CheckedOps"
+    "name": "AutoCommit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "ClassicDivision"
+    "name": "BlockEngine",
+    "allow_in_project_settings": true
   },
   {
-    "name": "CoalesceJoinKeysOnQualifiedAll"
+    "name": "BlockEngineEnable",
+    "allow_in_project_settings": false
   },
   {
-    "name": "CompactGroupBy"
+    "name": "BlockEngineForce",
+    "allow_in_project_settings": false
   },
   {
-    "name": "CompactNamedExprs"
+    "name": "BogousStarInGroupByOverJoin",
+    "allow_in_project_settings": false
   },
   {
-    "name": "CostBasedOptimizer"
+    "name": "CheckedOps",
+    "allow_in_project_settings": true
   },
   {
-    "name": "CostBasedOptimizerVersion"
+    "name": "ClassicDivision",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DataWatermarks"
+    "name": "CoalesceJoinKeysOnQualifiedAll",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DebugPositions"
+    "name": "CompactGroupBy",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DeriveColumnOrder"
+    "name": "CompactNamedExprs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DirectRead"
+    "name": "CostBasedOptimizer",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DirectRowDependsOn"
+    "name": "CostBasedOptimizerVersion",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableAnsiCurrentRow"
+    "name": "DataWatermarks",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableAnsiImplicitCrossJoin"
+    "name": "DebugPositions",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableAnsiInForEmptyOrNullableItemsCollections"
+    "name": "DeriveColumnOrder",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableAnsiLike"
+    "name": "DirectRead",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableAnsiOptionalAs"
+    "name": "DirectRowDependsOn",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableAnsiRankForNullableKeys"
+    "name": "DisableAnsiCurrentRow",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableBlockEngineEnable"
+    "name": "DisableAnsiImplicitCrossJoin",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableBlockEngineForce"
+    "name": "DisableAnsiInForEmptyOrNullableItemsCollections",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableBogousStarInGroupByOverJoin"
+    "name": "DisableAnsiLike",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableCoalesceJoinKeysOnQualifiedAll"
+    "name": "DisableAnsiOptionalAs",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableCompactGroupBy"
+    "name": "DisableAnsiRankForNullableKeys",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableCompactNamedExprs"
+    "name": "DisableBlockEngineEnable",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDebugPositions"
+    "name": "DisableBlockEngineForce",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDeriveColumnOrder"
+    "name": "DisableBogousStarInGroupByOverJoin",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDirectRowDependsOn"
+    "name": "DisableCoalesceJoinKeysOnQualifiedAll",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDistinctOverKeys"
+    "name": "DisableCompactGroupBy",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDistinctOverWindow"
+    "name": "DisableCompactNamedExprs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDqEngineEnable"
+    "name": "DisableDebugPositions",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableDqEngineForce"
+    "name": "DisableDeriveColumnOrder",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableEmitAggApply"
+    "name": "DisableDirectRowDependsOn",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableEmitStartsWith"
+    "name": "DisableDistinctOverKeys",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableEmitTableSource"
+    "name": "DisableDistinctOverWindow",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableEmitUnionMerge"
+    "name": "DisableDqEngineEnable",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableEvaluateExprCache"
+    "name": "DisableDqEngineForce",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableExceptIntersectBefore202503"
+    "name": "DisableEmitAggApply",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableFailOnGroupByExprOverride"
+    "name": "DisableEmitStartsWith",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableFilterPushdownOverJoinOptionalSide"
+    "name": "DisableEmitTableSource",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableFlexibleTypes"
+    "name": "DisableEmitUnionMerge",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableGroupByExprAfterWhere"
+    "name": "DisableEvaluateExprCache",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableJsonQueryReturnsJsonDocument"
+    "name": "DisableExceptIntersectBefore202503",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableOptimizeSimpleILIKE"
+    "name": "DisableFailOnGroupByExprOverride",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableOrderedColumns"
+    "name": "DisableFilterPushdownOverJoinOptionalSide",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisablePullUpFlatMapOverJoin"
+    "name": "DisableFlexibleTypes",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableRegexUseRe2"
+    "name": "DisableGroupByExprAfterWhere",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableRespectWarnPolicyForUnusedSqlHints"
+    "name": "DisableJsonQueryReturnsJsonDocument",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableRotateJoinTree"
+    "name": "DisableOptimizeSimpleILIKE",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableRuntimeUserAttrs"
+    "name": "DisableOrderedColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableSeqMode"
+    "name": "DisablePullUpFlatMapOverJoin",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableSimpleColumns"
+    "name": "DisableRegexUseRe2",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableSimplePg"
+    "name": "DisableRespectWarnPolicyForUnusedSqlHints",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableStrictJoinKeyTypes"
+    "name": "DisableRotateJoinTree",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableUnicodeLiterals"
+    "name": "DisableRuntimeUserAttrs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableUnorderedResult"
+    "name": "DisableSeqMode",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableUnorderedSubqueries"
+    "name": "DisableSimpleColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableUseBlocks"
+    "name": "DisableSimplePg",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableValidateUnusedExprs"
+    "name": "DisableStrictJoinKeyTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableWarnOnAnsiAliasShadowing"
+    "name": "DisableUnicodeLiterals",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DisableWarnUntypedStringLiterals"
+    "name": "DisableUnorderedResult",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableWindowNewPipeline"
+    "name": "DisableUnorderedSubqueries",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DisableYqlSelectAllowUnnamedGroupByExpr"
+    "name": "DisableUseBlocks",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DiscoveryMode"
+    "name": "DisableValidateUnusedExprs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DistinctOverKeys"
+    "name": "DisableWarnOnAnsiAliasShadowing",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DistinctOverWindow"
+    "name": "DisableWarnUntypedStringLiterals",
+    "allow_in_project_settings": true
   },
   {
-    "name": "DqEngine"
+    "name": "DisableWindowNewPipeline",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DqEngineEnable"
+    "name": "DisableYqlSelectAllowUnnamedGroupByExpr",
+    "allow_in_project_settings": false
   },
   {
-    "name": "DqEngineForce"
+    "name": "DiscoveryMode",
+    "allow_in_project_settings": false
   },
   {
-    "name": "EmitAggApply"
+    "name": "DistinctOverKeys",
+    "allow_in_project_settings": false
   },
   {
-    "name": "EmitStartsWith"
+    "name": "DistinctOverWindow",
+    "allow_in_project_settings": false
   },
   {
-    "name": "EmitTableSource"
+    "name": "DqEngine",
+    "allow_in_project_settings": true
   },
   {
-    "name": "EmitUnionMerge"
+    "name": "DqEngineEnable",
+    "allow_in_project_settings": false
   },
   {
-    "name": "EnableSystemColumns"
+    "name": "DqEngineForce",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Engine"
+    "name": "DynamicLibrary",
+    "allow_in_project_settings": false
   },
   {
-    "name": "ErrorMsg"
+    "name": "EmitAggApply",
+    "allow_in_project_settings": false
   },
   {
-    "name": "EvaluateExprCache"
+    "name": "EmitStartsWith",
+    "allow_in_project_settings": false
   },
   {
-    "name": "ExceptIntersectBefore202503"
+    "name": "EmitTableSource",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FailOnGroupByExprOverride"
+    "name": "EmitUnionMerge",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FailOnNonPersistableFlattenAndAggrExprs"
+    "name": "EnableSystemColumns",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FeatureR010"
+    "name": "Engine",
+    "allow_in_project_settings": true
   },
   {
-    "name": "File"
+    "name": "ErrorMsg",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FileOption"
+    "name": "EvaluateExprCache",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FilterPushdownOverJoinOptionalSide"
+    "name": "ExceptIntersectBefore202503",
+    "allow_in_project_settings": false
   },
   {
-    "name": "FlexibleTypes"
+    "name": "FailOnGroupByExprOverride",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Folder"
+    "name": "FailOnNonPersistableFlattenAndAggrExprs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Greetings"
+    "name": "FeatureR010",
+    "allow_in_project_settings": true
   },
   {
-    "name": "GroupByCubeLimit"
+    "name": "File",
+    "allow_in_project_settings": true
   },
   {
-    "name": "GroupByExprAfterWhere"
+    "name": "FileOption",
+    "allow_in_project_settings": true
   },
   {
-    "name": "GroupByLimit"
+    "name": "FilterPushdownOverJoinOptionalSide",
+    "allow_in_project_settings": false
   },
   {
-    "name": "JsonQueryReturnsJsonDocument"
+    "name": "FlexibleTypes",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Layer"
+    "name": "Folder",
+    "allow_in_project_settings": true
   },
   {
-    "name": "Library"
+    "name": "Greetings",
+    "allow_in_project_settings": true
   },
   {
-    "name": "OptimizeSimpleILIKE"
+    "name": "GroupByCubeLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "OrderedColumns"
+    "name": "GroupByExprAfterWhere",
+    "allow_in_project_settings": false
   },
   {
-    "name": "OverrideLibrary"
+    "name": "GroupByLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "Package"
+    "name": "JsonQueryReturnsJsonDocument",
+    "allow_in_project_settings": true
   },
   {
-    "name": "PackageVersion"
+    "name": "Layer",
+    "allow_in_project_settings": true
   },
   {
-    "name": "PositionalUnionAll"
+    "name": "Library",
+    "allow_in_project_settings": true
   },
   {
-    "name": "PqReadBy"
+    "name": "OptimizeSimpleILIKE",
+    "allow_in_project_settings": false
   },
   {
-    "name": "PullUpFlatMapOverJoin"
+    "name": "OrderedColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "RefSelect"
+    "name": "OverrideLibrary",
+    "allow_in_project_settings": true
   },
   {
-    "name": "RegexUseRe2"
+    "name": "Package",
+    "allow_in_project_settings": true
   },
   {
-    "name": "RelativePathPrefix"
+    "name": "PackageVersion",
+    "allow_in_project_settings": true
   },
   {
-    "name": "RespectWarnPolicyForUnusedSqlHints"
+    "name": "PositionalUnionAll",
+    "allow_in_project_settings": false
   },
   {
-    "name": "ResultRowsLimit"
+    "name": "PqReadBy",
+    "allow_in_project_settings": false
   },
   {
-    "name": "ResultSizeLimit"
+    "name": "PullUpFlatMapOverJoin",
+    "allow_in_project_settings": false
   },
   {
-    "name": "RotateJoinTree"
+    "name": "RefSelect",
+    "allow_in_project_settings": false
   },
   {
-    "name": "RuntimeLogLevel"
+    "name": "RegexUseRe2",
+    "allow_in_project_settings": true
   },
   {
-    "name": "RuntimeUserAttrs"
+    "name": "RelativePathPrefix",
+    "allow_in_project_settings": true
   },
   {
-    "name": "SampleSelect"
+    "name": "RespectWarnPolicyForUnusedSqlHints",
+    "allow_in_project_settings": false
   },
   {
-    "name": "SeqMode"
+    "name": "ResultRowsLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "SimpleColumns"
+    "name": "ResultSizeLimit",
+    "allow_in_project_settings": true
   },
   {
-    "name": "SimplePg"
+    "name": "RotateJoinTree",
+    "allow_in_project_settings": false
   },
   {
-    "name": "StrictJoinKeyTypes"
+    "name": "RuntimeLogLevel",
+    "allow_in_project_settings": false
   },
   {
-    "name": "TablePathPrefix"
+    "name": "RuntimeUserAttrs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Udf"
+    "name": "SampleSelect",
+    "allow_in_project_settings": false
   },
   {
-    "name": "UdfBridge"
+    "name": "SeqMode",
+    "allow_in_project_settings": false
   },
   {
-    "name": "UnicodeLiterals"
+    "name": "SimpleColumns",
+    "allow_in_project_settings": true
   },
   {
-    "name": "UnorderedResult"
+    "name": "SimplePg",
+    "allow_in_project_settings": true
   },
   {
-    "name": "UnorderedSubqueries"
+    "name": "StrictJoinKeyTypes",
+    "allow_in_project_settings": true
   },
   {
-    "name": "UseBlocks"
+    "name": "TablePathPrefix",
+    "allow_in_project_settings": true
   },
   {
-    "name": "UseTablePrefixForEach"
+    "name": "Udf",
+    "allow_in_project_settings": true
   },
   {
-    "name": "ValidateUnusedExprs"
+    "name": "UdfBridge",
+    "allow_in_project_settings": false
   },
   {
-    "name": "WarnOnAnsiAliasShadowing"
+    "name": "UnicodeLiterals",
+    "allow_in_project_settings": true
   },
   {
-    "name": "WarnUnnamedColumns"
+    "name": "UnorderedResult",
+    "allow_in_project_settings": false
   },
   {
-    "name": "WarnUntypedStringLiterals"
+    "name": "UnorderedSubqueries",
+    "allow_in_project_settings": false
   },
   {
-    "name": "Warning"
+    "name": "UseBlocks",
+    "allow_in_project_settings": false
   },
   {
-    "name": "WarningMsg"
+    "name": "UseTablePrefixForEach",
+    "allow_in_project_settings": true
   },
   {
-    "name": "WindowNewPipeline"
+    "name": "ValidateUnusedExprs",
+    "allow_in_project_settings": false
   },
   {
-    "name": "YqlSelect"
+    "name": "WarnOnAnsiAliasShadowing",
+    "allow_in_project_settings": true
   },
   {
-    "name": "YqlSelectAllowUnnamedGroupByExpr"
+    "name": "WarnUnnamedColumns",
+    "allow_in_project_settings": false
   },
   {
-    "name": "yson.AutoConvert"
+    "name": "WarnUntypedStringLiterals",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yson.CastToString"
+    "name": "Warning",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yson.DisableCastToString"
+    "name": "WarningMsg",
+    "allow_in_project_settings": true
   },
   {
-    "name": "yson.DisableStrict"
+    "name": "WindowNewPipeline",
+    "allow_in_project_settings": false
   },
   {
-    "name": "yson.Strict"
+    "name": "YqlSelect",
+    "allow_in_project_settings": false
+  },
+  {
+    "name": "YqlSelectAllowUnnamedGroupByExpr",
+    "allow_in_project_settings": false
+  },
+  {
+    "name": "yson.AutoConvert",
+    "allow_in_project_settings": true
+  },
+  {
+    "name": "yson.CastToString",
+    "allow_in_project_settings": true
+  },
+  {
+    "name": "yson.DisableCastToString",
+    "allow_in_project_settings": true
+  },
+  {
+    "name": "yson.DisableStrict",
+    "allow_in_project_settings": true
+  },
+  {
+    "name": "yson.Strict",
+    "allow_in_project_settings": true
   }
 ]

@@ -1591,6 +1591,11 @@
                 "ColumnId": 35,
                 "ColumnName": "StorageSpaceExhausted",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 36,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -1631,7 +1636,8 @@
                     32,
                     33,
                     34,
-                    35
+                    35,
+                    36
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2489,6 +2495,11 @@
                 "ColumnId": 30,
                 "ColumnName": "TablesMetricsLevel",
                 "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 31,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -2524,7 +2535,8 @@
                     27,
                     28,
                     29,
-                    30
+                    30,
+                    31
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -3339,6 +3351,11 @@
                 "ColumnId": 21,
                 "ColumnName": "IncludeIndexData",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 22,
+                "ColumnName": "CancelRequestedBy",
+                "ColumnType": "Utf8"
             }
         ],
         "ColumnsDropped": [],
@@ -3365,7 +3382,8 @@
                     18,
                     19,
                     20,
-                    21
+                    21,
+                    22
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -5454,6 +5472,21 @@
                 "ColumnId": 60,
                 "ColumnName": "RebuildIndexName",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 61,
+                "ColumnName": "HnswWaitStartedAt",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 62,
+                "ColumnName": "HnswPhase",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 63,
+                "ColumnName": "HnswProbeRound",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5519,7 +5552,10 @@
                     57,
                     58,
                     59,
-                    60
+                    60,
+                    61,
+                    62,
+                    63
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7402,7 +7438,7 @@
             },
             {
                 "ColumnId": 15,
-                "ColumnName": "HeartbeatMode",
+                "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
             }
         ],
@@ -7525,7 +7561,7 @@
             },
             {
                 "ColumnId": 15,
-                "ColumnName": "HeartbeatMode",
+                "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
             }
         ],
@@ -10709,6 +10745,50 @@
                     2,
                     3,
                     4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 141,
+        "TableName": "DatabaseFreezes",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "PathId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "State",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2
                 ],
                 "RoomID": 0,
                 "Codec": 0,

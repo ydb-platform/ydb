@@ -13,6 +13,25 @@ struct THttpVersion {
     unsigned Minor = 0;
 };
 
+class THttpParser;
+
+// receiver of the content by chunks (see THttpParser::SetChunkConsumer())
+class IHttpChunkConsumer {
+public:
+    virtual ~IHttpChunkConsumer() = default;
+
+    // the headers are parsed, the content begins: return true to take the content of the message by chunks
+    // (then it is not collected and not decoded), or false to leave it to the parser (Content(), DecodedContent())
+    virtual bool OnBegin(const THttpParser& parser) = 0;
+
+    // next chunk of the taken content (not empty, not decoded; for not chunked content - the whole content)
+    virtual void OnChunk(TString&& chunk) = 0;
+
+    // the whole taken content is received
+    virtual void OnEnd() {
+    }
+};
+
 //http requests parser for async/callbacks arch. (uggly state-machine)
 //usage, - call Parse(...), if returned 'true' - all message parsed,
 //external (non entered in message) bytes in input data counted by GetExtraDataSize()
@@ -47,6 +66,12 @@ public:
         DecodeContent_ = false;
     }
 
+    // pass the content to the consumer by chunks, if it takes it (see IHttpChunkConsumer).
+    // Must be set before the content begins, the consumer must outlive the parser
+    inline void SetChunkConsumer(IHttpChunkConsumer* consumer) noexcept {
+        ChunkConsumer_ = consumer;
+    }
+
     /*
      * Disable message-body parsing.
      * Useful for parse HEAD method responses
@@ -60,13 +85,17 @@ public:
     /// sz == 0 signaling end of input stream
     bool Parse(const char* data, size_t sz) {
         if (ParseImpl(data, sz)) {
-            if (DecodeContent_) {
-                DecodeContent(DecodedContent_);
-            }
+            OnContentEnd();
             return true;
         }
         return false;
     }
+
+    // Finish a close-delimited message. Return false for premature EOF;
+    // content decoding can still throw, just as in Parse(data, 0).
+    [[nodiscard]] bool TryFinishOnEof();
+
+    static constexpr TStringBuf IncompleteResponseMessage = "incompleted http response";
 
     const char* Data() const noexcept {
         return Data_;
@@ -148,6 +177,10 @@ private:
     void ParseHeaderLine();
 
     void OnEof();
+    bool IsEofExpected() const noexcept;
+
+    void OnContentEnd();
+    void FlushChunk();
 
     void ApplyHeaderLine(const TStringBuf& name, const TStringBuf& val);
 
@@ -187,6 +220,8 @@ private:
     };
 
     TAutoPtr<TChunkInputState> ChunkInputState_;
+    IHttpChunkConsumer* ChunkConsumer_ = nullptr;
+    bool ContentEnded_ = false;
 
     TString Content_;
     TString DecodedContent_;

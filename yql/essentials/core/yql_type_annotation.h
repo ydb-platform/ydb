@@ -35,6 +35,7 @@
 #include <util/generic/vector.h>
 #include <util/digest/city.h>
 
+#include <expected>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -42,6 +43,9 @@
 namespace NYql {
 
 using TTypeAnnCallableFactory = std::function<TAutoPtr<IGraphTransformer>()>;
+using TLayersRegistryFactory = std::function<NLayers::ILayersRegistryPtr(
+    const THashMap<TString, NLayers::IRemoteLayerProviderPtr>&,
+    const THashMap<TString, NLayers::ILayersIntegrationPtr>&)>;
 
 class IUrlLoader: public TThrRefBase {
 public:
@@ -151,6 +155,7 @@ public:
     bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos) final;
     bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TString& moduleName, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr) final;
     bool Link(TExprContext& ctx) override;
+    bool AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) override;
     void UpdateNextUniqueId(TExprContext& ctx) const override;
     ui64 GetNextUniqueId() const override;
     IModuleResolver::TPtr CreateMutableChild() const override;
@@ -158,7 +163,7 @@ public:
     TString GetFileAliasPrefix() const override;
 
 private:
-    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
+    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer = Nothing(), std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
     THashMap<TString, TLibraryCohesion> FilterLibsByVersion() const;
     static TString ExtractPackageNameFromModule(TStringBuf moduleName);
     TString SubstParameters(const TString& str);
@@ -403,6 +408,7 @@ struct TEvaluationStats {
 };
 
 struct TLineageSettings {
+    THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;
     ui64 LineageOutputLimit = 40 * 1024 * 1024;  // 40 mb limit for lineage representation
@@ -503,6 +509,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool DeprecatedSQL = false;
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
+    bool FixedPartitionsByKeysBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;
@@ -547,6 +554,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool EarlyExpandSeq = true;
     bool DirectRowDependsOn = true;
     TEvaluationStats EvaluationStats;
+    NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
     bool FuzzUntypedLambda = false;
@@ -557,6 +565,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     TProjectSettings ProjectSettings;
 
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayerProviderByName;
+    TLayersRegistryFactory LayersRegistryFactory;
     NLayers::ILayersRegistryPtr LayersRegistry;
 
     TMaybe<TColumnOrder> LookupColumnOrder(const TExprNode& node) const;
@@ -649,6 +658,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool ValidateProjectSettings(TExprContext& ctx) const;
 
     TString GetDefaultDataSource() const;
+    std::expected<TString, TIssue> ResolveToken(TStringBuf name, const TPosition& position = {}, bool validateOnly = false) const;
 
     TMaybe<ui32> TranslateOperationId(ui64 id) const {
         auto it = NodeToOperationId.find(id);

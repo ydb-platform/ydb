@@ -73,6 +73,11 @@ struct TEnvironmentSetup {
         const ui64 PDiskChunkSize = 0;
         const bool TrackSharedQuotaInPDiskMock = false;
         const bool ReportVDiskMetricsInPDiskMock = false;
+        // Mock PDisks lay data chunks out in encrypted sectors and hand out the format context, as a real PDisk does.
+        // Off: plain data chunks with whole-sector append blocks.
+        const bool SectorFormatInPDiskMock = true;
+        // VDiskControls.EnableVDiskSectorPreparation: VDisks build and open data sectors themselves.
+        const bool EnableVDiskSectorPreparation = false;
         const bool SelfManagementConfig = false;
         const bool EnableDeepScrubbing = false;
         const ui32 NumPiles = 0;
@@ -89,6 +94,7 @@ struct TEnvironmentSetup {
         const bool SetupResourceBroker = false;
         // Global blob_storage_config knob. Unset stays unset, so the flag alone leaves the size-class heap.
         const std::optional<ui32> VDiskHeapAllocatorNumLeadingDisks = std::nullopt;
+        const std::optional<ui32> VDiskFreshLogoBlobBTreeNumLeadingDisks = std::nullopt;
         // number of nodes listed in the initial config of automatically bootstrapped cluster (all of them, if zero);
         // nodes not listed there are not started until the test adds them to the config, see ConfiguredNodeCount
         const ui32 InitialConfiguredNodeCount = 0;
@@ -304,7 +310,8 @@ struct TEnvironmentSetup {
                         metadata = std::make_shared<TPDiskMockState::TMetadata>();
                     }
                     auto state = MakeIntrusive<TPDiskMockState>(nodeId, pdiskId, cfg.PDiskGuid,
-                        Settings.PDiskSize, chunkSize, cfg.ReadOnly, Settings.DiskType, policy, metadata);
+                        Settings.PDiskSize, chunkSize, cfg.ReadOnly, Settings.DiskType, policy, metadata,
+                        Settings.SectorFormatInPDiskMock);
                     state->SetReportVDiskMetrics(Settings.ReportVDiskMetricsInPDiskMock);
                     return state;
                 },
@@ -576,6 +583,10 @@ config:
                     config->BlobStorageConfig->SetVDiskHeapAllocatorNumLeadingDisks(
                         *Settings.VDiskHeapAllocatorNumLeadingDisks);
                 }
+                if (Settings.VDiskFreshLogoBlobBTreeNumLeadingDisks) {
+                    config->BlobStorageConfig->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(
+                        *Settings.VDiskFreshLogoBlobBTreeNumLeadingDisks);
+                }
 
                 // bridge config is taken from the runtime when the node starts, so the test may change it between
                 // node restarts (this is what happens when the cluster is being converted into bridged one)
@@ -648,6 +659,8 @@ config:
                 ADD_ICB_CONTROL(VDiskControls.VolatilePhantomFlagStorageBlobSizeLimitBytes, 1'000'000, 1, 10'000'000, Settings.VolatilePhantomFlagStorageBlobSizeLimitBytes);
                 ADD_ICB_CONTROL(VDiskControls.EnableChecksumReadValidationOnVDisk, false, false, true, false);
                 ADD_ICB_CONTROL(VDiskControls.EnableChecksumWriteValidationOnVDisk, false, false, true, false);
+                ADD_ICB_CONTROL(VDiskControls.EnableVDiskSectorPreparation, false, false, true,
+                    Settings.EnableVDiskSectorPreparation);
                 ADD_ICB_CONTROL(VDiskControls.EnableChunkKeeper, true, false, true, Settings.EnableChunkKeeper);
                 ADD_ICB_CONTROL(VDiskControls.HullCompFreeSpaceThresholdPerMille, 2000, 0, 100'000, 2000);
                 ADD_ICB_CONTROL(VDiskControls.HullCompEmergencyMaxSsts, 8, 0, 64, 8);
@@ -920,6 +933,14 @@ config:
                     TBlobStorageGroupType::ErasureSpeciesByName(group.GetErasureSpecies())),
                     numFailRealms, numFailDomainsPerFailRealm, numVDisksPerFailDomain);
                 TBlobStorageGroupInfo::TDynamicInfo dyn(TGroupId::FromProto(&group, &NKikimrBlobStorage::TBaseConfig::TGroup::GetGroupId), group.GetGroupGeneration());
+                if (group.HasMirror3dcState()) {
+                    dyn.Mirror3dcState.State = group.GetMirror3dcState();
+                }
+                auto& realmStates = dyn.Mirror3dcState.FailRealmStates;
+                const auto numRealmStates = std::min<size_t>(group.FailRealmsSize(), realmStates.size());
+                for (ui32 realm = 0; realm < numRealmStates; ++realm) {
+                    realmStates[realm] = group.GetFailRealms(realm).GetState();
+                }
                 for (const auto& [vdiskId, vdiskActorId] : vdisks) {
                     dyn.PushBackActorId(vdiskActorId);
                 }

@@ -7,8 +7,6 @@ SRCS(
     chunked_buffer.h
     debug_info.cpp
     debug_info.h
-    exception_utils.cpp
-    exception_utils.h
     future_action.cpp
     future_action.h
     hash.cpp
@@ -77,6 +75,17 @@ PEERDIR(
     library/cpp/threading/future
     library/cpp/deprecated/atomic
     yql/essentials/public/utf8
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/uv
+    yabs/telegram/rt/lib/distribution_interface/posts_history_client
+    yabs/telegram/rt/lib/xiva_client
+    yabs/telegram/uroboros/worker/lib/avatars_client
+    yabs/telegram/uroboros/worker/lib/count_http_client
+    yabs/telegram/uroboros/worker/lib/renderer_http_client
+    yabs/telegram/uroboros/worker/lib/translator_requester
 )
 
 END()

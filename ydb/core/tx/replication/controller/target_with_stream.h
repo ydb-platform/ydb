@@ -82,8 +82,10 @@ public:
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
     bool IsExpectedStreamCreator(const TActorId& actorId) const override;
+    void SetStreamState(EStreamState value) override;
 
     TString GetStreamPath() const override;
+    TString BuildStreamConsumerName() const override;
 
     void WorkerStatusChanged(ui64 workerId, ui64 status) override;
     bool UpdateStats(ui64 workerId, const NKikimrReplication::TWorkerStats& newStats) override;
@@ -109,6 +111,8 @@ private:
     bool NameAssignmentInProcess = false;
     TActorId StreamCreator;
     TActorId StreamRemover;
+    // The controller itself when it cancelled a create that DONE cannot send without a source connection.
+    TActorId CreateCanceller;
 
 }; // TTargetWithStream
 

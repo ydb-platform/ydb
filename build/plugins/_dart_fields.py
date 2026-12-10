@@ -633,7 +633,7 @@ class LintConfigs:
             raise DartValueError(message)
         assert_file_exists(unit, config)
         configs = [config]
-        if linter_name in ('flake8', 'py2_flake8'):
+        if linter_name == 'flake8':
             configs.extend(spec_args.get('FLAKE_MIGRATIONS_CONFIG', []))
         unit.on_data_files(configs)
         return serialize_list(configs)
@@ -744,7 +744,7 @@ class LintName:
     @classmethod
     def value(cls, unit, flat_args, spec_args):
         lint_name = spec_args['NAME'][0]
-        if lint_name in ('flake8', 'py2_flake8') and (unit.get('DISABLE_FLAKE8') or 'no') == 'yes':
+        if lint_name == 'flake8' and (unit.get('DISABLE_FLAKE8') or 'no') == 'yes':
             raise HaltDartConstruction()
         return lint_name
 
@@ -1238,8 +1238,17 @@ class TestFiles:
         return value
 
     @classmethod
+    def _fix_all_pytest_srcs_paths(cls, unit, test_files):
+        MARKER = '_MR'
+        if MARKER in test_files:
+            prefix = '${ARCADIA_ROOT}/' + unit.get('MODDIR') + '/'
+            test_files = [t.removeprefix(prefix) for t in test_files if t != MARKER]
+        return test_files
+
+    @classmethod
     def test_srcs(cls, unit, flat_args, spec_args):
         test_files = get_values_list(unit, 'TEST_SRCS_VALUE')
+        test_files = cls._fix_all_pytest_srcs_paths(unit, test_files)
         value = serialize_list(test_files)
         return value
 

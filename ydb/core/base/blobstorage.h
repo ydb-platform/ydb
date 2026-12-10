@@ -38,8 +38,11 @@ namespace NWilson {
 
 namespace NKikimr {
 
+struct TBridgeProxyPoolCounters;
+
 static constexpr ui32 MaxProtobufSize = 67108000;
 static constexpr ui32 MaxVDiskBlobSize = 10 << 20; // 10 megabytes
+static constexpr ui32 MaxVMultiPutItemSize = 512 << 10; // including the disk blob header
 static constexpr ui64 MaxCollectGarbageFlagsPerMessage = 10000;
 
 static constexpr TDuration VDiskCooldownTimeout = TDuration::Seconds(15);
@@ -102,9 +105,8 @@ inline bool SendToBSProxy(const TActorContext &ctx, TGroupId groupId, IEventBase
 
 // A block with generation Max<ui32>() is the persistent tombstone of a complete tablet deletion:
 // Hive sets it (see THive::BlockStorageForDelete) right before collecting the tablet's data, and
-// afterwards nothing can ever be written for that tablet again. So whoever stores data for this
-// tablet may drop all of it, along with any barrier bookkeeping, without waiting for the hard
-// barrier that Hive sends next -- that barrier may legitimately never be observed.
+// afterwards nothing can ever be written for that tablet again. All its blobs can be collected
+// even if the hard barrier that Hive sends next has already been compacted away.
 inline constexpr bool IsCompleteTabletDeletionBlock(ui32 blockedGeneration) {
     return blockedGeneration == Max<ui32>();
 }
@@ -199,11 +201,19 @@ struct TEvBlobStorage {
         EvVSync,
         EvVSyncFull,
         EvVSyncGuid,
+        EvVDiskLeaderElectionHello,
+        EvVDiskLeaderElectionRequestVote,
+        EvVDiskLeaderElectionHeartbeat,
+        EvVDiskLeaderElectionLeaderRemoved,
+        EvVDiskLeaderElectionStateReport,
 
         EvVDiskReply = EvPut + 5 * 512,                         /// 268 634 624
         EvVSyncResult,
         EvVSyncFullResult,
         EvVSyncGuidResult,
+        EvVDiskLeaderElectionHelloResult,
+        EvVDiskLeaderElectionRequestVoteResult,
+        EvVDiskLeaderElectionHeartbeatResult,
 
         // vdisk <-> controller interface,
         EvCnt = EvPut + 6 * 512,                                /// 268 635 136
@@ -298,7 +308,7 @@ struct TEvBlobStorage {
         EvSyncerCommitProxyDone,
         EvSyncerNeedFullRecovery,
         EvThroughputUpdate,
-        EvThroughputAddRequest,                                 /// 268 636 240
+        OBSOLETE_EvThroughputAddRequest,                        /// 268 636 240
         EvSyncerLostDataRecovered,
         EvSyncerGuidFirstRunDone,
         EvSyncerFullSyncedWithPeer,
@@ -431,6 +441,14 @@ struct TEvBlobStorage {
         EvHugeSpaceStat,
         EvSyncLogSpaceStat,
         EvChunkKeeperSpaceStat,
+        EvFullSyncIdle,
+        EvSyncLogReserveFullSync,
+        EvSyncLogWatch,
+        EvSyncerTailAppend,
+        EvSyncerTailAppended,
+        EvSyncerTailRead,
+        EvSyncerTailFragment,
+        EvSyncerTailSpoolError,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -508,6 +526,13 @@ struct TEvBlobStorage {
         EvChunkKeeperSpaceStatResult,
         EvCompactionBidder,
         EvCompactionArbiter,
+        EvSyncLogReserveFullSyncResult,
+        EvSyncLogChanged,
+        EvFullSyncTailCommitted,
+        EvFullSyncBaselineReady,
+        EvDrainFullSyncTail,
+        EvCancelFullSyncJob,
+        EvAdoptFullSyncTail,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -653,6 +678,8 @@ struct TEvBlobStorage {
         EvNodeWardenRegisterBridgeProxy,
         EvNodeWardenStandbySeal,
         EvNodeWardenStandbySealed,
+        EvNodeWardenBlobDepotS3RouterReady,
+        EvBridgeProxyReadLayouts,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -686,13 +713,28 @@ struct TEvBlobStorage {
         EvRunMirror3dcRepair,
         EvRunMirror3dcRepairResult,
 
+        EvVDiskLeaderElected,
+        EvVDiskLeaderRemoved,
+        EvVDiskLeaderQuorumChanged,
+        EvVDiskLeaderVDiskConnected,
+        EvVDiskLeaderVDiskDisconnected,
+        EvVDiskLeaderVDiskStateChanged,
+        EvVDiskLeaderPeerSend,
+        EvUnusedLocal5,
+        EvVDiskLeaderPeerMessage,
+        EvVDiskLeaderUpdateState,
+        EvVDiskLeaderPeerReset,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_BLOBSTORAGE),
         "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_BLOBSTORAGE)");
 
-    struct TExecutionRelay {};
+    struct TExecutionRelay {
+        // A reply observer owns the terminal sample while the forwarded request can still be routed by a bridge.
+        std::shared_ptr<const TBridgeProxyPoolCounters> BridgeProxyPoolCounters;
+    };
     static constexpr struct TCloneEventPolicy {} CloneEventPolicy{};
 
     struct TEvPutResult;
@@ -712,11 +754,16 @@ struct TEvBlobStorage {
         ui32 RestartCounter = 0;
         std::shared_ptr<TExecutionRelay> ExecutionRelay;
         std::optional<ui32> ForceGroupGeneration;
+        // Capture time and pool on first receipt by the logical bridge. Restarts keep both on the original event.
+        TMonotonic BridgeProxyStartTime;
+        std::shared_ptr<const TBridgeProxyPoolCounters> BridgeProxyPoolCounters;
 
         // Admission hint deciding whether the write this request performs -- the put itself, or the
         // restore a MustRestoreFirst read triggers -- is still accepted when the group is low on
         // space. It is never stored along with the blob.
         NKikimrBlobStorage::TDataKind::E DataKind = NKikimrBlobStorage::TDataKind::USER;
+        // I/O generated on behalf of another proxy request must not start a new logical bridge sample.
+        bool IsProxySubrequest = false;
 
         TEvRequestCommon() = default;
 
@@ -727,6 +774,7 @@ struct TEvBlobStorage {
         // A clone keeps the admission hint, but starts its own restart counter and execution relay.
         TEvRequestCommon(TCloneEventPolicy, const TEvRequestCommon& origin)
             : DataKind(origin.DataKind)
+            , IsProxySubrequest(origin.IsProxySubrequest)
         {}
 
         static TString GetRequestName(ui32 eventType) {
@@ -738,7 +786,7 @@ struct TEvBlobStorage {
             case EvBlock:
                 return "Block";
             case EvCollectGarbage:
-                return "CollectGarbase";
+                return "CollectGarbage";
             case EvDiscover:
                 return "Discover";
             case EvPatch:
@@ -1038,6 +1086,14 @@ struct TEvBlobStorage {
             }
         };
 
+        static ui64 CountRequestBytes(TConstArrayRef<TQuery> queries) {
+            ui64 bytes = 0;
+            for (const auto& query : queries) {
+                bytes += query.Size ? query.Size : Max<i32>(0, query.Id.BlobSize() - query.Shift);
+            }
+            return bytes;
+        }
+
         // todo: replace with queue-like thing
         const ui32 QuerySize;
         TArrayHolder<TQuery> Queries;
@@ -1048,6 +1104,7 @@ struct TEvBlobStorage {
         ui64 TabletId = 0; // set to non-zero tablet id to get the blocked generation
         bool AcquireBlockedGeneration = false; // get the blocked generation along with the blobs
         bool IsIndexOnly;
+        bool VerifyKeepFlags = false; // read replica votes for a bridge repair without restoring payload
         bool IsVerboseNoDataEnabled; // Debug use only
         bool IsInternal = false; // set to true if generated by ds proxy
         bool CollectDebugInfo = false; // collect query debug info and return in response
@@ -1080,6 +1137,7 @@ struct TEvBlobStorage {
             , TabletId(origin.TabletId)
             , AcquireBlockedGeneration(origin.AcquireBlockedGeneration)
             , IsIndexOnly(origin.IsIndexOnly)
+            , VerifyKeepFlags(origin.VerifyKeepFlags)
             , IsVerboseNoDataEnabled(origin.IsVerboseNoDataEnabled)
             , IsInternal(origin.IsInternal)
             , CollectDebugInfo(origin.CollectDebugInfo)
@@ -1210,9 +1268,16 @@ struct TEvBlobStorage {
             ui32 RequestedSize;
             TRope Buffer;
             TVector<TPartMapItem> PartMap;
+            // GC metadata reported by the replicas contributing to this response. DoNotKeep overrides Keep.
+            // Both false means no flag was reported. A retained index record can report a flag even on NODATA.
             bool Keep = false;
             bool DoNotKeep = false;
             std::optional<bool> LooksLikePhantom; // filled only when PhantomCheck is true
+
+            void MergeKeepFlags(bool keep, bool doNotKeep) {
+                DoNotKeep |= doNotKeep;
+                Keep = (Keep || keep) && !DoNotKeep;
+            }
 
             TResponse()
                 : Status(NKikimrProto::UNKNOWN)
@@ -1293,8 +1358,8 @@ struct TEvBlobStorage {
             return Print(false);
         }
 
-        ui32 PayloadSizeBytes() const {
-            ui32 size = 0;
+        ui64 PayloadSizeBytes() const {
+            ui64 size = 0;
             for (ui32 i = 0; i < ResponseSz; ++i) {
                 size += Responses[i].Buffer.size();
             }
@@ -2738,6 +2803,14 @@ struct TEvBlobStorage {
     struct TEvVTakeSnapshotResult;
     struct TEvVReleaseSnapshot;
     struct TEvVReleaseSnapshotResult;
+    struct TEvVDiskLeaderElectionHello;
+    struct TEvVDiskLeaderElectionHelloResult;
+    struct TEvVDiskLeaderElectionRequestVote;
+    struct TEvVDiskLeaderElectionRequestVoteResult;
+    struct TEvVDiskLeaderElectionHeartbeat;
+    struct TEvVDiskLeaderElectionHeartbeatResult;
+    struct TEvVDiskLeaderElectionLeaderRemoved;
+    struct TEvVDiskLeaderElectionStateReport;
 
 
     struct TEvControllerRegisterNode;

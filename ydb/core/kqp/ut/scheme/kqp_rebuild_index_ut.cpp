@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -17,7 +18,6 @@ using namespace NYdb::NQuery;
 struct TRebuildIndexCase {
     TString Definition;
     TString Read;
-    bool Async = false;
     bool Unique = false;
     bool Vector = false;
     TString ReadMoved;
@@ -28,7 +28,7 @@ TRebuildIndexCase SecondaryIndex(TStringBuf mode) {
         TStringBuilder() << "GLOBAL " << mode << " ON (Text) COVER (Value)",
         R"(SELECT Key, Value FROM `/Root/TestTable` VIEW idx
             WHERE Text >= "alpha" AND Text < "beta" ORDER BY Key;)",
-        mode == "ASYNC", mode == "UNIQUE", false,
+        mode == "UNIQUE", false,
         R"(SELECT Key, Value FROM `/Root/TestTable` VIEW idx WHERE Text = "beta four" ORDER BY Key;)"
     };
 }
@@ -41,7 +41,7 @@ TRebuildIndexCase VectorIndex(bool prefixed) {
         TStringBuilder() << "SELECT Key, Value FROM `/Root/TestTable` VIEW idx "
             << (prefixed ? "WHERE Bucket = 7u " : "")
             << R"(ORDER BY Knn::CosineDistance(Embedding, "\x01\x01\x02") LIMIT 1;)",
-        false, false, true, {}
+        false, true, {}
     };
 }
 
@@ -52,7 +52,7 @@ TRebuildIndexCase FulltextIndex(bool relevance) {
         TStringBuilder() << "SELECT Key, Value FROM `/Root/TestTable` VIEW idx WHERE "
             << (relevance ? "FulltextScore(Text, \"alpha\") > 0" : "FulltextMatch(Text, \"alpha\")")
             << " ORDER BY Key;",
-        false, false, false,
+        false, false,
         TStringBuilder() << "SELECT Key, Value FROM `/Root/TestTable` VIEW idx WHERE "
             << (relevance ? "FulltextScore(Text, \"beta\") > 0" : "FulltextMatch(Text, \"beta\")")
             << " ORDER BY Key;"
@@ -64,7 +64,7 @@ TRebuildIndexCase JsonIndex() {
         "GLOBAL USING json ON (Payload)",
         R"(SELECT Key, Value FROM `/Root/TestTable` VIEW idx
             WHERE JSON_VALUE(Payload, '$.tag' RETURNING Utf8) == "alpha"u ORDER BY Key;)",
-        false, false, false,
+        false, false,
         R"(SELECT Key, Value FROM `/Root/TestTable` VIEW idx
             WHERE JSON_VALUE(Payload, '$.tag' RETURNING Utf8) == "beta"u ORDER BY Key;)"
     };
@@ -76,6 +76,7 @@ TKikimrSettings RebuildSettings(bool compact, bool onlineUnique, bool streamWrit
     flags.SetEnableAddUniqueIndex(true);
     flags.SetEnableOnlineAddUniqueIndex(onlineUnique);
     flags.SetEnableFulltextIndex(true);
+    flags.SetEnableSuperLemmer(true);
     flags.SetEnableCompactFulltextIndex(compact);
     flags.SetEnableJsonIndex(true);
     flags.SetEnableJsonIndexAutoSelect(true);
@@ -88,7 +89,9 @@ TKikimrSettings RebuildSettings(bool compact, bool onlineUnique, bool streamWrit
 void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false,
     bool onlineUnique = true, bool streamWrite = true)
 {
-    TKikimrRunner kikimr(RebuildSettings(compact, onlineUnique, streamWrite));
+    TKikimrRunner kikimr(RebuildSettings(compact, onlineUnique, streamWrite)
+        .SetEnableRebuildIndex(index.Vector)
+        .SetEnableRebuildGlobalSyncIndexes(!index.Vector));
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
     auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
     auto session = kikimr.RunCall([&] { return db.GetSession().GetValueSync().GetSession(); });
@@ -114,29 +117,18 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
     };
     auto checkIndexQuery = [&](const TString& query, const TString& expectedRows) {
         Cerr << "Index query: " << query << Endl;
-        const auto expected = ReformatYson(expectedRows);
-        TString actual;
-        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(30);
-        bool retriedSchemaChange = false;
-        do {
-            auto result = kikimr.RunCall([&] {
-                return session.ExecuteQuery(query,
-                    TTxControl::BeginTx(index.Async ? TTxSettings::StaleRO() : TTxSettings::SerializableRW())
-                        .CommitTx()).ExtractValueSync();
+        auto read = [&] {
+            return kikimr.RunCall([&] {
+                return session.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             });
-            if (result.GetStatus() == EStatus::ABORTED && !retriedSchemaChange) {
-                // Initiating/finalizing the replacement invalidates cached query plans.
-                retriedSchemaChange = true;
-                continue;
-            }
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            actual = FormatResultSetYson(result.GetResultSet(0));
-            if (ReformatYson(actual) == expected || !index.Async) {
-                break;
-            }
-            runtime.SimulateSleep(TDuration::MilliSeconds(10));
-        } while (runtime.GetCurrentTime() < deadline);
-        CompareYson(expected, actual, query);
+        };
+        auto result = read();
+        if (result.GetStatus() == EStatus::ABORTED) {
+            // Initiating/finalizing the replacement invalidates cached query plans.
+            result = read();
+        }
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expectedRows, FormatResultSetYson(result.GetResultSet(0)), query);
     };
     auto checkIndex = [&](const TString& expectedRows, const TString& expectedNearest,
         const TString& expectedMoved = "[]") {
@@ -316,9 +308,6 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
             INSERT INTO `/Root/TestTable` (Key, Bucket, Text) VALUES (6u, 7u, "alpha three");
         )", EStatus::PRECONDITION_FAILED);
     }
-    if (index.Vector) {
-        execute("UPDATE `/Root/TestTable` SET Value = 'final-four' WHERE Key = 4u;");
-    }
 
     secondaryScan.Stop().Unblock();
     vectorScan.Stop().Unblock();
@@ -329,15 +318,15 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
     UNIT_ASSERT(!rebuild.HasValue());
     checkConflictingAlter();
 
-    // Non-Ready vector indexes deliberately skip DML. Check the replacement's original
-    // snapshot explicitly: filling-time inserts/deletes/covered updates are not replayed.
+    // The completed vector build has replayed writes committed while its scan was paused.
     if (index.Vector) {
         const auto& move = replacement.front()->Get()->Record.GetTransaction(0).GetMoveIndex();
-        checkVectorPostings(initial, move.GetSrcPath());
+        checkVectorPostings(R"([[1u;["final-one"]];[3u;["final-three"]];[4u;["four"]];[5u;["final-five"]]])",
+            move.GetSrcPath());
     }
-    // Offline unique builds reject writes while filling. Other non-vector types must retain
-    // the earlier writes through replacement without rewriting those rows.
-    auto replaceFinalRows = [&] {
+    if (writesBlocked) {
+        // The offline unique build is Ready, so it can now accept the deferred writes.
+        execute("DELETE FROM `/Root/TestTable` WHERE Key = 2u;");
         execute(R"(
             REPLACE INTO `/Root/TestTable` (Key, Bucket, Text, Value, Embedding, Payload) VALUES
                 (1u, 7u, "alpha one", "final-one", "\x01\x01\x02", JsonDocument('{"tag":"alpha"}')),
@@ -345,11 +334,7 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
                 (4u, 7u, "beta four", "final-four", "\x01\x08\x02", JsonDocument('{"tag":"beta"}')),
                 (5u, 7u, "alpha five", "final-five", "\x08\x01\x02", JsonDocument('{"tag":"alpha"}'));
         )");
-    };
-    if (writesBlocked) {
-        execute("DELETE FROM `/Root/TestTable` WHERE Key = 2u;");
-        replaceFinalRows();
-    } else if (!index.Vector) {
+    } else {
         execute("UPDATE `/Root/TestTable` SET Value = 'final-four' WHERE Key = 4u;");
     }
     const TString finalRows = R"([[1u;["final-one"]];[3u;["final-three"]];[4u;["final-four"]];[5u;["final-five"]]])";
@@ -389,17 +374,8 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
     checkSchemaInvalidation(spanningReplacement);
     checkTable(finalRows);
     checkIndex(finalMatches, R"([[1u;["final-one"]]])", moved);
-    checkVectorPostings(initial);
+    checkVectorPostings(finalRows);
     if (index.Vector) {
-        // The published snapshot still contains deleted row 2 and old covered values,
-        // and lacks inserted row 5. Refill only after checking these known limitations,
-        // so later assertions separately verify maintenance of the new Ready index.
-        execute(R"(INSERT INTO `/Root/TestTable` (Key, Bucket, Text, Value, Embedding, Payload)
-            VALUES (2u, 7u, "alpha two", "two", "\x01\x04\x02", JsonDocument('{"tag":"alpha"}'));)");
-        execute("DELETE FROM `/Root/TestTable`;");
-        replaceFinalRows();
-        checkTable(finalRows);
-        checkVectorPostings(finalRows);
         for (const auto& [target, expected] : {
                 std::pair{TString(R"(\x04\x01\x02)"), TString(R"([[3u;["final-three"]]])")},
                 std::pair{TString(R"(\x01\x08\x02)"), TString(R"([[4u;["final-four"]]])")},
@@ -439,7 +415,7 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
 }
 
 void TestRebuildEmpty(const TRebuildIndexCase& index, bool compact = false) {
-    TKikimrRunner kikimr(RebuildSettings(compact, true, true));
+    TKikimrRunner kikimr(RebuildSettings(compact, true, true).SetEnableRebuildGlobalSyncIndexes(true));
     auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
     auto ddl = [&](const TString& sql) {
         auto result = kikimr.RunCall([&] {
@@ -464,27 +440,11 @@ void TestRebuildEmpty(const TRebuildIndexCase& index, bool compact = false) {
     execute(R"(INSERT INTO `/Root/TestTable` (Key, Bucket, Text, Value, Payload) VALUES
         (1u, 7u, "alpha one", "first", JsonDocument('{"tag":"alpha"}')),
         (2u, 7u, "beta four", "second", JsonDocument('{"tag":"beta"}'));)");
-    // Async index reads may initially lag behind the first committed insert.
-    auto& runtime = *kikimr.GetTestServer().GetRuntime();
     for (const auto& [query, expected] : {
             std::pair{index.Read, TString(R"([[1u;["first"]]])")},
             std::pair{index.ReadMoved, TString(R"([[2u;["second"]]])")}}) {
-        TString actual;
-        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(30);
-        do {
-            auto result = kikimr.RunCall([&] {
-                return session.ExecuteQuery(query,
-                    TTxControl::BeginTx(index.Async ? TTxSettings::StaleRO() : TTxSettings::SerializableRW())
-                        .CommitTx()).ExtractValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            actual = FormatResultSetYson(result.GetResultSet(0));
-            if (ReformatYson(actual) == ReformatYson(expected) || !index.Async) {
-                break;
-            }
-            runtime.SimulateSleep(TDuration::MilliSeconds(10));
-        } while (runtime.GetCurrentTime() < deadline);
-        CompareYson(expected, actual, query);
+        auto result = execute(query);
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
     }
     if (index.Unique) {
         auto duplicate = kikimr.RunCall([&] {
@@ -502,7 +462,7 @@ public:
     using TTokenizer = TSettings::ETokenizer;
 
     TFulltextRebuildE2E(bool relevance, bool compact, bool streamWrite = true)
-        : Kikimr(RebuildSettings(compact, true, streamWrite))
+        : Kikimr(RebuildSettings(compact, true, streamWrite).SetEnableRebuildGlobalSyncIndexes(true))
         , Db(Kikimr.RunCall([&] { return Kikimr.GetQueryClient(); }))
         , Session(Kikimr.RunCall([&] { return Db.GetSession().GetValueSync().GetSession(); }))
         , Relevance(relevance)
@@ -792,6 +752,113 @@ void TestFulltextRebuildParametersWithWrites(bool relevance, bool compact, bool 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
+    Y_UNIT_TEST_QUAD(RebuildFeatureFlags, Sync, Vector) {
+        auto settings = RebuildSettings(false, true, true).SetEnableHnswIndex(true);
+        if (Sync) {
+            settings.SetEnableRebuildGlobalSyncIndexes(true);
+        }
+        if (Vector) {
+            settings.SetEnableRebuildIndex(true);
+        }
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto ddl = [&](const TString& query) {
+            return kikimr.RunCall([&] {
+                return db.ExecuteQuery(query, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+            });
+        };
+        auto testIndex = [&](const TString& name, const TString& definition, bool enabled, const TString& flag) {
+            const auto create = ddl(TStringBuilder() << "CREATE TABLE " << name
+                << " (Key Uint64 NOT NULL, Text String, Value String, Payload JsonDocument, Embedding String,"
+                << " PRIMARY KEY(Key), INDEX idx " << definition << ");");
+            UNIT_ASSERT_C(create.IsSuccess(), definition << ": " << create.GetIssues().ToString());
+            const auto rebuild = ddl(TStringBuilder() << "ALTER TABLE " << name << " REBUILD INDEX idx;");
+            if (flag.empty()) {
+                UNIT_ASSERT_C(!rebuild.IsSuccess(), definition);
+                UNIT_ASSERT_STRING_CONTAINS(rebuild.GetIssues().ToString(), "REBUILD INDEX is not supported for GLOBAL ASYNC");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(rebuild.GetStatus(), enabled ? EStatus::SUCCESS : EStatus::PRECONDITION_FAILED,
+                    definition << ": " << rebuild.GetIssues().ToString());
+                if (!enabled) {
+                    UNIT_ASSERT_STRING_CONTAINS(rebuild.GetIssues().ToString(), flag);
+                }
+            }
+        };
+        const TString syncFlag = "EnableRebuildGlobalSyncIndexes";
+        const TString vectorFlag = "EnableRebuildIndex";
+        testIndex("ByText", SecondaryIndex("SYNC").Definition, Sync, syncFlag);
+        testIndex("ByUniqueText", SecondaryIndex("UNIQUE").Definition, Sync, syncFlag);
+        testIndex("ByTokens", FulltextIndex(false).Definition, Sync, syncFlag);
+        testIndex("ByRelevance", FulltextIndex(true).Definition, Sync, syncFlag);
+        testIndex("ByJson", JsonIndex().Definition, Sync, syncFlag);
+        testIndex("ByVector", VectorIndex(false).Definition, Vector, vectorFlag);
+        testIndex("ByHnsw", "GLOBAL USING hnsw ON (Embedding) "
+            "WITH (distance=cosine, vector_type=float, vector_dimension=2)", Vector, vectorFlag);
+        testIndex("ByAsyncText", SecondaryIndex("ASYNC").Definition, false, {});
+    }
+
+    Y_UNIT_TEST_TWIN(RepairInconsistentIndexWithConcurrentWrites, Unique) {
+        TKikimrRunner kikimr(RebuildSettings(false, true, true).SetEnableRebuildGlobalSyncIndexes(true));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto execute = [&](const TString& sql) {
+            auto result = kikimr.RunCall([&] {
+                return db.ExecuteQuery(sql, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            return result;
+        };
+        execute("CREATE TABLE Items (Id Uint64 NOT NULL, Tag Uint64 NOT NULL, V Uint64 NOT NULL, PRIMARY KEY (Id));");
+        execute("UPSERT INTO Items (Id, Tag, V) VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400);");
+        // Damage only the original backfill. Key 1 goes missing, key 99 has no base row,
+        // and the correct index key for row 2 carries a stale covered value.
+        auto damage = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([](auto& ev) {
+            if (!ev->Get()->Record.GetWriteToTableShadow()) {
+                return;
+            }
+            for (auto& row : *ev->Get()->Record.MutableRows()) {
+                const TSerializedCellVec key(row.GetKeyColumns());
+                UNIT_ASSERT_VALUES_EQUAL(key.GetCells().size(), 2);
+                switch (key.GetCells()[1].AsValue<ui64>()) {
+                    case 1:
+                        row.SetKeyColumns(TSerializedCellVec::Serialize({TCell::Make<ui64>(990), TCell::Make<ui64>(99)}));
+                        break;
+                    case 2:
+                        row.SetValueColumns(TSerializedCellVec::Serialize({TCell::Make<ui64>(999)}));
+                        break;
+                }
+            }
+        });
+        execute(TStringBuilder() << "ALTER TABLE Items ADD INDEX idx GLOBAL " << (Unique ? "UNIQUE" : "SYNC")
+            << " ON (Tag) COVER (V);");
+        damage.Remove();
+
+        const TString readBase = "SELECT Id, Tag, V FROM Items VIEW PRIMARY KEY ORDER BY Id, Tag;";
+        const TString readImpl = "SELECT Id, Tag, V FROM `/Root/Items/idx/indexImplTable` ORDER BY Id, Tag;";
+        const auto read = [&](const TString& query) { return FormatResultSetYson(execute(query).GetResultSet(0)); };
+        CompareYson("[[1u;10u;100u];[2u;20u;200u];[3u;30u;300u];[4u;40u;400u]]", read(readBase));
+        CompareYson("[[2u;20u;999u];[3u;30u;300u];[4u;40u;400u];[99u;990u;100u]]", read(readImpl));
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
+        Y_DEFER { scan.Stop().Unblock(); };
+        auto rebuild = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery("ALTER TABLE Items REBUILD INDEX idx;", TTxControl::NoTx(),
+                NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        runtime.WaitFor("replacement scan", [&] { return !scan.empty() || rebuild.HasValue(); });
+        UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
+        execute("UPDATE Items SET Tag = 31, V = 301 WHERE Id = 3;");
+        execute("DELETE FROM Items WHERE Id = 4;");
+        execute("INSERT INTO Items (Id, Tag, V) VALUES (5, 50, 500);");
+        UNIT_ASSERT(!rebuild.HasValue());
+        scan.Stop().Unblock();
+        const auto rebuilt = runtime.WaitFuture(rebuild);
+        UNIT_ASSERT_C(rebuilt.IsSuccess(), rebuilt.GetIssues().ToString());
+        const auto expected = read(readBase);
+        CompareYson("[[1u;10u;100u];[2u;20u;200u];[3u;31u;301u];[5u;50u;500u]]", expected);
+        CompareYson(expected, read(readImpl));
+    }
+
     Y_UNIT_TEST_QUAD(FulltextDisablesInheritedFilters, Relevance, Compact) {
         TFulltextRebuildE2E test(Relevance, Compact);
         using TTokenizer = TFulltextRebuildE2E::TTokenizer;
@@ -886,15 +953,11 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         TestRebuildConcurrency(SecondaryIndex("SYNC"), false, true, StreamWrite);
     }
 
-    Y_UNIT_TEST_TWIN(AsyncConcurrentOperations, StreamWrite) {
-        TestRebuildConcurrency(SecondaryIndex("ASYNC"), false, true, StreamWrite);
-    }
-
     Y_UNIT_TEST_QUAD(UniqueConcurrentOperations, OnlineUnique, StreamWrite) {
         TestRebuildConcurrency(SecondaryIndex("UNIQUE"), false, OnlineUnique, StreamWrite);
     }
 
-    Y_UNIT_TEST_TWIN(VectorSnapshotAndReadyWrites, Prefixed) {
+    Y_UNIT_TEST_TWIN(VectorConcurrentOperations, Prefixed) {
         TestRebuildConcurrency(VectorIndex(Prefixed));
     }
 
@@ -908,10 +971,6 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
 
     Y_UNIT_TEST(EmptySyncFirstWrite) {
         TestRebuildEmpty(SecondaryIndex("SYNC"));
-    }
-
-    Y_UNIT_TEST(EmptyAsyncFirstWrite) {
-        TestRebuildEmpty(SecondaryIndex("ASYNC"));
     }
 
     Y_UNIT_TEST(EmptyUniqueFirstWrite) {

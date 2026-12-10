@@ -78,6 +78,10 @@ namespace NPage {
             return Array.size();
         }
 
+        NPageCollection::EPageAddressing GetPageAddressing() const noexcept override {
+            return NPageCollection::EPageAddressing::PageIndex;
+        }
+
         NPageCollection::TInfo Page(ui32 page) const noexcept override
         {
             return { Glob(page).Logo.BlobSize(), ui32(EPage::Opaque) };
@@ -116,6 +120,14 @@ namespace NPage {
         size_t BackingSize() const noexcept override
         {
             return Raw.size();
+        }
+
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TExtBlobs) + Raw.GetAllocationSize();
+        }
+
+        const TSharedData& GetMetadataBuffer() const noexcept override {
+            return Raw;
         }
 
     public:

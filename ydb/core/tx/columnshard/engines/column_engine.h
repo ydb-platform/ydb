@@ -98,8 +98,8 @@ public:
         : Request(request)
         , Processor(processor)
     {
-        AFL_VERIFY(Request);
-        AFL_VERIFY(Processor);
+        YDB_LOG_VERIFY(Request);
+        YDB_LOG_VERIFY(Processor);
     }
 };
 
@@ -140,7 +140,7 @@ public:
         }
 
         const NKikimrSchemeOp::TColumnTableSchema& GetSchemaVerified() const {
-            AFL_VERIFY(Schema);
+            YDB_LOG_VERIFY(Schema);
             return *Schema;
         }
 
@@ -149,7 +149,7 @@ public:
         }
 
         const NKikimrSchemeOp::TColumnTableSchemaDiff& GetDiffVerified() const {
-            AFL_VERIFY(Diff);
+            YDB_LOG_VERIFY(Diff);
             return *Diff;
         }
 
@@ -157,7 +157,7 @@ public:
             if (Schema) {
                 return Schema->GetVersion();
             }
-            AFL_VERIFY(Diff);
+            YDB_LOG_VERIFY(Diff);
             return Diff->GetVersion();
         }
     };
@@ -190,7 +190,8 @@ public:
 
     virtual bool HasDataInPathId(const TInternalPathId pathId) const = 0;
     virtual bool ErasePathId(const TInternalPathId pathId) = 0;
-    virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector) = 0;
+    virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector,
+        std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) = 0;
 
     // a new table: there is nothing on disk to load
     void RegisterTable(const TInternalPathId pathId) {
@@ -232,8 +233,8 @@ public:
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept = 0;
     virtual std::vector<std::shared_ptr<TTTLColumnEngineChanges>> StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager, const ui64 memoryUsageLimit) noexcept = 0;
-    virtual bool ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> changes, const TSnapshot& snapshot) noexcept = 0;
-    virtual bool ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> changes, const TSnapshot& snapshot) noexcept = 0;
+    virtual bool ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> changes, const TSnapshot& commitSnapshot,
+        const TSnapshot& lastPlannedSnapshot) noexcept = 0;
     virtual void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) = 0;
     virtual void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) = 0;
 

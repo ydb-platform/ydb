@@ -8,6 +8,7 @@
 #include <library/cpp/testing/mock_server/server.h>
 #include <yt/yql/providers/yt/gateway/native/yql_yt_native.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/providers/common/proto/static_gateways_config.pb.h>
 #include <yt/yql/providers/yt/provider/yql_yt_provider.h>

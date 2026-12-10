@@ -1249,41 +1249,75 @@ bool HasSuperLemmer(const Ydb::Table::FulltextIndexSettings& settings) {
     return false;
 }
 
-bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error) {
-    error = "";
+void ApplyRebuildAnalyzerOverrides(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& overrides, bool replace)
+{
+    if (replace) {
+        analyzers = overrides;
+        return;
+    }
+    analyzers.MergeFrom(overrides);
+    // Drop dependent options inherited from filters that were switched off. Explicit
+    // options still go through validation, including contradictory combinations.
+    if (!analyzers.use_filter_length()) {
+        if (!overrides.has_filter_length_min()) {
+            analyzers.clear_filter_length_min();
+        }
+        if (!overrides.has_filter_length_max()) {
+            analyzers.clear_filter_length_max();
+        }
+    }
+    if (!analyzers.use_filter_ngram() && !analyzers.use_filter_edge_ngram()) {
+        if (!overrides.has_filter_ngram_min_length()) {
+            analyzers.clear_filter_ngram_min_length();
+        }
+        if (!overrides.has_filter_ngram_max_length()) {
+            analyzers.clear_filter_ngram_max_length();
+        }
+    }
+    if (!analyzers.use_filter_snowball() && !analyzers.use_filter_superlemmer() && !overrides.has_language()) {
+        analyzers.clear_language();
+    }
+}
 
-    Ydb::Table::FulltextIndexSettings::Analyzers* analyzers = settings.columns().empty()
+bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error) {
+    auto* analyzers = settings.columns().empty()
         ? settings.add_columns()->mutable_analyzers()
         : settings.mutable_columns()->rbegin()->mutable_analyzers();
+    return FillSetting(*analyzers, nameLower, value, error);
+}
+
+bool FillSetting(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, const TString& nameLower, const TString& value, TString& error) {
+    error.clear();
 
     if (nameLower == "analyzer") {
-        return ApplyAnalyzer(value, *analyzers, error);
+        return ApplyAnalyzer(value, analyzers, error);
     } else if (nameLower == "tokenizer") {
-        analyzers->set_tokenizer(ParseTokenizer(value, error));
+        analyzers.set_tokenizer(ParseTokenizer(value, error));
     } else if (nameLower == "language") {
-        analyzers->set_language(value);
+        analyzers.set_language(value);
     } else if (nameLower == "use_filter_lowercase") {
-        analyzers->set_use_filter_lowercase(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_lowercase(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_stopwords") {
-        analyzers->set_use_filter_stopwords(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_stopwords(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_ngram") {
-        analyzers->set_use_filter_ngram(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_ngram(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_edge_ngram") {
-        analyzers->set_use_filter_edge_ngram(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_edge_ngram(ParseBool(nameLower, value, error));
     } else if (nameLower == "filter_ngram_min_length") {
-        analyzers->set_filter_ngram_min_length(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_ngram_min_length(ParseInt32(nameLower, value, error));
     } else if (nameLower == "filter_ngram_max_length") {
-        analyzers->set_filter_ngram_max_length(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_ngram_max_length(ParseInt32(nameLower, value, error));
     } else if (nameLower == "use_filter_length") {
-        analyzers->set_use_filter_length(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_length(ParseBool(nameLower, value, error));
     } else if (nameLower == "filter_length_min") {
-        analyzers->set_filter_length_min(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_length_min(ParseInt32(nameLower, value, error));
     } else if (nameLower == "filter_length_max") {
-        analyzers->set_filter_length_max(ParseInt32(nameLower, value, error));
+        analyzers.set_filter_length_max(ParseInt32(nameLower, value, error));
     } else if (nameLower == "use_filter_snowball") {
-        analyzers->set_use_filter_snowball(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_snowball(ParseBool(nameLower, value, error));
     } else if (nameLower == "use_filter_superlemmer") {
-        analyzers->set_use_filter_superlemmer(ParseBool(nameLower, value, error));
+        analyzers.set_use_filter_superlemmer(ParseBool(nameLower, value, error));
     } else {
         error = TStringBuilder() << "Unknown index setting: " << nameLower;
         return false;
@@ -1458,6 +1492,7 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Sign = sign;
     OneLeft = false;
     Started = false;
+    NextItem = {};
 }
 
 void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {
@@ -1500,7 +1535,8 @@ void TMultiDeltaReader::SetMaxId(ui64 maxId) {
 void TMultiDeltaReader::Start() {
     Y_ENSURE(!Started);
     Started = true;
-    if (Readers.size() == 1) {
+    if (Readers.size() == 1 && Readers[0].Added) {
+        // Single deleted segment should never happen, don't use OneLeft with it
         OneLeft = true;
     } else {
         for (size_t i = 0; i < Readers.size(); i++) {
@@ -1536,17 +1572,13 @@ void TMultiDeltaReader::Consume(ui32 rdrId, TReaderRef& rdr) {
     }
 }
 
-bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
+bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     Y_ENSURE(Started);
     if (OneLeft) {
-        if (!Readers[0].Added) {
-            // Single deleted segment = should not happen, but empty
-            ui64 unusedDoc = 0;
-            ui32 unusedFreq = 1;
-            while (Readers[0].Reader->Read(unusedDoc, unusedFreq)) {
-            }
-        }
-        return Readers[0].Reader->Read(docId, freq);
+        ui32 ufreq = 0;
+        bool ok = Readers[0].Reader->Read(docId, ufreq);
+        freq = ufreq;
+        return ok;
     }
     TItem cur = NextItem;
     while (Items.size() > 0) {
@@ -1555,12 +1587,11 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
             // Add frequencies
             cur.Freq += NextItem.Freq;
         } else {
-            if (cur.Freq > 0) {
-                // Finished, item has positive frequency (not canceled by updates)
+            if (cur.Freq != 0) {
+                // Finished, item has non-zero frequency (not self-canceled by updates)
                 // Leave NextItem as is
                 docId = cur.DocId;
-                Y_ENSURE(cur.Freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
-                freq = static_cast<ui32>(cur.Freq);
+                freq = cur.Freq;
                 return true;
             } else {
                 // Scan the next item
@@ -1569,12 +1600,24 @@ bool TMultiDeltaReader::Read(ui64& docId, ui32& freq) {
         }
     }
     NextItem = {};
-    if (cur.Freq > 0) {
-        // Finished, item has positive frequency (not canceled by updates)
+    if (cur.Freq != 0) {
+        // Finished, item has non-zero frequency (not self-canceled by updates)
         docId = cur.DocId;
-        Y_ENSURE(cur.Freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
-        freq = static_cast<ui32>(cur.Freq);
+        freq = cur.Freq;
         return true;
+    }
+    return false;
+}
+
+bool TMultiDeltaReader::ReadPositive(ui64& docId, ui32& ufreq) {
+    bool ok;
+    i64 freq = 0;
+    while (ok = Read(docId, freq)) {
+        if (freq > 0) {
+            Y_ENSURE(freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
+            ufreq = (ui32)freq;
+            return true;
+        }
     }
     return false;
 }

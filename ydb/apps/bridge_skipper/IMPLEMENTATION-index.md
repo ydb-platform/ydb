@@ -121,9 +121,9 @@ callbacks never access an actor object.
    Launch authorization expires at the earliest send-time-plus-TTL of the
    admitted view, health and connectivity observations. The actor checks this
    bound after persistence; the SDK adapter checks it again after token reload,
-   immediately before entering the SDK. Local expiry keeps the pending overlay
+   immediately before entering the SDK. Expiry of pile evidence keeps the pending overlay
    and publishes `EVIDENCE_EXPIRED` without an invocation, completion, occupied
-   update slot or `mutation_sent` log. Fresh evidence may authorize it again.
+   update slot or `mutation_sent` log. A database-only expiry before the first Manual handoff clears the newly prepared record. Fresh evidence may authorize another attempt.
 5. **Classification.** `ClassifySelfCheck` pins exact message texts and
    distinguishes BSC from fallback mode. In fallback mode a RED STORAGE_GROUP part
    is fallback RED only with complete, unambiguous VDISK reasons, at least one
@@ -142,17 +142,18 @@ callbacks never access an actor object.
    NOT_SYNCHRONIZED piles that a valid report shows in config quorum, or that
    a fresh BSC-mode reply attributes a part to; when neither exists, a
    NOT_SYNCHRONIZED pile is participating and Unknown. In order: Failed when
-   every BSC reply has a RED part for the pile; Lost when at least
-   one outside report exists, every outside report shows the pile in config
-   quorum without node quorum, and no inside report shows its node quorum;
-   fallback Failed only for the BSC-host pile (PROMOTED, else PRIMARY), with no
-   fresh BSC reply anywhere and every current outside fallback reply reporting
-   a decisive RED static part without truncation. Own node quorum vetoes this
-   generic rule. It does not veto a separate storage proof when every outside
-   reply names a RED static group whose complete unique reason graph consists
-   only of RED VDisks caused by same-node, same-pile PDisk `DeviceIoError`.
-   Mixed transport/replication reasons, missing IDs and ambiguous IDs do not
-   establish this proof;
+   every BSC reply has a RED part for the pile; with no fresh BSC reply anywhere,
+   a known participating pile can also be Failed when every current outside
+   fallback reply reports a decisive RED static part with complete VDisk reasons
+   and no truncation. Own node quorum vetoes this generic rule. Only the BSC-host
+   pile (PROMOTED, else PRIMARY) can override that veto with a separate storage
+   proof: every outside reply names a RED static group whose complete unique
+   reason graph consists only of RED VDisks caused by same-node, same-pile PDisk
+   `DeviceIoError`. Mixed transport/replication reasons, missing IDs and ambiguous
+   IDs do not establish this proof;
+   Lost when at least one settled outside report exists, every settled outside
+   report shows the pile in config quorum without node quorum, and no inside
+   report shows its node quorum;
    Replicating when every BSC reply has a RED or replication-only part and one
    is replication-only; Healthy after the warm-up; otherwise Unknown, which an
    incomplete part also gives. SUSPENDED gets only the Lost rule;
@@ -282,9 +283,13 @@ Fresh state starts Observe; persisted schema 3 stores mode and pending
 there is no migration. External clear-pending atomically stores Observe and
 preserves high-water.
 
-Commands execute in one controller turn. A review binds boot ID, mode revision,
+The actor serializes commands. Manual failover, switchover and take-offline
+resume after a storage recheck and validate the reviewed plan again before
+dispatch. A review binds boot ID, mode revision,
 action, target, exact generation/vector/endpoint and a 120-second single-use
 plan ID; execute freshly evaluates, consumes, persists pending and hands off.
+A concurrent execute refused during a storage recheck consumes neither its plan
+nor a receipt.
 The controller retains 256 plans and 1024 process-local receipts. Receipt
 eviction cannot revive a consumed token. Manual authorizes one handoff only;
 Auto owns guarded failover retries and never lifecycle. Rejected failover
@@ -294,7 +299,7 @@ failover supersets, preventing a later rejection from erasing potentially live
 work. Old replies only update their own diagnostic attempt.
 
 Diagnostic stores stay outside the per-tick snapshot: 1000 history rows, 5000
-log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts.
+log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts. Identical database impact reports share storage within a 32 MiB budget. Each operation retains its summary when the details do not fit.
 Cursors report restart/eviction gaps; capacity never blocks commands. JSON and
 server-rendered HTML share one presentation projection; last observed roles and
 unresolved incidents survive evidence expiry. No request overlay becomes an

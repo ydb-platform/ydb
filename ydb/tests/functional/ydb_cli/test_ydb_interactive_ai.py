@@ -11,10 +11,12 @@ import re
 import sys
 import threading
 import time
+import pytest
 import yaml
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +162,10 @@ class MockAIServer:
 class BaseAiInteractiveTest(BaseInteractiveTest):
     FTXUI_SETTLE = 0.3
     mock_server = None
+
+    @pytest.fixture(autouse=True)
+    def _isolate_ai_history(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("YDB_STATE_DIR", str(tmp_path))
 
     @classmethod
     def setup_class(cls):
@@ -1401,14 +1407,14 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         finally:
             self.close_interactive(child)
 
-    def test_setup_custom_shows_custom_endpoint_option(self):
-        """The endpoint selection menu includes a "Setup custom endpoint"
-        fallback option."""
+    def test_setup_and_use_custom_endpoint(self, monkeypatch):
+        monkeypatch.delenv("YDB_CLI_AI_TOKEN", raising=False)
+        endpoint = f"http://127.0.0.1:{self.mock_server.port}/custom/v1"
+        self.mock_server.set_openai_response("custom endpoint response")
         child = self.spawn_ai_interactive("openai")
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
-
             self._send_query(child, "/model")
             child.expect("Setup custom model", timeout=10)
             for _ in range(2):
@@ -1416,13 +1422,46 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
             self._send_enter(child)
 
             child.expect("Setup custom endpoint", timeout=10)
-            self._send_escape(child)
+            for _ in range(2):
+                self._send_down(child)
+            self._send_enter(child)
+            child.expect("Please enter API endpoint", timeout=10)
+            self._send_enter(child)
+            child.expect("Endpoint can not be empty", timeout=5)
+            child.send(endpoint)
+            self._send_enter(child)
+            child.expect("Pick desired API type", timeout=10)
+            self._send_enter(child)  # OpenAI
+            child.expect("Setup custom token", timeout=10)
+            self._send_down(child)
+            self._send_enter(child)
+            child.expect("Please enter API token", timeout=10)
+            child.send("local-test-token")
+            self._send_enter(child)
+            child.expect("Please choose model name", timeout=10)
+            child.expect("sample-model", timeout=5)
+            self._send_enter(child)
+            child.expect("Please enter profile name", timeout=10)
+            self._send_enter(child)  # use the model name
+            child.expect("profile is changed|Switching AI profile", timeout=15)
             self._wait_for_ai_prompt(child)
 
+            self._send_query(child, "hello custom model")
+            child.expect_exact("custom endpoint response", timeout=15)
+            self._wait_for_ai_prompt(child)
+            request = self.mock_server.last_request
+            assert request["path"] == "/custom/v1/chat/completions"
+            assert request["body"]["model"] == "sample-model"
+            assert request["headers"]["Authorization"] == "Bearer local-test-token"
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
+
+        cfg = self._read_profile_yaml()
+        profile = cfg["ai_profiles"][cfg["current_profile"]]
+        assert profile["endpoint"] == endpoint
+        assert profile["name"] == profile["model"] == "sample-model"
 
     def test_setup_from_endpoint_preset_creates_profile(self):
         """Selecting a preset endpoint in the custom-model flow auto-fills
@@ -1967,6 +2006,20 @@ class _ToolTestBase(BaseAiInteractiveTest):
 
     API_TYPE = None  # Override in subclasses
 
+    @classmethod
+    def get_cluster_configurator(cls) -> KikimrConfigGenerator:
+        return KikimrConfigGenerator(extra_feature_flags=["enable_relative_paths"])
+
+    @classmethod
+    def setup_class(cls) -> None:
+        super().setup_class()
+        cls.driver.stop()
+        cls.root_dir = "/Root/relative_cli_tests"
+        cls.cluster.create_database(cls.root_dir, storage_pool_units_count={"hdd": 1})
+        cls.cluster.register_and_start_slots(cls.root_dir, count=1)
+        cls.cluster.wait_tenant_up(cls.root_dir)
+        cls.driver = cls._start_driver(cls.root_dir)
+
     # -- handler factories ---------------------------------------------------
 
     def _make_tool_handler(self, tool_name, tool_args, final_text):
@@ -2093,11 +2146,20 @@ class _ToolTestBase(BaseAiInteractiveTest):
         finally:
             self.close_interactive(child)
 
-    def test_list_directory_tool(self):
+    @pytest.mark.parametrize("relative_database", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_list_directory_tool(self, relative_database: bool, nested: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         """list_directory tool: lists database root directory, returns JSON
         with the test table, and sends correct parameters to the API."""
+        directory = self.tmp_path.name + "_dir" if nested else ""
+        table = self.tmp_path.name + "_nested" if nested else self.tmp_path.name
+        if nested:
+            self.driver.scheme_client.make_directory(self.root_dir + "/" + directory)
+            self.create_table(self.root_dir + "/" + directory + "/" + table)
+        if relative_database:
+            monkeypatch.setattr(type(self), "root_dir", self.root_dir.rsplit("/", 1)[1])
         handler, call_count = self._make_tool_handler(
-            "list_directory", {"directory": ""}, "Directory listed successfully."
+            "list_directory", {"directory": directory}, "Directory listed successfully."
         )
         self._set_handler(handler)
         child = self._spawn()
@@ -2109,15 +2171,15 @@ class _ToolTestBase(BaseAiInteractiveTest):
             self._wait_for_ai_prompt(child)
 
             assert call_count[0] >= 2, "Tool round-trip requires at least 2 API calls"
-            self._validate_tool_call_in_first_request("list_directory", {"directory": ""})
+            self._validate_tool_call_in_first_request("list_directory", {"directory": directory})
 
             tool_result = self._get_tool_result_content()
             parsed = json.loads(tool_result)
             assert isinstance(parsed, list), "list_directory must return a JSON array"
             names = [entry["name"] for entry in parsed]
-            assert self.tmp_path.name in names, (
+            assert table in names, (
                 "Expected test table '{}' in directory listing, got: {}".format(
-                    self.tmp_path.name, names
+                    table, names
                 )
             )
 

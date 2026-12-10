@@ -1,5 +1,6 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
@@ -485,6 +486,27 @@ std::vector<TChangefeedDescription> DescribeChangefeeds(TSession& session, const
     auto describeResult = session.DescribeTable(tablePath).ExtractValueSync();
     UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
     return describeResult.GetTableDescription().GetChangefeedDescriptions();
+}
+
+// CMS reports RUNNING before the tenant node's KQP compile service is registered. SchemeShard
+// compiles an imported external data source by a local send to that service.
+void WaitForCompileServices(NActors::TTestActorRuntime& runtime, const TVector<ui32>& nodeIndexes) {
+    const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
+    while (TInstant::Now() < deadline) {
+        bool ready = !nodeIndexes.empty();
+        for (ui32 nodeIdx : nodeIndexes) {
+            const auto serviceId = NKikimr::NKqp::MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx));
+            if (!runtime.GetLocalServiceId(serviceId, nodeIdx)) {
+                ready = false;
+                break;
+            }
+        }
+        if (ready) {
+            return;
+        }
+        Sleep(TDuration::MilliSeconds(100));
+    }
+    UNIT_FAIL("KQP compile service was not registered");
 }
 
 // note: the storage pool kind must be preconfigured in the server
@@ -2416,6 +2438,37 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         };
     }
 
+    Y_UNIT_TEST(DumpTableWithDotComponents) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, R"(
+            CREATE TABLE `/Root/orders` (Key Uint32, Value Utf8, PRIMARY KEY (Key));
+        )");
+        ExecuteDataModificationQuery(session, R"(
+            UPSERT INTO `/Root/orders` (Key, Value) VALUES (1u, "one"), (2u, "two");
+        )");
+
+        NDump::TClient client(driver);
+        const auto settings = NDump::TDumpSettings().Database("/Root").AvoidCopy(true).Ordered(true);
+        TTempDir expected;
+        const auto result = client.Dump("orders", expected.Path(), settings);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const TString source : {"orders/.", "./orders", "orders/./", "orders//.", "/Root/orders/."}) {
+            TTempDir actual;
+            const auto dump = client.Dump(source, actual.Path(), settings);
+            UNIT_ASSERT_C(dump.IsSuccess(), source << ": " << dump.GetIssues().ToString());
+            for (const TString file : {"scheme.pb", "data_00.csv"}) {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    TFileInput(TFsPath(actual.Path()) / "orders" / file).ReadAll(),
+                    TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
+            }
+        }
+    }
+
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
         TKikimrWithGrpcAndRootSchema server;
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
@@ -2759,8 +2812,10 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
     // TO DO: test index impl table split boundaries restoration from a backup
 
-    Y_UNIT_TEST(RestoreViewQueryText) {
-        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server;
+    Y_UNIT_TEST_TWIN(RestoreViewQueryText, RelativePaths) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(RelativePaths);
+        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server(config);
         // note: tenant is needed to work around the issue of "/Root" having a dir scheme entry type when described on restore
         CreateDatabase(*server.Tenants_, "/Root/tenant", "ssd");
         auto driver = TDriver(TDriverConfig()
@@ -2783,6 +2838,32 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateBackupLambda(driver, pathToBackup, "/Root/tenant", "/Root/tenant"),
             CreateRestoreLambda(driver, pathToBackup, "/Root/tenant")
         );
+
+        auto relativeConfig = driver.GetConfig();
+        relativeConfig.SetDatabase(RelativePaths ? "tenant" : "/Root/tenant");
+        auto relativeDriver = TDriver(relativeConfig);
+        CreateRestoreLambda(relativeDriver, pathToBackup, "restoration/point")();
+        CompareResults(
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/view`;"),
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/restoration/point/view`;")
+        );
+        CreateRestoreLambda(relativeDriver, pathToBackup, "/Root/tenant")();
+
+        NDump::TClient backupClient(relativeDriver);
+        UNIT_ASSERT_VALUES_EQUAL(backupClient.Restore(pathToBackup, "").GetStatus(), EStatus::BAD_REQUEST);
+
+        for (const TString database : {"/Root/tenant", "tenant"}) {
+            TTempDir rootBackup;
+            NBackup::BackupFolder(driver, database, "/", rootBackup.Path(), {}, true, false);
+            UNIT_ASSERT((TFsPath(rootBackup.Path()) / "view" / NDump::NFiles::CreateView().FileName).Exists());
+            for (const TString path : {"/", "/Root"}) {
+                const auto rejectedBackup = TFsPath(rootBackup.Path()) / "outside";
+                const auto result = backupClient.Dump(path, rejectedBackup,
+                    NDump::TDumpSettings().Database(database).SchemaOnly(true).SavePartialResult(true));
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::INTERNAL_ERROR);
+                UNIT_ASSERT(!rejectedBackup.Exists());
+            }
+        }
     }
 
     Y_UNIT_TEST(RestoreViewWithNamedExpressions) {
@@ -2875,8 +2956,8 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         TTempDir tempDir;
         const auto& pathToBackup = tempDir.Path();
 
-        const TString view = JoinFsPaths(alice, "view");
-        const TString table = JoinFsPaths(alice, "a", "b", "c", "table");
+        const TString view = JoinFsPaths(alice, "src", "view");
+        const TString table = JoinFsPaths(alice, "src", "a", "b", "c", "table");
         const TString restoredView = JoinFsPaths(bob, "view");
 
         TestViewReferenceTableIsPreserved(
@@ -2885,7 +2966,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             restoredView.c_str(),
             aliceSession,
             bobSession,
-            CreateBackupLambda(aliceDriver, pathToBackup, alice, alice),
+            CreateBackupLambda(aliceDriver, pathToBackup, "src", ""),
             CreateRestoreLambda(bobDriver, pathToBackup, bob),
             false
         );
@@ -3040,6 +3121,47 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateRestoreLambda(driver, pathToBackup, "/Root", restoreSettings),
             isOlap
         );
+    }
+
+    Y_UNIT_TEST_TWIN(TablePermissionsBackupRestore, InterruptInheritance) {
+        TKikimrWithGrpcAndRootSchema server;
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = CreateSession(queryClient);
+        TSchemeClient schemeClient(driver);
+        TTempDir tempDir;
+        const auto& pathToBackup = tempDir.Path();
+
+        constexpr const char* table = "/Root/table";
+        ExecuteQuery(session, R"(
+            CREATE TABLE `/Root/table` (
+                Key Uint32,
+                PRIMARY KEY (Key)
+            );
+        )", true);
+
+        const auto modifyResult = schemeClient.ModifyPermissions(
+            table,
+            TModifyPermissionsSettings().AddInterruptInheritance(InterruptInheritance)
+        ).ExtractValueSync();
+        UNIT_ASSERT_C(modifyResult.IsSuccess(), modifyResult.GetIssues().ToString());
+
+        CreateBackupLambda(driver, pathToBackup)();
+
+        Ydb::Scheme::ModifyPermissionsRequest permissions;
+        const auto permissionsContent = TFileInput(
+            pathToBackup.Child("table").Child(NDump::NFiles::Permissions().FileName).GetPath()
+        ).ReadAll();
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(permissionsContent, &permissions));
+        UNIT_ASSERT(permissions.has_interrupt_inheritance());
+        UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), InterruptInheritance);
+
+        ExecuteQuery(session, "DROP TABLE `/Root/table`;", true);
+        CreateRestoreLambda(driver, pathToBackup)();
+
+        const auto describeResult = schemeClient.DescribePath(table).ExtractValueSync();
+        UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(describeResult.GetEntry().InterruptInheritance, InterruptInheritance);
     }
 
     void TestTableWithIndexBackupRestore(NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool prefix = false) {
@@ -3845,6 +3967,100 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    Y_UNIT_TEST(ColumnTableDumpUsesOlapSortedRead) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        constexpr const char* table = "/Root/olap_sorted";
+
+        const auto missing = session.ExecuteQuery(
+            "PRAGMA kikimr.OptEnableOlapSortedReadMissing = \"true\"; SELECT 1;",
+            NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SerializableRW()).CommitTx()
+        ).ExtractValueSync();
+        UNIT_ASSERT_C(!missing.IsSuccess(), missing.GetIssues().ToString());
+        auto missingIssues = missing.GetIssues().ToOneLineString();
+        SubstGlobal(missingIssues, "OptEnableOlapSortedReadMissing", "OptEnableOlapSortedRead");
+        UNIT_ASSERT_C(NBackup::IsUnknownOlapSortedReadPragma(TStringBuf(missingIssues.data(), missingIssues.size())), missingIssues);
+
+        ExecuteQuery(session, Sprintf(R"(
+                CREATE TABLE `%s` (
+                    k Uint64 NOT NULL,
+                    subkey Uint64 NOT NULL,
+                    value Int32 NOT NULL,
+                    PRIMARY KEY (k, subkey)
+                )
+                PARTITION BY HASH(k)
+                WITH (
+                    STORE = COLUMN,
+                    AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4
+                );
+            )", table
+        ), true);
+        for (ui32 portion = 0; portion < 2; ++portion) {
+            TStringBuilder query;
+            query << "UPSERT INTO `" << table << "` (k, subkey, value) VALUES ";
+            bool first = true;
+            for (ui32 k = portion; k < 8; k += 2) {
+                for (ui32 subkey : {1u, 0u}) {
+                    query << (std::exchange(first, false) ? "" : ", ")
+                        << "(" << k << "u, " << subkey << "u, " << (100 - k - subkey) << ")";
+                }
+            }
+            query << ";";
+            ExecuteQuery(session, query);
+        }
+
+        const TString fullScan = TString(NBackup::OlapSortedReadPragmaSql) + Sprintf(
+            "SELECT `k`, `subkey`, `value` FROM `%s` ORDER BY `k`, `subkey`;", table);
+        const TString resume = TString(NBackup::OlapSortedReadPragmaSql) + Sprintf(R"(
+                DECLARE $pk AS Tuple<Uint64, Uint64>;
+                SELECT `k`, `subkey`, `value` FROM `%s`
+                WHERE (`k`, `subkey`) > $pk
+                ORDER BY `k`, `subkey`;
+            )", table);
+        const auto pk = TValueBuilder().BeginTuple().AddElement().Uint64(0).AddElement().Uint64(0).EndTuple().Build();
+        TParamsBuilder params;
+        params.AddParam("$pk", pk);
+
+        auto astOf = [&](const TString& query, const TParams& queryParams) {
+            const auto result = session.ExecuteQuery(
+                query,
+                NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SerializableRW()).CommitTx(),
+                queryParams,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)
+            ).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst(), query);
+            return TString(*result.GetStats()->GetAst());
+        };
+        const auto fullAst = astOf(fullScan, TParamsBuilder().Build());
+        const auto resumeAst = astOf(resume, params.Build());
+        UNIT_ASSERT_C(fullAst.Contains("RequireSortedRead"), fullAst);
+        UNIT_ASSERT_C(fullAst.Contains("DqCnMerge"), fullAst);
+        UNIT_ASSERT_C(resumeAst.Contains("RequireSortedRead"), resumeAst);
+        UNIT_ASSERT_C(resumeAst.Contains("DqCnMerge"), resumeAst);
+
+        const TString withoutPragma = Sprintf(
+            "SELECT `k`, `subkey`, `value` FROM `%s` ORDER BY `k`, `subkey`;", table);
+        const auto unsortedAst = astOf(withoutPragma, TParamsBuilder().Build());
+        UNIT_ASSERT_C(!unsortedAst.Contains("RequireSortedRead"), unsortedAst);
+
+        const auto originalContent = GetTableContent(session, table, "k, subkey");
+        TTempDir tempDir;
+        NDump::TClient backupClient(driver);
+        const auto dumpResult = backupClient.Dump("/Root", tempDir.Path(),
+            NDump::TDumpSettings().AvoidCopy(true).Database("/Root"));
+        UNIT_ASSERT_C(dumpResult.IsSuccess(), dumpResult.GetIssues().ToString());
+
+        ExecuteQuery(session, Sprintf("DROP TABLE `%s`;", table), true);
+        const auto restoreResult = backupClient.Restore(tempDir.Path(), "/Root");
+        UNIT_ASSERT_C(restoreResult.IsSuccess(), restoreResult.GetIssues().ToString());
+        CompareResults(GetTableContent(session, table, "k, subkey"), originalContent);
+    }
+
     Y_UNIT_TEST(OlapColumnTableContentPreservedThroughFsBackupRestore) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
@@ -4557,7 +4773,6 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             }
             runtime.GetAppData().DataShardExportFactory = &DataShardExportFactory;
             runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
-            runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
         }
 
         TKikimrWithGrpcAndRootSchema& GetServer() {
@@ -5228,6 +5443,13 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             restoredConfig.MutableFeatureFlags()->SetEnableColumnTableImportDependencyRetry(true);
             TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> restoredServer(restoredConfig);
             CreateDatabase(*restoredServer.Tenants_, "/Root/restored", "ssd");
+            TVector<ui32> databaseNodes;
+            for (ui32 nodeIdx = 0; nodeIdx < restoredServer.GetServer().StaticNodes(); ++nodeIdx) {
+                databaseNodes.push_back(nodeIdx);
+            }
+            const auto& tenantNodes = restoredServer.Tenants_->List("/Root/restored");
+            databaseNodes.insert(databaseNodes.end(), tenantNodes.begin(), tenantNodes.end());
+            WaitForCompileServices(*restoredServer.GetRuntime(), databaseNodes);
             auto restoredDriver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", restoredServer.GetPort()))
                 .SetDatabase("/Root/restored").SetAuthToken("root@builtin").SetDiscoveryMode(EDiscoveryMode::Off));
             NQuery::TQueryClient restoredQueryClient(restoredDriver);

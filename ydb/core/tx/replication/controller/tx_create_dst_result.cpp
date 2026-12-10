@@ -66,7 +66,16 @@ public:
         if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
-            if (Replication->GetDesiredState() == TReplication::EState::Done) {
+            if (auto* object = target->GetKind() == TReplication::ETargetKind::Table ? Self->FindSchemaObject(*Replication, *target) : nullptr;
+                object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
+            {
+                NIceDb::TNiceDb db(txc.DB);
+                PersistSchemaObject(db, rid, *object);
+            }
+            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+                // Topics always go through ALTER after creation.
+                target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Ev->Get()->WaitingImport) {
                 if (Replication->GetDesiredState() == TReplication::EState::Paused) {
@@ -82,9 +91,16 @@ public:
                 target->SetDstState(Replication->GetDesiredState() == TReplication::EState::Paused
                     ? TReplication::EDstState::Paused
                     : TReplication::EDstState::Ready);
-                if (wasAltering && Replication->CheckAlterDone()) {
+                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+                if (wasAltering && !deferred && Replication->CheckAlterDone()) {
                     Replication->SetState(Replication->GetDesiredState());
                 }
+            }
+
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
             }
 
             YDB_LOG_NOTICE_CTX(ctx, "Target dst created",
@@ -96,6 +112,35 @@ public:
             target->SetIssue(TStringBuilder() << "Create dst error"
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
+
+            if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
+                // A failed join stays with its row; the next round tries again.
+                NIceDb::TNiceDb db(txc.DB);
+                if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
+                    // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
+                    target->SetDstPathId(own);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update(
+                        NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(own.OwnerId),
+                        NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(own.LocalPathId));
+                }
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                    NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
+                YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
+                    {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
+                // This target may have been the last one a PAUSE or resume waited for.
+                const auto desired = Replication->GetDesiredState();
+                if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
+                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                    db.Table<Schema::Replications>().Key(rid).Update(
+                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                }
+                return true;
+            }
 
             Self->SetReplicationError(*Replication, *target);
 
@@ -117,6 +162,7 @@ public:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
 
         return true;
     }

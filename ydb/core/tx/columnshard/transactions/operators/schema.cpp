@@ -3,7 +3,6 @@
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/subscriber/abstract/subscriber/subscriber.h>
 #include <ydb/core/tx/columnshard/subscriber/events/tables_erased/event.h>
-#include <ydb/core/tx/columnshard/subscriber/events/tx_completed/event.h>
 #include <ydb/core/tx/columnshard/transactions/transactions/tx_finish_async.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -29,7 +28,7 @@ protected:
                   {"event", "on_subscriber_event"},
                   {"txId", TxId},
                   {"ev", ev->DebugString()});
-        AFL_VERIFY(!IsFinished());
+        YDB_LOG_VERIFY(!IsFinished());
         DoOnEvent(ev);
         if (IsFinished()) {
             shard.Execute(new TTxFinishAsyncTransaction(shard, TxId));
@@ -56,7 +55,7 @@ public:
     }
 
     virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
-        AFL_VERIFY(ev->GetType() == NSubscriber::EEventType::TablesErased);
+        YDB_LOG_VERIFY(ev->GetType() == NSubscriber::EEventType::TablesErased);
         auto* evErased = static_cast<const NSubscriber::TEventTablesErased*>(ev.get());
         for (auto&& i : evErased->GetPathIds()) {
             WaitTables.erase(i);
@@ -70,41 +69,9 @@ public:
     }
 };
 
-class TWaitTxs: public TWaitOnProposeTxSubscriberBase {
-    THashSet<ui64> TxIdsToWait;
-
-public:
-    TWaitTxs(const ui64 txId, const THashSet<ui64>&& txIdsToWait)
-        : TWaitOnProposeTxSubscriberBase(txId)
-        , TxIdsToWait(std::move(txIdsToWait))
-    {
-    }
-
-    std::set<NSubscriber::EEventType> GetEventTypes() const override {
-        return { NSubscriber::EEventType::TxCompleted };
-    }
-
-    bool IsFinished() const override {
-        return TxIdsToWait.empty();
-    }
-
-    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
-        AFL_VERIFY(ev->GetType() == NSubscriber::EEventType::TxCompleted);
-        const auto* evCompleted = static_cast<const NSubscriber::TEventTxCompleted*>(ev.get());
-        // Subscribers receive every TxCompleted on the shard. Wait set is a snapshot from propose
-        // time (GetTxs), so later/unrelated completions must be ignored — otherwise VERIFY fails
-        if (!TxIdsToWait.erase(evCompleted->GetTxId())) {
-            return;
-        }
-        YDB_LOG_DEBUG("",
-            {"completed", evCompleted->GetTxId()},
-            {"remained", JoinSeq(",", TxIdsToWait)});
-    }
-};
-
 TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecute(
     TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) {
-    AFL_VERIFY(!WaitOnPropose);
+    YDB_LOG_VERIFY(!WaitOnPropose);
     auto seqNo = SeqNoFromProto(SchemaTxBody.GetSeqNo());
     auto lastSeqNo = owner.LastSchemaSeqNo;
 
@@ -199,11 +166,7 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
                     return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Cannot move a table that has tiering configured");
                 }
             }
-            auto txIdsToWait = owner.GetProgressTxController().GetTxs();   //TODO #8650 Get transaction for moving pathId only
-            if (!txIdsToWait.empty()) {
-                AFL_VERIFY(!txIdsToWait.contains(GetTxId()))("tx_id", GetTxId())("tx_ids", JoinSeq(",", txIdsToWait));
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
+            owner.GetOperationsManager().BreakUnplannedLocksForTable(owner, srcSchemeShardLocalPathId);
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
             break;
         }
@@ -220,11 +183,8 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
             if (owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
                 return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Copy to existing table");
             }
-            // CopyTable is a read-only metadata operation that creates a new path pointing to the
-            // same data. Unlike MoveTable, it does not modify the source path mapping, so it does
-            // not conflict with existing transactions and should not wait for them. Waiting for all
-            // txs via GetTxs() caused hangs when other long-running transactions existed on the shard
-            // (e.g., during export when backup txs are pending on the same shards).
+            // CopyTable creates a new path pointing to the same data without changing
+            // the source mapping, so existing transactions can continue using it.
             owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
             break;
         }
@@ -312,7 +272,7 @@ NKikimr::TConclusionStatus TSchemaTransactionOperator::ValidateTables(
 }
 
 void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
-    AFL_VERIFY(!WaitOnPropose);
+    YDB_LOG_VERIFY(!WaitOnPropose);
     switch (SchemaTxBody.TxBody_case()) {
         case NKikimrTxColumnShard::TSchemaTxBody::kInitShard:
             break;
@@ -338,24 +298,21 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
             const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetSrcPathId());
             const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetMoveTable().GetDstPathId());
 
-            AFL_VERIFY(owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false));
-            AFL_VERIFY(!owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false));
+            YDB_LOG_VERIFY(owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false));
+            YDB_LOG_VERIFY(!owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false));
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
-            auto txIdsToWait = owner.GetProgressTxController().GetTxs();
-            AFL_VERIFY(txIdsToWait.erase(GetTxId()));
-            if (!txIdsToWait.empty()) {
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
         } break;
         case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {
             const auto srcSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetSrcPathId());
             const auto dstSchemeShardLocalPathId = TSchemeShardLocalPathId::FromRawValue(SchemaTxBody.GetCopyTable().GetDstPathId());
             const auto srcInternalPathId = owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false);
-            AFL_VERIFY(srcInternalPathId);
+            YDB_LOG_VERIFY(srcInternalPathId);
             // CopyTablePlanStep persists dst in TableInfoV1 before progress completes. After tablet restart
             // dst is already in SchemeShardLocalToInternal, so replay must be idempotent (same as CopyTableProgress).
             if (const auto dstInternalPathId = owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
-                AFL_VERIFY(*dstInternalPathId == *srcInternalPathId)("src", *srcInternalPathId)("dst", *dstInternalPathId);
+                YDB_LOG_VERIFY(*dstInternalPathId == *srcInternalPathId,
+                    {"src", *srcInternalPathId},
+                    {"dst", *dstInternalPathId});
             }
             owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
         } break;

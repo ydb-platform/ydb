@@ -60,10 +60,12 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     const bool isOnlineRebuild = op.GetIsRebuild() && op.HasRebuildIndexName();
     const bool isRebuild = op.GetIsRebuild() && !isOnlineRebuild;
 
+    const bool isVectorIndex = GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+        || GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw;
+
+    const bool rebuildGlobal = isOnlineRebuild && !isVectorIndex;
+
     switch (GetIndexType(indexDesc)) {
-        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
-            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
-                "HNSW index implementation is not available yet")};
         case NKikimrSchemeOp::EIndexTypeGlobal:
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
             // no feature flag, everything is fine
@@ -73,7 +75,12 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                 return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, "Adding a unique index to an existing table is disabled")};
             }
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+            if (GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !context.SS->EnableHnswIndex) {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "HNSW index support is disabled (EnableHnswIndex)")};
+            }
             break;
         }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
@@ -96,8 +103,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, InvalidIndexType(indexDesc.GetType()))};
     }
 
-    if (isRebuild && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
-        return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, "In-place rebuild is only supported for vector_kmeans_tree indexes")};
+    if (isRebuild && !isVectorIndex) {
+        return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed,
+            "In-place rebuild is only supported for vector indexes")};
     }
 
     auto counts = GetIndexObjectCounts(indexDesc);
@@ -134,7 +142,11 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         if (!checks) {
             return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
         }
-        if (context.SS->Indexes.at(source.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+        const auto& originalIndex = context.SS->Indexes.at(source.Base()->PathId);
+        if (originalIndex->Type != GetIndexType(indexDesc)) {
+            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "REBUILD INDEX cannot change index type")};
+        }
+        if (originalIndex->State != NKikimrSchemeOp::EIndexStateReady) {
             return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "REBUILD INDEX requires a Ready index")};
         }
         indexDesc.SetName(op.GetRebuildIndexName());
@@ -197,7 +209,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     TString errStr;
-    if (!isRebuild) {
+    if (!isRebuild && !rebuildGlobal) {
         if (!NTableIndex::MaybeEnableFulltextRowIdMode(tableInfo, table.Base()->GetChildren(), context.SS->Indexes.AsMap(), indexDesc, errStr)) {
             return {CreateReject(opId, NKikimrScheme::EStatus::StatusInvalidParameter, errStr)};
         }
@@ -212,28 +224,36 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     TVector<ISubOperation::TPtr> result;
 
     if (isRebuild) {
-        // For rebuild: set existing index to WriteOnly. Impl table drop and recreation
+        // For rebuild: set existing index to NotReady. Impl table drop and recreation
         // is handled in the build state machine after Initiating completes.
-        {
-            auto outTx = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
-            *outTx.MutableLockGuard() = tx.GetLockGuard();
-            outTx.SetInternal(tx.GetInternal());
-            auto alterIndex = outTx.MutableAlterTableIndex();
-            alterIndex->SetName(index.LeafName());
-            alterIndex->SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
-            // Update key columns and data columns (may change during rebuild, e.g. non-prefixed to prefixed)
-            *alterIndex->MutableKeyColumnNames() = indexDesc.GetKeyColumnNames();
-            *alterIndex->MutableDataColumnNames() = indexDesc.GetDataColumnNames();
-
-            result.push_back(CreateAlterTableIndex(NextPartId(opId, result), outTx));
+        auto outTx = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
+        *outTx.MutableLockGuard() = tx.GetLockGuard();
+        outTx.SetInternal(tx.GetInternal());
+        auto alterIndex = outTx.MutableAlterTableIndex();
+        alterIndex->SetName(index.LeafName());
+        alterIndex->SetState(isVectorIndex
+            ? NKikimrSchemeOp::EIndexStateNotReady
+            : NKikimrSchemeOp::EIndexStateWriteOnly);
+        if (GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+            *alterIndex->MutableHnswIndexDescription() = indexDesc.GetHnswIndexDescription();
         }
+        // Update key columns and data columns (may change during rebuild, e.g. non-prefixed to prefixed)
+        *alterIndex->MutableKeyColumnNames() = indexDesc.GetKeyColumnNames();
+        *alterIndex->MutableDataColumnNames() = indexDesc.GetDataColumnNames();
+
+        result.push_back(CreateAlterTableIndex(NextPartId(opId, result), outTx));
     } else {
-        // For new build: create the index in WriteOnly state
+        // For new build: create the index in NotReady state until the data is built and
+        // the main table snapshot for the delta scan is taken. Vector indexes are
+        // switched to WriteOnly by PrepareVectorIndex; other indexes are visible for
+        // writes during the whole build, as before.
         auto outTx = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateTableIndex);
         *outTx.MutableLockGuard() = tx.GetLockGuard();
         outTx.MutableCreateTableIndex()->CopyFrom(indexDesc);
         outTx.MutableCreateTableIndex()->SetType(GetIndexType(indexDesc));
-        outTx.MutableCreateTableIndex()->SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
+        outTx.MutableCreateTableIndex()->SetState(isVectorIndex
+            ? NKikimrSchemeOp::EIndexStateNotReady
+            : NKikimrSchemeOp::EIndexStateWriteOnly);
         outTx.SetInternal(tx.GetInternal());
 
         result.push_back(CreateNewTableIndex(NextPartId(opId, result), outTx));
@@ -257,6 +277,34 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     auto createImplTable = [&](NKikimrSchemeOp::TTableDescription&& implTableDesc, const THashSet<TString>& localSequences = {}) {
+        if (rebuildGlobal) {
+            const auto source = table.Child(op.GetIndex().GetName()).Child(implTableDesc.GetName());
+            if (!source.IsResolved() || source.IsDeleted() || !source->IsTable()) {
+                return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                    TStringBuilder() << "REBUILD INDEX: source implementation table is missing: " << source.PathString());
+            }
+            const auto& original = context.SS->Tables.at(source.Base()->PathId)->PartitionConfig();
+            auto& config = *implTableDesc.MutablePartitionConfig();
+            // The live implementation table may have been altered independently of its base table.
+            config.MutableColumnFamilies()->CopyFrom(original.GetColumnFamilies());
+            if (original.HasEnableFilterByKey()) {
+                config.SetEnableFilterByKey(original.GetEnableFilterByKey());
+            } else {
+                config.ClearEnableFilterByKey();
+            }
+            if (!config.FollowerGroupsSize()) {
+                config.MutableFollowerGroups()->CopyFrom(original.GetFollowerGroups());
+                if (original.HasFollowerCount()) {
+                    config.SetFollowerCount(original.GetFollowerCount());
+                }
+                if (original.HasCrossDataCenterFollowerCount()) {
+                    config.SetCrossDataCenterFollowerCount(original.GetCrossDataCenterFollowerCount());
+                }
+                if (original.HasAllowFollowerPromotion()) {
+                    config.SetAllowFollowerPromotion(original.GetAllowFollowerPromotion());
+                }
+            }
+        }
         // Index impl tables inherit their base table's detailed metrics level. Gated on the
         // feature flag: the base table's setting may have been persisted while the flag was on,
         // and an unguarded copy would make the impl table's TCreateTable reject the whole build.
@@ -264,21 +312,28 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
         }
 
-        if (!forReplication && (GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalUnique ||
+        // Only the posting table is written incrementally (by the build, the delta scan
+        // and KQP in WriteOnly), so only it needs a shadow copy published at the end.
+        // Level and prefix tables are read-only for KQP and must be visible during
+        // WriteOnly, so they are written directly to the user table.
+        const bool needShadow = !isVectorIndex || implTableDesc.GetName() == NTableIndex::NKMeans::PostingTable;
+        if (!forReplication && needShadow && (GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalUnique ||
             context.SS->EnableOnlineAddUniqueIndex))
         {
             implTableDesc.MutablePartitionConfig()->SetShadowData(true);
+        }
+        if (isVectorIndex) {
+            implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(needShadow);
         }
 
         auto outTx = TransactionTemplate(index.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpInitiateBuildIndexImplTable);
         *outTx.MutableCreateTable() = std::move(implTableDesc);
         outTx.SetInternal(tx.GetInternal());
 
-        // Synchronous index tables are independent replication targets, including
-        // indexes populated by the builder during bootstrap import.
+        // Index tables with independent replication targets get the replica config even when they
+        // are populated by the builder during bootstrap import.
         if (forReplication || (tableInfo->IsImportingReplica()
-            && (GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobal
-                || GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalUnique)))
+            && NTableIndex::HasReplicatedImplTables(GetIndexType(indexDesc))))
         {
             *outTx.MutableCreateTable()->MutableReplicationConfig() = tableInfo->ReplicationConfig();
         }
@@ -310,7 +365,8 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             result.push_back(createImplTable(std::move(implTableDesc)));
             break;
         }
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
             NKikimrSchemeOp::TTableDescription indexLevelTableDesc, indexPostingTableDesc, indexPrefixTableDesc;
             // TODO After IndexImplTableDescriptions are persisted, this should be replaced with Y_ABORT_UNLESS
@@ -321,9 +377,21 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                     indexPrefixTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition);
                 }
             }
-            const THashSet<TString> indexDataColumns{indexDesc.GetDataColumnNames().begin(), indexDesc.GetDataColumnNames().end()};
-            result.push_back(createImplTable(CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), indexLevelTableDesc)));
-            result.push_back(createImplTable(CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, indexPostingTableDesc)));
+            THashSet<TString> indexDataColumns{indexDesc.GetDataColumnNames().begin(), indexDesc.GetDataColumnNames().end()};
+            // HNSW ranks candidates using the posting-table embedding.
+            if (GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+                const auto indexColumns = NTableIndex::ExtractInfo(indexDesc);
+                Y_ENSURE(!indexColumns.KeyColumns.empty());
+                indexDataColumns.insert(indexColumns.KeyColumns.back());
+            }
+            auto level = CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), indexLevelTableDesc);
+            auto posting = CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, indexPostingTableDesc);
+            if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !prefixVectorIndex && !forReplication) {
+                ConfigureHnswPostingPartitions(tableInfo, indexDesc.GetHnswIndexDescription().GetSettings(),
+                    GetHnswPostingPartitionLimit(*domainInfo, level), posting);
+            }
+            result.push_back(createImplTable(std::move(level)));
+            result.push_back(createImplTable(std::move(posting)));
             if (prefixVectorIndex) {
                 const THashSet<TString> prefixColumns{indexDesc.GetKeyColumnNames().begin(), indexDesc.GetKeyColumnNames().end() - 1};
                 result.push_back(createImplTable(CalcVectorKmeansTreePrefixImplTableDesc(

@@ -28,10 +28,13 @@ protected:
     void Remove(const TBucketKey& key = {});
     TActorId Acquire(const TBucketKey& key = {});
     void AcquireFrom(const TActorId& actor, const TBucketKey& key = {});
+    void Cancel(const TActorId& actor);
     void ExpectReplies(const TActorId& actor, size_t count, ui32 eventType = TEvQuoter::TEvQuotaAcquired::EventType);
     void ExpectDeclined(const TActorId& actor);
     void AdvanceTime(TDuration duration = TDuration::Seconds(1));
+    size_t CountWakeups(TDuration duration = TDuration::Seconds(1));
     void CheckIndependentBucket(const TBucketKey& other);
+    void CheckDisablingQuoting(ui64 rps);
 
     TTestActorRuntime Runtime;
     TActorId Quoter;
@@ -40,6 +43,7 @@ protected:
 void TWriteSessionsQuoterTest::SetUp(NUnitTest::TTestContext&) {
     TTestActorRuntime::TEgg egg;
     egg.App0 = new TAppData(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr);
+    egg.App0->FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(true);
     egg.App0->PQConfig.SetWriteSessionsInitRps(1);
     Runtime.Initialize(std::move(egg));
     Quoter = Runtime.Register(CreateWriteSessionsQuoter());
@@ -81,6 +85,10 @@ void TWriteSessionsQuoterTest::AcquireFrom(const TActorId& actor, const TBucketK
         new TEvQuoter::TEvAcquireQuota(key.Database, key.Topic, key.Partition, key.Generation)));
 }
 
+void TWriteSessionsQuoterTest::Cancel(const TActorId& actor) {
+    Runtime.Send(new IEventHandle(Quoter, actor, new TEvQuoter::TEvCancel()));
+}
+
 void TWriteSessionsQuoterTest::ExpectReplies(const TActorId& actor, size_t count, ui32 eventType) {
     auto events = Runtime.CaptureMailboxEvents(actor.Hint(), actor.NodeId());
     UNIT_ASSERT_VALUES_EQUAL(events.size(), count);
@@ -99,6 +107,17 @@ void TWriteSessionsQuoterTest::AdvanceTime(TDuration duration) {
     Runtime.SimulateSleep(duration);
 }
 
+size_t TWriteSessionsQuoterTest::CountWakeups(TDuration duration) {
+    size_t count = 0;
+    auto observer = Runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->GetRecipientRewrite() == Quoter) {
+            ++count;
+        }
+    });
+    AdvanceTime(duration);
+    return count;
+}
+
 void TWriteSessionsQuoterTest::CheckIndependentBucket(const TBucketKey& other) {
     Notify();
     ExpectReplies(Acquire(), 1);
@@ -111,11 +130,157 @@ void TWriteSessionsQuoterTest::CheckIndependentBucket(const TBucketKey& other) {
     ExpectReplies(pending, 0);
 }
 
+void TWriteSessionsQuoterTest::CheckDisablingQuoting(ui64 rps) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(rps);
+    const TBucketKey other{"/Root/other", 0, 1};
+    Notify();
+    Notify(other);
+    for (ui64 i = 0; i < rps; ++i) {
+        ExpectReplies(Acquire(), 1);
+        ExpectReplies(Acquire(other), 1);
+    }
+    const auto first = Acquire();
+    const auto second = Acquire();
+    const auto otherPending = Acquire(other);
+    ExpectReplies(first, 0);
+    ExpectReplies(second, 0);
+    ExpectReplies(otherPending, 0);
+
+    Runtime.GetAppData().FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(false);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::MilliSeconds(100)), 1);
+    auto replies = Runtime.CaptureMailboxEvents(first.Hint(), first.NodeId());
+    UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(replies.front()->GetTypeRewrite(), TEvQuoter::TEvQuotaAcquired::EventType);
+    UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get<TEvQuoter::TEvQuotaAcquired>()->QuotaWaitTime,
+        TDuration::MilliSeconds(100));
+    ExpectReplies(second, 1);
+    ExpectReplies(otherPending, 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+
+    // Late cancellation and bucket removal must not reply to released waiters again.
+    Cancel(first);
+    Remove();
+    Remove(other);
+    ExpectReplies(first, 0);
+    ExpectReplies(second, 0);
+    ExpectReplies(otherPending, 0);
+}
+
 Y_UNIT_TEST_SUITE(TWriteSessionsQuoterTests) {
+
+Y_UNIT_TEST_F(DisablingQuotingReleasesWaitersWithZeroQuota, TWriteSessionsQuoterTest) {
+    CheckDisablingQuoting(0);
+}
+
+Y_UNIT_TEST_F(DisablingQuotingReleasesWaitersWithExhaustedQuota, TWriteSessionsQuoterTest) {
+    CheckDisablingQuoting(1);
+}
+
+Y_UNIT_TEST_F(ReenablingQuotingLimitsRequestsAndAllowsReusingReleasedWaiter, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(0);
+    Notify();
+    const auto waiter = Runtime.AllocateEdgeActor();
+    for (size_t i = 0; i < 2; ++i) {
+        Runtime.GetAppData().FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(true);
+        AcquireFrom(waiter);
+        AdvanceTime();
+        ExpectReplies(waiter, 0);
+        Runtime.GetAppData().FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(false);
+        AdvanceTime(TDuration::MilliSeconds(100));
+        ExpectReplies(waiter, 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+    }
+}
 
 Y_UNIT_TEST_F(RegistersBucketViaLocalServiceWithoutReply, TWriteSessionsQuoterTest) {
     Notify();
     ExpectReplies(Acquire(), 1);
+}
+
+Y_UNIT_TEST_F(IdleBucketsDoNotWakeUpWithQuotingEnabledOrDisabled, TWriteSessionsQuoterTest) {
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+    for (bool enabled : {false, true}) {
+        Runtime.GetAppData().FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(enabled);
+        for (ui32 partition = 0; partition < 10; ++partition) {
+            Notify({.Partition = partition});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+    }
+}
+
+Y_UNIT_TEST_F(AcquireRefillsQuotaAfterIdleWithoutWakeups, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(2);
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::MilliSeconds(500)), 0);
+    ExpectReplies(Acquire(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::Seconds(10)), 0);
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 0);
+}
+
+Y_UNIT_TEST_F(WakeupsStopAfterDrainingAndRestartForNewWaiters, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto first = Acquire();
+    UNIT_ASSERT(CountWakeups() > 0);
+    ExpectReplies(first, 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+
+    ExpectReplies(Acquire(), 1);
+    const auto second = Acquire();
+    UNIT_ASSERT(CountWakeups() > 0);
+    ExpectReplies(second, 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+}
+
+Y_UNIT_TEST_F(WakeupsStopAfterCancelOrRemove, TWriteSessionsQuoterTest) {
+    for (bool remove : {false, true}) {
+        Notify();
+        ExpectReplies(Acquire(), 1);
+        const auto pending = Acquire();
+        if (remove) {
+            Remove();
+            ExpectDeclined(pending);
+        } else {
+            Cancel(pending);
+        }
+        // The outstanding wakeup may fire once, but must not schedule another.
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+        ExpectReplies(pending, 0);
+    }
+}
+
+Y_UNIT_TEST_F(RequeueBeforeOutstandingWakeupDoesNotDuplicateTimer, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto cancelled = Acquire();
+    Cancel(cancelled);
+    const auto pending = Acquire();
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::MilliSeconds(100)), 1);
+    ExpectReplies(pending, 0);
+    AdvanceTime();
+    ExpectReplies(pending, 1);
+    ExpectReplies(cancelled, 0);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+}
+
+Y_UNIT_TEST_F(AcquireRefillsPendingBeforeServingNewRequest, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(20);
+    Notify();
+    for (size_t i = 0; i < 20; ++i) {
+        ExpectReplies(Acquire(), 1);
+    }
+    const auto pending = Acquire();
+    Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(50));
+    const auto next = Acquire();
+    ExpectReplies(pending, 1);
+    ExpectReplies(next, 0);
+    AdvanceTime();
+    ExpectReplies(next, 1);
 }
 
 Y_UNIT_TEST_F(LimitsInitialBurst, TWriteSessionsQuoterTest) {
@@ -408,6 +573,84 @@ Y_UNIT_TEST_F(DuplicateAcquireDoesNotDuplicateWaiter, TWriteSessionsQuoterTest) 
     AdvanceTime();
     ExpectReplies(waiter, 0);
     ExpectReplies(next, 1);
+}
+
+Y_UNIT_TEST_F(CancelRemovesWaitersWithoutConsumingQuota, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto cancelledFirst = Acquire();
+    const auto first = Acquire();
+    const auto cancelledMiddle = Acquire();
+    const auto second = Acquire();
+    Cancel(cancelledFirst);
+    Cancel(cancelledMiddle);
+
+    AdvanceTime();
+    ExpectReplies(first, 1);
+    ExpectReplies(second, 0);
+    AdvanceTime();
+    ExpectReplies(second, 1);
+    ExpectReplies(cancelledFirst, 0);
+    ExpectReplies(cancelledMiddle, 0);
+}
+
+Y_UNIT_TEST_F(CancelLastWaiterAllowsReacquiringAndPreservesOtherBuckets, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto pending = Acquire();
+    const TBucketKey other{"/Root/other", 0, 1};
+    Notify(other);
+    ExpectReplies(Acquire(other), 1);
+    const auto otherPending = Acquire(other);
+
+    Cancel(pending);
+    AcquireFrom(pending);
+    ExpectReplies(pending, 0);
+    AdvanceTime();
+    ExpectReplies(pending, 1);
+    ExpectReplies(otherPending, 1);
+}
+
+Y_UNIT_TEST_F(CancelIsIdempotentAndDoesNotRefundGrantedQuota, TWriteSessionsQuoterTest) {
+    Cancel(Runtime.AllocateEdgeActor());
+    Notify();
+    const auto granted = Acquire();
+    ExpectReplies(granted, 1);
+    Cancel(granted);
+    const auto cancelled = Acquire();
+    ExpectReplies(cancelled, 0);
+    Cancel(cancelled);
+    Cancel(cancelled);
+
+    const auto pending = Acquire();
+    ExpectReplies(pending, 0);
+    AdvanceTime();
+    ExpectReplies(pending, 1);
+    ExpectReplies(cancelled, 0);
+
+    const auto removed = Acquire();
+    Remove();
+    ExpectDeclined(removed);
+    Cancel(removed);
+    ExpectReplies(removed, 0);
+}
+
+Y_UNIT_TEST_F(CancelFreesQueueCapacityWithoutQuotaRefill, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(0);
+    Notify();
+    constexpr size_t queueLimit = 1'000'000;
+    for (size_t i = 0; i < queueLimit - 1; ++i) {
+        AcquireFrom(TActorId(Quoter.NodeId(), 0, Max<ui64>() - i, 0));
+    }
+    const auto lastSlot = Acquire();
+    ExpectReplies(lastSlot, 0);
+    ExpectDeclined(Acquire());
+
+    Cancel(lastSlot);
+    const auto replacement = Acquire();
+    ExpectReplies(replacement, 0);
+    ExpectDeclined(Acquire());
+    ExpectReplies(lastSlot, 0);
 }
 
 Y_UNIT_TEST_F(RemoveClearsPendingIndex, TWriteSessionsQuoterTest) {

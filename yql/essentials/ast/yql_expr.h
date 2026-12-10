@@ -14,6 +14,7 @@
 #include <yql/essentials/utils/checked_deref_ptr.h>
 
 #include <yql/essentials/public/issue/yql_issue_manager.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <library/cpp/yson/node/node.h>
@@ -198,6 +199,7 @@ enum ETypeAnnotationFlags: ui32 {
     TypeHasStaticLinear = 0x10000,
     TypeUseStaticLinear = 0x20000,
     TypeHasUniversal = 0x40000,
+    TypeHasYqlNaN = 0x80000,
 };
 
 const ui64 TypeHashMagic = 0x1000000;
@@ -300,6 +302,10 @@ public:
 
     bool HasOptionalOrNull() const {
         return (GetFlags() & (TypeHasOptional | TypeHasNull)) != 0;
+    }
+
+    bool HasYqlNaN() const {
+        return (GetFlags() & TypeHasYqlNaN) != 0;
     }
 
     bool IsOptionalOrNull() const {
@@ -966,6 +972,9 @@ public:
     static ui32 GetFlags(EDataSlot slot) {
         ui32 ret = TypeHasManyValues;
         auto props = NUdf::GetDataTypeInfo(slot).Features;
+        if (props & (NUdf::FloatType | NUdf::DecimalType)) {
+            ret |= TypeHasYqlNaN;
+        }
         if (!(props & NUdf::CanHash)) {
             ret |= TypeNonHashable;
         }
@@ -2628,6 +2637,7 @@ public:
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos = {}) = 0;
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TString& moduleName, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr) = 0;
     virtual bool Link(TExprContext& ctx) = 0;
+    virtual bool AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) = 0;
     virtual void UpdateNextUniqueId(TExprContext& ctx) const = 0;
     virtual ui64 GetNextUniqueId() const = 0;
     virtual void RegisterPackage(const TString& package) = 0;

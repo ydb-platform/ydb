@@ -7,12 +7,15 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <optional>
+#include <variant>
 
 namespace NKikimr::NReplication::NController {
 
@@ -25,7 +28,6 @@ struct TEvPrivate {
         EvDropStreamResult,
         EvDropDstResult,
         EvDropReplication,
-        EvResolveTenantResult,
         EvUpdateTenantNodes,
         EvProcessQueues,
         EvResolveSecretResult,
@@ -48,6 +50,9 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
+        EvSchemaRoundResult,
+        EvRunSchemaSyncRound,
 
         EvEnd,
     };
@@ -160,9 +165,11 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
-        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
+            const TPathId& dstPathId = {}); // on error: a destination of this replication found at the path
         TString ToString() const override;
     };
 
@@ -187,18 +194,6 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
-    struct TEvResolveTenantResult: public TEventLocal<TEvResolveTenantResult, EvResolveTenantResult> {
-        const ui64 ReplicationId;
-        const TString Tenant;
-        const bool Success;
-
-        explicit TEvResolveTenantResult(ui64 rid, const TString& tenant);
-        explicit TEvResolveTenantResult(ui64 rid, bool success);
-        TString ToString() const override;
-
-        bool IsSuccess() const;
-    };
-
     struct TEvUpdateTenantNodes: public TEventLocal<TEvUpdateTenantNodes, EvUpdateTenantNodes> {
         const TString Tenant;
 
@@ -207,6 +202,22 @@ struct TEvPrivate {
     };
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
+
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };
@@ -250,7 +261,8 @@ struct TEvPrivate {
         : public TGenericSchemeResult<TEvSchemaChangeDstAlterResult, EvSchemaChangeDstAlterResult>
     {
         const ui64 DstAlterTxId;
-        bool RequiresTargetFlush = false;
+        bool StoppedBeforeTableChange = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -284,6 +296,14 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
+    struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
+        const ui64 ReplicationId;
+        const bool Request;
+
+        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false);
+        TString ToString() const override;
+    };
+
     struct TEvRemoveWorker: public TEventLocal<TEvRemoveWorker, EvRemoveWorker> {
         const TWorkerId Id;
 
@@ -300,7 +320,10 @@ struct TEvPrivate {
     };
 
     struct TEvDescribeTargetsResult: public TEventLocal<TEvDescribeTargetsResult, EvDescribeTargetsResult> {
-        using TResult = THashMap<ui64, std::optional<NYdb::NTable::TDescribeTableResult>>;
+        using TTableResult = std::optional<NYdb::NTable::TDescribeTableResult>;
+        using TTopicLagMs = std::optional<ui64>;
+        using TTargetResult = std::variant<TTableResult, TTopicLagMs>;
+        using TResult = THashMap<ui64, TTargetResult>;
 
         const TActorId Sender;
         const ui64 ReplicationId;
@@ -338,6 +361,41 @@ struct TEvPrivate {
             : NodeId(nodeId)
         {
         }
+    };
+
+    struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
+        using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
+
+        struct TSeenTable {
+            TString SrcPath;
+            TString DstPath;
+            TString Identity;
+            bool Finished = false;
+            TVector<TAddEntry> Targets; // filled only when described
+        };
+
+        struct TGoneCheck {
+            TString SrcPath;
+            bool Gone = false;
+        };
+
+        const ui64 ReplicationId;
+        const ui64 RoundId;
+        bool Success = true;
+        TString Error;
+        TVector<TSeenTable> Tables;
+        THashSet<TString> ListedDirs;
+        TVector<TGoneCheck> Absent;
+        TVector<TString> NotReplicated;
+        std::optional<ui64> Version;
+        bool Walked = true;
+        bool RootNotDirectory = false;
+        // Whether the source database's version moves for every change in the walked scope.
+        bool VersionCoversScope = false;
+
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);
+        TString ToString() const override;
     };
 
 }; // TEvPrivate

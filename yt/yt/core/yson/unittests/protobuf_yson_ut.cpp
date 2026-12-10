@@ -1003,9 +1003,10 @@ TEST(TYsonToProtobufTest, KeepUnknownFields)
 
     TString newYsonString;
     TStringOutput newYsonOutputStream(newYsonString);
-    TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+    TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
     ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TExtensibleMessage>());
+    ysonWriter.Flush();
 
     Cerr << newYsonString << Endl;
 
@@ -1021,12 +1022,13 @@ TEST(TYsonToProtobufTest, RejectWireTypeMismatch)
 
     TString ysonString;
     TStringOutput ysonOutputStream(ysonString);
-    TYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
+    TBufferedYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
     ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
 
     EXPECT_THROW_WITH_ERROR_CODE(
         ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TMessage>()),
         EErrorCode::InvalidProtobufWireFormat);
+    ysonWriter.Flush();
 }
 
 TEST(TYsonToProtobufTest, Entities)
@@ -1069,7 +1071,7 @@ TEST(TYsonToProtobufTest, ValidUtf8StringCheck)
             message.set_string_field(invalidUtf8);
             TString newYsonString;
             TStringOutput newYsonOutputStream(newYsonString);
-            TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+            TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
             auto checkParse = [&] {
                 WriteProtobufMessage(
                     &ysonWriter,
@@ -1081,6 +1083,8 @@ TEST(TYsonToProtobufTest, ValidUtf8StringCheck)
             } else {
                 EXPECT_NO_THROW(checkParse());
             }
+
+            ysonWriter.Flush();
         }
     }
 }
@@ -1213,9 +1217,10 @@ TEST(TYsonToProtobufTest, CustomUnknownFieldsModeResolver)
 
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
         ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TExtensibleMessage>());
+        ysonWriter.Flush();
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(TYsonString(newYsonString)), ConvertToNode(expectedYsonStringAfterSerialization)));
     }
     {
@@ -1450,9 +1455,10 @@ TEST(TYsonToProtobufTest, CustomUnknownFieldsModeResolver)
 
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
         ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TMessage>());
+        ysonWriter.Flush();
 
         Cerr << newYsonString << Endl;
 
@@ -1494,9 +1500,10 @@ TEST(TYsonToProtobufTest, CustomUnknownFieldsModeResolver)
 
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
         ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TMessage>());
+        ysonWriter.Flush();
 
         Cerr << newYsonString << Endl;
 
@@ -1576,14 +1583,15 @@ TEST(TYsonToProtobufTest, ReservedFields)
     StringOutputStream protobufOutputStream(&protobuf); \
     CodedOutputStream codedStream(&protobufOutputStream);
 
-#define TEST_EPILOGUE_WITH_OPTIONS(type, options) \
-    codedStream.Trim(); \
-    Cerr << ToHex(protobuf) << Endl; \
-    ArrayInputStream protobufInputStream(protobuf.data(), protobuf.length()); \
-    TString yson; \
-    TStringOutput ysonOutputStream(yson); \
-    TYsonWriter writer(&ysonOutputStream, EYsonFormat::Pretty); \
+#define TEST_EPILOGUE_WITH_OPTIONS(type, options)                                                                  \
+    codedStream.Trim();                                                                                            \
+    Cerr << ToHex(protobuf) << Endl;                                                                               \
+    ArrayInputStream protobufInputStream(protobuf.data(), protobuf.length());                                      \
+    TString yson;                                                                                                  \
+    TStringOutput ysonOutputStream(yson);                                                                          \
+    TBufferedYsonWriter writer(&ysonOutputStream, EYsonFormat::Pretty);                                            \
     ParseProtobuf(&writer, &protobufInputStream, ReflectProtobufMessageType<NYT::NYson::NProto::type>(), options); \
+    writer.Flush();                                                                                                \
     Cerr << ConvertToYsonString(TYsonString(yson), EYsonFormat::Pretty).ToString() << Endl;
 
 #define TEST_EPILOGUE(type) \
@@ -1886,8 +1894,9 @@ TEST(TProtobufToYsonTest, ErrorProto)
     ArrayInputStream inputStream(serialized.Begin(), serialized.Size());
     TString yson;
     TStringOutput outputStream(yson);
-    TYsonWriter writer(&outputStream, EYsonFormat::Pretty);
+    TBufferedYsonWriter writer(&outputStream, EYsonFormat::Pretty);
     ParseProtobuf(&writer, &inputStream, ReflectProtobufMessageType<NYT::NProto::TError>());
+    writer.Flush();
 
     auto writtenNode = ConvertToNode(TYsonString(yson));
     auto expectedNode = BuildYsonNodeFluently()
@@ -2086,8 +2095,9 @@ TEST(TProtobufToYsonTest, UnknownFieldsNested)
 
     TString newYsonString;
     TStringOutput newYsonOutputStream(newYsonString);
-    TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+    TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
     WriteProtobufMessage(&ysonWriter, message, options);
+    ysonWriter.Flush();
 }
 
 TEST(TProtobufToYsonTest, ReservedFields)
@@ -2771,8 +2781,9 @@ TEST(TYsonListTest, Schema)
 {
     TString yson;
     TStringOutput output(yson);
-    TYsonWriter writer(&output);
+    TBufferedYsonWriter writer(&output);
     WriteSchema(ReflectProtobufMessageType<NProto::TInt64List>(), &writer);
+    writer.Flush();
     EXPECT_TRUE(AreNodesEqual(
         ConvertToNode(TYsonStringBuf("{type_name=list;item=int64}")),
         ConvertToNode(TYsonStringBuf(yson))));
@@ -2891,7 +2902,7 @@ TEST(TYsonListTest, ResolveRecursiveYPath)
     }
 }
 
-TEST(TPackedRepeatedProtobufTest, TestSerializeDeserialize)
+TEST(TPackedRepeatedProtobufTest, SerializeDeserialize)
 {
     auto node = BuildYsonNodeFluently()
         .BeginMap()
@@ -2999,9 +3010,10 @@ TEST(TPackedRepeatedProtobufTest, TestSerializeDeserialize)
 
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
         EXPECT_NO_THROW(ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TPackedRepeatedMessage>()));
+        ysonWriter.Flush();
 
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(TYsonString(newYsonString)), node));
     }
@@ -3013,9 +3025,10 @@ TEST(TPackedRepeatedProtobufTest, TestSerializeDeserialize)
 
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
         EXPECT_NO_THROW(ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NYT::NYson::NProto::TPackedRepeatedMessage>()));
+        ysonWriter.Flush();
 
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(TYsonString(newYsonString)), node));
     }
@@ -3023,7 +3036,7 @@ TEST(TPackedRepeatedProtobufTest, TestSerializeDeserialize)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TEnumYsonStorageTypeTest, TestDeserializeSerialize)
+TEST(TEnumYsonStorageTypeTest, DeserializeSerialize)
 {
     for (auto storageType : {EEnumYsonStorageType::String, EEnumYsonStorageType::Int}) {
         auto config = New<TProtobufInteropConfig>();
@@ -3060,10 +3073,11 @@ TEST(TEnumYsonStorageTypeTest, TestDeserializeSerialize)
             TString protobufString;
             Y_UNUSED(message.SerializeToString(&protobufString));
             TStringOutput ysonOutputStream(stringWithYson);
-            TYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
+            TBufferedYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
             ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
 
             EXPECT_NO_THROW(ParseProtobuf(&ysonWriter, &protobufInput, ReflectProtobufMessageType<NProto::TMessageWithEnums>()));
+            ysonWriter.Flush();
         }
 
         // Check enum representation in yson.
@@ -3190,8 +3204,9 @@ TEST(TYsonToProtobufTest, ForceSnakeCaseNames)
     {
         TString newYsonString;
         TStringOutput newYsonOutputStream(newYsonString);
-        TYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&newYsonOutputStream, EYsonFormat::Pretty);
         WriteProtobufMessage(&ysonWriter, message);
+        ysonWriter.Flush();
 
         auto originalNode = NYTree::ConvertToNode(ysonString, NYTree::GetEphemeralNodeFactory());
         auto newNode = NYTree::ConvertToNode(TYsonStringBuf(newYsonString), NYTree::GetEphemeralNodeFactory());
@@ -3261,13 +3276,14 @@ TEST(TStrictEnumValueCheckTest, DeserializeSerializeUnknownUnchecked)
         TString protobufString;
         Y_UNUSED(message.SerializeToString(&protobufString));
         TStringOutput ysonOutputStream(resultedYson);
-        TYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
 
         EXPECT_NO_THROW(ParseProtobuf(
             &ysonWriter,
             &protobufInput,
             ReflectProtobufMessageType<NProto::TAnotherMessageWithEnums>()));
+        ysonWriter.Flush();
     }
 
     // Check enum values in yson.
@@ -3383,7 +3399,7 @@ TEST(TStrictEnumValueCheckTest, ProtoToYsonUnknownChecked)
         TString protobufString;
         Y_UNUSED(message.SerializeToString(&protobufString));
         TStringOutput ysonOutputStream(resultedYson);
-        TYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
+        TBufferedYsonWriter ysonWriter(&ysonOutputStream, EYsonFormat::Pretty);
         ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
 
         EXPECT_THROW(ParseProtobuf(
@@ -3391,6 +3407,7 @@ TEST(TStrictEnumValueCheckTest, ProtoToYsonUnknownChecked)
             &protobufInput,
             ReflectProtobufMessageType<NProto::TAnotherMessageWithEnums>()),
             TErrorException);
+        ysonWriter.Flush();
     }
 }
 
@@ -3440,10 +3457,11 @@ TEST(TCustomIntFieldConverterTest, Basic)
 
     TString ysonString;
     TStringOutput ysonOutput(ysonString);
-    TYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
 
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<NProto::TExampleMessage>());
+    ysonWriter.Flush();
     EXPECT_EQ("{\"int32_field\"=42;}", ysonString);
 }
 
@@ -3457,10 +3475,11 @@ TEST(TCustomIntFieldConverterTest, OtherFieldsWorkingDefault)
 
     TString ysonString;
     TStringOutput ysonOutput(ysonString);
-    TYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
 
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<NProto::TExampleMessage>());
+    ysonWriter.Flush();
     EXPECT_EQ("{\"uint64_field\"=73u;}", ysonString);
 }
 
@@ -3483,10 +3502,11 @@ TEST(TCustomEnumFieldConverterTest, Basic)
 
     TString ysonString;
     TStringOutput ysonOutput(ysonString);
-    TYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
 
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<NProto::TExampleMessage>());
+    ysonWriter.Flush();
     EXPECT_EQ("{\"enum_int\"=\"VALUE0\";}", ysonString);
 }
 
@@ -3509,10 +3529,11 @@ TEST(TCustomEnumFieldConverterTest, OtherEnumsWorkingDefault)
 
     TString ysonString;
     TStringOutput ysonOutput(ysonString);
-    TYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&ysonOutput, EYsonFormat::Text);
 
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<NProto::TExampleMessage>());
+    ysonWriter.Flush();
     EXPECT_EQ("{\"enum_string\"=\"ANOTHER_VALUE1\";}", ysonString);
 }
 

@@ -1,7 +1,7 @@
 #include "mkql_computation_node_ut.h"
-#include "mkql_block_test_helper.h"
-#include "mkql_program_builder_test_utils.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_block_test_helper.h>
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/udf_value_test_support/udf_value_comparator_utils.h>
@@ -1984,6 +1984,28 @@ Y_UNIT_TEST(TestDecimalComparisonBlocks) {
         {"1.23 >= 1.2300", {123}, {12300}, true},
     };
     RunComparisonCasesBlocks("GreaterOrEqual", greaterOrEqualCases);
+}
+
+Y_UNIT_TEST(TestDecimalComparisonNullableOffsets) {
+    using TOptionalLeft = TMaybe<NTest::TDecimalLiteral<3, 2>>;
+    using TOptionalRight = TMaybe<NTest::TDecimalLiteral<5, 4>>;
+    const TVector<TOptionalLeft> leftArray{Nothing(), TOptionalLeft{123}};
+    const TOptionalLeft leftScalar{123};
+    const TVector<TOptionalRight> rightArray{Nothing(), TOptionalRight{12300}};
+    const TOptionalRight rightScalar{12300};
+    const TVector<TMaybe<bool>> expected{Nothing(), true};
+
+    const auto run = [](TSetup<false>& setup, TRuntimeNode leftNode, TRuntimeNode rightNode) {
+        auto& builder = *setup.PgmBuilder;
+        const auto shape = GetResultShape({leftNode.GetStaticType(), rightNode.GetStaticType()});
+        const auto resultType = builder.NewBlockType(
+            builder.NewOptionalType(builder.NewDataType(NUdf::TDataType<bool>::Id)), shape);
+        return builder.BlockFunc("Equals", resultType, {leftNode, rightNode});
+    };
+
+    TBlockHelper().TestKernelFuzzied(leftArray, rightScalar, expected, run);
+    TBlockHelper().TestKernelFuzzied(leftScalar, rightArray, expected, run);
+    TBlockHelper().TestKernelFuzzied(leftArray, rightArray, expected, run);
 }
 
 Y_UNIT_TEST_LLVM(TestComparesWithIntegral) {

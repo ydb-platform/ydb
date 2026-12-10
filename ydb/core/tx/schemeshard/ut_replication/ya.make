@@ -8,6 +8,10 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    library/cpp/json
+    ydb/core/persqueue/events
+    ydb/core/persqueue/public
+    ydb/core/persqueue/public/write_meta
     ydb/core/protos
     ydb/core/tx/replication/service
     ydb/core/tx/replication/ut_helpers
@@ -19,7 +23,7 @@ PEERDIR(
 )
 
 SRCS(
-    ut_rebuild_replication.cpp
+    ut_index_rebuild_with_replication.cpp
     ut_replication.cpp
 )
 

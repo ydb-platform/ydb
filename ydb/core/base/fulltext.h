@@ -25,6 +25,9 @@ bool ValidateColumnsMatches(const TVector<TString>& columns, const Ydb::Table::F
 
 bool ValidateSettings(const Ydb::Table::FulltextIndexSettings& settings, TString& error);
 bool HasSuperLemmer(const Ydb::Table::FulltextIndexSettings& settings);
+void ApplyRebuildAnalyzerOverrides(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers,
+    const Ydb::Table::FulltextIndexSettings::Analyzers& overrides, bool replace);
+bool FillSetting(Ydb::Table::FulltextIndexSettings::Analyzers& analyzers, const TString& nameLower, const TString& value, TString& error);
 bool FillSetting(Ydb::Table::FulltextIndexSettings& settings, const TString& nameLower, const TString& value, TString& error);
 
 class TDeltaWriter {
@@ -41,13 +44,7 @@ public:
     TConstArrayRef<ui8> GetBuf() const;
 };
 
-class IDeltaReader {
-public:
-    virtual ~IDeltaReader() = default;
-    virtual bool Read(ui64& docId, ui32& freq) = 0;
-};
-
-class TDeltaReader: public IDeltaReader {
+class TDeltaReader {
     TConstArrayRef<ui8> Buf;
     size_t Pos = 0;
     ui64 LastId = 0;
@@ -58,13 +55,13 @@ class TDeltaReader: public IDeltaReader {
     ui64 SavedLastId = 0;
 public:
     TDeltaReader(TConstArrayRef<ui8> buf, bool withFreq, bool sign);
-    bool Read(ui64& docId, ui32& freq) override;
+    bool Read(ui64& docId, ui32& freq);
     void Save();
     void Restore();
     void SetMaxId(ui64 maxId);
 };
 
-class TMultiDeltaReader: public IDeltaReader {
+class TMultiDeltaReader {
     struct TReaderRef {
         TDeltaReader *Reader;
         bool Added = false;
@@ -101,7 +98,8 @@ public:
     void SetMaxId(ui64 maxId);
     void Start();
     void Stop();
-    bool Read(ui64& docId, ui32& freq);
+    bool Read(ui64& docId, i64& freq);
+    bool ReadPositive(ui64& docId, ui32& freq);
 };
 
 }

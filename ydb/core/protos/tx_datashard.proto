@@ -344,6 +344,9 @@ message TKqpReadRangesSourceSettings {
     optional TReadSampling Sampling = 29;
     // TEvRead.EHint flags selected for the current query execution.
     optional uint32 ReadHints = 30;
+    // Approximate unprefixed HNSW only: use Ranges to select complete shards.
+    optional bool HnswShardRouting = 31 [default = false];
+    optional bool HnswPreciseShardRouting = 32 [default = false];
 }
 
 // Takes input rows with a vector column, resolves the leaf cluster ID using the given
@@ -461,6 +464,10 @@ message TKqpVectorSearchSettings {
     // Search all posting partitions without k-means cluster-range pruning.
     optional bool FullRangeHnsw = 30;
     optional uint32 HnswEfSearch = 31 [default = 15];
+    optional bool HnswShardRouting = 32 [default = false];
+    optional bool HnswPreciseShardRouting = 33 [default = false];
+    optional double HnswAdaptiveProbeRatio = 34 [default = 0];
+    optional uint32 HnswAdaptiveOneProbeEfSearch = 35 [default = 0];
 }
 
 message TKqpTaskInfo {

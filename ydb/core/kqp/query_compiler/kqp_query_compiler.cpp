@@ -3265,14 +3265,24 @@ private:
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
-            proto.SetFullRangeHnsw(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
-                && indexDesc->KeyColumns.size() == 1);
+            const bool unprefixedHnsw = indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                && indexDesc->KeyColumns.size() == 1;
+            const bool shardRouting = unprefixedHnsw && Config->HNSWUseClusterRouting.Get().GetOrElse(false);
+            proto.SetFullRangeHnsw(unprefixedHnsw && !shardRouting);
+            proto.SetHnswShardRouting(shardRouting);
+            proto.SetHnswPreciseShardRouting(shardRouting && Config->HNSWPreciseShardRouting.Get().GetOrElse(false));
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
             if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+            }
+
+            if (proto.GetHnswPreciseShardRouting() && proto.GetLevels() == 1
+                    && proto.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+                proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
+                proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
             }
 
             // Main table

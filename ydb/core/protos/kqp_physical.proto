@@ -386,6 +386,14 @@ message TKqpPhyCnVectorSearch {
     bool FullRangeHnsw = 15;
     // Absent means NKMeans::DefaultHnswEfSearch; proto3 cannot declare a nonzero default.
     optional uint32 HnswEfSearch = 16;
+    // Use centroid ranges to select complete posting shards for unprefixed HNSW.
+    bool HnswShardRouting = 17;
+    // Start at each selected cluster's minimum key when choosing shards.
+    bool HnswPreciseShardRouting = 18;
+    // One-level L2 routing keeps only the nearest centroid if the runner-up's
+    // squared distance exceeds this ratio times the nearest's. Zero disables it.
+    double HnswAdaptiveProbeRatio = 19;
+    uint32 HnswAdaptiveOneProbeEfSearch = 20;
 }
 
 message TKqpPhyCnSequencer {

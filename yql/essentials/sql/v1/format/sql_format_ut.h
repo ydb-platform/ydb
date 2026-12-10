@@ -1,6 +1,14 @@
 // NOLINTBEGIN(misc-definitions-in-headers)
 #pragma once
 
+Y_UNIT_TEST(KeywordSpellings) {
+    const auto keywords = NSQLFormat::GetKeywords();
+    UNIT_ASSERT(keywords.contains("SELECT"));
+    UNIT_ASSERT(keywords.contains("SKIP"));
+    UNIT_ASSERT(!keywords.contains("TSKIP"));
+    UNIT_ASSERT(!keywords.contains("ID_PLAIN"));
+}
+
 Y_UNIT_TEST(Syntax) {
     TCases cases = {
         {"--!syntax_v0\nselect 1", "--!syntax_v0\nselect 1"},
@@ -1977,6 +1985,32 @@ Y_UNIT_TEST(MatchRecognize) {
     };
     TSetup setup;
     setup.Run(cases);
+}
+
+Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
+    const TString expected = TrimIndent(R"sql(
+        SELECT
+            *
+        FROM
+            plato.Input MATCH_RECOGNIZE (
+                AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (a)
+                DEFINE
+                    a AS TRUE
+            )
+        ;
+
+    )sql");
+    TCases cases;
+    for (const TString& keyword : {"skip", "sKiP", "SKIP"}) {
+        TString query = "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH {skip} TO NEXT ROW PATTERN (a) DEFINE a AS TRUE);";
+        SubstGlobal(query, "{skip}", keyword);
+        cases.emplace_back(query, expected);
+    }
+    for (bool ansiLexer : {false, true}) {
+        TSetup setup(ansiLexer);
+        setup.Run(cases);
+    }
 }
 
 Y_UNIT_TEST(CreateTableTrailingComma) {

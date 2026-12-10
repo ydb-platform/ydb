@@ -254,8 +254,19 @@ def _check_nodejs_version(unit: ymake.Unit, major: int) -> None:
 
 
 @ymake.macro
+def _NOTS_CHECK_HOST_PLATFORM(unit: ymake.Unit) -> None:
+    if unit.get("HOST_OS_WINDOWS") == "yes" and unit.get("_NOTS_HOST_ERROR_REPORTED") != "yes":
+        ymake.report_configure_error("Tier-0 frontend builds do not support Windows hosts. Use a Linux or macOS host.")
+        unit.set(["_NOTS_HOST_ERROR_REPORTED", "yes"])
+
+
+@ymake.macro
 @_with_report_configure_error
 def _PEERDIR_TS_RESOURCE(unit: ymake.Unit, *resources: str) -> None:
+    if unit.get("HOST_OS_WINDOWS") == "yes":
+        _NOTS_CHECK_HOST_PLATFORM(unit)
+        return
+
     from lib.nots.package_manager import PackageManager
 
     pj = PackageManager.load_package_json_from_dir(unit.resolve(_get_source_path(unit)), empty_if_missing=True)
@@ -1138,6 +1149,10 @@ def _TS_OUTPUT_PREFIX(unit: ymake.Unit, *args: str) -> None:
 @ymake.macro
 @_with_report_configure_error
 def _NOTS_TOOL_CONFIGURE(unit: ymake.Unit):
+    if unit.get("HOST_OS_WINDOWS") == "yes":
+        _NOTS_CHECK_HOST_PLATFORM(unit)
+        return
+
     # Build the source runner and its workspace peers with the pinned bundle.
     bootstrap = (
         unit.get("TS_USE_PREBUILT_NOTS_TOOL") != "yes"

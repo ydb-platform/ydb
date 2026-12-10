@@ -278,6 +278,52 @@ def test_tarballs_platform_uses_action_configuration(settings, expected):
         assert "_PREPARE_DEPS_PLATFORM_ARG" not in values
 
 
+@pytest.mark.parametrize("resources_first", [False, True])
+def test_nots_reports_unsupported_windows_host_once(monkeypatch, resources_first):
+    values = {"HOST_OS_WINDOWS": "yes"}
+    errors = []
+    peers = []
+    unit = SimpleNamespace(get=values.get, set=lambda pair: values.update([pair]), onpeerdir=peers.extend)
+    monkeypatch.setattr(nots.ymake, "report_configure_error", errors.append, raising=False)
+
+    configure = [(nots._NOTS_TOOL_CONFIGURE, ()), (nots._PEERDIR_TS_RESOURCE, ("pnpm",))]
+    if resources_first:
+        configure.reverse()
+    for configure_macro, args in configure:
+        configure_macro(unit, *args)
+        assert errors == ["Tier-0 frontend builds do not support Windows hosts. Use a Linux or macOS host."]
+        assert peers == []
+        assert "NOTS_TOOL" not in values
+
+
+@pytest.mark.parametrize("host_os", ["HOST_OS_LINUX", "HOST_OS_DARWIN"])
+def test_nots_configures_windows_target_on_supported_host(monkeypatch, tmp_path, host_os):
+    from build.plugins.lib.nots import package_manager
+
+    monkeypatch.setitem(sys.modules, "lib.nots.package_manager", package_manager)
+    values = {host_os: "yes", "OS_WINDOWS": "yes", "TS_USE_PREBUILT_NOTS_TOOL": "yes", "TS_RAISE": "yes"}
+    errors = []
+    peers = []
+    unit = SimpleNamespace(
+        get=values.get, set=lambda pair: values.update([pair]), onpeerdir=peers.extend, resolve=lambda path: path
+    )
+    (tmp_path / "package.json").write_text("{}")
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text("{}")
+    monkeypatch.setattr(nots, "_get_source_path", lambda _: str(tmp_path))
+    monkeypatch.setattr(nots, "_arc_path", lambda *_: catalog)
+    monkeypatch.setattr(nots, "_create_erm_json", lambda _: SimpleNamespace(data={}))
+    monkeypatch.setattr(nots, "_select_matching_version", lambda *_: SimpleNamespace(major=24))
+    monkeypatch.setattr(nots.ymake, "report_configure_error", errors.append, raising=False)
+
+    nots._NOTS_TOOL_CONFIGURE(unit)
+    nots._PEERDIR_TS_RESOURCE(unit, "pnpm")
+
+    assert errors == []
+    assert peers == ["build/platform/bun", "build/external_resources/pnpm"]
+    assert '${tool:"devtools/frontend_build_platform/nots/builder"}' in values["NOTS_TOOL"]
+
+
 @pytest.mark.parametrize("configure", [nots._TS_PROTO_CONFIGURE, nots._PREPARE_DEPS_CONFIGURE])
 def test_non_recursive_proto_requires_auto_package(monkeypatch, configure):
     errors = []

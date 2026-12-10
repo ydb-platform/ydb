@@ -81,6 +81,7 @@ struct TTaskDistribution {
     // pair same-index tasks positionally, without checking node equality themselves (see BuildMapChannels /
     // BuildTransformChannels), relying entirely on the placement stage keeping copy-group columns co-located.
     TVector<TString> CrossNodeCopyChannels;
+    ui32 CrossNodePartitionMapChannels = 0;
 
     // ColumnShardHashV1 shuffle-elimination mapping check (see CheckShuffleEliminationHashMapping): one entry per
     // hash bucket routed to a task that does not read the matching shard. Should always be empty.
@@ -180,6 +181,7 @@ struct TBuildConfig {
     // Shard IDs are only known after table resolution, so prefer NodeCount
     // for simple scenarios.
     TGraphMeta::TShardToNodeMap ShardToNode;
+    THashMap<TString, ui64> ColumnTableNodes;
 
     // Activates ScanExecuter mode (IsScan=true in graph meta).
     bool IsScan = false;
@@ -368,6 +370,15 @@ public:
                 shardToNode[id] = (idx++ % Config.NodeCount) + 1;
             }
         }
+        for (const auto& [_, stageInfo] : Graph->GetStagesInfo()) {
+            if (stageInfo.Meta.ColumnTableInfoPtr) {
+                if (const auto* node = Config.ColumnTableNodes.FindPtr(stageInfo.Meta.TablePath)) {
+                    for (const auto& [shard, _] : stageInfo.Meta.PrunedPartitions.at(0)) {
+                        shardToNode.at(shard) = *node;
+                    }
+                }
+            }
+        }
 
         Graph->ResolveShards(TGraphMeta::TShardToNodeMap{shardToNode});
 
@@ -451,7 +462,7 @@ public:
                 }
             }
         }
-        CheckCrossNodeCopyChannels(reply->Result.CrossNodeCopyChannels);
+        CheckCopyChannels(reply->Result);
         CheckShuffleEliminationHashMapping(reply->Result);
         ctx.Send(Owner, reply.Release());
         Die(ctx);
@@ -516,7 +527,7 @@ private:
     // regressions in either the placement logic or the channel-building logic (BuildMapChannels/BuildTransformChannels
     // pair same-index tasks across these connections without checking node equality themselves - see
     // kqp_tasks_graph.cpp), whichever one changes.
-    void CheckCrossNodeCopyChannels(TVector<TString>& errors) const {
+    void CheckCopyChannels(TTaskDistribution& result) const {
         const auto isCopyConnection = [](NKqpProto::TKqpPhyConnection::TypeCase type) {
             switch (type) {
                 case NKqpProto::TKqpPhyConnection::kMap:
@@ -544,10 +555,25 @@ private:
                 continue;
             }
 
-            const auto& srcNode = Graph->GetTask(channel.SrcTask).Meta.ExpectedNodeId;
+            const auto& srcTask = Graph->GetTask(channel.SrcTask);
+            const auto& srcNode = srcTask.Meta.ExpectedNodeId;
             const auto& dstNode = Graph->GetTask(channel.DstTask).Meta.ExpectedNodeId;
+            if (dstStageInfo.Meta.PartitionMappedInputs.contains(channel.DstInputIndex)) {
+                UNIT_ASSERT(srcNode && dstNode);
+                result.CrossNodePartitionMapChannels += srcNode != dstNode;
+                const auto& source = Graph->GetStageInfo(channel.SrcStageId);
+                const auto& shards = source.Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
+                const auto& mapping = *dstStageInfo.Meta.ColumnShardHashV1Params.TaskIndexByHash;
+                UNIT_ASSERT(srcTask.Meta.Reads);
+                for (const auto& read : *srcTask.Meta.Reads) {
+                    const auto bucket = std::ranges::find(shards, read.ShardId);
+                    UNIT_ASSERT(bucket != shards.end());
+                    UNIT_ASSERT_VALUES_EQUAL(channel.DstTask, dstStageInfo.Tasks.at(mapping.at(bucket - shards.begin())));
+                }
+                continue;
+            }
             if (!srcNode || !dstNode || *srcNode != *dstNode) {
-                errors.push_back(TStringBuilder()
+                result.CrossNodeCopyChannels.push_back(TStringBuilder()
                     << "channel " << channel.Id << ": " << channel.SrcStageId << " task " << channel.SrcTask
                     << " (node " << (srcNode ? ToString(*srcNode) : TString("<none>")) << ") -> "
                     << channel.DstStageId << " task " << channel.DstTask
@@ -973,8 +999,10 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         const auto [anchor, anchorTables] = readStage("SELECT k FROM A");
         const auto [candidate, candidateTables] = readStage("SELECT k FROM B");
         const auto [incompatible, incompatibleTables] = readStage("SELECT k FROM C");
-        for (const auto& [anchorTasks, scanTasks, keepShuffle] : {
-            std::tuple{4u, 0u, false}, std::tuple{4u, 2u, false}, std::tuple{2u, 4u, false}, std::tuple{4u, 2u, true}
+        for (const auto& [anchorTasks, scanTasks, keepShuffle, differentNodes] : {
+            std::tuple{4u, 0u, false, false}, std::tuple{4u, 2u, false, false}, std::tuple{2u, 4u, false, false},
+            std::tuple{4u, 2u, true, false}, std::tuple{4u, 2u, false, true}, std::tuple{2u, 4u, false, true},
+            std::tuple{4u, 2u, true, true}
         }) {
             auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
             auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
@@ -1011,14 +1039,19 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
             TBuildConfig cfg;
             cfg.ColumnScanThreadsPerNode = 1;
+            if (differentNodes) {
+                cfg.ColumnTableNodes = {{"/Root/A", 1}, {"/Root/B", 2}, {"/Root/C", 2}};
+            }
+            const auto joinedTasks = differentNodes ? anchorTasks : 4;
             for (const bool useV2 : {false, true}) {
                 cfg.UseKqpTasksGraphV2 = useV2;
                 const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(new NKikimrKqp::TPreparedQuery(*prepared), nullptr), cfg);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), joinedTasks);
                 UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), 4);
-                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), 4);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), joinedTasks);
+                UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), joinedTasks);
                 UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
+                UNIT_ASSERT_VALUES_EQUAL(dist.CrossNodePartitionMapChannels, differentNodes && !keepShuffle ? 4 : 0);
                 AssertNoCrossNodeCopyChannels(dist);
             }
         }

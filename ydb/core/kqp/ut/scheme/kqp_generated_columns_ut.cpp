@@ -19,8 +19,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
+#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
-#include <yql/essentials/public/udf/udf_type_builder.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -40,41 +40,6 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 namespace {
-
-constexpr TStringBuf InjectedModuleName = "InjectedForGenerated";
-
-class TInjectedGeneratedUdf final : public NUdf::IUdfModule {
-    class TIncrement final : public NUdf::TBoxedValue {
-        NUdf::TUnboxedValue Run(const NUdf::IValueBuilder*, const NUdf::TUnboxedValuePod* args) const override {
-            return NUdf::TUnboxedValuePod(args[0].Get<i32>() + 1);
-        }
-    };
-
-    void GetAllFunctions(NUdf::IFunctionsSink& sink) const override {
-        sink.Add(NUdf::TStringRef::Of("Increment"));
-    }
-
-    void BuildFunctionTypeInfo(const NUdf::TStringRef& name, NUdf::TType*, const NUdf::TStringRef&,
-        ui32 flags, NUdf::IFunctionTypeInfoBuilder& builder) const override
-    {
-        if (name == NUdf::TStringRef::Of("Increment")) {
-            builder.SimpleSignature<i32(i32)>();
-            if (!(flags & TFlags::TypesOnly)) {
-                builder.Implementation(new TIncrement);
-            }
-        }
-    }
-
-    void CleanupOnTerminate() const override {}
-};
-
-void RegisterInjectedGeneratedUdf(const NMiniKQL::IFunctionRegistry* registry) {
-    auto* mutableRegistry = const_cast<NMiniKQL::IMutableFunctionRegistry*>(
-        dynamic_cast<const NMiniKQL::IMutableFunctionRegistry*>(registry));
-    UNIT_ASSERT(mutableRegistry);
-    mutableRegistry->AddModule(TString(NMiniKQL::StaticModulePrefix) + InjectedModuleName, TString(InjectedModuleName),
-        new TInjectedGeneratedUdf);
-}
 
 static NKikimrConfig::TAppConfig GeneratedColumnsAppConfig(bool enableIndexStreamWrite = true) {
     NKikimrConfig::TAppConfig appConfig;
@@ -1776,30 +1741,29 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(AlterAddUsesNativeRuntimeUdfAndRejectsWasm) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        RegisterInjectedGeneratedUdf(kikimr.GetTestServer().GetFunctionRegistry());
 
         auto client = kikimr.GetQueryClient();
         const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
-        const TString column = "g Int32 NOT NULL GENERATED ALWAYS AS (InjectedForGenerated::Increment(a)) STORED";
-        exec("CREATE TABLE Reference(k Int32 NOT NULL, a Int32 NOT NULL, " + column + ", PRIMARY KEY(k));");
-        exec("CREATE TABLE Building(k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY(k));");
+        const TString column = "g String NOT NULL GENERATED ALWAYS AS (String::AsciiToLower(a)) STORED";
+        exec("CREATE TABLE Reference(k Int32 NOT NULL, a String NOT NULL, " + column + ", PRIMARY KEY(k));");
+        exec("CREATE TABLE Building(k Int32 NOT NULL, a String NOT NULL, PRIMARY KEY(k));");
         for (const TStringBuf table : {"Reference", "Building"}) {
-            exec(TStringBuilder() << "UPSERT INTO " << table << "(k,a) VALUES(1,7),(2,41);");
+            exec(TStringBuilder() << "UPSERT INTO " << table << "(k,a) VALUES(1,\"ABC\"),(2,\"XY\");");
         }
 
         exec("ALTER TABLE Building ADD COLUMN " + column + ";");
         for (const TStringBuf table : {"Reference", "Building"}) {
-            exec(TStringBuilder() << "UPSERT INTO " << table << "(k,a) VALUES(3,-1);");
+            exec(TStringBuilder() << "UPSERT INTO " << table << "(k,a) VALUES(3,\"Z\");");
             const auto result = exec(TStringBuilder() << "SELECT k,g FROM " << table << " ORDER BY k;");
-            CompareYson("[[1;8];[2;42];[3;0]]", FormatResultSetYson(result.GetResultSet(0)));
+            CompareYson("[[1;\"abc\"];[2;\"xy\"];[3;\"z\"]]", FormatResultSetYson(result.GetResultSet(0)));
         }
 
-        exec("CREATE TABLE WasmTarget(k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY(k));");
+        exec("CREATE TABLE WasmTarget(k Int32 NOT NULL, a String NOT NULL, PRIMARY KEY(k));");
         auto& catalog = NUdfStore::NWasm::GetWasmModuleCatalog();
         auto artifact = std::make_shared<NUdfStore::NWasm::TWasmModuleArtifact>();
-        artifact->ModuleName = TString(InjectedModuleName);
+        artifact->ModuleName = "String";
         catalog.Register(artifact);
-        Y_DEFER { catalog.Unregister(TString(InjectedModuleName)); };
+        Y_DEFER { catalog.Unregister("String"); };
 
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         size_t builds = 0;
@@ -1814,16 +1778,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto& appData = runtime.GetAppData();
         const auto* registry = appData.FunctionRegistry;
-        const auto registryWithoutUdf = registry->Clone();
-        RegisterInjectedGeneratedUdf(registry);
+        const auto registryWithoutUdf = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
 
         auto client = kikimr.GetQueryClient();
         const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
-        exec("CREATE TABLE Building(k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY(k));");
-        exec("UPSERT INTO Building(k,a) VALUES(1,7),(2,41);");
+        exec("CREATE TABLE Building(k Int32 NOT NULL, a String NOT NULL, PRIMARY KEY(k));");
+        exec("UPSERT INTO Building(k,a) VALUES(1,\"ABC\"),(2,\"XY\");");
         const TString alter = R"(
-            ALTER TABLE Building ADD COLUMN g Int32 NOT NULL
-                GENERATED ALWAYS AS (InjectedForGenerated::Increment(a)) STORED;
+            ALTER TABLE Building ADD COLUMN g String NOT NULL
+                GENERATED ALWAYS AS (String::AsciiToLower(a)) STORED;
         )";
 
         {
@@ -1842,15 +1805,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT_C(scanStarted, issues);
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, issues);
             UNIT_ASSERT_STRING_CONTAINS(issues, "Failed to prepare generated column program");
-            UNIT_ASSERT_STRING_CONTAINS(issues, "Failed to find UDF function InjectedForGenerated.Increment");
+            UNIT_ASSERT_STRING_CONTAINS(issues, "Failed to find UDF function String.AsciiToLower");
         }
 
         const auto rows = exec("SELECT * FROM Building ORDER BY k;");
-        CompareYson("[[7;1];[41;2]]", FormatResultSetYson(rows.GetResultSet(0)));
+        CompareYson("[[\"ABC\";1];[\"XY\";2]]", FormatResultSetYson(rows.GetResultSet(0)));
 
         exec(alter);
         const auto rebuilt = exec("SELECT k,g FROM Building ORDER BY k;");
-        CompareYson("[[1;8];[2;42]]", FormatResultSetYson(rebuilt.GetResultSet(0)));
+        CompareYson("[[1;\"abc\"];[2;\"xy\"]]", FormatResultSetYson(rebuilt.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(AlterAddCompilerParity) {

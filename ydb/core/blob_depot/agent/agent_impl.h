@@ -11,6 +11,8 @@
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/wilson_ids/wilson.h>
 
+#include <list>
+
 namespace NKikimr::NBlobDepot {
 
 #define ENUMERATE_INCOMING_EVENTS(XX) \
@@ -264,6 +266,7 @@ namespace NKikimr::NBlobDepot {
                 EvPendingEventQueueWatchdog,
                 EvPushMetrics,
                 EvS3GetThrottleWakeup,
+                EvS3ReadResult,
             };
         };
 
@@ -314,6 +317,7 @@ namespace NKikimr::NBlobDepot {
 
                 cFunc(TEvPrivate::EvPushMetrics, HandlePushMetrics);
 
+                fFunc(TEvPrivate::EvS3ReadResult, HandleS3ReadResult);
                 cFunc(TEvPrivate::EvS3GetThrottleWakeup, HandleS3GetThrottleWakeup);
             )
 
@@ -389,6 +393,7 @@ namespace NKikimr::NBlobDepot {
         template<typename TEvent>
         void HandleOtherResponse(TAutoPtr<TEventHandle<TEvent>> ev);
 
+        TRequestsInFlight::node_type ExtractRequest(ui64 id, TRequestsInFlight& map);
         void OnRequestComplete(ui64 id, TRequestSender::TResponse response, TRequestsInFlight& map,
             std::shared_ptr<TEvBlobStorage::TExecutionRelay> executionRelay = nullptr);
         void DropTabletRequest(ui64 id);
@@ -572,6 +577,8 @@ namespace NKikimr::NBlobDepot {
         size_t PendingEventBytes = 0;
         static constexpr size_t MaxPendingEventBytes = 32'000'000; // ~32 MB
         static constexpr TDuration EventExpirationTime = TDuration::Seconds(60);
+        // A query cancellation can unlink pending reads during agent destruction.
+        std::list<ui64> PendingS3Reads;
         std::multimap<TMonotonic, TQuery*> QueryWatchdogMap;
         TIntrusiveListWithAutoDelete<TQuery, TQuery::TDeleter, TExecutingQueries> ExecutingQueries;
         TIntrusiveListWithAutoDelete<TQuery, TQuery::TDeleter, TExecutingQueries> DeletePendingQueries;
@@ -688,7 +695,10 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
-        struct TPendingS3Read {
+        struct TS3Read : TRequestContext {
+            ui64 RequestId;
+            TMonotonic Deadline;
+            std::optional<std::list<ui64>::iterator> Queued;
             TString Key;
             ui32 Offset;
             ui32 Len;
@@ -717,12 +727,14 @@ namespace NKikimr::NBlobDepot {
         ui32 ConsecutiveSuccessfulGetBatches = 0;
         ui32 S3GetsInFlight = 0;
         ui32 S3PutsInFlight = 0;
-        std::deque<TPendingS3Read> PendingS3Reads;
 
-        void IssueOrEnqueueS3Read(TPendingS3Read&& read);
-        void DispatchS3Read(TPendingS3Read&& read);
+        struct TEvS3ReadResult;
+        class TS3ReadReplyActor;
+        void HandleS3ReadResult(TAutoPtr<IEventHandle> ev);
+        void IssueOrEnqueueS3Read(TS3Read& read);
+        void DispatchS3Read(const TS3Read& read);
         void NotifyS3GetSlowDown();
-        void OnS3GetCompleted(bool success, ui64 bytes);
+        void OnS3GetCompleted(bool success);
         void RunPendingS3ReadsIfPossible();
         void HandleS3GetThrottleWakeup();
 

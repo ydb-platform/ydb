@@ -5,6 +5,7 @@
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
@@ -237,10 +238,15 @@ public:
                 }
                 auto* ack = response.mutable_write_response()->add_acks();
                 ack->set_seq_no(seqNo);
+                if (request.write_request().codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
+                    // As the server does: a Kafka batch record is acknowledged by its first sequence number.
+                    if (const auto header = NKafka::ReadKafkaBatchHeader(message.data())) {
+                        ack->set_seq_no(header->BaseSequence);
+                    }
+                }
                 if (producerId == "kafka-packed") {
-                    // One wire record carries both writes (seqNo 7 and 8); its ACK names the first.
+                    // One wire record carries both writes (seqNo 7 and 8).
                     ++WireAcks;
-                    ack->set_seq_no(7);
                     ack->mutable_written()->set_offset(0);
                 } else if (request.write_request().has_tx()) {
                     ack->mutable_written_in_tx();
@@ -387,6 +393,14 @@ private:
 TWriteSessionSettings CompressingSettings(const std::string& name) {
     auto settings = WriteSettings("direct", name);
     settings.Codec(ECodec::GZIP);
+    return settings;
+}
+
+// A writer that puts two messages into one block. Of the SDK codecs only KAFKA_BATCH frames such a block as
+// separate records, which the server acknowledges by the first sequence number the SDK expects.
+TWriteSessionSettings BatchingSettings(const std::string& name) {
+    auto settings = WriteSettings("direct", name);
+    settings.Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1));
     return settings;
 }
 
@@ -917,8 +931,8 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto executor = CreateThreadPoolManagedExecutor(1);
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto settings = CompressingSettings("batch");
-        settings.BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)).CompressionExecutor(executor);
+        auto settings = BatchingSettings("batch");
+        settings.CompressionExecutor(executor);
         auto writer = client.CreateWriteSession(settings);
 
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
@@ -995,9 +1009,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto settings = CompressingSettings("encoded");
-        settings.BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1));
-        auto writer = client.CreateWriteSession(settings);
+        auto writer = client.CreateWriteSession(BatchingSettings("encoded"));
 
         writer->WriteEncoded(WaitForToken(*writer), TWriteMessage::CompressedMessage("encoded", ECodec::GZIP, 3));
         UNIT_ASSERT(client.DescribeTopic(Topic).GetValueSync().IsSuccess());

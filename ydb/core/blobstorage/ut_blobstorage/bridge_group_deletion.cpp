@@ -260,6 +260,97 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         resizeAndCheck({parts.front(), parts.front()}, 3);
     }
 
+    Y_UNIT_TEST(ResizingExplicitBridgeGroupResizesItsDonor) {
+        TEnvironmentSetup env(MakeSettings());
+        env.EnableDonorMode();
+        const ui32 proxy = CreatePoolAndGetGroup(env);
+        const auto parts = GetPileGroups(env, proxy);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        const ui32 part = parts.front();
+
+        const auto initialResize = ResizeGroups(env, {proxy}, 1);
+        UNIT_ASSERT_C(initialResize.GetSuccess(), initialResize.GetErrorDescription());
+        TDataChecker checker(env);
+        checker.Write(proxy);
+        env.Sim(TDuration::Seconds(10));
+
+        const auto before = env.FetchBaseConfig();
+        const auto source = std::ranges::find_if(before.GetVSlot(), [part](const auto& slot) {
+            return slot.GetGroupId() == part;
+        });
+        UNIT_ASSERT(source != before.GetVSlot().end());
+        const auto& location = source->GetVSlotId();
+        const ui32 nodeId = location.GetNodeId();
+        const ui32 pdiskId = location.GetPDiskId();
+        const ui32 vslotId = location.GetVSlotId();
+        const TVDiskID donorId(TGroupId::FromValue(part), source->GetGroupGeneration(), source->GetFailRealmIdx(),
+            source->GetFailDomainIdx(), source->GetVDiskIdx());
+        const auto donorService = MakeBlobStorageVDiskID(nodeId, pdiskId, vslotId);
+        const auto findDonorActor = [&] {
+            return env.Runtime->GetNode(nodeId)->ActorSystem->LookupLocalService(donorService);
+        };
+
+        // Delay replication completion so BSC keeps the source slot as a donor.
+        std::optional<ui32> restartedSize;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvReplDone) {
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvDropDonor) {
+                const auto& drop = *ev->Get<TEvBlobStorage::TEvDropDonor>();
+                return drop.NodeId != nodeId || drop.PDiskId != pdiskId || drop.VSlotId != vslotId;
+            }
+            if (ev->GetTypeRewrite() == NPDisk::TEvYardInit::EventType && ev->Sender.NodeId() == nodeId) {
+                const auto& init = *ev->Get<NPDisk::TEvYardInit>();
+                if (init.SlotId == vslotId && init.VDisk.GroupID == donorId.GroupID) {
+                    UNIT_ASSERT_VALUES_EQUAL(init.VDisk, donorId);
+                    restartedSize = init.GroupSizeInUnits;
+                }
+            }
+            return true;
+        };
+
+        ReassignOneDisk(env, part);
+        env.Sim(TDuration::Seconds(10));
+        const auto checkDonor = [&] {
+            const auto config = env.FetchBaseConfig();
+            for (const auto& slot : config.GetVSlot()) {
+                for (const auto& donor : slot.GetDonors()) {
+                    const auto& id = donor.GetVSlotId();
+                    if (id.GetNodeId() == nodeId && id.GetPDiskId() == pdiskId && id.GetVSlotId() == vslotId) {
+                        UNIT_ASSERT_VALUES_EQUAL(VDiskIDFromVDiskID(donor.GetVDiskId()), donorId);
+                        const auto actor = findDonorActor();
+                        UNIT_ASSERT(actor && env.Runtime->GetActor(actor));
+                        return;
+                    }
+                }
+            }
+            UNIT_FAIL("donor is missing from the configuration");
+        };
+        checkDonor();
+
+        const auto originalActor = findDonorActor();
+        const auto& pdisk = env.PDiskMockStates.at({nodeId, pdiskId});
+        const ui32 weight = pdisk->GetNumActiveSlots();
+        const auto resize = ResizeGroups(env, {proxy}, 2);
+        UNIT_ASSERT_C(resize.GetSuccess(), resize.GetErrorDescription());
+        env.Sim(TDuration::Seconds(10));
+        checkDonor();
+        UNIT_ASSERT_VALUES_EQUAL(pdisk->GetNumActiveSlots(), weight + 1);
+
+        UNIT_ASSERT_VALUES_EQUAL(findDonorActor(), originalActor);
+        restartedSize.reset();
+        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
+            new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, donorId)), nodeId);
+        env.Sim(TDuration::Seconds(10));
+        checkDonor();
+        UNIT_ASSERT_VALUES_UNEQUAL(findDonorActor(), originalActor);
+        UNIT_ASSERT(restartedSize);
+        UNIT_ASSERT_VALUES_EQUAL(*restartedSize, 2);
+        UNIT_ASSERT_VALUES_EQUAL(pdisk->GetNumActiveSlots(), weight + 1);
+        env.Runtime->FilterFunction = {};
+    }
+
     Y_UNIT_TEST(ResizingSplitBridgeGroupIsAtomic) {
         const auto registry = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
         TEnvironmentSetup env(MakeSettings());

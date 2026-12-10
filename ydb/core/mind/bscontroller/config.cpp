@@ -28,7 +28,7 @@ namespace NKikimr::NBsController {
 
             void Execute() {
                 ApplyUpdates();
-                PublishVDiskOverrides();
+                PublishVDiskSettings();
 
                 for (auto &pair : Services) {
                     const TNodeId &nodeId = pair.first;
@@ -82,11 +82,9 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            // NodeWarden latches the pool override from the VDisk record when the VDisk starts. Resend the records
-            // of every VDisk, donors included, whose pool override may have changed: groups of pools with a changed
-            // override and groups moved to another pool. Group generation stays put, and a running VDisk keeps the
-            // mode it latched.
-            void PublishVDiskOverrides() {
+            // Resend slot records when pool overrides may have changed or the group was resized. Donors
+            // retain their own generation and receive the new size through the slot record.
+            void PublishVDiskSettings() {
                 THashSet<TGroupId> groups;
                 const auto& storagePoolGroups = State.StoragePoolGroups.Get();
                 for (const TBoxStoragePoolId& poolId : State.VDiskOverridesChanged) {
@@ -96,7 +94,8 @@ namespace NKikimr::NBsController {
                     }
                 }
                 for (auto&& [base, overlay] : State.Groups.Diff()) {
-                    if (base && overlay->second && base->second->StoragePoolId != overlay->second->StoragePoolId) {
+                    if (base && overlay->second && (base->second->StoragePoolId != overlay->second->StoragePoolId ||
+                            base->second->GroupSizeInUnits != overlay->second->GroupSizeInUnits)) {
                         groups.insert(overlay->first);
                     }
                 }

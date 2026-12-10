@@ -618,6 +618,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 }
                 return PrepareSwitchover(record);
             }
+            if (NeedsIndexParentCheck(desc.GetTable())) {
+                return DescribeIndexParent();
+            }
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
@@ -1112,7 +1115,60 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"status", status},
             {"reason", error});
 
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !PendingError) {
+            // A create committed before a controller restart may have left our destination at the path.
+            PendingError = TRefusal{.PathVersion = 0, .Status = status, .Reason = error};
+            return ProbeOwnDst();
+        }
+
         Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, status, error));
+        PassAway();
+    }
+
+    void ProbeOwnDst() {
+        if (!PipeCache) {
+            PipeCache = MakePipePerNodeCacheID(false);
+        }
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(DstPath), SchemeShardId));
+        Become(&TThis::StateProbeOwnDst);
+    }
+
+    STATEFN(StateProbeOwnDst) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateProbeOwnDst"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleProbe);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleProbe(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        TPathId own;
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            if (record.GetPathDescription().HasTable() && HasOwnMark(record.GetPathDescription().GetTable())) {
+                own = TPathId(record.GetPathOwnerId(), record.GetPathId());
+            }
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusRedirectDomain:
+        case NKikimrScheme::StatusNameConflict:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusPreconditionFailed:
+            break;
+        default:
+            return Retry();
+        }
+
+        YDB_LOG_INFO("Destination probed after error",
+            {"ownDstPathId", own});
+        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId,
+            PendingError->Status, PendingError->Reason, own));
         PassAway();
     }
 
@@ -1131,6 +1187,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             DescribeSrcPath();
         } else if (state == &TThis::StateDescribeDstPath) {
             DescribeDstPath();
+        } else if (state == &TThis::StateProbeOwnDst) {
+            ProbeOwnDst();
         } else if (state == &TThis::StateDescribeIndexParent) {
             DescribeIndexParent();
         } else if (state == &TThis::StateExecuteSchemeTx) {
@@ -1194,7 +1252,9 @@ public:
             bool initialScan,
             TReplication::EState desiredState,
             bool switchover,
-            TTopicMirrorSettings&& topicMirror)
+            TTopicMirrorSettings&& topicMirror,
+            bool strictOwnership = false,
+            bool probeOnly = false)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , YdbProxy(proxy)
@@ -1207,7 +1267,7 @@ public:
         , Mode(mode)
         , Consistency(consistency)
         , InitialScan(initialScan)
-        , RequireOwnMark(InitialScan && Consistency == EConsistencyLevel::Global)
+        , RequireOwnMark(strictOwnership || (InitialScan && Consistency == EConsistencyLevel::Global))
         , Switchover(switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1219,11 +1279,18 @@ public:
         , TopicMirror(std::move(topicMirror))
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
         , Database(database)
+        , StrictOwnership(strictOwnership)
+        , ProbeOnly(probeOnly)
     {
     }
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (ProbeOnly) {
+            // Only whether a create committed before a restart left our destination; the source is not needed.
+            return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
+        }
+
         AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         switch (Kind) {
         case TReplication::ETargetKind::Table:
@@ -1287,8 +1354,11 @@ private:
         TString Reason;
     };
     std::optional<TRefusal> SwitchoverRefusal;
+    std::optional<TRefusal> PendingError;
     bool NeedToCheck = false;
     bool AssignOwner = false;
+    const bool StrictOwnership;
+    const bool ProbeOnly;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
@@ -1355,7 +1425,7 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
+IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
 
@@ -1373,16 +1443,18 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
         EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
-        IsSwitchover(replication->GetConfig()));
+        IsSwitchover(replication->GetConfig()),
+        IsSchemaSync(replication->GetConfig()), probeOnly);
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
         const TString& database, const TPathId& pathId,
         ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
         EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
-        TReplication::EState desiredState, bool switchover)
+        TReplication::EState desiredState, bool switchover, bool strictOwnership, bool probeOnly)
 {
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath, mode, consistency, database, initialScan, desiredState, switchover, {});
+    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath, mode, consistency, database, initialScan, desiredState, switchover, {},
+        strictOwnership, probeOnly);
 }
 
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

@@ -10055,6 +10055,125 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TTableReplicationConfig::IMPORTING);
     }
 
+    // A rejected restore proposal cancels the import. The item that failed keeps a stale Proposed
+    // substate although its transaction will never acknowledge, so the cancellation must not wait for
+    // it forever: the import finishes as CANCELLED, records the failure and restores the policy.
+    Y_UNIT_TEST(ImportCancelledWhenRestoreProposalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        auto a = GenerateTestData(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )", {{"a", 1}});
+        a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+        auto b = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}}), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ui64 restoreTxId = 0;
+        bool rejected = false;
+        auto proposeObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore) {
+                    restoreTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (restoreTxId && record.GetTxId() == restoreTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                // The restore proposal is rejected: its transaction mapping is erased, so nothing
+                // will ever acknowledge this item
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection");
+                rejected = true;
+            }
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              index_population_mode: INDEX_POPULATION_MODE_IMPORT
+              items {
+                source_prefix: "a"
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+
+        const auto response = TestGetImport(runtime, importId, "/MyRoot", {Ydb::StatusIds::CANCELLED});
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response.GetResponse().GetEntry().GetIssues()),
+            "Injected restore rejection");
+
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& policy = implDesc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
+        UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+    }
+
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {
         ShouldSucceedOnIndexedTableImpl(Materialized, R"(
             columns {

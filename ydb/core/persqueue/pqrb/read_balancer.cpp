@@ -1235,7 +1235,6 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     };
 
     preserveLocalFields(config, localConfig, {
-        TConfig::kIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
         TConfig::kTopicNameFieldNumber,

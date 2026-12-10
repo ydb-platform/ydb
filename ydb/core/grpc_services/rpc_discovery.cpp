@@ -3,7 +3,9 @@
 #include "rpc_calls.h"
 #include "rpc_kqp_base.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -43,7 +45,12 @@ public:
     {}
 
     void Bootstrap() {
-        const TString database = Request->NormalizePath(Request->GetProtoRequest()->database());
+        const TString& requestedDatabase = Request->GetProtoRequest()->database();
+        const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
+            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, requestedDatabase)
+            : requestedDatabase;
+        const TString database = Request->NormalizePath(resolvedDatabase);
+
         // request endpoints
         const auto& request = *Request->GetProtoRequest();
         const bool longPolling = IsDiscoveryLongPollingEnabled();

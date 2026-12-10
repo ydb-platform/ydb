@@ -1854,7 +1854,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                     DependencyColumnNames: ["d"]
                 }
             }
-        )pb", {{NKikimrScheme::StatusInvalidParameter, "Adding a column with a GENERATED ALWAYS AS expression is not supported"}});
+        )pb", {{NKikimrScheme::StatusInvalidParameter, Stored
+            ? "Adding a STORED GENERATED column requires a column build operation"
+            : "Adding a column with a GENERATED ALWAYS AS expression is not supported"}});
 
         auto describe = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT(!FindColumn(describe, "g"));

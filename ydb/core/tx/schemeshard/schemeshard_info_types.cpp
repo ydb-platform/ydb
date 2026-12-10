@@ -893,7 +893,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             if (col.HasDefaultFromExpression()) {
                 const auto& defaultExpression = col.GetDefaultFromExpression();
                 const bool stored = defaultExpression.GetStored();
-                if (source) {
+                if (source && (defaultExpression.GetWritable() || !stored)) {
                     errStr = defaultExpression.GetWritable()
                         ? "Adding a column with a DEFAULT expression is not supported"
                         : "Adding a column with a GENERATED ALWAYS AS expression is not supported";

@@ -737,6 +737,17 @@ void AssertDirectRead(const std::unique_ptr<TEventHandle<NDDisk::TEvReadResult>>
 
 Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
 
+    Y_UNIT_TEST(PersistentBufferSectorMatchIncludesSignatureCorrection) {
+        for (bool corrected : {false, true}) {
+            NDDisk::TPersistentBufferSectorInfo sector{};
+            sector.Checksum = 42;
+            sector.HasSignatureCorrection = corrected;
+            UNIT_ASSERT(sector.MatchesPayload(42, corrected));
+            UNIT_ASSERT(!sector.MatchesPayload(43, corrected));
+            UNIT_ASSERT(!sector.MatchesPayload(42, !corrected));
+        }
+    }
+
     Y_UNIT_TEST(SyncRejectsPayloadSizeMismatch) {
         for (const bool enableChecksums : {false, true}) {
             for (const bool checkChecksumBeforeWrite : {false, true}) {

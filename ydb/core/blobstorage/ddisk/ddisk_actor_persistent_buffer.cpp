@@ -505,7 +505,7 @@ namespace NKikimr::NDDisk {
                     const ui64 expected = useIncomingChecksums && !signatureCorrected
                         ? incomingChecksums[i] ^ PersistentBufferUniqueId
                         : CalculateChecksum(it);
-                    if (data.Sectors[i + 1].Checksum != expected) {
+                    if (!data.Sectors[i + 1].MatchesPayload(expected, signatureCorrected)) {
                         dataEqual = false;
                         break;
                     }

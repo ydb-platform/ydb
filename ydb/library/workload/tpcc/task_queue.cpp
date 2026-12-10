@@ -83,6 +83,10 @@ public:
         return RunningInternalCount.load(std::memory_order_relaxed);
     }
 
+    void SetInflightLimit(size_t limit) override {
+        MaxRunningInternal.store(limit, std::memory_order_relaxed);
+    }
+
 private:
     void RunThread(size_t threadId);
     void ProcessSleepingTasks(size_t threadId, TPerThreadContext& context, Clock::time_point now);
@@ -92,7 +96,7 @@ private:
 
 private:
     size_t ThreadCount;
-    size_t MaxRunningInternal;
+    std::atomic<size_t> MaxRunningInternal;
     size_t MaxReadyInternal;
     size_t MaxReadyExternal;
     std::shared_ptr<TLog> Log;
@@ -116,7 +120,6 @@ TTaskQueue::TTaskQueue(size_t threadCount,
     , MaxReadyExternal(maxReadyExternal)
     , Log(std::move(log))
 {
-    Y_UNUSED(MaxRunningInternal);
     if (ThreadCount == 0) {
         LOG_E("Zero TaskQueue threads");
         throw std::invalid_argument("Thread count must be greater than zero");
@@ -187,13 +190,14 @@ void TTaskQueue::AsyncSleep(std::coroutine_handle<> handle, size_t threadHint, s
 bool TTaskQueue::IncInflight(std::coroutine_handle<> handle, size_t threadHint) {
     auto prevRunningCount = RunningInternalCount.fetch_add(1, std::memory_order_relaxed);
 
+    const size_t limit = MaxRunningInternal.load(std::memory_order_relaxed);
     // no limit
-    if (MaxRunningInternal == 0) {
+    if (limit == 0) {
         return false;
     }
 
     // if we are within the limit, do not suspend
-    if (prevRunningCount < MaxRunningInternal) {
+    if (prevRunningCount < limit) {
         return false;
     }
 
@@ -239,14 +243,13 @@ void TTaskQueue::ProcessInflightQueue(
     TPerThreadContext& context,
     std::optional<ui64>& internalInflightWaitTimeMs)
 {
-    if (MaxRunningInternal == 0) {
-        return;
-    }
-
-    while (!context.InflightWaitingTasksInternal.Empty()
-            && RunningInternalCount.load(std::memory_order_relaxed) < MaxRunningInternal) {
+    while (!context.InflightWaitingTasksInternal.Empty()) {
+        const size_t limit = MaxRunningInternal.load(std::memory_order_relaxed);
+        if (limit != 0 && RunningInternalCount.load(std::memory_order_relaxed) >= limit) {
+            break;
+        }
         auto runningCount = RunningInternalCount.fetch_add(1, std::memory_order_relaxed);
-        if (runningCount >= MaxRunningInternal) {
+        if (limit != 0 && runningCount >= limit) {
             RunningInternalCount.fetch_sub(1, std::memory_order_relaxed);
             break;
         }

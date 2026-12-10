@@ -353,7 +353,8 @@ class YdbCliHelper:
     @classmethod
     @allure.step
     def create_tpcc_executions(cls, remote_cli_path: str, path: str, bench_time: float, warehouses: int = 10, threads: int = 0, warmup: float = 0.,
-                               tx_mode: TxMode = TxMode.SerializableRW, users=['']) -> list[tuple[str, remote_execution.LongRemoteExecution]]:
+                               tx_mode: TxMode = TxMode.SerializableRW, users=[''],
+                               adaptive_inflight: bool = False) -> list[tuple[str, remote_execution.LongRemoteExecution]]:
         executions = []
         for user in users:
             cmd = cls.get_cli_command(remote_cli_path)
@@ -363,6 +364,8 @@ class YdbCliHelper:
             if warmup > 0:
                 cmd += ['--warmup', f'{warmup}s']
             cmd += ['--time', f'{bench_time}s', '--warehouses', str(warehouses)]
+            if adaptive_inflight:
+                cmd.append('--adaptive-inflight')
             if threads:
                 cmd += ['--threads', str(threads)]
 

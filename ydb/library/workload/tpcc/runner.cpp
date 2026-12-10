@@ -35,6 +35,20 @@ namespace {
 //-----------------------------------------------------------------------------
 
 constexpr auto GracefulShutdownTimeout = std::chrono::seconds(20);
+constexpr auto AdaptiveInflightSettleTime = std::chrono::seconds(15);
+constexpr auto AdaptiveInflightSampleTime = std::chrono::seconds(30);
+constexpr auto AdaptiveInflightFinalWarmup = std::chrono::seconds(60);
+constexpr size_t AdaptiveInflightInitialLimit = 3780;
+constexpr double AdaptiveInflightMaxFailureRate = 0.01;
+constexpr double AdaptiveInflightMinThroughputGain = 1.02;
+constexpr double AdaptiveInflightMaxP99Increase = 1.25;
+
+struct TInflightSample {
+    double SuccessfulPerSecond = 0;
+    double MaxFailureRate = 0;
+    ui64 NewOrderP99 = 0;
+};
+
 constexpr auto MinWarmupPerTerminalMs = std::chrono::milliseconds(10);
 constexpr uint32_t MaxAdaptiveWarmupSeconds = 60 * 60;
 
@@ -71,6 +85,8 @@ private:
 
     void CollectDataToDisplay(Clock::time_point now);
     void CollectStatistics(TAllStatistics& statistics);
+    void UpdateAdaptiveInflight(Clock::time_point now);
+    void SetAdaptiveInflightLimit(size_t limit, Clock::time_point now);
     void CalculateStatusData(Clock::time_point now, TRunDisplayData& data);
 
     void UpdateDisplayTextMode();
@@ -103,6 +119,14 @@ private:
     std::vector<std::unique_ptr<TTerminal>> Terminals;
 
     std::unique_ptr<ITaskQueue> TaskQueue;
+
+    size_t InflightLimit = 0;
+    size_t BestInflightLimit = 0;
+    TInflightSample BestInflightSample;
+    bool InflightLimitFixed = false;
+    bool SearchingLowerInflightLimit = false;
+    Clock::time_point InflightSampleStart;
+    std::unique_ptr<TTerminalStats> InflightSampleBaseline;
 
     Clock::time_point WarmupStartTs;
     Clock::time_point WarmupStopDeadline;
@@ -243,9 +267,12 @@ TPCCRunner::TPCCRunner(const NConsoleClient::TClientCommand::TConfig& connection
     const size_t maxTerminalsPerThread = (terminalsCount + threadCount - 1) / threadCount;
     const size_t maxReadyTransactions = maxTerminalsPerThread * MaxPerTerminalTransactionsInflight;
 
+    InflightLimit = Config.AdaptiveInflight
+        ? std::min<size_t>(AdaptiveInflightInitialLimit, Config.MaxInflight)
+        : Config.MaxInflight;
     TaskQueue = CreateTaskQueue(
         threadCount,
-        Config.MaxInflight,
+        InflightLimit,
         maxTerminalsPerThread,
         maxReadyTransactions,
         Log);
@@ -423,13 +450,25 @@ void TPCCRunner::RunSync() {
         Terminals[startedTerminalId]->Start();
     }
 
+    InflightSampleStart = Clock::now() + AdaptiveInflightSettleTime;
+
     while (!GetGlobalInterruptSource().stop_requested()) {
         now = Clock::now();
         if (now >= WarmupStopDeadline) {
             break;
         }
 
-        UpdateDisplayIfNeeded(Clock::now());
+        if (Config.AdaptiveInflight && !InflightLimitFixed) {
+            UpdateAdaptiveInflight(now);
+        }
+        UpdateDisplayIfNeeded(now);
+    }
+
+    if (Config.AdaptiveInflight) {
+        if (BestInflightLimit != 0 && BestInflightLimit != InflightLimit) {
+            SetAdaptiveInflightLimit(BestInflightLimit, Clock::now());
+        }
+        LOG_I("TPC-C measurement inflight limit: " << InflightLimit);
     }
 
     StopWarmup.store(true, std::memory_order_relaxed);
@@ -624,6 +663,87 @@ void TPCCRunner::CollectDataToDisplay(Clock::time_point now) {
     DataToDisplay.swap(newDisplayData);
 }
 
+void TPCCRunner::SetAdaptiveInflightLimit(size_t limit, Clock::time_point now) {
+    InflightLimit = limit;
+    TaskQueue->SetInflightLimit(limit);
+    InflightSampleBaseline.reset();
+    InflightSampleStart = now + AdaptiveInflightSettleTime;
+}
+
+void TPCCRunner::UpdateAdaptiveInflight(Clock::time_point now) {
+    if (now >= WarmupStopDeadline - AdaptiveInflightFinalWarmup) {
+        if (BestInflightLimit != 0 && BestInflightLimit != InflightLimit) {
+            SetAdaptiveInflightLimit(BestInflightLimit, now);
+        }
+        InflightLimitFixed = true;
+        return;
+    }
+
+    if (now < InflightSampleStart ||
+        (InflightSampleBaseline && now < InflightSampleStart + AdaptiveInflightSampleTime)) {
+        return;
+    }
+
+    auto current = std::make_unique<TTerminalStats>(Config.HighResHistogram);
+    for (const auto& stats : PerThreadTerminalStats) {
+        stats->Collect(*current);
+    }
+    if (!InflightSampleBaseline) {
+        InflightSampleBaseline = std::move(current);
+        InflightSampleStart = now;
+        return;
+    }
+
+    TInflightSample sample;
+    const auto seconds = std::chrono::duration<double>(now - InflightSampleStart).count();
+    for (size_t type = 0; type < GetEnumItemsCount<ETransactionType>(); ++type) {
+        const auto tx = static_cast<ETransactionType>(type);
+        const auto& stats = current->GetStats(tx);
+        const auto& baseline = InflightSampleBaseline->GetStats(tx);
+        const auto ok = stats.OK.load(std::memory_order_relaxed) - baseline.OK.load(std::memory_order_relaxed);
+        const auto failed = stats.Failed.load(std::memory_order_relaxed) - baseline.Failed.load(std::memory_order_relaxed);
+        sample.SuccessfulPerSecond += ok / seconds;
+        if (ok + failed > 0) {
+            sample.MaxFailureRate = std::max(sample.MaxFailureRate, double(failed) / (ok + failed));
+        }
+        if (tx == ETransactionType::NewOrder && ok > 0) {
+            auto histogram = stats.LatencyHistogramMs;
+            histogram.Sub(baseline.LatencyHistogramMs);
+            sample.NewOrderP99 = histogram.GetValueAtPercentile(99);
+        }
+    }
+
+    LOG_I("TPC-C warmup inflight limit: " << InflightLimit
+        << ", successful tx/s: " << sample.SuccessfulPerSecond
+        << ", worst transaction failure rate: " << sample.MaxFailureRate
+        << ", NewOrder p99 ms: " << sample.NewOrderP99);
+
+    const bool healthy = sample.SuccessfulPerSecond > 0 && sample.MaxFailureRate <= AdaptiveInflightMaxFailureRate;
+    const auto ceiling = static_cast<size_t>(Config.MaxInflight);
+    if (BestInflightLimit == 0 && !healthy && InflightLimit > 1) {
+        SearchingLowerInflightLimit = true;
+        SetAdaptiveInflightLimit(std::max<size_t>(1, InflightLimit / 2), now);
+        return;
+    }
+
+    const bool improved = BestInflightLimit == 0 ||
+        (sample.SuccessfulPerSecond >= BestInflightSample.SuccessfulPerSecond * AdaptiveInflightMinThroughputGain &&
+         sample.NewOrderP99 <= std::max(1.0, BestInflightSample.NewOrderP99 * AdaptiveInflightMaxP99Increase));
+    if (healthy && improved) {
+        BestInflightLimit = InflightLimit;
+        BestInflightSample = sample;
+        if (!SearchingLowerInflightLimit && InflightLimit < ceiling &&
+            now + AdaptiveInflightSettleTime + AdaptiveInflightSampleTime + AdaptiveInflightFinalWarmup < WarmupStopDeadline) {
+            SetAdaptiveInflightLimit(std::min(ceiling, InflightLimit + std::max<size_t>(1, InflightLimit / 4)), now);
+            return;
+        }
+    }
+    if (BestInflightLimit != 0 && BestInflightLimit != InflightLimit) {
+        SetAdaptiveInflightLimit(BestInflightLimit, now);
+    }
+    InflightLimitFixed = true;
+}
+
 void TPCCRunner::CollectStatistics(TAllStatistics& statistics) {
     for (size_t i = 0; i < PerThreadTerminalStats.size(); ++i) {
         PerThreadTerminalStats[i]->Collect(*statistics.StatVec[i].TerminalStats);
@@ -815,6 +935,9 @@ void TPCCRunner::PrintFinalResultJson() {
     summary.InsertValue("tpmc", DataToDisplay->StatusData.Tpmc);
     summary.InsertValue("efficiency", DataToDisplay->StatusData.Efficiency);
     summary.InsertValue("max_sessions", static_cast<long long>(Config.MaxInflight));
+    if (Config.AdaptiveInflight) {
+        summary.InsertValue("inflight_limit", static_cast<long long>(InflightLimit));
+    }
     summary.InsertValue("threads", static_cast<long long>(Config.ThreadCount));
     summary.InsertValue("warmup_seconds", static_cast<long long>(Config.WarmupDuration.Seconds()));
 

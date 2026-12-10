@@ -331,6 +331,8 @@ private:
     void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplicationController::TCdcChecksumAttempt& attempt,
         NIceDb::TNiceDb& db, TInstant now);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
+    bool AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now);
+    void RunTxChecksum(const TActorContext& ctx);
     void ProgressChecksumsAndAlters(const TActorContext& ctx);
 
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);

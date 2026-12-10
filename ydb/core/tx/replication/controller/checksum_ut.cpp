@@ -1304,6 +1304,61 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(status.last_results_size(), 0);
     }
 
+    Y_UNIT_TEST_TWIN(StateSwitchAbortsDestinationScan, Done) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+
+        auto control = Checkpoint();
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        SetResult(control, Ydb::StatusIds::SUCCESS).MutableChecksum()->SetHash("0000000000000000");
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        runtime.WaitFor("first completed comparison", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetTargets(0).GetChecksumStatus().last_results_size() == 1;
+        }, TDuration::Seconds(10));
+
+        const auto controller = ResolveTablet(runtime, info.ControllerId);
+        TBlockEvents<NChecksum::TEvResult> holdScan(runtime, [&](const auto& ev) { return ev->Recipient == controller; });
+        control = Checkpoint(100, 20);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        SetResult(control, Ydb::StatusIds::SUCCESS).MutableChecksum()->SetHash("0000000000000000");
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        runtime.WaitFor("destination scan", [&] { return !holdScan.empty(); }, TDuration::Seconds(10));
+
+        auto request = MakeHolder<TEvController::TEvAlterReplication>();
+        info.PathId.ToProto(request->Record.MutablePathId());
+        request->Record.MutableConfig()->CopyFrom(info.Config);
+        request->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("root@builtin");
+        request->Record.MutableOperationId()->SetTxId(1000);
+        if (Done) {
+            request->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
+        } else {
+            request->Record.MutableSwitchState()->MutablePaused();
+        }
+        const auto reply = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)));
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED));
+        runtime.WaitFor("replication state switch", [&] {
+            const auto description = DescribeReplication(env, info);
+            const auto& state = description->Get()->Record.GetState();
+            return Done ? state.HasDone() : state.HasPaused();
+        }, TDuration::Seconds(30));
+
+        holdScan.Stop().Unblock();
+        RestartController(env, info.ControllerId);
+        const auto description = DescribeReplication(env, info);
+        const auto& status = description->Get()->Record.GetTargets(0).GetChecksumStatus();
+        UNIT_ASSERT(status.has_finished_at());
+        UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::ABORTED);
+        UNIT_ASSERT_VALUES_EQUAL(status.last_results_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(status.last_results(0).source_snapshot().tx_id(), 10);
+    }
+
     Y_UNIT_TEST(DisabledControlsAdvanceWithoutAlteringSchema) {
         TEnv env;
         const auto info = StartReplication(env);

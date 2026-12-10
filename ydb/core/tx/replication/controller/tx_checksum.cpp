@@ -98,10 +98,12 @@ void TController::TTargetChecksums::PruneResults(const TKey& key, NIceDb::TNiceD
 
 void TController::UpdateChecksumAttempt(const TKey& key, TRowVersion version, TAttempt& attempt, NIceDb::TNiceDb& db, TInstant now) {
     auto& checksums = ChecksumStates.at(key);
-    const bool global = Find(key.first)->GetConfig().GetConsistencySettings().HasGlobal();
+    const auto replication = Find(key.first);
     const auto& source = attempt.GetSourceResult();
-    if (global) {
+    if (replication->GetConfig().GetConsistencySettings().HasGlobal()) {
         Fail(attempt, Ydb::StatusIds::UNSUPPORTED, "Destination checksum comparisons are unsupported for GLOBAL replication");
+    } else if (replication->GetDesiredState() == TReplication::EState::Paused || replication->GetDesiredState() == TReplication::EState::Done) {
+        Fail(attempt, Ydb::StatusIds::ABORTED, "Checksum aborted by replication state switch");
     } else if (attempt.HasSourceResult() && source.GetStatus() != Ydb::StatusIds::SUCCESS) {
         attempt.SetLocalStatus(source.GetStatus());
         *attempt.MutableIssues() = source.GetIssues();
@@ -200,14 +202,38 @@ void TController::SaveChecksumSnapshot(const TKey& key, TRowVersion snapshot,
         Ydb::StatusIds::StatusCode status, NIceDb::TNiceDb& db, TInstant now) {
     const auto version = TRowVersion::FromProto(SchemaBarriers.at(key).Schema.GetVersion());
     auto& attempt = ChecksumStates.at(key).Records->Attempts.at(version);
-    if (!attempt.HasDestinationSnapshot() && !attempt.HasFinishedAtUs()) {
-        if (status == Ydb::StatusIds::SUCCESS) {
-            snapshot.ToProto(attempt.MutableDestinationSnapshot());
-        } else {
-            Fail(attempt, status, "Cannot retain destination checksum snapshot");
-        }
-        UpdateChecksumAttempt(key, version, attempt, db, now);
+    if (attempt.HasDestinationSnapshot()) {
+        return;
     }
+    if (status == Ydb::StatusIds::SUCCESS) {
+        snapshot.ToProto(attempt.MutableDestinationSnapshot());
+        if (attempt.HasFinishedAtUs()) {
+            // Retain the snapshot ID for cleanup if the attempt ended during acquisition.
+            WriteAttempt(db, key, version, attempt);
+            return;
+        }
+    } else if (!attempt.HasFinishedAtUs()) {
+        Fail(attempt, status, "Cannot retain destination checksum snapshot");
+    } else {
+        return;
+    }
+    UpdateChecksumAttempt(key, version, attempt, db, now);
+}
+
+bool TController::AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now) {
+    bool aborted = false;
+    for (auto* target : replication.GetTargets()) {
+        const TKey key{replication.GetId(), target->GetId()};
+        if (auto* state = ChecksumStates.FindPtr(key)) {
+            for (auto& [version, attempt] : state->Records->Attempts) {
+                if (!attempt.HasFinishedAtUs()) {
+                    UpdateChecksumAttempt(key, version, attempt, db, now);
+                    aborted = true;
+                }
+            }
+        }
+    }
+    return aborted;
 }
 
 bool TController::HasChecksumReads(const TKey& key) const {
@@ -458,6 +484,10 @@ void TController::Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ct
 
 void TController::Handle(TEvents::TEvWakeup::TPtr&, const TActorContext& ctx) {
     ChecksumTimerScheduled = false;
+    RunTxChecksum(ctx);
+}
+
+void TController::RunTxChecksum(const TActorContext& ctx) {
     Execute(new TTxChecksum(this), ctx);
 }
 

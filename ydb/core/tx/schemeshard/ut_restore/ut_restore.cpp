@@ -9912,7 +9912,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
 
-        const auto response = TestGetImport(runtime, importId, "/MyRoot", {Ydb::StatusIds::CANCELLED});
+        const auto response = TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response.GetResponse().GetEntry().GetIssues()),
             "Injected restore rejection");
 
@@ -9921,6 +9921,170 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto& policy = implDesc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
         UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
         UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+    }
+
+    // Materialized import of a table with a compact fulltext index: both the table data and the
+    // posting table data are imported as is, so the impl table is created with the temporary
+    // KeepEraseMarkers policy which the import has to reset afterwards
+    struct TCompactFulltextImportEnv {
+        TPortManager PortManager;
+        const ui16 Port;
+        TS3Mock S3Mock;
+
+        TCompactFulltextImportEnv()
+            : Port(PortManager.GetPort())
+            , S3Mock(MakeDump(), TS3Mock::TSettings(Port))
+        {
+            UNIT_ASSERT(S3Mock.Start());
+        }
+
+        TString Request() const {
+            return Sprintf(R"(
+                ImportFromS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  index_population_mode: INDEX_POPULATION_MODE_IMPORT
+                  items {
+                    source_prefix: "a"
+                    destination_path: "/MyRoot/Table"
+                  }
+                }
+            )", Port);
+        }
+
+    private:
+        static THashMap<TString, TString> MakeDump() {
+            auto a = GenerateTestData(R"(
+                columns {
+                  name: "key"
+                  type { optional_type { item { type_id: UINT64 } } }
+                }
+                columns {
+                  name: "value"
+                  type { optional_type { item { type_id: UTF8 } } }
+                }
+                primary_key: "key"
+                indexes {
+                  name: "index"
+                  index_columns: "value"
+                  global_fulltext_plain_index {
+                    fulltext_settings {
+                      columns: {
+                        column: "value"
+                        analyzers: {
+                          tokenizer: STANDARD
+                          use_filter_lowercase: true
+                        }
+                      }
+                    }
+                  }
+                }
+            )", {{"a", 1}});
+            // The key is an integer, so it can't be produced by the generic generator
+            a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+            auto b = GenerateTestData(R"(
+                columns {
+                  name: "__ydb_token"
+                  type { type_id: UTF8 }
+                }
+                columns {
+                  name: "__ydb_generation"
+                  type { type_id: UINT64 }
+                  from_sequence { name: "__ydb_gen_sequence" }
+                }
+                columns {
+                  name: "__ydb_max_id"
+                  type { type_id: UINT64 }
+                }
+                columns {
+                  name: "__ydb_added"
+                  type { type_id: BOOL }
+                }
+                columns {
+                  name: "__ydb_segment"
+                  type { type_id: STRING }
+                }
+                primary_key: "__ydb_token"
+                primary_key: "__ydb_generation"
+                primary_key: "__ydb_max_id"
+            )", {{"b", 1}});
+            b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+            return ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}});
+        }
+    };
+
+    void AssertCompactFulltextEraseMarkersReset(TTestBasicRuntime& runtime) {
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& policy = implDesc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
+        UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+    }
+
+    // The reset alter may commit before its notification is processed. A restart in that window must
+    // not lose the import: it has to reattach to the persisted transaction id and finish instead of
+    // waiting for it forever (the policy already matches, so the reset list is empty).
+    Y_UNIT_TEST(CompactFulltextCancelReattachesToPersistedFinalizeAfterRestart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Delay the finalization alter, so the import is cancelled before the policy is restored:
+        // the cancellation proposes the reset alter itself
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 resetTxId = 0;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    resetTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> notifications(runtime, [&](const auto& ev) {
+            return resetTxId && ev->Get()->Record.GetTxId() == resetTxId;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.WaitFor("reset alter notification", [&] { return !notifications.empty(); });
+
+        // The alter is committed, but the notification has not been processed yet
+        notifications.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        notifications.Unblock();
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
     }
 
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {

@@ -77,7 +77,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     FLUENT_SETTING(std::string, Path);
 
     //! Name of this writer in metrics. Empty (the default) disables writer metrics; with a driver metric
-    //! registry, a nonempty name enables them. Writers with the same topic and name add to the same series.
+    //! registry, a nonempty name enables them. Writers with the same topic and name share their series.
     FLUENT_SETTING(std::string, WriterName);
 
     //! ProducerId (aka SourceId) to use.

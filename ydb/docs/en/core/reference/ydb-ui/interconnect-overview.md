@@ -15,7 +15,11 @@ Shows, for every other node:
 * connection availability
 * last written error
 
-For Interconnect v2, follow a peer link and check for the **Session (v2)** panel. The **Uring engine details** panel shows socket state, adaptive buffers, queues, traffic, and compression statistics. The overview's **Compression** column shows the negotiated mode: `none`, `zstd main`, or `zstd main+xdc`.
+To identify the transport version, find a peer with `yes` in **Connected** and click its ID in **Peer node id**. The peer page shows **Session** for v1 or **Session (v2)** for v2. For v2, the **Uring engine details** panel shows socket state, buffers, queues, and traffic.
+
+On builds with compression support, the overview's **Compression** column shows which channels use Zstandard. `none` means compression is off, `zstd main` covers the main channel, and `zstd main+xdc` also covers the external data channel (XDC).
+
+On these builds, open **Uring engine details** for a v2 session to measure savings on all its outgoing traffic. Compare the increases in `MainLogicalSent` and `MainWireSent` over the same interval. If XDC is active, add the increases in `XdcLogicalSent` and `XdcWireSent` to the respective totals.
 
 For v2 configuration, metrics, logs, migration, rollback, and limitations, see [interconnect_config](../configuration/interconnect_config.md).
 

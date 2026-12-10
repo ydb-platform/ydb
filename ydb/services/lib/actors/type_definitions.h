@@ -30,12 +30,7 @@ struct TTopicInitInfo {
     NKikimrPQ::TPQTabletConfig::EMeteringMode MeteringMode;
     THashMap<ui32, TPartitionInfo> Partitions;
     std::shared_ptr<const NPQ::TPartitionGraph> PartitionGraph;
-<<<<<<< HEAD
-=======
-    bool IsAsyncReplication = false;
-    bool IsReplicationConsumer = false;
     NKikimrPQ::TPQTabletConfig::EWriteMode WriteMode = NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE;
->>>>>>> 9df3f2bae6d (check write mode in read sessions)
 };
 
 using TTopicInitInfoMap = THashMap<TString, TTopicInitInfo>;
@@ -54,12 +49,7 @@ struct TTopicHolderBase {
         MeteringMode = info.MeteringMode;
         FullConverter = info.TopicNameConverter;
         Partitions = info.Partitions;
-<<<<<<< HEAD
-=======
-        IsAsyncReplication = info.IsAsyncReplication;
-        IsReplicationConsumer = info.IsReplicationConsumer;
         WriteMode = info.WriteMode;
->>>>>>> 9df3f2bae6d (check write mode in read sessions)
     }
 
     ui64 TabletID = 0;
@@ -74,12 +64,7 @@ struct TTopicHolderBase {
     NPersQueue::TDiscoveryConverterPtr DiscoveryConverter;
     NPersQueue::TTopicConverterPtr FullConverter;
     TMaybe<TString> CdcStreamPath;
-<<<<<<< HEAD
-=======
-    bool IsAsyncReplication = false;
-    bool IsReplicationConsumer = false;
     NKikimrPQ::TPQTabletConfig::EWriteMode WriteMode = NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE;
->>>>>>> 9df3f2bae6d (check write mode in read sessions)
 
     TVector<ui32> Groups;
     THashMap<ui32, TPartitionInfo> Partitions;

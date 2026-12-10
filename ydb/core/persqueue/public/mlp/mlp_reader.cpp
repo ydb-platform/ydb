@@ -61,22 +61,11 @@ void TReaderActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
                 return ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
                     TStringBuilder() << "Consumer '" << Settings.Consumer << "' does not exist");
             }
-<<<<<<< HEAD
-<<<<<<< HEAD
-            // The tablet rejects reads in a restricted write mode, so fail before any tablet call.
-            if (const auto error = GetWriteModeError(Info->Description.GetPQTabletConfig())) {
-                return ReplyErrorAndDie(error->Status, TString(error->Reason));
-=======
-            if (auto error = GetWriteModeError(Info->Description.GetPQTabletConfig())) {
-                return ReplyErrorAndDie(error->Status, std::move(error->Reason));
->>>>>>> 9df3f2bae6d (check write mode in read sessions)
-=======
             if (GetWriteModeError(Info->Description.GetPQTabletConfig())) {
                 auto response = std::make_unique<TEvReadResponse>();
                 response->BalancerTabletId = Info->Description.GetBalancerTabletID();
                 Send(ParentId, std::move(response));
                 return PassAway();
->>>>>>> 94493b6e4dc (respond with empty body in mlp)
             }
             return DoSelectPartition();
         }

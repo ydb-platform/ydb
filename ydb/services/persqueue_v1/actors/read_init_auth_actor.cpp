@@ -304,14 +304,8 @@ void TReadInitAndAuthActor::FinishInitialization(const TActorContext& ctx) {
             holder.FolderId,
             holder.MeteringMode,
             holder.Partitions,
-<<<<<<< HEAD
-            holder.GetPartitionGraph()
-=======
             holder.GetPartitionGraph(),
-            holder.IsAsyncReplication,
-            holder.IsReplicationConsumer,
             holder.WriteMode
->>>>>>> 9df3f2bae6d (check write mode in read sessions)
         }));
     }
     ctx.Send(ParentId, new TEvPQProxy::TEvAuthResultOk(std::move(res)));

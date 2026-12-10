@@ -73,13 +73,7 @@ void BuildInitialTaskResources(const TKqpTasksGraph& graph, ui64 taskId, TTaskRe
 bool NeedToRunLocally(const TTask& task) {
     for (const auto& output : task.Outputs) {
         if (output.Type == TTaskOutputType::Sink && output.SinkType == KqpTableSinkName) {
-            YQL_ENSURE(output.SinkSettings);
-            const google::protobuf::Any& settingsAny = *output.SinkSettings;
-            YQL_ENSURE(settingsAny.Is<NKikimrKqp::TKqpTableSinkSettings>());
-            NKikimrKqp::TKqpTableSinkSettings settings;
-            YQL_ENSURE(settingsAny.UnpackTo(&settings));
-            if (ActorIdFromProto(settings.GetBufferActorId())) {
-                // We need to run compute actor locally if it uses buffer actor.
+            if (output.Meta.SinkUsesBufferActor) {
                 return true;
             }
         } else if (output.Transform && output.Transform->Type == NYql::KqpTableSinkName) {
@@ -109,7 +103,7 @@ TKqpStatsReportingSettings MakeStatsReportingSettings(const TUserRequestContext&
         const auto interval = context.CurrentQueryStatsInterval;
         // Remote tasks already send periodic stats. Only local tasks need an extra timer.
         const auto minInterval = progressStatsPeriod ? Min(progressStatsPeriod, interval) : interval;
-        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval};
+        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval, /* DelayFirstReport */ true};
     }
     return settings;
 }
@@ -605,7 +599,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
                 UserRequestContext->DatabaseId,
                 UserRequestContext->PoolId,
                 CaFactory_->ElasticMemoryPercent),
-            CaFactory_->TaskMemory.load());
+            CaFactory_->TaskMemory.load(), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (!QueryQuotaManager) {
@@ -616,7 +610,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
         QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
-            CaFactory_->GetVerboseMemoryLimitException()));
+            CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (ArrayBufferMinFillPercentage) {
@@ -650,7 +644,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .LockMode = TasksGraph.GetMeta().LockMode,
             .Task = taskDesc,
             .TxInfo = QueryQuotaManager->GetTx(),
-            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, initialMemoryLimit),
+            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),

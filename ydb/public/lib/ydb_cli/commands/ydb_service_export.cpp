@@ -286,6 +286,9 @@ void TCommandExportBase::Config(TConfig& config) {
 
     config.Opts->AddLongOption("exclude", "Pattern (PCRE) for paths excluded from export operation")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
+            if (arg.empty()) {
+                throw TMisuseException() << "--exclude requires a non-empty pattern";
+            }
             ExclusionPatterns.emplace_back(TRegExMatch(arg));
         });
 
@@ -490,7 +493,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
             // A node without the capability must filter out the entire request.
             settings.AppendExcludeRegexp(".*");
             for (const auto& pattern : ExclusionPatterns) {
-                settings.AppendExcludeRegexp(pattern.GetRegExpr());
+                settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
             }
         } else {
             ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
@@ -510,14 +513,23 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                         item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
                     }
                 }
-                ExcludeItems(settings, ExclusionPatterns);
+                // Only the server knows how aliases resolve relative to the export root.
                 for (const auto& pattern : ExclusionPatterns) {
                     settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
                 }
+                if (ExclusionPatterns.size() > 1) {
+                    // Older servers join the patterns as (?:a)|(?:b), changing backreferences
+                    // and control verbs. This never matches; its start-only option makes those
+                    // servers fall back to matching the original expressions independently.
+                    settings.AppendExcludeRegexp("(*NO_START_OPT)(?!)");
+                }
             }
-
             if (settings.Item_.empty()) {
-                Cerr << (ExclusionPatterns.empty() ? "No items to export" : "No items to export after applying exclude filters") << Endl;
+                if (!ExclusionPatterns.empty()) {
+                    Cerr << "No items to export after applying exclude filters" << Endl;
+                } else {
+                    Cerr << "No items to export" << Endl;
+                }
                 return EXIT_FAILURE;
             }
         }

@@ -10,6 +10,7 @@
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 
 #include <util/stream/file.h>
+#include <util/string/builder.h>
 #include <util/string/join.h>
 
 namespace NYql {
@@ -59,13 +60,89 @@ bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
         }
         if (!accepted) {
             TIssue issue(TPosition(), TStringBuilder()
-                << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
+                                          << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
             issue.SetCode(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR, TSeverityIds::S_ERROR);
             ctx.AddError(issue);
             valid = false;
         }
     }
     return valid;
+}
+
+std::expected<TString, TIssue> TTypeAnnotationContext::ResolveToken(TStringBuf name, const TPosition& position, bool validateOnly) const {
+    const auto separator = name.find(':');
+    if (separator == TStringBuf::npos) {
+        return std::unexpected(TIssue(position, TStringBuilder() << "malformed token name: " << name));
+    }
+
+    const auto prefix = name.substr(0, separator);
+    const auto id = name.substr(separator + 1);
+
+    if (prefix == "api") {
+        if (id != "oauth" && id != "cookie") {
+            return std::unexpected(TIssue(position, TStringBuilder() << "unknown token: " << id << ", prefix: " << prefix));
+        }
+        if (validateOnly) {
+            return TString();
+        }
+        const auto& credentials = Credentials->GetUserCredentials();
+        const auto& token = id == "oauth" ? credentials.OauthToken : credentials.BlackboxSessionIdCookie;
+        if (token.empty()) {
+            return std::unexpected(TIssue(position, id == "oauth" ? "got empty Oauth token string" : "got empty session cookie"));
+        }
+        return token;
+    }
+
+    const auto getCredential = [&](const TCredential& credential) -> std::expected<TString, TIssue> {
+        if (credential.Content.empty()) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "got empty credential content for id: " << id));
+        }
+        return credential.Content;
+    };
+
+    if (prefix == "token") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+    } else if (prefix == "cluster") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+        auto clusterName = id;
+        if (!clusterName.SkipPrefix("default_")) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "cluster token alias must start with default_: " << id));
+        }
+
+        const TString cluster(clusterName);
+        const auto resolve = [&](const TVector<TIntrusivePtr<IDataProvider>>& providers) -> TMaybe<TString> {
+            for (const auto& provider : providers) {
+                if (!provider->GetValidClusters().contains(cluster)) {
+                    continue;
+                }
+                if (auto token = provider->ResolveClusterToken(cluster); token && !token->empty()) {
+                    return token;
+                }
+            }
+            return {};
+        };
+
+        if (auto token = resolve(DataSources)) {
+            return std::move(*token);
+        }
+        if (auto token = resolve(DataSinks)) {
+            return std::move(*token);
+        }
+    } else {
+        return std::unexpected(TIssue(position, TStringBuilder() << "unknown token prefix: " << prefix));
+    }
+
+    return std::unexpected(TIssue(position, TStringBuilder() << "unknown token id: " << id << ", prefix: " << prefix));
 }
 
 bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {
@@ -391,6 +468,10 @@ bool SplitUdfName(TStringBuf name, TStringBuf& moduleName, TStringBuf& funcName)
 }
 
 TString TModuleResolver::NormalizeModuleName(const TString& path) {
+    if (path.StartsWith("/dynlib/")) {
+        return path;
+    }
+
     if (path.EndsWith(".sql") || path.EndsWith(".yql")) {
         return path.substr(0, path.size() - 4);
     }
@@ -546,7 +627,7 @@ bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString&
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, exports, imports);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, Nothing(), exports, imports);
 }
 
 bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) const {
@@ -565,7 +646,27 @@ bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) cons
     }
 }
 
-bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, std::vector<TString>* exports, std::vector<TString>* imports) {
+bool TModuleResolver::AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) {
+    if (name.empty()) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not be empty"));
+        return false;
+    }
+    if (name.Contains('/')) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not contain '/': " + TString(name)));
+        return false;
+    }
+    if (syntax != "yql" && syntax != "yqls") {
+        ctx.AddError(TIssue(pos, "Dynamic library syntax must be 'yql' or 'yqls'"));
+        return false;
+    }
+    const TString moduleName = TStringBuilder() << "/dynlib/" << name;
+    if (GetModule(moduleName) || Libs_.contains(moduleName)) {
+        return true;
+    }
+    return AddFromMemory(moduleName, moduleName, syntax == "yqls", body, ctx, 1, 0, pos, langVer);
+}
+
+bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer, std::vector<TString>* exports, std::vector<TString>* imports) {
     auto query = body;
     if (QContext_.CanRead()) {
         auto item = QContext_.GetReader()->Get({.Component = ModuleResolverComponent, .Label = fullName}).GetValueSync();
@@ -595,6 +696,7 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
             settings.ProjectSettings = *GetProjectSettings();
             settings.LangVer = settings.ProjectSettings.LangVer.GetOrElse(settings.LangVer);
         }
+        settings.LangVer = langVer.GetOrElse(settings.LangVer);
         settings.File = fullName;
         settings.ClusterMapping = ClusterMapping_;
         ParseTranslationSettings(SqlFlags_, settings);

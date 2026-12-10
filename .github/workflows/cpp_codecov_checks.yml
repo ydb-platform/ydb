@@ -1,59 +1,48 @@
-name: Codecov C++ helper checks
+name: C++ coverage retry statuses
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/actions/run_clang_codecov/**"
-      - ".github/scripts/codecov/**"
-      - ".github/workflows/cpp_codecov.yml"
-      - ".github/workflows/cpp_codecov_checks.yml"
-      - ".github/codecov.yml"
-  push:
-    branches: [main]
-    paths:
-      - ".github/actions/run_clang_codecov/**"
-      - ".github/scripts/codecov/**"
-      - ".github/workflows/cpp_codecov.yml"
-      - ".github/workflows/cpp_codecov_checks.yml"
-      - ".github/codecov.yml"
+  workflow_run:
+    # Keep listening for retries of runs created before the display-name change.
+    workflows: ["Codecov C++", "Codecov C++ (SDK / CLI / workload)"]
+    types: [in_progress, completed]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  test:
-    if: github.repository == 'ydb-platform/ydb'
+  reconcile:
+    if: >-
+      github.repository == 'ydb-platform/ydb' &&
+      github.event.workflow_run.path == '.github/workflows/cpp_codecov.yml' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
+      github.event.workflow_run.run_attempt > 1
     runs-on: ubuntu-latest
+    timeout-minutes: 3
+    # Share the lock with the final verdict writer; do not drop queued events.
+    concurrency:
+      group: cpp-coverage-status-${{ github.event.workflow_run.head_sha }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
     steps:
-      - uses: actions/checkout@v5
+      # This job only reads API metadata. Never check out the measured commit
+      # or download/run artifacts from the triggering workflow.
+      - name: Checkout trusted status helpers
+        uses: actions/checkout@v5
         with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            .github/scripts/codecov/coverage_status.js
+            .github/scripts/codecov/reconcile_coverage_retry.js
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Test Python helpers
-        run: |
-          set -euo pipefail
-          python3 -m unittest discover -s .github/scripts/codecov/tests -p 'test_*.py' -v
-          python3 -m py_compile \
-            .github/scripts/codecov/codecov_suites.py \
-            .github/scripts/codecov/detect_codecov_matrix.py \
-            .github/scripts/codecov/export_coverage_lcov.py \
-            .github/scripts/codecov/generate_coverage_landing.py \
-            .github/scripts/codecov/run_coverage.py \
-            .github/scripts/codecov/upload_coverage.py \
-            .github/scripts/codecov/check_patch_coverage.py \
-            .github/scripts/codecov/tests/test_helpers.py \
-            .github/scripts/codecov/tests/test_run_coverage.py \
-            .github/scripts/codecov/tests/test_upload_coverage.py \
-            .github/scripts/codecov/tests/test_check_patch_coverage.py
-
-      - name: Check shell syntax
-        run: bash -n .github/scripts/codecov/overlay_trusted_codecov_ci.sh
-
-      - name: Parse YAML
-        run: |
-          ruby -e 'require "yaml"; ARGV.each { |path| YAML.safe_load(File.read(path), aliases: path == ".github/codecov.yml") }' \
-            .github/actions/run_clang_codecov/action.yaml \
-            .github/workflows/cpp_codecov.yml \
-            .github/workflows/cpp_codecov_checks.yml \
-            .github/codecov.yml
+      - name: Reconcile this coverage attempt
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const reconcile = require('./.github/scripts/codecov/reconcile_coverage_retry.js');
+            await reconcile({github, context, core});

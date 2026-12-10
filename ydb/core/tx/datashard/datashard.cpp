@@ -119,7 +119,7 @@ public:
 
 
 TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new TDataShardMiniKQLFactory(this))
     , PersistentPipeCache(MakePipePerNodeCacheID(EPipePerNodeCache::Persistent))
     , SchemeShardPipeRetryPolicy({})
@@ -302,8 +302,7 @@ void TDataShard::Cleanup(const TActorContext& ctx) {
 void TDataShard::Die(const TActorContext& ctx) {
     InvalidateHnswIndexes();
     if (HnswCacheMemoryTracker) {
-        Send(NMemory::MakeMemoryControllerId(),
-            new NMemory::TEvConsumerUnregister(NMemory::EMemoryConsumerKind::SharedCache, true));
+        Send(MakeHnswCacheId(), new TEvHnswCache::TEvUnregister());
     }
     if (InMemoryRestoreActor) {
         InMemoryRestoreActor->OnTabletDead();
@@ -1685,7 +1684,8 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
         NIceDb::TUpdate<Schema::SchemaOperations::Success>(op.Success),
         NIceDb::TUpdate<Schema::SchemaOperations::Error>(op.Error),
         NIceDb::TUpdate<Schema::SchemaOperations::DataSize>(op.BytesProcessed),
-        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed)
+        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed),
+        NIceDb::TUpdate<Schema::SchemaOperations::DataDigest>(op.DataDigest.SerializeAsString())
     );
 }
 
@@ -1736,6 +1736,9 @@ void TDataShard::NotifySchemeshard(const TActorContext& ctx, ui64 txId) {
             result->SetExplain(op->Error);
             result->SetBytesProcessed(op->BytesProcessed);
             result->SetRowsProcessed(op->RowsProcessed);
+            if (op->Success && !op->DataDigest.GetConfirmed().empty()) {
+                result->SetDataDigest(op->DataDigest.GetConfirmed());
+            }
             break;
         }
         default:
@@ -4215,6 +4218,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     PruneHnswIndexes();
     CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
+    SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
@@ -4696,7 +4700,9 @@ void TDataShard::Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& e
 }
 
 void TDataShard::Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx) {
-    if (ev->Get()->SourceType == NMemory::TEvConsumerRegister::EventType) {
+    if (ev->Get()->SourceType == TEvHnswCache::TEvRegister::EventType) {
+        HnswCacheRegistrationPending = false;
+        HnswCacheRegistrationComplete = true;
         // Some embedded runtimes, including tests, have no controller.
         // Distinguish that disabled cache from a pending first limit grant.
         if (HnswCacheMemoryTracker) {

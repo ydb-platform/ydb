@@ -315,7 +315,7 @@ def gen_vet_info(args):
         'ImportPath': import_path,
         'GoVersion': ('go%s' % args.goversion),
         'GoFiles': [x for x in args.go_srcs if x.endswith('.go')],
-        'NonGoFiles': [x for x in args.go_srcs if not x.endswith('.go')],
+        'NonGoFiles': [x for x in args.srcs if x.endswith(('.s', '.S'))],
         'ImportMap': import_map,
         'PackageFile': dict(info['packagefile']),
         'Standard': dict(info['standard']),

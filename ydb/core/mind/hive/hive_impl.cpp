@@ -370,7 +370,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
             continue;
         }
         if (tablet->IsReadyToStart(now)) {
-            TBestNodeResult bestNodeResult = FindBestNode(*tablet, record.SuggestedNodeId);
+            TBestNodeResult bestNodeResult = FindBestNode(*tablet, {.SuggestedNodeId = record.SuggestedNodeId});
             if (std::holds_alternative<TNodeInfo*>(bestNodeResult)) {
                 if (tablet->InitiateStart(std::get<TNodeInfo*>(bestNodeResult))) {
                     ++tabletsStarted;
@@ -865,6 +865,7 @@ void THive::BuildCurrentConfig() {
     const bool previousLockedTabletsSendMetrics = CurrentConfig.GetLockedTabletsSendMetrics();
     const auto previousCountersExportMode = CurrentConfig.GetCountersExportMode();
     const bool previousTrackResourceBrokerUsage = CurrentConfig.GetTrackResourceBrokerUsage();
+    const bool previousExcludeSharedCache = CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage();
     CurrentConfig = ClusterConfig;
     CurrentConfig.MergeFrom(DatabaseConfig);
     CurrentConfig.SetTabletEventHistorySize(std::min(CurrentConfig.GetTabletEventHistorySize(), MAX_EVENT_HISTORY_SIZE));
@@ -875,6 +876,9 @@ void THive::BuildCurrentConfig() {
         broadcastLocalSettings = true;
     }
     if (CurrentConfig.GetTrackResourceBrokerUsage() != previousTrackResourceBrokerUsage) {
+        broadcastLocalSettings = true;
+    }
+    if (CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage() != previousExcludeSharedCache) {
         broadcastLocalSettings = true;
     }
     TabletLimit.clear();
@@ -1586,7 +1590,9 @@ TVector<THive::TSelectedNode> THive::SelectMaxPriorityNodes(TVector<TSelectedNod
     return selectedNodes;
 }
 
-THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId) {
+THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, const TFindBestNodeOptions& options) {
+    using ETabletFit = TNodeInfo::ETabletFit;
+
     YDB_LOG_DEBUG("[FBN] finding best node for tablet",
         {"logPrefix", GetLogPrefix()},
         {"tablet", tablet});
@@ -1600,10 +1606,13 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
         return TNoNodeFound();
     }
 
+    const bool allowOverloadFallback = options.OverloadPolicy == ENodeOverloadPolicy::AllowAsFallback;
     if (tablet.PreferredNodeId != 0) {
         TNodeInfo* node = FindNode(tablet.PreferredNodeId);
         if (node != nullptr) {
-            if (node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet() && node->IsAbleToRunTablet(tablet)) {
+            const auto fit = node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet()
+                ? node->GetTabletFit(tablet) : ETabletFit::Rejected;
+            if (fit == ETabletFit::Fits || (allowOverloadFallback && fit == ETabletFit::FitsAboveMoveThreshold)) {
                 YDB_LOG_TRACE("[FBN] chose node because of preferred node",
                     {"logPrefix", GetLogPrefix()},
                     {"tablet", tablet},
@@ -1621,9 +1630,10 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
         }
     }
 
-    if (suggestedNodeId != 0) {
-        TNodeInfo* node = FindNode(suggestedNodeId);
-        if (node && node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet() && node->IsAbleToRunTablet(tablet)) {
+    if (options.SuggestedNodeId != 0) {
+        TNodeInfo* node = FindNode(options.SuggestedNodeId);
+        if (node && node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet()
+            && node->GetTabletFit(tablet) == ETabletFit::Fits) {
             YDB_LOG_TRACE("[FBN] chose node because of suggested node",
                 {"logPrefix", GetLogPrefix()},
                 {"tablet", tablet},
@@ -1706,15 +1716,21 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
 
     TVector<TSelectedNode> selectedNodes;
     selectedNodes.reserve(Nodes.size());
+    TVector<TSelectedNode> overloadFallbackNodes;
     bool thereAreNodesWithManyStarts = false;
 
     for (auto& [_, nodeInfo] : Nodes) {
+        if (options.TargetNodeFilter != nullptr && !nodeInfo.MatchesFilter(*options.TargetNodeFilter)) {
+            continue;
+        }
         if (nodeInfo.IsAlive()) {
             if (nodeInfo.IsAllowedToRunTablet(tablet, &debugState)) {
                 if (nodeInfo.IsAbleToScheduleTablet()) {
-                    if (nodeInfo.IsAbleToRunTablet(tablet, &debugState)) {
+                    const auto fit = nodeInfo.GetTabletFit(tablet, &debugState);
+                    if (fit == ETabletFit::Fits || (allowOverloadFallback && fit == ETabletFit::FitsAboveMoveThreshold)) {
+                        auto& candidates = fit == ETabletFit::Fits ? selectedNodes : overloadFallbackNodes;
                         double usage = nodeInfo.GetNodeUsageForTablet(tablet, true, true);
-                        selectedNodes.emplace_back(usage, &nodeInfo);
+                        candidates.emplace_back(usage, &nodeInfo);
                         YDB_LOG_TRACE("[FBN] selected node usage",
                             {"logPrefix", GetLogPrefix()},
                             {"tablet", tablet},
@@ -1755,6 +1771,10 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
                 {"nodeId", nodeInfo.Id});
             debugState.NodesDead++;
         }
+    }
+
+    if (selectedNodes.empty() && !overloadFallbackNodes.empty()) {
+        selectedNodes = std::move(overloadFallbackNodes);
     }
 
     YDB_LOG_TRACE("[FBN] selected nodes count",
@@ -3185,6 +3205,200 @@ double THive::GetUsage() const {
     return stats.MaxUsage;
 }
 
+double TDataCenterBalanceStats::GetImbalance(const TDataCenterId& from, const TDataCenterId& to, i64 moved) const {
+    if (DataCenters.size() < 2) {
+        return 0;
+    }
+    double maxPerNode = std::numeric_limits<double>::lowest();
+    double minPerNode = std::numeric_limits<double>::max();
+    for (const auto& [dataCenterId, stat] : DataCenters) {
+        i64 tablets = stat.Tablets;
+        if (dataCenterId == from) {
+            tablets -= moved;
+        }
+        if (dataCenterId == to) {
+            tablets += moved;
+        }
+        const double perNode = static_cast<double>(tablets) / stat.Nodes;
+        maxPerNode = std::max(maxPerNode, perNode);
+        minPerNode = std::min(minPerNode, perNode);
+    }
+    if (maxPerNode <= 0) {
+        return 0;
+    }
+    return (maxPerNode - minPerNode) / maxPerNode;
+}
+
+std::pair<TDataCenterId, TDataCenterId> TDataCenterBalanceStats::GetHeaviestAndLightest() const {
+    std::pair<TDataCenterId, TDataCenterId> result;
+    double maxPerNode = std::numeric_limits<double>::lowest();
+    double minPerNode = std::numeric_limits<double>::max();
+    for (const auto& [dataCenterId, stat] : DataCenters) {
+        const double perNode = static_cast<double>(stat.Tablets) / stat.Nodes;
+        if (perNode > maxPerNode) {
+            maxPerNode = perNode;
+            result.first = dataCenterId;
+        }
+        if (perNode < minPerNode) {
+            minPerNode = perNode;
+            result.second = dataCenterId;
+        }
+    }
+    return result;
+}
+
+int TDataCenterBalanceStats::GetMovementsToBalance(int maxMovements) const {
+    if (DataCenters.size() < 2) {
+        return 0;
+    }
+    const auto [heaviest, lightest] = GetHeaviestAndLightest();
+    const TDataCenterStat& heavy = DataCenters.at(heaviest);
+    const TDataCenterStat& light = DataCenters.at(lightest);
+    const i64 numerator = heavy.Tablets * light.Nodes - light.Tablets * heavy.Nodes;
+    const i64 denominator = heavy.Nodes + light.Nodes;
+    const i64 wholeMovements = numerator / denominator;
+    const i64 limit = maxMovements == 0 ? std::numeric_limits<int>::max() : maxMovements;
+    const i64 roundedDown = std::min(wholeMovements, limit);
+    const i64 roundedUp = std::min(wholeMovements + (numerator % denominator != 0), limit);
+
+    const auto getPairImbalance = [&](i64 movements) {
+        const double from = static_cast<double>(heavy.Tablets - movements) / heavy.Nodes;
+        const double to = static_cast<double>(light.Tablets + movements) / light.Nodes;
+        const double maxLoad = std::max(from, to);
+        return maxLoad > 0 ? std::abs(from - to) / maxLoad : 0.0;
+    };
+    const double before = getPairImbalance(0);
+    const double afterDown = getPairImbalance(roundedDown);
+    const double afterUp = getPairImbalance(roundedUp);
+    if (afterUp < afterDown && afterUp < before) {
+        return static_cast<int>(roundedUp);
+    }
+    return afterDown < before ? static_cast<int>(roundedDown) : 0;
+}
+
+template<std::forward_iterator TIter>
+TDataCenterBalanceStats THive::GetDataCenterBalanceStats(TIter begin, TIter end) const {
+    TDataCenterBalanceStats stats;
+    for (auto it = begin; it != end; ++it) {
+        const TNodeInfo& node = *it;
+        if (!node.IsAlive() || node.Down) {
+            continue;
+        }
+        TDataCenterId dataCenterId = node.GetDataCenter();
+        if (dataCenterId.empty()) {
+            continue;
+        }
+        auto& stat = stats.DataCenters[dataCenterId];
+        stat.Tablets += node.DataCenterBalanceTablets;
+        ++stat.Nodes;
+        stat.NodeIds.push_back(node.Id);
+    }
+    return stats;
+}
+
+bool THive::IsTabletCountedForDataCenterBalance(const TTabletInfo& tablet) const {
+    if (!tablet.IsLeader() || !tablet.IsAllowedByBalancerPolicy()) {
+        return false;
+    }
+    const TLeaderTabletInfo& leader = tablet.AsLeader();
+    if (!leader.DataCentersPreference.GetDataCentersGroups().empty()) {
+        return false;
+    }
+    if (auto it = DefaultDataCentersPreference.find(leader.Type);
+            it != DefaultDataCentersPreference.end() && !it->second.GetDataCentersGroups().empty()) {
+        return false;
+    }
+    if (leader.Category && leader.Category->StickTogetherInDC) {
+        return false;
+    }
+    const TNodeFilter& filter = leader.GetNodeFilter();
+    if (!filter.AllowedNodes.empty()
+            || filter.AllowedDataCenters.DataCenterSize() != 0
+            || filter.AllowedDataCenters.DataCenterNumSize() != 0) {
+        return false;
+    }
+    return true;
+}
+
+void THive::UpdateTabletCountedForDataCenterBalance(TTabletInfo& tablet) {
+    // only the tablets alive on a node are counted, see TNodeInfo::OnTabletChangeVolatileState
+    if (tablet.Node == nullptr || !IsAliveState(tablet.GetVolatileState())) {
+        return;
+    }
+    const bool counted = IsTabletCountedForDataCenterBalance(tablet);
+    if (std::exchange(tablet.CountedForDataCenterBalance, counted) != counted) {
+        if (counted) {
+            ++tablet.Node->DataCenterBalanceTablets;
+        } else {
+            --tablet.Node->DataCenterBalanceTablets;
+        }
+    }
+}
+
+template<std::forward_iterator TIter>
+std::optional<TBalancerSettings> THive::CheckDataCenterBalance(const TSegmentId& segmentId, TIter begin, TIter end) const {
+    TDataCenterBalanceStats stats = GetDataCenterBalanceStats(begin, end);
+    // with a single node in every data center the node balancers already do the job
+    if (std::ranges::all_of(stats.DataCenters, [](const auto& item) { return item.second.Nodes <= 1; })) {
+        return std::nullopt;
+    }
+    const double imbalance = stats.GetImbalance();
+    const double threshold = GetDataCenterImbalanceToBalance();
+    if (imbalance <= threshold) {
+        return std::nullopt;
+    }
+    const auto heaviestAndLightest = stats.GetHeaviestAndLightest();
+    const TDataCenterId& heaviest = heaviestAndLightest.first;
+    const TDataCenterId& lightest = heaviestAndLightest.second;
+    const auto& heavyStat = stats.DataCenters.at(heaviest);
+    const auto& lightStat = stats.DataCenters.at(lightest);
+
+    // Skip balancing unless the chosen moves improve the predicted imbalance.
+    const int movements = stats.GetMovementsToBalance(GetMaxMovementsOnDataCenterBalancer());
+    if (movements == 0) {
+        return std::nullopt;
+    }
+    TNodeFilter targetNodeFilter(*this);
+    targetNodeFilter.AllowedDomains = {std::get<TSubDomainKey>(segmentId)};
+    for (const auto& [dataCenterId, stat] : stats.DataCenters) {
+        if (stat.Tablets * lightStat.Nodes == lightStat.Tablets * stat.Nodes) {
+            targetNodeFilter.AllowedDataCenters.AddDataCenter(dataCenterId);
+        }
+    }
+    targetNodeFilter.MustBePrimaryPile = false; // the tablets' own filters decide on piles
+    YDB_LOG_DEBUG("ProcessTabletBalancer: data center imbalance triggered balancer",
+        {"logPrefix", GetLogPrefix()},
+        {"segmentId", segmentId},
+        {"imbalance", imbalance},
+        {"threshold", threshold},
+        {"heaviestDataCenter", heaviest},
+        {"minTabletsPerNode", static_cast<double>(lightStat.Tablets) / lightStat.Nodes},
+        {"movements", movements});
+    return TBalancerSettings{
+        .Type = EBalancerType::ScatterDataCenter,
+        .MaxMovements = movements,
+        .RecheckOnFinish = CurrentConfig.GetContinueAutoBalancer(),
+        .MaxInFlight = GetBalancerInflight(),
+        .FilterNodeIds = heavyStat.NodeIds,
+        .ResourceToBalance = EResourceToBalance::ComputeResources,
+        .TargetNodeFilter = std::move(targetNodeFilter),
+        .Trigger = "data center imbalance",
+        .TriggerDetails = TStringBuilder() << "segment=" << segmentId
+            << " imbalance=" << Sprintf("%.3f", imbalance)
+            << " threshold=" << Sprintf("%.3f", threshold)
+            << " from=" << heaviest << " (" << heavyStat.Tablets << " tablets on " << heavyStat.Nodes << " nodes)"
+            << " minTabletsPerNode=" << Sprintf("%.3f", static_cast<double>(lightStat.Tablets) / lightStat.Nodes),
+    };
+}
+
+double THive::GetMaxDataCenterImbalance() const {
+    double result = 0;
+    for (const auto& [segmentId, nodes] : NodeSegments) {
+        result = std::max(result, GetDataCenterBalanceStats(nodes.begin(), nodes.end()).GetImbalance());
+    }
+    return result;
+}
+
 void THive::RemoveNodeFromSegments(TNodeInfo* node) {
     auto it = NodeSegments.find(node->GetSegment());
     if (it == NodeSegments.end()) {
@@ -3375,6 +3589,13 @@ void THive::Handle(TEvPrivate::TEvProcessTabletBalancer::TPtr&) {
         // is a more concrete problem than general scatter, so it goes first.
         if (auto namedSettings = CheckNamedResources(nodes.begin(), nodes.end())) {
             settings.emplace(std::move(*namedSettings));
+            if (maybeStartBalancer()) {
+                continue;
+            }
+        }
+
+        if (auto dataCenterSettings = CheckDataCenterBalance(segmentId, nodes.begin(), nodes.end())) {
+            settings.emplace(std::move(*dataCenterSettings));
             if (maybeStartBalancer()) {
                 continue;
             }
@@ -3790,6 +4011,7 @@ void THive::RemoveFromPingInProgress(TNodeId node) {
 void THive::FillLocalSettings(NKikimrLocal::THiveSettings* settings) const {
     settings->SetCountersExportMode(CurrentConfig.GetCountersExportMode());
     settings->SetTrackResourceBrokerUsage(CurrentConfig.GetTrackResourceBrokerUsage());
+    settings->SetExcludeSharedCacheFromNodeMemoryUsage(CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage());
 }
 
 void THive::SendPing(const TNodePing& nodePing) {
@@ -3944,6 +4166,7 @@ TDuration THive::GetBalancerCooldown(EBalancerType balancerType) const {
         case EBalancerType::SpreadNeighbours:
         case EBalancerType::Storage:
         case EBalancerType::ScatterNamed:
+        case EBalancerType::ScatterDataCenter:
             return GetMinPeriodBetweenBalance();
         case EBalancerType::Emergency:
             return GetMinPeriodBetweenEmergencyBalance();
@@ -4057,7 +4280,7 @@ std::optional<TActorId> THive::GetPipeToTenantHive(const TNodeInfo* nodeInfo) {
 }
 
 THive::THive(TTabletStorageInfo *info, const TActorId &tablet)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , RootHiveId()
     , HiveId(Max<ui64>())
@@ -4837,6 +5060,7 @@ void THive::Handle(TEvPrivate::TEvUpdateBalanceCounters::TPtr&) {
     TabletCounters->Simple()[NHive::COUNTER_BALANCE_SCATTER].Set(stats.Scatter * 100);
     TabletCounters->Simple()[NHive::COUNTER_BALANCE_USAGE_MIN].Set(stats.MinUsage * 100);
     TabletCounters->Simple()[NHive::COUNTER_BALANCE_USAGE_MAX].Set(stats.MaxUsage * 100);
+    TabletCounters->Simple()[NHive::COUNTER_DATA_CENTER_IMBALANCE].Set(GetMaxDataCenterImbalance() * 100);
 
     if (BalanceCounters) {
         auto setPerResource = [&](auto resource) {
@@ -5399,6 +5623,7 @@ consteval std::array<TStringBuf, EBalancerTypeSize> BalancerTypeCounterSuffixes(
     suffixes[static_cast<size_t>(EBalancerType::Emergency)] = "Emergency";
     suffixes[static_cast<size_t>(EBalancerType::SpreadNeighbours)] = "Spread";
     suffixes[static_cast<size_t>(EBalancerType::ScatterNamed)] = "ScatterNamed";
+    suffixes[static_cast<size_t>(EBalancerType::ScatterDataCenter)] = "ScatterDc";
     return suffixes;
 }
 

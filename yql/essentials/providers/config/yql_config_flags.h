@@ -57,6 +57,7 @@ protected:
     bool SetFileOptionImpl(TStringBuf alias, const TString& key, const TString& value, TPosition pos, TExprContext& ctx);
     bool SetFileOption(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool SetPackageVersion(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
+    bool DynamicLibrary(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool AddFolderByUrl(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool SetWarningRule(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
 

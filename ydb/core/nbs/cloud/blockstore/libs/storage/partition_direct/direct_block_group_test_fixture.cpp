@@ -157,7 +157,14 @@ void TDBGFixture::CompleteConnectionsAndListPBuffers(
                 MakeError(S_OK));
         }
     }
-    dbg->DoListPBuffers();
+    dbg->DoListPBuffers(THostMask::MakeAll(dbg->Connections.GetSlotCount()));
+}
+
+void TDBGFixture::HandleBlockedGeneration(
+    const std::shared_ptr<TDirectBlockGroup>& dbg,
+    THostIndex hostIndex)
+{
+    dbg->HandleBlockedGeneration(hostIndex, "test");
 }
 
 void TDBGFixture::WaitDirtyMapReady(

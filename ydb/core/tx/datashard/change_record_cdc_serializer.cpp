@@ -121,8 +121,13 @@ class TJsonSerializer: public TBaseSerializer {
 protected:
     static NJson::TJsonValue StringToJson(TStringBuf in) {
         NJson::TJsonValue result;
-        Y_ENSURE(NJson::ReadJsonTree(in, &result));
+        NJson::TParserCallbacks parser(result);
+        Y_ENSURE(NFormats::ReadJsonWithFullPrecision(in, parser));
         return result;
+    }
+
+    static NJson::TJsonValue BinaryJsonToJson(TStringBuf in) {
+        return StringToJson(NBinaryJson::SerializeToJson(in, NFormats::DefaultJsonWriterConfig()));
     }
 
     static NJson::TJsonValue YsonToJson(TStringBuf in) {
@@ -195,7 +200,7 @@ protected:
         case NScheme::NTypeIds::Json:
             return StringToJson(cell.AsBuf());
         case NScheme::NTypeIds::JsonDocument:
-            return StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+            return BinaryJsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Yson:
             return YsonToJson(cell.AsBuf());
         case NScheme::NTypeIds::Pg:
@@ -626,7 +631,7 @@ class TDynamoDBStreamsJsonSerializer: public TJsonSerializer {
                 }
             } else if (name == "__RowData") {
                 Y_DEBUG_ABORT_UNLESS(type == NScheme::NTypeIds::JsonDocument);
-                const auto rowData = StringToJson(NBinaryJson::SerializeToJson(cell.AsBuf()));
+                const auto rowData = BinaryJsonToJson(cell.AsBuf());
                 if (rowData.GetType() == NJson::JSON_MAP) {
                     auto map = rowData.GetMapSafe().find("M");
                     if (map != rowData.GetMapSafe().end()) {

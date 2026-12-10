@@ -3635,7 +3635,11 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         t->State = ECommitState::Committed;
         return EProcessResult::Break;
     }
-    AFL_ENSURE(false)("reason", "unreachable transaction kind")("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(false,
+        {"reason", "unreachable transaction kind"},
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     return result;
 }
 
@@ -4293,10 +4297,10 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
     }
 
     if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
-        SendOffsetsToReplicationConsumer(ctx);
+        SendDataToReplicationConsumers(ctx);
         LastOffsetsSnapshotSentTime = ctx.Now();
     } else if (!changedUsers.empty()) {
-        SendOffsetsToReplicationConsumer(ctx, changedUsers);
+        SendDataToReplicationConsumers(ctx, false, changedUsers);
         LastOffsetsSnapshotSentTime = ctx.Now();
     }
 
@@ -4325,17 +4329,17 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
 
-    TVector<TString> consumersToResendOffsets;
-    for (const auto& consumer : config.GetConsumers()) {
-        const auto* previous = GetConsumer(Config, consumer.GetName());
-        if (previous && !previous->GetReplicateOffsets() && consumer.GetReplicateOffsets()) {
-            consumersToResendOffsets.push_back(consumer.GetName());
-        }
-    }
-
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
+
+    if (!IsActive()) {
+        for (const auto& w : PendingSchemaChangeResponses) {
+            ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
+                TStringBuilder() << "Write to inactive partition " << Partition.OriginalPartitionId);
+        }
+        PendingSchemaChangeResponses.clear();
+    }
 
     for (const auto& consumer : Config.GetConsumers()) {
         if (auto* userInfo = UsersInfoStorage->GetIfExists(consumer.GetName())) {
@@ -4386,7 +4390,6 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     if (MirroringEnabled(Config)) {
         if (Mirrorer) {
             auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
-            event->ConsumersToResendOffsets = std::move(consumersToResendOffsets);
             ctx.Send(Mirrorer->Actor, event.Release());
         } else {
             ScaleStatus = NKikimrPQ::EScaleStatus::NORMAL;
@@ -4417,6 +4420,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     MonitoringProjectId = Config.GetMonitoringProjectId();
     SetupDetailedMetrics();
     UsersInfoStorage->SetupDetailedMetrics(ActorContext());
+
+    SendDataToReplicationConsumers(ctx);
 }
 
 
@@ -5398,6 +5403,12 @@ void TPartition::NotifyMirrorerPersistDone() {
     }
 }
 
+void TPartition::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    if (Mirrorer) {
+        ctx.Send(Mirrorer->Actor, new TEvPQ::TEvReadBalancerChanged());
+    }
+}
+
 bool TPartition::IsQuotingEnabled() const
 {
     return NPQ::IsQuotingEnabled(AppData()->PQConfig,
@@ -5607,10 +5618,14 @@ void TPartition::AttachPersistRequestSpan(NWilson::TSpan& span)
 }
 
 void TPartition::SendCompacterWriteRequest(THolder<TEvKeyValue::TEvRequest>&& request) {
-    AFL_ENSURE(!CompacterKvRequestInflight)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
-    AFL_ENSURE(!CompacterKvRequest)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(!CompacterKvRequestInflight,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
+    YDB_LOG_ENSURE(!CompacterKvRequest,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     LOG_D(
         "Topic partition Acquire RW Lock",
         {"clientSideName", TopicConverter->GetClientsideName()});

@@ -9,6 +9,8 @@
 #include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/common/service_id.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -159,7 +161,10 @@ public:
         TablePathsToCheck.clear();
         for (const auto& result : results) {
             const TString& fullPath = CanonizePath(result.Path);
-            LOG_D("Describe table " << fullPath << " status " << result.Status);
+            YDB_LOG_DEBUG("[WorkloadService] Describe table status",
+                {"logPrefix", LogPrefix()},
+                {"fullPath", fullPath},
+                {"status", result.Status});
 
             std::pair<TString, TString> pathPair;
             if (TString error; !TrySplitPathByDb(fullPath, AppData()->TenantName, pathPair, error)) {
@@ -186,7 +191,9 @@ public:
                     TablesExists = false;
                     break;
                 case EStatus::Ok:
-                    LOG_D("Start cleanup for table " << fullPath);
+                    YDB_LOG_DEBUG("[WorkloadService] Start cleanup for table",
+                        {"logPrefix", LogPrefix()},
+                        {"fullPath", fullPath});
                     CleanupQueriesInFlight++;
                     Register(TCleanupTablesQuery::MakeRetry(SelfId(), fullPath));
                     break;
@@ -199,8 +206,11 @@ public:
         Y_ABORT_UNLESS(CleanupQueriesInFlight);
         CleanupQueriesInFlight--;
 
-        LOG_D("Cleanup finished for table " << ev->Get()->Path << ", " << ev->Get()->Status
-                                            << ", issues: " << ev->Get()->Issues.ToOneLineString());
+        YDB_LOG_DEBUG("[WorkloadService] Cleanup finished for table",
+            {"logPrefix", LogPrefix()},
+            {"path", ev->Get()->Path},
+            {"status", ev->Get()->Status},
+            {"issues", ev->Get()->Issues.ToOneLineString()});
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             AddError(
@@ -220,7 +230,9 @@ public:
 
 protected:
     void StartRequest() override {
-        LOG_D("Start check tables existence, number paths: " << TablePathsToCheck.size());
+        YDB_LOG_DEBUG("[WorkloadService] Start check tables existence",
+            {"logPrefix", LogPrefix()},
+            {"pathsCount", TablePathsToCheck.size()});
         Send(MakeSchemeCacheID(),
             new TEvTxProxySchemeCache::TEvNavigateKeySet(NTableCreator::BuildSchemeCacheNavigateRequest(TablePathsToCheck).Release()),
             IEventHandle::FlagTrackDelivery);
@@ -268,9 +280,12 @@ private:
         }
 
         if (Success) {
-            LOG_D("Successfully finished");
+            YDB_LOG_DEBUG("[WorkloadService] Successfully finished",
+                {"logPrefix", LogPrefix()});
         } else {
-            LOG_E("Failed with issues: " << Issues.ToOneLineString());
+            YDB_LOG_ERROR("[WorkloadService] Failed",
+                {"logPrefix", LogPrefix()},
+                {"issues", Issues.ToOneLineString()});
         }
 
         Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()),
@@ -811,7 +826,9 @@ public:
 
         auto& param = params.AddParam("$session_ids").BeginList();
         for (const TString& sessionId : SessionIds) {
-            LOG_T("Cleanup request with session id: " << sessionId);
+            YDB_LOG_TRACE("[WorkloadService] Cleanup request with session",
+                {"logPrefix", LogPrefix()},
+                {"id", sessionId});
             param.AddListItem().Utf8(sessionId);
         }
         param.EndList().Build();

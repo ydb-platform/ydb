@@ -8,6 +8,8 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/query_compiler/kqp_mkql_compiler.h>
 #include <ydb/core/kqp/query_compiler/kqp_olap_compiler.h>
@@ -1184,9 +1186,7 @@ private:
                     YDB_LOG_ENSURE(IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category()));
 
                     auto* transformProto = stageProto.AddOutputTransforms();
-                    transformProto->MutableInternalSink()->SetType(TString(NYql::KqpTableSinkName));
-
-                    NKikimrKqp::TKqpTableSinkSettings settingsProto;
+                    auto& settingsProto = *transformProto->MutableInternalSink()->MutableTableSinkSettings();
                     auto settings = transformNode.Settings().Maybe<TKqpTableSinkSettings>();
                     YQL_ENSURE(settings, "Unsupported sink type");
 
@@ -1199,7 +1199,6 @@ private:
                     // compilation so New RBO can fall back before any effects.
                     YQL_ENSURE(!settingsProto.GetReturningColumns().empty(),
                         "Returning table sink requires returning-column metadata");
-                    transformProto->MutableInternalSink()->MutableSettings()->PackFrom(settingsProto);
                     transformProto->SetOutputIndex(FromString(TStringBuf(transformNode.Index())));
 
                     const auto inputRowType = transformNode.InputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
@@ -1880,7 +1879,7 @@ private:
     THashMap<TStringBuf, ui32> CreateColumnToOrder(
             const TVector<TStringBuf>& columns,
             const TKikimrTableMetadataPtr& tableMeta,
-            const THashSet<TStringBuf>& localDefaultColumnsIds,
+            const THashSet<TStringBuf>& localDefaultColumns,
             bool keysFirst) {
         THashSet<TStringBuf> usedColumns;
         for (const auto& columnName : columns) {
@@ -1900,10 +1899,12 @@ private:
             return IsInsertOnlyDefaultColumn(tableMeta->Columns.at(columnName));
         };
 
-        // Not DEFAULT columns
+        // Index impl tables have no DEFAULT definitions. The plan still marks the
+        // omitted columns that DataShard must receive at the end of the write.
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
+                    && !localDefaultColumns.contains(columnName)
                     && !isDefaultColumn(columnName)) {
                 columnToOrder[columnName] = number++;
             }
@@ -1913,7 +1914,7 @@ private:
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
-                    && !localDefaultColumnsIds.contains(columnName)) {
+                    && !localDefaultColumns.contains(columnName)) {
                 YDB_LOG_ENSURE(isDefaultColumn(columnName));
                 columnToOrder[columnName] = number++;
             }
@@ -1922,8 +1923,7 @@ private:
         // Default columns with local processing
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName) && !columnToOrder.contains(columnName)) {
-                YDB_LOG_ENSURE(isDefaultColumn(columnName));
-                YDB_LOG_ENSURE(localDefaultColumnsIds.contains(columnName));
+                YDB_LOG_ENSURE(localDefaultColumns.contains(columnName));
                 columnToOrder[columnName] = number++;
             }
         }
@@ -2170,10 +2170,10 @@ private:
     TVector<TStringBuf> FillLookupColumns(const TKqpTableSinkSettings& settings, NKikimrKqp::TKqpTableSinkSettings& settingsProto,
             const TKikimrTableMetadataPtr& tableMeta, const TSinkInputShape& shape,
             const THashSet<TStringBuf>& columnsSet, const THashSet<TStringBuf>& mainKeyColumnsSet, THashSet<TStringBuf>& localDefaultColumns,
-            const bool streamIndexWrite) {
+            const THashSet<TStringBuf>& sequenceColumnsToRead, const bool streamIndexWrite) {
         YDB_LOG_ENSURE(settings.Mode().StringValue() != "insert");
 
-        THashSet<TStringBuf> lookupColumnsSet;
+        THashSet<TStringBuf> lookupColumnsSet = sequenceColumnsToRead;
         if (streamIndexWrite) {
             for (const auto& columnName : settings.ReturningColumns()) {
                 if (!columnsSet.contains(columnName) || localDefaultColumns.contains(columnName)) {
@@ -2530,7 +2530,17 @@ private:
 
         const auto affectedIndexes = ComputeAffectedIndexes(settings, tableMeta, columnsSet, mainKeyColumnsSet, streamIndexWrite);
 
-        const bool needOldValues = shape.IsStructOfNewAndOldValues
+        THashSet<TStringBuf> sequenceColumnsToRead;
+        if (mode == "upsert" && (!affectedIndexes.Affected.empty() || !settings.ReturningColumns().Empty())) {
+            // Insert-only defaults exclude PK columns. Read the stored Serial even if RETURNING only names explicit columns.
+            for (const auto& name : localDefaultColumns.Names) {
+                if (tableMeta->Columns.at(name).IsDefaultFromSequence()) {
+                    sequenceColumnsToRead.insert(name);
+                }
+            }
+        }
+
+        const bool needOldValues = !sequenceColumnsToRead.empty() || shape.IsStructOfNewAndOldValues
             || ComputeNeedOldValues(settings, tableMeta, affectedIndexes.Affected, columnsSet, mainKeyColumnsSet, localDefaultColumns.Names, streamIndexWrite);
         const bool needLookup = needOldValues && !shape.IsStructOfNewAndOldValues;
         settingsProto.SetNeedLookup(needLookup);
@@ -2538,7 +2548,7 @@ private:
         TVector<TStringBuf> lookupColumns;
         if (needOldValues) {
             lookupColumns = FillLookupColumns(settings, settingsProto, tableMeta, shape, columnsSet, mainKeyColumnsSet,
-                localDefaultColumns.Names, streamIndexWrite);
+                localDefaultColumns.Names, sequenceColumnsToRead, streamIndexWrite);
         }
 
         FillIndexesSettings(settings, settingsProto, tablesMap, tableMeta, shape, affectedIndexes, lookupColumns, localDefaultColumns.Names, mainKeyColumnsSet);
@@ -2588,6 +2598,10 @@ private:
 
             auto columnProto = settingsProto.AddColumns();
             FillColumnProto(columnName, columnMeta, columnProto);
+            // On a lookup miss, later rows with this PK must reuse the first row's generated sequence values.
+            if (columnMeta->IsDefaultKindDefined()) {
+                columnProto->SetDefaultKind(columnMeta->DefaultKind);
+            }
         }
 
         YDB_LOG_ENSURE(tableMeta->Kind == EKikimrTableKind::Datashard || tableMeta->Kind == EKikimrTableKind::Olap);
@@ -2692,20 +2706,11 @@ private:
         const TStringBuf dataSinkCategory = sink.DataSink().Cast<TCoDataSink>().Category();
         if (dataSinkCategory == KqpTableTruncateSinkName) {
             const auto settings = sink.Settings().Cast<TKqpTableTruncateSettings>();
-            NKikimrKqp::TKqpTableTruncateSettings settingsProto;
-            settingsProto.SetTablePath(settings.TablePath().StringValue());
-            auto& internalSink = *protoSink->MutableInternalSink();
-            internalSink.SetType(TString(KqpTableTruncateSinkName));
-            internalSink.MutableSettings()->PackFrom(settingsProto);
+            protoSink->MutableInternalSink()->MutableTableTruncateSettings()->SetTablePath(settings.TablePath().StringValue());
         } else if (IsTableSink(dataSinkCategory)) {
             auto settings = sink.Settings().Maybe<TKqpTableSinkSettings>();
             YQL_ENSURE(settings, "Unsupported sink type");
-            NKqpProto::TKqpInternalSink& internalSinkProto = *protoSink->MutableInternalSink();
-            internalSinkProto.SetType(TString(NYql::KqpTableSinkName));
-
-            NKikimrKqp::TKqpTableSinkSettings settingsProto;
-            FillKqpSinkSettings(settings.Cast(), settingsProto, tablesMap, stage);
-            internalSinkProto.MutableSettings()->PackFrom(settingsProto);
+            FillKqpSinkSettings(settings.Cast(), *protoSink->MutableInternalSink()->MutableTableSinkSettings(), tablesMap, stage);
         } else {
             // Delegate sink filling to dq integration of specific provider
             const auto provider = TypesCtx.DataSinkMap.find(dataSinkCategory);
@@ -3375,6 +3380,9 @@ private:
             if (const auto& secureParams = FindOneSecureParam(lookupSourceWrap.Ptr(), TypesCtx, "streamLookupSource", SecretNames)) {
                 lookupSource.SetSourceName(secureParams->first);
                 lookupSource.SetAuthInfo(secureParams->second);
+            } else if (dataSourceCategory == NYql::KikimrProviderName) {
+                lookupSource.SetSourceName("kqp:kikimr-lookup:token");
+                lookupSource.SetAuthInfo(TStructuredTokenBuilder().SetTransientTokenAuth("").ToJson());
             }
 
             const auto& streamLookupOutput = streamLookup.Output();

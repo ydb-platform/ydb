@@ -985,6 +985,28 @@ TableRow()->Struct
 SELECT TableRow() FROM my_table;
 ```
 
+## DynamicImport {#dynamicimport}
+
+Функция `DynamicImport("moduleName", "symbol")` возвращает символ, экспортированный библиотекой, зарегистрированной через [PRAGMA DynamicLibrary](../syntax/pragma/file.md#dynamiclibrary).
+
+Связывание откладывается до обработки импортированного выражения. Вызовы `DynamicImport` внутри библиотеки не разрешаются при её регистрации. Это относится и к импортам, созданным через `EvaluateCode` и `FuncCode`: к моменту разрешения такого импорта модуль и символ должны существовать, иначе запрос завершится ошибкой.
+
+Оба аргумента должны быть непустыми строковыми литералами. Имя модуля указывается без префикса `/dynlib/` и не должно содержать `/`. Имя символа должно точно совпадать с экспортированным, включая `$` для SQL-экспортов.
+
+Результат функции можно присвоить именованному выражению. Импортированные лямбды вызываются через `$function(...)`, действия — через `DO $action(...)`, а шаблоны подзапросов — через `SELECT ... FROM $query(...)`.
+
+#### Пример
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary("example", $content);
+$twice = DynamicImport("example", "$twice");
+SELECT $twice(21);
+```
+
 ## FileContent и FilePath {#file-content-path}
 
 #### Сигнатуры
@@ -1445,8 +1467,6 @@ SELECT
 ```yql
 TestBit(T, Uint8)->Bool
 TestBit(T?, Uint8)->Bool?
-TestBit(String, Uint8)->Bool?
-TestBit(String?, Uint8)->Bool?
 
 ClearBit(T, Uint8)->T
 ClearBit(T?, Uint8)->T?
@@ -1465,17 +1485,25 @@ FlipBit(T?, Uint8)->T?
 
 `TestBit` возвращает `true/false`. Остальные функции возвращают копию своего первого аргумента с проведенным соответствующим преобразованием.
 
+#### Строковые аргументы TestBit {#testbit-strings}
+
 `TestBit` для строковых аргументов работает следующим образом:
 
 1. По второму аргументу (номеру бита) выбирается соответствующий байт *с начала строки*.
 2. Затем в выбранном байте выбирается соответствующий младший бит.
+
+По умолчанию для аргументов типов `String` и `Utf8` функция `TestBit` возвращает `Bool?` в версиях языка до 2026.03 и `Bool` начиная с 2026.03.
+
+Для отсутствующих значений типов `String?` и `Utf8?` результат по умолчанию — `Just(false)` до 2026.03 и `NULL` начиная с 2026.03.
+
+Прагма [TestBitStringSemantics](../syntax/pragma/global.md#testbitstringsemantics) позволяет переопределить это поведение для строковых аргументов.
 
 #### Примеры
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12) -- true (второй байт, четвертый бит)
+    TestBit('ax', 12), -- true (второй байт, четвертый бит)
     SetBit(8u, 0); -- 9
 ```
 

@@ -31,6 +31,12 @@ namespace {
         return VerifyDynamicCast<TCounterForPtr*>(ptr.Get());
     }
 
+    TIntrusivePtr<TCounterForPtr> AsRegisteredCounter(const TIntrusivePtr<TCountableBase>& ptr, const TString& label, bool lazy = false) {
+        auto counter = AsCounterRef(ptr);
+        Y_ENSURE(counter->IsLazy() == lazy, "label '" << label << "' has incompatible lazy rate registration");
+        return counter;
+    }
+
     TIntrusivePtr<TDynamicCounters> AsGroupRef(const TIntrusivePtr<TCountableBase>& ptr) {
         return VerifyDynamicCast<TDynamicCounters*>(ptr.Get());
     }
@@ -59,7 +65,7 @@ TDynamicCounters::TCounterPtr TDynamicCounters::GetExpiringCounter(const TString
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetExpiringNamedCounter(const TString& name, const TString& value, bool derivative, EVisibility vis, bool memOnly) {
-    return AsCounterRef(GetNamedCounterImpl<true, TExpiringCounter>(name, value, derivative, vis, memOnly));
+    return AsRegisteredCounter(GetNamedCounterImpl<true, TExpiringCounter>(name, value, derivative, vis, memOnly), value);
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetCounter(const TString& value, bool derivative, EVisibility vis, bool memOnly) {
@@ -67,7 +73,15 @@ TDynamicCounters::TCounterPtr TDynamicCounters::GetCounter(const TString& value,
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetNamedCounter(const TString& name, const TString& value, bool derivative, EVisibility vis, bool memOnly) {
-    return AsCounterRef(GetNamedCounterImpl<false, TCounterForPtr>(name, value, derivative, vis, memOnly));
+    return AsRegisteredCounter(GetNamedCounterImpl<false, TCounterForPtr>(name, value, derivative, vis, memOnly), value);
+}
+
+TDynamicCounters::TCounterPtr TDynamicCounters::GetLazyRate(const TString& sensor, EVisibility vis, bool memOnly) {
+    return GetNamedLazyRate("sensor", sensor, vis, memOnly);
+}
+
+TDynamicCounters::TCounterPtr TDynamicCounters::GetNamedLazyRate(const TString& name, const TString& value, EVisibility vis, bool memOnly) {
+    return AsRegisteredCounter(GetNamedCounterImpl<false, TCounterForPtr>(name, value, TCounterForPtr::TLazyRateTag{}, vis, memOnly), value, true);
 }
 
 THistogramPtr TDynamicCounters::GetHistogram(const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
@@ -202,7 +216,7 @@ void TDynamicCounters::ResetCounters(bool derivOnly) {
     for (auto& [key, value] : Counters) {
         if (auto counter = AsCounter(value)) {
             if (!derivOnly || counter->ForDerivative()) {
-                *counter = 0;
+                counter->Reset();
             }
         } else if (auto subgroup = AsDynamicCounters(value)) {
             subgroup->ResetCounters(derivOnly);
@@ -247,6 +261,9 @@ void TDynamicCounters::OutputPlainText(IOutputStream& os, const TString& indent)
 
     for (const auto& [key, value] : snap) {
         if (const auto counter = AsCounter(value)) {
+            if (counter->IsIdleLazy()) {
+                continue;
+            }
             os << indent
                << key.LabelName << '=' << key.LabelValue
                << ": " << counter->Val()

@@ -271,10 +271,10 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " RoundId: " << RoundId
         << " Success: " << Success
         << " Error: " << Error
-        << " Tables [";
-    for (const auto& t : Tables) {
-        out << " " << t.SrcPath << " (" << t.Identity << (t.Finished ? "" : ", unfinished")
-            << ", targets: " << t.Targets.size() << ")";
+        << " Objects [";
+    for (const auto& t : Objects) {
+        out << " " << t.SrcPath << " (" << t.Kind << ", " << t.Identity << (t.Finished ? "" : ", unfinished")
+            << ", targets: " << t.Targets.size() << (t.Issue ? ", issue: " + t.Issue : TString()) << ")";
     }
     out << " ] ListedDirs: " << ListedDirs.size() << " Absent [";
     for (const auto& a : Absent) {

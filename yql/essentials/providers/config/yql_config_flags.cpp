@@ -405,6 +405,7 @@ void TConfigFlags::InitFlags() {
     });
 
     AddFlag("UseTableMetaFromGraph", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.UseTableMetaFromGraph));
+    AddFlag("FixedPartitionsByKeysBehavior", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.FixedPartitionsByKeysBehavior));
 
     AddFlag("DiscoveryMode", {}, /*system=*/false, /*allowInProjectSettings=*/false, BoolHandler(&Types_.DiscoveryMode, /*value=*/true));
 

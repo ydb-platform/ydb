@@ -79,7 +79,11 @@ namespace NTest {
                 layout.KeyIndexInDescriptor = root.GetLayout().GetKeyIndexInDescriptor();
                 layout.GroupIndexesInDescriptor = root.GetLayout().GetGroupIndexesInDescriptor();
             }
-            const TPartSlots slots(Max(eggs.BTreeGroupIndexes.size(), eggs.FlatGroupIndexes.size()), layout);
+            const auto groupsCount = Max(eggs.BTreeGroupIndexes.size(), eggs.FlatGroupIndexes.size());
+            layout.LegacyGroupIndexPlacement = layout.SeparateDescriptorCollection
+                && groupsCount > 1 && !layout.GroupIndexesInDescriptor
+                && (!root.HasEvol() || root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
+            const TPartSlots slots(groupsCount, layout);
             Y_ENSURE(Store->GetOuterRoom() == slots.OuterSlot(), "Store has " << Store->GetOuterRoom() << " rooms for " << slots.OuterSlot() << " slots");
 
             size_t indexesRawSize = 0;

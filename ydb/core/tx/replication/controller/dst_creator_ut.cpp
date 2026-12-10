@@ -1,10 +1,13 @@
 #include "dst_creator.h"
+#include "dst_alterer.h"
 #include "private_events.h"
+#include "target_discoverer.h"
 #include "topic_mirror.h"
 
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -17,9 +20,12 @@
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/public/api/protos/ydb_topic.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
@@ -30,11 +36,219 @@
 #include <util/generic/hash_set.h>
 
 #include <atomic>
+#include <functional>
 
 namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(DstCreator) {
     using namespace NTestHelpers;
+
+    Y_UNIT_TEST_TWIN(TopicRootPartitionCount, EmptyGraph) {
+        TEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto proxy = runtime.AllocateEdgeActor();
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("replicator");
+        const auto creator = runtime.Register(CreateDstTopicCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, "/Root/Source", "/Root/Dst",
+            std::move(mirror)));
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
+
+        Ydb::Topic::DescribeTopicResult source;
+        source.mutable_retention_period()->set_seconds(TDuration::Days(1).Seconds());
+        auto* settings = source.mutable_partitioning_settings();
+        settings->set_min_active_partitions(3);
+        settings->set_max_active_partitions(8);
+        settings->mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        if (!EmptyGraph) {
+            // Roots 0 and 1; root 0 has already split into 2 and 3.
+            // Neither the active partition count nor min_active_partitions is the root count.
+            auto* root = source.add_partitions();
+            root->set_partition_id(0);
+            root->set_active(false);
+            root->add_child_partition_ids(2);
+            root->add_child_partition_ids(3);
+            auto* otherRoot = source.add_partitions();
+            otherRoot->set_partition_id(1);
+            otherRoot->set_active(true);
+            for (ui32 id : {2, 3}) {
+                auto* child = source.add_partitions();
+                child->set_partition_id(id);
+                child->set_active(true);
+                child->add_parent_partition_ids(0);
+            }
+        }
+        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        if (EmptyGraph) {
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Source topic has no root partitions");
+            return;
+        }
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        const auto description = env.GetDescription("/Root/Dst");
+        const auto& topic = description.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), 2);
+        THashSet<ui32> ids;
+        for (const auto& partition : topic.GetPartitions()) {
+            ids.insert(partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(partition.ParentPartitionIdsSize(), 0);
+        }
+        UNIT_ASSERT(ids.contains(0));
+        UNIT_ASSERT(ids.contains(1));
+        const auto& strategy = topic.GetPQTabletConfig().GetPartitionStrategy();
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 8);
+
+        NKikimrReplication::TConnectionParams connection;
+        connection.SetEndpoint(env.GetEndpoint());
+        connection.SetDatabase("/Root");
+        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root/Dst"),
+            1, 1, env.GetPathId("/Root/Dst"), TReplication::EState::Ready,
+            TTopicMirrorSettings(connection, "/Root/Source", "replicator")));
+        const auto activated = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
+        UNIT_ASSERT_C(activated->Get()->IsSuccess(), activated->Get()->Error);
+
+        const auto afterActivation = env.GetDescription("/Root/Dst");
+        const auto& activatedTopic = afterActivation.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(activatedTopic.PartitionsSize(), 2);
+        for (const auto& partition : activatedTopic.GetPartitions()) {
+            UNIT_ASSERT(ids.contains(partition.GetPartitionId()));
+            UNIT_ASSERT_VALUES_EQUAL(partition.ParentPartitionIdsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(partition.ChildPartitionIdsSize(), 0);
+            UNIT_ASSERT(partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active);
+        }
+        const auto& activatedConfig = activatedTopic.GetPQTabletConfig();
+        UNIT_ASSERT(activatedConfig.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMinPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), 8);
+    }
+
+    Y_UNIT_TEST(TopicSwitchoverChecksStrategyAndGraph) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        auto topic = MakeTopicDescription({.Name = "Dst"});
+        topic->SetTotalGroupCount(2);
+        auto* strategy = topic->MutablePQTabletConfig()->MutablePartitionStrategy();
+        strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy->SetMinPartitionCount(2);
+        strategy->SetMaxPartitionCount(8);
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+
+        const auto schemeShard = env.GetSchemeshardId("/Root/Dst");
+        const auto beforeSplit = env.GetDescription("/Root/Dst");
+        const auto& roots = beforeSplit.GetPathDescription().GetPersQueueGroup().GetPartitions();
+        const auto root = FindIf(roots, [](const auto& partition) { return partition.GetPartitionId() == 0; });
+        UNIT_ASSERT(root != roots.end());
+        constexpr ui64 txId = 300500;
+        auto splitRequest = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *splitRequest->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto* alter = tx.MutableAlterPersQueueGroup();
+        alter->SetName("Dst");
+        auto* split = alter->AddSplit();
+        split->SetPartition(0);
+        split->SetSplitBoundary(NPQ::MiddleOf(root->GetKeyRange().GetFromBound(), root->GetKeyRange().GetToBound()));
+        split->AddChildPartitionIds(2);
+        split->AddChildPartitionIds(3);
+        const auto splitResult = env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            schemeShard, std::move(splitRequest));
+        UNIT_ASSERT_VALUES_EQUAL_C(splitResult->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            splitResult->Get()->Record.GetReason());
+        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard,
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+
+        // Discovery must let a switchover graph reach the creator's compatibility check.
+        for (const bool switchover : {false, true}) {
+            NKikimrReplication::TReplicationConfig config;
+            config.MutableConsistencySettings()->MutableRow();
+            if (switchover) {
+                config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
+            }
+            auto* target = config.MutableSpecific()->AddTargets();
+            target->SetSrcPath("/Root/Dst");
+            target->SetDstPath("/Root/Replica");
+            runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+            const auto discovered = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->IsSuccess(), switchover);
+        }
+
+        const auto described = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvDescribeTopicRequest("/Root/Dst", {}));
+        UNIT_ASSERT_C(described->Get()->Result.IsSuccess(), described->Get()->Result.GetIssues().ToString());
+        const auto baseline = NYdb::TProtoAccessor::GetProto(described->Get()->Result.GetTopicDescription());
+        UNIT_ASSERT_VALUES_EQUAL(baseline.partitions_size(), 4);
+        const auto partition = [](Ydb::Topic::DescribeTopicResult& description, i64 id) {
+            for (auto& part : *description.mutable_partitions()) {
+                if (part.partition_id() == id) {
+                    return &part;
+                }
+            }
+            UNIT_FAIL("Missing partition " << id);
+            return description.mutable_partitions(0);
+        };
+        struct TCase {
+            TString Name;
+            std::function<void(Ydb::Topic::DescribeTopicResult&)> Change;
+            TString Error;
+        };
+        const TVector<TCase> cases = {
+            {"matching", [](auto&) {}, {}},
+            {"order", [&](auto& source) {
+                source.mutable_partitions()->SwapElements(0, 3);
+                partition(source, 0)->mutable_child_partition_ids()->SwapElements(0, 1);
+            }, {}},
+            {"different limits", [](auto& source) {
+                source.mutable_partitioning_settings()->set_min_active_partitions(3);
+                source.mutable_partitioning_settings()->set_max_active_partitions(16);
+            }, {}},
+            {"strategy", [](auto& source) {
+                source.mutable_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
+                    Ydb::Topic::AUTO_PARTITIONING_STRATEGY_PAUSED);
+            }, "matching auto-partitioning strategies"},
+            {"count", [](auto& source) { source.mutable_partitions()->RemoveLast(); }, "different partition counts"},
+            {"id", [&](auto& source) { partition(source, 3)->set_partition_id(17); }, "unexpected destination partition"},
+            {"parents", [&](auto& source) {
+                partition(source, 0)->clear_child_partition_ids();
+                partition(source, 1)->add_child_partition_ids(2);
+                partition(source, 1)->add_child_partition_ids(3);
+                partition(source, 2)->set_parent_partition_ids(0, 1);
+                partition(source, 3)->set_parent_partition_ids(0, 1);
+            }, "partition graph mismatch"},
+            {"children", [&](auto& source) { partition(source, 0)->clear_child_partition_ids(); }, "partition graph mismatch"},
+            {"active", [&](auto& source) { partition(source, 0)->set_active(true); }, "partition graph mismatch"},
+            {"boundary", [&](auto& source) {
+                partition(source, 2)->mutable_key_range()->set_to_bound("different");
+            }, "partition graph mismatch"},
+            {"duplicate", [&](auto& source) { partition(source, 1)->set_partition_id(0); }, "duplicate source partition ID"},
+        };
+        for (const auto& test : cases) {
+            auto source = baseline;
+            test.Change(source);
+            const auto proxy = runtime.AllocateEdgeActor();
+            TTopicMirrorSettings mirror;
+            mirror.Config->SetConsumer("replicator");
+            const auto creator = runtime.Register(CreateDstTopicCreator(env.GetSender(), schemeShard, proxy,
+                "/Root", env.GetPathId("/Root"), 1, 1, "/Root/Source", "/Root/Dst", std::move(mirror), true));
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
+            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
+            const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), test.Error.empty(), test.Name << ": " << result->Get()->Error);
+            if (!test.Error.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, test.Error);
+            }
+        }
+    }
 
     void SetImportState(TEnv<>& env, const TString& path,
             NKikimrSchemeOp::TTableReplicationConfig::EImportState state,
@@ -1962,6 +2176,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Ydb::Topic::DescribeTopicResult topic;
         (*topic.mutable_attributes())["_federation_account"] = "account";
         topic.mutable_partitioning_settings()->set_min_active_partitions(2);
+        for (ui32 id = 0; id < 2; ++id) {
+            auto* partition = topic.add_partitions();
+            partition->set_partition_id(id);
+            partition->set_active(true);
+        }
         topic.mutable_retention_period()->set_seconds(3600);
         topic.set_partition_write_speed_bytes_per_second(1048576);
         topic.set_partition_total_read_speed_bytes_per_second(2097152);

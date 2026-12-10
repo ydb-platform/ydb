@@ -2,7 +2,6 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
-#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
@@ -13,6 +12,8 @@
 #include <variant>
 
 namespace NYdb::inline Dev::NTopic {
+
+class TWriterMetrics;
 
 bool IsInactivePartitionError(EStatus status, const NIssue::TIssues& issues);
 
@@ -161,7 +162,7 @@ private:
     friend class TWriteSession;
     friend class TSimpleBlockingWriteSession;
     friend struct TProducerRetryPolicyTestHelper;
-    friend struct TWriteSessionMetricsTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 private:
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
@@ -178,11 +179,10 @@ private:
         ui32 OriginalSize; // only for coded messages
         std::vector<std::pair<std::string, std::string>> MessageMeta;
         TWriteContext WriteContext;
-        TWriterMessageMetricsPtr Metrics;
 
-        TMessage(uint64_t id, const TInstant& createdAt, std::string_view data, std::optional<ECodec> codec,
-                 ui32 originalSize, const std::vector<std::pair<std::string, std::string>>& messageMeta,
-                 TWriteContext&& writeContext, TWriterMessageMetricsPtr metrics)
+        TMessage(uint64_t id, const TInstant& createdAt, std::string_view data, std::optional<ECodec> codec = {},
+                 ui32 originalSize = 0, const std::vector<std::pair<std::string, std::string>>& messageMeta = {},
+                 TWriteContext&& writeContext = std::monostate{})
             : Id(id)
             , CreatedAt(createdAt)
             , DataRef(data)
@@ -190,7 +190,6 @@ private:
             , OriginalSize(originalSize)
             , MessageMeta(messageMeta)
             , WriteContext(std::move(writeContext))
-            , Metrics(std::move(metrics))
         {}
     };
 
@@ -204,11 +203,11 @@ private:
 
         void Add(uint64_t id, const TInstant& createdAt, std::string_view data, std::optional<ECodec> codec, ui32 originalSize,
                  const std::vector<std::pair<std::string, std::string>>& messageMeta,
-                 TWriteContext&& writeContext, TWriterMessageMetricsPtr metrics) {
+                 TWriteContext&& writeContext = std::monostate{}) {
             if (StartedAt == TInstant::Zero())
                 StartedAt = TInstant::Now();
             CurrentSize += codec ? originalSize : data.size();
-            Messages.emplace_back(id, createdAt, data, codec, originalSize, messageMeta, std::move(writeContext), std::move(metrics));
+            Messages.emplace_back(id, createdAt, data, codec, originalSize, messageMeta, std::move(writeContext));
             Acquired = false;
         }
 
@@ -285,7 +284,6 @@ private:
         size_t Size;
         std::vector<std::pair<std::string, std::string>> MessageMeta;
         TWriteContext WriteContext;
-        TWriterMessageMetricsPtr Metrics;
         NThreading::TPromise<bool> FlushPromise;
         std::shared_ptr<TGRpcConnectionsImpl> FlushPromiseConnections;
 
@@ -380,7 +378,7 @@ private:
     struct TPendingWrites;
     struct TCloseNotification;
 
-    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status, std::optional<EStatus> underlyingStatus = std::nullopt);
+    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status);
 
 public:
     TWriteSessionImpl(const TWriteSessionSettings& settings,
@@ -388,8 +386,7 @@ public:
             std::shared_ptr<TGRpcConnectionsImpl> connections,
             TDbDriverStatePtr dbDriverState,
             bool closeOnInactivePartition,
-            std::shared_ptr<TWriterMetrics> writerMetrics,
-            bool producerSubsession);
+            std::shared_ptr<TWriterMetrics> writerMetrics);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false);
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -423,10 +420,6 @@ public:
 
     TWriterCounters::TPtr GetCounters() {Y_ABORT("Unimplemented"); } //ToDo - unimplemented;
 
-    bool IsDeferredPublicationRejected() const noexcept {
-        return DeferredPublicationRejected.load(std::memory_order_relaxed);
-    }
-
     const TWriteSessionSettings& GetSettings() const {
         return Settings;
     }
@@ -448,35 +441,29 @@ private:
     void UpdateTokenIfNeededImpl();
     void UpdateTokenImpl(const NThreading::TFuture<std::string>& future);
 
-    void WriteInternal(TContinuationToken&& continuationToken, TWriteMessage&& message,
-                       TWriterMessageMetricsPtr messageMetrics = {});
+    void WriteInternal(TContinuationToken&& continuationToken, TWriteMessage&& message);
 
-    void MarkDeferredPublicationRejection();
     void FlushWriteIfRequiredImpl();
     size_t WriteBatchImpl();
     void Start(const TDuration& delay);
     void InitWriter();
 
-    void OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
+    std::optional<uint64_t> OnConnect(TPlainStatus&& st, typename IProcessor::TPtr&& processor,
                 const NYdbGrpc::IQueueClientContextPtr& connectContext);
     void OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr& connectTimeoutContext);
     void ResetForRetryImpl();
-    TWriterMetrics::ERetryDecision PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision decision);
-    THandleResult RestartImpl(const TPlainStatus& status,
-                              std::optional<TWriterMetrics::EErrorType> errorType = std::nullopt,
-                              std::optional<EStatus> underlyingStatus = std::nullopt,
-                              std::optional<size_t> errorGeneration = std::nullopt,
-                              bool recordMetrics = true);
+    THandleResult RestartImpl(const TPlainStatus& status);
     void Connect(const TDuration& delay);
     void InitImpl();
-    void ReadFromProcessor(); // Assumes that we're under lock.
+    static void ReadFromProcessor(const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext,
+                                  uint64_t generation);
     void WriteToProcessorImpl(TClientMessage&& req, size_t requestMemoryUsage = 0); // Assumes that we're under lock.
-    void OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration);
-    void FinishRead(TPlainStatus&& errorStatus, TProcessSrvMessageResult& result, size_t connectionGeneration);
+    std::optional<TCloseNotification> OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
+                                                 bool& doRead, std::function<void()>& completeInitSeqNo);
     void OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration);
     void OnWriteRequestDone(size_t requestMemoryUsage);
     bool TryIssueContinuationTokenImpl();
-    TProcessSrvMessageResult ProcessServerMessageImpl();
+    TProcessSrvMessageResult ProcessServerMessageImpl(TPlainStatus& errorStatus);
     TMemoryUsageChange OnMemoryUsageChangedImpl(i64 diff);
     TBuffer CompressBufferImpl(std::vector<std::string_view>& data, ECodec codec, i32 level);
     void CompressImpl(TBlock&& block);
@@ -496,6 +483,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -527,9 +515,7 @@ private:
 private:
     TWriteSessionSettings Settings;
     const bool CloseOnInactivePartition;
-    const bool ProducerSubsession;
     const std::shared_ptr<TWriterMetrics> WriterMetrics;
-    std::atomic_bool DeferredPublicationRejected = false;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
 
@@ -544,14 +530,7 @@ private:
     NYdbGrpc::IQueueClientContextPtr ConnectTimeoutContext;
     NYdbGrpc::IQueueClientContextPtr ConnectDelayContext;
     NYdbGrpc::IQueueClientContextPtr DescribePartitionContext;
-    struct TRetryError {
-        size_t ConnectionGeneration;
-        EStatus Status;
-        std::optional<TWriterMetrics::EErrorType> Type;
-        std::shared_ptr<NYdbGrpc::TRequestStart> Start;
-    };
     size_t ConnectionGeneration = 0;
-    std::optional<TRetryError> PendingRetryError;
     size_t ConnectionAttemptsDone = 0;
     TAdaptiveLock Lock;
     IProcessor::TPtr Processor;

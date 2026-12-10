@@ -32,6 +32,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     ui32 itemIdx
 );
 
+// The compaction policy an index impl table inherits from its base table (the base table's
+// explicit policy, its named preset, or the domain default).
+NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
+    const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     TSchemeShard* ss,
     TTxId txId,

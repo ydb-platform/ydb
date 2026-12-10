@@ -387,6 +387,46 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
     }
 
+    Y_UNIT_TEST(ChunkForgetDeduplicatesValidChunk) {
+        TActorTestContext testCtx(FewChunksSettings());
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        vdisk.ReserveChunk();
+        const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk, chunk}), NKikimrProto::OK);
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk}), NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST(ChunkForgetDeduplicatesInRequestOrder) {
+        const NPDisk::TEvChunkForget ev(1, 1, {5, 3, 5, 4, 3});
+        NPDisk::TChunkForget request(ev, {}, 0);
+
+        request.DeduplicateChunks();
+
+        const TVector<TChunkIdx> expected{5, 3, 4};
+        UNIT_ASSERT_VALUES_EQUAL(request.ForgetChunks, expected);
+    }
+
+    Y_UNIT_TEST(ChunkForgetRejectsOutOfRangeChunkWithoutReleasingReservation) {
+        TActorTestContext testCtx(FewChunksSettings());
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        vdisk.ReserveChunk();
+        const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk, Max<TChunkIdx>()}), NKikimrProto::ERROR);
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            new NPDisk::TEvChunkForget(owner, round, {chunk}), NKikimrProto::OK);
+    }
+
     Y_UNIT_TEST(ChunkForgetRejectsCommittedChunksAndPreservesCookies) {
         for (const bool mock : {false, true}) {
             for (const bool isDDisk : {false, true}) {
@@ -3104,6 +3144,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto read = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(read->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Metadata), "old");
+            UNIT_ASSERT(read->Uncertain);
             testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(read->Metadata)));
             const auto rejected = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(rejected->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
@@ -3119,6 +3160,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto recovered = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(recovered->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(recovered->Metadata), "new");
+            UNIT_ASSERT(!recovered->Uncertain);
 
             if (fault == EFault::ReadError) {
                 map.ReadErrorOffset = newestSlot;
@@ -6868,7 +6910,7 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             ui32 sectorsPerChunk = chunkInfo.Sectors.size();
             ui32 sectorOffset = Random.GenRand() % sectorsPerChunk;
             ui32 initialSectorOffset = sectorOffset;
-            while (!chunkInfo.Sectors[sectorOffset].WasWritten && sectorOffset < sectorsPerChunk) {
+            while (sectorOffset < sectorsPerChunk && !chunkInfo.Sectors[sectorOffset].WasWritten) {
                 sectorOffset++;
             }
             if (sectorOffset >= sectorsPerChunk) {

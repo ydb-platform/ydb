@@ -22,9 +22,14 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+
+#include <util/generic/hash.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -391,12 +396,25 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& source = result.GetTopicDescription();
+        ui32 rootPartitions = 0;
+        for (const auto& partition : source.GetPartitions()) {
+            if (partition.GetParentPartitionIds().empty()) {
+                ++rootPartitions;
+            }
+        }
+        if (rootPartitions == 0) {
+            return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
+        }
+
         if (Switchover) {
-            TopicPartitionCount = source.GetPartitions().size();
+            SwitchoverSourceTopic.emplace(source);
             return AllocateTxId();
         }
 
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
+        // Create the source roots without triggering local splits when mirroring is activated.
+        request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
+        request.mutable_partitioning_settings()->set_max_active_partitions(Max<ui64>(source.GetPartitions().size(), source.GetPartitioningSettings().GetMaxActivePartitions()));
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
@@ -709,22 +727,53 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& topic = desc.GetPersQueueGroup();
-        const auto& config = topic.GetPQTabletConfig();
-        if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
-            || NPQ::SplitMergeEnabled(config))
-        {
-            error = "Topic switchover requires matching fixed partitions";
+        Ydb::Topic::DescribeTopicResult described;
+        auto status = Ydb::StatusIds::SUCCESS;
+        if (!FillTopicDescription(described, topic, desc.GetSelf(), Nothing(), status, error)) {
+            return false;
+        }
+        const NYdb::NTopic::TTopicDescription destination(std::move(described));
+        const auto& source = *SwitchoverSourceTopic;
+        if (source.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            != destination.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()) {
+            error = "Topic switchover requires matching auto-partitioning strategies";
             return false;
         }
 
-        for (const auto& partition : topic.GetPartitions()) {
-            if (partition.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Active
-                || partition.GetPartitionId() >= TopicPartitionCount
-                || partition.ParentPartitionIdsSize() || partition.ChildPartitionIdsSize())
-            {
-                error = "Topic switchover requires unsplit contiguous destination partitions";
+        const auto& sourcePartitions = source.GetPartitions();
+        const auto& destinationPartitions = destination.GetPartitions();
+        if (sourcePartitions.size() != destinationPartitions.size()) {
+            error = "Topic switchover partition graph mismatch: different partition counts";
+            return false;
+        }
+
+        THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
+        for (const auto& partition : sourcePartitions) {
+            if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
+                error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
+        }
+
+        for (const auto& partition : destinationPartitions) {
+            const auto it = sourceById.find(partition.GetPartitionId());
+            if (it == sourceById.end()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            const auto& expected = *it->second;
+            if (partition.GetActive() != expected.GetActive()
+                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
+                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
+                || partition.GetFromBound() != expected.GetFromBound()
+                || partition.GetToBound() != expected.GetToBound())
+            {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            sourceById.erase(it);
         }
 
         return true;
@@ -1336,7 +1385,7 @@ private:
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
-    ui32 TopicPartitionCount = 0;
+    std::optional<NYdb::NTopic::TTopicDescription> SwitchoverSourceTopic;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     const TString Database;

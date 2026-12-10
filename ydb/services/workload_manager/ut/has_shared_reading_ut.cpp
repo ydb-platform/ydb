@@ -70,7 +70,7 @@ TString GetPostPoolId(const IQueryClassifier::TPostCompileClassifyResult& result
     return std::get<IQueryClassifier::TResolvedPoolId>(result).PoolId;
 }
 
-const IQueryClassifier::TReject& GetPostReject(const IQueryClassifier::TPostCompileClassifyResult& result) {
+IQueryClassifier::TReject GetPostReject(const IQueryClassifier::TPostCompileClassifyResult& result) {
     UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TReject>(result), TStringBuilder()
                                                                                  << "Expected TReject, got variant index: " << result.index());
     return std::get<IQueryClassifier::TReject>(result);
@@ -116,7 +116,7 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         (void)classifier->PreCompileClassify(userCtx);
 
         auto prepared = MakePreparedQueryWithSharedReading(true);
-        const auto& reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
+        const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT_STRING_CONTAINS(reject.Message, USER_POOL);
         UNIT_ASSERT_STRING_CONTAINS(reject.Message, SHARED_READING_POOL);
@@ -158,7 +158,7 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         (void)classifier->PreCompileClassify(userCtx);
 
         auto prepared = MakePreparedQueryWithSharedReading(true);
-        const auto& reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
+        const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::NOT_FOUND);
         UNIT_ASSERT_STRING_CONTAINS(reject.Message, "missing_shared_reading_pool");
         UNIT_ASSERT_VALUES_EQUAL(reject.Resolver, "ResourcePoolForSharedReading");
@@ -185,7 +185,7 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         (void)classifier->PreCompileClassify(userCtx);
 
         auto prepared = MakePreparedQueryWithSharedReading(true);
-        const auto& reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
+        const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::UNAUTHORIZED);
         UNIT_ASSERT_VALUES_EQUAL(reject.Resolver, "ResourcePoolForSharedReading");
     }
@@ -212,7 +212,7 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         (void)classifier->PreCompileClassify(userCtx);
 
         auto prepared = MakePreparedQueryWithSharedReading(true);
-        const auto& reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
+        const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::NOT_FOUND);
         UNIT_ASSERT_STRING_CONTAINS(reject.Message, SHARED_READING_POOL);
         UNIT_ASSERT_VALUES_EQUAL(reject.Resolver, "ResourcePoolForSharedReading");

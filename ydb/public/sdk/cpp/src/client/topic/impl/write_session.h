@@ -22,16 +22,15 @@ private:
     friend class TSimpleBlockingWriteSession;
     friend class TTopicClient;
     friend struct TProducerRetryPolicyTestHelper;
-    friend struct TWriteSessionMetricsTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 public:
     TWriteSession(const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
             TDbDriverStatePtr dbDriverState,
-            bool closeOnInactivePartition,
-            std::shared_ptr<TWriterMetrics> writerMetrics,
-            bool producerSubsession);
+            bool closeOnInactivePartition = false,
+            std::shared_ptr<TWriterMetrics> writerMetrics = {});
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false) override;
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -49,11 +48,6 @@ public:
 
     void WriteEncoded(TContinuationToken&& continuationToken, TWriteMessage&& message,
                       TTransactionBase* tx = nullptr) override;
-
-    void WriteFromProducer(TContinuationToken&& continuationToken, TWriteMessage&& message,
-                           TWriterMessageMetricsPtr messageMetrics);
-
-    bool IsDeferredPublicationRejected();
 
     NThreading::TFuture<void> WaitEvent() override;
     NThreading::TFuture<bool> Flush() override;
@@ -78,7 +72,8 @@ public:
             const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
-            TDbDriverStatePtr dbDriverState);
+            TDbDriverStatePtr dbDriverState,
+            std::shared_ptr<TWriterMetrics> writerMetrics);
 
     bool Write(std::string_view data, std::optional<uint64_t> seqNo = std::nullopt, std::optional<TInstant> createTimestamp = std::nullopt,
                const TDuration& blockTimeout = TDuration::Max()) override;

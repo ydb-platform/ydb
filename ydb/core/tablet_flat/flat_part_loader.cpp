@@ -84,18 +84,28 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
         LoaderEnv->ResizeCollections(Components.PageCollectionComponents.size());
     }
 
-    // Build slot 0 first — its meta is needed for the full layout parse
-    if (LoaderEnv->GetCollectionCount() > 0 && !LoaderEnv->HasCollection(0)) {
-        LoaderEnv->PrepareCollection(0, Components.PageCollectionComponents[0], false);
+    if (LoaderEnv->HasCollection(0)) {
+        const auto& collection = LoaderEnv->GetCollection(0);
+        const auto* packet =
+            dynamic_cast<const NPageCollection::TPageCollection*>(collection.Get());
+        if (!packet) {
+            Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*collection));
+        }
+        ParseRootMetadata(packet->Meta, preferBTreeIndex);
+    } else {
+        auto& components = Components.PageCollectionComponents[0];
+        auto meta = components.OpenMeta();
+        ParseRootMetadata(meta, preferBTreeIndex);
+        const auto addressing = GetCollectionAddressing(0);
+        LoaderEnv->PrepareCollection(
+            0, components, components.MakePageCollection(std::move(meta), addressing));
     }
 
-    auto* metaPacket = dynamic_cast<const NPageCollection::TPageCollection*>(LoaderEnv->GetCollection(0).Get());
-    if (!metaPacket) {
-        Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*LoaderEnv->GetCollection(0)));
-    }
+    Stage = EStage::Meta;
+}
 
-    auto &meta = metaPacket->Meta;
-
+void TLoader::ParseRootMetadata(const NPageCollection::TMeta& meta, bool preferBTreeIndex) {
+    HasV2 = false;
     TPageId pageId = meta.TotalPages();
 
     Y_ENSURE(pageId > 0, "Got page collection without pages");
@@ -164,15 +174,25 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
 
         BTreeGroupIndexes.clear();
         BTreeHistoricIndexes.clear();
-        if (layout.HasBTreeIndexesFormatVersion() &&
-            layout.GetBTreeIndexesFormatVersion() == NPage::TBtreeIndexNode::FormatVersion) {
-            for (bool history : {false, true}) {
-                for (const auto& meta :
-                     history ? layout.GetBTreeHistoricIndexes() : layout.GetBTreeGroupIndexes()) {
-                    (history ? BTreeHistoricIndexes : BTreeGroupIndexes).push_back(loadMeta(meta));
+        const bool knownFormat = layout.HasBTreeIndexesFormatVersion()
+            && layout.GetBTreeIndexesFormatVersion() == NPage::TBtreeIndexNode::FormatVersion;
+        for (bool history : { false, true }) {
+            const auto& roots =
+                history ? layout.GetBTreeHistoricIndexes() : layout.GetBTreeGroupIndexes();
+            auto& indexes = history ? BTreeHistoricIndexes : BTreeGroupIndexes;
+            for (const auto& root : roots) {
+                // Addressing follows persisted roots before feature flags select the active index.
+                HasV2 |= root.HasRootOffset();
+                if (knownFormat) {
+                    indexes.push_back(loadMeta(root));
                 }
             }
         }
+
+        PartLayout.LegacyGroupIndexPlacement = PartLayout.SeparateDescriptorCollection
+            && Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()) > 1
+            && !PartLayout.GroupIndexesInDescriptor
+            && (!Root.HasEvol() || Root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
 
         // Offline readers of a page collection have no feature flags to consult, and then whatever
         // index the part holds is kept, the V2 root included.
@@ -248,33 +268,34 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
 
     MaxRowVersion.Step = Root.GetMaxRowVersion().GetStep();
     MaxRowVersion.TxId = Root.GetMaxRowVersion().GetTxId();
+}
 
-    Stage = EStage::Meta;
+NPageCollection::EPageAddressing TLoader::GetCollectionAddressing(ui32 slot) const noexcept {
+    using NPageCollection::EPageAddressing;
+    const bool slotHasV2 = HasV2 && slot < GetSlots().SlotsCount();
+    return slotHasV2 ? EPageAddressing::ByteOffset : EPageAddressing::PageIndex;
 }
 
 void TLoader::StageParseMeta()
 {
     const ui32 metaPages = LoaderEnv->GetCollection(0)->MetaPages();
-    bool isOuterSlot = HasOuterCollection();
+    const bool isOuterSlot = HasOuterCollection();
 
-    for (ui32 i = 1; i < LoaderEnv->GetCollectionCount() - isOuterSlot; i++) {
-        if (LoaderEnv->HasCollection(i)) {
+    const ui32 collectionCount = LoaderEnv->GetCollectionCount();
+    for (ui32 slot = 1; slot < collectionCount; ++slot) {
+        if (LoaderEnv->HasCollection(slot)) {
             continue; // Prebuilt by caller
         }
-        LoaderEnv->PrepareCollection(i, Components.PageCollectionComponents[i], false);
-    }
-
-    // Construct the outer blob slot if needed
-    if (isOuterSlot && !LoaderEnv->HasCollection(LoaderEnv->GetCollectionCount() - 1)) {
-        LoaderEnv->PrepareCollection(LoaderEnv->GetCollectionCount() - 1, Components.PageCollectionComponents.back(), true);
+        auto& components = Components.PageCollectionComponents[slot];
+        LoaderEnv->PrepareCollection(
+            slot, components, components.MakePageCollection(GetCollectionAddressing(slot)));
     }
 
     const auto slots = GetSlots();
 
     if (!HasBasics() || (Rooted && SchemeId != metaPages - 1)
         || (LargeId == Max<TPageId>()) != (GlobsId == Max<TPageId>())
-        || (slots.OuterSlot() + (SmallId == Max<TPageId>() ? 0 : 1)) != LoaderEnv->GetCollectionCount()
-        || (!PartLayout.SeparateDescriptorCollection && !(PartLayout.KeyIndexInDescriptor && PartLayout.GroupIndexesInDescriptor)))
+        || slots.SlotsCount() + isOuterSlot != LoaderEnv->GetCollectionCount())
     {
         Y_TABLET_ERROR("Part " << LoaderEnv->GetCollection(0)->Label() << " has"
             << " invalid layout : " << (Rooted ? "rooted" : "legacy")
@@ -615,14 +636,12 @@ EMetadataLoadResult TLoader::TLoaderEnv::SaveMetadata(
     return MetadataRemaining ? EMetadataLoadResult::Pending : EMetadataLoadResult::Ready;
 }
 
-void TLoader::TLoaderEnv::PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer)
+void TLoader::TLoaderEnv::PrepareCollection(
+    ui32 slot,
+    TPageCollectionComponents& components,
+    TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor)
 {
-    if (outer) {
-        Y_ENSURE(components.RawMeta, "Outer blob slot has no raw meta data");
-    } else {
-        Y_ENSURE(components.RawMeta, "Slot " << slot << " has no raw meta data");
-    }
-    auto collection = MakeIntrusive<TPageCollection>(components.MakePageCollection(outer));
+    auto collection = MakeIntrusive<TPageCollection>(std::move(descriptor));
     for (auto& page : components.StickyPages) {
         collection->AddStickyPage(
             page.Location.Offset, page.Location.Size, NSharedCache::TSharedPageRef::MakePrivate(std::move(page.Data)));

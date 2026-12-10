@@ -194,19 +194,19 @@ Y_UNIT_TEST_SUITE(CountingEvents) {
     }
 
     Y_UNIT_TEST(Put_Mirror3of4) {
-        CountingEventsTest("put", 116, TBlobStorageGroupType::ErasureMirror3of4);
+        CountingEventsTest("put", 114, TBlobStorageGroupType::ErasureMirror3of4);
     }
 
     Y_UNIT_TEST(Put_Mirror3dc) {
-        CountingEventsTest("put", 49, TBlobStorageGroupType::ErasureMirror3dc);
+        CountingEventsTest("put", 47, TBlobStorageGroupType::ErasureMirror3dc);
     }
 
     Y_UNIT_TEST(Put_Block42) {
-        CountingEventsTest("put", 89, TBlobStorageGroupType::Erasure4Plus2Block);
+        CountingEventsTest("put", 87, TBlobStorageGroupType::Erasure4Plus2Block);
     }
 
     Y_UNIT_TEST(Put_None) {
-        CountingEventsTest("put", 19, TBlobStorageGroupType::ErasureNone);
+        CountingEventsTest("put", 17, TBlobStorageGroupType::ErasureNone);
     }
 
     Y_UNIT_TEST(Get_Mirror3of4) {

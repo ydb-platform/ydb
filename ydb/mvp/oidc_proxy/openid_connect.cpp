@@ -268,7 +268,7 @@ TString DecodeToken(const TStringBuf& cookie) {
     try {
         Base64StrictDecode(cookie, token);
     } catch (std::exception& e) {
-        BLOG_D("Base64Decode " << NKikimr::MaskTicket(cookie) << " cookie: " << e.what());
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode " << NKikimr::MaskTicket(cookie) << " cookie: " << e.what());
         token.clear();
     }
     return token;
@@ -280,7 +280,7 @@ TStringBuf GetCookie(const NHttp::TCookies& cookies, const TString& cookieName) 
     }
     TStringBuf cookieValue = cookies.Get(cookieName);
     if (!cookieValue.Empty()) {
-        BLOG_D("Using cookie (" << cookieName << ": " << NKikimr::MaskTicket(cookieValue) << ")");
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Using cookie (" << cookieName << ": " << NKikimr::MaskTicket(cookieValue) << ")");
     }
     return cookieValue;
 }

@@ -22,9 +22,11 @@ namespace {
     }
 }
 
-TMaxTasksGraph::TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams)
+TMaxTasksGraph::TMaxTasksGraph(size_t maxChannelsCount, TTaskResourceEstimationParams estimationParams,
+    bool enableRemoteColumnShardReadsForMap)
     : MaxChannelsCount(maxChannelsCount)
     , EstimationParams(estimationParams)
+    , EnableRemoteColumnShardReadsForMap(enableRemoteColumnShardReadsForMap)
 {}
 
 void TMaxTasksGraph::AddNodes(const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot) {
@@ -349,7 +351,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         return true;
     };
 
-    const auto tryPartitionMap = [&](TStageIdx stage, TStageIdx scan, TStageIdx anchor, const TConnection& edge) {
+    const auto tryAlignScanAcrossNodes = [&](TStageIdx stage, TStageIdx scan, TStageIdx anchor, const TConnection& edge) {
         if (!scans[scan] || !scans[anchor] || Drafts[scan].Type != FIXED || Drafts[anchor].Type != FIXED ||
             Drafts[scan].Tasks.empty() || Drafts[anchor].Tasks.empty() ||
             outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
@@ -364,18 +366,45 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             !std::ranges::equal(map.GetRepartitionKeyColumnTypes(), from.KeyTypes)) {
             return false;
         }
-
-        // Split each existing scan task only when its shards go to different join tasks.
-        // Each resulting read stays on its original shard node and sends a single stream.
-        const auto& shards = Drafts[scan].Info->Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
-        using TTaskPair = std::tuple<size_t, TNodeId, size_t>;
-        TMap<TNodeId, TMap<TTaskPair, size_t>> slots;
-        THashMap<ui64, size_t> shardSlots;
-        THashMap<ui64, size_t> channelsByTargetNode;
         for (size_t bucket = 0; bucket < from.Buckets.size(); ++bucket) {
             if (from.Buckets[bucket].has_value() != to.Buckets[bucket].has_value()) {
                 return false;
             }
+        }
+
+        auto& draft = Drafts[scan];
+        const auto limit = draft.Info->Meta.Tx.Body->GetMaxTasksPerStage();
+        const auto& shards = draft.Info->Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
+        const auto& requiredPins = pins[anchor];
+        THashMap<ui64, TStageInfoMeta::TScanTaskSlot> shardSlots;
+        if (EnableRemoteColumnShardReadsForMap && draft.Tasks.size() <= requiredPins.size() &&
+            (!limit || requiredPins.size() <= limit)) {
+            for (size_t bucket = 0; bucket < to.Buckets.size(); ++bucket) {
+                if (to.Buckets[bucket]) {
+                    const auto [node, slot] = *to.Buckets[bucket];
+                    shardSlots.emplace(shards.Get(bucket), TStageInfoMeta::TScanTaskSlot{node, slot});
+                }
+            }
+            for (size_t i = 0; i < requiredPins.size(); ++i) {
+                if (i < draft.Tasks.size()) {
+                    draft.Tasks[i].second = requiredPins[i];
+                } else {
+                    const auto& task = graph.AddTask(*draft.Info, TTask::UNKNOWN);
+                    draft.Tasks.emplace_back(task.Id, requiredPins[i]);
+                }
+            }
+            pins[scan] = requiredPins;
+            scans[scan] = to;
+            draft.Info->Meta.ScanTaskSlotsByShard = std::move(shardSlots);
+            return true;
+        }
+
+        // Split each existing scan task only when its shards go to different join tasks.
+        // Each resulting read stays on its original shard node and sends a single stream.
+        using TTaskPair = std::tuple<size_t, TNodeId, size_t>;
+        TMap<TNodeId, TMap<TTaskPair, size_t>> slots;
+        THashMap<ui64, size_t> channelsByTargetNode;
+        for (size_t bucket = 0; bucket < from.Buckets.size(); ++bucket) {
             if (!from.Buckets[bucket]) {
                 continue;
             }
@@ -383,7 +412,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             const auto [targetNode, targetSlot] = *to.Buckets[bucket];
             auto& nodeSlots = slots[node];
             const auto [it, inserted] = nodeSlots.emplace(TTaskPair{slot, targetNode, targetSlot}, nodeSlots.size());
-            shardSlots.emplace(shards.Get(bucket), it->second);
+            shardSlots.emplace(shards.Get(bucket), TStageInfoMeta::TScanTaskSlot{node, it->second});
             if (inserted) {
                 ++channelsByTargetNode[targetNode];
             }
@@ -392,7 +421,6 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         for (const auto& [node, channels] : channelsByTargetNode) {
             count += channels;
         }
-        const auto limit = Drafts[scan].Info->Meta.Tx.Body->GetMaxTasksPerStage();
         if (limit && count > limit) {
             return false;
         }
@@ -403,11 +431,11 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         }
         for (const auto& [node, nodeSlots] : slots) {
             for (size_t i = currentSlots.at(node); i < nodeSlots.size(); ++i) {
-                auto& task = graph.AddTask(*Drafts[scan].Info, TTask::UNKNOWN);
-                Drafts[scan].Tasks.emplace_back(task.Id, node);
+                auto& task = graph.AddTask(*draft.Info, TTask::UNKNOWN);
+                draft.Tasks.emplace_back(task.Id, node);
             }
         }
-        Drafts[scan].Info->Meta.ScanTaskSlotsByShard = std::move(shardSlots);
+        draft.Info->Meta.ScanTaskSlotsByShard = std::move(shardSlots);
         Drafts[stage].Info->Meta.PartitionMappedInputs.emplace(edge.GetInputIndex(), std::move(channelsByTargetNode));
         return true;
     };
@@ -585,7 +613,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     }
     // Local alignment can grow the anchor. Build cross-node routes against its final layout.
     for (const auto& [stage, source, anchor, edge] : unmatchedScanMaps) {
-        if (scans[anchor] && canResize(stage, Drafts[anchor].Tasks.size()) && tryPartitionMap(stage, source, anchor, *edge)) {
+        if (scans[anchor] && canResize(stage, Drafts[anchor].Tasks.size()) && tryAlignScanAcrossNodes(stage, source, anchor, *edge)) {
             continue;
         }
         auto fallback = *edge;
@@ -691,8 +719,10 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                         !canResize(source, target.Count) || placementConflicts(source, target);
                     if (incompatible) {
                         Y_ENSURE(edge.HasMap(), "Cannot repartition stream lookup input of stage " << Drafts[current].Info->Id.StageId);
-                        if (!target.Anchor || targets[source] || !tryPartitionMap(current, source, *target.Anchor, edge)) {
+                        if (!target.Anchor || targets[source] || !tryAlignScanAcrossNodes(current, source, *target.Anchor, edge)) {
                             setShuffle(current, edge, target);
+                        } else if (mapInput(current, edge)) {
+                            pending.push_back(source);
                         }
                     } else if (!targets[source]) {
                         pending.push_back(source);

@@ -3,11 +3,8 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/tx/datashard/datashard.h>
 
->>>>>>> 8824b2928f0 (Don't lock snapshots and don't collect table locks for STREAMING QUERY (#55580))
 #include <ydb/library/testlib/s3_recipe_helper/s3_recipe_helper.h>
 #include <ydb/library/testlib/solomon_helpers/solomon_emulator_helpers.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
@@ -2774,7 +2771,6 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         ReadTopicMessage(outputTopic, expectedMessage);
     }
 
-<<<<<<< HEAD
     Y_UNIT_TEST_TWIN_F(ReadLargeTopicMessage, Compressed, TStreamingTestFixture) {
         constexpr ui64 maxMessageSize = 136314880;
         constexpr ui64 partitionWriteSpeed = 50 * 1024 * 1024;
@@ -2855,7 +2851,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         UNIT_ASSERT_C(inputMessage.compare(0, outputMessageSize, messages.front().first) == 0, "Large topic message contents differ");
         WaitScriptExecution(operation);
         topicDriver.Stop(true);
-=======
+    }
+
     // The datastreams fixture uses real actor threads, where the test runtime
     // observers are not invoked; observe the read actor's shard requests through
     // its pipe cache instead (see kqp_split_ut.cpp for the same pattern).
@@ -2985,7 +2982,6 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         // the same read actor and are filtered out by table id.
         UNIT_ASSERT_GT(evTableReads.load(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(evTableReadsWithLocks.load(), 0u);
->>>>>>> 8824b2928f0 (Don't lock snapshots and don't collect table locks for STREAMING QUERY (#55580))
     }
 }
 

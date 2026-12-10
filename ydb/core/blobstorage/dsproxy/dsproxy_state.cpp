@@ -147,6 +147,25 @@ namespace NKikimr {
             return;
         }
 
+        if (counters) {
+            StoragePoolCounters = std::move(counters);
+        }
+        if (info && !info->HasSubgroupQuorumChecker()) {
+            ErrorDescription = TStringBuilder() << "Unsupported subgroup configuration for group "
+                << GroupId << " generation " << info->GroupGeneration;
+            YDB_LOG_ERROR("Invalid group configuration", {"group", GroupId}, {"reason", ErrorDescription});
+            Info.Reset();
+            if (MonActor) {
+                Send(MonActor, new TEvBlobStorage::TEvConfigureProxy(nullptr, nullptr));
+            }
+            EstablishingSessionsTimeoutEv = nullptr;
+            ConfigureQueryTimeoutEv = nullptr;
+            ClearTimeoutCounters();
+            Become(&TThis::StateError);
+            ProcessInitQueue();
+            return;
+        }
+
         auto prevInfo = std::exchange(Info, std::move(info));
         IsBlobDepotProxy = IsBlobDepotProxy || (Info && Info->BlobDepotId);
         if (IsBlobDepotProxy && IsDormant) {
@@ -161,9 +180,6 @@ namespace NKikimr {
             }
         }
         NodeLayoutInfo = std::move(nodeLayoutInfo);
-        if (counters) {
-            StoragePoolCounters = std::move(counters);
-        }
 
         if (prevInfo && Info && prevInfo->GroupGeneration == Info->GroupGeneration) {
             return; // group did not actually change
@@ -336,7 +352,7 @@ namespace NKikimr {
     void TBlobStorageGroupProxy::Bootstrap() {
         LastRequestActivity = TActivationContext::Monotonic();
         if (IsEjected) {
-            YDB_LOG_NOTICE("Bootstrap -> StateEjected",
+            YDB_LOG_NOTICE("Bootstrap -> StateError",
                 {"group", GroupId},
                 {"hasInvalidGroupId", HasInvalidGroupId()},
                 {"marker", "DSP42"});
@@ -346,7 +362,7 @@ namespace NKikimr {
             } else {
                 ErrorDescription = "Created as unconfigured in error state (DSPE7). It happens when group isn't present in BSC";
             }
-            Become(&TThis::StateEjected);
+            Become(&TThis::StateError);
         } else {
             StopPutBatchingEvent = static_cast<TEventHandle<TEvStopBatchingPutRequests>*>(
                     new IEventHandle(SelfId(), SelfId(), new TEvStopBatchingPutRequests));
@@ -425,7 +441,7 @@ namespace NKikimr {
             TIntrusivePtr<::NMonitoring::TDynamicCounters> overviewGroup = GetServiceCounters(
                     AppData()->Counters, "dsproxy_overview");
 
-            Mon.Reset(new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, Info, NodeMon, limited));
+            Mon.Reset(new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, NodeMon, limited));
             BSProxyCtx.Reset(new TBSProxyContext(group->GetSubgroup("subsystem", "memproxy")));
             MonActor = RegisterWithSameMailbox(CreateBlobStorageGroupProxyMon(Mon, GroupId.GetRawId(), Info, SelfId(),
                     IsDormant));
@@ -436,7 +452,7 @@ namespace NKikimr {
         YDB_LOG_DEBUG("RequestProxySessionsState",
             {"group", GroupId},
             {"marker", "DSP59"});
-        Send(ev->Sender, new TEvProxySessionsState(Sessions ? Sessions->GroupQueues : nullptr, IsDormant));
+        Send(ev->Sender, new TEvProxySessionsState(Info && Sessions ? Sessions->GroupQueues : nullptr, IsDormant));
     }
 
 #define SELECT_CONTROL_BY_DEVICE_TYPE(prefix, info) \

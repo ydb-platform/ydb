@@ -2,8 +2,8 @@
 
 #include "defs.h"
 
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 
 namespace NKikimr {
 
@@ -102,8 +102,7 @@ namespace NKikimr {
         TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,
                 const TBlobStorageGroupInfo::TGroupVDisks* failedGroupDisks = nullptr) const {
             const bool mirror3dc = info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-            const auto checker = mirror3dc ? TMirror3dcWriteQuorumChecker::TryCreate(*info, FullId.Hash())
-                : std::nullopt;
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info->GetSubgroupQuorumChecker(FullId.Hash());
             auto faultyDisks = FaultyDisks;
             if (mirror3dc && failedGroupDisks) {
                 TBlobStorageGroupInfo::TVDiskIds subgroup;
@@ -114,30 +113,23 @@ namespace NKikimr {
                     }
                 }
             }
-            const auto getBlobState = [&](const TSubgroupPartLayout& parts,
-                    const TBlobStorageGroupInfo::TSubgroupVDisks& failed) {
-                if (mirror3dc) {
-                    return checker ? checker->GetBlobState(parts, failed) : TBlobStorageGroupInfo::EBS_DISINTEGRATED;
-                }
-                return info->GetQuorumChecker().GetBlobState(parts, failed);
-            };
-            TBlobStorageGroupInfo::EBlobState state = getBlobState(PresentParts, faultyDisks);
+            TBlobStorageGroupInfo::EBlobState state = checker.GetBlobState(PresentParts, faultyDisks);
 
             if (state == TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY || state == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 // if the blob seems lost/never written according to fitting parts, fall back to all seen parts
-                state = getBlobState(PresentUnconditionally, faultyDisks);
+                state = checker.GetBlobState(PresentUnconditionally, faultyDisks);
                 if (state == TBlobStorageGroupInfo::EBS_FULL) { // but restore this blob's layout correctly then
                     state = TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY;
                 }
             }
 
-            // check if the blob was completely written according to returned Ingress information
-            const bool fullByIngress = HasIngress &&
-                getBlobState(TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type),
-                TBlobStorageGroupInfo::TSubgroupVDisks(&info->GetTopology())) == TBlobStorageGroupInfo::EBS_FULL;
+            bool fullByIngress = false;
+            if (HasIngress) {
+                TSubgroupPartLayout ingressLayout = TSubgroupPartLayout::CreateFromIngress(Ingress, info->Type);
+                TBlobStorageGroupInfo::TSubgroupVDisks noFailedDisks(&info->GetTopology());
+                fullByIngress = checker.GetBlobState(ingressLayout, noFailedDisks) == TBlobStorageGroupInfo::EBS_FULL;
+            }
 
-            // in case we have an ingress and we don't have all the replicas, we can update the state accoring to ingress
-            // by finding out if the blob was seen on all disks
             if (state == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY && !fullByIngress) {
                 state = TBlobStorageGroupInfo::EBS_RECOVERABLE_DOUBTED;
             }

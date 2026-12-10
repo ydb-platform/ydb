@@ -38,6 +38,29 @@ public:
         : Top(top)
     {}
 
+    bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const override {
+        return GetBlobState(parts, {Top}) == TBlobStorageGroupInfo::EBS_FULL;
+    }
+
+    bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const override {
+        return CheckQuorumForLayout(parts);
+    }
+
+    bool CheckEnsuredLayout(const TSubgroupPartLayout& parts,
+            const TBlobStorageGroupInfo::TSubgroupVDisks& unknownDisks) const override {
+        TSubgroupPartLayout possible = parts;
+        for (ui32 disk = 0; disk < unknownDisks.GetNumBits(); ++disk) {
+            if (unknownDisks[disk]) {
+                for (ui32 part = 0; part < Top->GType.TotalPartCount(); ++part) {
+                    if (Top->GType.PartFits(part + 1, disk)) {
+                        possible.AddItem(disk, part, Top->GType);
+                    }
+                }
+            }
+        }
+        return CheckQuorumForLayout(possible);
+    }
+
     bool CheckFailModelForGroup(const TBlobStorageGroupInfo::TGroupVDisks& failedGroupDisks) const override {
         return CheckFailModelForGroupDomains(TBlobStorageGroupInfo::TGroupFailDomains::CreateFromGroupDiskSet(
                 failedGroupDisks, TBlobStorageGroupInfo::TGroupFailDomains::EDiskCondition::ANY));
@@ -217,8 +240,15 @@ public:
 
 class TQuorumCheckerMirror3dc : public TQuorumCheckerBase {
     bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& failedGroupDisks) const override {
-        return TMirror3dcWriteQuorumChecker::CheckReadFailModelForGroup(info, failedGroupDisks);
+            const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) const override {
+        if (&info.GetTopology() != Top || failedDisks.GetTopology() != Top) {
+            return false;
+        }
+        if (Top->GetTotalFailRealmsNum() != 3) {
+            return CheckFailModelForGroup(failedDisks);
+        }
+        const TMirror3dcGroupState& state = info.GetMirror3dcState();
+        return !TMirror3dcWriteQuorumChecker::CanHideEnsuredLayout({state.State, state.FailRealmStates}, failedDisks);
     }
 
     static bool CheckFailModel(ui32 num1, ui32 num2) {
@@ -363,6 +393,28 @@ bool TBlobStorageGroupInfo::TTopology::EqualityCheck(const TTopology &t) {
     return GType.GetErasure() == t.GType.GetErasure() &&
         TotalFailDomains == t.TotalFailDomains &&
         TotalVDisks == t.TotalVDisks;
+}
+
+bool TBlobStorageGroupInfo::TTopology::HasValidMirror3dcGeometry() const {
+    if (FailRealms.size() < 3 || FailRealms.front().FailDomains.size() < 3) {
+        return false;
+    }
+    size_t domainsPerRealm = GetNumFailDomainsPerFailRealm();
+    size_t disksPerDomain = GetNumVDisksPerFailDomain();
+    if (!disksPerDomain) {
+        return false;
+    }
+    for (const TFailRealm& realm : FailRealms) {
+        if (realm.FailDomains.size() != domainsPerRealm) {
+            return false;
+        }
+        for (const TFailDomain& domain : realm.FailDomains) {
+            if (domain.VDisks.size() != disksPerDomain) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void TBlobStorageGroupInfo::TTopology::FinalizeConstruction() {
@@ -628,6 +680,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(TBlobStorageGroupType gtype, ui32 n
     }
     Topology = std::make_shared<TTopology>(std::move(topology));
     Topology->FinalizeConstruction();
+    InitSubgroupQuorumCheckers();
 
     for (ui32 i = 0, num = Topology->GetTotalVDisksNum(); i < num; ++i) {
         Dynamic.PushBackActorId(vdiskIds ? vdiskIds->at(i) : MakeBlobStorageVDiskID(1, i + 1, 0));
@@ -646,6 +699,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(std::shared_ptr<TTopology> topology
     , StoragePoolName(std::move(storagePoolName))
     , DeviceType(deviceType)
 {
+    InitSubgroupQuorumCheckers();
 }
 
 TBlobStorageGroupInfo::TBlobStorageGroupInfo(TTopology&& topology, TDynamicInfo&& dyn, TString storagePoolName,
@@ -664,6 +718,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TIntrusivePtr<TBlobStorageGro
     , GroupSizeInUnits(info->GroupSizeInUnits)
     , Topology(info->Topology)
     , Dynamic(GroupID, GroupGeneration)
+    , Mirror3dcSubgroupCheckers(info->Mirror3dcSubgroupCheckers)
     , EncryptionMode(info->EncryptionMode)
     , LifeCyclePhase(info->LifeCyclePhase)
     , Key(info->Key)
@@ -686,6 +741,7 @@ TBlobStorageGroupInfo::TBlobStorageGroupInfo(const TBlobStorageGroupInfo& other,
     , Group(other.Group)
     , Topology(other.Topology)
     , Dynamic(other.Dynamic)
+    , Mirror3dcSubgroupCheckers(other.Mirror3dcSubgroupCheckers)
     , EncryptionMode(other.EncryptionMode)
     , LifeCyclePhase(other.LifeCyclePhase)
     , GroupKeyNonce(other.GroupKeyNonce)
@@ -879,6 +935,68 @@ bool TBlobStorageGroupInfo::DecryptGroupKey(TBlobStorageGroupInfo::EEncryptionMo
 const TBlobStorageGroupInfo::IQuorumChecker& TBlobStorageGroupInfo::GetQuorumChecker() const {
     Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
     return Topology->GetQuorumChecker();
+}
+
+bool TBlobStorageGroupInfo::CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const {
+    if (failedDisks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3) {
+        return Topology->GetQuorumChecker().CheckFailModelForGroup(failedDisks);
+    }
+    const TMirror3dcGroupState& state = GetMirror3dcState();
+    if (!IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
+        return false;
+    }
+    TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state.State);
+    TMirror3dcWriteQuorumChecker checker(state.FailRealmStates, layouts.Write, layouts.Ensured, state.State);
+    return checker.HasStartupQuorum(TMirror3dcWriteQuorumChecker::CountFailedDomainsByRealm(failedDisks));
+}
+
+bool TBlobStorageGroupInfo::CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const {
+    if (syncedDisks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        return Topology->GetQuorumChecker().CheckQuorumForGroup(syncedDisks);
+    }
+    return Topology->GetTotalFailRealmsNum() == 3 && CheckStartupFailModelForGroup(~syncedDisks);
+}
+
+struct TBlobStorageGroupInfo::TMirror3dcSubgroupCheckers {
+    std::array<TMirror3dcWriteQuorumChecker, 3> ByFirstRealm;
+};
+
+void TBlobStorageGroupInfo::InitSubgroupQuorumCheckers() {
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3
+            || !Topology->HasValidMirror3dcGeometry()) {
+        return;
+    }
+    const TMirror3dcGroupState& state = GetMirror3dcState();
+    if (!IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
+        return;
+    }
+    TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state.State);
+    // The mapper places successive subgroup columns in successive physical realms.
+    auto forFirstRealm = [&](ui32 first) {
+        TMirror3dcFailRealmStates roles;
+        for (ui32 part = 0; part < roles.size(); ++part) {
+            roles[part] = state.FailRealmStates[(first + part) % roles.size()];
+        }
+        return TMirror3dcWriteQuorumChecker(roles, layouts.Write, layouts.Ensured, state.State);
+    };
+    Mirror3dcSubgroupCheckers = std::make_shared<TMirror3dcSubgroupCheckers>(
+        TMirror3dcSubgroupCheckers{{forFirstRealm(0), forFirstRealm(1), forFirstRealm(2)}});
+}
+
+const TBlobStorageGroupInfo::ISubgroupQuorumChecker& TBlobStorageGroupInfo::GetSubgroupQuorumChecker(ui32 blobHash) const {
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        return GetQuorumChecker();
+    }
+    Y_VERIFY_S(Mirror3dcSubgroupCheckers, "Unsupported mirror-3-dc subgroup configuration for group "
+        << GroupID << " generation " << GroupGeneration);
+    TVDiskIdShort firstDisk = Topology->GetVDiskInSubgroup(0, blobHash);
+    return Mirror3dcSubgroupCheckers->ByFirstRealm[firstDisk.FailRealm];
 }
 
 TVDiskID TBlobStorageGroupInfo::CreateVDiskID(const TVDiskIdShort &id) const {

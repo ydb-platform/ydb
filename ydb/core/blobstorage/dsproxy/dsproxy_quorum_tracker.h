@@ -3,7 +3,6 @@
 #include "defs.h"
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 
 namespace NKikimr {
 
@@ -80,20 +79,13 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            if (Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                using Q = TMirror3dcWriteQuorumChecker;
-                const auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& disks) {
-                    return Quorum == EQuorum::Read ? Q::CheckReadFailModelForGroup(*Info, disks)
-                                                  : Q::CheckFailModelForGroup(*Info, disks);
-                };
-                return !check(ErroneousDisks) ? NKikimrProto::ERROR :
-                       check(~SuccessfulDisks) ? NKikimrProto::OK :
-                                                 NKikimrProto::UNKNOWN;
-            }
-            const auto& checker = Info->GetQuorumChecker();
-            return !checker.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR  :
-                   checker.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK     :
-                                                                     NKikimrProto::UNKNOWN;
+            auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& failed) {
+                return Quorum == EQuorum::Read ? Info->GetQuorumChecker().CheckReadFailModelForGroup(*Info, failed)
+                                              : Info->CheckStartupFailModelForGroup(failed);
+            };
+            return !check(ErroneousDisks) ? NKikimrProto::ERROR :
+                   check(~SuccessfulDisks) ? NKikimrProto::OK :
+                                             NKikimrProto::UNKNOWN;
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,

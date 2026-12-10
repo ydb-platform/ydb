@@ -105,6 +105,7 @@ namespace NKikimr {
             const ui32 NumFailRealms;
             const ui32 NumFailDomainsPerFailRealm;
             const ui32 NumVDisksPerFailDomain;
+            const bool ValidGeometry;
 
             // In mirror-3-dc blob mapper uses 9 disks to put blob on -- first three of them are main replicas and
             // other six are handoff replicas. Their positions in subgroup are as follows:
@@ -120,6 +121,7 @@ namespace NKikimr {
 
         private:
             void GetBaseCoordinates(ui32 hash, ui32 *baseRealm, ui32 *baseDomain, ui32 *baseVDisk) const {
+                Y_ABORT_UNLESS(ValidGeometry, "invalid mirror-3-dc topology: %s", Topology->ToString().data());
                 *baseRealm = hash % NumFailRealms;
                 hash /= NumFailRealms;
                 *baseDomain = hash % NumFailDomainsPerFailRealm;
@@ -167,13 +169,8 @@ namespace NKikimr {
                 , NumFailRealms(Topology->FailRealms.size())
                 , NumFailDomainsPerFailRealm(NumFailRealms ? Topology->FailRealms[0].FailDomains.size() : 0)
                 , NumVDisksPerFailDomain(NumFailDomainsPerFailRealm ? Topology->FailRealms[0].FailDomains[0].VDisks.size() : 0)
-            {
-                if (NumFailRealms && NumFailDomainsPerFailRealm && NumVDisksPerFailDomain) {
-                    Y_ABORT_UNLESS(NumFailRealms >= NumFailRealmsInSubgroup &&
-                            NumFailDomainsPerFailRealm >= NumFailDomainsPerFailRealmInSubgroup,
-                            "mirror-3-dc group tolopogy is invalid: %s", topology->ToString().data());
-                }
-            }
+                , ValidGeometry(topology->HasValidMirror3dcGeometry())
+            {}
 
             void PickSubgroup(ui32 hash, TBlobStorageGroupInfo::TOrderNums &orderNums) override final {
                 Y_ABORT_UNLESS(orderNums.empty());

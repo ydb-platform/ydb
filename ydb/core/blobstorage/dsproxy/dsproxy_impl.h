@@ -523,7 +523,7 @@ public:
         }
     }
 
-    STFUNC(StateEjected) {
+    STFUNC(StateError) {
         switch (ev->GetTypeRewrite()) {
             HANDLE_EVENTS(HandleError);
             default: return StateCommon(ev);

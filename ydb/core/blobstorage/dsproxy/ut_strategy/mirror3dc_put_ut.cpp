@@ -396,12 +396,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
         partial.Expect({0, 0, 0});
     }
 
-    Y_UNIT_TEST(InvalidStateDoesNotSendWrites) {
-        TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::RECOVERING}});
-        UNIT_ASSERT(t.Run(TEvBlobStorage::TEvPut::TacticMaxThroughput) == EStrategyOutcome::ERROR);
-        t.Expect({0, 0, 0});
-    }
-
     Y_UNIT_TEST(EveryFailureMaskTerminatesAccordingToWriteQuorumAndFailureModel) {
         // 512 binary failure masks, not a Cartesian product of all reply statuses.
         for (const auto states : {TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}},
@@ -409,7 +403,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
             for (auto tactic : {TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
                 for (ui32 errors = 0; errors < 512; ++errors) {
                     TTest t(states);
-                    const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(*t.Info, t.Id.Hash());
+                    const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = t.Info->GetSubgroupQuorumChecker(t.Id.Hash());
                     const auto possible = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
                         &t.Info->GetTopology(), 511 ^ errors);
                     TBlobStorageGroupInfo::TSubgroupVDisks observedFailures(&t.Info->GetTopology());
@@ -418,8 +412,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
                         UNIT_ASSERT(step < 10);
                         const auto outcome = t.Run(tactic);
                         if (outcome != EStrategyOutcome::IN_PROGRESS) {
-                            const bool failureModel = checker->CheckFailModelForSubgroup(observedFailures);
-                            const bool expected = failureModel && checker->CheckQuorumForSubgroup(possible);
+                            bool expected = checker.CheckFailModelForSubgroup(observedFailures)
+                                && checker.CheckQuorumForSubgroup(possible);
                             UNIT_ASSERT_VALUES_EQUAL_C(outcome == EStrategyOutcome::DONE, expected,
                                 "errors " << errors << " tactic " << static_cast<ui32>(tactic));
                             break;

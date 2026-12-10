@@ -1,6 +1,6 @@
 #include "dsproxy.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
 
@@ -448,15 +448,7 @@ public:
                 disksWithData += {top, top->GetVDiskId(i)};
             }
         }
-        bool isMirror3dc = Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-
-        bool hasQuorum;
-        if (isMirror3dc) {
-            hasQuorum = TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, ~disksWithData);
-        } else {
-            hasQuorum = Info->GetQuorumChecker().CheckQuorumForGroup(disksWithData);
-        }
-        if (!hasQuorum) {
+        if (!Info->CheckStartupFailModelForGroup(~disksWithData)) {
             bool emptyResult = Result->Blocks.empty() && Result->Barriers.empty() && Result->Blobs.empty();
             if (emptyResult) {
                 // An empty successful page would signal end of scan.

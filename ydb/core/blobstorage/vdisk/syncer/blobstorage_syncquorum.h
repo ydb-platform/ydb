@@ -1,7 +1,6 @@
 #pragma once
 
 #include "defs.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
@@ -61,10 +60,10 @@ namespace NKikimr {
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                        && info.GetTopology().GetTotalFailRealmsNum() == 3) {
-                    return TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, SyncedDisks);
+                if (Erasure == TBlobStorageGroupType::ErasureMirror3dc && Top->GetTotalFailRealmsNum() == 3) {
+                    return info.CheckQuorumForFullSync(SyncedDisks);
                 }
+                // Other groups keep the current GUID survey across a generation change.
                 return HasQuorum();
             }
 

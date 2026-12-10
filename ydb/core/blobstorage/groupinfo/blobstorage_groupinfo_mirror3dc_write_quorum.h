@@ -10,7 +10,9 @@
 namespace NKikimr {
 
 // Write acknowledgement and FULL use W; absence checks use the confirmed read bound.
-class TMirror3dcWriteQuorumChecker {
+class TMirror3dcWriteQuorumChecker final : public TBlobStorageGroupInfo::ISubgroupQuorumChecker {
+    friend class TBlobStorageGroupInfo;
+
     std::array<EMirror3dcFailRealmState, 3> Realms; // In subgroup part order.
     EMirror3dcGroupState State;
     EMirror3dcLayout WriteLayout;
@@ -140,58 +142,6 @@ public:
         return checker.CheckCounts(CountFailedDomainsByRealm(uncertainDisks), layouts.Ensured, EParticipants::Read);
     }
 
-    static bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) {
-        if (info.GetTopology().GetTotalFailRealmsNum() != 3 || failedDisks.GetTopology() != &info.GetTopology()) {
-            return CheckFailModelForGroup(info, failedDisks);
-        }
-        const auto& state = info.GetMirror3dcState();
-        return !CanHideEnsuredLayout({state.State, state.FailRealmStates}, failedDisks);
-    }
-
-    static bool CheckFailModelForGroup(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& failedDisks) {
-        const auto& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || failedDisks.GetTopology() != &topology) {
-            return false;
-        }
-        if (topology.GetTotalFailRealmsNum() != 3) {
-            return topology.GetQuorumChecker().CheckFailModelForGroup(failedDisks);
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        const TMirror3dcFailRealmStates& realms = groupState.FailRealmStates;
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, realms})) {
-            return false;
-        }
-        TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state);
-        TMirror3dcWriteQuorumChecker checker(realms, layouts.Write, GetMirror3dcReadLayout(state), state);
-        return checker.HasStartupQuorum(CountFailedDomainsByRealm(failedDisks));
-    }
-
-    static bool CheckQuorumForFullSync(const TBlobStorageGroupInfo& info,
-            const TBlobStorageGroupInfo::TGroupVDisks& syncedDisks) {
-        const TBlobStorageGroupInfo::TTopology& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
-                || topology.GetTotalFailRealmsNum() != 3 || syncedDisks.GetTopology() != &topology) {
-            return false;
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, groupState.FailRealmStates})) {
-            return false;
-        }
-        return CheckFailModelForGroup(info, ~syncedDisks);
-    }
-
-    EMirror3dcLayout GetWriteLayout() const {
-        return WriteLayout;
-    }
-
-    EMirror3dcLayout GetEnsuredLayout() const {
-        return EnsuredLayout;
-    }
-
     static std::optional<TMirror3dcWriteQuorumChecker> TryCreate(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state, EMirror3dcLayout writeLayout, EMirror3dcLayout ensuredLayout) {
         if (!IsValidMirror3dcGroupConfiguration({state, realms}) || !IsValidLayout(writeLayout) || !IsValidLayout(ensuredLayout)) {
             return std::nullopt;
@@ -199,29 +149,7 @@ public:
         return TMirror3dcWriteQuorumChecker(realms, writeLayout, ensuredLayout, state);
     }
 
-    static std::optional<TMirror3dcWriteQuorumChecker> TryCreate(const TBlobStorageGroupInfo& info, ui32 blobHash) {
-        const auto& topology = info.GetTopology();
-        if (info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
-                || topology.GetTotalFailRealmsNum() != 3) {
-            return std::nullopt;
-        }
-        const TMirror3dcGroupState& groupState = info.GetMirror3dcState();
-        TMirror3dcFailRealmStates realms;
-        TBlobStorageGroupInfo::TOrderNums subgroup;
-        topology.PickSubgroup(blobHash, subgroup);
-        for (ui32 part = 0; part < 3; ++part) {
-            const ui32 physicalRealm = topology.GetVDiskId(subgroup[part]).FailRealm;
-            realms[part] = groupState.FailRealmStates[physicalRealm];
-        }
-        EMirror3dcGroupState state = groupState.State;
-        if (!IsValidMirror3dcGroupConfiguration({state, realms})) {
-            return std::nullopt;
-        }
-        TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(state);
-        return TMirror3dcWriteQuorumChecker(realms, layouts.Write, GetMirror3dcReadLayout(state), state);
-    }
-
-    bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& disks) const {
+    bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& disks) const override {
         if (disks.GetNumBits() != 9) {
             return false;
         }
@@ -232,7 +160,7 @@ public:
         return CheckCounts(copies, WriteLayout, EParticipants::Write);
     }
 
-    bool CheckFailModelForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {
+    bool CheckFailModelForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
         if (failedDisks.GetNumBits() != 9) {
             return false;
         }
@@ -243,7 +171,7 @@ public:
         return HasStartupQuorum(failed);
     }
 
-    bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const {
+    bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const override {
         // Existing copies in Leaving realms still contribute to the blob layout.
         if (State == NKikimrBlobStorage::TGroupState::DC_FAILURE) {
             return CheckCounts(CountParts(parts), WriteLayout, EParticipants::Read);
@@ -251,11 +179,11 @@ public:
         return CheckWriteQuorumForLayout(parts);
     }
 
-    bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const {
+    bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const override {
         return CheckCounts(CountParts(parts), WriteLayout, EParticipants::Write);
     }
 
-    bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& unknownDisks) const {
+    bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& unknownDisks) const override {
         if (unknownDisks.GetNumBits() != 9) {
             return false;
         }
@@ -269,7 +197,7 @@ public:
         return CheckCounts(possible, EnsuredLayout, EParticipants::Read);
     }
 
-    ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const override {
         Y_ABORT_UNLESS(idxInSubgroup < 9);
         EMirror3dcLayout durability = GetMirror3dcGroupLayouts(State)->Durability;
         std::array<ui32, 3> copies = CountParts(parts);
@@ -335,7 +263,7 @@ public:
     // Included and Leaving can supply data or hide E. Recovering can contribute to W.
     // For E > 0, uncertainty that can hide E takes precedence over known copies.
     TBlobStorageGroupInfo::EBlobState GetBlobState(const TSubgroupPartLayout& parts,
-            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {
+            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
         if (failedDisks.GetNumBits() != 9) {
             return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
         }

@@ -8,7 +8,6 @@ namespace NKikimr {
 TBlobStorageGroupProxyMon::TBlobStorageGroupProxyMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& percentileCounters,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& overviewCounters,
-        const TIntrusivePtr<TBlobStorageGroupInfo>& info,
         const TIntrusivePtr<TDsProxyNodeMon> &nodeMon,
         bool constructLimited)
     : NodeMon(nodeMon)
@@ -24,11 +23,6 @@ TBlobStorageGroupProxyMon::TBlobStorageGroupProxyMon(const TIntrusivePtr<::NMoni
 {
     TransitionsToDormant = StateGroup->GetCounter("TransitionsToDormant", true);
     TransitionsToActive = StateGroup->GetCounter("TransitionsToActive", true);
-
-    if (info) {
-        const TBlobStorageGroupInfo::TDynamicInfo& dyn = info->GetDynamicInfo();
-        GroupIdGen = (ui64(dyn.GroupId.GetRawId()) << 32) | dyn.GroupGeneration;
-    }
 
     BlockResponseTime.Initialize(ResponseGroup, "event", "block", "Response in millisec", Percentiles1);
     GetBlockResponseTime.Initialize(ResponseGroup, "event", "getBlock", "Response in millisec", Percentiles1);
@@ -191,18 +185,6 @@ void TBlobStorageGroupProxyMon::SerializeToWhiteboard(NKikimrWhiteboard::TBSGrou
     }
     pb.SetGroupID(groupId);
     pb.SetLatency(flag);
-}
-
-bool TBlobStorageGroupProxyMon::GetGroupIdGen(ui32 *groupId, ui32 *groupGen) const {
-    ui64 value = GroupIdGen;
-    if (value != Max<ui64>()) {
-        const ui64 mask = Max<ui32>();
-        *groupId = (value >> 32) & mask;
-        *groupGen = value & mask;
-        return true;
-    } else {
-        return false;
-    }
 }
 
 void TBlobStorageGroupProxyMon::Update() {

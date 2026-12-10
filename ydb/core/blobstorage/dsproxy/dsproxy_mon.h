@@ -153,7 +153,6 @@ protected:
     TIntrusivePtr<::NMonitoring::TDynamicCounters> StateGroup;
     ::NMonitoring::TDynamicCounters::TCounterPtr TransitionsToDormant;
     ::NMonitoring::TDynamicCounters::TCounterPtr TransitionsToActive;
-    ui64 GroupIdGen = Max<ui64>(); // group id:group gen
     std::atomic<bool> IsLimitedMon = ATOMIC_VAR_INIT(true);
 
     TIntrusivePtr<::NMonitoring::TDynamicCounters> ThroughputGroup;
@@ -302,11 +301,8 @@ public:
     TBlobStorageGroupProxyMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
             const TIntrusivePtr<::NMonitoring::TDynamicCounters>& percentileCounters,
             const TIntrusivePtr<::NMonitoring::TDynamicCounters>& overviewCounters,
-            const TIntrusivePtr<TBlobStorageGroupInfo>& info,
             const TIntrusivePtr<TDsProxyNodeMon> &nodeMon,
             bool isLimitedMon);
-
-    bool GetGroupIdGen(ui32 *groupId, ui32 *groupGen) const;
 
     void BecomeFull();
 

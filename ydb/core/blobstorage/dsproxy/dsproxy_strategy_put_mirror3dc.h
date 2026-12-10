@@ -2,7 +2,8 @@
 
 #include "dsproxy_strategy_base.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 #include <algorithm>
 #include <array>
@@ -164,12 +165,12 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
+        if (state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }
         const auto check = [&](ui32 mask) {
-            return checker->CheckQuorumForSubgroup(
+            return checker.CheckQuorumForSubgroup(
                 TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask));
         };
         TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
@@ -188,7 +189,7 @@ public:
                 sent |= situation == TSituation::Sent ? bit : 0;
             }
         }
-        if (!checker->CheckFailModelForSubgroup(failed)) {
+        if (!checker.CheckFailModelForSubgroup(failed)) {
             return EStrategyOutcome::Error("Mirror-3-dc write exceeds the ensured failure model");
         }
         if (check(present)) {
@@ -205,8 +206,7 @@ public:
         ui32 selectedDisks = available;
         if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
             const auto capacity = CountRealmsDisks(available);
-            // W is derived from the current realm states when constructing the checker.
-            const auto candidates = MakeCandidates(checker->GetWriteLayout());
+            TStackVec<TCounts, 7> candidates = MakeCandidates(GetMirror3dcGroupLayouts(info.GetMirror3dcState().State)->Write);
             TStackVec<TCounts, 7> layouts;
             for (const auto& candidate : candidates) {
                 if (candidate[0] > capacity[0] || candidate[1] > capacity[1] || candidate[2] > capacity[2]

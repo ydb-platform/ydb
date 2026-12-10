@@ -9,7 +9,6 @@ namespace NKikimr {
             TIntrusivePtr<TStoragePoolCounters>&& storagePoolCounters, const TBlobStorageProxyParameters& params)
         : GroupId(info->GroupID)
         , Info(std::move(info))
-        , Topology(Info->PickTopology())
         , NodeMon(nodeMon)
         , StoragePoolCounters(std::move(storagePoolCounters))
         , IsEjected(false)

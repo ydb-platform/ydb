@@ -33,7 +33,7 @@ Y_UNIT_TEST_SUITE(DSProxyCounters) {
 Y_UNIT_TEST(CountThroughputWithLimitedMonitoring) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
     auto nodeMon = MakeIntrusive<TDsProxyNodeMon>(counters, true);
-    auto mon = MakeIntrusive<TBlobStorageGroupProxyMon>(counters, counters, counters, nullptr, nodeMon, true);
+    auto mon = MakeIntrusive<TBlobStorageGroupProxyMon>(counters, counters, counters, nodeMon, true);
 
     mon->CountThroughput(NKikimrBlobStorage::TabletLog, 256);
     UNIT_ASSERT(!counters->FindSubgroup("subsystem", "throughput"));

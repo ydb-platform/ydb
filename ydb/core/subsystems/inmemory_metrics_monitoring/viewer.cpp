@@ -274,8 +274,17 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  function closeSuggestions(){if(suggestionInput){suggestionInput.setAttribute('aria-expanded','false');suggestionInput.removeAttribute('aria-activedescendant');}suggestionPopup.hidden=true;suggestionInput=null;suggestionOptions=[];suggestionIndex=-1;}
  function selectSuggestion(index){if(!suggestionInput||!suggestionOptions[index])return;const input=suggestionInput;input.value=suggestionOptions[index];input.dispatchEvent(new Event('input',{bubbles:true}));closeSuggestions();input.focus();}
  function highlightSuggestion(){for(const [index,option] of [...suggestionPopup.querySelectorAll('[role=option]')].entries())option.setAttribute('aria-selected',String(index===suggestionIndex));const option=suggestionPopup.querySelector('[aria-selected=true]');if(option){suggestionInput.setAttribute('aria-activedescendant',option.id);option.scrollIntoView({block:'nearest'});}}
+ function positionSuggestions(){
+  if(!suggestionInput)return;
+  const rect=suggestionInput.getBoundingClientRect();
+  const width=Math.min(320,innerWidth-16);
+  suggestionPopup.style.width=width+'px';
+  suggestionPopup.style.left=Math.max(8,Math.min(rect.left,innerWidth-width-8))+'px';
+  suggestionPopup.style.top=(rect.bottom+4)+'px';
+  suggestionPopup.style.maxHeight=Math.max(60,Math.min(220,innerHeight-rect.bottom-12))+'px';
+ }
  function showSuggestions(input){
-  if(suggestionInput&&suggestionInput!==input)closeSuggestions();suggestionInput=input;
+  if(suggestionInput&&suggestionInput!==input)closeSuggestions();suggestionInput=input;positionSuggestions();
   let options;
   if(input===$('field')){
    options=metricSuggestions(input.value);
@@ -289,14 +298,14 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   suggestionOptions=options;suggestionIndex=-1;suggestionPopup.replaceChildren();
   for(const [index,value] of suggestionOptions.entries()){const option=text('button',value);option.type='button';option.tabIndex=-1;option.id='imm-suggestion-'+id+'-'+index;option.setAttribute('role','option');option.setAttribute('aria-selected','false');option.addEventListener('pointerdown',e=>e.preventDefault());option.addEventListener('click',()=>selectSuggestion(index));suggestionPopup.append(option);}
   if(!suggestionOptions.length)suggestionPopup.append(text('div','No suggestions','imm-muted'));
-  const rect=input.getBoundingClientRect(),width=Math.min(320,innerWidth-16);suggestionPopup.style.width=width+'px';suggestionPopup.style.left=Math.max(8,Math.min(rect.left,innerWidth-width-8))+'px';suggestionPopup.style.top=(rect.bottom+4)+'px';suggestionPopup.style.maxHeight=Math.max(60,Math.min(220,innerHeight-rect.bottom-12))+'px';suggestionPopup.hidden=false;input.setAttribute('aria-expanded','true');input.removeAttribute('aria-activedescendant');
+  suggestionPopup.hidden=false;input.setAttribute('aria-expanded','true');input.removeAttribute('aria-activedescendant');
  }
  function attachSuggestions(input){
   input.autocomplete='off';input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-controls',suggestionPopup.id);input.setAttribute('aria-expanded','false');
   input.addEventListener('focus',()=>showSuggestions(input));input.addEventListener('input',()=>showSuggestions(input));input.addEventListener('blur',closeSuggestions);
   input.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();closeSuggestions();}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(suggestionPopup.hidden)showSuggestions(input);if(suggestionOptions.length){suggestionIndex=suggestionIndex<0?(e.key==='ArrowDown'?0:suggestionOptions.length-1):(suggestionIndex+(e.key==='ArrowDown'?1:-1)+suggestionOptions.length)%suggestionOptions.length;highlightSuggestion();}}else if(e.key==='Enter'&&!e.ctrlKey&&!e.metaKey&&!suggestionPopup.hidden&&suggestionIndex>=0){e.preventDefault();selectSuggestion(suggestionIndex);}});
  }
- const outsidePopup=e=>{if(!suggestionPopup.contains(e.target)&&e.target!==suggestionInput)closeSuggestions();},scrollPopup=e=>{if(!suggestionPopup.contains(e.target))closeSuggestions();};document.addEventListener('pointerdown',outsidePopup);window.addEventListener('scroll',scrollPopup,true);window.addEventListener('resize',closeSuggestions);
+ const outsidePopup=e=>{if(!suggestionPopup.contains(e.target)&&e.target!==suggestionInput)closeSuggestions();},scrollPopup=e=>{if(!suggestionPopup.contains(e.target))positionSuggestions();};document.addEventListener('pointerdown',outsidePopup);window.addEventListener('scroll',scrollPopup,true);window.addEventListener('resize',positionSuggestions);
  const queryMeasure=document.createElement('canvas').getContext('2d');
  function fitDraft(){
   const fit=(control,value,extra,limit)=>{if(queryMeasure)queryMeasure.font=getComputedStyle(control).font;const width=queryMeasure?queryMeasure.measureText(value).width:value.length*7;control.style.width=Math.min(limit,Math.ceil(width)+extra)+'px';};
@@ -323,7 +332,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  attachSuggestions($('field'));
  $('add').addEventListener('click',()=>addCondition());$('mode-builder').addEventListener('click',()=>changeMode(false));$('mode-text').addEventListener('click',()=>changeMode(true));$('expression').addEventListener('input',updateDraft);
  $('clear-query').addEventListener('click',()=>loadDraft({metric:$('field').value,filters:[]}));
- $('remove-query').addEventListener('click',()=>{if(editors.length===1)return;closeSuggestions();document.removeEventListener('pointerdown',outsidePopup);window.removeEventListener('scroll',scrollPopup,true);window.removeEventListener('resize',closeSuggestions);card.remove();editors=editors.filter(e=>e.id!==id);appliedQueries=appliedQueries.filter(q=>q.id!==id);querySettings.delete(id);renumber();remember();refresh();});
+ $('remove-query').addEventListener('click',()=>{if(editors.length===1)return;closeSuggestions();document.removeEventListener('pointerdown',outsidePopup);window.removeEventListener('scroll',scrollPopup,true);window.removeEventListener('resize',positionSuggestions);card.remove();editors=editors.filter(e=>e.id!==id);appliedQueries=appliedQueries.filter(q=>q.id!==id);querySettings.delete(id);renumber();remember();refresh();});
  loadDraft(initial);
  const result={id,card,read,metadata};return result;
  }

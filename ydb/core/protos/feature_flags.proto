@@ -511,8 +511,8 @@ message TFeatureFlags {
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
-    // ChooseProxy and ListEndpoints prefix hostnames with "temp-" for authorities in
-    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "new-" otherwise.
+    // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
     // TemporaryBalancers takes precedence. All node IDs remain available.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard

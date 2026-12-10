@@ -196,6 +196,7 @@ protected:
 
     bool WriteToTableShadow = false;
     std::optional<TColumnBuildTarget> ColumnBuild;
+    NKikimrTxDataShard::TIndexBuildUploadFence IndexBuildUploadFence;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -1371,6 +1372,9 @@ private:
                     ev->Record.SetDisableChangeCollection(true);
                 }
                 WorkloadManager.ApplyToShardRequest(ev->Record);
+                if (IndexBuildUploadFence.HasGeneration()) {
+                    ev->Record.MutableIndexBuildUploadFence()->CopyFrom(IndexBuildUploadFence);
+                }
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
             }

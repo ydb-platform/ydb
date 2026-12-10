@@ -544,4 +544,6 @@ message TFeatureFlags {
     // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
     // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
     optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    // Tablets report their memory through Local to the memory controller and get a zone and a share back
+    optional bool EnableTabletMemoryHost = 424 [default = false];
 }

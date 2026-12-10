@@ -163,20 +163,20 @@ protected:
 
     template <bool IsGlobal>
     TMaybeNode<TExprBase> PushOrderedLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TGetParents& getParents) {
-        return DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        return DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypeCtx->FixedPartitionsByKeysAndLMapBehavior);
     }
 
     template <bool IsGlobal>
     TMaybeNode<TExprBase> PushLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TGetParents& getParents) {
-        return DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        return DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypeCtx->FixedPartitionsByKeysAndLMapBehavior);
     }
 
     TMaybeNode<TExprBase> BuildOrderedLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TGetParents& getParents) {
-        return DqBuildOrderedLMapOverMuxStage(node, ctx, optCtx, *getParents());
+        return DqBuildOrderedLMapOverMuxStage(node, ctx, optCtx, *getParents(), TypeCtx->FixedPartitionsByKeysAndLMapBehavior);
     }
 
     TMaybeNode<TExprBase> BuildLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TGetParents& getParents) {
-        return DqBuildLMapOverMuxStage(node, ctx, optCtx, *getParents());
+        return DqBuildLMapOverMuxStage(node, ctx, optCtx, *getParents(), TypeCtx->FixedPartitionsByKeysAndLMapBehavior);
     }
 
     template <bool IsGlobal>

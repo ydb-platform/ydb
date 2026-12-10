@@ -30,6 +30,8 @@
 
 #include <google/protobuf/text_format.h>
 
+#include <map>
+
 #include <util/folder/dirut.h>
 #include <util/random/mersenne.h>
 #include <library/cpp/regex/pcre/regexp.h>
@@ -71,18 +73,42 @@ namespace NKikimr {
         STFUNC(StateFunc) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvMediatorTimecast::TEvRegisterTablet, Handle);
+                hFunc(TEvMediatorTimecast::TEvUpdate, Handle);
+                hFunc(TEvMediatorTimecast::TEvWaitPlanStep, Handle);
+                hFunc(TEvMediatorTimecast::TEvUnregisterTablet, Handle);
                 hFunc(TEvMediatorTimecast::TEvSubscribeReadStep, Handle);
             }
         }
 
         void Handle(TEvMediatorTimecast::TEvRegisterTablet::TPtr& ev) {
             const ui64 tabletId = ev->Get()->TabletId;
-            auto& entry = Entries[tabletId];
-            if (!entry) {
-                entry = new TMediatorTimecastSharedEntry();
-            }
+            Send(ev->Sender, new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, new TMediatorTimecastEntry(Step, Step)));
+        }
 
-            Send(ev->Sender, new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, new TMediatorTimecastEntry(entry, entry)));
+        void Handle(TEvMediatorTimecast::TEvUpdate::TPtr& ev) {
+            Step->Set(ev->Get()->Record.GetTimeBarrier());
+            const ui64 step = Step->Get();
+            const auto end = Waiters.upper_bound(step);
+            for (auto it = Waiters.begin(); it != end; ++it) {
+                const auto& waiter = it->second;
+                Send(waiter.Sender, new TEvMediatorTimecast::TEvNotifyPlanStep(waiter.TabletId, step));
+            }
+            Waiters.erase(Waiters.begin(), end);
+        }
+
+        void Handle(TEvMediatorTimecast::TEvWaitPlanStep::TPtr& ev) {
+            const auto& request = *ev->Get();
+            if (request.PlanStep <= Step->Get()) {
+                Send(ev->Sender, new TEvMediatorTimecast::TEvNotifyPlanStep(request.TabletId, Step->Get()));
+            } else {
+                Waiters.emplace(request.PlanStep, TWaiter{request.TabletId, ev->Sender});
+            }
+        }
+
+        void Handle(TEvMediatorTimecast::TEvUnregisterTablet::TPtr& ev) {
+            std::erase_if(Waiters, [&](const auto& waiter) {
+                return waiter.second.TabletId == ev->Get()->TabletId && waiter.second.Sender == ev->Sender;
+            });
         }
 
         void Handle(TEvMediatorTimecast::TEvSubscribeReadStep::TPtr& ev) {
@@ -96,7 +122,13 @@ namespace NKikimr {
         }
 
     private:
-        THashMap<ui64, TIntrusivePtr<TMediatorTimecastSharedEntry>> Entries;
+        struct TWaiter {
+            ui64 TabletId;
+            TActorId Sender;
+        };
+
+        const TMediatorTimecastSharedEntry::TPtr Step = new TMediatorTimecastSharedEntry();
+        std::multimap<ui64, TWaiter> Waiters;
         THashMap<ui64, TIntrusivePtr<TMediatorTimecastReadStep>> ReadSteps;
     };
 
@@ -437,7 +469,7 @@ namespace NKikimr {
         }
     };
 
-    class TFakeHive : public TActor<TFakeHive>, public NTabletFlatExecutor::TTabletExecutedFlat {
+    class TFakeHive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeHive>>, public NTabletFlatExecutor::TTabletExecutedFlat {
     public:
         static std::function<IActor* (const TActorId &, TTabletStorageInfo*)> DefaultGetTabletCreationFunc(ui32 type) {
             Y_UNUSED(type);
@@ -453,7 +485,7 @@ namespace NKikimr {
 
         TFakeHive(const TActorId &tablet, TTabletStorageInfo *info, TState::TPtr state,
                   TGetTabletCreationFunc getTabletCreationFunc)
-            : TActor<TFakeHive>(&TFakeHive::StateInit)
+            : TTabletActor(&TFakeHive::StateInit)
             , NTabletFlatExecutor::TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
             , State(state)
             , GetTabletCreationFunc(getTabletCreationFunc)

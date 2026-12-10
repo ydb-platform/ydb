@@ -40,7 +40,7 @@ void ReturnMemory(void* context, const void* memory, uint64_t size) noexcept {
 
 TMemoryUsageStatsV1 GetMemoryStats(void* context) noexcept {
     const auto& info = *static_cast<TMemoryUsageHolder*>(context);
-    return {info.GetAllocated(), info.GetFreed(), info.GetPeak()};
+    return {.Allocated = info.GetAllocated(), .Freed = info.GetFreed(), .Peak = info.GetPeak()};
 }
 
 void MarkException(void* context) noexcept {

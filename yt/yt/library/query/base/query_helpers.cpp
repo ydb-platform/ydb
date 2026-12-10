@@ -3,10 +3,17 @@
 #include "ast.h"
 #include "helpers.h"
 #include "key_trie.h"
+#include "expr_builder_base.h"
+#include "query_preparer.h"
 
+#include <yt/yt/client/table_client/comparator.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
+
+#include <yt/yt/client/tablet_client/public.h>
+
+#include <library/cpp/int128/int128.h>
 
 namespace NYT::NQueryClient {
 
@@ -637,6 +644,95 @@ bool ShouldPrefetchJoinSource(
         .second->As<TLiteralExpression>() == nullptr;
 
     return !lhsQueryCanBeSelective;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+std::pair<i128, i128> GetUniformReshardColumnBounds(const TColumnSchema& column)
+{
+    auto type = column.CastToV1Type();
+    bool isSigned = IsIntegralTypeSigned(type);
+    i128 size = static_cast<i128>(1) << GetIntegralTypeBitWidth(type);
+    i128 lower = isSigned ? -size / 2 : 0;
+    i128 upper = lower + size - 1;
+
+    if (column.Expression()) {
+        auto parsed = ParseSource(*column.Expression(), EParseMode::Expression);
+        auto* binaryExpression = std::get<NAst::TExpressionPtr>(parsed->AstHead.Ast)->As<NAst::TBinaryOpExpression>();
+        if (binaryExpression && binaryExpression->Opcode == EBinaryOp::Modulo &&
+            binaryExpression->Rhs.size() == 1)
+        {
+            auto* literal = binaryExpression->Rhs.front()->As<NAst::TLiteralExpression>();
+            if (literal && IsIntegralType(GetType(literal->Value))) {
+                auto value = GetValue(literal->Value);
+                i128 modulo = value.Type == EValueType::Int64
+                    ? static_cast<i128>(value.Data.Int64)
+                    : static_cast<i128>(value.Data.Uint64);
+                if (modulo == 0) {
+                    THROW_ERROR_EXCEPTION("Cannot pick uniform pivot keys for a modulo expression with zero divisor")
+                        .With("column", column.Name());
+                }
+                if (modulo > 0) {
+                    lower = std::max(lower, isSigned ? -modulo + 1 : static_cast<i128>(0));
+                    upper = std::min(upper, modulo - 1);
+                }
+            }
+        }
+    }
+
+    return {lower, upper};
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TLegacyOwningKey> ComputeUniformPivotKeys(const TTableSchema& schema, int tabletCount)
+{
+    if (tabletCount > NTabletClient::MaxTabletCount) {
+        THROW_ERROR_EXCEPTION("Tablet count cannot exceed the limit of %v",
+            NTabletClient::MaxTabletCount);
+    }
+
+    if (schema.IsEmpty()) {
+        THROW_ERROR_EXCEPTION("Table schema is empty");
+    }
+
+    const auto& column = schema.Columns()[0];
+    if (column.SortOrder() != ESortOrder::Ascending) {
+        THROW_ERROR_EXCEPTION("Table is not sorted");
+    }
+    if (!column.IsOfV1Type()) {
+        THROW_ERROR_EXCEPTION("First key column type %Qv is too complex",
+            *column.LogicalType());
+    }
+    if (!IsIntegralType(column.CastToV1Type())) {
+        THROW_ERROR_EXCEPTION("First key column has improper type: expected integral, got %Qv",
+            *column.LogicalType());
+    }
+
+    auto [lower, upper] = GetUniformReshardColumnBounds(column);
+    i128 rangeSize = upper - lower + 1;
+    bool isSigned = IsIntegralTypeSigned(column.CastToV1Type());
+    tabletCount = static_cast<int>(std::min<i128>(tabletCount, rangeSize));
+
+    TUnversionedOwningRowBuilder builder;
+    std::vector<TLegacyOwningKey> pivots;
+    pivots.push_back(builder.FinishRow());
+
+    for (int tabletIndex = 1; tabletIndex < tabletCount; ++tabletIndex) {
+        i128 value = lower + rangeSize * tabletIndex / tabletCount;
+        if (isSigned) {
+            builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(value)));
+        } else {
+            builder.AddValue(MakeUnversionedUint64Value(static_cast<ui64>(value)));
+        }
+        pivots.push_back(builder.FinishRow());
+    }
+
+    return pivots;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

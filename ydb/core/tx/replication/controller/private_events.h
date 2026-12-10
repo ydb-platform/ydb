@@ -7,6 +7,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
@@ -26,7 +27,6 @@ struct TEvPrivate {
         EvDropStreamResult,
         EvDropDstResult,
         EvDropReplication,
-        EvResolveTenantResult,
         EvUpdateTenantNodes,
         EvProcessQueues,
         EvResolveSecretResult,
@@ -49,6 +49,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
 
         EvEnd,
     };
@@ -188,18 +189,6 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
-    struct TEvResolveTenantResult: public TEventLocal<TEvResolveTenantResult, EvResolveTenantResult> {
-        const ui64 ReplicationId;
-        const TString Tenant;
-        const bool Success;
-
-        explicit TEvResolveTenantResult(ui64 rid, const TString& tenant);
-        explicit TEvResolveTenantResult(ui64 rid, bool success);
-        TString ToString() const override;
-
-        bool IsSuccess() const;
-    };
-
     struct TEvUpdateTenantNodes: public TEventLocal<TEvUpdateTenantNodes, EvUpdateTenantNodes> {
         const TString Tenant;
 
@@ -208,6 +197,22 @@ struct TEvPrivate {
     };
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
+
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };
@@ -251,7 +256,7 @@ struct TEvPrivate {
         : public TGenericSchemeResult<TEvSchemaChangeDstAlterResult, EvSchemaChangeDstAlterResult>
     {
         const ui64 DstAlterTxId;
-        bool RequiresTargetFlush = false;
+        bool StoppedBeforeTableChange = false;
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});

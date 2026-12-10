@@ -3,6 +3,7 @@
 #include "defs.h"
 
 #include "bsc.h"
+#include "backup_pile_configs.h"
 #include "cluster_balancing.h"
 #include "group_mapper.h"
 #include "scheme.h"
@@ -82,7 +83,7 @@ public:
     }
 };
 
-class TBlobStorageController : public TActor<TBlobStorageController>, public TTabletExecutedFlat {
+class TBlobStorageController : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TBlobStorageController>>, public TTabletExecutedFlat {
 public:
     using THostConfigId = Schema::HostConfig::TKey::Type;
     using THostId = std::tuple<TString, i32>; // (Host, IcPort) identifier
@@ -123,6 +124,11 @@ public:
     class TTxRemoveBridgePile;
     class TTxBridgeRollback;
     class TTxUpdatePileOverrides;
+    class TTxUpdateBackupPileConfigs;
+    void UpdateBackupPileConfigs();
+    std::map<TBridgePileId, TBackupPileConfigs> BackupPileConfigs;
+    bool BackupPileConfigCheckScheduled = false;
+    bool BackupPileConfigRecheck = false;
     class TTxUpdateBridgeGroupInfo;
     class TTxUpdateBridgeSyncState;
     class TTxCleanupStaleStorageEntries;
@@ -734,6 +740,8 @@ public:
         TMaybe<Table::BlobDepotId::Type> BlobDepotId;
         TMaybe<Table::ErrorReason::Type> ErrorReason;
         TMaybe<Table::NeedAlter::Type> NeedAlter;
+        TMaybe<ui64> BackupDesiredRevision;
+        TMaybe<ui64> BackupAppliedRevision;
         // Persisted with the group generation by CommitConfigUpdates.
         std::optional<std::array<NKikimrBlobStorage::TDataCenterState::EState, 3>> FailRealmStates;
         std::optional<EMirror3dcGroupState> Mirror3dcState;
@@ -825,6 +833,8 @@ public:
                     Table::BlobDepotId,
                     Table::ErrorReason,
                     Table::NeedAlter,
+                    Table::BackupDesiredRevision,
+                    Table::BackupAppliedRevision,
                     Table::BridgeGroupInfo
                 > adapter(
                     &TGroupInfo::Generation,
@@ -850,6 +860,8 @@ public:
                     &TGroupInfo::BlobDepotId,
                     &TGroupInfo::ErrorReason,
                     &TGroupInfo::NeedAlter,
+                    &TGroupInfo::BackupDesiredRevision,
+                    &TGroupInfo::BackupAppliedRevision,
                     &TGroupInfo::BridgeGroupInfo
                 );
             callback(&adapter);
@@ -1007,6 +1019,19 @@ public:
             return BridgePileId && !IsInlinePile();
         }
 
+        bool IsBackupPileMember() const {
+            return IsBridgePileOnly() && VirtualGroupState.Defined();
+        }
+
+        bool IsBackupPileMemberAwaitingConfig() const {
+            return IsBackupPileMember() && (VirtualGroupState != NKikimrBlobStorage::EVirtualGroupState::WORKING ||
+                NeedAlter.GetOrElse(false));
+        }
+
+        TBackupPileConfigs::TMemberState GetBackupPileConfigState() const {
+            return {BackupDesiredRevision.GetOrElse(0), BackupAppliedRevision, IsBackupPileMemberAwaitingConfig()};
+        }
+
         bool IsDecommitted() const {
             return DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::NONE;
         }
@@ -1016,6 +1041,14 @@ public:
         bool IsBridgeConversionCandidate() const {
             return !VDisksInGroup.empty() && !VirtualGroupState && !BlobDepotId && !DDisk && !BridgeGroupInfo &&
                 !BridgeProxyGroupId && !BridgePileId;
+        }
+
+        bool NeedsMirror3dcRecoveryBeforeBridgeConversion() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            const auto config = GetMirror3dcConfiguration();
+            return ErasureSpecies == TErasureType::ErasureMirror3dc && (config.State != TGroupState::NORMAL ||
+                std::ranges::any_of(config.Realms, [](auto state) { return state != TDataCenterState::INCLUDED; }));
         }
 
         // the bridged group being made ordinary one (its pool is not bridged anymore) keeps its authority part only,
@@ -1431,10 +1464,30 @@ public:
         bool RandomizeGroupMapping;
         Table::DefaultGroupSizeInUnits::Type DefaultGroupSizeInUnits;
         Table::BridgeMode::Type BridgeMode = false;
+        TMaybe<TString> BackupPileName;
+
+        const TBridgeInfo::TPile* GetBackupPile(const TBridgeInfo *bridge) const {
+            const auto* pile = BackupPileName && bridge ? bridge->ResolvePile(*BackupPileName) : nullptr;
+            return pile && pile->Type == NKikimrBridge::BACKUP ? pile : nullptr;
+        }
+
+        bool ProvidesBackupChannels(const TBridgeInfo::TPile& pile) const;
+
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
+        TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
+
+        void FillVDiskOverrides(auto *pb) const {
+            if (VDiskHeapAllocatorNumLeadingDisks) {
+                pb->SetVDiskHeapAllocatorNumLeadingDisks(*VDiskHeapAllocatorNumLeadingDisks);
+            }
+            if (VDiskFreshLogoBlobBTreeNumLeadingDisks) {
+                pb->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(*VDiskFreshLogoBlobBTreeNumLeadingDisks);
+            }
+        }
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1553,10 +1606,13 @@ public:
                     Table::RandomizeGroupMapping,
                     Table::DefaultGroupSizeInUnits,
                     Table::BridgeMode,
+                    Table::BackupPileName,
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
+                    Table::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
+                    Table::MinHugeBlobSizeInBytes,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1584,10 +1640,13 @@ public:
                     &TStoragePoolInfo::RandomizeGroupMapping,
                     &TStoragePoolInfo::DefaultGroupSizeInUnits,
                     &TStoragePoolInfo::BridgeMode,
+                    &TStoragePoolInfo::BackupPileName,
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
+                    &TStoragePoolInfo::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
+                    &TStoragePoolInfo::MinHugeBlobSizeInBytes,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
@@ -2005,6 +2064,12 @@ private:
         return Nodes.emplace(id, info).second;
     }
 
+    void SubscribeNodeToGroup(TNodeId nodeId, TNodeInfo& node, TGroupId groupId) {
+        if (node.GroupsRequested.insert(groupId).second) {
+            GroupToNode.emplace(groupId, nodeId);
+        }
+    }
+
     TPDiskInfo* FindPDisk(TPDiskId id) {
         auto it = PDisks.find(id);
         return it != PDisks.end() ? it->second.Get() : nullptr;
@@ -2129,6 +2194,7 @@ public:
     TActorId GroupStateActorId;
     using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
     TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
+    bool AllowsMirror3dcStateManagement(const TGroupInfo& group, const TStoragePoolInfo& pool) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;
@@ -2506,11 +2572,11 @@ private:
     // create the parts of bridged groups, throws TExError when some can't be placed; added gets (bridge proxy group,
     // new part) pairs
     void AddBridgeGroupParts(TConfigState& state, const std::vector<TBridgeGroupPart>& parts,
-        std::vector<std::tuple<TGroupId, TGroupId>> *added);
+        std::vector<std::tuple<TGroupId, TGroupId>> *added, std::set<TBridgePileId> validatedBackupPiles = {});
 
-    // delete the part in the pile of every bridged group (inline pile keeps serving as bridge proxy group only); every
-    // group having VDisks in the pile has to be such part, as its data is lost otherwise; returns the number of bridged
-    // groups that have lost their part
+    // Remove bridged parts and their dedicated backup infrastructure. Inline groups keep serving as bridge proxies.
+    // Backing pools retain their requested capacity. VDisks from unrelated groups prevent removal.
+    // Returns the number of bridged groups that lost their part.
     size_t RemoveBridgePileGroups(TConfigState& state, TBridgePileId pileId);
 
     // make bridged pools and groups ordinary ones when the bridged cluster is being rolled back: the pile is the only one
@@ -2624,7 +2690,8 @@ private:
     void CheckSyncerDisconnectedNodes();
 
     void EnqueueSyncer(TSyncerState& syncerState);
-    void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {});
+    void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
+    void OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId);
     void SendSyncersToNodes(const THashSet<TNodeId>& nodeIds);
     bool IsNodeHostingSyncers(TNodeId nodeId) const;
     void UpdateBridgeSyncNodeRates(const THashSet<TNodeId>& nodesToUpdate);
@@ -2870,9 +2937,13 @@ public:
         GroupStateActorId = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));
         for (const auto& [groupId, group] : GroupMap) {
             UpdateGroupStateActor(groupId);
+            if (group->IsBackupPileMember()) {
+                BackupPileConfigs[group->BridgePileId].Add(groupId, group->GetBackupPileConfigState());
+            }
         }
         Loaded = true;
         LoadedAt = TActivationContext::Monotonic();
+        UpdateBackupPileConfigs();
         UpdatePileOverrides();
         ApplyStorageConfig();
         ReconcileDataCenterStates();
@@ -2993,6 +3064,7 @@ public:
 
     void CommitVirtualGroupUpdates(TConfigState& state);
 
+    bool CanRunBackupPileSetup(TBridgePileId pileId) const;
     void StartVirtualGroupSetupMachine(TGroupInfo *group);
     void StartVirtualGroupDeleteMachine(TGroupId groupId, TBlobDepotDeleteQueueInfo& info);
 
@@ -3119,6 +3191,7 @@ public:
     };
 
     std::map<TGroupId, TStaticGroupInfo> StaticGroups;
+    NKikimrBridge::EStorageMode StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
 
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;

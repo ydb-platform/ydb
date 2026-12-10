@@ -3,255 +3,86 @@
 
 namespace NYdb::inline Dev {
 
-namespace {
-constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
-}
-
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
-    : Provider_(provider)
+TEndpointPool::TEndpointPool(const IInternalClient* client, TDuration closeTimeout)
+    : CloseTimeout_(closeTimeout)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
 
-TEndpointPool::~TEndpointPool() {
-    try {
-        NThreading::TFuture<TEndpointUpdateResult> future;
-        {
-            std::lock_guard guard(Mutex_);
-            if (DiscoveryPromise_.Initialized()) {
-               future = DiscoveryPromise_.GetFuture();
+std::vector<std::string> TEndpointPool::Update(const Ydb::Discovery::ListEndpointsResult& result) {
+    std::vector<TEndpointRecord> records;
+    // Is used to convert float to integer load factor
+    // same integer values will be selected randomly.
+    const float multiplicator = 10.0;
+    std::string selfLocation = result.self_location();
+    std::unordered_map<std::string, Ydb::Bridge::PileState> pileStates;
+    for (const auto& pile : result.pile_states()) {
+        pileStates[pile.pile_name()] = pile;
+    }
+
+    for (const auto& endpoint : result.endpoints()) {
+        std::int32_t loadFactor = static_cast<std::int32_t>(multiplicator * std::min(LoadMax, std::max(LoadMin, endpoint.load_factor())));
+        std::uint64_t nodeId = endpoint.node_id();
+        std::string location = endpoint.location();
+        if (!IsPreferredEndpoint(endpoint, selfLocation, pileStates)) {
+            // Location mismatch, shift this endpoint
+            loadFactor += GetLocalityShift();
+        }
+
+        std::string sslTargetNameOverride = endpoint.ssl_target_name_override();
+        auto getIpSslTargetNameOverride = [&]() -> std::string {
+            if (!sslTargetNameOverride.empty()) {
+                return sslTargetNameOverride;
             }
-        }
-        if (future.Initialized()) {
-            future.Wait();
-        }
-    } catch (...) {
-        Y_ABORT("Unexpected exception from endpoint pool dtor");
-    }
-}
-
-std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
-    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
-    NThreading::TFuture<TEndpointUpdateResult> future;
-    {
-        std::unique_lock guard(Mutex_);
-        const bool renewal = reason == EUpdate::RenewLongPoll;
-        if (renewal) {
-            RenewalPending_ = false;
-        }
-        if (DiscoveryPromise_.Initialized()) {
-            if (LongPollInFlight_) {
-                if (reason == EUpdate::FullRefresh) {
-                    FullRefreshRequested_ = true;
-                    auto context = LongPollContext_.lock();
-                    guard.unlock();
-                    if (context) {
-                        context->Cancel();
-                    }
-                }
-                return {}; // Requests only wait for a bounded, hashless refresh.
+            if (endpoint.ssl()) {
+                return endpoint.address();
             }
-            return {DiscoveryPromise_.GetFuture(), false};
-        }
-        const auto now = TDeadline::Clock::now();
-        const bool needsFullRefresh = FullRefreshRequested_ || NeedsFullRefresh();
-        const bool longPoll = renewal && !needsFullRefresh && !SnapshotHash_.empty() && now >= NextProbeAt_;
-        if (longPoll && now < NextPollAt_) {
-            auto reschedule = PrepareRenewal(NextPollAt_);
-            guard.unlock();
-            reschedule();
-            return {};
-        }
-        if ((renewal && !longPoll && !needsFullRefresh) ||
-            (reason == EUpdate::UserRequest && !SnapshotHash_.empty() && !needsFullRefresh)) {
-            return {};
-        }
-        FullRefreshRequested_ = false;
-        LongPollInFlight_ = longPoll;
-        if (LongPollInFlight_) {
-            NextPollAt_ = now + LONG_POLL_MIN_INTERVAL;
-        }
-        DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
-        future = DiscoveryPromise_.GetFuture();
-    }
-    auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
-        TListEndpointsResult result = future.GetValue();
-        std::vector<std::string> removed;
-        if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
-            std::vector<TEndpointRecord> records;
-            // Is used to convert float to integer load factor
-            // same integer values will be selected randomly.
-            const float multiplicator = 10.0;
-            std::string selfLocation = result.Result.self_location();
-            std::unordered_map<std::string, Ydb::Bridge::PileState> pileStates;
-            for (const auto& pile : result.Result.pile_states()) {
-                pileStates[pile.pile_name()] = pile;
+            return std::string();
+        };
+
+        bool addDefault = true;
+        for (const auto& addr : endpoint.ip_v6()) {
+            if (addr.empty()) {
+                continue;
             }
-
-            for (const auto& endpoint : result.Result.endpoints()) {
-                std::int32_t loadFactor = static_cast<std::int32_t>(multiplicator * std::min(LoadMax, std::max(LoadMin, endpoint.load_factor())));
-                std::uint64_t nodeId = endpoint.node_id();
-                std::string location = endpoint.location();
-                if (!IsPreferredEndpoint(endpoint, selfLocation, pileStates)) {
-                    // Location mismatch, shift this endpoint
-                    loadFactor += GetLocalityShift();
-                }
-
-                std::string sslTargetNameOverride = endpoint.ssl_target_name_override();
-                auto getIpSslTargetNameOverride = [&]() -> std::string {
-                    if (!sslTargetNameOverride.empty()) {
-                        return sslTargetNameOverride;
-                    }
-                    if (endpoint.ssl()) {
-                        return endpoint.address();
-                    }
-                    return std::string();
-                };
-
-                bool addDefault = true;
-                for (const auto& addr : endpoint.ip_v6()) {
-                    if (addr.empty()) {
-                        continue;
-                    }
-                    TStringBuilder endpointBuilder;
-                    endpointBuilder << "ipv6:";
-                    if (addr[0] != '[') {
-                        endpointBuilder << "[";
-                    }
-                    endpointBuilder << addr;
-                    if (addr[addr.size()-1] != ']') {
-                        endpointBuilder << "]";
-                    }
-                    endpointBuilder << ":" << endpoint.port();
-                    std::string endpointString = std::move(endpointBuilder);
-                    records.emplace_back(std::move(endpointString), loadFactor, getIpSslTargetNameOverride(), nodeId, location);
-                    addDefault = false;
-                }
-                for (const auto& addr : endpoint.ip_v4()) {
-                    if (addr.empty()) {
-                        continue;
-                    }
-                    std::string endpointString =
-                        TStringBuilder()
-                            << "ipv4:"
-                            << addr
-                            << ":"
-                            << endpoint.port();
-                    records.emplace_back(std::move(endpointString), loadFactor, getIpSslTargetNameOverride(), nodeId, location);
-                    addDefault = false;
-                }
-                if (addDefault) {
-                    std::string endpointString =
-                        TStringBuilder()
-                            << endpoint.address()
-                            << ":"
-                            << endpoint.port();
-                    records.emplace_back(std::move(endpointString), loadFactor, std::move(sslTargetNameOverride), nodeId, std::move(location));
-                }
+            TStringBuilder endpointBuilder;
+            endpointBuilder << "ipv6:";
+            if (addr[0] != '[') {
+                endpointBuilder << "[";
             }
-            LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            removed = Elector_.SetNewState(std::move(records));
-        }
-        TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
-        if (onUpdate) {
-            onUpdate(update);
-        }
-        NThreading::TPromise<TEndpointUpdateResult> promise;
-        std::function<void()> renew;
-        {
-            std::lock_guard guard(Mutex_);
-            if (result.DiscoveryStatus.Ok()) {
-                SnapshotHash_ = result.Result.snapshot_hash();
+            endpointBuilder << addr;
+            if (addr[addr.size()-1] != ']') {
+                endpointBuilder << "]";
             }
-            const auto now = TDeadline::Clock::now();
-            if (LongPollInFlight_) {
-                if (result.Unchanged || result.DiscoveryStatus.Ok()) {
-                    if (result.DiscoveryStatus.Status != EStatus::CLIENT_CANCELLED) {
-                        LongPollFailed_ = false;
-                    }
-                } else if (LongPollFailed_) {
-                    NextProbeAt_ = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
-                } else {
-                    LongPollFailed_ = true;
-                    FullRefreshRequested_ = true;
-                    LastUpdateTime_ = 0;
-                }
+            endpointBuilder << ":" << endpoint.port();
+            std::string endpointString = std::move(endpointBuilder);
+            records.emplace_back(std::move(endpointString), loadFactor, getIpSslTargetNameOverride(), nodeId, location);
+            addDefault = false;
+        }
+        for (const auto& addr : endpoint.ip_v4()) {
+            if (addr.empty()) {
+                continue;
             }
-            LongPollInFlight_ = false;
-            LongPollContext_.reset();
-            if (FullRefreshRequested_) {
-                renew = PrepareRenewal(now);
-            } else if (!SnapshotHash_.empty() && now >= NextProbeAt_ &&
-                       (result.DiscoveryStatus.Ok() || result.Unchanged || !NeedsFullRefresh())) {
-                renew = PrepareRenewal(NextPollAt_);
-            }
-            DiscoveryPromise_.Swap(promise);
+            std::string endpointString =
+                TStringBuilder()
+                    << "ipv4:"
+                    << addr
+                    << ":"
+                    << endpoint.port();
+            records.emplace_back(std::move(endpointString), loadFactor, getIpSslTargetNameOverride(), nodeId, location);
+            addDefault = false;
         }
-        promise.SetValue(std::move(update));
-        if (renew) {
-            renew();
-        }
-    };
-
-    Provider_().Subscribe(handler);
-    return {future, true};
-}
-
-std::string TEndpointPool::GetInFlightSnapshotHash() {
-    std::lock_guard guard(Mutex_);
-    return LongPollInFlight_ ? SnapshotHash_ : std::string();
-}
-
-bool TEndpointPool::NeedsFullRefresh() {
-    // Periodic full snapshots refresh self_location and rerun the discovery mutator
-    // even when the server's snapshot hash has not changed.
-    return TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD || GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
-}
-
-std::function<void()> TEndpointPool::PrepareRenewal(TDeadline::TimePoint at) {
-    // Keep ownership with the queued timer until it fires, even across a full refresh.
-    if (RenewalPending_ || !LongPollCallback_) {
-        return {};
-    }
-    RenewalPending_ = true;
-    return [callback = LongPollCallback_, at] { callback(at); };
-}
-
-void TEndpointPool::SetLongPollCallback(TLongPollCallback callback) {
-    std::function<void()> renew;
-    {
-        std::lock_guard guard(Mutex_);
-        LongPollCallback_ = std::move(callback);
-        if (!SnapshotHash_.empty() && !DiscoveryPromise_.Initialized() && TDeadline::Clock::now() >= NextProbeAt_) {
-            renew = PrepareRenewal(NextPollAt_);
+        if (addDefault) {
+            std::string endpointString =
+                TStringBuilder()
+                    << endpoint.address()
+                    << ":"
+                    << endpoint.port();
+            records.emplace_back(std::move(endpointString), loadFactor, std::move(sslTargetNameOverride), nodeId, std::move(location));
         }
     }
-    if (renew) {
-        renew();
-    }
-}
-
-void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {
-    bool cancel;
-    {
-        std::lock_guard guard(Mutex_);
-        LongPollContext_ = context;
-        cancel = FullRefreshRequested_;
-    }
-    if (cancel && context) {
-        context->Cancel();
-    }
-}
-
-void TEndpointPool::CancelLongPoll() {
-    NYdbGrpc::IQueueClientContextPtr context;
-    {
-        std::lock_guard guard(Mutex_);
-        context = LongPollContext_.lock();
-    }
-    if (context) {
-        context->Cancel();
-    }
+    LastUpdateTime_ = TInstant::Now().MicroSeconds();
+    return Elector_.SetNewState(std::move(records), CloseTimeout_);
 }
 
 TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
@@ -263,8 +94,8 @@ TDuration TEndpointPool::TimeSinceLastUpdate() const {
     return TDuration::MicroSeconds(now - LastUpdateTime_.load());
 }
 
-void TEndpointPool::BanEndpoint(const std::string& endpoint) {
-    Elector_.PessimizeEndpoint(endpoint);
+void TEndpointPool::BanEndpoint(const TEndpointKey& endpoint) {
+    Elector_.PessimizeEndpoint(endpoint.Endpoint, endpoint.Cancellation.get());
 }
 
 void TEndpointPool::BanNodeId(std::uint64_t nodeId) {

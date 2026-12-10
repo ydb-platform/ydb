@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shlex
 import shutil
 import tempfile
 import uuid
@@ -14,7 +15,7 @@ import yatest
 logger = logging.getLogger(__name__)
 
 
-def test_shell_completion_for_topic_commands(tmp_path):
+def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
     bash_completion = tmp_path / "ydb.bash"
     bash = yatest.common.execute([ydb_bin(), "config", "completion", "bash"])
     bash_completion.write_bytes(bash.std_out)
@@ -41,12 +42,19 @@ def test_shell_completion_for_topic_commands(tmp_path):
         (["topic", "co"], {"consumer"}),
         (["topic", "read", "--format", "json-"], {"json-array", "json-stream-concat"}),
         (["topic", "create", "--retention-period", "24h", "--retention-"], {"--retention-storage-mb"}),
+        (["admin", "cluster", "bridge", "list", "--columns", "Group"], set()),
+        (["admin", "cluster", "bridge", "list", "groups", "--columns", "Gr"], {"GroupId"}),
+        (["admin", "cluster", "bridge", "list", "piles", "--columns", "Pile,Current"], {"Pile,CurrentOperation"}),
+        (["admin", "cluster", "bridge", "list", "databases", "--pile", "groups", "--columns", "Database,Gr"],
+         {"Database,GroupsSync", "Database,GroupsSyncing", "Database,GroupsPending", "Database,GroupsStatusUnavailable"}),
     ]:
         result = yatest.common.execute(
-            ["bash", "--noprofile", "--norc", "-c", complete_command, "completion", str(bash_completion), "ydb", *words],
+            ["bash", "--noprofile", "--norc", "-c", complete_command, "completion", str(bash_completion), ydb_bin(), *words],
             env=dict(os.environ, BASH_ENV=""),
         )
-        assert set(result.std_out.decode("utf-8").split()) == expected, words
+        # COMPREPLY contains shell-quoted words ready to insert into the command line.
+        candidates = shlex.split(result.std_out.decode("utf-8"))
+        assert set(candidates) == expected, words
 
     zsh = yatest.common.execute([ydb_bin(), "config", "completion", "zsh"])
     script = zsh.std_out.decode("utf-8")

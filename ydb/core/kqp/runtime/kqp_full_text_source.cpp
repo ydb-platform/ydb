@@ -2418,14 +2418,14 @@ public:
  *   - TEvDeliveryProblem (pipe broken): schedule shard-level retry.
  *   - TEvReadResult with error status: per-status retry or abort.
  *   - Retries use exponential backoff with a per-shard retry counter.
- *   - Unhandled exceptions are caught by IActorExceptionHandler and reported
+ *   - Unhandled exceptions are caught by TActorWithExceptionHandler and reported
  *     as INTERNAL_ERROR to the compute actor.
  */
 template <typename TDocId>
-class TFullTextSource : public TActorBootstrapped<TFullTextSource<TDocId>>, public NYql::NDq::IDqComputeActorAsyncInput, public NActors::IActorExceptionHandler {
+class TFullTextSource : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TFullTextSource<TDocId>>>, public NYql::NDq::IDqComputeActorAsyncInput {
 private:
     using TThis = TFullTextSource<TDocId>;
-    using TBase = TActorBootstrapped<TThis>;
+    using TBase = NActors::TActorWithExceptionHandler<TActorBootstrapped<TThis>>;
     using TDocInfo = TDocumentInfo<TDocId>;
     using TDocInfoPtr = typename TDocInfo::TPtr;
     using TWordState = TWordReadState<TDocId>;
@@ -2479,7 +2479,7 @@ private:
     TDqAsyncStats IngressStats;
 
     // MVCC snapshot for consistent reads across all tables.
-    IKqpGateway::TKqpSnapshot Snapshot;
+    const IKqpGateway::TKqpSnapshot Snapshot;
 
     TActorId SchemeCacheRequestTimeoutTimer;
     TDuration SchemeCacheRequestTimeout;
@@ -3002,6 +3002,7 @@ public:
         , IndexDescription(Settings->GetIndexDescription())
         , Database(Settings->GetDatabase())
         , LogPrefix(TStringBuilder() << "TxId: " << txId << ", task: " << taskId << ", CA Id " << computeActorId << ". ")
+        , Snapshot(Settings->GetSnapshot().GetStep(), Settings->GetSnapshot().GetTxId())
         , SchemeCacheRequestTimeout(SCHEME_CACHE_REQUEST_TIMEOUT)
         , PipeCacheId(NKikimr::MakePipePerNodeCacheID(false))
         , PrefixCells(TIndexTableImplReader::ParsePrefixCells(Settings))
@@ -3027,12 +3028,6 @@ public:
         // Plain search with LIMIT likely needs only a few documents, so read in small batches.
         if (Limit > 0 && !MainTableReader->GetWithRelevance() && IndexTableReader->GetIsCompact()) {
             IndexTableReader->SetReadMaxBytes(gFulltextPostingReadMaxBytesWithLimit);
-        }
-
-        if (Settings->HasSnapshot()) {
-            Snapshot = IKqpGateway::TKqpSnapshot(
-                Settings->GetSnapshot().GetStep(),
-                Settings->GetSnapshot().GetTxId());
         }
 
         if (Settings->HasLockTxId()) {

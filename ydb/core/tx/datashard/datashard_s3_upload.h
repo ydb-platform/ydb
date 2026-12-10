@@ -25,6 +25,7 @@ struct TS3Upload {
     EStatus Status;
     TMaybe<TString> Error;
     TVector<TString> Parts;
+    TString DataDigest;
 
     void Out(IOutputStream& out) const {
         out << "{"

@@ -8,11 +8,27 @@ namespace NKikimr {
 namespace NTable {
 
     struct TPageCollectionComponents {
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(bool outer) const {
-            if (outer) {
-                return MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(LargeGlobId, TSharedData(RawMeta));
+        NPageCollection::TMeta OpenMeta() const {
+            Y_ENSURE(RawMeta, "Page collection " << LargeGlobId.Lead << " has no raw metadata");
+            return NPageCollection::TMeta(RawMeta, LargeGlobId.Group);
+        }
+
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
+            NPageCollection::EPageAddressing addressing) const
+        {
+            return MakePageCollection(OpenMeta(), addressing);
+        }
+
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
+            NPageCollection::TMeta&& meta,
+            NPageCollection::EPageAddressing addressing) const
+        {
+            if (addressing == NPageCollection::EPageAddressing::PageIndex) {
+                return MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
+                    LargeGlobId, std::move(meta));
             }
-            return MakeIntrusiveConst<NPageCollection::TPageCollection>(LargeGlobId, TSharedData(RawMeta));
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(
+                LargeGlobId, std::move(meta));
         }
 
         // fully identified by this LargeGlobId

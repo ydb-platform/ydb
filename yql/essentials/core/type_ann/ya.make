@@ -26,6 +26,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     yql/essentials/ast
     yql/essentials/minikql
     yql/essentials/utils
@@ -33,6 +34,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/expr_nodes
     yql/essentials/core/issue
+    yql/essentials/public/exception_utils
     yql/essentials/public/issue/protos
     yql/essentials/core/sql_types
     yql/essentials/core/poly_args
@@ -46,6 +48,9 @@ PEERDIR(
     library/cpp/yson/node
 )
 
-PEERDIR_FROM_POLICY(ALLOW classifieds/vsdwh/tools/ci/jobs/yql_udf/parser)
+PEERDIR_FROM_POLICY(
+    ALLOW
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+)
 
 END()

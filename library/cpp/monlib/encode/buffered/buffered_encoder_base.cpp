@@ -50,7 +50,9 @@ void TBufferedEncoderBase::OnMetricEnd() {
                     << " but found " << metric.TimeSeries.GetValueType()
                     << ", labels '" << FormatLabels(metric.Labels) << "'");
 
-                if (existingMetric.StartTimeSeconds != metric.StartTimeSeconds) {
+                // The stream's common start can still change after these metrics end.
+                if (existingMetric.StartTimeSeconds != metric.StartTimeSeconds ||
+                    (PreserveInheritedRateStart_ && existingMetric.HasRateStartTime() != metric.HasRateStartTime())) {
                     it->second = Metrics_.size() - 1;
                     break;
                 }

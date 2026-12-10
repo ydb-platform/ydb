@@ -5,6 +5,7 @@ SRCS(
     actor_monotonic_time_provider.h
     activeactors.h
     address_classifier.cpp
+    async_backoff.cpp
     backoff.cpp
     cache.cpp
     cache.h
@@ -68,6 +69,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/actors/util
     ydb/library/actors/wilson

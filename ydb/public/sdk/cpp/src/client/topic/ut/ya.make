@@ -15,11 +15,13 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    contrib/libs/opentelemetry-cpp
     library/cpp/testing/common
     ydb/library/persqueue
     ydb/public/api/grpc
     ydb/public/api/protos
     ydb/public/sdk/cpp/adapters/executor
+    ydb/public/sdk/cpp/plugins/metrics/otel
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/library/kafka
 )

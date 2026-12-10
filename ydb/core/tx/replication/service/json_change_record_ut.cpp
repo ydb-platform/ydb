@@ -609,6 +609,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT(restored.ParseFromString(empty.SerializeAsString()));
         UNIT_ASSERT(restored.HasIndexes());
 
+        const auto single = parse(R"({"z":{"type":"GlobalSync","indexColumns":["value"],"dataColumns":[]}})");
+        UNIT_ASSERT_VALUES_EQUAL(single.GetIndexes().ItemsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single.GetIndexes().GetItems(0).GetName(), "z");
+
         const auto first = parse(R"json({
             "z": {"type": "GlobalSync", "indexColumns": ["value"], "dataColumns": []},
             "a": {"type": "GlobalAsync", "indexColumns": ["key"], "dataColumns": ["value"]}
@@ -624,7 +628,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
 
     Y_UNIT_TEST(SchemaChangeRejectsInvalidIndexes) {
         for (const auto* indexes : {
-            "null", "[]", R"({"":{}})",
+            "null", "[]", R"({"":{"type":"GlobalSync","indexColumns":["value"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":[],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["missing"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key","key"],"dataColumns":[]}})",

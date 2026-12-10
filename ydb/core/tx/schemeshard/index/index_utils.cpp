@@ -281,7 +281,11 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
         }
     }
     // Resolve presets before filtering their generation-to-family references.
-    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
+    if (indexTableDesc.GetPartitionConfig().HasCompactionPolicy()) {
+        // An explicitly provided impl table compaction policy (e.g. the import keeps erase markers
+        // while the index data is being restored) takes precedence over the base table one
+        result.MutableCompactionPolicy()->CopyFrom(indexTableDesc.GetPartitionConfig().GetCompactionPolicy());
+    } else if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
         const auto& name = baseTablePartitionConfig.GetNamedCompactionPolicy();
         const auto* preset = HasAppData() && !name.empty()
             ? AppData()->DomainsInfo->NamedCompactionPolicies.FindPtr(name) : nullptr;

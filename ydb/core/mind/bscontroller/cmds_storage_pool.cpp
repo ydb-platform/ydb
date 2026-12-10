@@ -1,6 +1,7 @@
 #include "config.h"
 #include "group_geometry_info.h"
 
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
@@ -319,7 +320,9 @@ namespace NKikimr::NBsController {
             }
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.VDiskFreshLogoBlobBTreeNumLeadingDisks = cur.VDiskFreshLogoBlobBTreeNumLeadingDisks;
             storagePool.TargetInvariant = cur.TargetInvariant;
+            storagePool.MinHugeBlobSizeInBytes = cur.MinHugeBlobSizeInBytes;
             cur = std::move(storagePool); // update existing storage pool
         }
         Fit.PoolsAndGroups.emplace(id, std::nullopt);
@@ -432,6 +435,15 @@ namespace NKikimr::NBsController {
         }
         settings.MergeFrom(cmd.GetSettings());
 
+        if (const ui32 size = cmd.GetSettings().GetMinHugeBlobSizeInBytes()) {
+            if (size > MaxVMultiPutItemSize) {
+                throw TExError() << "MinHugeBlobSizeInBytes exceeds " << MaxVMultiPutItemSize;
+            }
+            if (!AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                throw TExError() << "EnablePerPoolHugeBlobSize is disabled";
+            }
+        }
+
         using NKikimrBlobStorage::TGroupState;
         if (cmd.GetSettings().HasTargetInvariant()) {
             if (it->second.ErasureSpecies != TErasureType::ErasureMirror3dc || it->second.BridgeMode) {
@@ -448,14 +460,30 @@ namespace NKikimr::NBsController {
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
-        bool heapSettingChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks;
-        if (targetInvariant != it->second.TargetInvariant || heapSettingChanged) {
+        const TMaybe<ui32> btreeLeadingDisks = settings.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+            ? MakeMaybe(settings.GetVDiskFreshLogoBlobBTreeNumLeadingDisks())
+            : Nothing();
+        const bool overridesChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks
+            || btreeLeadingDisks != it->second.VDiskFreshLogoBlobBTreeNumLeadingDisks;
+        TMaybe<ui32> minHugeBlobSize;
+        if (const ui32 size = settings.GetMinHugeBlobSizeInBytes()) {
+            minHugeBlobSize = size;
+        }
+        const bool hugeBlobSizeChanged = minHugeBlobSize != it->second.MinHugeBlobSizeInBytes;
+        if (targetInvariant != it->second.TargetInvariant || overridesChanged || hugeBlobSizeChanged) {
             TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
             pool.TargetInvariant = targetInvariant;
             pool.VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+            pool.VDiskFreshLogoBlobBTreeNumLeadingDisks = btreeLeadingDisks;
+            pool.MinHugeBlobSizeInBytes = minHugeBlobSize;
         }
-        if (heapSettingChanged) {
-            HeapAllocatorNumLeadingDisksChanged.insert(id);
+        if (overridesChanged) {
+            VDiskOverridesChanged.insert(id);
+        }
+        if (hugeBlobSizeChanged) {
+            ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
+                GroupContentChanged.insert(group.ID);
+            });
         }
     }
 

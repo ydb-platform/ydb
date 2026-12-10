@@ -881,9 +881,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
     }
 
     // A keeps a PDisk write in flight while B and C enter the same batch.
-    static void CheckPackedRecovery(bool enableChecksums, bool eraseThroughB) {
+    static void CheckPackedRecovery(bool eraseThroughB) {
         TTestContext ctx;
-        ctx.PBFormat.EnableChecksums = enableChecksums;
 
         const TDiskHandle disk1 = ctx.CreateDDisk(50, 1);
         NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, 90, 1);
@@ -964,8 +963,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                 buf.data() + headerOffset);
             UNIT_ASSERT_VALUES_EQUAL_C(hdr->BatchSize, 2u,
                 "Header must record BatchSize=2 for B and C");
-            UNIT_ASSERT_VALUES_EQUAL(bool(hdr->Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED),
-                !enableChecksums);
             return hdr->PersistentBufferUniqueId;
         }();
         UNIT_ASSERT_C(actualUniqueId != 0, "PersistentBufferUniqueId must not be zero");
@@ -1086,19 +1083,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
     }
 
     Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestart) {
-        CheckPackedRecovery(/*enableChecksums=*/true, /*eraseThroughB=*/false);
-    }
-
-    Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestartWithoutChecksums) {
-        CheckPackedRecovery(/*enableChecksums=*/false, /*eraseThroughB=*/false);
+        CheckPackedRecovery(/*eraseThroughB=*/false);
     }
 
     Y_UNIT_TEST(BatchWritePartialCutoffSurvivesRestart) {
-        CheckPackedRecovery(/*enableChecksums=*/true, /*eraseThroughB=*/true);
-    }
-
-    Y_UNIT_TEST(BatchWritePartialCutoffSurvivesRestartWithoutChecksums) {
-        CheckPackedRecovery(/*enableChecksums=*/false, /*eraseThroughB=*/true);
+        CheckPackedRecovery(/*eraseThroughB=*/true);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

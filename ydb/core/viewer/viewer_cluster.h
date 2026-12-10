@@ -394,6 +394,8 @@ private:
                     return Ydb::Bridge::PileState::SYNCHRONIZED;
                 case NKikimrBridge::TClusterState::INACTIVE:
                     return Ydb::Bridge::PileState::INACTIVE;
+                case NKikimrBridge::TClusterState::SUSPENDED:
+                    return Ydb::Bridge::PileState::SUSPENDED;
                 case NKikimrBridge::TClusterState::HOT_STANDBY:
                     return Ydb::Bridge::PileState::HOT_STANDBY;
                 default:

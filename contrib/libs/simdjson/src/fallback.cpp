@@ -60,6 +60,17 @@ simdjson_inline bool is_continuation(uint8_t c) {
   return (c & 0xc0) == 0x80;
 }
 
+// The input ends inside the n-byte character at idx: the bytes after it, as
+// far as they go, are continuation bytes. Such a character belongs to a string
+// that does not close: it is not an error, as with streaming.
+simdjson_inline bool is_cut_by_end(size_t n) {
+  for (size_t i = size_t(idx) + 1; i < size_t(idx) + n; i++) {
+    if (i >= len) { return true; }
+    if (!is_continuation(buf[i])) { return false; }
+  }
+  return false;
+}
+
 simdjson_inline void validate_utf8_character() {
   // Continuation
   if (simdjson_unlikely((buf[idx] & 0x40) == 0)) {
@@ -73,7 +84,7 @@ simdjson_inline void validate_utf8_character() {
   if ((buf[idx] & 0x20) == 0) {
     // missing continuation
     if (simdjson_unlikely(idx+1 >= len || !is_continuation(buf[idx+1]))) {
-      if (idx+1 >= len && is_streaming(partial)) { idx = len; return; }
+      if (idx+1 >= len && (is_streaming(partial) || is_cut_by_end(2))) { idx = len; return; }
       error = UTF8_ERROR;
       idx++;
       return;
@@ -88,7 +99,7 @@ simdjson_inline void validate_utf8_character() {
   if ((buf[idx] & 0x10) == 0) {
     // missing continuation
     if (simdjson_unlikely(idx+2 >= len || !is_continuation(buf[idx+1]) || !is_continuation(buf[idx+2]))) {
-      if (idx+2 >= len && is_streaming(partial)) { idx = len; return; }
+      if (idx+2 >= len && (is_streaming(partial) || is_cut_by_end(3))) { idx = len; return; }
       error = UTF8_ERROR;
       idx++;
       return;
@@ -104,7 +115,7 @@ simdjson_inline void validate_utf8_character() {
   // 4-byte
   // missing continuation
   if (simdjson_unlikely(idx+3 >= len || !is_continuation(buf[idx+1]) || !is_continuation(buf[idx+2]) || !is_continuation(buf[idx+3]))) {
-    if (idx+3 >= len && is_streaming(partial)) { idx = len; return; }
+    if (idx+3 >= len && (is_streaming(partial) || is_cut_by_end(4))) { idx = len; return; }
     error = UTF8_ERROR;
     idx++;
     return;
@@ -220,21 +231,21 @@ simdjson_warn_unused simdjson_inline error_code scan() {
     // String
     if (buf[idx] == '"') {
       add_structural();
-      unclosed_string |= validate_string();
+      if (validate_string()) { unclosed_string = true; break; }
     // Operator
     } else if (char_is_operator(buf[idx])) {
       add_structural();
     // Primitive or invalid character (invalid characters will be checked in stage 2)
     } else {
       // Anything else, add the structural and go until we find the next one.
-      // We also stop on '"' so that an unclosed string still reaches
-      // validate_string(); a quote swallowed by the run would hide it. A
-      // quote cannot occur inside a valid primitive. We deliberately do not
-      // stop on every ESC_ASCII character: that also covers a backslash and the
-      // control characters, and ending the run there makes the fallback
-      // disagree with the SIMD kernels.
+      // We also stop on RS (0x1E) so that RFC 7464 json_sequence inputs
+      // like `\x1e"a"\x1e"b"` produce a separate structural for each RS
+      // rather than being absorbed into a single primitive run, and on '"'
+      // so that an unclosed string still reaches validate_string(). Neither
+      // can occur inside a valid primitive.
       add_structural();
-      while (idx+1<len && !char_is_space_or_operator(buf[idx+1]) && buf[idx+1] != '"') {
+      while (idx+1<len && !char_is_space_or_operator(buf[idx+1]) &&
+             buf[idx+1] != 0x1e && buf[idx+1] != '"') {
         idx++;
       };
     }
@@ -251,11 +262,19 @@ simdjson_warn_unused simdjson_inline error_code scan() {
   if (partial == stage1_mode::streaming_partial) {
     if(unclosed_string) {
       parser.n_structural_indexes--;
-      if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return CAPACITY; }
+      if (simdjson_unlikely(parser.n_structural_indexes == 0)) {
+        return parser.structural_indexes[0] == 0 ? CAPACITY : EMPTY;
+      }
     }
     // We truncate the input to the end of the last complete document (or zero).
-    auto new_structural_indexes = find_next_document_index(parser, !unclosed_string && ends_with_partial_scalar(parser, len));
+    // See json_structural_indexer.h for ends_with_unfinished_document().
+    const bool partial_scalar = !unclosed_string && ends_with_partial_scalar(parser, len);
+    const bool unfinished = ends_with_unfinished_document(parser);
+    auto new_structural_indexes = find_next_document_index(parser, partial_scalar || unfinished);
     if (new_structural_indexes == 0 && parser.n_structural_indexes > 0) {
+      // The batch holds a single document, whose brackets balance but which
+      // cannot be valid JSON: it is not too big, it is invalid.
+      if (unfinished && find_next_document_index(parser, partial_scalar) != 0) { return TAPE_ERROR; }
       if(parser.structural_indexes[0] == 0) {
         // If the buffer is partial and we started at index 0 but the document is
         // incomplete, it's too big to parse.
@@ -289,7 +308,85 @@ simdjson_warn_unused simdjson_inline error_code scan() {
     // doing.
     parser.structural_indexes[parser.n_structural_indexes] = uint32_t(len);
     if (parser.n_structural_indexes == 0) { return EMPTY; }
-  } else if(unclosed_string) { error = UNCLOSED_STRING; }
+  } else if (partial == stage1_mode::json_sequence_partial) {
+    // RFC 7464: use RS positions for batch boundaries
+    // A discarded unclosed string also caps how far the filter may scan.
+    size_t scan_len = len;
+    if(unclosed_string) {
+      parser.n_structural_indexes--;
+      if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return CAPACITY; }
+      scan_len = parser.structural_indexes[parser.n_structural_indexes];
+    }
+    uint32_t next_batch_start = uint32_t(len);
+    auto new_structural_indexes = find_next_document_index_json_sequence(parser, len, false, next_batch_start, scan_len);
+    if (new_structural_indexes == DOCUMENT_TOO_LARGE) {
+      return CAPACITY;
+    }
+    if (new_structural_indexes == 0) {
+      // An EMPTY batch must still advance next_batch_start, or document_stream
+      // re-parses the same bytes forever. CAPACITY when it cannot.
+      if (next_batch_start == 0) { return CAPACITY; }
+      parser.n_structural_indexes = 0;
+      parser.structural_indexes[0] = next_batch_start;
+      return EMPTY;
+    }
+    parser.n_structural_indexes = new_structural_indexes;
+    parser.structural_indexes[parser.n_structural_indexes] = next_batch_start;
+    // Repeat the RS that starts the next batch, as in json_structural_indexer.h:
+    // an invalid last document may make the On-Demand API skip it as a value.
+    parser.structural_indexes[parser.n_structural_indexes + 1] = next_batch_start;
+  } else if (partial == stage1_mode::json_sequence_final) {
+    // RFC 7464: final batch, last document extends to EOF
+    // As above: a discarded unclosed string caps how far the filter may scan.
+    size_t scan_len = len;
+    if(unclosed_string) {
+      parser.n_structural_indexes--;
+      scan_len = parser.structural_indexes[parser.n_structural_indexes];
+    }
+    uint32_t next_batch_start = uint32_t(len);
+    parser.n_structural_indexes = find_next_document_index_json_sequence(parser, len, true, next_batch_start, scan_len);
+    // The filter compacted structural_indexes in place and restored the EOF
+    // sentinel past the compacted end, so the copy below is either the start
+    // of a truncated document or len, as in streaming_final.
+    parser.structural_indexes[parser.n_structural_indexes + 1] = parser.structural_indexes[parser.n_structural_indexes];
+    parser.structural_indexes[parser.n_structural_indexes] = uint32_t(len);
+    if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return EMPTY; }
+  } else if (partial == stage1_mode::comma_delimited_partial) {
+    // Comma-delimited: filter root-level commas, use comma positions for batch boundaries
+    if(unclosed_string) {
+      parser.n_structural_indexes--;
+      if (simdjson_unlikely(parser.n_structural_indexes == 0)) {
+        return parser.structural_indexes[0] == 0 ? CAPACITY : EMPTY;
+      }
+    }
+    uint32_t next_batch_start = uint32_t(len);
+    auto new_structural_indexes = filter_comma_delimited(parser, len, false, next_batch_start);
+    if (new_structural_indexes == DOCUMENT_TOO_LARGE) {
+      return CAPACITY;
+    }
+    if (new_structural_indexes == 0) {
+      // An EMPTY batch must still advance next_batch_start, or document_stream
+      // re-parses the same bytes forever. CAPACITY when it cannot.
+      if (next_batch_start == 0) { return CAPACITY; }
+      parser.n_structural_indexes = 0;
+      parser.structural_indexes[0] = next_batch_start;
+      return EMPTY;
+    }
+    parser.n_structural_indexes = new_structural_indexes;
+    parser.structural_indexes[parser.n_structural_indexes] = next_batch_start;
+  } else if (partial == stage1_mode::comma_delimited_final) {
+    // Comma-delimited: final batch, last document extends to EOF
+    if(unclosed_string) { parser.n_structural_indexes--; }
+    uint32_t next_batch_start = uint32_t(len);
+    parser.n_structural_indexes = filter_comma_delimited(parser, len, true, next_batch_start);
+    parser.structural_indexes[parser.n_structural_indexes + 1] = parser.structural_indexes[parser.n_structural_indexes];
+    parser.structural_indexes[parser.n_structural_indexes] = uint32_t(len);
+    if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return EMPTY; }
+  } else if(unclosed_string && error == SUCCESS) {
+    // Keep an earlier UTF8_ERROR or UNESCAPED_CHARS: iterate_allow_incomplete_json()
+    // accepts UNCLOSED_STRING.
+    error = UNCLOSED_STRING;
+  }
   return error;
 }
 
@@ -352,6 +449,41 @@ simdjson_warn_unused error_code implementation::minify(const uint8_t *buf, size_
   size_t i = 0, pos = 0;
   uint8_t quote = 0;
   uint8_t nonescape = 1;
+
+  // Bytes 0x80 where the byte of word equals c.
+  const auto bytes_equal = [](uint64_t word, uint8_t c) -> uint64_t {
+    const uint64_t x = word ^ (0x0101010101010101 * c);
+    return ~(((x & 0x7F7F7F7F7F7F7F7F) + 0x7F7F7F7F7F7F7F7F) | x | 0x7F7F7F7F7F7F7F7F);
+  };
+  // A word without quotes or backslashes leaves the string state unchanged:
+  // within a string it is copied, outside it loses its white space.
+  while (i + 8 <= len) {
+    uint64_t word;
+    std::memcpy(&word, buf + i, 8);
+    if (bytes_equal(word, '"') | bytes_equal(word, '\\')) {
+      for (size_t end = i + 8; i < end; i++) {
+        unsigned char c = buf[i];
+        uint8_t *meta = jump_table + 3 * c;
+        quote = quote ^ (meta[0] & nonescape);
+        dst[pos] = c;
+        pos += meta[2] | quote;
+        nonescape = uint8_t(~nonescape) | (meta[1]);
+      }
+      continue;
+    }
+    nonescape = 1;
+    if (quote || !(bytes_equal(word, ' ') | bytes_equal(word, '\n') | bytes_equal(word, '\r') | bytes_equal(word, '\t'))) {
+      std::memcpy(dst + pos, &word, 8);
+      pos += 8;
+      i += 8;
+    } else {
+      for (size_t end = i + 8; i < end; i++) {
+        unsigned char c = buf[i];
+        dst[pos] = c;
+        pos += jump_table[3 * c + 2];
+      }
+    }
+  }
 
   while (i < len) {
     unsigned char c = buf[i];
@@ -447,7 +579,11 @@ simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<true>(*this, _doc);
+  return stage2::tape_builder::parse_next_document(*this, _doc);
+}
+
+internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
+  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY

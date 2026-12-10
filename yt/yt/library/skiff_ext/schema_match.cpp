@@ -1,5 +1,6 @@
 #include "schema_match.h"
 
+#include "parse_avro_schema.h"
 #include "serialize.h"
 
 #include <yt/yt/core/ytree/node.h>
@@ -249,42 +250,77 @@ DEFINE_REFCOUNTED_TYPE(TSkiffSchemaRepresentation)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::shared_ptr<TSkiffSchema> ParseSchema(
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSkiffSchemaPtr ParseSkiffSchema(
     const INodePtr& schemaNode,
     const IMapNodePtr& registry,
-    THashMap<std::string, std::shared_ptr<TSkiffSchema>>* parsedRegistry,
+    THashMap<std::string, TSkiffSchemaPtr>* parsedRegistry,
+    THashSet<std::string>* parseInProgressNames);
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::string StripReferencePrefix(const std::string& reference)
+{
+    if (!reference.starts_with(ReferencePrefix)) {
+        THROW_ERROR_EXCEPTION("Invalid reference %Qv, reference must start with %Qv",
+            reference,
+            ReferencePrefix);
+    }
+
+    return reference.substr(1);
+}
+
+TSkiffSchemaPtr TryGetSkiffSchema(
+    const std::string& name,
+    const IMapNodePtr& registry,
+    THashMap<std::string, TSkiffSchemaPtr>* parsedRegistry,
+    THashSet<std::string>* parseInProgressNames)
+{
+    if (auto it = parsedRegistry->find(name); it != parsedRegistry->end()) {
+        return it->second;
+    }
+
+    auto schemaNode = registry ? registry->FindChild(name) : nullptr;
+    if (!schemaNode) {
+        return nullptr;
+    }
+    if (!parseInProgressNames->insert(name).second) {
+        THROW_ERROR_EXCEPTION("Type %Qv is recursive, recursive types are forbidden",
+            name);
+    }
+
+    auto schema = ParseSkiffSchema(schemaNode, registry, parsedRegistry, parseInProgressNames);
+    parseInProgressNames->erase(name);
+    parsedRegistry->emplace(name, schema);
+    return schema;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSkiffSchemaPtr ParseSkiffSchema(
+    const INodePtr& schemaNode,
+    const IMapNodePtr& registry,
+    THashMap<std::string, TSkiffSchemaPtr>* parsedRegistry,
     THashSet<std::string>* parseInProgressNames)
 {
     auto schemaNodeType = schemaNode->GetType();
     if (schemaNodeType == ENodeType::String) {
-        auto name = schemaNode->AsString()->GetValue();
-        if (!name.starts_with(ReferencePrefix)) {
-            THROW_ERROR_EXCEPTION(
-                "Invalid reference %Qv, reference must start with %Qv",
-                name,
-                ReferencePrefix);
-        }
-        name = name.substr(1);
-        auto it = parsedRegistry->find(name);
-        if (it != parsedRegistry->end()) {
-            return it->second;
-        } else if (parseInProgressNames->contains(name)) {
-            THROW_ERROR_EXCEPTION(
-                "Type %Qv is recursive, recursive types are forbidden",
+        auto name = StripReferencePrefix(schemaNode->AsString()->GetValue());
+        if (!registry) {
+            THROW_ERROR_EXCEPTION("Cannot resolve type reference %Qv, "
+                "because \"skiff_schema_registry\" is not provided",
                 name);
-        } else {
-            auto schemaFromRegistry = registry->FindChild(name);
-            if (!schemaFromRegistry) {
-                THROW_ERROR_EXCEPTION(
-                    "Cannot resolve type reference %Qv",
-                    name);
-            }
-            parseInProgressNames->insert(name);
-            auto result = ParseSchema(schemaFromRegistry, registry, parsedRegistry, parseInProgressNames);
-            parseInProgressNames->erase(name);
-            parsedRegistry->emplace(name, result);
-            return result;
         }
+
+        if (auto schema = TryGetSkiffSchema(name, registry, parsedRegistry, parseInProgressNames)) {
+            return schema;
+        }
+
+        THROW_ERROR_EXCEPTION("Cannot resolve type reference %Qv",
+            name);
     } else if (schemaNodeType == ENodeType::Map) {
         auto schemaMapNode = schemaNode->AsMap();
         auto schemaRepresentation = ConvertTo<TSkiffSchemaRepresentationPtr>(schemaMapNode);
@@ -308,7 +344,11 @@ std::shared_ptr<TSkiffSchema> ParseSchema(
 
                 std::vector<std::shared_ptr<TSkiffSchema>> childSchemaList;
                 for (const auto& childNode : *schemaRepresentation->Children) {
-                    auto childSchema = ParseSchema(childNode, registry, parsedRegistry, parseInProgressNames);
+                    auto childSchema = ParseSkiffSchema(
+                        childNode,
+                        registry,
+                        parsedRegistry,
+                        parseInProgressNames);
                     childSchemaList.push_back(childSchema);
                 }
 
@@ -324,7 +364,12 @@ std::shared_ptr<TSkiffSchema> ParseSchema(
                     case EWireType::RepeatedVariant16:
                         return CreateRepeatedVariant16Schema(childSchemaList)->SetName(schemaRepresentation->Name);
                     case EWireType::RepeatedBlockVar:
-                        return CreateRepeatedBlockVarSchema(childSchemaList)->SetName(schemaRepresentation->Name);
+                        if (childSchemaList.size() != 1) {
+                            THROW_ERROR_EXCEPTION("Wire type %Qlv must have exactly one child",
+                                schemaRepresentation->WireType);
+                        }
+                        return CreateRepeatedBlockVarSchema(childSchemaList.front())
+                            ->SetName(schemaRepresentation->Name);
                     case EWireType::Tuple:
                         return CreateTupleSchema(childSchemaList)->SetName(schemaRepresentation->Name);
                     default:
@@ -341,15 +386,102 @@ std::shared_ptr<TSkiffSchema> ParseSchema(
     }
 }
 
-std::vector<std::shared_ptr<TSkiffSchema>> ParseSkiffSchemas(
-    const NYTree::IMapNodePtr& skiffSchemaRegistry,
-    const NYTree::IListNodePtr& tableSkiffSchemas)
+////////////////////////////////////////////////////////////////////////////////
+
+TSkiffSchemaPtr ParseSchema(
+    const INodePtr& schemaNode,
+    const IMapNodePtr& skiffRegistry,
+    const IMapNodePtr& avroRegistry,
+    THashMap<std::string, TSkiffSchemaPtr>* parsedSkiffRegistry,
+    THashMap<std::string, TSkiffSchemaPtr>* parsedAvroRegistry)
 {
-    THashMap<std::string, std::shared_ptr<TSkiffSchema>> parsedRegistry;
+    THashSet<std::string> parseInProgressNames;
+    auto schemaNodeType = schemaNode->GetType();
+    if (schemaNodeType == ENodeType::String) {
+        auto name = StripReferencePrefix(schemaNode->AsString()->GetValue());
+        if (!skiffRegistry && !avroRegistry) {
+            THROW_ERROR_EXCEPTION("Cannot resolve type reference %Qv, because neither "
+                "\"skiff_schema_registry\" nor \"avro_schema_registry\" was provided",
+                name);
+        }
+
+        if (auto schema = TryGetSkiffSchema(
+            name,
+            skiffRegistry,
+            parsedSkiffRegistry,
+            &parseInProgressNames))
+        {
+            return schema;
+        }
+
+        if (auto it = parsedAvroRegistry->find(name); it != parsedAvroRegistry->end()) {
+            return it->second;
+        }
+
+        if (avroRegistry) {
+            auto avroSchemaFromRegistry = avroRegistry->FindChild(name);
+            if (avroSchemaFromRegistry) {
+                TSkiffSchemaPtr result;
+                try {
+                    result = ParseAvroSchema(avroSchemaFromRegistry);
+                } catch (const std::exception& ex) {
+                    THROW_ERROR_EXCEPTION("Error parsing Avro schema %Qv",
+                        name)
+                        .With(TError(ex));
+                }
+                parsedAvroRegistry->emplace(name, result);
+                return result;
+            }
+        }
+
+        THROW_ERROR_EXCEPTION("Cannot resolve type reference %Qv",
+            name);
+    } else if (schemaNodeType == ENodeType::Map) {
+        auto result = ParseSkiffSchema(
+            schemaNode,
+            skiffRegistry,
+            parsedSkiffRegistry,
+            &parseInProgressNames);
+        return result;
+    } else {
+        THROW_ERROR_EXCEPTION("Invalid schema entry at %v: expected %Qlv or %Qlv, got %Qlv",
+            schemaNode->GetPath(),
+            ENodeType::Map,
+            ENodeType::String,
+            schemaNodeType);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::vector<std::shared_ptr<TSkiffSchema>> ParseSkiffSchemas(
+    const IMapNodePtr& skiffSchemaRegistry,
+    const IMapNodePtr& avroSchemaRegistry,
+    const IListNodePtr& tableSkiffSchemas)
+{
+    if (skiffSchemaRegistry && avroSchemaRegistry) {
+        for (const auto& name : avroSchemaRegistry->GetKeys()) {
+            if (skiffSchemaRegistry->FindChild(name)) {
+                THROW_ERROR_EXCEPTION("Schema %Qv is defined in both schema registries",
+                    name);
+            }
+        }
+    }
+
+    THashMap<std::string, TSkiffSchemaPtr> parsedSkiffRegistry;
+    THashMap<std::string, TSkiffSchemaPtr> parsedAvroRegistry;
     std::vector<std::shared_ptr<TSkiffSchema>> result;
-    for (const auto& node : tableSkiffSchemas->GetChildren()) {
-        THashSet<std::string> parseInProgressNames;
-        auto skiffSchema = ParseSchema(node, skiffSchemaRegistry, &parsedRegistry, &parseInProgressNames);
+    for (const auto& schemaNode : tableSkiffSchemas->GetChildren()) {
+        auto skiffSchema = ParseSchema(
+            schemaNode,
+            skiffSchemaRegistry,
+            avroSchemaRegistry,
+            &parsedSkiffRegistry,
+            &parsedAvroRegistry);
         result.push_back(skiffSchema);
     }
 

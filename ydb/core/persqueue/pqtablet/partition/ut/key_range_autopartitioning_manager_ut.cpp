@@ -3,9 +3,14 @@
 #include <ydb/core/persqueue/pqtablet/partition/key_range_autopartitioning_manager.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/scheme/protos/type_info.pb.h>
+
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
 #include <library/cpp/time_provider/time_provider.h>
+
+#include <util/string/cast.h>
 
 #include <optional>
 
@@ -46,6 +51,21 @@ TPartitionKeyRange MakeRange(std::optional<ui64> from, std::optional<ui64> to) {
     return range;
 }
 
+const NPg::ITypeDesc* GetPgNumericTypeDesc() {
+    return NPg::TypeDescFromPgTypeName("pgnumeric");
+}
+
+TSerializedCellVec MakePgKey(const TString& binary) {
+    const TVector<TCell> cells = {TCell(binary.data(), binary.size())};
+    return TSerializedCellVec(TSerializedCellVec::Serialize(cells));
+}
+
+TSerializedCellVec MakePgNumericKey(ui64 value) {
+    const auto binary = NPg::PgNativeBinaryFromNativeText(ToString(value), GetPgNumericTypeDesc());
+    Y_ENSURE(!binary.Error, *binary.Error);
+    return MakePgKey(binary.Str);
+}
+
 class TKeyRangeAutopartitioningManagerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -83,6 +103,18 @@ protected:
         }
     }
 
+    void SetPgNumericKeySchema() {
+        auto* keyComponent = Config.MutablePartitionKeySchema(0);
+        keyComponent->SetTypeId(NScheme::NTypeIds::Pg);
+        keyComponent->MutableTypeInfo()->SetPgTypeId(NPg::PgTypeIdFromTypeDesc(GetPgNumericTypeDesc()));
+    }
+
+    static void WritePgNumericKeys(IAutopartitioningManager& manager, ui64 from, ui64 to, ui64 bytesPerKey) {
+        for (ui64 key = from; key < to; ++key) {
+            manager.OnWrite("ds1", bytesPerKey, 1, MakePgNumericKey(key).GetBuffer());
+        }
+    }
+
     TIntrusivePtr<TMockTimeProvider> TimeProvider = MakeIntrusive<TMockTimeProvider>();
     TIntrusivePtr<ITimeProvider> PreviousTimeProvider;
     NKikimrPQ::TPQTabletConfig Config;
@@ -90,7 +122,7 @@ protected:
 
 } // anonymous
 
-TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtKeyBalancingWrittenBytes) {
     // given
     auto manager = CreateManager();
     WriteKeys(*manager, 1, 101, 16);
@@ -100,7 +132,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtMedianKey) {
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenAllLoadIsOnOneKey) {
@@ -160,6 +192,80 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitFirstPartitionWhenMed
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
 }
 
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAfterPartitionLowerBoundWhenItCarriesMostLoad) {
+    // given
+    SetPartition(MakeRange(100, 300), 1);
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 576);
+    WriteKeys(*manager, 200, 201, 384);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenHotKeyInsideRangeCarriesOverNinetyPercent) {
+    // given
+    SetPartition(MakeRange(100, 200), 1);
+    auto manager = CreateManager();
+    WriteKeys(*manager, 120, 121, 960);
+    WriteKeys(*manager, 150, 151, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+    EXPECT_EQ(manager->SplitBoundary(), std::nullopt);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtLastKeyWhenItCarriesMostLoad) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 384);
+    WriteKeys(*manager, 200, 201, 576);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAfterHotMiddleKeyWhenThatCutIsMoreBalanced) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 176);
+    WriteKeys(*manager, 200, 201, 512);
+    WriteKeys(*manager, 300, 301, 272);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(300).GetBuffer());
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldSplitAtHotMiddleKeyWhenThatCutIsMoreBalanced) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 272);
+    WriteKeys(*manager, 200, 201, 512);
+    WriteKeys(*manager, 300, 301, 176);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(200).GetBuffer());
+}
+
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldOrderKeysByTypeWhenBytesOrderDiffers) {
     // given
     auto manager = CreateManager();
@@ -187,6 +293,22 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenWrittenKeysAreNot
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreMalformedPgKeyWhenChoosingSplitBoundary) {
+    // given
+    SetPgNumericKeySchema();
+    auto manager = CreateManager();
+    WritePgNumericKeys(*manager, 1, 50, 16);
+    manager->OnWrite("ds1", 1024, 1, MakePgKey("\xff\xff\xff").GetBuffer());
+    WritePgNumericKeys(*manager, 50, 100, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakePgNumericKey(50).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenLoadIsBelowThreshold) {
@@ -227,6 +349,37 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenWrittenKeysLeftWi
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
 }
 
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenKeysAreCountedButNoLongerSampled) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 1, 2, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(900);
+    WriteKeys(*manager, 2, 101, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(9600);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenOldBytesLeaveWindowBeforeScaleCheck) {
+    // given
+    auto manager = CreateManager();
+    WriteKeys(*manager, 100, 101, 960);
+    TimeProvider->Value += TDuration::MilliSeconds(9950);
+    WriteKeys(*manager, 200, 202, 16);
+    TimeProvider->Value += TDuration::MilliSeconds(150);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+    EXPECT_EQ(manager->SplitBoundary(), std::nullopt);
+}
+
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldKeepSplitBoundaryWithinOneSecond) {
     // given
     auto manager = CreateManager();
@@ -240,7 +393,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldKeepSplitBoundaryWithinOneSec
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(51).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneSecond) {
@@ -256,7 +409,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldRefreshSplitBoundaryAfterOneS
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(100).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1001).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldResetSplitBoundaryWhenLoadDrops) {
@@ -292,7 +445,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenLoadRetu
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1050).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(1051).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenSplitIsResumedWithinOneSecond) {
@@ -302,6 +455,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenSplitIsR
     manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
     Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::PAUSED);
     manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    WriteKeys(*manager, 1001, 1061, 16);
     Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
 
     // when
@@ -309,7 +463,7 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldFindSplitBoundaryWhenSplitIsR
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    EXPECT_EQ(manager->SplitBoundary(), MakeKey(50).GetBuffer());
+    EXPECT_EQ(manager->SplitBoundary(), MakeKey(81).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenMedianEqualsPrefixLowerBound) {

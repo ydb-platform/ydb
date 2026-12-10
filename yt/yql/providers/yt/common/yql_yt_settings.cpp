@@ -252,6 +252,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, UseDefaultTentativePoolTrees);
     REGISTER_SETTING(*this, IntermediateAccount).NonEmpty().IgnoreInFullReplay();
     REGISTER_SETTING(*this, IntermediateReplicationFactor).Lower(1).Upper(10);
+    REGISTER_SETTING(*this, _IntermediateOutputRecalculation);
     REGISTER_SETTING(*this, PublishedReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, TemporaryReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, AutoMerge).Enum({"relaxed", "economy", "disabled"})
@@ -558,6 +559,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, EnforceJobUtc);
     REGISTER_SETTING(*this, _EnforceRegexpProbabilityFail);
     REGISTER_SETTING(*this, UseRPCReaderInDQ);
+    REGISTER_SETTING(*this, UseRPCWriterInDQ);
     REGISTER_SETTING(*this, PassOptLLVMToDqCodecs);
     REGISTER_SETTING(*this, DQRPCReaderInflight).Lower(1);
     REGISTER_SETTING(*this, DQRPCReaderTimeout);

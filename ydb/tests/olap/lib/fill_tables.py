@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
+import ydb
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
 from .remote_execution import (
@@ -270,6 +271,34 @@ class TableFiller:
         except (OSError, subprocess.TimeoutExpired):
             LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost', exc_info=True)
 
+    @staticmethod
+    def _execute_local_cli(command, *, stage, path, **kwargs):
+        try:
+            return execute_command('localhost', command, **kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            reason = (
+                f'timed out after {error.timeout} seconds'
+                if isinstance(error, subprocess.TimeoutExpired)
+                else f'exit code {error.returncode}'
+            )
+            LOGGER.error('%s failed for %s: %s', stage, path, reason)
+            for name in ('stdout', 'stderr'):
+                output = getattr(error, name, None)
+                if isinstance(output, bytes):
+                    output = output.decode(errors='replace')
+                if output:
+                    LOGGER.error('CLI %s:\n%s', name, output)
+            raise
+
+    def _read_cli_json(self, command, *, stage, path, timeout):
+        result = self._execute_local_cli(command, stage=stage, path=path, timeout=timeout)
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            LOGGER.error('%s returned invalid JSON for %s\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                         stage, path, result.stdout, result.stderr)
+            raise
+
     def init(self, dataset: Dataset):
         self._validate_dataset(dataset, initialize=True)
         if not dataset.store:
@@ -290,7 +319,7 @@ class TableFiller:
                     command += ['--float-mode', dataset.float_mode]
         if dataset.clear:
             command.append('--clear')
-        execute_command('localhost', command)
+        self._execute_local_cli(command, stage='Initialize dataset', path=dataset.path)
 
     @staticmethod
     def _stage_query_suite(suite_path, data_path, directory, host, remote):
@@ -433,12 +462,17 @@ class TableFiller:
                     with LongRemoteExecution(host, *command, env=token_env or None) as execution:
                         return_code = execution.wait()
                         if return_code != 0:
-                            LOGGER.warning('Import command failed on %s (exit %s): %s', host, return_code, execution.stderr)
+                            LOGGER.warning('Import of %s part %s failed on %s (exit %s)\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                                           dataset.path, part, host, return_code, execution.stdout, execution.stderr)
                 except RemoteProcessStatusError:
                     self._workers_with_unknown_import_status.add(worker.directory)
                     raise
             else:
-                return_code = execute_command('localhost', command, raise_on_error=False).exit_code
+                result = execute_command('localhost', command, raise_on_error=False)
+                return_code = result.exit_code
+                if return_code != 0:
+                    LOGGER.warning('Import of %s part %s failed on %s (exit %s)\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                                   dataset.path, part, host, return_code, result.stdout, result.stderr)
             if return_code == 0:
                 if resource:
                     self._cleanup(host, directory)
@@ -485,10 +519,10 @@ class TableFiller:
         deadline = monotonic() + timeout
         cli = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database, *self.auth]
         path = str(self._dataset_path(dataset.path))
-        entries = json.loads(execute_command(
-            'localhost', cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
-            timeout=min(60, compaction_time_left(deadline)),
-        ).stdout)
+        entries = self._read_cli_json(
+            cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
+            stage='List tables for compaction', path=path, timeout=min(60, compaction_time_left(deadline)),
+        )
         selected = dataset.selected_tables or imported_tables or BENCHMARK_TABLES.get(dataset.workload)
         if isinstance(entries, dict):
             tables = [(path, entries['type'])] if not selected or PurePosixPath(path).name in selected else []
@@ -499,40 +533,48 @@ class TableFiller:
             ]
         row_tables = [table for table, kind in tables if kind == 'table']
         column_tables = [table for table, kind in tables if kind == 'column-table']
-        if row_tables:
-            LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
-            if datashard_compaction == 'legacy':
-                if not YdbCluster.ydb_mon_port:
-                    raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
-            elif self.auth or (token_env := _cli_token_env()):
+        if not (row_tables or column_tables):
+            return
+
+        with ExitStack() as stack:
+            token_env = _cli_token_env()
+            if self.auth or token_env:
                 option, credentials_path = self.auth or ('', '')
                 oauth = Path(credentials_path).read_text().strip() if option == '--token-file' else None
                 if not self.auth:
                     oauth = next(iter(token_env.values()))
                 iam_file = credentials_path if option == '--sa-key-file' else None
                 driver = YdbCluster._create_ydb_driver(YdbCluster.ydb_endpoint, self.database, oauth=oauth, iam_file=iam_file)
-                try:
-                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
-                finally:
-                    driver.stop()
+                stack.callback(driver.stop)
             else:
                 driver = YdbCluster.get_ydb_driver()
-                force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
+            if row_tables:
+                LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
+                if datashard_compaction == 'legacy':
+                    if not YdbCluster.ydb_mon_port:
+                        raise ValueError('Legacy DataShard compaction requires a monitoring port')
+                    force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
+                else:
+                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-        if not column_tables:
-            return
+            if column_tables:
+                def execute_query(query, remaining):
+                    return self._read_cli_json(
+                        cli + ['sql', '--format', 'json-unicode-array', '-s', query],
+                        stage='Read compaction statistics', path=path, timeout=min(60, remaining),
+                    )
 
-        def execute_query(query, remaining):
-            result = execute_command(
-                'localhost', cli + ['sql', '--format', 'json-unicode-array', '-s', query],
-                timeout=min(60, remaining),
-            )
-            return json.loads(result.stdout)
+                LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
+                wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
 
-        LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
-        wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
-        LOGGER.info('Compaction complete for %s', path)
+            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
+            statements = []
+            for table in row_tables + column_tables:
+                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+                statements.append(f'ANALYZE `{quoted_table}`;')
+            settings = ydb.BaseRequestSettings().with_timeout(timeout)
+            with ydb.QuerySessionPool(driver) as pool:
+                pool.execute_with_retries('\n'.join(statements), settings=settings)
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -728,7 +770,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Seconds to wait for table compaction. Use 0 to skip compaction (default: 3600)')
+                        help='Timeout in seconds for compaction and for each dataset ANALYZE request. Use 0 to skip both (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()

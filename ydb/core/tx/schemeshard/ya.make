@@ -312,6 +312,7 @@ SRCS(
     schemeshard_import_kesus_restorer.cpp
     schemeshard_import_scheme_query_executor.cpp
     schemeshard_info_types.cpp
+    schemeshard_tiers.cpp
     schemeshard_info_types.h
     schemeshard_path.cpp
     schemeshard_path.h
@@ -390,6 +391,8 @@ PEERDIR(
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
     ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/query_data
     ydb/core/metering
     ydb/core/persqueue/events
     ydb/core/persqueue/public
@@ -415,6 +418,7 @@ PEERDIR(
     ydb/core/tx/schemeshard/generated
     ydb/core/tx/schemeshard/index
     ydb/core/tx/schemeshard/olap
+    ydb/core/tx/schemeshard/sql_backup
     ydb/core/tx/scheme_board
     ydb/core/tx/tx_allocator_client
     ydb/core/util
@@ -427,10 +431,11 @@ PEERDIR(
     ydb/library/login/protos
     ydb/library/protobuf_printer
     ydb/public/lib/ydb_cli/dump/files
-    ydb/public/lib/ydb_cli/dump/util
     ydb/public/lib/ydb_cli/dump/util/compatibility
+    ydb/public/sdk/cpp/src/client/topic
     yql/essentials/minikql
     yql/essentials/providers/common/proto
+    yql/essentials/public/issue
     yql/essentials/public/udf
     ydb/services/bg_tasks
     ydb/core/tx/columnshard/bg_tasks/manager
@@ -450,3 +455,7 @@ ELSE()
 ENDIF()
 
 END()
+
+RECURSE(
+    sql_backup
+)

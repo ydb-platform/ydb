@@ -44,6 +44,65 @@ Ydb::Table::ColumnMeta NullDefaultColumn(const TString& typeText, bool notNull, 
 }
 
 Y_UNIT_TEST_SUITE(ConvertTableDescription) {
+    Y_UNIT_TEST_TWIN(DescribeTableProjectsCoolingPolicy, WithDelete) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* column = schema.AddColumns();
+        column->SetId(1);
+        column->SetName("created");
+        column->SetType("Timestamp");
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_AUTO);
+        auto* move = ttl->AddTiers();
+        move->SetApplyAfterSeconds(3600);
+        move->MutableMoveToTier()->SetTierName("archive");
+        if constexpr (WithDelete) {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(86400);
+            deletion->MutableDelete();
+        }
+        const auto original = schema.SerializeAsString();
+
+        Ydb::Table::DescribeTableResult described;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(described, splitKeyType, schema);
+        UNIT_ASSERT_VALUES_EQUAL(described.columns_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(described.has_ttl_settings(), WithDelete);
+        if constexpr (WithDelete) {
+            UNIT_ASSERT(described.ttl_settings().has_date_type_column());
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().column_name(), "created");
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(schema.SerializeAsString(), original);
+
+        // The same projection must not silently drop cooling settings from a dump.
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT_EXCEPTION(FillColumnDescription(exported, splitKeyType, schema), yexception);
+    }
+
+    Y_UNIT_TEST_TWIN(DescribeTablePreservesDeleteTtl, Legacy) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        if constexpr (Legacy) {
+            ttl->SetExpireAfterSeconds(7200);
+        } else {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(7200);
+            deletion->MutableDelete();
+        }
+        Ydb::Table::DescribeTableResult result;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(result, splitKeyType, schema);
+        UNIT_ASSERT(result.has_ttl_settings());
+        const auto& settings = result.ttl_settings().value_since_unix_epoch();
+        UNIT_ASSERT_VALUES_EQUAL(settings.column_name(), "created");
+        UNIT_ASSERT_VALUES_EQUAL(settings.expire_after_seconds(), 7200);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(settings.column_unit()),
+            static_cast<int>(Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_SECONDS));
+    }
+
     Y_UNIT_TEST(GeneratedExpressionWireCompatibility) {
         // Serialized by the old schema: ExprText=1, dependencies=2, Stored=3.
         const TString wire("\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01", 12);
@@ -54,6 +113,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_VALUES_EQUAL(scheme.GetDependencyColumnNames(0), "a");
         UNIT_ASSERT(scheme.GetStored());
         UNIT_ASSERT(!scheme.GetWritable());
+        UNIT_ASSERT(!scheme.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprTextVersion(), 1u);
 
         NKikimrKqp::TDefaultExpression metadata;
         UNIT_ASSERT(metadata.ParseFromString(wire));
@@ -62,6 +123,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_VALUES_EQUAL(metadata.GetDependencies(0), "a");
         UNIT_ASSERT(metadata.GetStored());
         UNIT_ASSERT(!metadata.GetWritable());
+        UNIT_ASSERT(!metadata.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprTextVersion(), 1u);
     }
 
     Y_UNIT_TEST_TWIN(DescribeTableBuildingColumns, Finalized) {
@@ -251,6 +314,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetExprText("a + 1");
+            expression.SetExprTextVersion(2);
             expression.AddDependencies("a");
             expression.SetStored(stored);
 
@@ -261,6 +325,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_C(result.HasDefaultFromExpression(), result.DebugString());
             const auto& generated = result.GetDefaultFromExpression();
             UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "a + 1");
+            UNIT_ASSERT(generated.HasExprTextVersion());
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 2u);
             UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "a");
             UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
@@ -712,17 +778,22 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
-    Y_UNIT_TEST(ExpressionMetadataKeepsExistingWireEncoding) {
+    Y_UNIT_TEST_TWIN(ExpressionMetadataKeepsExistingWireEncoding, ExplicitVersion) {
         // DefaultKind=EXPRESSION and the original field 17 expression payload.
         const TString legacy = "\x48\x04\x8a\x01\x0c\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01";
         NKikimrKqp::TKqpColumnMetadataProto message;
         UNIT_ASSERT(message.ParseFromString(legacy));
+        if (ExplicitVersion) {
+            message.MutableDefaultFromExpression()->SetExprTextVersion(2);
+        }
         const NYql::TKikimrColumnMetadata metadata(&message);
         UNIT_ASSERT(metadata.IsDefaultFromExpression());
         NKikimrKqp::TKqpColumnMetadataProto restored;
         metadata.ToMessage(&restored);
         const auto& expression = restored.GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "a + 1");
+        UNIT_ASSERT(expression.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprTextVersion(), ExplicitVersion ? 2u : 1u);
         UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencies(0), "a");
         UNIT_ASSERT(expression.GetStored());
     }

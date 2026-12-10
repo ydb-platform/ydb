@@ -509,11 +509,13 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             "key = 5, value = 555\n");
     }
 
-    Y_UNIT_TEST_TWIN(SplitMergeChanges, WithReboots) {
+    Y_UNIT_TEST_QUAD(SplitMergeChanges, WithReboots, IncrementalRestore) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
+        serverSettings.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(true);
+        serverSettings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -524,10 +526,34 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
         InitRoot(server, sender);
 
-        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
-            .Replicated(true)
-            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
-        );
+        if (IncrementalRestore) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            auto& modify = *request->Record.MutableTransaction()->MutableModifyScheme();
+            modify.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateTable);
+            modify.SetWorkingDir("/Root");
+            modify.SetInternal(true);
+            auto& desc = *modify.MutableCreateTable();
+            desc.SetName("table-1");
+            for (const TString name : {"key", "value"}) {
+                auto* column = desc.AddColumns();
+                column->SetName(name);
+                column->SetType("Uint32");
+            }
+            desc.AddKeyColumnNames("key");
+            auto* config = desc.MutableIncrementalBackupConfig();
+            config->SetMode(NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
+            config->SetConsistency(NKikimrSchemeOp::TTableIncrementalBackupConfig::CONSISTENCY_STRONG);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
+                TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+            WaitTxNotification(server, sender, result->Get()->Record.GetTxId());
+        } else {
+            CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+                .Replicated(true)
+                .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            );
+        }
         CreateShardedTable(server, sender, "/Root", "table-2", TShardedTableOptions()
             .Replicated(true)
             .ReplicationConsistencyLevel(EConsistencyLevel::Global)
@@ -545,6 +571,17 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
         // Split would fail otherwise :(
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+
+        auto snapshotObserver = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshot>([&](auto& ev) {
+            auto& snapshot = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.LocksSize(), 0);
+            const auto& schema = snapshot.GetUserTableScheme();
+            if (IncrementalRestore) {
+                UNIT_ASSERT(schema.HasIncrementalBackupConfig());
+            } else {
+                UNIT_ASSERT(schema.HasReplicationConfig());
+            }
+        });
 
         auto senderSplit = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, senderSplit, "/Root/table-1", shards1.at(0), 5);
@@ -638,6 +675,90 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
                 "key = 7, value = 95\n"
                 "key = 10, value = 94\n");
         }
+    }
+
+    void CheckReplicationWritesSurviveColumnAlter(bool dropColumn, bool targetFlushed) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        const auto options = TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global);
+        CreateShardedTable(server, sender, "/Root", "table-1", options);
+        CreateShardedTable(server, sender, "/Root", "table-2", options);
+        const auto shards1 = GetTableShards(server, sender, "/Root/table-1");
+        const auto shards2 = GetTableShards(server, sender, "/Root/table-2");
+
+        ApplyChanges(server, shards1.at(0), ResolveTableId(server, sender, "/Root/table-1"), "my-source", {
+            TChange{ .Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11 },
+        });
+        ApplyChanges(server, shards2.at(0), ResolveTableId(server, sender, "/Root/table-2"), "my-source", {
+            TChange{ .Offset = 0, .WriteTxId = 123, .Key = 2, .Value = 22 },
+        });
+        if (targetFlushed) {
+            CommitWrites(server, {"/Root/table-1"}, 123);
+        }
+
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& desc = *tx.MutableAlterTable();
+        desc.SetName("table-1");
+        if (dropColumn) {
+            desc.AddDropColumns()->SetName("value");
+        } else {
+            auto& column = *desc.AddColumns();
+            column.SetName("extra");
+            column.SetType("Uint32");
+        }
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, altered->Get()->Record.GetTxId());
+        RebootTablet(runtime, shards1.at(0), sender);
+
+        if (!dropColumn && !targetFlushed) {
+            const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+            ApplyChanges(server, shards1.at(0), tableId, "my-source", {
+                TChange{ .Offset = 1, .WriteTxId = 123, .Key = 3, .Value = 33 },
+            });
+            auto request = MakeApplyRequest(tableId, 0, 3, ui32(44));
+            request->Record.MutableChanges(0)->SetWriteTxId(123);
+            runtime.SendToPipe(shards1.at(0), sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto applied = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(applied->Get()->Record.GetStatus()),
+                static_cast<ui32>(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK));
+        }
+        const TString firstRow = dropColumn
+            ? "key = 1\n" : "key = 1, value = 11, extra = (empty maybe)\n";
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), targetFlushed ? firstRow : TString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");
+
+        CommitWrites(server, { "/Root/table-1", "/Root/table-2" }, 123);
+
+        const TString expected = dropColumn || targetFlushed ? firstRow
+            : "key = 1, value = 11, extra = 44\n"
+              "key = 3, value = 33, extra = (empty maybe)\n";
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), expected);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "key = 2, value = 22\n");
+    }
+
+    Y_UNIT_TEST_TWIN(UncommittedChangesSurviveColumnAlter, DropColumn) {
+        CheckReplicationWritesSurviveColumnAlter(DropColumn, false);
+    }
+
+    Y_UNIT_TEST(ShouldCommitAcrossPreviouslyFlushedTargetAfterColumnAlter) {
+        CheckReplicationWritesSurviveColumnAlter(false, true);
     }
 
     Y_UNIT_TEST(ReplicatedTable) {

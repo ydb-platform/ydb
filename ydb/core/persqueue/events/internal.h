@@ -253,6 +253,8 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -660,8 +662,10 @@ struct TEvPQ {
         void Check() const
         {
             //error or empty response(all from cache) or not empty response at all
-            AFL_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()))
-                ("Cookie", Cookie)("Error code", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode))("blobs count", Blobs.size());
+            YDB_LOG_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()),
+                {"cookie", Cookie},
+                {"errorCode", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode)},
+                {"blobsCount", Blobs.size()});
         }
 
     private:
@@ -723,7 +727,6 @@ struct TEvPQ {
 
         NPersQueue::TTopicConverterPtr TopicConverter;
         NKikimrPQ::TPQTabletConfig Config;
-        TVector<TString> ConsumersToResendOffsets;
     };
 
     struct TEvPartitionConfigChanged : public TEventLocal<TEvPartitionConfigChanged, EvPartitionConfigChanged> {
@@ -1383,6 +1386,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {
@@ -2034,6 +2044,7 @@ struct TEvWriteSessionsQuoter {
         EvQuotaAcquired,
         EvRemove,
         EvQuotaDeclined,
+        EvCancel,
         EvEnd,
     };
 
@@ -2080,6 +2091,10 @@ struct TEvWriteSessionsQuoter {
 
     struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
         TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
     };
 
     struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {

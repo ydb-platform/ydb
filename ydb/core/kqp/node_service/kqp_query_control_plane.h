@@ -17,6 +17,25 @@ NActors::IActor* CreateKqpQueryManager(TIntrusivePtr<TKqpCounters>& counters, st
     std::shared_ptr<NRm::IKqpResourceManager>& resourceManager, std::shared_ptr<NComputeActor::IKqpNodeComputeActorFactory>& caFactory,
     bool enableSmallComputeMemoryAllocations, bool enableChannelMemoryTracking);
 
+class TQueryMemoryAccounting;
+struct TQueryMemoryTaskSlot;
+
+struct TQueryMemoryTotals {
+    ui64 ReservedMemory;
+    ui64 ExtraMemory;
+};
+
+struct TQueryMemoryDetails {
+    struct TTask {
+        ui64 TaskId;
+        TQueryMemoryTotals Memory;
+    };
+
+    TVector<TTask> Tasks;
+    ui64 ChannelReservedMemory;
+    TQueryMemoryTotals Total;
+};
+
 // Per query (per tx on a node), IS THREAD SAFE: the mediator between the query's tx and the node resources. Implemented
 // in the cpp twice, see CreateQueryQuotaManager(): by TQueryQuotaManager, which takes everything from the resource
 // manager, and by TSchedulerQueryQuotaManager, which takes the execution units from the resource manager and the memory
@@ -28,6 +47,17 @@ NActors::IActor* CreateKqpQueryManager(TIntrusivePtr<TKqpCounters>& counters, st
 // and at most post events.
 class IQueryQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 public:
+    explicit IQueryQuotaManager(bool enableTaskAwareMemoryAvailability);
+
+    using NYql::NDq::IMemoryQuotaManager::GetMemoryAvailability;
+    // Cap query availability at the estimate obtained if every local task reserved as much as the caller.
+    i64 GetMemoryAvailability(const TQueryMemoryTaskSlot& caller) const;
+
+    // Independent atomic counters. Concurrent reads can observe values from different updates.
+    TQueryMemoryTotals GetMemoryTotals() const;
+    TQueryMemoryDetails GetMemoryDetails() const;
+    const std::shared_ptr<TQueryMemoryAccounting> MemoryAccounting;
+
     // The execution units and the external memory (M) of the tasks of a start request. The task and channel quota
     // managers use their part of the external memory as their initial limit. The elastic memory (E) is what the tasks
     // are expected to grow by - it's only the demand. What FreeTasks() does not return is returned when the query quota
@@ -37,26 +67,29 @@ public:
     // a task whose compute actor terminated
     virtual void FreeTasks(ui64 executionUnits, ui64 externalMemory, ui64 elasticMemory = 0) = 0;
     virtual const TIntrusivePtr<NRm::TTxState>& GetTx() const = 0;
+
+private:
+    const bool EnableTaskAwareMemoryAvailability;
 };
 
 using TQueryQuotaManagerPtr = std::shared_ptr<IQueryQuotaManager>;
 
 // The memory is taken from the resource manager, see FeatureFlags.EnableComputeSchedulerMemory
-TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx);
+TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, bool enableTaskAwareMemoryAvailability = true);
 
 // The memory is taken from the compute scheduler. Without the memory (no compute scheduler) the memory is only
 // accounted in the statistics, but not limited.
 // TODO: taskMemory is a stub - the footprint of a compute actor outside of its MKQL quota isn't measured, so a fixed
 //       amount of memory is charged for every execution unit instead.
 TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
-    ui64 taskMemory);
+    ui64 taskMemory, bool enableTaskAwareMemoryAvailability = true);
 
 // initialMemoryLimit is the part of the external memory of the query quota manager the task starts with
-NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,
+NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(TQueryQuotaManagerPtr queryQuotaManager, ui64 taskId,
     ui64 initialMemoryLimit, ui64 allocationStep = 1_MB);
 
 // initialMemoryLimit is the part of the external memory of the query quota manager the channels start with
-NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,
+NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(TQueryQuotaManagerPtr queryQuotaManager,
     ui64 initialMemoryLimit, ui64 allocationStep = 1_MB);
 
 

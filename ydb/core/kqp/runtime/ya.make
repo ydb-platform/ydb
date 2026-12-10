@@ -33,7 +33,9 @@ SRCS(
     kqp_vector_search_actor.cpp
     kqp_write_actor.cpp
     kqp_write_actor_settings.cpp
+    kqp_write_stats.cpp
     kqp_write_table.cpp
+    kqp_write_tasks_planner.cpp
 )
 
 PEERDIR(

@@ -1,5 +1,10 @@
 LIBRARY()
 
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+IF (OS_LINUX)
+    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
+ENDIF()
+
 SRCS(
     actor_helpers.cpp
     actor_helpers.h

@@ -107,7 +107,7 @@ class TChangeSender {
     };
 
     struct TBroadcast {
-        const TIncompleteRecord Record;
+        IChangeRecord::TPtr Record;
         THashSet<ui64> Partitions;
         THashSet<ui64> PendingPartitions;
         THashSet<ui64> CompletedPartitions;
@@ -119,12 +119,13 @@ class TChangeSender {
     void CreateMissingSenders(const TVector<ui64>& partitionIds);
     void RecreateSenders(const TVector<ui64>& partitionIds);
 
-    bool RequestRecords();
+    static ui64 GetRecordMemUsage(ui64 bodySize);
+    void RequestRecords();
     void SendRecords();
     void SendPreparedRecords(ui64 partitionId);
     void ReEnqueueRecords(const TSender& sender);
 
-    TBroadcast& EnsureBroadcast(IChangeRecord::TPtr record);
+    TBroadcast& EnsureBroadcast(const IChangeRecord::TPtr& record);
     bool AddBroadcastPartition(ui64 order, ui64 partitionId);
     bool RemoveBroadcastPartition(ui64 order, ui64 partitionId);
     bool CompleteBroadcastPartition(ui64 order, ui64 partitionId);

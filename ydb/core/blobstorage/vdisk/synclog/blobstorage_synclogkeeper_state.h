@@ -55,6 +55,10 @@ namespace NKikimr {
                 return SyncLogPtr->GetSnapshot();
             }
 
+            ui64 GetLastLsn() const {
+                return SyncLogPtr->GetLastLsn();
+            }
+
             void FillInSyncLogEssence(TLogEssence *e) const {
                 SyncLogPtr->FillInLogEssence(e);
             }
@@ -96,7 +100,7 @@ namespace NKikimr {
 
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
 
-            void NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn);
+            void NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn, bool speculative = false);
             bool ReserveFullSync(ui32 orderNumber, ui64 lsn);
             void UpdateNeighbourSyncedLsn(ui32 orderNumber, ui64 syncedLsn);
 
@@ -183,6 +187,7 @@ namespace NKikimr {
 
         private:
             void TrimLog(ui64 lsn);
+            void ExtendPeerResumeRange(ui32 orderNumber, ui64 first, ui64 last);
             void ForgetTrimmedDoNotKeepLsns(ui64 firstLsn);
             void TrimBeforeSwap(ui64 confirmedLsn);
             // Fix Disk overflow, i.e. remove some chunks from SyncLog

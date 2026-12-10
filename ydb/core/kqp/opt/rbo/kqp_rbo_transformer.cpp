@@ -2,6 +2,7 @@
 #include "kqp_operator.h"
 #include "kqp_plan_conversion_utils.h"
 #include "kqp_rbo_rules.h"
+#include "kqp_rbo_snapshot.h"
 #include "traces/kqp_rbo_trace_output.h"
 
 #include <ydb/core/kqp/host/kqp_transform.h>
@@ -9,6 +10,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/string.h>
+#include <util/generic/scope.h>
 #include <util/system/env.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -213,11 +215,33 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
         Y_ENSURE(false, "Forced fallback to legacy optimizer");
     }
 
+    if (KqpCtx.IsDataQuery() && !KqpCtx.Config->GetAllowOlapDataQuery()) {
+        // The legacy data executor rejects column tables in DataQuery unless explicitly enabled.
+        // Check before NewRBO physical planning to return the same PRECONDITION_FAILED
+        // instead of a plan construction error, including for reads inside writes.
+        const auto columnTable = FindNode(input, [this](const TExprNode::TPtr& node) {
+            if (auto table = TMaybeNode<TKqpTable>(node)) {
+                const auto& desc = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, table.Cast().Path());
+                return desc.Metadata->Kind == EKikimrTableKind::Olap;
+            }
+            return false;
+        });
+        if (columnTable) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(columnTable->Pos()), TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                "Data manipulation queries with column-oriented tables are supported only by API QueryService."));
+            return TStatus::Error;
+        }
+    }
+
+    output = input;
+    if (RboTransformer.TryRestoreSnapshot(ctx)) {
+        return TStatus::Ok;
+    }
+
     // RewriteSelect clones lambdas, and each root is later imported by a fresh
     // PlanConverter. Check sharing while original expression identity survives.
     CheckSharedNonRepeatableInputs(input);
-    
-    output = input;
+
     TOptimizeExprSettings settings(&TypeCtx);
     const bool needTraceAst = IsRboTraceLogEnabled();
     if (needTraceAst) {
@@ -273,6 +297,10 @@ void TKqpRewriteSelectTransformer::Rewind() {
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
     output = input;
+    if (RestoredFromSnapshot) {
+        return RequestStatisticsAndContinue(input, output, ctx);
+    }
+
     std::optional<TCompileTraceScope> traceScope(std::in_place, KqpCtx.GetCompileTrace(), TCompileTraceLevels::Step,
         "Convert to new RBO operators");
     Roots.clear();
@@ -358,6 +386,11 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
     traceScope->SetSuccess(true);
     traceScope.reset();
 
+    return RequestStatisticsAndContinue(input, output, ctx);
+}
+
+IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(TExprNode::TPtr input, TExprNode::TPtr& output,
+                                                                               TExprContext& ctx) {
     if (IsSuitableToRequestStatistics()) {
         // Async request for statistics.
         auto status = RequestColumnStatistics(ctx);
@@ -368,6 +401,138 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
 
     // Continue optimizations without statistics.
     return ContinueOptimizations(input, output, ctx);
+}
+
+bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
+    if (SnapshotChecked) {
+        return RestoredFromSnapshot;
+    }
+    SnapshotChecked = true;
+    if (!KqpCtx.PreCboSnapshot) {
+        return false;
+    }
+
+    NKikimrKqpRbo::TPreCboSnapshot snapshot;
+    if (!snapshot.ParseFromString(*KqpCtx.PreCboSnapshot)) {
+        YQL_CLOG(NOTICE, CoreDq) << "Ignoring a malformed pre-CBO snapshot";
+        return false;
+    }
+    // The early stages rewrite reads and predicates, so the restored plan cannot list them again.
+    if (IsSuitableToRequestStatistics() && !snapshot.HasColumnStatistics()) {
+        YQL_CLOG(DEBUG, CoreDq) << "Pre-CBO snapshot has no column statistics request";
+        return false;
+    }
+
+    TVector<TIntrusivePtr<TOpRoot>> roots;
+    TVector<NYql::EBlockEngineMode> blockEngineModes;
+    try {
+        if (IsSuitableToRequestStatistics()) {
+            // Statistics are collected before the early rewrites, so their tables
+            // need not appear in the saved roots. Resolve them as request dispatch does.
+            const auto hasTable = [&](const auto& entry) {
+                const auto& table = Tables.GetTable(Cluster, entry.GetTable());
+                return table.Metadata && table.DoesExist();
+            };
+            const auto& request = snapshot.GetColumnStatistics();
+            if (!AllOf(request.GetCountMinSketch(), hasTable) || !AllOf(request.GetEqWidthHistogram(), hasTable) ||
+                !AllOf(request.GetEqHeightHistogram(), hasTable) || !AllOf(request.GetSimpleColumn(), hasTable)) {
+                YQL_CLOG(DEBUG, CoreDq) << "Ignoring a pre-CBO snapshot with stale statistics table metadata";
+                return false;
+            }
+        }
+        // Restore is speculative. Keep diagnostics from a discarded graph out of the host scopes.
+        ctx.IssueManager.Mute(/*onlyWarnings=*/false);
+        Y_DEFER { ctx.IssueManager.Unmute(); };
+        TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
+        for (const auto& root : snapshot.GetRoots()) {
+            auto restored = TryRestorePlanRoot(root, rboCtx);
+            if (!restored) {
+                YQL_CLOG(DEBUG, CoreDq) << "Ignoring a pre-CBO snapshot with stale table metadata";
+                return false;
+            }
+            roots.push_back(std::move(restored));
+            Y_ENSURE(root.GetBlockEngineMode() <= static_cast<ui32>(NYql::EBlockEngineMode::Force), "Invalid block engine mode");
+            blockEngineModes.push_back(static_cast<NYql::EBlockEngineMode>(root.GetBlockEngineMode()));
+        }
+        Y_ENSURE(!roots.empty(), "Pre-CBO snapshot without plans");
+    } catch (const std::exception& e) {
+        YQL_CLOG(NOTICE, CoreDq) << "Cannot restore a pre-CBO snapshot: " << e.what();
+        return false;
+    }
+
+    if (roots.size() > 1) {
+        Y_ENSURE(!KqpCtx.Config->GetEnableFallbackOnMultipleStatements(),
+            "Fallback due to multiple statements flag");
+    }
+    Roots = std::move(roots);
+    RestoredBlockEngineModes = std::move(blockEngineModes);
+    ReadColumnStatisticsRequest(snapshot.GetColumnStatistics());
+    RestoredFromSnapshot = true;
+    YQL_CLOG(DEBUG, CoreDq) << "Restored a pre-CBO snapshot of " << Roots.size() << " plans";
+    return true;
+}
+
+void TKqpNewRBOTransformer::WriteColumnStatisticsRequest(NKikimrKqpRbo::TColumnStatisticsRequest& proto) const {
+    // Sorted, so that equal requests serialize equally.
+    auto writeColumns = [](const THashMap<TString, THashSet<TString>>& columnsByTable, auto* out) {
+        TVector<TString> tables;
+        for (const auto& [table, columns] : columnsByTable) {
+            tables.push_back(table);
+        }
+        std::sort(tables.begin(), tables.end());
+        for (const auto& table : tables) {
+            auto& tableProto = *out->Add();
+            tableProto.SetTable(table);
+            TVector<TString> columns(columnsByTable.at(table).begin(), columnsByTable.at(table).end());
+            std::sort(columns.begin(), columns.end());
+            for (const auto& column : columns) {
+                tableProto.AddColumns(column);
+            }
+        }
+    };
+    writeColumns(CMColumnsByTableName, proto.MutableCountMinSketch());
+    writeColumns(HistColumnsByTableName, proto.MutableEqWidthHistogram());
+    writeColumns(SimpleColumnsByTableName, proto.MutableSimpleColumn());
+
+    TVector<TString> tables;
+    for (const auto& [table, tuples] : EqHeightHistTuplesByTableName) {
+        tables.push_back(table);
+    }
+    std::sort(tables.begin(), tables.end());
+    for (const auto& table : tables) {
+        auto& tableProto = *proto.AddEqHeightHistogram();
+        tableProto.SetTable(table);
+        const auto& tuples = EqHeightHistTuplesByTableName.at(table);
+        TVector<TString> keys;
+        for (const auto& [key, tuple] : tuples) {
+            keys.push_back(key);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (const auto& key : keys) {
+            auto& tupleProto = *tableProto.AddTuples();
+            for (const auto& column : tuples.at(key)) {
+                tupleProto.AddValues(column);
+            }
+        }
+    }
+}
+
+void TKqpNewRBOTransformer::ReadColumnStatisticsRequest(const NKikimrKqpRbo::TColumnStatisticsRequest& proto) {
+    for (const auto& table : proto.GetCountMinSketch()) {
+        CMColumnsByTableName[table.GetTable()].insert(table.GetColumns().begin(), table.GetColumns().end());
+    }
+    for (const auto& table : proto.GetEqWidthHistogram()) {
+        HistColumnsByTableName[table.GetTable()].insert(table.GetColumns().begin(), table.GetColumns().end());
+    }
+    for (const auto& table : proto.GetSimpleColumn()) {
+        SimpleColumnsByTableName[table.GetTable()].insert(table.GetColumns().begin(), table.GetColumns().end());
+    }
+    for (const auto& table : proto.GetEqHeightHistogram()) {
+        for (const auto& tupleProto : table.GetTuples()) {
+            TVector<TString> tuple(tupleProto.GetValues().begin(), tupleProto.GetValues().end());
+            EqHeightHistTuplesByTableName[table.GetTable()].emplace(NYql::MakeMultiColumnKey(tuple), tuple);
+        }
+    }
 }
 
 NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNode& input) {
@@ -398,9 +563,10 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TC
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage) {
     auto lambda = TCoLambda(expr.GetLambda());
 
-    // Request only the statistic each filter predicate actually consumes during selectivity estimation: 
-    // equality predicates probe the count-min sketch, while 
-    // range/inequality predicates use the equi-width histogram.
+    // Request only the statistic each filter predicate actually consumes during selectivity estimation:
+    // equality predicates probe the count-min sketch, then the equi-width histogram (numeric/date types only),
+    // then the distinct count (ANALYZE skips the sketch on near-unique columns); parameter equalities have no value
+    // to probe with and use only the distinct count; range/inequality predicates use the equi-width histogram.
     TPredicateSelectivityComputer computer(nullptr, /*collectColumnsStatUsedMembers=*/true,
         /*collectMemberEqualities=*/true);
     computer.Compute(lambda.Body());
@@ -417,8 +583,20 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         const auto& tableName = entry->TableName;
         const auto& colName = entry->ColumnName;
         switch (item.PredicateType) {
-            case TUsedMember::EEquality:
+            case TUsedMember::EEquality: {
                 CMColumnsByTableName[tableName].insert(colName);
+                SimpleColumnsByTableName[tableName].insert(colName);
+                const auto& tableMeta = Tables.GetTable(Cluster, tableName).Metadata;
+                if (tableMeta) {
+                    const auto column = tableMeta->Columns.find(colName);
+                    if (column != tableMeta->Columns.end() && IsEqWidthHistogramPointEstimateType(column->second.Type)) {
+                        HistColumnsByTableName[tableName].insert(colName);
+                    }
+                }
+                break;
+            }
+            case TUsedMember::EParameterEquality:
+                SimpleColumnsByTableName[tableName].insert(colName);
                 break;
             case TUsedMember::EInequality:
                 HistColumnsByTableName[tableName].insert(colName);
@@ -438,7 +616,12 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         }
         const auto& lhsTable = lhsEntry->TableName;
         const auto& rhsTable = rhsEntry->TableName;
-        if (lhsTable.empty() || rhsTable.empty() || lhsTable == rhsTable) {
+        if (lhsTable.empty() || rhsTable.empty()) {
+            continue;
+        }
+        if (lhsTable == rhsTable) {
+            SimpleColumnsByTableName[lhsTable].insert(lhsEntry->ColumnName);
+            SimpleColumnsByTableName[lhsTable].insert(rhsEntry->ColumnName);
             continue;
         }
 
@@ -477,7 +660,7 @@ void TKqpNewRBOTransformer::CollectJoinKeysColumns(TOpJoin* join, const TColumnL
 
     TVector<const TColumnLineageEntry*> lhsKeys;
     TVector<const TColumnLineageEntry*> rhsKeys;
-    for (const auto& [lhsKey, rhsKey, equalNulls] : join->JoinKeys.Items()) {
+    for (const auto& [lhsKey, rhsKey, equalNulls] : join->GetAllKeys()) {
         lhsKeys.push_back(findSource(lhsKey));
         rhsKeys.push_back(findSource(rhsKey));
         requestHistogram(lhsKeys.back());
@@ -559,7 +742,10 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
 }
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestColumnStatistics(TExprContext& ctx) {
-    CollectTablesAndColumnsNames(ctx);
+    // A restored snapshot carries the lists collected on the imported plan.
+    if (!RestoredFromSnapshot) {
+        CollectTablesAndColumnsNames(ctx);
+    }
 
     TVector<NThreading::TFuture<TColumnStatisticsResponse>> futures;
     TCompileTraceDependencies trace(KqpCtx.GetCompileTrace(), "Await column statistics");
@@ -649,11 +835,54 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
+    // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
+    std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
+    if (!RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot()) {
+        snapshot.emplace();
+        if (IsSuitableToRequestStatistics()) {
+            WriteColumnStatisticsRequest(*snapshot->MutableColumnStatistics());
+        }
+    }
+    // Test mode: continue every plan from its own snapshot.
+    const bool roundTrip = KqpCtx.Config->OptRboSnapshotRoundTrip.Get().GetOrElse(false);
+    auto onCheckpoint = [&](size_t rootIndex, TOpRoot& root) -> TIntrusivePtr<TOpRoot> {
+        if (RestoredFromSnapshot) {
+            TypeCtx.BlockEngineMode = RestoredBlockEngineModes.at(rootIndex);
+            return nullptr;
+        }
+        if (!snapshot) {
+            return nullptr;
+        }
+        try {
+            auto& proto = *snapshot->AddRoots();
+            proto = SerializePlanRoot(root, ctx);
+            proto.SetBlockEngineMode(static_cast<ui32>(TypeCtx.BlockEngineMode));
+            if (roundTrip) {
+                auto restored = DeserializePlanRoot(proto, rboCtx);
+                auto again = SerializePlanRoot(*restored, ctx);
+                again.SetBlockEngineMode(proto.GetBlockEngineMode());
+                Y_ENSURE(again.SerializeAsString() == proto.SerializeAsString(),
+                    "Pre-CBO snapshot does not round-trip:\n" << DescribePlanRootDifference(proto, again, ctx));
+                return restored;
+            }
+        } catch (const std::exception& e) {
+            if (roundTrip) {
+                throw;
+            }
+            YQL_CLOG(DEBUG, CoreDq) << "No pre-CBO snapshot: " << e.what();
+            snapshot.reset();
+        }
+        return nullptr;
+    };
+
     // This is the logical-to-physical query boundary. Replace the whole query,
     // rather than replacing differently shaped result/effect tuples in place.
-    output = RBO.Optimize(Roots, rboCtx);
+    output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
     traceOutput.Flush();
     AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
+    if (snapshot) {
+        TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
+    }
     TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;
 } catch (const std::exception& e) {
@@ -702,6 +931,9 @@ void TKqpNewRBOTransformer::AddPlans(std::optional<NJson::TJsonValue> execPlan, 
 
 void TKqpNewRBOTransformer::Rewind() {
     Roots.clear();
+    SnapshotChecked = false;
+    RestoredFromSnapshot = false;
+    RestoredBlockEngineModes.clear();
 }
 
 IGraphTransformer::TStatus TKqpRBOCleanupTransformer::DoTransform(TExprNode::TPtr input, TExprNode::TPtr &output, TExprContext &ctx) {
@@ -857,6 +1089,9 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
         RBO.AddStage(std::make_unique<TGlobalInliningStage>("Inline duplicated definitions"));
     }
 
+    // Both storage-specific range rules can choose an access path using statistics.
+    RBO.AddSnapshotCheckpoint();
+
     // Physical stage.
     TVector<std::unique_ptr<IRule>> physicalStageRules;
     // For columnstore we push ranges before CBO.
@@ -931,11 +1166,12 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 void TKqpRBOCleanupTransformer::Rewind() {
 }
 
-TAutoPtr<IGraphTransformer> CreateKqpRewriteSelectTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx, TTypeAnnotationContext& typeCtx) {
-    return new TKqpRewriteSelectTransformer(kqpCtx, typeCtx);
+TAutoPtr<IGraphTransformer> CreateKqpRewriteSelectTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
+    TTypeAnnotationContext& typeCtx, TKqpNewRBOTransformer& rboTransformer) {
+    return new TKqpRewriteSelectTransformer(kqpCtx, typeCtx, rboTransformer);
 }
 
-TAutoPtr<IGraphTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<TKqpOptimizeContext>& kqpCtx, TTypeAnnotationContext& typeCtx,
+TAutoPtr<TKqpNewRBOTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<TKqpOptimizeContext>& kqpCtx, TTypeAnnotationContext& typeCtx,
                                                        TAutoPtr<IGraphTransformer>&& rboTypeAnnTransformer, TKikimrTablesData& tables,
                                                        const TString& cluster, const TString& database, TActorSystem* actorSystem,
                                                        const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx) {

@@ -123,7 +123,14 @@ public:
         // Read from DDisk.
         PBufferFlushed,
 
+        // The write got no quorum: the client got an error and this record
+        // will never be flushed to DDisk. The copies that did land still
+        // have to be erased, the same way as after a flush.
+        // Read from DDisk.
+        PBufferDiscarded,
+
         // Erased from the PBuffers or covered by the restore barrier.
+        // Reached from PBufferFlushed and from PBufferDiscarded.
         // Read from DDisk.
         PBufferErased,
     };
@@ -146,6 +153,11 @@ public:
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(TWriteHostsState hosts);
+
+    // The quorum was not reached and the client got an error. Confirmed
+    // copies still have to be erased. A host that did not confirm is
+    // finished by the restore barrier.
+    void OnWriteWithoutQuorum(TWriteHostsState hosts);
 
     // Answers that came after the client reply. A belated success confirms
     // the host, and only then is it erased.
@@ -220,7 +232,7 @@ private:
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
-    // EState has 6 values, so 3 bits are enough to store it. The rest of the
+    // EState has 7 values, so 3 bits are enough to store it. The rest of the
     // ui32 word is given to PBuffersLockCount to maximize its capacity.
     static constexpr ui32 StateBits = 3;
     static_assert(

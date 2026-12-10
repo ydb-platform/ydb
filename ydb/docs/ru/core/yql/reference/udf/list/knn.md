@@ -474,29 +474,35 @@ LIMIT $K;
 Запрос получает вектор для поисковой фразы, отводит 30 секунд на каждую попытку обращения к сервису, использует токен из секрета `/Root/embedder_token`.
 
 ```yql
-SELECT Knn::ApplyRemoteEmbedder(
+$embedding = (SELECT Knn::ApplyRemoteEmbedder(
     'Как сбросить пароль?', 'text-embedding-3-small',
     'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
-) AS result;
+));
+
+SELECT id, fact, Knn::CosineDistance(embedding, $embedding.Embedding) AS distance
+FROM Facts
+ORDER BY distance ASC
+LIMIT 10;
+
 ```
 
 ### Пакетный расчёт векторов
 
+Запрос рассчитывает вектора по текстам в пакетном режиме. Запросы на сервер отправляются пакетами, то есть на вход отправляется пакет текстов, в ответ от сервера ожидается пакет векторов.
+
 Колонка `fact` в [таблице `Facts`](#exact-vector-search-examples-create) допускает значения `NULL`. Запрос пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST(fact AS String)` возвращает `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
 
 Конструкция `PROCESS ... USING` передаёт строки в функцию через `TableRows()`. Итоговый `SELECT` возвращает каждый успешно полученный вектор с идентификатором факта.
-
-В запросе можно использовать краткое имя `ApplyRemoteEmbedder`. В определении представления указывайте имя функции с модулем `Knn`.
 
 ```yql
 $input = SELECT
     Unwrap(CAST(fact AS String)) AS Text,
     id AS PassThrough
 FROM Facts
-WHERE fact IS NOT NULL;
+WHERE fact IS NOT NULL AND Length(fact) > 0;
 
 $results = PROCESS $input
-    USING ApplyRemoteEmbedder(
+    USING Knn::ApplyRemoteEmbedder(
         TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
         '/Root/embedder_token', 16u
     );

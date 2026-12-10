@@ -471,30 +471,35 @@ LIMIT $K;
 
 ### Compute vector for a search phrase
 
-This query computes a vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+This query computes a vector for a search phrase and returns the ten closest facts by cosine distance. Use the same model, `text-embedding-3-small`, for the vectors stored in `Facts.embedding`. Each attempt to call the embedding service has a 30-second timeout and uses the token stored at `/Root/embedder_token`.
 
 ```yql
-SELECT Knn::ApplyRemoteEmbedder(
+$embedding = (SELECT Knn::ApplyRemoteEmbedder(
     'How do I reset my password?', 'text-embedding-3-small',
     'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
-) AS result;
+));
+
+SELECT id, fact, Knn::CosineDistance(embedding, $embedding.Embedding) AS distance
+FROM Facts
+ORDER BY distance ASC
+LIMIT 10;
 ```
 
 ### Compute vectors in batches
 
-The `fact` column in the [`Facts` table](#exact-vector-search-examples-create) allows `NULL` values. The query filters out rows where `fact` is `NULL`. `CAST(fact AS String)` yields `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+This query sends batches of texts from the [`Facts` table](#exact-vector-search-examples-create) to the embedding service and receives a batch of vectors for each request. It skips rows where `fact` is `NULL` or an empty string. `CAST(fact AS String)` yields `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
 
-`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, qualify the function name with the `Knn` module.
+`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID.
 
 ```yql
 $input = SELECT
     Unwrap(CAST(fact AS String)) AS Text,
     id AS PassThrough
 FROM Facts
-WHERE fact IS NOT NULL;
+WHERE fact IS NOT NULL AND Length(fact) > 0;
 
 $results = PROCESS $input
-    USING ApplyRemoteEmbedder(
+    USING Knn::ApplyRemoteEmbedder(
         TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
         '/Root/embedder_token', 16u
     );

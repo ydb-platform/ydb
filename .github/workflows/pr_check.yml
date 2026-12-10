@@ -128,7 +128,9 @@ jobs:
             });
 
       - name: Consume the triggering label
-        if: github.event.action == 'labeled'
+        if: >-
+          github.event.action == 'labeled' &&
+          (github.event.label.name == 'ok-to-test' || github.event.label.name == 'rebase-and-check')
         uses: actions/github-script@v8
         with:
           script: |

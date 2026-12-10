@@ -121,6 +121,9 @@ public:
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
         TWriteHostsState hosts) override;
+    void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) override;
 
     // IRangeSyncClient implementation
     [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(

@@ -137,12 +137,14 @@ Explicit erase batches erase by lsn. They target the PB positions, handoffs
 included, where every write got a response and none of them failed. They are
 separate requests to each PB. Failed erases are eligible for retry. An erase of
 a missing key responds `OK`, so it cannot prove that a write which failed or
-never responded will not land later. A disabled host does not respond to
-erases. A host that has a copy and a write still in flight is waited for: a
-success is erased by lsn, a failure is left to the barrier. The restore barrier
-of the vChunk finishes a flushed or discarded record whose only unerased copies
-are on disabled hosts, on hosts where a write failed, or on hosts where no copy
-was observed:
+never responded will not land later. A write still in flight at the request
+timeout is no longer waited for and is treated the same way; a later response
+while the record is tracked resumes the erase by lsn. A disabled host does not
+respond to erases. Until that timeout a host that has a copy and a write still
+in flight is waited for: a success is erased by lsn, a failure is left to the
+barrier. The restore barrier of the vChunk finishes a flushed or discarded
+record whose only unerased copies are on disabled hosts, on hosts where a write
+failed or was abandoned, or on hosts where no copy was observed:
 
 1. The dirty map takes the largest key among such records that no read holds
    as the barrier target. The target stays below every record that is not

@@ -9052,6 +9052,59 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         AssertCompactFulltextEraseMarkersReset(runtime);
     }
 
+    // A restore proposal may be rejected after the user has already cancelled the import. The
+    // rejection arrives while the item is in the stale Proposed substate and the import is already
+    // cancelling, so the failure must not leave it waiting for a reply that will never come.
+    Y_UNIT_TEST(CancelWhileRestoreProposedThenRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Hold the base table restore proposal: the import is Transferring with SubState=Proposed
+        // and WaitTxId=Invalid when it gets cancelled
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore
+                    && tx.GetRestore().GetTableName() == "Table")
+                {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        const ui64 restoreTxId = delayed->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTxId();
+        bool rejected = false;
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTxId() == restoreTxId && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection after cancel");
+                rejected = true;
+            }
+        });
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.Send(delayed.Release(), 0, true);
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
     // The rejection of an index-build proposal must not leave its item in the stale Proposed
     // substate forever: the import is cancelled, the materialized compact fulltext policy of the
     // other index is restored and the failure is reported.

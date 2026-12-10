@@ -207,16 +207,12 @@ class BalancingStrategy(IBalancingStrategy):
     def __init__(self, args, cluster_info, groups_info):
         super().__init__(args, cluster_info, groups_info)
         self.histo = None
-<<<<<<< HEAD
         self.healthy_vslots_from_overpopulated_pdisks = None
-=======
-        self.overpopulated_pdisks = set()
         pdisk_type = common.EPDiskType.Value(args.pdisk_type) if args.pdisk_type is not None else None
         self.selected_pdisks = {
             pdisk_id for pdisk_id, pdisk in cluster_info.pdisk_map.items()
             if pdisk_type is None or pdisk.Type == pdisk_type
         }
->>>>>>> c881e5fc258 (Implement dstool cluster balance --pdisk-type (#59740))
 
     def verify_cluster_state(self):
         existing_storage_pools = set(self.cluster_info.group_id_to_storage_pool_name_map.values())
@@ -244,16 +240,12 @@ class BalancingStrategy(IBalancingStrategy):
                 return True
 
     def calculate_extra_info(self):
-<<<<<<< HEAD
-        self.histo = Counter(self.cluster_info.pdisk_usage.values())
+        self.histo = Counter(usage for pdisk_id, usage in self.cluster_info.pdisk_usage.items() if pdisk_id in self.selected_pdisks)
         candidate_vslots = self.cluster_info.base_config.VSlot
         candidate_vslots = filter_vslots_by_group_ids(candidate_vslots, self.args.group_ids)
+        candidate_vslots = filter_vslots_by_pdisks(candidate_vslots, self.selected_pdisks)
         candidate_vslots = self.filter_must_first_vslots(candidate_vslots)
         self.healthy_vslots_from_overpopulated_pdisks = candidate_vslots
-=======
-        self.histo = Counter(usage for pdisk_id, usage in self.cluster_info.pdisk_usage.items() if pdisk_id in self.selected_pdisks)
-        self.overpopulated_pdisks = list_overpopulated_pdisks(self.cluster_info)
->>>>>>> c881e5fc258 (Implement dstool cluster balance --pdisk-type (#59740))
         common.print_if_verbose(self.args, 'Number of used slots -> number pdisks: ' + ' '.join('%d=>%d' % (k, self.histo[k]) for k in sorted(self.histo)), file=sys.stdout)
         return False
 
